@@ -413,7 +413,9 @@ std::optional<std::uint32_t> unityR3PlanPageFrames(const WarpRenderPlan& plan,
     return shape->pageFrames;
 }
 
-bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
+bool exactReverseTerminal(const ReverseTerminalSpan& span,std::optional<WarpInputChannel> selectedChannel) noexcept {
+    if (selectedChannel && *selectedChannel!=WarpInputChannel::Left && *selectedChannel!=WarpInputChannel::Right)
+        return false;
     const auto shape = unityR3PageShape(96000,span.mode);
     // The pinned 96 kHz R3 schedule emits no PCM from the first input
     // block. The second nonfinal block emits 1,259 (5:4), 1,769 (7:5),
@@ -422,9 +424,10 @@ bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     const bool unity=span.outputFrames==span.sourceFrames;
     const bool affine=span.sourceFrames<=maxFrames && std::fegetround()==FE_TONEAREST &&
         ((span.sourceFrames%4==0 && span.outputFrames==span.sourceFrames/4*5 && span.frames<=1259) ||
-         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*7 && span.frames<=1769) ||
-         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*6 && span.frames<=1024) ||
-         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*4 && span.frames<=2560));
+         (!selectedChannel && span.sourceFrames%5==0 &&
+          ((span.outputFrames==span.sourceFrames/5*7 && span.frames<=1769) ||
+           (span.outputFrames==span.sourceFrames/5*6 && span.frames<=1024) ||
+           (span.outputFrames==span.sourceFrames/5*4 && span.frames<=2560))));
     const bool terminal = (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
         span.pageFrames == shape->pageFrames && validUnityR3Source(span.sourceStart,span.sourceFrames,2,*shape) &&
         (unity || affine) && span.outputFrames<=maxFrames && span.first<span.outputFrames &&
@@ -434,11 +437,6 @@ bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     return pageDistance<=1;
 }
 
-bool exactReverseTerminalRequest(const ReverseTerminalRequest& input) noexcept {
-    return exactReverseTerminal(input.span) && (!input.selectedChannel ||
-        (input.span.outputFrames==input.span.sourceFrames &&
-        (*input.selectedChannel==WarpInputChannel::Left || *input.selectedChannel==WarpInputChannel::Right)));
-}
 }
 
 std::optional<std::uint32_t> reversedUnityR3PageFrames(const WarpRenderPlan& plan,
@@ -451,6 +449,12 @@ std::optional<std::uint32_t> reversedUnityR3PageFrames(const WarpRenderPlan& pla
 
 std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan& plan,
     std::uint32_t sourceRate, std::uint16_t channels, std::uint64_t first, std::uint64_t frames) noexcept {
+    return reverseTerminalSpan(plan,sourceRate,channels,first,frames,{});
+}
+
+std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan& plan,
+    std::uint32_t sourceRate, std::uint16_t channels, std::uint64_t first, std::uint64_t frames,
+    std::optional<WarpInputChannel> selectedChannel) noexcept {
     if (sourceRate!=96000 || plan.outputRate!=sourceRate || channels!=2 ||
         frames>kReverseTerminalFrames || plan.transposeSemis!=0 || plan.formantScale!=1 ||
         plan.anchors.size()!=2 || plan.anchors.front()!=WarpAnchor{0,0} ||
@@ -460,7 +464,7 @@ std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan& pla
     if (!shape) return {};
     ReverseTerminalSpan span{plan.sourceStart,plan.sourceFrames,plan.anchors.back().outputFrame,first,
                              static_cast<std::uint32_t>(frames),shape->pageFrames,plan.mode};
-    return exactReverseTerminal(span) ? std::optional{span} : std::nullopt;
+    return exactReverseTerminal(span,selectedChannel) ? std::optional{span} : std::nullopt;
 }
 
 void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceStart,std::uint64_t sourceFrames,
@@ -991,7 +995,7 @@ private:
         if (state.stop.stop_requested()) return {};
         const auto& input = state.request;
         const auto& span = input.span;
-        if (!exactReverseTerminalRequest(input)) return {};
+        if (!exactReverseTerminal(span,input.selectedChannel)) return {};
         std::optional<media::FileRevision> parsed;
         WavReader reader(input.source,parsed);
         if (parsed != input.revision || reader.sampleRate() != 96000 ||
@@ -1063,7 +1067,7 @@ private:
 
 std::shared_ptr<const ReverseTerminalTask> WarpRenderCache::requestReverseTerminal(
     std::uint64_t owner,const ReverseTerminalRequest& input) noexcept {
-    if (onAudioThread || !owner || !exactReverseTerminalRequest(input)) return {};
+    if (onAudioThread || !owner || !exactReverseTerminal(input.span,input.selectedChannel)) return {};
     try {
         static ReverseTerminalWorker worker;
         return worker.request(owner,input);

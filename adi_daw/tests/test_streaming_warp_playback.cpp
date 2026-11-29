@@ -2748,7 +2748,9 @@ std::vector<StereoFrame> reverseTerminalOwnerTick(audio::WarpMode mode,TerminalO
                      "reopen the trimmed terminal with its saved input mode");
     }
     const bool beyondLimit=visible>limit;
-    const bool ordinaryChannel=channelMode==3 || (channelMode!=0 && ratio.numerator!=ratio.denominator);
+    const bool exactFiveFour=ratio.numerator==5 && ratio.denominator==4;
+    const bool ordinaryChannel=channelMode==3 ||
+        (channelMode!=0 && ratio.numerator!=ratio.denominator && !exactFiveFour);
     if (beyondLimit || terminalPageTail) {
         SQLite::Statement row(saved.store->db(),
             "SELECT c.content_offset_ticks,c.length_ticks,a.src_start_frames,a.src_len_frames,a.warp_markers "
@@ -2960,22 +2962,24 @@ std::vector<StereoFrame> reverseTerminalOwnerTick(audio::WarpMode mode,TerminalO
     return reference;
 }
 
-void reverseTerminalSelectedInputs() {
-    constexpr auto onePageTail=terminalUnity.limit+117;
+void reverseTerminalSelectedInputs(TerminalRatio ratio,std::uint32_t onePageTail) {
     for (const auto mode : {audio::WarpMode::Complex,audio::WarpMode::ComplexPro}) {
         for (const auto tail : {0u,onePageTail}) {
             const auto left=reverseTerminalOwnerTick(mode,TerminalOwnerChange::Unchanged,
-                terminalUnity.limit,terminalUnity,tail,1);
+                ratio.limit,ratio,tail,1);
             const auto changedLeft=reverseTerminalOwnerTick(mode,TerminalOwnerChange::Unchanged,
-                terminalUnity.limit,terminalUnity,tail,1,true);
+                ratio.limit,ratio,tail,1,true);
             const auto right=reverseTerminalOwnerTick(mode,TerminalOwnerChange::Unchanged,
-                terminalUnity.limit,terminalUnity,tail,2);
+                ratio.limit,ratio,tail,2);
             const auto changedRight=reverseTerminalOwnerTick(mode,TerminalOwnerChange::Unchanged,
-                terminalUnity.limit,terminalUnity,tail,2,true);
+                ratio.limit,ratio,tail,2,true);
             requireUnity(bitEqual(left,changedLeft) && bitEqual(right,changedRight) && !bitEqual(left,right),
                          "changing either discarded raw lane preserves its exact selected terminal through End");
         }
     }
+}
+
+void reverseTerminalSelectedUnityControls(std::uint32_t onePageTail) {
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::ReplaceBacking,
         terminalUnity.limit,terminalUnity,0,1);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::EmptyBacking,
@@ -2986,8 +2990,25 @@ void reverseTerminalSelectedInputs() {
         terminalUnity.limit+1,terminalUnity,0,1);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
         terminalUnity.limit,terminalUnity,onePageTail,3);
-    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+}
+
+void reverseTerminalSelectedFiveFourControls(std::uint32_t onePageTail) {
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::ReplaceBacking,
         terminalFiveFour.limit,terminalFiveFour,0,1);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::ScheduledStop,
+        terminalFiveFour.limit,terminalFiveFour,onePageTail,2);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+        terminalFiveFour.limit+1,terminalFiveFour,0,1);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+        terminalFiveFour.limit+1,terminalFiveFour,onePageTail,2);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+        terminalFiveFour.limit,terminalFiveFour,onePageTail,3);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+        terminalSevenFive.limit,terminalSevenFive,0,1);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+        terminalSixFive.limit,terminalSixFive,0,2);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+        terminalFourFive.limit,terminalFourFive,0,1);
 }
 
 void reverseTerminalOwnerTicks() {
@@ -3036,7 +3057,10 @@ void reverseTerminalOwnerTicks() {
                              terminalFourFive.limit,terminalFourFive,fourFiveSourceTail);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
                              terminalFourFive.limit+1,terminalFourFive,fourFiveSourceTail);
-    reverseTerminalSelectedInputs();
+    reverseTerminalSelectedInputs(terminalUnity,onePageTail);
+    reverseTerminalSelectedUnityControls(onePageTail);
+    reverseTerminalSelectedInputs(terminalFiveFour,affineSourceTail);
+    reverseTerminalSelectedFiveFourControls(affineSourceTail);
 }
 }
 

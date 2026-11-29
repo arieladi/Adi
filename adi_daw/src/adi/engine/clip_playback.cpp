@@ -1826,8 +1826,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                                 if (checkTerminalBacking && count > 0 && count == clip->end-clip->start &&
                                     clip->reader->parsedRevision) {
                                     const auto span = audio::reverseTerminalSpan(spec,clip->sourceRate,clip->channels,
-                                        static_cast<std::uint64_t>(first),static_cast<std::uint64_t>(count));
-                                    if (span && (!selectedChannel || span->outputFrames == span->sourceFrames)) {
+                                        static_cast<std::uint64_t>(first),static_cast<std::uint64_t>(count),selectedChannel);
+                                    if (span) {
                                         try {
                                             const audio::ReverseTerminalRequest request{
                                                 clip->path,*clip->reader->parsedRevision,*span,selectedChannel};

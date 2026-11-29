@@ -25,6 +25,9 @@ struct ReverseTerminalSpan {
 
 [[nodiscard]] std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan&,
     std::uint32_t sourceRate, std::uint16_t channels, std::uint64_t first, std::uint64_t frames) noexcept;
+[[nodiscard]] std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan&,
+    std::uint32_t sourceRate, std::uint16_t channels, std::uint64_t first, std::uint64_t frames,
+    std::optional<WarpInputChannel> selectedChannel) noexcept;
 
 struct ReverseTerminalRequest {
     std::filesystem::path source;
