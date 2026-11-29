@@ -424,6 +424,8 @@ public:
     bool prepareSceneLaunch(const Store&, std::int64_t scene, std::int64_t boundaryTick, float velocity = 1.0f);
 
     void prepare(double sampleRate, std::int32_t maxFrames) override;
+    /// Audio-driver query for the complete hardware grant.
+    [[nodiscard]] bool deviceFormatReady(double sampleRate, std::int32_t maxFrames) const noexcept;
     /// Configure device-owned workers as part of the same graph preparation as the device format.
     void prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                  std::uint32_t workers, std::int32_t minimumFrames);
@@ -910,6 +912,8 @@ private:
     std::shared_ptr<SessionEndpoint> endpoint_;
     std::vector<std::shared_ptr<SessionRuntimeClient>> runtimeClients_;
     bool prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged);
+    void publishDeviceFormat(double sampleRate, std::int32_t maxFrames) noexcept;
+    void publishPreparedDeviceFormat() noexcept;
     std::uint64_t runtimeEpoch_ = 0;
     rows::Model playbackModel_;
     std::map<std::int64_t, std::int64_t> auditionedTakeLanes_;
@@ -937,6 +941,8 @@ private:
     bool loaded_ = false;
     bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
     bool live_ = false;      ///< a graph is prepared and published for a device
+    std::atomic<std::uint64_t> deviceFormatSequence_{0}, deviceFormatRate_{0};
+    std::atomic<std::int32_t> deviceFormatFrames_{0};
 };
 
 }  // namespace adi::engine

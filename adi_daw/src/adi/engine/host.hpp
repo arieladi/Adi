@@ -39,6 +39,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace adi::engine {
 
@@ -156,6 +157,15 @@ public:
     /// Consumes only on success. A stale/foreign handle or failed publication
     /// preflight leaves the ready value owned and the running graph unchanged.
     bool publish(PreparedGraph&);
+
+    /// Owner only. A timed offer cannot open a device format fence before its cut.
+    [[nodiscard]] std::pair<double,std::int32_t> publishedFormat() const noexcept {
+        const auto* snap = pub_.peek();
+        if (!snap) return {};
+        const auto cut = snap->cut.load(std::memory_order_acquire);
+        if (cut != PublishedGraph::Cut::Ordinary && cut != PublishedGraph::Cut::Committed) return {};
+        return {publishedSampleRate_,publishedMaxFrames_};
+    }
 
     /// Plan, realise, prepare and publish. Returns false with `error()` set
     /// when the model cannot be realised.

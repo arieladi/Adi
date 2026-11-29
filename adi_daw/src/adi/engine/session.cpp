@@ -31,6 +31,7 @@
 #include "adi/gesture_capture_detail.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <numbers>
 #include <limits>
 #include <cmath>
@@ -1982,7 +1983,10 @@ std::shared_ptr<DeviceAutomationBinding> Session::bindResolvedDeviceAutomation(
 bool Session::rebuild() {
     if (const auto* store = adi::detail::appliedSourceStore(appliedSource_))
         if (const auto settled = reconcileTimedSceneOwner(*store,true)) return *settled;
-    if(const auto preview=rebuildGestureRuntime(gestureRuntime_))return *preview;
+    if (const auto preview = rebuildGestureRuntime(gestureRuntime_)) {
+        if (*preview) publishPreparedDeviceFormat();
+        return *preview;
+    }
     error_.clear();
     if (!loaded_) {
         error_ = "no project loaded";
@@ -2167,7 +2171,7 @@ bool Session::rebuild() {
     const bool ok = devices_.rebuildNow();
     if (!ok) error_ = devices_.lastRebuildError();
     else {
-        live_ = true; // durable audio publication; later auxiliary work cannot undo it
+        publishPreparedDeviceFormat(); // durable publication precedes auxiliary work
         gestureAudio_->publishedGeneration(gestureGeneration);
         presentationPending_=!cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph());
     }
@@ -3832,6 +3836,36 @@ void Session::prepare(double sampleRate, std::int32_t maxFrames) {
     prepareFormat(sampleRate, maxFrames, false);
 }
 
+void Session::publishDeviceFormat(double sampleRate, std::int32_t maxFrames) noexcept {
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    static_assert(std::atomic<std::int32_t>::is_always_lock_free);
+    const auto rate = std::bit_cast<std::uint64_t>(sampleRate);
+    // The owner is the sole writer. Preserve the stamp on same-format swaps
+    // so a concurrent callback still sees the existing grant as ready.
+    if (deviceFormatRate_.load(std::memory_order_relaxed) == rate &&
+        deviceFormatFrames_.load(std::memory_order_relaxed) == maxFrames) return;
+    deviceFormatSequence_.fetch_add(1);
+    deviceFormatRate_.store(rate);
+    deviceFormatFrames_.store(maxFrames);
+    deviceFormatSequence_.fetch_add(1);
+}
+
+void Session::publishPreparedDeviceFormat() noexcept {
+    const auto [sampleRate,maxFrames] = graph_.publishedFormat();
+    live_ = true;
+    // The outgoing graph remains selected while a timed offer is pending.
+    if (maxFrames > 0) publishDeviceFormat(sampleRate,maxFrames);
+}
+
+bool Session::deviceFormatReady(double sampleRate, std::int32_t maxFrames) const noexcept {
+    const auto sequence = deviceFormatSequence_.load();
+    if (sequence % 2 != 0 || maxFrames <= 0) return false;
+    const auto rate = deviceFormatRate_.load();
+    const auto frames = deviceFormatFrames_.load();
+    return sequence == deviceFormatSequence_.load() &&
+           rate == std::bit_cast<std::uint64_t>(sampleRate) && frames == maxFrames;
+}
+
 void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                      std::uint32_t workers, std::int32_t minimumFrames) {
     constexpr std::uint32_t minimumNodes = 2;
@@ -3849,6 +3883,9 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
 bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged) {
     ++stats_.prepares;
     const bool changed = (sampleRate != spec_.sampleRate) || (maxFrames != spec_.maxFrames);
+    // A same-format live restart keeps the existing graph and its state.
+    if (!changed && !workerPolicyChanged && live_ && deviceFormatReady(sampleRate,maxFrames)) return true;
+    publishDeviceFormat(0.0,0);
     if (changed) {
         recording_->stop();
         midiInputCapture_->deviceStopped();
@@ -3862,18 +3899,13 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         clickWasPlaying_ = false;
     }
 
-    // Decision 3, second half: same format, graph live, nothing to do. A driver
-    // that stops and restarts at the same size -- a device-list change, a
-    // sleep/wake -- must not produce a seam the user did not ask for.
-    if (!changed && !workerPolicyChanged && live_) return true;
-
     if (changed) {
         ++runtimeEpoch_;
         ++stats_.formatChanges;
         spec_.sampleRate = sampleRate;
         spec_.maxFrames = maxFrames;
     }
-    return !loaded_ || rebuild();  // `process` writes silence until a project arrives
+    return !loaded_ || (rebuild() && deviceFormatReady(sampleRate,maxFrames));
 }
 
 bool Session::setParallelRendering(std::uint32_t workers,std::int32_t minimumFrames,std::uint32_t minimumNodes,RenderWorkers::Initializer initialize,void* context) {
@@ -5093,6 +5125,7 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
 }
 
 void Session::release() {
+    publishDeviceFormat(0.0,0);
     ++runtimeEpoch_;
     recording_->stop();
     midiInputCapture_->deviceStopped();

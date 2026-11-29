@@ -49,7 +49,8 @@ public:
     /// The processor is not owned. It outlives the bridge, because the graph
     /// outlives any particular device — which is the whole of ADR-0042's
     /// decision 5: changing block size must not disturb the project.
-    explicit DeviceBridge(engine::BlockProcessor& proc) : proc_(&proc) {}
+    explicit DeviceBridge(engine::BlockProcessor& proc, DeviceCore::FormatReady formatReady = nullptr)
+        : proc_(&proc), formatReady_(formatReady) {}
 
     /// What the user asked for, so a mismatch can be reported. Set before the
     /// device is opened; it has no effect on what is requested of the driver,
@@ -92,7 +93,7 @@ public:
         // the processor keeps its state and the stream clock stays continuous,
         // or a transport following it jumps backwards mid-session.
         last_ = core_.isOpen() ? core_.changeBlockSize(rate, requested_, granted)
-                               : core_.open(*proc_, rate, requested_, granted);
+                               : core_.open(*proc_, rate, requested_, granted, formatReady_);
         if (last_.opened) {
             // Publish one complete, prepared mask. A running input-only device
             // has an empty mask, which is distinct from a stopped device.
@@ -164,6 +165,7 @@ private:
         bool operator==(const DeviceName&) const = default;
     };
     engine::BlockProcessor* proc_ = nullptr;
+    DeviceCore::FormatReady formatReady_ = nullptr;
     DeviceCore core_;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> outputMask_{0};
