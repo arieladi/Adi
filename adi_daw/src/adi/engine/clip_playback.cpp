@@ -1238,19 +1238,20 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     const bool rePitch = spec.mode == audio::WarpMode::RePitch;
                     const bool beats = spec.mode == audio::WarpMode::Beats;
                     const bool texture = spec.mode == audio::WarpMode::Texture;
-                    const bool forwardNativeOneShot = !row.loopEnabled && !reverseSynthesis &&
-                        end <= endTicks-sourceOrigin && (texture ||
+                    // Beats can project a later slice after a crop. Its reverse
+                    // clock also reflects around the full marker tail.
+                    const bool nativeOneShot = !row.loopEnabled && end <= endTicks-sourceOrigin &&
+                        ((texture && !reverseSynthesis) ||
                             (beats && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-tail));
                     if (row.timeBase == 0 && sourceOrigin >= 0 && warpClock.constantFramesPerTick() == 0 &&
-                        (rePitch || forwardNativeOneShot)) {
+                        (rePitch || nativeOneShot)) {
                         // A one-shot needs the clock only through its audible End.
                         const auto clockEnd = !row.loopEnabled && end < endTicks-sourceOrigin ?
                             sourceOrigin+end : endTicks;
                         const auto exactStart = warpClock.exactSampleAtTick(sourceOrigin);
                         if (exactStart && warpClock.exactSampleAtTick(clockEnd)) {
                             const auto slope = warpClock.framesPerTickAt(warpSourceOrigin);
-                            // Beats can project the next slice after a crop. Texture
-                            // reads grain centers around the audible window.
+                            // Forward Texture reads grain centers around the audible window.
                             const auto phaseEnd = beats ? sourceOrigin+tail : clockEnd;
                             const auto lookaround = texture ? std::ceil((std::ceil(spec.grainSeconds*rate/2) + 2) / slope) : 0;
                             const auto margin = lookaround >= 0 && lookaround < 0x1p63 ?

@@ -217,15 +217,15 @@ private:
             loopLength_ > 0 ? heldSampleAt(tick,framesPerTick_ == 0) : std::optional{placement.firstFrame};
         const auto frame = held ? static_cast<double>(*held) : tempo_.frameAtTick(tick);
         const auto rounded = held ? *held : std::llround(frame);
+        const auto phaseRate = exactClock ? arrangementFramesPerTick_ : framesPerTick_;
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded,
-                    exactClock ? arrangementFramesPerTick_ : framesPerTick_, 0, 0, 0, false};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded, phaseRate, 0, 0, 0, false};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
-        const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
+        const auto duration = phaseRate != 0 ? reverseEndTick_*phaseRate :
             tempo_.frameAtTick(tick+reverseEndTick_)-frame;
         const auto reverseFrames = std::llround(std::clamp(duration,0.0,0x1p50));
-        const bool causalTextureCenters = reverseTexture_ && framesPerTick_ == 0;
+        const bool causalTextureCenters = reverseTexture_ && phaseRate == 0;
         auto textureGridShift = std::int64_t{0};
         if (causalTextureCenters) {
             // A future tempo edit can move the end of the virtual forward
@@ -234,7 +234,7 @@ private:
             const auto phaseFrames = std::llround(std::clamp(reverseEndTick_ * headRate, 0.0, 0x1p50));
             textureGridShift = reverseFrames - phaseFrames;
         }
-        return {&tempo_, tick, frame, rounded, framesPerTick_, reverseEndTick_,
+        return {&tempo_, tick, frame, rounded, phaseRate, reverseEndTick_,
             reverseFrames, textureGridShift, causalTextureCenters};
     }
 
