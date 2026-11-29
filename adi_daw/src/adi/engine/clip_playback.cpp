@@ -1571,7 +1571,16 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                 if (allowFailedSources) continue;
                 if (clip->streamingWarp) { releaseAll(); return false; }
             }
-            for(const auto number:clip->wanted(target,frames,false)) {
+            auto required=clip->wanted(target,frames,false);
+            // A cold 96 kHz reverse Tones start can reach the next slot
+            // before its worker finishes. Lease the reachable successor too.
+            if (!delayedOnly && clip->rate == 96000 && clip->reversedUnityR3 == audio::WarpMode::Tones &&
+                clip->playbackDelay == 0 && clip->loopLength == 0 && !target.looping() &&
+                required.front() >= 0 && required[1] < 0) {
+                const auto requested=clip->wanted(target,frames);
+                if (requested[1] == required.front()+1) required[1]=requested[1];
+            }
+            for(const auto number:required) {
                 if(number<0)continue;
                 if(!clip->reserve(number)){releaseAll();return false;}
             }
