@@ -988,6 +988,141 @@ void slotEnvelopes() {
               "filter decay slope +100 % closes the filter sooner, -100 % later, both to the same end; 0 is the straight decay");
     }
 }
+// SC-483 round 3, Live's envelope Loop modes: None, Loop, Beat, Sync, Trigger.
+// The pitch envelope at amount +12 on a long ramp: the read speed at a frame
+// is 2 to the envelope's level there.
+void slotEnvelopeLoops() {
+    using S = device::Sampler;
+    std::vector<float> ramp(32768);
+    for (std::size_t i = 0; i < ramp.size(); ++i) {
+        ramp[i] = static_cast<float>(i) / 32768.f;
+    }
+    const auto sample = device::OneShot::prepareSample(ramp, 1, 48000);
+    const auto fill = [&](int, SlotArray &slots) { slots[2] = {sample.get(), 1}; };
+    const auto speed = [](const std::vector<float> &out, std::size_t k) {
+        return (static_cast<double>(out[k + 1]) - static_cast<double>(out[k])) * 32768;
+    };
+    const auto about = [](double heard, double level) { return std::abs(heard - std::exp2(level)) < 1e-2; };
+    // `framesPerQuarter` > 0: the song plays at that tempo (renderSlots).
+    const auto render = [&](const std::function<void(S &)> &setUp, std::span<const engine::Event> events,
+                            int framesPerQuarter = 0) {
+        const auto d = plainSlots();
+        set(*d, "release", 60000);
+        set(*d, "pitch_env", 1);
+        set(*d, "pitch_env_amount", 12);
+        setUp(*d);
+        return renderSlots(*d, 2048, events, fill, nullptr, framesPerQuarter);
+    };
+    const auto held = std::array{on(0, 60)};
+    {
+        // Loop: up over 480 frames, down to 50 % over 480, back to 0 % over the
+        // loop time (480 frames), then up again.
+        const auto shape = [](S &d) {
+            set(d, "pitch_env_attack", 10);
+            set(d, "pitch_env_decay", 10);
+            set(d, "pitch_env_sustain", 50);
+        };
+        const auto none = render(shape, held);
+        const auto looped = render(
+            [&](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", 1);
+                set(d, "pitch_env_loop_time", 10);
+            },
+            held);
+        check(about(speed(looped, 720), .75) && about(speed(none, 720), .75),
+              "Loop: the attack and the decay as without it");
+        check(about(speed(looped, 1200), .25) && about(speed(none, 1200), .5),
+              "Loop: at the end of the decay, back to the initial level over the loop time, not held at the sustain");
+        check(about(speed(looped, 1900), 460. / 480) && about(speed(none, 1900), .5),
+              "Loop: then the attack again, while the note is held");
+    }
+    {
+        // Beat at 1/4 with the song at 256 frames a quarter: the envelope
+        // starts again every 256 frames from the note-on.
+        const auto shape = [](S &d) {
+            set(d, "pitch_env_attack", 10);
+            set(d, "pitch_env_sustain", 100);
+            set(d, "pitch_env_repeat", 2);
+        };
+        const auto none = render(shape, held, 256);
+        const auto beat = render(
+            [&](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", 2);
+            },
+            held, 256);
+        check(about(speed(beat, 250), 250. / 480) && about(speed(beat, 260), 4. / 480) &&
+                  about(speed(beat, 522), 10. / 480) && about(speed(none, 260), 260. / 480),
+              "Beat 1/4: the envelope starts again from its initial level a quarter note after the note-on, and again a quarter later");
+        // A note at frame 100, a quarter and 36 frames in (0.39 of a quarter):
+        // Beat repeats at 356; Sync's first repeat is the sixteenth nearest a
+        // quarter after the note-on, 0.75 of a quarter, frame 192.
+        const auto late = std::array{on(100, 60)};
+        const auto beatLate = render(
+            [&](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", 2);
+            },
+            late, 256);
+        const auto sync = render(
+            [&](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", 3);
+            },
+            late, 256);
+        check(about(speed(sync, 190), 90. / 480) && about(speed(sync, 200), 8. / 480) &&
+                  about(speed(sync, 450), 2. / 480) && about(speed(beatLate, 200), 100. / 480) &&
+                  about(speed(beatLate, 360), 4. / 480),
+              "Sync: the first repeat on the song's sixteenth note (frame 192), then every quarter (448); Beat counts from the note");
+        const auto stoppedSync = render(
+            [&](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", 3);
+            },
+            late);
+        const auto stoppedBeat = render(
+            [&](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", 2);
+            },
+            late);
+        check(stoppedSync == stoppedBeat, "with the song stopped, Sync is Beat");
+        // The Aux envelope has the same modes: to Pitch at 25 % (12 semitones),
+        // its Beat is the pitch envelope's, bit for bit.
+        const auto aux = [](S &d) {
+            set(d, "pitch_env", 0);
+            set(d, "aux_env", 1);
+            set(d, "aux_env_attack", 10);
+            set(d, "aux_env_sustain", 100);
+            set(d, "aux_env_repeat", 2);
+            set(d, "aux_env_loop", 2);
+            set(d, "aux_env_destination_a", 1);
+            set(d, "aux_env_amount_a", 25);
+        };
+        check(render(aux, held, 256) == beat, "the Aux envelope's Beat mode is the pitch envelope's");
+    }
+    {
+        // Trigger: note-off is ignored, and the release follows the decay.
+        // From 100 % down to 50 % over 480 frames, then to 0 % over 480.
+        const auto shape = [](S &d) {
+            set(d, "pitch_env_initial", 100);
+            set(d, "pitch_env_decay", 10);
+            set(d, "pitch_env_sustain", 50);
+            set(d, "pitch_env_release", 10);
+        };
+        const auto trigger = [&](S &d) {
+            shape(d);
+            set(d, "pitch_env_loop", 4);
+        };
+        const auto none = render(shape, held), triggered = render(trigger, held);
+        check(about(speed(triggered, 721), .25) && about(speed(triggered, 1200), 0) && about(speed(none, 1200), .5),
+              "Trigger: a held note's envelope goes on from the decay to the release, not held at the sustain");
+        const std::array<engine::Event, 2> letGo{on(0, 60), engine::Event{100, engine::EventType::NoteOff, 0, 60, 1, 0, 0}};
+        check(about(speed(render(trigger, letGo), 241), .75) && !about(speed(render(shape, letGo), 241), .75),
+              "Trigger: a note-off in the decay changes nothing; without Trigger it starts the release");
+    }
+}
 // SC-483 round 3, Live's Aux envelope and its two destinations (rows 90, 91).
 void slotAuxEnvelope() {
     using S = device::Sampler;
@@ -1203,44 +1338,56 @@ void slotRoundRobin() {
 void declarations() {
     const auto parsed = device::parsePdDeclarations(device::samplerDeclarations);
     device::Sampler d(device::Sampler::slotBacked);
-    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 74 &&
+    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 83 &&
               static_cast<int>(parsed.params.size()) == d.paramCount(),
-          "the Sampler's declarations parse: 74 parameters");
+          "the Sampler's declarations parse: 83 parameters");
     // SC-483: ids are fixed. The 24 of 28 November keep their places; what was
     // added since follows them.
-    check(parsed.params.size() == 74 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
+    check(parsed.params.size() == 83 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
               parsed.params[24].name == "Reverse" && parsed.params[24].def == 0 && parsed.params[25].def == 1,
           "Volume is still 1 and Sample select 24; Reverse is 25, off; the loop fades' law 26, constant power");
-    check(parsed.params.size() == 74 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
+    check(parsed.params.size() == 83 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
               parsed.params[27].items == std::vector<std::string>{"Forward", "Backward", "Random", "Other"} &&
               parsed.params[27].def == 0,
           "Round Robin is 27, off; its mode 28: Forward, Backward, Random, Other");
-    check(parsed.params.size() == 74 && parsed.params[28].name == "Interpolation" &&
+    check(parsed.params.size() == 83 && parsed.params[28].name == "Interpolation" &&
               parsed.params[28].items == std::vector<std::string>{"None", "Normal", "Good"} && parsed.params[28].def == 1 &&
               parsed.params[29].name == "Snap" && parsed.params[29].def == 0,
           "Interpolation is 29, Normal; Snap 30, off");
-    check(parsed.params.size() == 74 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
+    check(parsed.params.size() == 83 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
               parsed.params[32].name == "Zone shift" && parsed.params[30].def == 0 && parsed.params[31].def == 0 &&
               parsed.params[32].def == 0,
           "Detune is 31, Spread 32, Zone shift 33, each at 0");
-    check(parsed.params.size() == 74 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
+    check(parsed.params.size() == 83 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
               parsed.params[34].name == "Pitch env amount" && parsed.params[41].name == "Pitch env end" &&
               parsed.params[42].name == "Filter env" && parsed.params[42].def == 0 &&
               parsed.params[43].max == 72 && parsed.params[50].name == "Filter env end",
           "the pitch envelope is 34 to 42, the filter envelope 43 to 51, both off");
-    check(parsed.params.size() == 74 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
+    check(parsed.params.size() == 83 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
           "the zone fades' law is 52, constant power, as every zone's was");
-    check(parsed.params.size() == 74 && parsed.params[52].name == "Round robin reset" && parsed.params[53].name == "Pitch env attack slope" &&
+    check(parsed.params.size() == 83 && parsed.params[52].name == "Round robin reset" && parsed.params[53].name == "Pitch env attack slope" &&
               parsed.params[55].name == "Pitch env release slope" && parsed.params[56].name == "Filter env attack slope" &&
               parsed.params[58].name == "Filter env release slope" && parsed.params[53].min == -100 && parsed.params[58].def == 0,
           "Round Robin reset is 53; the pitch envelope's slopes 54 to 56, the filter envelope's 57 to 59, each at 0");
-    check(parsed.params.size() == 74 && parsed.params[59].name == "Aux env" && parsed.params[59].def == 0 &&
+    check(parsed.params.size() == 83 && parsed.params[59].name == "Aux env" && parsed.params[59].def == 0 &&
               parsed.params[60].name == "Aux env attack" && parsed.params[66].name == "Aux env end" &&
               parsed.params[67].name == "Aux env attack slope" && parsed.params[69].name == "Aux env release slope" &&
               parsed.params[70].items == std::vector<std::string>{"Off", "Pitch", "Cutoff", "Volume", "Pan"} &&
               parsed.params[70].def == 0 && parsed.params[71].name == "Aux env amount A" && parsed.params[72].def == 0 &&
               parsed.params[73].name == "Aux env amount B",
           "the Aux envelope is 60 to 74, off: its times and levels, its slopes, then destination A, its amount, B, its amount");
+    bool loops = parsed.params.size() == 83;
+    for (std::size_t first : {std::size_t{74}, std::size_t{77}, std::size_t{80}}) {
+        loops = loops && parsed.params[first].items == std::vector<std::string>{"None", "Loop", "Beat", "Sync", "Trigger"} &&
+                parsed.params[first].def == 0 && parsed.params[first + 1].def == 100 &&
+                parsed.params[first + 2].items ==
+                    std::vector<std::string>{"1/16", "1/8", "1/4", "1/2", "1/1", "2/1", "4/1"} &&
+                parsed.params[first + 2].def == 2;
+    }
+    check(loops && parsed.params[74].name == "Pitch env loop" && parsed.params[78].name == "Filter env loop time" &&
+              parsed.params[82].name == "Aux env repeat",
+          "each envelope's Loop mode (None), loop time (100 ms) and Repeat (1/4): the pitch envelope's 75 to 77, "
+          "the filter envelope's 78 to 80, the Aux envelope's 81 to 83");
     bool same = true;
     for (std::size_t i = 0; i < parsed.params.size(); ++i) {
         const auto &decl = parsed.params[i];
@@ -1280,6 +1427,7 @@ int main(int argc, char **argv) {
     slotPitch();
     slotEnvelopes();
     slotAuxEnvelope();
+    slotEnvelopeLoops();
     slotRoundRobin();
     midiControllers();
     declarations();

@@ -96,10 +96,23 @@ class OneShot final : public DeviceInstance {
     /// Live's A, D and R Slope) bends it: 0 is the straight line, bit for bit;
     /// above 0 it moves fast first and slow at its end, below 0 the other way
     /// (kSlopeCurve says how far).
+    /// SC-483, Live's envelope Loop modes, as Live's manual describes them.
+    /// None: as above. Loop: at the end of the decay, while the note is held,
+    /// back to `initial` over `loopTime` ms (a straight segment), then the
+    /// attack again. Beat: while held, the attack starts again every `repeat`
+    /// quarter notes from the note-on. Sync: as Beat, but its first repeat
+    /// falls on the song's nearest sixteenth note, so every repeat is in time
+    /// with the song (Beat while the song is stopped). Trigger: note-off is
+    /// ignored, the release follows the decay. A Beat or Sync repeat starts
+    /// the envelope again from `initial`, as a note-on does (Live's manual does
+    /// not say; a reading owed).
+    enum class EnvelopeLoop { None, Loop, Beat, Sync, Trigger, Count };
     struct Envelope {
         bool on = false;
         double amount = 0, attack = 0, decay = 600, sustain = 0, release = 50, initial = 0, peak = 1, end = 0;
         double attackSlope = 0, decaySlope = 0, releaseSlope = 0;
+        EnvelopeLoop loop = EnvelopeLoop::None;
+        double loopTime = 100, repeat = 1;  ///< ms (Loop); quarter notes (Beat, Sync)
         [[nodiscard]] bool heard() const noexcept { return on && amount != 0; }
     };
     /// SC-483: a segment at slope s goes (1 - exp(-k s t)) / (1 - exp(-k s))
@@ -229,14 +242,22 @@ class OneShot final : public DeviceInstance {
         double run(double x, double g, double r, double d, int type) noexcept;
     };
     /// SC-483: where a voice's Envelope is: its stage (0 attack, 1 decay,
-    /// 2 sustain, 3 release, 4 at its end), how far through it, and the level
-    /// the stage started from.
+    /// 2 sustain, 3 release, 4 at its end, 5 Loop's way back to the initial
+    /// level), how far through it, and the level the stage started from.
+    /// `countdown`: frames to the next repeat in Beat and Sync (at 0 the first
+    /// sample takes Beat's, `repeat` from the note-on).
     struct EnvelopeState {
         int stage = 0;
-        double phase = 0, from = 0, level = 0;
+        double phase = 0, from = 0, level = 0, countdown = 0;
         /// This sample's level, then a step on; `released` starts the release.
-        double advance(const Envelope &, bool released, double rate) noexcept;
+        double advance(const Envelope &, bool released, double rate, double framesPerQuarter) noexcept;
     };
+    /// Audio thread: an envelope's state at a note-on `frame` of this block.
+    void startEnvelope(EnvelopeState &, const Envelope &, int frame) const noexcept;
+    /// Audio thread, this block's (processSample sets them): frames a quarter
+    /// note lasts, and, while the song plays, how far into its quarter note
+    /// the block starts (below 0 stopped).
+    double framesPerQuarter_ = 24000, blockQuarter_ = -1;
     struct Voice {
         bool active = false, held = false, sustained = false;
         std::uint64_t id = 0, age = 0;

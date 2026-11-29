@@ -324,29 +324,63 @@ double OneShot::sloped(double t, double slope) noexcept {
     const double k = kSlopeCurve * slope;
     return std::expm1(-k * t) / std::expm1(-k);
 }
-double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double rate) noexcept {
-    if (released && stage < 3) {
+double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double rate,
+                                       double framesPerQuarter) noexcept {
+    // SC-483, Live's Loop modes (EnvelopeLoop). With None every line below
+    // is the envelope as it was before them.
+    const bool trigger = e.loop == EnvelopeLoop::Trigger;
+    const bool held = stage < 3 || stage == 5;
+    if (released && !trigger && held) {
         stage = 3;
         from = level;
         phase = 0;
+    } else if (held && (e.loop == EnvelopeLoop::Beat || e.loop == EnvelopeLoop::Sync)) {
+        if (countdown <= 0) {
+            // A repeat starts the envelope again, as a note-on does.
+            stage = 0;
+            from = level = e.initial;
+            phase = 0;
+            countdown += std::max(1., e.repeat * framesPerQuarter);
+        }
+        countdown -= 1;
     }
     if (stage == 2) {
-        return level = e.sustain;
+        if (!trigger && e.loop != EnvelopeLoop::Loop) {
+            return level = e.sustain;
+        }
+        // Trigger: on to the release; Loop: back to the initial level.
+        stage = trigger ? 3 : 5;
+        from = level = e.sustain;
+        phase = 0;
     }
     if (stage == 4) {
         return level = e.end;
     }
-    const double target = stage == 0 ? e.peak : stage == 1 ? e.sustain : e.end;
-    const double ms = stage == 0 ? e.attack : stage == 1 ? e.decay : e.release;
-    const double slope = stage == 0 ? e.attackSlope : stage == 1 ? e.decaySlope : e.releaseSlope;
+    const double target = stage == 0 ? e.peak : stage == 1 ? e.sustain : stage == 5 ? e.initial : e.end;
+    const double ms = stage == 0 ? e.attack : stage == 1 ? e.decay : stage == 5 ? e.loopTime : e.release;
+    const double slope = stage == 0 ? e.attackSlope : stage == 1 ? e.decaySlope : stage == 5 ? 0. : e.releaseSlope;
     level = from + (target - from) * sloped(phase, slope);
     phase += 1 / std::max(1., rate * ms * .001);
     if (phase >= 1) {
         from = target;
         phase = 0;
-        stage = stage == 0 ? 1 : stage == 1 ? 2 : 4;
+        stage = stage == 0 ? 1 : stage == 1 ? 2 : stage == 5 ? 0 : 4;
     }
     return level;
+}
+void OneShot::startEnvelope(EnvelopeState &state, const Envelope &e, int frame) const noexcept {
+    state = {};
+    state.level = state.from = e.initial;
+    if (e.loop != EnvelopeLoop::Sync || blockQuarter_ < 0) {
+        return;  // Beat's countdown starts at the first sample
+    }
+    // Sync: the first repeat on the sixteenth note nearest to `repeat` after
+    // the note-on, in song time; the ones after it every `repeat` from there.
+    // The transport is the block's start (every segment's), and an event's
+    // frame counts from the block's start too (NodeIo).
+    const double at = blockQuarter_ + static_cast<double>(frame) / framesPerQuarter_;
+    const double into = std::fmod(at, .25);
+    state.countdown = (std::round((into + e.repeat) / .25) * .25 - into) * framesPerQuarter_;
 }
 double OneShot::cubic(const Sample &s, std::size_t a, std::size_t ch, double t) noexcept {
     // Catmull-Rom through the frames a - 1 .. a + 2, the edges repeated: it
@@ -529,9 +563,9 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     }
     v.position = v.begin;
     // SC-483: the envelopes start from their initial levels.
-    v.pitchEnvelope.level = v.pitchEnvelope.from = travel_.pitch.initial;
-    v.filterEnvelope.level = v.filterEnvelope.from = travel_.filter.initial;
-    v.auxEnvelope.level = v.auxEnvelope.from = travel_.aux.initial;
+    startEnvelope(v.pitchEnvelope, travel_.pitch, e.frame);
+    startEnvelope(v.filterEnvelope, travel_.filter, e.frame);
+    startEnvelope(v.auxEnvelope, travel_.aux, e.frame);
 }
 void OneShot::rememberMidiControl(MidiChannels &channels, const engine::Event &e) noexcept {
     if (e.channel >= channels.size() || !std::isfinite(e.value))
@@ -608,6 +642,11 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         sampleSeq_ = generation;
         borrowed_ = borrowed;
     }
+    // SC-483: the song's time for the envelopes' Beat and Sync modes.
+    framesPerQuarter_ = rate_ * 60. / std::max(1., io.transport ? io.transport->bpm : 120.);
+    blockQuarter_ = io.transport && io.transport->playing
+                        ? static_cast<double>(io.transport->ticksInQuarter) / 5765760.  // ADI_PPQ, SPEC 4.2
+                        : -1.;
     std::array<double, Count> p{};
     for (int i = 0; i < Count; ++i)
         p[static_cast<std::size_t>(i)] =
@@ -792,17 +831,17 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     const bool released = v.stage == 3;
                     const double pitchEnvelope =
                         travel.pitch.heard()
-                            ? travel.pitch.amount * v.pitchEnvelope.advance(travel.pitch, released, rate_)
+                            ? travel.pitch.amount * v.pitchEnvelope.advance(travel.pitch, released, rate_, framesPerQuarter_)
                             : 0.;
                     const double filterEnvelope =
                         travel.filter.heard()
-                            ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_)
+                            ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_, framesPerQuarter_)
                             : 0.;
                     // SC-483: the Aux envelope's two destinations (nothing
                     // moves while it is unheard: + 0 and * 1 are exact).
                     double auxPitch = 0, auxOctaves = 0, auxGain = 1, auxPan = 0;
                     if (travel.aux.heard()) {
-                        const double auxLevel = v.auxEnvelope.advance(travel.aux, released, rate_);
+                        const double auxLevel = v.auxEnvelope.advance(travel.aux, released, rate_, framesPerQuarter_);
                         for (std::size_t route = 0; route < 2; ++route) {
                             const double by = travel.auxBy[route];
                             switch (static_cast<AuxTo>(travel.auxTo[route])) {

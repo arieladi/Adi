@@ -260,6 +260,15 @@ void Sampler::initialise() {
     };
     route("a", "A");
     route("b", "B");
+    // SC-483: Live's Loop modes of the three envelopes (75 to 83), None.
+    const auto looping = [&](const std::string &id, const std::string &name) {
+        menu((id + "_loop").c_str(), (name + " loop").c_str(), static_cast<int>(OneShot::EnvelopeLoop::Count), 0);
+        dial((id + "_loop_time").c_str(), (name + " loop time").c_str(), "ms", 1, 20000, 0, 100);
+        menu((id + "_repeat").c_str(), (name + " repeat").c_str(), static_cast<int>(kRepeatQuarters.size()), 2);
+    };
+    looping("pitch_env", "Pitch env");
+    looping("filter_env", "Filter env");
+    looping("aux_env", "Aux env");
     for (std::size_t i = 0; i < params_.size(); ++i)
         values_[i].store(params_[i].defaultValue.normalized);
 }
@@ -678,6 +687,13 @@ OneShot::Envelope Sampler::envelopeAt(const Values &initial, const EnvelopeParam
     e.attackSlope = realAt(initial, where.slopes) / 100;
     e.decaySlope = realAt(initial, where.slopes + 1) / 100;
     e.releaseSlope = realAt(initial, where.slopes + 2) / 100;
+    // SC-483: the Loop mode, its time and the Beat and Sync modes' Repeat.
+    e.loop = static_cast<OneShot::EnvelopeLoop>(
+        std::clamp(static_cast<int>(std::lround(realAt(initial, where.loop))), 0,
+                   static_cast<int>(OneShot::EnvelopeLoop::Count) - 1));
+    e.loopTime = realAt(initial, where.loop + 1);
+    e.repeat = kRepeatQuarters[static_cast<std::size_t>(std::clamp(
+        static_cast<int>(std::lround(realAt(initial, where.loop + 2))), 0, static_cast<int>(kRepeatQuarters.size()) - 1))];
     return e;
 }
 void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z,

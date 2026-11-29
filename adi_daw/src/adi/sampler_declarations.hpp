@@ -10,7 +10,7 @@ namespace adi::device {
 // is the matching line of pd/devices/OneShot.pd (test_sampler checks they
 // agree). Ids are fixed: a new parameter takes the next id, and its default is
 // the sound the Sampler had without it, because a project saved before it
-// existed opens with that default (SC-483: 25 to 74).
+// existed opens with that default (SC-483: 25 to 83).
 // Slot N is a zone over every key and velocity until its zone table says otherwise.
 inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0 600 900 12;
 #X obj 20 20 adi.param \$0 1 -36 36 -12 dB lin Volume;
@@ -87,6 +87,15 @@ inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0
 #X obj 20 1440 adi.param \$0 72 -100 100 0 % lin Aux_env_amount_A;
 #X obj 20 1460 adi.param \$0 73 0 4 0 - menu Aux_env_destination_B Off Pitch Cutoff Volume Pan;
 #X obj 20 1480 adi.param \$0 74 -100 100 0 % lin Aux_env_amount_B;
+#X obj 20 1500 adi.param \$0 75 0 4 0 - menu Pitch_env_loop None Loop Beat Sync Trigger;
+#X obj 20 1520 adi.param \$0 76 1 20000 100 ms lin Pitch_env_loop_time;
+#X obj 20 1540 adi.param \$0 77 0 6 2 - menu Pitch_env_repeat 1/16 1/8 1/4 1/2 1/1 2/1 4/1;
+#X obj 20 1560 adi.param \$0 78 0 4 0 - menu Filter_env_loop None Loop Beat Sync Trigger;
+#X obj 20 1580 adi.param \$0 79 1 20000 100 ms lin Filter_env_loop_time;
+#X obj 20 1600 adi.param \$0 80 0 6 2 - menu Filter_env_repeat 1/16 1/8 1/4 1/2 1/1 2/1 4/1;
+#X obj 20 1620 adi.param \$0 81 0 4 0 - menu Aux_env_loop None Loop Beat Sync Trigger;
+#X obj 20 1640 adi.param \$0 82 1 20000 100 ms lin Aux_env_loop_time;
+#X obj 20 1660 adi.param \$0 83 0 6 2 - menu Aux_env_repeat 1/16 1/8 1/4 1/2 1/1 2/1 4/1;
 #X obj 300 20 adi.sample \$0 1 Sample_1;
 #X obj 300 40 adi.sample \$0 2 Sample_2;
 #X obj 300 60 adi.sample \$0 3 Sample_3;

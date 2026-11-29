@@ -151,16 +151,27 @@ class Sampler final : public DeviceInstance {
     /// three slopes (68 to 70), then destination A and its amount (71, 72)
     /// and destination B and its amount (73, 74). Off by default.
     static constexpr std::size_t kAuxOn = 59, kAuxTimes = 60, kAuxSlopes = 67, kAuxRoutes = 70;
+    /// SC-483, Live's envelope Loop modes (OneShot::EnvelopeLoop): three
+    /// parameters each, the mode (None by default, the envelope as before), the
+    /// Loop mode's time back to the initial level (ms) and the Beat and Sync
+    /// modes' Repeat (an item of kRepeatQuarters): the pitch envelope's 75 to 77,
+    /// the filter envelope's 78 to 80, the Aux envelope's 81 to 83.
+    static constexpr std::size_t kPitchLoop = 74, kFilterLoop = 77, kAuxLoop = 80;
+    /// The Repeat items, in quarter notes: 1/16, 1/8, 1/4, 1/2, a whole note,
+    /// two and four. ADI's list; Live's is a reading owed.
+    static constexpr std::array<double, 7> kRepeatQuarters{.25, .5, 1, 2, 4, 8, 16};
     /// Where one envelope's parameters are: its switch, its amount (none for
     /// the Aux envelope, whose amounts are its destinations'), the first of its
-    /// seven times and levels, the first of its three slopes.
+    /// seven times and levels, the first of its three slopes, the first of its
+    /// three loop parameters.
     static constexpr std::size_t kNoParam = std::numeric_limits<std::size_t>::max();
     struct EnvelopeParams {
-        std::size_t on, amount, times, slopes;
+        std::size_t on, amount, times, slopes, loop;
     };
-    static constexpr EnvelopeParams kPitchEnvelope{33, 34, 35, kPitchSlopes},
-        kFilterEnvelope{42, 43, 44, kFilterSlopes}, kAuxEnvelope{kAuxOn, kNoParam, kAuxTimes, kAuxSlopes};
-    /// Room for every parameter the Sampler has (74) and will have; a block's
+    static constexpr EnvelopeParams kPitchEnvelope{33, 34, 35, kPitchSlopes, kPitchLoop},
+        kFilterEnvelope{42, 43, 44, kFilterSlopes, kFilterLoop},
+        kAuxEnvelope{kAuxOn, kNoParam, kAuxTimes, kAuxSlopes, kAuxLoop};
+    /// Room for every parameter the Sampler has (83) and will have; a block's
     /// values are an array of this size, on the stack.
     static constexpr std::size_t kParamCapacity = 128;
     using Values = std::array<double, kParamCapacity>;
