@@ -93,8 +93,9 @@ public:
     }
 
     template<class Add>
-    void sourceRanges(std::int64_t first, std::int64_t last, Add&& add) const noexcept {
-        placedSourceRanges(arrangement_,first,last,add,usesExactArrangementSamples());
+    void sourceRanges(std::int64_t first, std::int64_t last, Add&& add,
+                      std::int64_t residentSourceFrames = 0) const noexcept {
+        placedSourceRanges(arrangement_,first,last,add,usesExactArrangementSamples(),residentSourceFrames);
     }
 
     template<class Add>
@@ -116,7 +117,7 @@ private:
 
     template<class Add>
     void placedSourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add& add,
-                            bool exactClock) const noexcept {
+                            bool exactClock, std::int64_t residentSourceFrames = 0) const noexcept {
         const auto* player = get();
         if (!placement) return;
         first = std::max(first, placement.firstFrame);
@@ -136,12 +137,30 @@ private:
             return;
         }
 
-        // Every full lap traverses the same source interval. The middle
-        // lookup is bounded even if the requested block wraps many times.
+        const auto middleLaps = lastLap-firstLap-1;
+        const auto phaseRate = exactClock ? arrangementFramesPerTick_ : framesPerTick_;
+        const auto mode = player->mode();
+        const bool variableNativeLap = middleLaps > 1 && residentSourceFrames > 0 && phaseRate == 0 &&
+            reverseEndTick_ == 0 && (mode == audio::WarpMode::Beats || mode == audio::WarpMode::Texture);
+        constexpr int maxMiddleLaps = 6;
+        if (variableNativeLap && (middleLaps > maxMiddleLaps || lastLap >= 0x1p53)) {
+            // The whole source aperture fits the existing page allowance.
+            // Reserving it takes bounded work even for sub-sample laps.
+            add(audio::WarpSourceRange{0,residentSourceFrames});
+            return;
+        }
+
         range(first,lapBoundary(placement,firstLap+1,exactClock)-1,firstLap);
         range(lapBoundary(placement,lastLap,exactClock),last,lastLap);
-        if (lastLap > firstLap+1)
-            range(lapBoundary(placement,firstLap+1,exactClock),lapBoundary(placement,firstLap+2,exactClock)-1,firstLap+1);
+        // Under a variable clock each lap can visit different raw frames.
+        // Integrate only the distinct, bounded set of selected physical laps.
+        if (lastLap > firstLap+1) {
+            const auto visits = variableNativeLap ? static_cast<int>(middleLaps) : 1;
+            for (int i=1; i<=visits; ++i) {
+                const auto lap = firstLap+i;
+                range(lapBoundary(placement,lap,exactClock),lapBoundary(placement,lap+1,exactClock)-1,lap);
+            }
+        }
     }
 
     struct ClockView {
