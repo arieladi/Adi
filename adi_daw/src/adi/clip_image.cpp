@@ -43,6 +43,18 @@ void ownedRows(SQLite::Database& db,std::int64_t id,Payload& image) {
     }
     if(!lanes.empty())image["owned_lanes"]={{"automation_lanes",lanes},{"automation_data",data},{"automation_segment_ranges",ranges}};
 }
+// A MIDI mapping that targets the clip (target_kind 'clip') names it through a
+// polymorphic target too. A deleted clip takes it, as a deleted track takes
+// the mappings of its own clips (track_image.cpp). Carried only when there
+// are some, under its own key, so every other image stays as it was.
+void mappedRows(SQLite::Database& db,std::int64_t id,Payload& image) {
+    if(!tablePresent(db,"controller_maps"))return;
+    Payload maps=Payload::array();
+    SQLite::Statement mapped(db,"SELECT id FROM controller_maps WHERE target_kind='clip' AND target_id=? ORDER BY id");
+    mapped.bind(1,id);
+    while(mapped.executeStep())maps.push_back(*detail::captureRow(db,"controller_maps","id",mapped.getColumn(0).getInt64()));
+    if(!maps.empty())image["controller_maps"]=std::move(maps);
+}
 }
 std::span<const ChildTable> childTables(){return children;}
 bool tablePresent(const SQLite::Database& db,const std::string& table) {
@@ -71,6 +83,15 @@ void createImage(edit::RowEdits& plan,const Payload& image) {
                 if(plan.current(table,key))throw std::runtime_error("the clip's own lane id is occupied");
                 plan.set(table,key,row);
             }
+    if(image.contains("controller_maps"))
+        for(const auto& row:image.at("controller_maps")) {
+            if(!row.at("target_kind").is_string() || row.at("target_kind").get_ref<const std::string&>()!="clip" ||
+               detail::signedInteger(row.at("target_id"))!=id)
+                throw std::runtime_error("a captured mapping targets a different clip");
+            const auto key=detail::signedInteger(row.at("id"));
+            if(plan.current("controller_maps",key))throw std::runtime_error("the clip's mapping id is occupied");
+            plan.set("controller_maps",key,row);
+        }
     if(image.contains("alias_links"))
         for(const auto& link:image.at("alias_links")) {
             auto alias=plan.current("clips",detail::signedInteger(link));
@@ -91,6 +112,9 @@ void deleteImage(edit::RowEdits& plan,const Payload& image) {
         for(const auto* table:ownedTables)
             for(const auto& row:image.at("owned_lanes").at(table))
                 plan.set(table,detail::signedInteger(row.at("id")),std::nullopt);
+    if(image.contains("controller_maps"))
+        for(const auto& row:image.at("controller_maps"))
+            plan.set("controller_maps",detail::signedInteger(row.at("id")),std::nullopt);
     if(image.contains("alias_links"))
         for(const auto& link:image.at("alias_links")) {
             const auto key=detail::signedInteger(link);if(key==id)continue;
@@ -122,6 +146,7 @@ Payload captureImage(OpContext& context,std::int64_t id) {
     SQLite::Statement aliases(context.db,"SELECT id FROM clips WHERE alias_of=? ORDER BY id");aliases.bind(1,id);
     while(aliases.executeStep())result["alias_links"].push_back(aliases.getColumn(0).getInt64());
     ownedRows(context.db,id,result);
+    mappedRows(context.db,id,result);
     return result;
 }
 Payload captureDeleted(OpContext& context,std::int64_t id) {
@@ -179,6 +204,7 @@ Payload cloneImage(const Payload& source,std::int64_t id,CopyIds& ids,ClonePurpo
     auto result=source;result["id"]=id;result["row"]["id"]=id;result["alias_links"]=Payload::array();
     if(purpose==ClonePurpose::Independent)detachPitchExtraction(result);
     result.erase("owned_lanes"); // the lanes stay with the clip that owns them
+    result.erase("controller_maps"); // and so do the mappings that target it
     std::map<std::int64_t,std::int64_t> automationIds;
     for(const auto& child:children) {
         if(!result.at("children").contains(child.table))continue;

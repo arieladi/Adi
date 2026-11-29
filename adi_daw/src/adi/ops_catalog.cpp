@@ -593,12 +593,15 @@ bool clipDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         auto image=clip_edit::captureDeleted(c,detail::signedInteger(p.at("id")));
         // Redo deletes what its recorded Undo puts back. A clip.delete logged
-        // before a clip's own lanes were captured has an inverse without
-        // them; its Redo leaves them, or the next Undo could not restore them.
-        if(c.replay && !c.replay->asInverse && c.replay->hasInverse && image.contains("owned_lanes")) {
+        // before a clip's own lanes (or the mappings that target it) were
+        // captured has an inverse without them; its Redo leaves them, or the
+        // next Undo could not restore them.
+        if(c.replay && !c.replay->asInverse && c.replay->hasInverse &&
+           (image.contains("owned_lanes") || image.contains("controller_maps"))) {
             std::string decodeError;const auto recorded=decodeFromLog(c.replay->inverse,decodeError);
             if(!recorded)throw std::runtime_error("cannot decode the recorded clip deletion: "+decodeError);
-            if(!recorded->contains("owned_lanes"))image.erase("owned_lanes");
+            for(const char* key:{"owned_lanes","controller_maps"})
+                if(!recorded->contains(key))image.erase(key);
         }
         if (const auto slot = image.find("session_slot"); slot != image.end()) {
             if (image.contains("session_launch"))
