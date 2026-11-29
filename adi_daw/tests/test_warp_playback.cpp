@@ -162,17 +162,14 @@ constexpr std::uint32_t reverseSourceStart = 263, reverseSourceFrames = 32768;
 constexpr std::int64_t reverseOutputFrames = 40960, reverseOrigin = 1379, reversePageFrames = 8192;
 constexpr std::int32_t reverseBlockFrames = 257;
 
-constexpr std::int64_t reverseTick(std::int64_t sample) {
-    return (sample*q+12000)/24000;
-}
-
 struct SavedReverseAudition {
     test::TempDirectory files{"warp_playback","saved_reverse"};
     std::unique_ptr<Store> store;
     const std::int64_t begin, end;
+    const std::uint32_t rate;
     SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength, int channelMode = 0,
-                         bool changedDiscarded = false)
-        : begin(reverseOrigin+offset), end(begin+duration) {
+                         bool changedDiscarded = false, std::uint32_t sampleRate = 48000)
+        : begin(reverseOrigin+offset), end(begin+duration), rate(sampleRate) {
         const auto rendered = static_cast<std::int64_t>(sourceLength/4u*5u);
         const auto wav = files.path()/"source.wav";
         std::vector<float> stereo(static_cast<std::size_t>(reverseSourceStart+sourceLength)*2,.8125f);
@@ -188,7 +185,7 @@ struct SavedReverseAudition {
             }
         }
         {
-            audio::WavWriter writer(wav,48000,2,audio::WavFormat::Float32);
+            audio::WavWriter writer(wav,rate,2,audio::WavFormat::Float32);
             writer.write(stereo.data(),reverseSourceStart+sourceLength);
             writer.close();
         }
@@ -201,21 +198,24 @@ struct SavedReverseAudition {
         if (!store) throw std::runtime_error(toString(error));
         {
             auto& db = store->db();
-            db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Reverse excerpt',48000);"
-                    "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Reverse'),(9,'master','Main');"
+            SQLite::Statement projectRow(db,"INSERT INTO project(id,name,sample_rate) VALUES(1,'Reverse excerpt',?)");
+            projectRow.bind(1,rate);
+            projectRow.exec();
+            db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Reverse'),(9,'master','Main');"
                     "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
             SQLite::Statement mediaRow(db,"INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames)"
-                                         " VALUES(1,?,'source.wav','wav',48000,2,?)");
+                                         " VALUES(1,?,'source.wav','wav',?,2,?)");
             mediaRow.bind(1,identity.hex);
-            mediaRow.bind(2,reverseSourceStart+sourceLength);
+            mediaRow.bind(2,rate);
+            mediaRow.bind(3,reverseSourceStart+sourceLength);
             mediaRow.exec();
             SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks)"
                                      " VALUES(7,1,'audio',?,?)");
-            clip.bind(1,reverseTick(reverseOrigin));
-            clip.bind(2,reverseTick(rendered));
+            clip.bind(1,tick(reverseOrigin));
+            clip.bind(2,tick(rendered));
             clip.exec();
             const auto markers = audio::writeWarpMap(
-                std::array{WarpMarker{0,0},WarpMarker{sourceLength,reverseTick(rendered)}},sourceLength);
+                std::array{WarpMarker{0,0},WarpMarker{sourceLength,tick(rendered)}},sourceLength);
             if (!markers) throw std::runtime_error("write the endpoint-only reverse map");
             SQLite::Statement audioRow(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
                                          "warp_enabled,warp_mode,warp_markers,reverse,channel_mode) "
@@ -227,18 +227,18 @@ struct SavedReverseAudition {
             audioRow.exec();
         }
         const std::array<std::int64_t,1> tracks{1};
-        const auto scope = edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,reverseTick(3*48000)});
+        const auto scope = edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,tick(3*rate)});
         edit_plan::Options options;
         options.policy.automationFollowsClips = false;
         if (offset+duration != rendered) {
             const auto resize = edit_plan::prepareResizeEnd(*store,scope,
-                {7,{0,reverseTick(reverseOrigin)+reverseTick(offset+duration)}},options);
+                {7,{0,tick(reverseOrigin)+tick(offset+duration)}},options);
             if (!resize.ok) throw std::runtime_error(resize.error);
             const auto committed = clip_edit::commitPrepared(*store,resize);
             if (!committed.ok) throw std::runtime_error(committed.error);
         }
         if (offset > 0) {
-            const auto trim = edit_plan::prepareTrim(*store,scope,{7,{0,reverseTick(reverseOrigin)+reverseTick(offset)}},options);
+            const auto trim = edit_plan::prepareTrim(*store,scope,{7,{0,tick(reverseOrigin)+tick(offset)}},options);
             if (!trim.ok) throw std::runtime_error(trim.error);
             const auto committed = clip_edit::commitPrepared(*store,trim);
             if (!committed.ok) throw std::runtime_error(committed.error);
@@ -251,14 +251,21 @@ struct SavedReverseAudition {
         check(store->db().execAndGet("SELECT channel_mode FROM audio_clips WHERE clip_id=7").getInt()==channelMode,
               "Save As reopens the exact saved reverse channel mode");
         SQLite::Statement row(store->db(),"SELECT pos_ticks,length_ticks,content_offset_ticks FROM clips WHERE id=7");
-        check(row.executeStep() && row.getColumn(0).getInt64()==reverseTick(reverseOrigin)+reverseTick(offset) &&
-                  row.getColumn(1).getInt64()==reverseTick(offset+duration)-reverseTick(offset) &&
-                  row.getColumn(2).getInt64()==reverseTick(offset),
+        check(row.executeStep() && row.getColumn(0).getInt64()==tick(reverseOrigin)+tick(offset) &&
+                  row.getColumn(1).getInt64()==tick(offset+duration)-tick(offset) &&
+                  row.getColumn(2).getInt64()==tick(offset),
               "reopened Resize End and Trim retain the exact authored reverse aperture");
     }
 
+    std::int64_t tick(std::int64_t sample) const {
+        const auto framesPerQuarter = rate/2;
+        return (sample*q+framesPerQuarter/2)/framesPerQuarter;
+    }
+
+    std::int64_t pageFrames() const { return (reversePageFrames*rate+47999)/48000; }
+
     void load(Session& session, std::int64_t seek, bool prepared = false) {
-        SessionSpec spec{2,48000,reverseBlockFrames};
+        SessionSpec spec{2,static_cast<double>(rate),reverseBlockFrames};
         spec.synchronousClipReads = prepared;
         session.graph().setFadeFrames(0);
         if (!session.load(*store,{},spec)) throw std::runtime_error(session.error());
@@ -347,14 +354,18 @@ void savedReverseAffineAudition() {
         std::int64_t offset, duration;
         bool bounded;
         std::uint32_t sourceLength = reverseSourceFrames;
+        std::uint32_t rate = 48000;
     };
     const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
     for (const auto& c : {Case{40897,63,true},Case{38912,192,true},Case{40585,257,true},
                         Case{39900,512,true},Case{38912,2048,true},Case{38911,192,false},
-                        Case{39201,2049,false,33000},Case{0,reverseOutputFrames,false}}) {
-        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength);
+                        Case{39201,2049,false,33000},Case{0,reverseOutputFrames,false},
+                        Case{40585,257,true,32768,44100},Case{38912,2048,true,32768,44100},
+                        Case{35951,2049,false,30400,44100}}) {
+        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate);
+        const auto pageFrames = fixture.pageFrames();
         const auto first = fixture.begin-8;
-        const bool fullCrop = c.duration<reversePageFrames;
+        const bool fullCrop = c.duration<pageFrames;
         const auto count = fullCrop ? static_cast<std::int32_t>(c.duration)+24 : 224;
         const auto firstBlock = std::min(count,reverseBlockFrames);
         Session reference;
@@ -385,12 +396,12 @@ void savedReverseAffineAudition() {
         waitForReversePageWorker([&] { return pages.waitingPage.load(std::memory_order_acquire)>=0; });
         check(coldRefused && !reverseSourcesReady(playback,first,firstBlock) && !playback.transport().playing() &&
                   playback.transport().position()==first && pages.pages.load()==0 &&
-                  pages.waitingPage.load()==c.offset/reversePageFrames,
+                  pages.waitingPage.load()==c.offset/pageFrames,
               "the cold reverse audition stays parked while its actual page worker is held before claiming");
         pages.release();
-        const auto lastPage = (c.offset+c.duration-1)/reversePageFrames;
-        if (fullCrop && lastPage!=c.offset/reversePageFrames) {
-            const auto seam = reverseOrigin+lastPage*reversePageFrames;
+        const auto lastPage = (c.offset+c.duration-1)/pageFrames;
+        if (fullCrop && lastPage!=c.offset/pageFrames) {
+            const auto seam = reverseOrigin+lastPage*pageFrames;
             waitForReverseSources(playback,seam-1,2);
         }
         waitForReverseSources(playback,first,firstBlock);
@@ -402,7 +413,7 @@ void savedReverseAffineAudition() {
               "the reverse audition renders without a source fault, missing sample or graph delay");
         check(playback.clips()->problems().empty()==c.bounded,
               "the bounded route admits only the saved apertures within the certified prefix");
-        const auto page = std::uint64_t{1}<<(c.offset/reversePageFrames);
+        const auto page = std::uint64_t{1}<<(c.offset/pageFrames);
         const auto claimedPages = pages.pages.load();
         check((claimedPages&page)!=0,"the reopened trim requests its real first page");
         if (!c.bounded) continue;
@@ -448,9 +459,12 @@ std::vector<ReverseStereo> renderReverseMailbox(Session& session, ui::TransportM
 }
 
 void savedReverseAffineSeam() {
-    struct Case { std::int64_t offset, count; std::uint32_t sourceFrames; int channelMode; };
-    constexpr auto boundary = reversePageFrames*5;
-    constexpr auto seam = reverseOrigin+boundary;
+    struct Case {
+        std::int64_t offset, count;
+        std::uint32_t sourceFrames;
+        int channelMode;
+        std::uint32_t rate = 48000;
+    };
     constexpr auto firstPage = std::uint64_t{1}<<4;
     constexpr auto secondPage = std::uint64_t{1}<<5;
     constexpr auto pair = firstPage|secondPage;
@@ -460,8 +474,11 @@ void savedReverseAffineSeam() {
     };
     for (const auto& c : {Case{40832,256,33584,0},Case{40832,257,33584,0},Case{40704,512,33584,0},
                           Case{39202,2048,33000,0},Case{40950,50,32800,0},
-                          Case{40920,80,33584,1},Case{40920,80,33584,2}}) {
-        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode);
+                          Case{40920,80,33584,1},Case{40920,80,33584,2},
+                          Case{37507,257,30400,0,44100},Case{37235,512,30400,0,44100},
+                          Case{35952,2048,30400,0,44100}}) {
+        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate);
+        const auto seam = reverseOrigin+fixture.pageFrames()*5;
         Session reference;
         fixture.load(reference,fixture.begin,true);
         reference.transport().play();
