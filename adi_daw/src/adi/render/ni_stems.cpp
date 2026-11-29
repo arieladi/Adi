@@ -121,7 +121,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         validateNiStems(job);
         if (background) detail::checkBackgroundOutput(job);
         tick(control);
-        if (!audio::aacCodecAvailable())
+        if (!audio::aacEncoderAvailable())
             throw std::runtime_error("NI Stems AAC codec is unavailable or cannot verify sample alignment on this system");
         std::unique_ptr<Store> source;
         std::optional<SQLite::Transaction> revision;
