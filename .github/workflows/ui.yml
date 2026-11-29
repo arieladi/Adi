@@ -13,7 +13,7 @@ jobs:
       run:
         shell: bash
     env:
-      BENCHMARK_SHA: 847c309f8060816443227aa4f71845c26e6c41a1
+      BENCHMARK_SHA: f0b9940f31dcb6d97289a5625bee1f4eb235d003
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,7 +47,7 @@ jobs:
           grep -F 'ADI_WERROR:BOOL=ON' "$build/CMakeCache.txt"
           grep -F 'ADI_WITH_JUCE:BOOL=OFF' "$build/CMakeCache.txt"
           grep -m 1 -F '/WX' "$build/build.ninja"
-          cmake --build "$build" --parallel 2 2>&1 | tee "$RUNNER_TEMP/adi-build.log"
+          cmake --build "$build" --parallel 2 -- -k 0 2>&1 | tee "$RUNNER_TEMP/adi-build.log"
       - name: Run the exact ADI export smoke and calibration
         run: |
           set -euo pipefail
@@ -62,6 +62,21 @@ jobs:
             "$kit/smoke/ramp.adi" re-pitch ramp bass --block 512 --quarters 1 \
             --expected-frames 33399 --host-version "$BENCHMARK_SHA" --smoke \
             | tee "$RUNNER_TEMP/adi-callback-smoke.csv"
+          "$ADI_BENCH_BUILD/adi_warp_compare_render.exe" \
+            "$kit/sources/drums.wav" "$kit/smoke/測定.adi" "$kit/smoke/pro.wav" \
+            complexPro 120 120 384000
+          "$ADI_BENCH_BUILD/adi_warp_callback_receipt.exe" \
+            "$kit/smoke/測定.adi" complex-pro unity drums --block 512 --quarters 1 \
+            --expected-frames 24000 --host-version "$BENCHMARK_SHA" \
+            --wait-for-warp --prime-start-pages | tee "$RUNNER_TEMP/adi-primed-pro.csv"
+          python - "$RUNNER_TEMP/adi-primed-pro.csv" <<'PYTHON'
+          import csv, sys
+          with open(sys.argv[1], newline="") as stream:
+              row = next(csv.DictReader(stream))
+          assert row["audible_pcm"] == "true"
+          assert row["graph_pdc_frames"] == row["first_nonzero_frame"] == "2048"
+          assert row["read_errors"] == "0"
+          PYTHON
           for validator in schema ops parity pd ci; do
             python "adi_daw/tools/validate_$validator.py"
           done | tee "$RUNNER_TEMP/adi-validators.log"
@@ -81,4 +96,5 @@ jobs:
             ${{ runner.temp }}/adi-ctest.log
             ${{ runner.temp }}/adi-smoke.log
             ${{ runner.temp }}/adi-callback-smoke.csv
+            ${{ runner.temp }}/adi-primed-pro.csv
             ${{ runner.temp }}/adi-validators.log
