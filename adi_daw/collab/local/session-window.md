@@ -66,6 +66,7 @@ repository).
 | r3: wts01 | `776fc3771` | nothing: `adi_acceptance_wts01` again | slot 7, core, filter `adi_acceptance_wts01$\|adi_ui_document_tests` | 0 of 2: wts01 the same 2a and 6a (70 s, beside the document suite); the document suite the slow plug-in loads check. |
 | r3: wts01 on main | `411b3a5ca` (`origin/main`, detached for the check only) | nothing | slot 7, core, filter `adi_acceptance_wts01$` | 1 of 1 passed (40 s). |
 | r3: wts01 alone | `9fedda959` | nothing | slot 7, core, filter `adi_acceptance_wts01$` | **1 of 1 passed** (38 s): alone it passes on this chain as on main; its failures beside other suites are the recorder's disk writer under load (it passed in every "all" of rounds 1 and 2). |
+| r3: end | `fbea83079` (all of round 3's code) | nothing new | slot 7, **"all", unfiltered**; five validators passed | core built; **311 of 314 passed**, `adi_acceptance_wts01`, `adi_session_view_tests` and every `adi_session*` suite among them. Failed: `adi_agent_log_tests` and `adi_link_playback_tests` (main's, see "main alone"), `adi_project_files_tests` ("a busy external writer refuses promptly", load; rerun alone below). ui built; 3 of 4 passed: **`adi_ui_shell_tests` passed whole**; `adi_ui_document_tests` the slow plug-in loads timing check. |
 
 
 ## What was built
@@ -236,6 +237,24 @@ selection in view.
   suites; a fifth suite would never run there.
 
 ## State of the full check
+
+**Round 3, at `fbea83079`** (the log's commits after it change no code): an unfiltered "all" ran on it.
+Core 311 of 314, ui 3 of 4. What remains, and why:
+
+- `adi_agent_log_tests`, `adi_link_playback_tests`: fail on `origin/main` alone at `411b3a5ca` the same way
+  (round 1, "main alone"); the agent log's fix is `ab0196602` on `origin/win/adr-0269`.
+- `adi_ui_document_tests`, "opening yields to the owner between slow plug-in loads": a timing check that
+  failed in every run tonight under eight sessions' load and passed alone in round 1; nothing of this
+  chain is in it.
+- `adi_project_files_tests`, "a busy external writer refuses promptly": a timing check; it passed alone
+  in round 2 (see the rerun row, if this round's ended before it came back: rerun it alone first).
+- `adi_acceptance_wts01` failed in two filtered runs beside other suites (the recorder's disk writer
+  fell behind) and passed alone and in the last "all".
+
+Every suite this chain touches passed in the last "all": `adi_session_view_tests` and
+`adi_ui_shell_tests` (the panel and the shell checks, round 3's with them). Linux and macOS not run (no CI
+tonight): round 3 was written for `-Wconversion`, `-Wshadow`, `-Wsign-conversion` (casts spelled, no
+local named after a member function), unproved there.
 
 Round 2, at `16022c5a9` (the log's commit after it changes no code): the last "all" ran at `3cef02cda`
 (307 of 314 core, 2 of 4 ui), and the code change after it (`16022c5a9`: the shell check's Main track and
