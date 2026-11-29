@@ -29,6 +29,35 @@
 
 namespace adi::engine {
 namespace {
+std::vector<float> colorCabResponse(const Payload &state) {
+    const auto derived = state.find("derived");
+    if (derived == state.end() || !derived->is_object()) return {};
+    const auto rate = derived->find("rate");
+    const auto target = derived->find("target");
+    if (rate == derived->end() || !rate->is_number() || target == derived->end() ||
+        !target->is_array() || target->size() < 2 || target->size() > 65537) return {};
+    const double sampleRate = rate->get<double>();
+    if (!std::isfinite(sampleRate) || sampleRate < 44100. || sampleRate > 768000.) return {};
+
+    constexpr std::size_t count = 128;
+    std::vector<float> response(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const double hz = 20. * std::pow(1000., static_cast<double>(i) / static_cast<double>(count - 1));
+        const double bin = hz * 2. * static_cast<double>(target->size() - 1) / sampleRate;
+        const auto lower = static_cast<std::size_t>(bin);
+        const auto upper = lower + 1;
+        if (!(*target)[lower].is_number() || !(*target)[upper].is_number()) return {};
+        const auto lowerMagnitude = (*target)[lower].get<double>();
+        const auto upperMagnitude = (*target)[upper].get<double>();
+        if (!std::isfinite(lowerMagnitude) || !std::isfinite(upperMagnitude) ||
+            lowerMagnitude < 0. || upperMagnitude < 0.) return {};
+        const double magnitude = std::lerp(lowerMagnitude, upperMagnitude, bin - static_cast<double>(lower));
+        const double db = 20. * std::log10(std::max(1.e-6, magnitude));
+        response[i] = static_cast<float>(std::clamp((db + 48.) / 60., 0., 1.));
+    }
+    return response;
+}
+
 bool same(const SendRoute& a, const SendRoute& b) {
     return a.id==b.id && a.sourceKind==b.sourceKind && a.destinationKind==b.destinationKind &&
         a.sourceId==b.sourceId && a.destinationId==b.destinationId && a.order==b.order &&
@@ -681,6 +710,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 const auto value=Payload::from_cbor(first,first+bytes->size());const auto info=device::inspectBuiltinSample(value);
                 if(info.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");
                 node.uid=info.uid;node.empty=info.empty;node.mediaHash=info.mediaHash;node.hasDerivedState=!info.empty && value.contains("derived");
+                if (node.hasDerivedState && info.uid == "org.adidaw.builtin.color-cab")
+                    node.colorCabResponse = colorCabResponse(value);
             }
             if(node.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");
             node.mediaId.reset();node.fileName.clear();node.missing=false;node.filePresent=false;
