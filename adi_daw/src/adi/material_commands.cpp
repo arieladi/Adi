@@ -56,6 +56,17 @@ void copyImport(const fs::path& source,const fs::path& target,std::stop_token st
     output.close();
     if(!output || total!=expected)throw std::runtime_error("import copy close/size check failed");
 }
+bool matchesFadeInput(const fs::path& resolved, const fs::path& input, const media::FileRevision& expected,
+                      const std::string& hash, std::stop_token stop) {
+    std::error_code error;
+    if (fs::canonical(resolved, error) != input || error || media::readFileRevision(input, error) != expected)
+        return false;
+    const auto actual = media::blake3FileWithRevision(input, stop);
+    // Coarse or remote file revisions are unavailable for caching. The hash
+    // and two live revision checks still apply to this individual operation.
+    return actual.hash && actual.hash.hex == hash && (!actual.revision || *actual.revision == expected) &&
+           media::readFileRevision(input, error) == expected;
+}
 }
 struct MaterialFiles {
     fs::path directory,staged,target;
@@ -504,6 +515,10 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
         const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
         if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end())
             throw std::runtime_error("choose an independent Arrangement audio clip with its own sample");
+        const auto linked = std::ranges::find(model.clips, std::optional{clipId}, &rows::Clip::aliasOf);
+        const auto linkedSlot = std::ranges::find(model.slotClips, std::optional{clipId}, &rows::Clip::aliasOf);
+        if (linked != model.clips.end() || linkedSlot != model.slotClips.end())
+            throw std::runtime_error("make the clip and its linked copies independent before writing fades");
         const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
         if (track == model.tracks.end() || track->frozen)
             throw std::runtime_error("unfreeze the clip's track before writing fades into audio");
@@ -538,9 +553,11 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
                 throw std::runtime_error("cannot flatten these fades while the clip has an editable volume curve");
         }
         std::string error;
-        const auto input = media::resolveMedia(media::projectFolder(store), original, error, stop);
-        if (input.empty()) throw std::runtime_error(error.empty() ? "the original audio is unavailable" : error);
+        const auto resolved = media::resolveMedia(media::projectFolder(store), original, error, stop);
+        if (resolved.empty()) throw std::runtime_error(error.empty() ? "the original audio is unavailable" : error);
         std::error_code revisionError;
+        const auto input = fs::canonical(resolved, revisionError);
+        if (revisionError) throw std::runtime_error("cannot find the original audio: " + revisionError.message());
         const auto revision = media::readFileRevision(input, revisionError);
         if (!revision) throw std::runtime_error("cannot verify the original audio: " + revisionError.message());
 
@@ -550,8 +567,7 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
             engine::renderClipFadesIntoAudio(store, model, *clip, *source, input, rendered, *options.flattenAtSampleRate, stop);
         else
             engine::writeClipFadesIntoSource(*clip, *source, engine::TempoMap::fromRows(model.tempo), input, rendered, stop);
-        const auto actual = media::blake3FileWithRevision(input, stop);
-        if (actual.revision != revision || !actual.hash || actual.hash.hex != hash)
+        if (!matchesFadeInput(resolved, input, *revision, hash, stop))
             throw std::runtime_error("the original audio changed during fade rendering");
 
         const auto imported = stageRenderedAudio(store, result, rendered, options.mediaId, options.importedUtc, stop);
@@ -610,12 +626,11 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
         if (!flatten) result.edit.requests.push_back(std::move(clear));
         for (auto& request : result.edit.requests) request.label = label;
         const auto verifyStaged = std::move(result.edit.options.beforeCommit);
-        result.edit.options.beforeCommit = [verifyStaged, original, input, hash, revision, stop, originalId = source->mediaId]
+        result.edit.options.beforeCommit = [verifyStaged, original, resolved, input, hash, revision = *revision, stop,
+                                            originalId = source->mediaId]
             (SQLite::Database& db, std::int64_t transaction, std::string& why) {
                 if (verifyStaged && !verifyStaged(db, transaction, why)) return false;
-                const auto current = media::blake3FileWithRevision(input, stop);
-                if (media::mediaRow(db, originalId) != original || !current.hash || current.hash.hex != hash ||
-                    current.revision != revision) {
+                if (media::mediaRow(db, originalId) != original || !matchesFadeInput(resolved, input, revision, hash, stop)) {
                     why = "the original audio changed after capturing the fades";
                     return false;
                 }
