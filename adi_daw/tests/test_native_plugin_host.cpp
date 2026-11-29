@@ -95,38 +95,49 @@ void send(Message message, std::span<const std::byte> payload = {}) {
             std::fflush(stdout) == 0, "could not write fixture protocol reply");
 }
 
-engine::Event graphEvent(const wire::Event& event) {
+void checkClientEvent(const wire::Event& event) {
     if (event.kind == wire::Kind::NormalizedParamValue) {
         require(event.flags == 0 && event.port == -1 && event.channel == -1 &&
                 event.key == -1 && event.noteId == -1 && event.selector == gainParameter &&
                 event.frame == automationFrame && event.value == 0.0,
                 "the fixture received a different normalized parameter value or frame");
-        return {.frame = static_cast<std::int32_t>(event.frame), .type = engine::EventType::ParamValue,
-                .paramId = event.selector, .value = event.value};
+        return;
     }
     require(event.flags == 0 && event.port == 0 && event.channel == 0 &&
             (event.noteId == 11 || event.noteId == 12), "unexpected fixture note address");
-    engine::Event note;
-    note.frame = static_cast<std::int32_t>(event.frame);
-    note.noteId = static_cast<std::uint64_t>(event.noteId);
-    note.value = event.value;
     if (event.kind == wire::Kind::NoteOn || event.kind == wire::Kind::NoteOff) {
         require(event.key == 69, "the fixture expects overlapping notes of the same pitch");
-        note.type = event.kind == wire::Kind::NoteOn ? engine::EventType::NoteOn : engine::EventType::NoteOff;
-        note.dim = static_cast<std::uint16_t>(event.key);
-        return note;
+        return;
     }
     require(event.kind == wire::Kind::NoteExpression && event.selector == CLAP_NOTE_EXPRESSION_TUNING,
             "the fixture expected a native CLAP tuning expression");
     const auto left = event.noteId == 11;
     require(event.frame == (left ? 10u : 17u) && event.value == (left ? leftTuning : rightTuning),
             "the fixture received a different per-note frame or full-precision expression");
+}
+
+engine::Event graphEvent(const wire::Event& event) {
+    if (event.kind == wire::Kind::NormalizedParamValue) {
+        return {.frame = static_cast<std::int32_t>(event.frame), .type = engine::EventType::ParamValue,
+                .paramId = event.selector, .value = event.value};
+    }
+    engine::Event note;
+    note.frame = static_cast<std::int32_t>(event.frame);
+    note.noteId = static_cast<std::uint64_t>(event.noteId);
+    note.value = event.value;
+    if (event.kind == wire::Kind::NoteOn || event.kind == wire::Kind::NoteOff) {
+        note.type = event.kind == wire::Kind::NoteOn ? engine::EventType::NoteOn : engine::EventType::NoteOff;
+        note.dim = static_cast<std::uint16_t>(event.key);
+        return note;
+    }
+    require(event.kind == wire::Kind::NoteExpression && event.selector == CLAP_NOTE_EXPRESSION_TUNING,
+            "the fixture expected a native CLAP tuning expression");
     note.type = engine::EventType::NoteExpression;
     note.dim = pitch;
     return note;
 }
 
-void hostPlugin(const char* path) {
+void hostPlugin(const char* path, bool checkClient) {
 #if defined(_WIN32)
     require(_setmode(_fileno(stdin), _O_BINARY) != -1 && _setmode(_fileno(stdout), _O_BINARY) != -1,
             "cannot use binary fixture pipes");
@@ -184,6 +195,7 @@ void hostPlugin(const char* path) {
             std::vector<engine::Event> events;
             events.reserve(request.events.size());
             for (const auto& decoded : request.events) {
+                if (checkClient) checkClientEvent(decoded);
                 events.push_back(graphEvent(decoded));
                 if (decoded.kind == wire::Kind::NoteExpression) ++expressionCount;
                 if (decoded.kind == wire::Kind::NormalizedParamValue) ++automationEvents;
@@ -203,9 +215,11 @@ void hostPlugin(const char* path) {
             throw std::runtime_error("unexpected loopback CLAP fixture message");
         }
     }
-    require(sequence == 3 && expressionCount == 2, "the CLAP host did not process every test block and expression");
-    require(parameterReads >= 2 && parameterWrites == 1 && automationEvents == 1,
-            "the CLAP fixture did not receive metadata, owner write and sample-offset automation");
+    if (checkClient) {
+        require(sequence == 3 && expressionCount == 2, "the CLAP host did not process every test block and expression");
+        require(parameterReads >= 2 && parameterWrites == 1 && automationEvents == 1,
+                "the CLAP fixture did not receive metadata, owner write and sample-offset automation");
+    }
 }
 
 void testRemote(const char* path, std::uint16_t port) {
@@ -287,10 +301,11 @@ void testRemote(const char* path, std::uint16_t port) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 3 && std::string_view(argv[1]) == "host") {
-            hostPlugin(argv[2]);
+        const std::string_view mode = argc > 1 ? argv[1] : "";
+        if (argc == 3 && (mode == "host" || mode == "play-host")) {
+            hostPlugin(argv[2], mode == "host");
         } else {
-            require(argc == 4 && std::string_view(argv[1]) == "client", "expected the test mode and CLAP path");
+            require(argc == 4 && mode == "client", "expected the test mode and CLAP path");
             const std::string_view token(argv[3]);
             std::uint16_t port = 0;
             const auto* const end = token.data() + token.size();
