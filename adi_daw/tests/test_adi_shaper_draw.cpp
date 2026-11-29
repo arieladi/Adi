@@ -557,6 +557,7 @@ void drawnFlatHoldIsFlat() {
         writeCurve(*drawn, Shaper::waveCurve(Stage::Crush, Band::Mid, 1),
                    Points{{0.f, height, 0.f, Shape::Line}, {.5f, height, 0.f, Shape::Hold}});
         std::uint32_t seed = 7;
+        bool reported = false;
         for (int b = 0; b < 16; ++b) {
             std::array<float, 128> l{}, r{};
             for (std::size_t i = 0; i < l.size(); ++i) {
@@ -567,7 +568,15 @@ void drawnFlatHoldIsFlat() {
             auto l2 = l, r2 = r;
             drawn->process(l.data(), r.data(), l.data(), r.data(), l.size());
             legacy->process(l2.data(), r2.data(), l2.data(), r2.data(), l2.size());
-            for (std::size_t i = 0; i < l.size(); ++i) equal = equal && near(l[i], l2[i], 1e-6) && near(r[i], r2[i], 1e-6);
+            for (std::size_t i = 0; i < l.size(); ++i) {
+                const bool match = near(l[i], l2[i], 1e-6) && near(r[i], r2[i], 1e-6);
+                if (!match && !reported)
+                    std::fprintf(stderr, "flat hold %.2f: block %d frame %zu drawn %.9g %.9g, eight points %.9g %.9g\n",
+                                 static_cast<double>(height), b, i, static_cast<double>(l[i]), static_cast<double>(r[i]),
+                                 static_cast<double>(l2[i]), static_cast<double>(r2[i]));
+                reported = reported || !match;
+                equal = equal && match;
+            }
         }
     }
     check(equal, "a flat drawn hold sounds as eight equal points");

@@ -12,6 +12,29 @@ controls and tests only, without the panel.
 
 ## Where the work stands (read this first if you continue it)
 
+**Round 3 (29 November, unattended) is on the branch `local/shaper-r3`**, which starts at `local/shaper-r2`'s head
+`023b481ba` (that branch is still checked out in round 2's worktree, so git would not check it out here; nothing of
+round 2 was changed). To continue, take `local/shaper-r3`; it is a plain descendant of both earlier branches.
+
+Round 3 in short:
+
+1. No answer from the director (A, B, C below), so the pool's Pd declarations and the switches were **not** added,
+   and the descriptor test that rejects 2049 stays as it is.
+2. Re-ran `adi_library_tests` alone (slot 6, filter `^adi_library_tests$`): it **timed out again at 120 s**, with
+   no output, though it was the only test running in the slot. Seven other sessions were building on that PC; the
+   suite's index worker runs at background priority, which its own CMake comment says turns 2 s into 137 s beside
+   busy work. This branch changes no file outside the shaper's (every one of the 45 changed paths has "shaper" in
+   it), so I read it as the load again. It still wants one run on a quiet PC before landing; so does
+   `adi_ui_document_tests`, which `ui` mode runs only together with the other window suites.
+3. **Built** (sound and core functions and tests, no ids, no look), each built to the manual, not yet measured
+   against the model. See "Round 3".
+   - Double and triple time on a **selection** (row 118's missing half): `repeatSelection` (`6b8bca48f`).
+   - Restart by note made more certain: tests for a loop jump back past the note and far ahead, a note while the
+     song is stopped, and a note inside a host block (`9d7b469d7`, test only; no code needed changing).
+   - The free curve's two known gaps closed: Clear Tails now hears a drawn return's zero point between samples
+     (`b92ebfa26`, `c241b493a`), and a flat drawn Crush hold curve takes the flat capture (`50bab574e`).
+4. Checks: see "Checks" (round 3 rows).
+
 **Round 2 (29 November, unattended) is on the branch `local/shaper-r2`**, which starts at `local/shaper`'s head
 `261a69593` and adds this round's commits. Why a second name: `local/shaper` is still checked out in round 1's
 worktree, and git refuses to check one branch out twice; nothing of round 1 was changed. To continue, take
@@ -146,6 +169,46 @@ write it with `replaceCurve`).
   a scaled paste plays 0.25 + 0.5 x the heights; a part pasted into a wider range fills it and the points there make
   way.
 
+## Round 3: a selection in double time, the note's grid, and the drawn curve's two gaps
+
+Built to the manual, not yet measured against the model.
+
+- **`repeatSelection(points, x0, x1, times)`** (row 118, the selection form; `6b8bca48f`). The points from x0 to x1
+  play `times` times across the span from the first of them to the last (the span is the selected points', as
+  `flipHorizontal` mirrors about its selected points). Each copy starts at the first point's height and ends at
+  the last one's: where they differ, one copy joins the next with a hard step (two points at one x, in order);
+  where they are equal the copies run on with no extra point. The last copy ends on the original last point, so
+  the curve after the selection leaves it as before, and the curve before it arrives as before. A range of 0..1
+  is `repeat` (the whole wave). One point, no point or `times` below 2 change nothing. Bends and held steps are
+  shapes relative to their segment, so they compress exactly; rounded corners at a join see new neighbours, so
+  their spline there is not the original's (not tested beyond lines, bends and holds). Test
+  `repeatingASelection`: double time over a bend, a hold and a step, sample by sample against the original; triple
+  time over lines with the hard step at each join; equal end heights; the whole wave equals `repeat`; the
+  do-nothing cases.
+- **The note's grid holds** (row 132; `9d7b469d7`, test only). Test `noteGridHolds`: after a note at song
+  position 1, loop jumps to 0.25, 0, 37 and 2.5 play exactly what a band counting from the note plays (the
+  anchor is kept; negative distances wrap); a note while the song is stopped restarts the contour (a synced band
+  stands still while stopped) and its grid holds when the song starts; a note at frame 100 of a 256-frame host
+  block, with the host splitting the block there, restarts at that frame and the next block keeps it. All of
+  this passed on the code as it was: nothing needed changing.
+- **Clear Tails hears a drawn zero** (row 39 with a drawn return; `b92ebfa26`, the C4459 rename `c241b493a`). The
+  eight points' linear return gives a zero node to the frame nearest it, so a zero between two samples still
+  clears the tail; a drawn return was heard only at its samples, so a V drawn down to zero almost never cleared.
+  Now a drawn point at zero (Hold, Line or Bend; a rounded corner is left out, its spline need not reach it) in
+  the half-open span (p - step/2, p + step/2] returns zero, found by binary search over the curve's points, so
+  only a drawn return with Clear Tails on pays for it. Test `drawnReturnClearsTails`, the eight points' own test
+  repeated with a drawn V: the same result at blocks of 256 and 2,048 (RMS under 2e-7) at 120 and 119.73 BPM,
+  the tail cleared (RMS over 1e-4 against Clear Tails off), and a lowest point of 0.0001 keeps the tail sample
+  for sample.
+- **A flat drawn Crush hold is flat** (`50bab574e`). A drawn curve never claims to be constant, so a drawn hold
+  curve with every point at one height did not take the flat capture eight equal points take (the one that,
+  at the top, passes every frame and skips the prefilter). Now it does, when the pool says the curve is
+  constant. Test `drawnFlatHoldIsFlat`: drawn at heights 1 and 0.5 against eight points at 100 and 50, within
+  1e-6, over 2,048 frames.
+
+What a drawn curve still does not do: a flat drawn curve still takes the per-sample path in the other stages (it
+costs, it sounds the same: tested for Pan and Width in round 1).
+
 ## The score on this branch (the 178 rows)
 
 Starting point: the chain's score in `ADI-local/adi-shaper-against-the-chain.md` section 2 (**45 has, 46 part, 84
@@ -165,7 +228,7 @@ So no row becomes "has"; 15 rows move from **missing to part**, each with a work
 | 115 | select, move, scale, skew | `moveSelection`, `scaleSelection`, `skewSelection`, test `movingScalingSkewing` | the selection gesture is the panel's |
 | 116 | delete points, clear the shape | `erase`, `replaceCurve` with no points, tests `lineArcAndS`, `emptyPoolChangesNothing` | as 112 |
 | 117 | randomise, keep the rhythm | `randomise`, test `randomising` | as 112 |
-| 118 | double and triple time | `repeat`, test `repeatAndFlip` | whole wave only, no selection form |
+| 118 | double and triple time, whole wave or selection | `repeat`, `repeatSelection` (round 3), tests `repeatAndFlip`, `repeatingASelection` | as 112 |
 | 119 | nudge by grid or smaller steps | `nudge`, `fineStep`, test `nudging` | as 112 |
 | 121 | snap existing points | `snap`, test `snapping` | as 112 |
 | 122 | flip horizontally or vertically | `flipHorizontal`, `flipVertical`, tests `horizontalFlip`, `repeatAndFlip` | as 112 |
@@ -204,9 +267,9 @@ Five validators pass at every head above (run here before each full check, and b
   "wave notes" switch, and 27 "restart by note" switches (nine stages after Volume, three bands).
 - **The device cannot hear notes.** `adi_shaper_tilde.cpp` has no MIDI method (Devices-owned wrapper), so
   `noteOn` is reached only from the core's tests. Unchanged here.
-- Not built (after round 2): the whole-curve shift **by the parameter slider** (row 1: the edit is built, the
-  slider is not), slot selection by automation (row 105), double and triple time on a selection (row 118 has the
-  whole wave). Reserve: one "shift" control per stage, band and lane for the slider form (66 curves, or 33 if
+- Not built (after round 3): the whole-curve shift **by the parameter slider** (row 1: the edit is built, the
+  slider is not), slot selection by automation (row 105). (Double and triple time on a selection, round 2's third
+  item, is built in round 3.) Reserve: one "shift" control per stage, band and lane for the slider form (66 curves, or 33 if
   only the first lane), and one "wave slot" control per target for row 105.
 - Not measured: everything in "The free curve" above. The note map (C# to A for slots 1 to 9) is this round's
   reading of the manual.
