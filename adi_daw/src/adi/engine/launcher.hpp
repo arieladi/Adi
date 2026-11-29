@@ -81,6 +81,10 @@ struct LaunchBlock {
     bool reanchorAudioSources = false;
 };
 
+/// Exact frame projection for paused native raw hardware transfers at 48 and 96 kHz.
+[[nodiscard]] std::optional<std::int64_t> projectPausedRawRateFrame(
+    std::int64_t frame,double fromRate,double toRate) noexcept;
+
 struct LaunchSection {
     std::int64_t track = 0, clip = 0, sourceTick = 0, endSourceTick = 0;
     std::int32_t offset = 0, frames = 0;

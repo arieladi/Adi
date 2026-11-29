@@ -1766,20 +1766,28 @@ bool Launcher::canKeepPinnedExtentRun(std::int64_t id,std::uint64_t run,bool loo
         (!track->follow || (loop && track->follow->action == Action::Stop && track->follow->physicalLaps > 0));
 }
 
+std::optional<std::int64_t> projectPausedRawRateFrame(std::int64_t frame,double fromRate,double toRate) noexcept {
+    if (frame < 0) return {};
+    if (fromRate == 48000 && toRate == 96000 && frame <= lastTick / 2) return frame * 2;
+    if (fromRate == 96000 && toRate == 48000 && frame % 2 == 0) return frame / 2;
+    return {};
+}
+
 bool Launcher::rebasePausedRawOneShot(const LaunchSlot& before,const LaunchSlot& after,
                                       std::uint64_t serial,std::int64_t age,const LaunchBlock& heldBefore,
                                       const LaunchBlock& heldAfter) noexcept {
-    const auto twice = [](std::int64_t first,std::int64_t second) noexcept {
-        return first >= 0 && first <= lastTick / 2 && first * 2 == second;
+    const auto project = [&](std::int64_t frame) noexcept {
+        return projectPausedRawRateFrame(frame,heldBefore.sampleRate,heldAfter.sampleRate);
     };
+    const auto elapsed = project(age);
     const auto raw = [](const LaunchSlot& slot) noexcept {
         return occupied(&slot) && slot.nativePcmClock && slot.physicalStartFrame >= 0 &&
             slot.physicalFrames > 0 && slot.physicalStartFrame <= lastTick - slot.physicalFrames &&
             !slot.loopStartTick && !slot.loopEndTick && !slot.physicalLoopBeginFrame && !slot.physicalLoopEndFrame &&
             slot.mode == LaunchMode::Trigger && !slot.fade && !slot.legato;
     };
-    if (heldBefore.sampleRate != 48000 || heldAfter.sampleRate != 96000 || heldBefore.sample != nextSample_ ||
-        !twice(heldBefore.sample,heldAfter.sample) || !heldBefore.tickAtSample || !heldAfter.tickAtSample ||
+    if (heldBefore.sample != nextSample_ || project(heldBefore.sample) != heldAfter.sample ||
+        !elapsed || !heldBefore.tickAtSample || !heldAfter.tickAtSample ||
         heldBefore.incarnation != incarnation_ || heldAfter.incarnation != incarnation_ ||
         heldBefore.arrangementWrap || heldAfter.arrangementWrap || heldBefore.preparedScene || heldAfter.preparedScene ||
         atSample(heldBefore,heldBefore.sample) != nextTick_ || atSample(heldAfter,heldAfter.sample) != nextTick_ ||
@@ -1788,8 +1796,8 @@ bool Launcher::rebasePausedRawOneShot(const LaunchSlot& before,const LaunchSlot&
         !raw(before) || !raw(after) || before.track != after.track || before.clip != after.clip ||
         before.scene != after.scene || before.startTick != after.startTick || before.endTick != after.endTick ||
         before.quantization != after.quantization || before.velocityAmount != after.velocityAmount ||
-        !twice(before.physicalStartFrame,after.physicalStartFrame) ||
-        !twice(physicalExtent(before).endFrame,physicalExtent(after).endFrame) ||
+        project(before.physicalStartFrame) != after.physicalStartFrame ||
+        project(physicalExtent(before).endFrame) != physicalExtent(after).endFrame ||
         !serial || !canKeepPinnedExtentRun(before.track,serial,false,0))
         return false;
     auto* track = findTrack(before.track);
@@ -1801,7 +1809,7 @@ bool Launcher::rebasePausedRawOneShot(const LaunchSlot& before,const LaunchSlot&
                          track->user->sceneGesture || track->user->prepared || track->user->earliestSample != 0)))
         return false;
 
-    run.frames *= 2;
+    run.frames = *elapsed;
     run.sourceTick = physicalExtent(after).tickAt(run.frames);
     nextSample_ = heldAfter.sample;
     return true;

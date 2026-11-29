@@ -513,14 +513,14 @@ struct ArrangementRateFixture {
             throw std::runtime_error("open fixture DeviceCore");
     }
     ~ArrangementRateFixture() { core.close(); }
-    void render(bool play = false) {
+    void render(bool play = false, std::int32_t frames = 32) {
         float* channels[] = {pcm[0].data(), pcm[1].data()};
         pcm[0].fill(.875f);
         pcm[1].fill(-.875f);
         driver.playNext = play;
         driver.rendered = false;
         const audio::CallbackScope callback;
-        core.process(channels, 2, nullptr, 0, static_cast<int>(pcm[0].size()));
+        core.process(channels, 2, nullptr, 0, frames);
     }
 };
 
@@ -972,8 +972,15 @@ void testMixedProjectRateCursor() {
 
 enum class PausedPagedRateCase { Unchanged, Replace, Stop, Locate, RefreshBeforeAdoption, RefreshAfterAdoption, ReplaceAtRefresh };
 
-void testPausedPagedRatePhase(PausedPagedRateCase mode) {
+enum class PausedPagedRateDirection { Up, Down, DownOddAge, DownOddSong };
+
+void testPausedPagedRatePhase(PausedPagedRateCase mode,
+        PausedPagedRateDirection direction = PausedPagedRateDirection::Up) {
     using Case = PausedPagedRateCase;
+    using Direction = PausedPagedRateDirection;
+    const bool down = direction != Direction::Up;
+    const bool oddAge = direction == Direction::DownOddAge;
+    const bool oddSong = direction == Direction::DownOddSong;
     switch (mode) {
     case Case::Unchanged: section("paused paged rate grant keeps exact phase and End"); break;
     case Case::Replace: section("paused paged rate grant with a replaced WAV"); break;
@@ -991,6 +998,15 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
     constexpr auto origin = std::int64_t{127139}-age;
     constexpr auto held = origin+age;
     constexpr auto block = std::int64_t{32};
+    const auto fromRate = down ? 96000 : 48000;
+    const auto toRate = down ? 48000 : 96000;
+    const auto fromScale = down ? 2 : 1;
+    const auto toScale = down ? 1 : 2;
+    const auto fromSong = held * fromScale - (oddSong ? 1 : 0);
+    const auto toSong = held * toScale;
+    const auto fromAge = oddAge ? age-1 : oddSong ? age : age*fromScale;
+    const auto fromRemain = fromScale*oldEnd-fromAge;
+    const auto toRemain = toScale*(oldEnd-age);
     constexpr auto ns=[](std::int64_t frames) { return (frames*1'000'000'000+24'000)/48'000; };
     test::TempDirectory directory{"paused-paged-rate", "source"};
     auto store = makeArrangementRateProject(directory.path(), 0);
@@ -1045,38 +1061,40 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
     std::array<Pcm,4> reference{};
     Pcm oldAgeAtNewRate{};
     {
-        ArrangementRateFixture fresh(*store,96000);
-        launch(fresh,origin*2);
-        for (auto i=std::int64_t{0};i<age*2;i+=block) {
+        ArrangementRateFixture fresh(*store,toRate);
+        launch(fresh,origin*toScale);
+        for (auto i=std::int64_t{0};i<age*toScale;i+=block) {
             fresh.render();
             if (i==age) oldAgeAtNewRate=fresh.pcm;
         }
         LaunchStatusHeader header;
         const auto selected=status(fresh,header);
-        if (!selected.run || selected.clip!=clip || fresh.session.transport().position()!=held*2 ||
-            selected.remainingSamples!=96)
-            throw std::runtime_error("fresh 96 kHz reference reaches the exact pre-End phase");
+        if (!selected.run || selected.clip!=clip || fresh.session.transport().position()!=toSong ||
+            selected.remainingSamples!=toRemain)
+            throw std::runtime_error("the independently loaded target-rate reference reaches the exact pre-End phase");
         for (auto& pcm:reference) {
             fresh.render();
             pcm=fresh.pcm;
         }
-        if (reference[0]==Pcm{} || reference[2]==Pcm{} || reference[3]!=Pcm{} ||
-            oldAgeAtNewRate==Pcm{} || oldAgeAtNewRate==reference[0] ||
+        const auto lastAudible = static_cast<std::size_t>((toRemain-1)/block);
+        if (reference[0]==Pcm{} || reference[lastAudible]==Pcm{} || reference[lastAudible+1]!=Pcm{} ||
+            (!down && (oldAgeAtNewRate==Pcm{} || oldAgeAtNewRate==reference[0])) ||
             status(fresh,header).clip!=0 || fresh.session.graph().renderedLatency()!=0)
             throw std::runtime_error("fresh reference is audible through the exact natural End, then goes silent");
     }
 
-    ArrangementRateFixture actual(*store);
-    launch(actual,origin);
-    for (auto i=std::int64_t{0};i<age;i+=block) actual.render();
+    ArrangementRateFixture actual(*store,fromRate);
+    launch(actual,fromSong-fromAge);
+    for (auto i=std::int64_t{0};i<fromAge;i+=block)
+        actual.render(false,static_cast<std::int32_t>(std::min(block,fromAge-i)));
     actual.session.transport().play(false);
     actual.render();
     LaunchStatusHeader oldHeader;
     const auto old=status(actual,oldHeader);
     const auto oldPosition=actual.session.transport().position();
     const auto oldLocate=actual.session.transport().lastLocateRevision();
-    if (oldPosition!=held || old.clip!=clip || !old.run || oldHeader.transportPlaying ||
-        old.remainingSamples!=48 || actual.session.graph().renderedLatency()!=0)
+    if (oldPosition!=fromSong || old.clip!=clip || !old.run || oldHeader.transportPlaying ||
+        old.remainingSamples!=fromRemain || actual.session.graph().renderedLatency()!=0)
         throw std::runtime_error("old device holds a real nonzero-age paged run with no mixer compensation");
 
     const auto replaceFile = [&] {
@@ -1096,10 +1114,10 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
         std::filesystem::rename(temporary,selected);
     };
     if (mode == Case::Replace) replaceFile();
-    const auto grant=actual.core.changeBlockSize(96000,512,64);
+    const auto grant=actual.core.changeBlockSize(toRate,512,64);
     const auto grantedLocate=actual.session.transport().lastLocateRevision();
-    check(grant.opened && actual.session.deviceFormatReady(96000,64) &&
-          actual.session.transport().position()==held*2 &&
+    check(grant.opened && actual.session.deviceFormatReady(toRate,64) &&
+          actual.session.transport().position()==toSong &&
           !actual.session.transport().playing(),
           "the compatible graph carries the held song cursor and remains paused");
     check(grantedLocate==oldLocate,"the hardware clock rebase preserves the last explicit Locate receipt");
@@ -1108,7 +1126,7 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
         check(actual.session.refresh(*store) && actual.session.graph().stats().published == publication + 1,
               "ordinary refresh publishes a new exact-rate graph before Play");
     };
-    if (mode == Case::Locate) actual.session.transport().locate(held*2);
+    if (mode == Case::Locate) actual.session.transport().locate(toSong);
     if (mode == Case::RefreshBeforeAdoption) refresh();
     actual.render();
     if (mode == Case::RefreshAfterAdoption || mode == Case::ReplaceAtRefresh) {
@@ -1130,19 +1148,24 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
     actual.render(true);
     g_counting.store(false);
     check(actual.driver.rendered && actual.driver.readyOnPlay && actual.probe.clock &&
-          actual.probe.clock->sample==held*2 && actual.probe.rate==96000 && g_allocs.load()==0 &&
+          actual.probe.clock->sample==toSong && actual.probe.rate==toRate && g_allocs.load()==0 &&
           audio::callbackFileIo.load()==fileIo,
           "the first resumed device callback consumes no allocations or file I/O at the real new rate");
 
     auto sounding=status(actual,newHeader);
-    std::printf("Paused paged rate: substituted %d, song %lld→%lld, Locate %llu→%llu, same run %d, "
+    std::printf("Paused paged rate: %d→%d, substituted %d, old age %lld, song %lld→%lld, Locate %llu→%llu, same run %d, "
                 "actual and expected first stereo (%.7f,%.7f)/(%.7f,%.7f), physical remainder old %lld "
-                "first resumed %lld, matches obsolete age %d\n",replaceSource,
-                static_cast<long long>(held),static_cast<long long>(actual.session.transport().position()-block),
+                "first resumed %lld, matches obsolete age %d\n",fromRate,toRate,replaceSource,static_cast<long long>(fromAge),
+                static_cast<long long>(fromSong),static_cast<long long>(actual.session.transport().position()-block),
                 static_cast<unsigned long long>(oldLocate),static_cast<unsigned long long>(grantedLocate),
                 after.run==old.run,actual.pcm[0][0],actual.pcm[1][0],reference[0][0][0],reference[0][1][0],
                 static_cast<long long>(old.remainingSamples),static_cast<long long>(sounding.remainingSamples),
                 actual.pcm==oldAgeAtNewRate);
+    if (oddAge || oddSong) {
+        check(!after.run && !sounding.run && sounding.source==LaunchTrackSource::Silence && actual.pcm==Pcm{},
+              "an odd old-rate sample or run age retires the unrepresentable old phase before it can sound");
+        return;
+    }
     if (mode == Case::Stop) {
         check(after.run==old.run && !sounding.run && sounding.source==LaunchTrackSource::Silence && actual.pcm==Pcm{},
               "a Stop posted while held precedes explicit Play even with the global grid");
@@ -1168,9 +1191,9 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
         return;
     }
 
-    check(after.run==old.run && sounding.run==old.run && sounding.remainingSamples==64 &&
+    check(after.run==old.run && sounding.run==old.run && sounding.remainingSamples==toRemain-block &&
           actual.pcm==reference[0],
-          "the preserved raw runtime starts at twice its old age with the same run and no silent lead-in");
+          "the preserved raw runtime starts at the exact projected age with the same run and no silent lead-in");
     std::int64_t audibleEnd=-1;
     const auto observeAudibleEnd=[&]{
         for (auto frame=std::int64_t{0};frame<block;++frame) {
@@ -1187,16 +1210,30 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode) {
         exact=exact && actual.pcm==reference[i];
     }
     check(exact && status(actual,newHeader).clip==0 &&
-          actual.session.transport().position()==held*2+4*block,
+          actual.session.transport().position()==toSong+4*block,
           "the signed remainder reaches its exact natural End without a retrigger or extra silent frames after End");
-    while (status(actual,newHeader).clip!=0 && actual.session.transport().position()<held*2+20*block) {
+    while (status(actual,newHeader).clip!=0 && actual.session.transport().position()<toSong+20*block) {
         actual.render();
         observeAudibleEnd();
     }
     std::printf("Paused paged rate: rendered audible End %lld, expected %lld, retired run %d\n",
-                static_cast<long long>(audibleEnd),static_cast<long long>(held*2+96),
+                static_cast<long long>(audibleEnd),static_cast<long long>(toSong+toRemain),
                 status(actual,newHeader).clip==0);
-    check(audibleEnd==held*2+96,"the last nonzero signed frame is immediately before the projected exclusive End");
+    check(audibleEnd==toSong+toRemain,"the last nonzero signed frame is immediately before the projected exclusive End");
+}
+
+void testPausedPagedRateDownGrants() {
+    using Case = PausedPagedRateCase;
+    using Direction = PausedPagedRateDirection;
+    try {
+        testPausedPagedRatePhase(Case::Unchanged,Direction::Down);
+        testPausedPagedRatePhase(Case::Stop,Direction::Down);
+        testPausedPagedRatePhase(Case::Unchanged,Direction::DownOddAge);
+        testPausedPagedRatePhase(Case::Unchanged,Direction::DownOddSong);
+    } catch (const std::exception& error) {
+        std::printf("Paused paged down-rate Session fixture: %s\n",error.what());
+        check(false,"construct the rate-down Session source");
+    }
 }
 
 void testPausedPagedRateGrants() {
@@ -1319,6 +1356,7 @@ void testStoppedArrangementRate() {
     testStoppedArrangementRatePdc();
     testMixedProjectRateCursor();
     testPausedPagedRateGrants();
+    testPausedPagedRateDownGrants();
 }
 
 }  // namespace

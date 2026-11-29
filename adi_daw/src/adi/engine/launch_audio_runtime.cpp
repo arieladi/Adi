@@ -1535,10 +1535,11 @@ bool LaunchAudioRuntime::rebasePausedRawOneShot(LaunchAudioDriver& driver,const 
     if (!old || !next || !reader || age <= 0 || age >= old->slot.physicalFrames ||
         !reader->allPhysicalPhasesPrimed(clip)) return false;
     const auto start = next->slot.physicalStartFrame, extent = next->slot.physicalFrames;
+    const auto elapsed = projectPausedRawRateFrame(age,before.sampleRate,after.sampleRate);
     if (start < 0 || extent <= 0 || start > std::numeric_limits<std::int64_t>::max() - extent ||
-        age > extent / 2 || !reader->retainsRange(clip,start+age*2,start+extent)) return false;
+        !elapsed || *elapsed <= 0 || *elapsed >= extent || !reader->retainsRange(clip,start+*elapsed,start+extent)) return false;
     if (!driver.launcher_.rebasePausedRawOneShot(old->slot,next->slot,run,age,before,after)) return false;
-    pausedRateCue_ = PausedRateCue{reader,track,clip,after.sample,start+age*2,extent-age*2,run,resumeRevision};
+    pausedRateCue_ = PausedRateCue{reader,track,clip,after.sample,start+*elapsed,extent-*elapsed,run,resumeRevision};
     return true;
 }
 

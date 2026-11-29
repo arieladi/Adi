@@ -4924,17 +4924,19 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
 }
 
 std::optional<Session::PausedRawRate> Session::pausedRawRateFor(double rate,std::int32_t maxFrames) const noexcept {
+    const bool up = installedCursorRate_ == 48000 && rate == 96000;
+    const bool down = installedCursorRate_ == 96000 && rate == 48000;
     const auto* adopted = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
     if (!adopted || adopted != graph_.currentTransportState() || !adopted->launchAudio || !adopted->launchSource ||
         !loaded_ || !spec_.performanceState || spec_.offline || spec_.exporting || spec_.launchAudio ||
         spec_.externalTempoBpm || !performedTempo_.empty() || gestureHoldsExternalTempo(gestureRuntime_) ||
         sceneClockPending() || primeExternalAt_ || transport_.playing() || transport_.looping() ||
         transport_.countInRemaining() || transport_.position() <= 0 ||
-        transport_.position() > (std::numeric_limits<std::int64_t>::max() / 2) ||
+        (up && !projectPausedRawRateFrame(transport_.position(),installedCursorRate_,rate)) ||
         recording_->armedOnDriver() || recordingForDevices_.load(std::memory_order_acquire) ||
         graph_.renderedLatency() != 0 || graph_.fadeFrames() != 0 ||
-        rejectedStoppedRate_ || installedCursorRate_ != 48000 || adopted->sampleRate != 48000 ||
-        rate != 96000 || adopted->spec.maxFrames != maxFrames || adopted->spec.channels != 2 ||
+        rejectedStoppedRate_ || (!up && !down) || adopted->sampleRate != installedCursorRate_ ||
+        adopted->spec.maxFrames != maxFrames || adopted->spec.channels != 2 ||
         adopted->launchAudio->tempoBankCount() != 0 || adopted->launchAudio->routedTracks().size() != 1)
         return {};
     std::array<LaunchTrackStatus,1> status{};
@@ -4969,10 +4971,13 @@ void Session::preparePausedRawRate(TimingView& next,PausedRawRate ticket) const 
         prior->tempo.events == next.tempo.events && !next.settings.loopEnabled &&
         !next.settings.punchIn && !next.settings.punchOut && !next.preparedScene && next.launchAudio->tempoBankCount() == 0) {
         if (prior->gestureGeneration == ticket.previousGeneration) {
-            const auto* old = prior->launchAudio->mediaAt(ticket.sample)->clip(ticket.clip);
-            const auto* audio = next.launchAudio->mediaAt(ticket.sample*2)->clip(ticket.clip);
-            if (old && audio && old->pageReader() && audio->pageReader())
-                ticket.sameBacking = old->pageReader()->samePausedRateBacking(ticket.clip,*audio->pageReader());
+            const auto projected = projectPausedRawRateFrame(ticket.sample,prior->sampleRate,next.sampleRate);
+            if (projected) {
+                const auto* old = prior->launchAudio->mediaAt(ticket.sample)->clip(ticket.clip);
+                const auto* audio = next.launchAudio->mediaAt(*projected)->clip(ticket.clip);
+                if (old && audio && old->pageReader() && audio->pageReader())
+                    ticket.sameBacking = old->pageReader()->samePausedRateBacking(ticket.clip,*audio->pageReader());
+            }
         } else if (prior->sampleRate == next.sampleRate) {
             next.pausedRawRefreshGeneration = prior->gestureGeneration;
         }
@@ -5504,7 +5509,8 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
             auto& transport = session->transport_;
             const auto rebasedRevision = ticket->transportRevision + 1;
             const auto resumeRevision = rebasedRevision + 1;
-            const bool cursor = position == ticket->sample*2 && transport.lastLocateRevision() == ticket->locateRevision &&
+            const auto projected = projectPausedRawRateFrame(ticket->sample,previous->sampleRate,sampleRate);
+            const bool cursor = projected && position == *projected && transport.lastLocateRevision() == ticket->locateRevision &&
                 !transport.looping() && !transport.countInRemaining() && !transport.streamedFrames() &&
                 transport.revision() == (transport.playing() ? resumeRevision : rebasedRevision);
             bool carried = false;
