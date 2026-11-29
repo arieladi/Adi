@@ -1,0 +1,85 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI fades sheet 3</title>
+<style>html,body{margin:0;background:#101010}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the clip's volume curve, proposal 1 (29 November 2026): part of the fade system (the director's "U a").
+// As Cubase's event volume curve: a level line on the clip itself, before the track's devices, with the
+// waveform redrawn as it will sound. A fade in, the curve and a fade out are one envelope of the clip.
+const W=1920,H=1080;let s=R(0,0,W,H,'#0f1012');
+s+=T(24,34,'The clip\'s volume curve',{z:19,w:700})+T(24,54,'A level line drawn on the clip itself. It belongs to the clip and moves, copies and splits with it. It acts before the track\'s devices, and the waveform shows the result as you draw. In Live this needs a Utility and track automation.',{z:12,f:C.dim});
+s+=R(1716,14,186,22,C.acc,{r:5})+T(1809,30,'FADES SHEET  ·  proposal 3',{z:11.5,w:700,a:'middle',f:C.ink});
+const pan=(x,y,w,h,t,sub)=>R(x,y,w,h,C.panel,{r:8,s:'#404044'})+R(x+1,y+1,w-2,32,C.head,{r:7})+T(x+14,y+22,t,{z:13,w:700})+T(x+w-14,y+22,sub||'',{z:11,f:C.dim,a:'end'});
+// envelope from points [[u,v]] v in 0..1.4 (1 = 0 dB)
+const env=(pts,u)=>{let i=0;while(i<pts.length-2&&u>pts[i+1][0])i++;const a=pts[i],b=pts[i+1],t=Math.max(0,Math.min(1,(u-a[0])/(b[0]-a[0])));const tt=t*t*(3-2*t);return a[1]+(b[1]-a[1])*tt};
+function bigClip(x,y,w,h,col,name,pts,o={}){let g=R(x,y,w,h,col,{r:4,op:0.26})+R(x,y,w,15,col,{r:4})+T(x+6,y+12,name,{z:10.5,f:C.ink,w:600});
+ const r=rng(o.seed||3),mid=y+15+(h-15)/2,amp=(h-23)/2;let up='',dn='',gu='',gd='';const n=Math.floor(w/2.2);
+ for(let k=0;k<=n;k++){const u=k/n,px=x+k*2.2;const burst=0.25+0.75*Math.abs(Math.sin(u*9.2+0.6))*(0.5+0.5*Math.abs(Math.sin(u*31)));const raw=burst*(0.6+0.4*r());const v=Math.min(1,raw*(pts?env(pts,u):1));
+  up+=(k?'L':'M')+px.toFixed(1)+' '+(mid-amp*v).toFixed(1);dn=`L${px.toFixed(1)} ${(mid+amp*v).toFixed(1)}`+dn;if(o.ghost){gu+=(k?'L':'M')+px.toFixed(1)+' '+(mid-amp*Math.min(1,raw)).toFixed(1);gd=`L${px.toFixed(1)} ${(mid+amp*Math.min(1,raw)).toFixed(1)}`+gd}}
+ if(o.ghost)g+=P(gu+gd+'Z',{f:'#ffffff',op:0.10});
+ g+=P(up+dn+'Z',{f:'#141414',op:0.88});
+ if(pts){const yOf=v=>y+h-4-(h-22)*(v/1.4);let d='';for(let k=0;k<=160;k++){const u=k/160;d+=(k?'L':'M')+(x+w*u).toFixed(1)+' '+yOf(env(pts,u)).toFixed(1)}
+  g+=L(x,yOf(1),x+w,yOf(1),'#ffffff',1,{op:0.18})+P(d,{s:o.lc||C.acc,sw:2});if(!o.nopts)pts.forEach(([u,v])=>g+=CI(x+w*u,yOf(v),4.5,o.lc||C.acc,{s:'#141414',sw:1.4}))}
+ return g}
+// ================= 1. on the clip =================
+{const x=24,y=76,w=1872,h=372;s+=pan(x,y,w,h,'1  ·  On the clip, in the Arrangement','shown with a button on the clip, or a key');
+ const cx=x+16,cy=y+46,cw=w-32;
+ const pts=[[0,0.0],[0.03,1.0],[0.2,1.0],[0.24,0.45],[0.33,0.45],[0.37,1.0],[0.52,1.0],[0.58,1.3],[0.68,1.3],[0.72,0.8],[0.9,0.8],[1,0.0]];
+ s+=bigClip(cx,cy,cw,196,'#5ec8ff','Lead Vocals 3',pts,{ghost:1});
+ // callouts
+ const tag=(px,py,t)=>R(px,py,t.length*6.4+16,20,'#16171a',{r:4,s:'#55565c'})+T(px+8,py+14,t,{z:10.5});
+ s+=tag(cx+12,cy+26,'fade in')+tag(cx+cw*0.245,cy+150,'a breath turned down: −7 dB')+tag(cx+cw*0.585,cy+26,'a quiet word lifted: +2.5 dB')+tag(cx+cw-80,cy+26,'fade out');
+ s+=T(cx+cw-8,cy+68,'0 dB',{z:9.5,f:C.faint,a:'end'});
+ let ty=cy+218;const say=(t,f)=>{s+=T(cx,ty,t,{z:11.5,f:f||'#c8c8c8'});ty+=20};
+ say('The pale shape is the clip as recorded; the dark one is how it will sound. It follows the line while you drag, so you set levels by eye and by ear together.');
+ say('Click the line to add a point, drag it, double-click to remove it; as many as you want. Alt bends the stretch between two points. Ctrl and drag draws freehand.',C.dim);
+ say('The fade in and the fade out are the two ends of the same line: one envelope for the clip, edited with the same gestures and by the same editor.',C.dim);
+ say('The line can go above 0 dB, up to +12 dB. It acts before the track\'s devices, so a compressor after it hears the levelled clip. Track volume automation stays what it is.',C.dim);
+ say('The clip\'s plain gain (one number for the whole clip, as today) stays, and moves the whole line up or down.',C.dim)}
+// ================= 2. a range and many points =================
+{const x=24,y=464,w=1000,h=592;s+=pan(x,y,w,h,'2  ·  Shaping part of it','select points or a stretch of time; handles appear around them');
+ const cx=x+16,cy=y+48,cw=w-32;
+ const pts=[[0,1],[0.18,1],[0.24,0.6],[0.36,0.9],[0.48,0.5],[0.6,0.85],[0.7,0.6],[0.78,1],[1,1]];
+ s+=bigClip(cx,cy,cw,190,'#5ec8ff','Lead Vocals 3',pts,{ghost:1,seed:9});
+ // the selection box with handles
+ const bx=cx+cw*0.2,bw=cw*0.6,by=cy+20,bh=164;s+=R(bx,by,bw,bh,'#ffffff',{op:0.06})+R(bx,by,bw,bh,'none',{s:'#ffffff',sw:1.2});
+ const hd=(px,py,t,below)=>CI(px,py,6,'#ffffff',{s:'#141414',sw:1.5})+T(px,below?py+20:py-11,t,{z:10,a:'middle',f:'#e6e6e6'});
+ s+=hd(bx,by,'Tilt left')+hd(bx+bw/2,by,'Scale')+hd(bx+bw,by,'Tilt right')+hd(bx+bw*0.25,by,'')+hd(bx+bw,by+bh/2,'')+hd(bx+bw/2,by+bh,'Stretch in time',1);
+ s+=T(bx+bw*0.25,by-11,'Move all',{z:10,a:'middle',f:'#e6e6e6'})+T(bx+bw+12,by+bh/2+4,'Scale around the middle',{z:10,f:'#e6e6e6'});
+ let ty=cy+232;const row=(a,b)=>{s+=T(cx,ty,a,{z:11.5,w:700,f:'#d8d8d8'})+T(cx+210,ty,b,{z:11.5,f:C.dim});ty+=22};
+ row('Move all','every selected point up or down by the same amount');
+ row('Scale','louder parts move more than quiet ones: more or less contrast');
+ row('Tilt left, tilt right','one side raised, the other held: a slope across the phrase');
+ row('With Alt on a corner','squeeze or spread one side only');
+ row('Scale around the middle','towards or away from the average level');
+ row('Stretch in time','the same shape over a longer or shorter stretch');
+ ty+=8;
+ s+=T(cx,ty,'A stretch of time instead of points:',{z:11.5,w:700,f:'#d8d8d8'});ty+=20;
+ s+=T(cx,ty,'Select time across the clip and drag the handle at its top: that stretch goes up or down, with a short ramp at each side.',{z:11.5,f:C.dim});ty+=20;
+ s+=T(cx,ty,'With the key for it held, the selection snaps to one word or one hit, found by ADI: level a phrase word by word without drawing points.',{z:11.5,f:C.dim});ty+=28;
+ s+=T(cx,ty,'These are Cubase\'s gestures, read in its manual. ADI keeps them, since they are what makes the curve quick.',{z:11,f:C.faint})}
+// ================= 3. many clips, and what it connects to =================
+{const x=1040,y=464,w=856,h=592;s+=pan(x,y,w,h,'3  ·  Many clips, and what stands on it','');
+ const cx=x+16,cy=y+48,cw=w-32;
+ const pA=[[0,0],[0.06,0.9],[0.94,0.9],[1,0]],pB=[[0,0],[0.08,0.9],[0.92,0.9],[1,0]];
+ s+=bigClip(cx,cy,cw*0.31,84,'#5ec8ff','Lead Vocals 1',pA,{seed:1,nopts:1})+bigClip(cx+cw*0.345,cy,cw*0.31,84,'#5ec8ff','Lead Vocals 2',pB,{seed:2,nopts:1})+bigClip(cx+cw*0.69,cy,cw*0.31,84,'#5ec8ff','Lead Vocals 3',pA,{seed:4,nopts:1});
+ [0,0.345,0.69].forEach(a=>s+=R(cx+cw*a-0.5,cy-0.5,cw*0.31+1,85,'none',{r:4,s:'#fff',sw:1.3}));
+ let ty=cy+108;const say=(t,f,wt)=>{s+=T(cx,ty,t,{z:11.5,f:f||'#c8c8c8',w:wt||400});ty+=20};
+ say('Several clips selected: moving the line on one moves it on all, by the same amount. With Shift, graded across them in time.');
+ say('Copy the curve of one clip and paste it onto others; reset a clip\'s curve to flat.',C.dim);
+ ty+=10;say('What is built on the same line',null,700);
+ say('• Smooth Comp Edges: the short fades at a comp\'s cuts are points on this line.',C.dim);
+ say('• Clip prep: a rider, faded gaps and trimmed breaths are written as points you can then move.',C.dim);
+ say('• The Throw stays track automation: it is about a send or a device, not about the clip.',C.dim);
+ ty+=10;say('Rules',null,700);
+ say('• Split a clip: each part keeps its part of the line, with a point at the cut.',C.dim);
+ say('• Warp or stretch a clip: the line stretches with the audio it sits on.',C.dim);
+ say('• Reverse a clip: the line reverses with it.',C.dim);
+ say('• Freeze, bounce and export hear it, since it is part of the clip.',C.dim);
+ say('• Every edit is one step of Undo, on one clip or on fifty.',C.dim);
+ say('• MIDI clips have no such line: their notes carry velocity.',C.dim);
+ ty+=10;say('What Live users will recognise',null,700);
+ say('Nothing is taken away: clip gain and track automation work as in Live. This is the piece Live lacks.',C.dim);
+ s+=R(cx,y+h-64,cw,48,'#2a2416',{r:6,s:'#6b5a2a'})+T(cx+12,y+h-44,'To settle',{z:11,w:700,f:'#f0d28a'})+T(cx+90,y+h-44,'the button on the clip that shows the line, and its key; whether the line is always visible or only when asked;',{z:10.5,f:'#e6dcc2'})+T(cx+90,y+h-28,'the top of its range (+12 dB drawn here); whether Session View clips have it too.',{z:10.5,f:'#e6dcc2'})}
+finish(W,H,s);
+</script></body></html>
