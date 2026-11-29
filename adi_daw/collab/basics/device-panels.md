@@ -10,6 +10,19 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Sampler
+
+**PR requested** · `basics/device-panels-chain` · [`010329597e`](https://github.com/arieladi/Adi/commit/010329597ed01e2f02adcba5d7939cf78d106c1c)
+
+The selector and waveform show the actual 32 sample slots. The opened map highlights the active slot over the keyboard. Main’s assignments span the full keyboard and velocity range. The sheet also shows per-zone start, end and root settings that this device has yet to declare.
+
+[Sheet 7](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-7.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved sampler](device-panels/sampler-sheet.png) | ![Built sampler](device-panels/sampler.png) |
+| ![Approved sampler-opened](device-panels/sampler-opened-sheet.png) | ![Built sampler-opened](device-panels/sampler-opened.png) |
+
 ## OneShot
 
 **PR requested** · `basics/device-panels-chain` · [`eb0fe1cdb5`](https://github.com/arieladi/Adi/commit/eb0fe1cdb540a291024759cbe4c31b07816880f8)
