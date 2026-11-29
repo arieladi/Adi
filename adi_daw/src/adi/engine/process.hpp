@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "adi/engine/input_loss.hpp"
 #include <bit>
 #include <cstdint>
 
@@ -88,6 +89,8 @@ struct AudioIo {
     /// Physical output channels in the device's packed buffer order.
     OutputChannelMap outputChannels{};
     const MidiHardwareSink* midiHardware = nullptr;
+    InputLossView inputLoss{};
+    bool unmeasuredInputGap = false;
     [[nodiscard]] int packedOutputPair(int first) const noexcept {
         const auto packed = outputChannels.packedPair(first);
         return packed >= 0 && numOut >= 2 && packed <= numOut - 2 ? packed : -1;
@@ -122,6 +125,10 @@ public:
     /// and this makes it a `std::terminate` at the boundary that caused it
     /// instead of a corruption somewhere else.
     virtual void process(const AudioIo& io) noexcept = 0;
+
+    /// Audio thread. No callback PCM exists for this known stream interval.
+    /// Its frame count can exceed the size prepared for normal processing.
+    virtual void processDropout(std::int64_t, std::int32_t) noexcept {}
 
     /// Message thread, after the stream stops. Paired with `prepare`, and may
     /// be called without a preceding `prepare` when a device fails to open.

@@ -22,10 +22,11 @@ ExportCompletion exportCompletion(const std::vector<render::Entry> &, bool cance
 
 class ExportPage final : public juce::Component {
   public:
+    using AdmissionCheck = std::function<std::string(const ExportChoices &)>;
     // `tracks`: the project's track choices, including Main with ID zero.
     // `meters`: the project's time signatures, for Render Start and Length.
     ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
-               std::vector<textproj::Meter> meters);
+               std::vector<textproj::Meter> meters, AdmissionCheck admission = {});
     ~ExportPage() override;
     // The choices as the page holds them now.
     const ExportChoices &choices() const noexcept { return choices_; }
@@ -56,6 +57,7 @@ class ExportPage final : public juce::Component {
     ExportChoices choices_;
     std::vector<ExportTrack> tracks_;
     std::vector<textproj::Meter> meters_;
+    AdmissionCheck admission_;
     bool startOk_ = true, lengthOk_ = true;
     juce::String shownStart_, shownLength_;
     std::int64_t exactStart_ = 0, exactLength_ = 0;

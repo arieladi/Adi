@@ -28,11 +28,14 @@ struct ExportTrack {
     std::string name;
     bool selected = false;
     bool hasAudio = true;
+    bool hardwareMidi = false;
 };
 struct ExportChoices {
     std::int64_t track = 0;                  // Rendered Track: 0 is Main, else the track's id
     ExportTracks tracks = ExportTracks::One;
     std::vector<std::int64_t> stemTracks;
+    // The batch includes tracks that may need real time even when they produce no PCM stem.
+    std::vector<std::int64_t> batchAdmissionTracks;
     std::int64_t startTicks = 0, lengthTicks = 0; // Render Start and Render Length
     bool includeReturnAndMain = false;       // Direct track exports are available
     bool renderAsLoop = false;
@@ -82,17 +85,21 @@ inline std::string unsupported(const ExportChoices &c, const char *choice) {
         return "Turn on Encode PCM to export an audio file.";
     return {};
 }
-// Every reason the choices cannot render now, in the dialog's order: empty when Export can go.
-inline std::vector<std::string> exportRefusals(const ExportChoices &c) {
+inline constexpr char kExportNoAudioTracks[] = "Choose at least one track with audio to export.";
+// Every reason the choices cannot render now: empty when Export can go.
+inline std::vector<std::string> exportRefusals(const ExportChoices &c, std::string admissionError = {}) {
     std::vector<std::string> out;
+    const bool admitted = admissionError.empty();
+    if (!admitted)
+        out.push_back(std::move(admissionError));
     for (const char *choice : {"includeReturnAndMain", "renderAsLoop", "convertToMono", "createAnalysisFile",
                                "encodePcm", "fileType", "dither", "encodeMp3", "video"})
         if (auto why = unsupported(c, choice); !why.empty())
             out.push_back(std::move(why));
     if (c.lengthTicks <= 0)
         out.push_back("Render Length is zero: there is nothing to render.");
-    if (c.tracks != ExportTracks::One && c.stemTracks.empty())
-        out.push_back("Choose at least one track with audio to export.");
+    if (admitted && c.tracks != ExportTracks::One && c.stemTracks.empty())
+        out.push_back(kExportNoAudioTracks);
     return out;
 }
 // Render Length as Live's field shows it: bars, beats and sixteenths, each from 0, in the meter in force at

@@ -174,7 +174,9 @@
 {"request":"ui.key","params":{"key":"o","modifiers":["primary"]}}
 {"request":"app.inspect","attempts":120,"label":"8 Reopened song matches the saved project digest, undo head and snapshot","expect":[{"at":"/busy","equals":false},{"at":"/project","equals":{"$ref":"savedSong#/project"}},{"at":"/digest","equals":{"$ref":"snapshotSong#/digest"}},{"at":"/head","equals":{"$ref":"snapshotSong#/head"}},{"at":"/snapshots","contains":"One usable session"}]}
 {"shot":"08-reopened.png"}
-{"note":"9. Ctrl/Cmd+Shift+R opens Export. Render six bars of Main as PCM WAV at 48 kHz, as the Windows 11 walk did. [P:export#1] [P:export#30]"}
+{"note":"9. Set the reopened OneShot track to Monitor Off for offline export. Ctrl/Cmd+Shift+R opens Export. Render six bars of Main as PCM WAV at 48 kHz, as the Windows 11 walk did. [P:export#1] [P:export#30]"}
+{"request":"ui.click","params":{"target":"workspace/adi::ui::MixerPanel/adi::ui::MixerStrip/Monitor","x":60}}
+{"request":"ui.inspect","label":"9 Set OneShot to Monitor Off before rendering offline","expect":[{"at":"/undo","equals":"Undo Monitor Off"}]}
 {"request":"ui.key","params":{"key":"r","modifiers":["primary","shift"]}}
 {"request":"app.inspect","label":"9 Export opens on Main","expect":[{"at":"/export/track","equals":0}]}
 {"request":"ui.click","params":{"window":"export","title":"Render Start"}}

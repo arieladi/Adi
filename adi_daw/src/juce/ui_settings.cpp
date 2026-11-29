@@ -416,27 +416,37 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
         if (onClose)
             onClose();
     };
-    defaults.setTooltip("Puts every setting on this tab back to its default.");
+    defaults.setTooltip("Puts every setting on this tab back to its default, after asking.");
     defaults.setColour(juce::TextButton::buttonColourId, look::button);
     defaults.onClick = [this] {
-        // The tab's own settings, the application's (a project's are its ops', a device's its own).
-        const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
-        if (const auto *tab = settingsTab(page_))
-            for (const auto &group : tab->groups)
-                for (const auto *setting : group.settings)
-                    if (setting->scope == settings::Scope::App && settingAvailable(setting->key)) {
-                        std::string ignored;
-                        store.reset(setting->key, who, ignored);
-                    }
-        if (page_ == "Audio")
-            testTone_ = false;
-        if (onChange)
-            onChange();
-        std::string why;
-        if (!store.save(why))
-            setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
-        for (auto &row : rows_)
-            row->refresh();
+        if (page_.empty() || settingsTab(page_) == nullptr)
+            return;
+        juce::Component::SafePointer<SettingsPanel> panel(this);
+        const auto shown = page_;
+        auto restore = [panel, shown] {
+            if (panel != nullptr && panel->page_ == shown)
+                panel->restoreDefaults();
+        };
+        if (onAskRestoreDefaults) {
+            onAskRestoreDefaults(shown, std::move(restore));
+            return;
+        }
+        const auto options =
+            juce::MessageBoxOptions()
+                .withIconType(juce::MessageBoxIconType::QuestionIcon)
+                .withTitle("Restore Defaults")
+                .withMessage("Put every setting on the " + juce::String::fromUTF8(shown.c_str()) +
+                             " tab back to its default? This cannot be undone.")
+                .withButton(juce::MessageBoxButtonOptions("Cancel", 0)
+                                .withRole(juce::MessageBoxButtonRole::cancel)
+                                .withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions("Restore Defaults", 1)
+                                .withRole(juce::MessageBoxButtonRole::destroy))
+                .withAssociatedComponent(this);
+        restorePrompt_ = juce::AlertWindow::showScopedAsync(options, [restore = std::move(restore)](int answer) {
+            if (answer == 1)
+                restore();
+        });
     };
     rescanPlugins.setTooltip("Scans the plug-in folders again, in the background.");
     rescanPlugins.setColour(juce::TextButton::buttonColourId, look::button);
@@ -456,6 +466,26 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
         showPage(pageNames_.front());
 }
 SettingsPanel::~SettingsPanel() { setLookAndFeel(nullptr); }
+void SettingsPanel::restoreDefaults() {
+    // The tab's own settings, the application's (a project's are its ops', a device's its own).
+    const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
+    if (const auto *tab = settingsTab(page_))
+        for (const auto &group : tab->groups)
+            for (const auto *setting : group.settings)
+                if (setting->scope == settings::Scope::App && settingAvailable(setting->key)) {
+                    std::string ignored;
+                    store.reset(setting->key, who, ignored);
+                }
+    if (page_ == "Audio")
+        testTone_ = false;
+    if (onChange)
+        onChange();
+    std::string why;
+    if (!store.save(why))
+        setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
+    for (auto &row : rows_)
+        row->refresh();
+}
 void SettingsPanel::showPage(const std::string &name) {
     if (search.getText().isNotEmpty())
         search.clear();
