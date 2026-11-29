@@ -266,10 +266,19 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 throw std::runtime_error("cannot open the project's pinned freeze revision");
         }
         auto &source = commandPin ? *commandPin : store;
+        rows::Model model;
         fs::path captured;
         {
             SQLite::Transaction read(source.db(), SQLite::TransactionBehavior::DEFERRED);
             data->head = OpJournal(source).headSeq();
+            model = rows::readModel(source);
+            std::vector<Source> sources;
+            sources.reserve(spec.tracks.size());
+            for (const auto track : spec.tracks)
+                sources.push_back({track, engine::OfflineTap::PreFader});
+            if (auto admissionError = offlineAdmissionError(model, sources, control.offlineAdmission);
+                !admissionError.empty())
+                throw std::runtime_error(std::move(admissionError));
             const auto imageBytes = background ? detail::backgroundImageBytes(source) : 0;
             if (background) detail::checkBackgroundDisk(folder, outputBytes + imageBytes, outputBytes + imageBytes);
             data->directory = reserve(folder);
@@ -280,7 +289,6 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto snapshot = Store::open(captured, error, true);
         if (!snapshot)
             throw std::runtime_error("cannot open freeze project snapshot");
-        const auto model = rows::readModel(*snapshot);
         if (spec.wholeGroups)
             for (const auto root : spec.tracks) {
                 const auto members = freeze::groupMembers(model, root);
@@ -310,19 +318,9 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         offlineSpec.offline = true;
         offlineSpec.performanceState = false;
         if (background) offlineSpec.synchronousClipReads = true;
-        std::vector<Source> sources;
-        if (background)
-            for (const auto track : spec.tracks)
-                sources.push_back({track, engine::OfflineTap::PreFader});
         {
             SQLite::Transaction pinned(snapshot->db(), SQLite::TransactionBehavior::DEFERRED);
-            detail::loadOfflineSession(session, *snapshot, std::move(loader), offlineSpec, control,
-                [&](const engine::Session &candidate) {
-                    if (background) {
-                        auto error = offlineAdmissionError(candidate.model(), sources, control.offlineAdmission);
-                        if (!error.empty()) throw std::runtime_error(std::move(error));
-                    }
-                });
+            detail::loadOfflineSession(session, *snapshot, std::move(loader), offlineSpec, control);
             pinned.commit();
         }
         if (session.stats().placeholders || session.stats().skipped || !session.problems().empty()) {

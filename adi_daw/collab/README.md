@@ -359,6 +359,8 @@ subject, say so in your log instead of writing it twice.
 | 0270 | win | `win/adr-0269` | an export stops the song; rendering in the background stays for jobs that end as a proposal, with seven stops and a proof | used |
 | 0271 | win | `win/adr-0269` | a song's audio files: what is kept, the trash, imports, frozen audio, the recording rate, a package to move a song, no ban on sync folders | used |
 | 0272 | win | `win/adr-0269` | after the night of 28 November: fades off by default and a system of their own, four rulings set against earlier ones, Undo's declared reads, what of the night's chains lands | used |
+| 0273 | win | `win/adr-0273` | the rulings of 29 November: the fade system and the clip's volume curve, the Export page, no onboarding, Warp, what the agent in a song is for | used |
+| 0274 | win | `win/adr-0273` | the audit of 29 November: what slipped after the log, the rules that keep a decision carried (the index `docs/DECIDED.md`, `collab/SEATS.md`), the catch-up of the plan, and what is put to the director | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a

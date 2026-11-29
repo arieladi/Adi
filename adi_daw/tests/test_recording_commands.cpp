@@ -426,6 +426,80 @@ void midiLoopTakes() {
           "pass redo preserves note identities and the unquantized captured timing");
 }
 
+void midiLoopOverdubPasses() {
+    Fixture fixture;
+    auto& store=*fixture.store;
+    auto& db=store.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Covered'),(24,'midi','Repeating'),(25,'midi','Silent')");
+    const std::array<notes::NoteValues,1> original{{{.start=100,.duration=60,.id=17,.key=60,.velocity=84}}};
+    const std::array originalPedal{controllers::Point{1,100,.5}};
+    const std::array<recording::MidiControllerLane,1> originalControls{{{1,64,originalPedal}}};
+    const std::array<recording::MidiLinearTake,2> initial{{
+        {23,7,960,960,"Covered",original,{},false,originalControls},
+        {24,8,960,960,"Repeating",original,{},false,originalControls},
+    }};
+    auto initialEdit=recording::prepareMidiLinearCommit(store,initial,48000);
+    if(!initialEdit.ok || !recording::commit(store,initialEdit).ok)throw std::runtime_error("could not seed MIDI loop overdub");
+    db.exec("UPDATE clips SET length_ticks=1920 WHERE id=8");
+    db.exec("UPDATE event_streams SET id=0 WHERE clip_id=7 AND stream_kind='cc'");
+    const auto before=digestProject(store).text;
+    const auto originalControl=controllers::readLanes(store,7);
+
+    const std::array<notes::NoteValues,1> firstNote{{{.start=80,.duration=20,.id=17,.key=67,.velocity=90}}};
+    const std::array<notes::NoteValues,1> secondNote{{{.start=80,.duration=30,.id=17,.key=67,.velocity=96}}};
+    const std::array<ExpressionPoint,1> firstBend{{{0,2.f,0.f,0,0,{}}}};
+    const std::array<ExpressionPoint,1> secondBend{{{0,-2.f,0.f,0,0,{}}}};
+    const std::array<recording::MidiExpressionLane,1> firstExpression{{{17,ExpressionDim::Pitch,firstBend}}};
+    const std::array<recording::MidiExpressionLane,1> secondExpression{{{17,ExpressionDim::Pitch,secondBend}}};
+    const std::array firstPedal{controllers::Point{1,70,1.}};
+    const std::array secondPedal{controllers::Point{1,110,0.}};
+    const std::array<recording::MidiControllerLane,1> firstControls{{{1,64,firstPedal}}};
+    const std::array<recording::MidiControllerLane,1> secondControls{{{1,64,secondPedal}}};
+    const std::array<recording::MidiLinearTake,3> first{{
+        {23,9,1200,240,"Covered",firstNote,firstExpression,true,firstControls},
+        {24,10,2160,240,"Repeating",firstNote,firstExpression,true,firstControls},
+        {25,11,1200,240,"Silent",{},{},true},
+    }};
+    const std::array<recording::MidiLinearTake,2> second{{
+        {23,9,1200,240,"Covered",secondNote,secondExpression,true,secondControls},
+        {24,10,2160,240,"Repeating",secondNote,secondExpression,true,secondControls},
+    }};
+    const std::array<recording::MidiLoopOverdubPass,3> passes{{{first},{second},{}}};
+    auto edit=recording::prepareMidiLoopOverdub(store,passes,48000);
+    if(!edit.ok)throw std::runtime_error(edit.error);
+    check(digestProject(store).text==before && edit.midiLandings.size()==2,"loop preparation captures all destinations without writing the project");
+    const auto committed=recording::commit(store,edit);
+    if(!committed.ok)throw std::runtime_error(committed.error);
+    check(committed.groupTxnIds.size()==2 && edit.midiLandings.size()==2 &&
+          edit.midiLandings[0].track==23 && edit.midiLandings[0].clip==7 && edit.midiLandings[0].sourceStart==240 &&
+          edit.midiLandings[0].noteIds==std::vector<std::uint64_t>{18,19} &&
+          edit.midiLandings[1].track==24 && edit.midiLandings[1].clip==10 && edit.midiLandings[1].inTakeLane &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE track_id=25").getInt()==0,
+          "two changed passes make two groups, keeping the main identity and a single safe take for an ambiguous destination");
+    const auto clip=readClipDetails(store,7,true,true);
+    check(clip.clip && clip.clip->notes.size()==3 && clip.clip->notes[0].id==17 &&
+          clip.clip->notes[1].startTicks==320 && clip.clip->notes[2].startTicks==320 &&
+          clip.clip->notes[1].id==18 && clip.clip->notes[2].id==19 && clip.clip->noteExpressions.curves.size()==2 &&
+          clip.clip->noteExpressions.curves[0].noteId==18 && clip.clip->noteExpressions.curves[1].noteId==19,
+          "same-pitch notes from separate passes and their expression have distinct persisted identities");
+    const auto controls=controllers::readLanes(store,7);
+    check(controls.ok && controls.lanes.size()==1 && originalControl.lanes.size()==1 &&
+          controls.lanes[0].id==0 && controls.lanes[0].id==originalControl.lanes[0].id &&
+          controls.lanes[0].points==std::vector<controllers::Point>{{1,100,.5},{2,310,1.},{3,350,0.}},
+          "the original sustain stream and IDs survive both additive passes");
+    const auto after=digestProject(store).text;
+    History history(store);
+    const auto priorStep=history.nextUndo();
+    const auto undone=history.undo();
+    const auto priorControls=controllers::readLanes(store,7);
+    check(priorStep && committed.groupTxnIds.size()==2 && priorStep->txnId==committed.groupTxnIds[1] && undone.ok &&
+          notes::captureNotes(store,7).records().size()==2 && notes::captureNotes(store,10).records().size()==1 &&
+          priorControls.lanes.size()==1 && priorControls.lanes.front().points.size()==2,
+          "one Undo removes the latest notes, expression and controls together across tracks");
+    check(history.undo().ok && digestProject(store).text==before,"Undo of the first pass preserves both original MIDI clips and streams exactly");
+    check(history.redo().ok && history.redo().ok && digestProject(store).text==after,"Redo restores both native MIDI pass groups exactly");
+}
+
 void saveAsRecoveryContract() {
     Fixture fixture;
     auto& store=*fixture.store;
@@ -1322,10 +1396,51 @@ void loopAtomicRefusalAndDedup() {
     fresh.discard();
 }
 
-
 std::int64_t fixtureTicks(std::int64_t sample) {
     TempoMap tempo;tempo.events.push_back({0,120,0});return tempo.secondsToTicks(static_cast<double>(sample)/48000);
 }
+
+void mixedAudioAndMidiLoopUndo() {
+    Fixture fixture;
+    auto& store=*fixture.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Loop Instrument')");
+    auto recorded=fixture.capture(false,Precision::Float32,true,256);
+    const auto audioIds=loopIds(recorded);
+    const auto start=fixtureTicks(512),length=fixtureTicks(640)-start;
+    const std::array<notes::NoteValues,1> first{{{.start=12,.duration=24,.id=1,.key=60,.velocity=96}}};
+    const std::array<notes::NoteValues,1> second{{{.start=48,.duration=12,.id=1,.key=64,.velocity=100}}};
+    const std::array<recording::MidiLinearTake,1> firstPass{{{23,210,start,length,"Overdub",first,{},true}}};
+    const std::array<recording::MidiLinearTake,1> secondPass{{{23,210,start,length,"Overdub",second,{},true}}};
+    const std::array<recording::MidiLoopOverdubPass,2> midi{{{firstPass},{secondPass}}};
+    const auto before=digestProject(store).text;
+    auto edit=recording::prepareLoopCommit(store,recorded,audioIds,{},midi);
+    if(!edit.ok)throw std::runtime_error(edit.error);
+    edit.options.beforeCommit=[](SQLite::Database&,std::int64_t,std::string& error) {
+        error="injected mixed recording refusal";
+        return false;
+    };
+    check(!recording::commit(store,edit).ok && digestProject(store).text==before &&
+          std::filesystem::is_regular_file(recorded.tracks.front().file),
+          "late refusal rolls back all mixed audio and MIDI passes while retaining the raw audio");
+    edit=recording::prepareLoopCommit(store,recorded,audioIds,{},midi);
+    if(!edit.ok)throw std::runtime_error(edit.error);
+    const auto committed=recording::commit(store,edit);
+    if(!committed.ok)throw std::runtime_error(committed.error);
+    const auto audioLanes=[&]{return store.db().execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt();};
+    const auto midiCount=[&]{return notes::captureNotes(store,210).records().size();};
+    check(committed.groupTxnIds.size()==2 && audioLanes()==2 && midiCount()==2,
+          "mixed loop landing publishes one shared Undo group per pass");
+    const auto after=digestProject(store).text;
+    History history(store);
+    check(history.undo().ok && audioLanes()==1 && midiCount()==1,
+          "the first Undo retains the exact audio lane and MIDI note from pass one");
+    check(history.undo().ok && digestProject(store).text==before,
+          "the second Undo restores the original project");
+    check(history.redo().ok && history.redo().ok && digestProject(store).text==after,
+          "two Redos restore the matching audio and MIDI passes exactly");
+}
+
+
 void existingTake(Store& store,std::int64_t lane,std::int64_t order,std::int64_t track=21) {
     SQLite::Statement row(store.db(),"INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(?,?,?,'take','Existing')");
     row.bind(1,lane);row.bind(2,track);row.bind(3,order);row.exec();
@@ -1785,12 +1900,12 @@ int main(int argc,char** argv){try{
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
-    midiLoopTakes();
+    midiLoopTakes();midiLoopOverdubPasses();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();mixedAudioAndMidiLoopUndo();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();

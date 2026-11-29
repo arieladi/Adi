@@ -75,6 +75,15 @@
 #if defined(_MSC_VER) && defined(_DEBUG)
 #include <crtdbg.h>
 #endif
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 namespace {
 thread_local bool audit = false;
 std::atomic<unsigned> allocations{0};
@@ -2492,23 +2501,23 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     const auto loopRange = [&] { return loopOf(view.current()->transport); };
     const auto insert = [&] { return root.arrangement.geometry.selection.insert; };
     const auto q = textproj::kPPQ;
-    const auto near = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
+    const auto tempoMatches = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
 
     // One drag can move through several steps without writing intermediate undo transactions.
     press(bar.tempo, 0);
     drag(bar.tempo, 0, 4.f);
     drag(bar.tempo, 0, 8.f);
-    check(near(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
+    check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
     release(bar.tempo, 0, 8.f);
-    check(near(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
+    check(tempoMatches(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
               submitter.nextUndo()->label == "Change Tempo",
           "an eight-point coarse drag adds 2 BPM and leaves no text editor");
     root.command(AppCommands::Undo);
-    check(near(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
+    check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
     wheel(bar.tempo, 2, true);
     wheel(bar.tempo, 2, true);
-    check(near(bpm(), 120.02), "wheel events in the same frame both step the fine tempo");
-    check(bar.tempo.keyPressed(down) && near(bpm(), 120.01), "the arrow steps the selected fine tempo");
+    check(tempoMatches(bpm(), 120.02), "wheel events in the same frame both step the fine tempo");
+    check(bar.tempo.keyPressed(down) && tempoMatches(bpm(), 120.01), "the arrow steps the selected fine tempo");
     root.frame();
 
     press(bar.signature, 2);
@@ -11436,12 +11445,12 @@ void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDrag(dragAt(ed, grab, grab.translated(2.f, 0.f)));
     check(ed.shown(note(30)).startTicks == window.toSource(offGrid + beat / 32),
           "before the first grid line is near, an off-grid note follows the mouse");
-    const auto near = grab.translated(6.f, 0.f);
-    ed.mouseDrag(dragAt(ed, grab, near));
+    const auto snapPoint = grab.translated(6.f, 0.f);
+    ed.mouseDrag(dragAt(ed, grab, snapPoint));
     check(ed.shown(note(30)).startTicks == window.toSource(2 * beat + step) &&
               ed.shown(note(31)).startTicks - ed.shown(note(30)).startTicks == step / 2,
           "the grabbed start snaps and the other note keeps its timing relative to it");
-    ed.mouseUp(pressAt(ed, near));
+    ed.mouseUp(pressAt(ed, snapPoint));
     check(note(30).startTicks == window.toSource(2 * beat + step) &&
               note(31).startTicks - note(30).startTicks == step / 2,
           "release commits the previewed move for both notes");
@@ -14461,11 +14470,12 @@ void noteSelectionSpeed(AppCommands &commands, const std::filesystem::path &dir)
                     count, selectMs, membership, paintMs, dragMs);
         return membership;
     };
-    const auto small = measure(5000);
-    const auto large = measure(20000);
-    if (small > 0. && large > 0.) {
-        std::printf("SC-423 membership growth for 4x notes: %.2fx\n", large / small);
-        check(large < 8. * small, "SC-423: membership scales below eightfold at four times the notes");
+    const auto membershipAt5000 = measure(5000);
+    const auto membershipAt20000 = measure(20000);
+    if (membershipAt5000 > 0. && membershipAt20000 > 0.) {
+        std::printf("SC-423 membership growth for 4x notes: %.2fx\n", membershipAt20000 / membershipAt5000);
+        check(membershipAt20000 < 8. * membershipAt5000,
+              "SC-423: membership scales below eightfold at four times the notes");
     }
 }
 
@@ -18398,8 +18408,9 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     check(canvas.fadeDragging().has_value(), "the drag holds the handle");
     canvas.mouseUp(dragAt(canvas, *peak, to));
     root.frame();
-    const auto near = [](std::int64_t a, std::int64_t b) { return std::abs(a - b) <= textproj::kPPQ / 16; };
-    check(near(clips()[0]->fadeInTicks, bar / 4) && clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0 &&
+    const auto matchesFadeTicks = [](std::int64_t a, std::int64_t b) { return std::abs(a - b) <= textproj::kPPQ / 16; };
+    check(matchesFadeTicks(clips()[0]->fadeInTicks, bar / 4) && clips()[0]->fadeOutTicks == 0 &&
+              clips()[1]->fadeInTicks == 0 &&
               document->ops().nextUndo() && document->ops().nextUndo()->label == "Change Fade",
           "the fade in is a quarter of a bar, one undo step, the other clip untouched");
     // The render shows the fade: the body under the fade is darker at the clip's start.
@@ -18425,7 +18436,7 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.mouseUp(dragAt(canvas, fadeStart, newStart));
     root.frame();
     const auto afterStartDrag = clips()[0]->fadeInHandles;
-    check(pickedStart && near(afterStartDrag.zeroTicks, bar / 8) &&
+    check(pickedStart && matchesFadeTicks(afterStartDrag.zeroTicks, bar / 8) &&
               afterStartDrag.peakTicks == beforeStartDrag.peakTicks,
           "the lower fade handle moves the fade start and leaves its peak fixed");
     if (afterStartDrag != beforeStartDrag) {
@@ -18484,7 +18495,8 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
         canvas.mouseDrag(dragAt(canvas, *outPeak, in));
         canvas.mouseUp(dragAt(canvas, *outPeak, in));
         root.frame();
-        check(near(clips()[0]->fadeOutTicks, bar / 8) && clips()[1]->fadeOutTicks == clips()[0]->fadeOutTicks &&
+        check(matchesFadeTicks(clips()[0]->fadeOutTicks, bar / 8) &&
+                  clips()[1]->fadeOutTicks == clips()[0]->fadeOutTicks &&
                   document->ops().nextUndo()->label == "Change Fade",
               "both chosen clips take the same fade out");
         check(root.command(AppCommands::Undo), "one undo");
@@ -21300,6 +21312,70 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     host.removeChildComponent(&root);
     document->release();
 }
+void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "plugin-editor-export.adi", true, {}, error);
+    check(document != nullptr, "a project for the Export editor lock");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "plugin-editor-export");
+    root.setSize(1200, 720);
+    root.frame();
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    root.pluginHost = &host;
+    const auto visible = AdiRootComponent::pluginWindowKey(101);
+    const auto hidden = AdiRootComponent::pluginWindowKey(102);
+    const auto unopened = AdiRootComponent::pluginWindowKey(103);
+    int opened = 0;
+    const auto makeEditor = [] {
+        auto editor = std::make_unique<juce::Component>();
+        editor->setSize(320, 200);
+        return editor;
+    };
+    root.pluginEditor = [&](std::int64_t, std::string &) {
+        ++opened;
+        AdiRootComponent::PluginEditorView editor;
+        editor.view = makeEditor();
+        return editor;
+    };
+    check(host.openView(visible, 101, makeEditor(), {}, false) &&
+              host.openView(hidden, 102, makeEditor(), {}, false), "two software editor windows open");
+    auto *window = host.window(visible);
+    auto *hiddenWindow = host.window(hidden);
+    if (!window || !hiddenWindow)
+        return;
+    auto *content = host.content(visible);
+    window->setVisible(true); // Exercise visibility of the same wrapper used by a native editor.
+    host.show(hidden, false);
+    check(window->getPeer() == nullptr && hiddenWindow->getPeer() == nullptr,
+          "the editor windows have no native peer");
+
+    root.setEnabled(false); // Foreground Export owns input.
+    check(host.contains(visible) && host.content(visible) == content && !window->isVisible() && !window->isEnabled(),
+          "Export hides and disables the open editor without destroying it");
+    const bool focused = root.openPluginWindow(101);
+    const bool openedWhileLocked = root.togglePluginWindow(103, true);
+    check(!focused && !openedWhileLocked && opened == 0 && !host.contains(unopened),
+          "editor show requests are refused before opening or focusing plug-in content");
+    if (openedWhileLocked)
+        host.close(unopened);
+    check(!host.openView(AdiRootComponent::pluginWindowKey(104), 104, makeEditor(), {}, false),
+          "the host itself refuses another plug-in editor during Export");
+    host.show(visible, true);
+    host.ownerMinimised(true);
+    host.ownerMinimised(false);
+    check(!window->isVisible() && !host.shown(visible) && !host.shown(hidden),
+          "visibility and owner restoration cannot reveal an editor during Export");
+
+    root.setEnabled(true);
+    check(host.contains(visible) && host.content(visible) == content && window->isEnabled() && window->isVisible() &&
+              host.shown(visible) && host.contains(hidden) && !host.shown(hidden),
+          "after Export the same visible editor returns and the user-hidden one stays hidden");
+    const auto openedBefore = opened;
+    check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened),
+          "a fresh editor request works again after Export");
+}
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window
 // at its own size, never scaled, and a second closes it; one window at a time unless Ctrl/Cmd or
@@ -21442,24 +21518,34 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "a click opens the editor at the plug-in's own size, never scaled, on top, the wrench lit [P:7.5-floating#1]");
 #if JUCE_WINDOWS
     {
-        // SC-313: "on top" keeps a plug-in's window above ADI's own window, never above the other programs.
-        // Two real windows on the desktop: JUCE's always-on-top made the plug-in's topmost over everything;
-        // made the main window's native owned window instead, it stays above that one only, and back off.
-        juce::DocumentWindow mainWindow("ADI main", juce::Colours::black, 0, true);
-        // Never shown: a native window's owner and topmost flag hold whether it is visible or not, and a
-        // test takes no one's desktop.
-        mainWindow.setBounds(100, 100, 400, 300);
-        juce::DocumentWindow pluginWindow("plug-in", juce::Colours::black, 0, true);
-        pluginWindow.setBounds(150, 150, 200, 150);
-        pluginWindow.setAlwaysOnTop(true);
-        check(FloatingHost::nativelyTopmost(pluginWindow),
-              "JUCE's always-on-top makes a window topmost over every program: what plug-in windows were");
-        check(FloatingHost::floatAboveOwner(pluginWindow, &mainWindow, true) &&
-                  FloatingHost::nativelyOwnedBy(pluginWindow, mainWindow) && !FloatingHost::nativelyTopmost(pluginWindow),
-              "on top: the plug-in's window is owned by ADI's, above it only, not topmost on the desktop");
-        check(FloatingHost::floatAboveOwner(pluginWindow, &mainWindow, false) &&
-                  !FloatingHost::nativelyOwnedBy(pluginWindow, mainWindow) && !FloatingHost::nativelyTopmost(pluginWindow),
-              "off: neither owned nor topmost");
+        // SC-313: native ownership and the topmost style can be inspected on hidden HWNDs.
+        juce::DocumentWindow sc313Owner("ADI main", juce::Colours::black, 0, true);
+        juce::DocumentWindow sc313Editor("plug-in", juce::Colours::black, 0, true);
+        const auto *ownerPeer = sc313Owner.getPeer();
+        auto *editorPeer = sc313Editor.getPeer();
+        const auto ownerHandle = ownerPeer ? static_cast<HWND>(ownerPeer->getNativeHandle()) : nullptr;
+        const auto editorHandle = editorPeer ? static_cast<HWND>(editorPeer->getNativeHandle()) : nullptr;
+        const bool hiddenPeers = ownerHandle != nullptr && editorHandle != nullptr &&
+                                 !IsWindowVisible(ownerHandle) && !IsWindowVisible(editorHandle);
+        check(hiddenPeers, "SC-313: both windows have hidden native peers");
+        if (hiddenPeers) {
+            // The peer updates the native style without the extra toFront(false) in Component::setAlwaysOnTop.
+            const bool seeded = editorPeer->setAlwaysOnTop(true);
+            check(seeded && GetWindow(editorHandle, GW_OWNER) == nullptr &&
+                      FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: the hidden editor starts unowned and desktop-wide topmost");
+            juce::Component peerlessOwner;
+            check(!FloatingHost::floatAboveOwner(sc313Editor, &peerlessOwner, true) &&
+                      GetWindow(editorHandle, GW_OWNER) == nullptr && FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: a peerless owner leaves the native state intact for the fallback");
+            check(FloatingHost::floatAboveOwner(sc313Editor, &sc313Owner, true) &&
+                      FloatingHost::nativelyOwnedBy(sc313Editor, sc313Owner) &&
+                      !FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: enabling on top keeps the editor above its ADI owner only");
+            check(FloatingHost::floatAboveOwner(sc313Editor, &sc313Owner, false) &&
+                      GetWindow(editorHandle, GW_OWNER) == nullptr && !FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: disabling on top clears native ownership and leaves the editor non-topmost");
+        }
     }
 #endif
     {
@@ -23599,7 +23685,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         }
         (void)document->takeLanded();
     }
-    // CT-02: loop audio can record, while armed MIDI still needs pass placement.
+    // CT-02 and CT-03: Arrangement Record accepts armed audio and MIDI together in a loop.
     {
         OpRequest loop;
         loop.opType = "transport.setLoop";
@@ -23608,16 +23694,8 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         root.arrangement.placeInsertMarker(textproj::kPPQ);
         block();
         frame();
-        check(!root.command(AppCommands::ArrangementRecord) && !document->recording() &&
-                  root.error().find("MIDI") != std::string::npos,
-              "SC-27: loop recording explains why it cannot start with an armed MIDI track");
-        OpRequest disarm;
-        disarm.opType = "session.setTrackArm";
-        disarm.payload = {{"id", 3}, {"armed", false}};
-        check(document->ops().submit(disarm).ok && document->synchronise(), "disarm MIDI for the loop take");
-        frame();
         check(root.command(AppCommands::ArrangementRecord) && document->recording(),
-              "SC-27: the Record command starts audio recording with Loop on");
+              "SC-27: the Record command starts with armed audio and MIDI and Loop on");
         check(root.command(AppCommands::Stop), "stop the loop take");
         block();
         check(document->settleRecording() && !document->recording() && !document->landingTake(),
@@ -25797,7 +25875,12 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<float> freeBegin{barX + 7, midY}, freeEnd{twoBars - 7, upper};
     const auto rawBegin = root.arrangement.geometry.tick(freeBegin.x);
     const auto rawEnd = root.arrangement.geometry.tick(freeEnd.x);
+    // The stroke's grid key is Alt, and Cmd on the Mac, where Option is the curve key (SC-347).
+#if JUCE_MAC
+    const juce::ModifierKeys fineFreehand(juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier);
+#else
     const juce::ModifierKeys fineFreehand(juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier);
+#endif
     canvas.mouseDown(pressAt(canvas, freeBegin, fineFreehand));
     canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, fineFreehand));
     canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, fineFreehand));
@@ -25814,6 +25897,30 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-87: Alt writes off-grid linear points and Shift reduces the vertical change");
     check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
           "SC-87: one Undo restores an existing envelope after a freehand stroke");
+    // SC-347: a stroke takes the grid key of every other Arrangement gesture, Alt (Cmd on the Mac,
+    // where Option is the curve key): with the grid off, holding it draws steps on the grid.
+#if JUCE_MAC
+    const juce::ModifierKeys strokeGridKey(juce::ModifierKeys::commandModifier);
+#else
+    const juce::ModifierKeys strokeGridKey(juce::ModifierKeys::altModifier);
+#endif
+    auto &strokeGrid = root.arrangement.geometry.grid;
+    const bool strokeGridWasOn = strokeGrid.snap;
+    strokeGrid.snap = false;
+    canvas.mouseDown(pressAt(canvas, freeBegin, strokeGridKey));
+    canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    strokeGrid.snap = strokeGridWasOn;
+    const auto strokeCell = root.arrangement.geometry.snap(rawBegin, false);
+    const auto *gridStroke = laneOf().data;
+    check(strokeCell != rawBegin && gridStroke != nullptr &&
+              std::ranges::any_of(gridStroke->points, [&](const auto &p) {
+                  return p.time == strokeCell && p.curve == 0;
+              }) &&
+              std::ranges::none_of(gridStroke->points, [&](const auto &p) { return p.time == rawBegin; }),
+          "SC-347: with the grid off, the grid key held draws a stepped stroke on the grid");
+    check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
+          "SC-347: one Undo restores the envelope after the held-key stroke");
     root.command(AppCommands::DrawMode);
     root.arrangement.geometry.selection.track = 4;
     const auto trackMenu = root.arrangement.headerMenu();
@@ -30419,7 +30526,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(sampleEditorOpens && available(sampleEditorOpens->key) && panel.change(*sampleEditorOpens, "copy") &&
               settings.get(sampleEditorOpens->key) == "copy",
           "SC-213: the sample editor can be set to open a copy");
-    panel.defaults.onClick();
+    panel.restoreDefaults();
     check(recordFolder && settings.get(recordFolder->key) == recordFolder->defaultValue,
           "File & Folder Restore Defaults resets the recording folder");
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
@@ -30430,7 +30537,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(freezeTail && available(freezeTail->key) && panel.change(*freezeTail, 7.0) &&
               settings.get(freezeTail->key) == 7.0,
           "the freeze tail is editable on Devices");
-    panel.defaults.onClick();
+    panel.restoreDefaults();
     check(freezeTail && settings.get(freezeTail->key) == freezeTail->defaultValue,
           "Devices Restore Defaults resets the freeze tail");
     panel.showPage("Licenses & Updates");
@@ -31498,6 +31605,12 @@ void untitledProjects(const std::filesystem::path &dir) {
     check(nextUntitledProject(fresh) == file(dir / "projects" / "Untitled" / "Untitled.adi") &&
               std::filesystem::is_directory(dir / "projects" / "Untitled"),
           "with no projects folder chosen, the first Untitled reserves its own project folder");
+    // SC-100, ADR-0258 d7: unset, projects live in the user's documents; this suite's ADI_HOME passes none.
+    check(defaultProjectsFolder(fresh, file(dir / "Documents")) == file(dir / "Documents" / "ADI" / "Projects") &&
+              !std::filesystem::exists(dir / "Documents"),
+          "the default projects folder is ADI/Projects under the user's documents, not made until used");
+    check(defaultProjectsFolder(fresh, {}) == file(dir / "projects") && projectsFolder(fresh) == file(dir / "projects"),
+          "with no documents folder, as under ADI_HOME, projects stay beside the settings");
     const auto folder = dir / "untitled";
     std::string why;
     check(fresh.set("files.projectsFolder", media::pathUtf8(folder), {}, why), "the projects folder is chosen");
@@ -31591,6 +31704,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--export-plugin-editors-only") {
+        pluginEditorsDuringExport(commands, temp.path());
+        std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
@@ -34446,13 +34564,13 @@ int main(int argc, char **argv) {
             model->analyseOnce(); // explicit diagnostic demand; no private worker or timer
             tap->write(sine.data(), sine.data(), 1024, 1024, true);
             model->analyseOnce();
-            AnalyserView small(model);
+            AnalyserView dockedView(model);
             auto big = std::make_unique<AnalyserView>(model);
             auto *bigPtr = big.get();
             check(floating.openView("analyser", 11, std::move(big),
                                 [bigPtr](const SnapshotReader &) { bigPtr->frame(); }),
                   "a second view opens through the generic host");
-            check(small.model() == bigPtr->model(),
+            check(dockedView.model() == bigPtr->model(),
                   "the docked and the big view share one measurement model");
             std::array<float, 513> bins{};
             std::uint64_t revision = 0;
@@ -35406,8 +35524,26 @@ int main(int argc, char **argv) {
             check(button && settings.get(flag->key) == !wasOn && reread.get(flag->key) == !wasOn &&
                       button->getButtonText() == (wasOn ? "Off" : "On"),
                   "a switch applies at once and is written at once, with no OK button");
+            // SC-162: the button asks first; nothing changes until the answer is yes.
+            int asked = 0;
+            std::string askedPage;
+            std::function<void()> answerYes;
+            panel.onAskRestoreDefaults = [&](const std::string &page, std::function<void()> restore) {
+                ++asked;
+                askedPage = page;
+                answerYes = std::move(restore);
+            };
             panel.defaults.onClick();
-            check(settings.get(flag->key) == flag->defaultValue && button &&
+            check(asked == 1 && askedPage == panel.page() && answerYes && settings.get(flag->key) == !wasOn &&
+                      settings::AppSettings(appdata::App::Daw, settings.file()).get(flag->key) == !wasOn,
+                  "SC-162: Restore Defaults asks before it resets the page, and a question unanswered changes nothing");
+            answerYes = nullptr; // no: the question is dropped
+            check(settings.get(flag->key) == !wasOn, "SC-162: answering no leaves the page as it was");
+            panel.defaults.onClick();
+            if (answerYes)
+                answerYes();
+            panel.onAskRestoreDefaults = nullptr;
+            check(asked == 2 && settings.get(flag->key) == flag->defaultValue && button &&
                       button->getToggleState() == flag->defaultValue.get<bool>(),
                   "Restore Defaults puts the page back");
         } else
@@ -35482,7 +35618,7 @@ int main(int argc, char **argv) {
             std::string restoreReason;
             const bool kept = !toggle->defaultValue.get<bool>();
             settings.set(toggle->key, kept, {}, restoreReason);
-            panel.defaults.onClick();
+            panel.restoreDefaults();
             check(settings.get(toggle->key) == kept, "Restore Defaults preserves the value of a dimmed setting");
             settings.set(toggle->key, was, {}, restoreReason);
             settings.save(restoreReason);
@@ -35518,7 +35654,7 @@ int main(int argc, char **argv) {
                                settings.get(flag->key) == !initial &&
                                button->getButtonText() == (initial ? "Off" : "On");
             check(up && down && enter, "with the focus, either arrow or Enter switches a switch, at once");
-            panel.defaults.onClick();
+            panel.restoreDefaults();
         }
         if (auto *row = rowFor(ranged)) {
             auto *box = dynamic_cast<juce::Slider *>(row->control.get());
@@ -35604,6 +35740,7 @@ int main(int argc, char **argv) {
     trace("stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
     trace("deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
     trace("pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
+    trace("pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });

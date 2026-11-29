@@ -24,6 +24,7 @@
 #include "adi/engine/process.hpp"
 
 #include <cstdint>
+#include <optional>
 
 namespace adi::device {
 
@@ -43,6 +44,14 @@ struct OpenResult {
     [[nodiscard]] bool sizeMismatch() const {
         return opened && requested > 0 && granted != requested;
     }
+};
+
+struct CallbackTiming {
+    std::optional<std::uint64_t> hostTimeNs;
+    // An input-specific count can establish loss, but never its duration.
+    int xrunCount = -1;
+    std::span<const engine::InputLoss> inputLoss{};
+    std::int32_t skippedFrames = 0; // callbacks the backend knows it did not dispatch
 };
 
 /// Drives one `engine::BlockProcessor` from whatever a device hands over.
@@ -105,12 +114,12 @@ public:
     /// a driver may hand over fewer than the maximum. **Frames beyond the
     /// prepared size are refused** — the processor was sized for `granted_` and
     /// writing past it is the overrun ADR-0049 exists to prevent. The refusal
-    /// outputs silence and counts, because a callback that returns without
+    /// outputs silence and reports the missing stream interval, because a callback that returns without
     /// touching the buffer hands the driver's uninitialised memory to somebody's
     /// monitors.
     void process(float* const* out, std::int32_t numOut,
                  const float* const* in, std::int32_t numIn,
-                 std::int32_t frames, engine::OutputChannelMap outputs = {}) noexcept;
+                 std::int32_t frames, engine::OutputChannelMap outputs = {}, CallbackTiming timing = {}) noexcept;
 
     // --- observable state, so tests assert on what happened ----------------
 
@@ -130,6 +139,9 @@ public:
     [[nodiscard]] int           reconfigurations() const { return reconfigs_; }
 
 private:
+    void resetCallbackTiming() noexcept;
+    void dropFrames(std::int32_t frames) noexcept;
+
     engine::BlockProcessor* proc_ = nullptr;
     bool         open_       = false;
     double       sampleRate_ = 0.0;
@@ -139,6 +151,9 @@ private:
     std::int64_t callbacks_  = 0;
     std::int64_t oversize_   = 0;
     int          reconfigs_  = 0;
+    std::optional<std::uint64_t> previousHostTimeNs_;
+    std::int32_t previousFrames_ = 0;
+    int previousXruns_ = -1;
 };
 
 }  // namespace adi::device
