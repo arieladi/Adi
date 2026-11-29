@@ -125,6 +125,8 @@ long double rampSeconds(const TempoEvent& left, const TempoEvent& right, long do
 
 template<class Float>
 Float linearRampTickAdvance(Float bpm, Float slope, Float elapsed) noexcept {
+    // A representable BPM difference can still underflow when scaled per tick.
+    if (slope == 0) return elapsed / 60 * static_cast<Float>(ticksPerQuarter) * bpm;
     const auto exponent = slope * elapsed * static_cast<Float>(ticksPerQuarter) / 60;
     // A large growth factor can overflow before multiplying by the small
     // initial BPM. Add its logarithm before exponentiating in that case.
@@ -390,13 +392,83 @@ std::int64_t TempoMap::storedNanosecondsToTicks(std::int64_t nanos) const noexce
 
 long double TempoMap::secondsAtPosition(long double ticks) const noexcept {
     if (ticks < 0) return ticks * 60 / (ticksPerQuarter * bpmAt(0));
-    return interpolateTickSeconds(ticks,[this](std::int64_t tick) { return ticksToSeconds(tick); });
+    if (!std::isfinite(ticks) || ticks >= static_cast<long double>(highestTick)) return ticksToSeconds(highestTick);
+    const auto whole = static_cast<std::int64_t>(ticks);
+    if (ticks == static_cast<long double>(whole) || events.empty()) return ticksToSeconds(whole);
+    auto left = TempoEvent{0,events.front().bpm};
+    double elapsed = 0;
+    for (std::size_t i=0; i<events.size(); ++i) {
+        const auto& right = events[i];
+        if (right.posTicks > whole) {
+            if (!isRamp(left,right)) break;
+            // Preserve the rounded integer anchors so projection cannot
+            // reverse order between an integer tick and its neighbors.
+            const auto first = static_cast<long double>(elapsed + segmentSeconds(left,right,whole));
+            const auto last = static_cast<long double>(elapsed + segmentSeconds(left,right,whole+1));
+            return std::clamp(elapsed + rampSeconds(left,right,ticks),first,std::max(first,last));
+        }
+        elapsed += segmentSeconds(left,right,right.posTicks);
+        left = right;
+    }
+    const auto heldSeconds = [&](std::int64_t tick) {
+        return static_cast<long double>(elapsed + static_cast<double>(tick-left.posTicks) / ticksPerQuarter * 60 / left.bpm);
+    };
+    return std::lerp(heldSeconds(whole),heldSeconds(whole+1),ticks-static_cast<long double>(whole));
 }
 
 long double TempoMap::positionAtSeconds(long double seconds) const noexcept {
     if (seconds < 0) return seconds * (ticksPerQuarter * bpmAt(0)) / 60;
-    return interpolateSecondsPosition(seconds,[this](double value) { return secondsToTicks(value); },
-        [this](std::int64_t tick) { return ticksToSeconds(tick); });
+    if (!(seconds > 0) || !std::isfinite(seconds) || events.empty()) return 0;
+    auto left = TempoEvent{0,events.front().bpm};
+    double elapsed = 0;
+    const auto heldPosition = [&] {
+        return static_cast<long double>(left.posTicks) + (seconds-elapsed) * (ticksPerQuarter * left.bpm) / 60;
+    };
+    for (std::size_t i=0; i<events.size(); ++i) {
+        const auto& right = events[i];
+        const auto end = elapsed + segmentSeconds(left,right,right.posTicks);
+        if (end >= seconds) {
+            auto low = static_cast<long double>(left.posTicks);
+            auto high = static_cast<long double>(right.posTicks);
+            if (seconds == end) return high;
+            if (!isRamp(left,right)) return std::min(high,heldPosition());
+            const auto localSeconds = seconds-elapsed;
+            const auto firstBpm = static_cast<long double>(segmentBpm(left,right,low));
+            if (tensionOf(left) == 0) {
+                const auto span = spanFor(left,right);
+                const auto slope = (static_cast<long double>(span.lastBpm)-span.firstBpm) /
+                    static_cast<long double>(span.lastTick-span.firstTick);
+                return std::clamp(low+linearRampTickAdvance(firstBpm,slope,localSeconds),low,high);
+            }
+            // Either endpoint rate bounds the traveled ticks of a monotone
+            // ramp. This also keeps a short elapsed time on a long ramp local.
+            const auto lastBpm = static_cast<long double>(segmentBpm(left,right,high));
+            const auto [slow,fast] = std::minmax(firstBpm,lastBpm);
+            const auto distance = localSeconds / 60 * ticksPerQuarter;
+            const auto tangent = low+distance*firstBpm;
+            const auto earlier = std::nextafter(low+distance*slow,low);
+            const auto later = std::nextafter(low+distance*fast,high);
+            low = std::clamp(earlier,low,high);
+            high = std::clamp(later,low,high);
+            auto tick = std::clamp(tangent,low,high);
+            const auto tolerance = 8 * std::numeric_limits<long double>::epsilon() * localSeconds;
+            for (int iteration=0; iteration<64; ++iteration) {
+                const auto error = rampSeconds(left,right,tick)-localSeconds;
+                if (std::abs(error) <= tolerance) break;
+                if (error < 0) low = tick;
+                else high = tick;
+                const auto slope = segmentBpm(left,right,tick);
+                const auto refined = tick-error / 60 * ticksPerQuarter * slope;
+                const auto next = refined > low && refined < high ? refined : std::midpoint(low,high);
+                if (next == tick) break;
+                tick = next;
+            }
+            return tick;
+        }
+        elapsed = end;
+        left = right;
+    }
+    return std::min(static_cast<long double>(highestTick),heldPosition());
 }
 
 struct WarpArrangementClock::Segment {
