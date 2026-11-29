@@ -2680,6 +2680,183 @@ void savedNativeTextureTenPages() {
           "ten required Texture pages reproduce every signed frame through the physical tempo step");
 }
 
+void savedNativeTextureOutputPage(bool unproved) {
+    constexpr auto rate=std::uint32_t{44100};
+    constexpr auto pageFrames=(8192*std::int64_t{rate}+47999)/48000;
+    constexpr auto sourceFrames=static_cast<std::uint32_t>(12*pageFrames);
+    constexpr auto block=std::int32_t{4080};
+    const auto seek=unproved ? 0 : 1700;
+    constexpr auto step=std::int64_t{137280},stepFrame=std::int64_t{525};
+    static_assert(step*60*rate==stepFrame*q*120);
+    const auto tickAt=[](std::int64_t frame) {
+        return frame<=stepFrame ? (frame*q*120+30*rate)/(60*rate) :
+            step+((frame-stepFrame)*q*55+30*rate)/(60*rate);
+    };
+    const auto sampleAt=[](std::int64_t tick) {
+        const auto ticks=tick<step ? tick : step;
+        constexpr auto common=1320;
+        return ((ticks*(common/120)+(tick-ticks)*(common/55))*60*rate+q*common/2)/(q*common);
+    };
+    const auto lapTicks=tickAt(unproved ? 150 : 3890);
+    // The six grain pivots put each grain straddling a different pair of raw
+    // pages during the first audible lap, including a pivot past the lap End.
+    constexpr std::array offsets{-550,100,680,-675,565,835};
+    std::vector<WarpMarker> markers{{0,0}};
+    for (std::size_t grain=0;grain<offsets.size();++grain) {
+        const auto pivot=static_cast<std::int64_t>(grain);
+        markers.push_back({(2*pivot+1)*pageFrames+offsets[grain],tickAt((pivot+1)*716)});
+    }
+    markers.push_back({sourceFrames,tickAt(10000)});
+    Fixture f(rate);
+    std::vector<float> stereo(static_cast<std::size_t>(sourceFrames)*2);
+    for (std::uint32_t frame=0;frame<sourceFrames;++frame) {
+        stereo[frame*2]=.34f+static_cast<float>((frame*17)%113)/512;
+        stereo[frame*2+1]=-.26f-static_cast<float>((frame*13)%83)/512;
+    }
+    {
+        audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+        writer.write(stereo.data(),sourceFrames);writer.close();
+        auto& db=f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        SQLite::Statement clip(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
+        clip.bind(1,tickAt(block));clip.bind(2,lapTicks);clip.exec();
+        const auto blob=audio::writeWarpMap(markers,sourceFrames);
+        if (!blob) throw std::runtime_error("write the twelve-page Texture markers");
+        SQLite::Statement src(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='texture',warp_markers=? WHERE clip_id=7");
+        src.bind(1,sourceFrames);src.bind(2,blob.bytes.data(),static_cast<int>(blob.bytes.size()));src.exec();
+    }
+    OpRequest edit;
+    edit.opType="project.insertTempoEvent";
+    edit.payload={{"pos",step},{"bpm",55},{"curve",0}};
+    if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("author the Texture tempo step");
+    edit.opType="transport.setLoop";
+    edit.payload={{"on",true},{"start",0},{"end",tickAt(block)}};
+    if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("set the Texture output project Loop");
+    const auto saved=f.temporary.path()/"saved.adi";
+    if (!f.store->saveAs(saved).ok) throw std::runtime_error("save the Texture output project");
+    f.store.reset();
+    StoreError error{};
+    f.store=Store::open(saved,error);
+    if (!f.store) throw std::runtime_error(toString(error));
+
+    TempoMap tempo;
+    tempo.events={{0,120,0},{step,55,0}};
+    const WarpArrangementClock clock(tempo,rate);
+    struct LocalClock {
+        const WarpArrangementClock& clock;
+        double originTick,originFrame;
+        audio::WarpStreamClock view() const noexcept {
+            return {this,[](const void* context,double frame) noexcept {
+                const auto& self=*static_cast<const LocalClock*>(context);
+                return self.clock.tickAtFrame(frame+self.originFrame)-self.originTick;
+            },[](const void* context,double tick) noexcept {
+                const auto& self=*static_cast<const LocalClock*>(context);
+                return self.clock.frameAtTick(tick+self.originTick)-self.originFrame;
+            },clock.maxTicksPerFrame()};
+        }
+    };
+    struct Input {
+        const std::vector<float>& pcm;
+        std::uint64_t pages=0;
+    } input{stereo};
+    const audio::WarpStreamInput reader{&input,[](void* context,std::int64_t frame,std::uint16_t channel) noexcept {
+        auto& src=*static_cast<Input*>(context);
+        if (frame<0 || static_cast<std::size_t>(frame)>=src.pcm.size()/2) return 0.0f;
+        src.pages|=std::uint64_t{1}<<(frame/pageFrames);
+        return src.pcm[static_cast<std::size_t>(frame)*2+channel];
+    }};
+    audio::WarpRenderPlan plan;
+    plan.mode=audio::WarpMode::Texture;plan.sourceFrames=sourceFrames;plan.outputRate=rate;
+    const audio::StreamingWarp scalar(plan,markers,rate,2);
+    std::vector<std::array<float,2>> reference(block);
+    auto lap=std::int64_t{0};
+    std::uint64_t head=0,tail=0;
+    for (std::int64_t frame=0;frame<block;++frame) {
+        if (frame==sampleAt((lap+1)*lapTicks)) ++lap;
+        const auto tick=lap*lapTicks;
+        const auto start=sampleAt(tick);
+        const LocalClock local{clock,static_cast<double>(tick),static_cast<double>(start)};
+        input.pages=0;
+        if (!scalar.renderFrame(frame-start,reader,local.view(),reference[static_cast<std::size_t>(frame)]))
+            throw std::runtime_error("render independent native Texture grains");
+        (frame<seek ? head : tail)|=input.pages;
+    }
+    std::printf("Texture output: unsupported %d first lap frames %lld last lap %lld arms %#llx/%#llx count %d\n",
+                unproved,static_cast<long long>(sampleAt(lapTicks)),static_cast<long long>(lap),
+                static_cast<unsigned long long>(tail),
+                static_cast<unsigned long long>(head),std::popcount(head|tail));
+
+    ReversePageAudit pages;
+    Session session;
+    struct ReleaseOutput {
+        ReversePageAudit& pages;
+        ~ReleaseOutput() { pages.release(); }
+    } release{pages};
+    session.graph().setFadeFrames(0);
+    if (!session.load(*f.store,{}, {2,rate,block})) throw std::runtime_error(session.error());
+    session.transport().locate(seek);
+    constexpr auto outputPage=std::numeric_limits<std::int64_t>::max();
+    constexpr auto outputBit=std::uint64_t{1}<<63;
+    if (!unproved) {
+        pages.blockedPage=outputPage;
+        pages.hold.store(true,std::memory_order_release);
+    }
+    session.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+    auto requested=session.transport();
+    requested.loop(0,block);requested.play();
+    if (unproved) {
+        const auto primed=session.clips()->primeAt(requested,std::chrono::milliseconds(0));
+        const auto ready=reverseSourcesReady(session,seek,block);
+        std::printf("Texture unproved: owner %d driver %d claimed %#llx\n",primed,ready,
+                    static_cast<unsigned long long>(pages.pages.load()));
+        check(lap>8 && !primed && !ready && pages.pages.load()==0 && !session.transport().playing() &&
+                  session.transport().position()==seek && !session.clips()->readErrors(),
+              "uncertified Texture laps refuse both owner and driver readiness without claiming pages");
+        return;
+    }
+
+    check(sampleAt(lapTicks)==3890 && lap==1 && std::popcount(head|tail)==12 && reference[stepFrame][0]>.1f &&
+              reference[stepFrame][1]<-.1f,
+          "independently scheduled Texture grains actually reach twelve raw pages across the tempo step and native lap");
+    const auto early=session.clips()->primeAt(requested,std::chrono::milliseconds(0));
+    waitForReversePageWorker([&] { return pages.waitingPage.load(std::memory_order_acquire)==outputPage; });
+    const auto cold=!reverseSourcesReady(session,seek,block);
+    check(!early && cold && pages.pages.load()==0 && !session.transport().playing() &&
+              session.transport().position()==seek && !session.clips()->readErrors(),
+          "a cold Texture output keeps the owner and driver parked at the requested position");
+    pages.release();
+    const auto primed=session.clips()->primeAt(requested,std::chrono::seconds(5));
+    waitForReverseSources(session,seek,block);
+    const auto claimed=pages.pages.load();
+    const auto nodes=session.clips()->sourcesFor(1);
+    if (nodes.size()!=1) throw std::runtime_error("find the prepared native Texture node");
+    session.transport().play();
+    std::array<float,block> left{},right{};
+    float* out[]{left.data(),right.data()};
+    NodeIo io;
+    io.out=out;io.channels=2;io.sampleRate=rate;io.frames=block-seek;
+    const auto allocations=callbackAllocations.load(),reads=audio::callbackFileIo.load();
+    {
+        audio::CallbackScope callback;
+        nodes.front()->process(io);
+        io.blockOffset=io.frames;
+        io.frames=block-io.frames;
+        nodes.front()->process(io);
+    }
+    std::int32_t different=0;
+    for (std::int32_t i=0;i<block;++i) {
+        const auto at=static_cast<std::size_t>((seek+i)%block), sample=static_cast<std::size_t>(i);
+        different+=!sameReverseStereo({left[sample],right[sample]},reference[at]);
+    }
+    std::printf("Texture worker: split %d/%d claimed %#llx mismatches %d misses %u errors %u\n",
+                block-seek,seek,static_cast<unsigned long long>(claimed),different,
+                session.clips()->underrunSamples(),session.clips()->readErrors());
+    check(primed && claimed==outputBit && !different && !session.clips()->underrunSamples() &&
+              !session.clips()->readErrors() && !session.graph().renderedLatency() &&
+              callbackAllocations.load()==allocations && audio::callbackFileIo.load()==reads,
+          "one Texture worker page reproduces signed PCM through tempo, native lap and split physical wrap");
+}
+
 void reverseNativeEndAtHeldHalfFrame() {
     constexpr std::uint32_t rate = 44100;
     constexpr std::int64_t bpm = 55, tie = 6292;
@@ -3692,6 +3869,8 @@ int main(int argc,char** argv) {
             savedSparseNativePageUnion(12,audio::WarpMode::Beats,17);
             savedSparseNativePageUnion(0,audio::WarpMode::Beats,12,11);
             savedNativeTextureTenPages();
+            savedNativeTextureOutputPage(false);
+            savedNativeTextureOutputPage(true);
         }
         else if(argc==2 && std::string_view(argv[1])=="--long-native-page-proof")nativeLongMiddleLapPaging();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
@@ -3754,6 +3933,8 @@ int main(int argc,char** argv) {
             savedSparseNativePageUnion(12,audio::WarpMode::Beats,17);
             savedSparseNativePageUnion(0,audio::WarpMode::Beats,12,11);
             savedNativeTextureTenPages();
+            savedNativeTextureOutputPage(false);
+            savedNativeTextureOutputPage(true);
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);
