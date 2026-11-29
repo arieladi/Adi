@@ -217,12 +217,38 @@ void run() {
     for (const auto& line : console) std::printf("PD %s\n", line.c_str());
     check(console.empty(), "Pd console is clean through controls MIDI and sample replacements");
 }
+void rePitchTempo() {
+    Fixture f;
+    if (!f.ready) return;
+    auto raw = std::make_unique<device::PdSampleBuffer>();
+    raw->id = 1; raw->channels = 1; raw->frames = 4096; raw->sampleRate = 48000;
+    raw->interleaved.resize(4096);
+    for (std::size_t i = 0; i < raw->interleaved.size(); ++i)
+        raw->interleaved[i] = static_cast<float>(i) / 4096.f;
+    check(f.pd.publishSample(1, device::prepareOneShotSample(std::move(raw))), "Pd Re-Pitch sample publishes");
+    check(f.pd.sendParameter(device::OneShot::Mode + 1, 1) &&
+          f.pd.sendParameter(device::OneShot::WarpMode + 1, 1), "Pd canvas routes Re-Pitch mode");
+    device::LibPdEngine::Transport transport;
+    transport.bpm = 240;
+    f.pd.setTransport(transport);
+    auto trigger = note(1);
+    trigger.dim = 72;
+    f.block(&trigger); f.block(); f.block();
+    check(f.left[40] > 0 && f.left[41] - f.left[40] == 2.f / 4096.f,
+          "Pd [adi.transport] drives Re-Pitch at 240 BPM independently of the note");
+    transport.bpm = 120;
+    f.pd.setTransport(transport);
+    f.block(); f.block(); f.block();
+    check(f.left[41] - f.left[40] == 1.f / 4096.f && f.realtime,
+          "Pd Re-Pitch follows a new tempo on the held note without allocating");
+}
 }
 int main() {
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetAllocHook(allocationHook);
 #endif
     run();
+    rePitchTempo();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

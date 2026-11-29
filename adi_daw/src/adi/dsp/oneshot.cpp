@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "oneshot.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/controller_data.hpp"
 #include "adi/engine/mpe_input.hpp"
+#include "adi/engine/transport.hpp"
 #include "adi/textproj.hpp"
 #include <algorithm>
 #include <bit>
@@ -154,7 +156,10 @@ constexpr Spec specs[]{{"mode", "Mode", "", 0, 2, 0, 3},
                        {"fe_repeat", "Filter env repeat", "quarter notes", .0625, 16, 1, 0},
                        {"pe_loop", "Pitch env loop", "", 0, 4, 0, 5},
                        {"pe_loop_time", "Pitch env loop time", "ms", .1, 20000, 100, 0},
-                       {"pe_repeat", "Pitch env repeat", "quarter notes", .0625, 16, 1, 0}};
+                       {"pe_repeat", "Pitch env repeat", "quarter notes", .0625, 16, 1, 0},
+                       {"warp_mode", "Warp mode", "", 0, 1, 0, 2},
+                       {"warp_beats", "Warp as (0 = Sample tempo)", "quarter notes", 0, 256, 0, 0},
+                       {"warp_duration", "Warp duration", "", 0, 2, 1, 3}};
 // SC-482: Spread at 100 % detunes its two voices this far apart in cents, half
 // up and half down, and pans them hard left and right (ADI's span and law:
 // Live's are a reading still to take). Each voice plays at half the level, so
@@ -257,6 +262,12 @@ std::string OneShot::paramText(const std::string &id, double n) const {
                 return std::array{"Off", "Glide", "Portamento"}[k];
             if (i == AmpLoopMode || i == FilterEnvLoopMode || i == PitchEnvLoopMode)
                 return std::array{"None", "Trigger", "Loop", "Beat", "Sync"}[k];
+            if (i == WarpMode)
+                return std::array{"Off", "Re-Pitch"}[k];
+            if (i == WarpBeats && value == 0)
+                return "Sample tempo";
+            if (i == WarpDuration)
+                return std::array{"Half", "Normal", "Double"}[k];
             if (specs[i].steps == 2)
                 return value > 0 ? "On" : "Off";
             return std::to_string(value) + " " + specs[i].unit;
@@ -660,6 +671,22 @@ void OneShot::queueNoteGain(double gain, bool reverse, double cents, double pan,
     ++noteGainCount_;
 }
 
+double OneShot::sourceTempo(const Sample &s, const std::array<double, Count> &p) noexcept {
+    if (p[WarpMode] == 0)
+        return p[SampleBpm];
+    double bpm = p[SampleBpm];
+    if (p[WarpBeats] > 0) {
+        // The same two endpoint markers as an affine clip warp. A fit
+        // is expressed in quarter notes and resolved to the clip tick grid.
+        const auto ticks = std::max<std::int64_t>(1, std::llround(p[WarpBeats] * textproj::kPPQ));
+        const std::array<WarpMarker, 2> markers{{{}, {static_cast<std::int64_t>(s.frames()), ticks}}};
+        bpm = audio::sourceTempoBpm(markers, s.rate);
+    }
+    // Twice the assigned beats for the same source frames means twice the
+    // source BPM, so the source plays at half speed at a fixed song tempo.
+    return std::ldexp(bpm, static_cast<int>(p[WarpDuration]) - 1);
+}
+
 // DF-E46: the source region a Slice-mode key plays, or false for a key with
 // no slice. Every Slice By mode refuses a slice that begins at or past End
 // and cuts one that runs past it, unless Slice Playback is Thru.
@@ -671,7 +698,7 @@ bool OneShot::slice(int key, const Sample &s, const std::array<double, Count> &p
     double from = 0, to = end;
     if (by < 2) {
         const double size = by == 0 ? (end - begin) / p[Regions]
-                                    : s.rate * 60 / p[SampleBpm] * p[BeatDivision];
+                                    : s.rate * 60 / sourceTempo(s, p) * p[BeatDivision];
         from = begin + key * size;
         if (p[SlicePlayback] != 2)
             to = std::min(end, from + size);
@@ -1095,6 +1122,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     double feLoopSamples = 1, peLoopSamples = 1, feRelease = 1, peRelease = 1, feRepeat = 1,
            peRepeat = 1;
     const Travel travel = travel_;  // SC-483: this call's, for every voice
+    double warpSourceTempo = 0;
     // The cutoff moved by `octaves`: 0 is the knob's own cutoff (exp2(0) is 1).
     // The caller sums the LFO's, OneShot's envelope, key and velocity, and
     // last the Sampler's filter and Aux envelopes (SC-483) into `octaves`,
@@ -1111,6 +1139,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         sustain = std::pow(10., p[Sustain] / 20.);
         velocityAmount = p[VelToVol] / 100.;
         level = std::pow(10., (zone.tone.gainDb + p[Volume]) / 20.);
+        warpSourceTempo = s && p[WarpMode] > 0 ? sourceTempo(*s, p) : 0;
         classic = p[Mode] == 0;
         lfoHeard = p[LfoPitch] != 0 || p[LfoVolume] != 0 || p[LfoPan] != 0 || p[LfoFilter] != 0;
         filterEnvHeard = p[FilterEnvAmount] != 0;
@@ -1190,6 +1219,30 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         int n = std::min(io.frames - i, kStretch);
         if (next < io.events.count)
             n = std::clamp(io.events.first[next].frame - frame, 1, n);
+        const bool rePitch = warpSourceTempo > 0;
+        double warpIncrement = 0;
+        if (rePitch) {
+            const auto *transport = io.transport;
+            double bpm = io.deviceTransport ? io.deviceTransport->bpm : transport ? transport->bpm : 120.;
+            if (!io.deviceTransport && transport && transport->deviceClock && transport->devicePosition) {
+                // Use the same input clock as the unsmoothed MIDI stream.
+                // Opting the instrument into graph-wide position routing
+                // would also change the timing of saved Warp-off projects.
+                const auto *clock = transport->deviceClock;
+                const auto sample = clock->inputSample(frame, 0);
+                const auto position = transport->devicePosition(transport->deviceClockContext, sample);
+                bpm = position.bpm;
+                n = std::clamp(clock->inputContiguousFrames(sample, n), 1, n);
+                if (position.playing && position.nextChange > sample &&
+                    sample > position.nextChange - n)
+                    n = static_cast<int>(position.nextChange - sample);
+            }
+            if (!std::isfinite(bpm) || bpm <= 0)
+                bpm = 120.;
+            warpIncrement = s->rate / rate_ * (bpm / warpSourceTempo);
+            if (!std::isfinite(warpIncrement) || warpIncrement <= 0)
+                warpIncrement = s->rate / rate_ * (120. / warpSourceTempo);
+        }
         for (int c = 0; c < 2; ++c)
             std::fill_n(acc[c], n, 0.);
         if (s)
@@ -1218,18 +1271,31 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // The loop the voice is in, if it is in one: from..to.
                     const double from = sustainLoop ? v.loop : v.releaseLoop;
                     const double to = sustainLoop ? v.loopEnd : v.end;
-                    const double fadePercent = sustainLoop ? zone.crossfadePercent : zone.loops.releaseFade * 100;
+                    // Simpler disables the loop crossfade while warped.
+                    const double fadePercent = rePitch ? 0. :
+                        sustainLoop ? zone.crossfadePercent : zone.loops.releaseFade * 100;
                     const bool turns = sustainLoop ? zone.loops.pingPong : zone.loops.release == 3;
                     // One read position through the loop it is in: false when
                     // it has run past the end with no loop to hold it (it is
                     // left there). A fresh Travel's loop is OneShot's own.
-                    const auto travelOn = [&](double &at, bool &back) {
+                    const auto travelOn = [&](double &at, bool &back, double &remainder) {
                         if (back && !(sustainLoop || tailLoop))
                             back = false;
+                        if (rePitch) {
+                            // The tempo ratio itself is rounded. Recognize the
+                            // final rounding step at an exact fitted boundary.
+                            const double edge = back ? from : to;
+                            if (std::abs(at - edge) <= std::numeric_limits<double>::epsilon() *
+                                                          std::max(1., std::abs(edge))) {
+                                at = edge;
+                                remainder = 0;
+                            }
+                        }
                         if (back) {
                             if (at <= from) {
                                 at = std::min(from + (from - at), to);
                                 back = false;
+                                remainder = 0;
                             }
                             return true;
                         }
@@ -1237,6 +1303,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             return true;
                         if (!(sustainLoop || tailLoop))
                             return false;
+                        remainder = 0;
                         if (turns) {
                             at = std::max(to - (at - to), from);
                             back = true;
@@ -1249,8 +1316,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // SC-482 Spread: each of the note's two voices loops on
                     // its own; out of the loop, the note ends when both have.
                     const bool spreading = spreadAmount > 0;
-                    const bool first = travelOn(v.position, v.backward);
-                    const bool second = spreading && travelOn(v.position2, v.backward2);
+                    const bool first = travelOn(v.position, v.backward, v.warpRemainder);
+                    const bool second = spreading && travelOn(v.position2, v.backward2, v.warpRemainder2);
                     if (!first && !second) {
                         v.active = false;
                         break;
@@ -1417,7 +1484,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             v.increment2 = s->rate / rate_ * std::exp2((pitch - spreadSt) / 12.);
                         }
                     }
-                    const double increment = v.increment;
+                    // In Re-Pitch, tempo is the only pitch/rate source.
+                    const double increment = rePitch ? warpIncrement : v.increment;
+                    const double increment2 = rePitch ? warpIncrement : v.increment2;
                     double amplitude = v.gain * v.env * (1 - velocityAmount + velocityAmount * v.velocity) *
                                        level * (1 - p[LfoVolume] / 200. * midi.modulation * (1 - lfo)) * auxGain;
                     const double fadeOutSamples = std::max(1., rate_ * p[FadeOut] * .001);
@@ -1485,7 +1554,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             source(at, heard);
                             double half = .5;
                             if (!classic)
-                                half *= std::min(1., (v.end - at) / (k2 == 0 ? v.increment : v.increment2) /
+                                half *= std::min(1., (v.end - at) / (k2 == 0 ? increment : increment2) /
                                                          fadeOutSamples);
                             const double side = k2 == 0 ? -spreadAmount : spreadAmount;
                             for (int c = 0; c < 2; ++c)
@@ -1519,19 +1588,32 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         acc[c][k] += x * amplitude *
                                      (pan == 0 ? 1. : std::sqrt(std::clamp(1 + (c == 0 ? -pan : pan), 0., 2.)));
                     }
-                    if (v.backward)
-                        v.position -= increment;
-                    else
-                        v.position += increment;
+                    const auto advance = [rePitch](double &at, bool back, double step, double &remainder) {
+                        if (rePitch) {
+                            // Compensate repeated fractional source steps so
+                            // a fit does not pick up an extra output sample.
+                            const double delta = (back ? -step : step) - remainder;
+                            const double updated = at + delta;
+                            remainder = (updated - at) - delta;
+                            at = updated;
+                        } else {
+                            remainder = 0;
+                            if (back)
+                                at -= step;
+                            else
+                                at += step;
+                        }
+                    };
+                    advance(v.position, v.backward, increment, v.warpRemainder);
                     // Without Spread the second voice rides with the first, so
                     // an amount raised mid-note splits them from where it is.
                     if (!spreading) {
                         v.position2 = v.position;
                         v.backward2 = v.backward;
-                    } else if (v.backward2)
-                        v.position2 -= v.increment2;
-                    else
-                        v.position2 += v.increment2;
+                        v.warpRemainder2 = v.warpRemainder;
+                    } else {
+                        advance(v.position2, v.backward2, increment2, v.warpRemainder2);
+                    }
                     ++v.played;
                 }
             }

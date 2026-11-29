@@ -77,6 +77,16 @@ The filter and pitch envelopes have their own Loop choosers (`Filter env loop`,
 on their own levels, in every mode (both envelopes run in every mode); in
 Trigger an envelope plays on through note-off and releases at its decay's end.
 
+`Warp mode` offers Off and Re-Pitch. Re-Pitch follows song tempo by changing
+speed and pitch together. Notes still trigger voices and slices, and
+independent pitch changes and loop crossfades are bypassed while warped.
+The sample tempo establishes the fit when `Warp as` is zero. Enter a number
+of quarter notes to give the sample an explicit duration, then use
+`Warp duration` to halve or double it. The fit follows tempo changes while
+a note sounds. This mode fits two endpoints. Importing intermediate Warp
+Markers and the modes that stretch time independently of pitch need their
+own work.
+
 Since DEV-21 step 1 the ranges, units and defaults of the controls OneShot
 shares with Simpler are Live 12.4's own, read from the default Simpler preset
 that build ships (Volume -36..36 dB at -12; Attack 0.1 ms to 20 s at 0.1 ms;

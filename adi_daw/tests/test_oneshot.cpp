@@ -5,6 +5,7 @@
 #include "adi/pd_builtins/oneshot_midi.hpp"
 #include "adi/pd_builtins/oneshot_sample.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/transport.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #define ADI_TEST_COUNT_REPLACED_DELETE
@@ -1556,6 +1557,118 @@ void oneShotRegion() {
     const auto together = playNotes(d, 700, {{0, 60}, {500, 72}});
     check(std::abs(together[600] - .8) < 1e-6, "Classic with Voices 8: both notes sound (.6 + .2)");
 }
+// SC-482: pitch locked to song tempo in Re-Pitch, including a boundary
+// inside a real-time render call and the original unwarped parameter vector.
+void rePitchWarp() {
+    constexpr int sourceFrames = 1200;
+    constexpr int renderFrames = 6400;
+    OneShot d;
+    configure(d);
+    set(d, OneShot::Mode, 1);
+    std::vector<float> ramp(sourceFrames);
+    for (std::size_t i = 0; i < ramp.size(); ++i)
+        ramp[i] = .25f + static_cast<float>(i) / 4096.f;
+    check(d.publishSample(ramp, 1, 48000), "Re-Pitch ramp publishes");
+    const auto play = [&](double bpm, int block, std::uint16_t key = 60, bool tempoChange = false) {
+        d.release();
+        d.prepare(48000, block);
+        std::vector<float> left(renderFrames), right(renderFrames);
+        engine::Transport clock;
+        clock.play();
+        engine::TransportInfo transport{.playing=true, .bpm=bpm};
+        if (tempoChange) {
+            transport.deviceClock = &clock;
+            transport.devicePosition = [](const void*, std::int64_t sample) noexcept {
+                engine::DeviceTransport position;
+                position.playing = true;
+                position.bpm = sample < 512 ? 120. : 240.;
+                if (sample < 512)
+                    position.nextChange = 512;
+                return position;
+            };
+        }
+        const engine::Event note{0, engine::EventType::NoteOn, 0, key, 1, 0, 1};
+        bool noAllocation = true;
+        for (int frame = 0; frame < renderFrames; frame += block) {
+            float *out[]{left.data() + frame, right.data() + frame};
+            engine::NodeIo io{};
+            io.out = out;
+            io.channels = 2;
+            io.frames = std::min(block, renderFrames - frame);
+            io.transport = &transport;
+            if (frame == 0)
+                io.events = {&note, 1};
+            allocations = 0;
+            audit = true;
+            d.process(io);
+            audit = false;
+            noAllocation = noAllocation && allocations == 0;
+            clock.advance(io.frames);
+        }
+        check(noAllocation, "Re-Pitch performs no callback allocation");
+        return left;
+    };
+    const auto oldControls = d.saveState("component");
+    const auto legacy = play(120, 257);
+    check(play(240, 257) == legacy && play(120, 257, 72) != legacy,
+          "Warp Off keeps pitch key-dependent and tempo-independent");
+    set(d, OneShot::WarpMode, 1);
+    const auto normal = play(120, 257);
+    const auto fast = play(240, 257);
+    check(normal == legacy && normal == play(120, 257, 72),
+          "Re-Pitch at source tempo runs at unity and locks note transposition");
+    check(fast[200] == ramp[400] && fast[599] == ramp[1198] && fast[600] == 0,
+          "Doubling song tempo doubles source read rate and halves duration");
+    set(d, OneShot::Transpose, 12);
+    set(d, OneShot::Detune, 30);
+    check(fast == play(240, 127, 72), "Independent transposition and block size leave Re-Pitch unchanged");
+    set(d, OneShot::Transpose, 0);
+    set(d, OneShot::Detune, 0);
+
+    const auto dynamic = play(120, 700, 60, true);
+    check(dynamic == play(120, 257, 60, true) && dynamic[511] == ramp[511] &&
+              dynamic[512] == ramp[512] && dynamic[513] == ramp[514],
+          "Exact clock tempo change updates the running voice at frame 512 across block partitions");
+
+    set(d, OneShot::WarpBeats, .125);
+    const auto fitted = play(120, 257);
+    check(fitted[2999] > 0 && fitted[3000] == 0, "Warp as an eighth of a quarter fits 3000 frames at 120 BPM");
+    set(d, OneShot::WarpDuration, 0);
+    const auto half = play(120, 257);
+    check(half[1499] > 0 && half[1500] == 0, "Half shrinks the fit to 1500 frames");
+    set(d, OneShot::WarpDuration, 2);
+    const auto twice = play(120, 257);
+    check(twice[5999] > 0 && twice[6000] == 0, "Double expands the fit to 6000 frames");
+
+    auto old = nlohmann::json::from_cbor(oldControls);
+    auto &params = old.at("params");
+    params.erase(params.begin() + OneShot::WarpMode, params.end());
+    check(d.loadState("component", nlohmann::json::to_cbor(old)) && play(120, 257) == legacy,
+          "Saved pre-Warp controls restore default Off and sample-identical playback");
+    set(d, OneShot::Mode, 0);
+    set(d, OneShot::LoopOn, 1);
+    set(d, OneShot::LoopLength, 50);
+    const auto hardLoop = play(120, 257);
+    set(d, OneShot::Fade, 50);
+    check(play(120, 257) != hardLoop, "Unwarped loop applies its crossfade");
+    set(d, OneShot::WarpMode, 1);
+    check(play(120, 257) == hardLoop, "Warp suppresses the crossfade without changing the saved setting");
+    set(d, OneShot::Mode, 2);
+    set(d, OneShot::SliceBy, 1);
+    set(d, OneShot::BeatDivision, .25);
+    set(d, OneShot::WarpBeats, 1);
+    const auto beatSlice = play(120, 257, 37);
+    check(beatSlice[100] > ramp[300] && beatSlice[5999] > 0 && beatSlice[6000] == 0,
+          "A beat slice uses the fitted sample grid and plays its selected quarter-note subdivision");
+    set(d, OneShot::Mode, 1);
+    set(d, OneShot::WarpBeats, 0);
+    check(d.publishSample(tone(12000), 1, 48000), "Re-Pitch spectral fixture publishes");
+    const auto unison = steady(play(120, 257));
+    const auto up = steady(play(240, 257));
+    check(std::abs(bin(unison, 64) - .4) < 1e-6 && std::abs(bin(up, 128) - .4) < 1e-6,
+          "Re-Pitch turns a 750 Hz source into 1500 Hz when song tempo doubles");
+}
+
 // SC-482, the parity list's tests for rows OneShot already plays: Sample gain
 // apart from Volume in every mode; Transpose and Detune as frequency ratios;
 // Retrigger on and off on one key; the voice limit stealing the oldest; Snap
@@ -1947,6 +2060,7 @@ int main() {
     ampEnvelopeLoop();
     loopFadeAndRegionStart();
     oneShotRegion();
+    rePitchWarp();
     soundControls();
     modEnvelopeLoops();
     lfoControls();

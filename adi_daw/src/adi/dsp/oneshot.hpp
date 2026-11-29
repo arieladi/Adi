@@ -106,6 +106,9 @@ class OneShot final : public DeviceInstance {
         PitchEnvLoopMode,
         PitchEnvLoopTime,
         PitchEnvRepeat,
+        WarpMode,
+        WarpBeats,
+        WarpDuration,
         Count
     };
     /// SC-482: the filter circuits, as Live's two choosers name them. Low- and
@@ -371,6 +374,8 @@ class OneShot final : public DeviceInstance {
         // backward2: that voice on its way back in a forward-and-back loop.
         double position2 = 0, increment2 = 0, spreadSeen = 0;
         bool backward2 = false;
+        // Rounding remainders for the two read positions when tempo-warped.
+        double warpRemainder = 0, warpRemainder2 = 0;
         // SC-482 amp envelope loop: stage 4 is the return to 0 (its step a
         // sample). Beat counts quarter notes from note-on, Sync from the song's
         // position at note-on (NaN: the transport was stopped, so Sync counts
@@ -402,6 +407,7 @@ class OneShot final : public DeviceInstance {
     Travel travel_{};
     void updateSampleZone(SampleZone &, const std::array<double, Count> &) const noexcept;
     void event(const engine::Event &, SampleZone &, std::array<double, Count> &) noexcept;
+    static double sourceTempo(const Sample &, const std::array<double, Count> &) noexcept;
     static bool slice(int key, const Sample &s, const std::array<double, Count> &p, double &begin,
                       double &end) noexcept;
     void noteOn(const engine::Event &, const SampleZone &, const std::array<double, Count> &) noexcept;
