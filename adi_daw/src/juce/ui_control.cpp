@@ -290,6 +290,8 @@ int keyCode(const Json &params) {
     const auto name = juce::String(value.get<std::string>());
     if (name.length() == 1)
         return static_cast<int>(juce::CharacterFunctions::toUpperCase(name[0]));
+    if (name.equalsIgnoreCase("space"))
+        return juce::KeyPress::spaceKey;
     const auto parsed = juce::KeyPress::createFromDescription(name);
     if (!parsed.isValid())
         throw std::runtime_error("Unknown key");
