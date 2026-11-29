@@ -172,8 +172,9 @@ public:
     bool publishCandidate(PreparedGraph&, const std::function<bool()>& admit, std::string& error, Selection);
     [[nodiscard]] bool isAnnouncedCurrent(const GraphTransportState&, std::uint64_t seq) const noexcept;
     bool withdrawDriverCandidate(const GraphTransportState&, std::uint64_t previousSeq, std::string& error);
-    [[nodiscard]] static bool matchingPhysicalCompensation(const PublishedGraph&,const PublishedGraph&,
-                                                           std::uint64_t physicalBlock) noexcept;
+    // Driver only, for a clock capture that has already used the old latency.
+    [[nodiscard]] static Graph::PhysicalCompensation comparePhysicalCompensation(
+        const PublishedGraph&, const PublishedGraph&, std::uint64_t physicalBlock) noexcept;
 
     /// Owner only. A timed offer cannot open a device format fence before its cut.
     [[nodiscard]] std::pair<double,std::int32_t> publishedFormat() const noexcept {

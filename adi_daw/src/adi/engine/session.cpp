@@ -5050,9 +5050,17 @@ bool Session::TimingView::admitLink(const void* context, const PublishedGraph& o
         current->spec.maxFrames != next->spec.maxFrames || current->spec.precision != next->spec.precision ||
         current->spec.delayCompensation != next->spec.delayCompensation ||
         next->session->recording_->armedOnDriver() ||
-        next->session->recordingForDevices_.load(std::memory_order_acquire) ||
-        !GraphHost::matchingPhysicalCompensation(oldGraph, newGraph, physicalBlock))
+        next->session->recordingForDevices_.load(std::memory_order_acquire))
         return false;
+    switch (GraphHost::comparePhysicalCompensation(oldGraph,newGraph,physicalBlock)) {
+    case Graph::PhysicalCompensation::Mismatch:
+        if (receipt.reject()) offer.noteRejection(receipt.request);
+        return false;
+    case Graph::PhysicalCompensation::Settling:
+        return false;
+    case Graph::PhysicalCompensation::Match:
+        break;
+    }
     if (!next->sourceReadiness(transport, io.frames)) return false;
     if (launcher && !next->launchAudio->freezeIdleClock(*launcher, *current->launchAudio,
                                                       current->launchBlock(io.frames), transport)) {

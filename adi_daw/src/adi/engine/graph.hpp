@@ -1117,6 +1117,10 @@ public:
         return (version & 1u) == 0 && version == pdcApplied_;
     }
 
+    enum class PhysicalCompensation { Settling, Mismatch, Match };
+    // Driver only, on two pinned plans with matching authored route keys.
+    [[nodiscard]] PhysicalCompensation comparePhysicalCompensation(const Graph&) const noexcept;
+
     /// ADR-0085. Allocate insufficient edge capacity here, on the owner. Audio
     /// admits offers at a physical boundary, carries the current audible tap
     /// into the larger ring, then primes the pending target's history before
