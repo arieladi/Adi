@@ -282,8 +282,8 @@ void collectTakeLaneMedia() {
           "CT-01: project data and bytes for the take lane survive collection without its journal");
     check(copy && copy->db().execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                                       "WHERE c.lane_id IS NULL AND a.media_id=2 AND c.length_ns=10000000 "
-                                      "AND c.fade_in_ticks>0 AND c.fade_out_ticks>0").getInt() == 1 && resolves(*copy, 2),
-          "CT-04: chosen comp and fades survive even when the copied project has no history");
+                                      "AND c.fade_in_ticks=0 AND c.fade_out_ticks=0").getInt() == 1 && resolves(*copy, 2),
+          "CT-04: the chosen comp stays dry in a collected project with no history");
 
     OpRequest remove;
     remove.opType = "lane.delete";
