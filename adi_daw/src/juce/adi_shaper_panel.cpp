@@ -2,6 +2,7 @@
 #include "adi_shaper_panel.hpp"
 #include "adi/dsp/adi_shaper.hpp"
 #include "adi/dsp/adi_shaper_wave.hpp"
+#include "adi/dsp/adi_shaper_draw.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -1506,6 +1507,72 @@ void AdiShaperPanel::showSyncDivisions() {
                                safe->selectSyncDivision(choice - 1);
                        });
 }
+void AdiShaperPanel::transformCurve(CurveCommand command) {
+    if (!freeCurve() || drag_ != Drag::None) return;
+    const auto& current = points();
+    if (current.empty()) return;
+    namespace draw = dsp::shaper_draw;
+    // Keep both neighbours of the selected span for the shared drawing functions. A marquee
+    // may skip points within its horizontal span; those points return unchanged after the edit.
+    const bool selected = !group_.empty() && selectedCurve_ == current;
+    const double from = selected ? current[group_.front()].x : 0.;
+    const double to = selected ? current[group_.back()].x : 1.;
+    draw::Points curve;
+    std::vector<std::size_t> preserved;
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        const auto& pt = current[i];
+        if (selected && pt.x >= from && pt.x <= to && !std::binary_search(group_.begin(), group_.end(), i))
+            preserved.push_back(i);
+        else
+            curve.push_back({pt.x, pt.y, pt.bend, static_cast<draw::Shape>(pt.shape)});
+    }
+    switch (command) {
+    case CurveCommand::Smooth: draw::smooth(curve, from, to, .5); break;
+    case CurveCommand::Snap: draw::snap(curve, from, to, 32); break;
+    case CurveCommand::DoubleTime: draw::repeatSelection(curve, from, to, 2); break;
+    case CurveCommand::TripleTime: draw::repeatSelection(curve, from, to, 3); break;
+    case CurveCommand::FlipHorizontal: draw::flipHorizontal(curve, from, to); break;
+    case CurveCommand::FlipVertical: draw::flipVertical(curve, from, to); break;
+    }
+    std::vector<Point> edited;
+    edited.reserve(curve.size() + preserved.size());
+    for (const auto& pt : curve) edited.push_back({pt.x, pt.y, pt.bend, static_cast<Shape>(pt.shape)});
+    // Restore the original order at coincident x coordinates (two points can encode a hard step).
+    for (const auto index : preserved) {
+        const auto& pt = current[index];
+        const auto less = [](const Point& a, const Point& b) { return a.x < b.x; };
+        const auto oldFirst = std::lower_bound(current.begin(), current.end(), pt, less);
+        const auto [first, last] = std::equal_range(edited.begin(), edited.end(), pt, less);
+        const auto ordinal = static_cast<std::ptrdiff_t>(index) - (oldFirst - current.begin());
+        edited.insert(first + std::min(ordinal, last - first), pt);
+    }
+    if (edited == current) return;
+    startNodes(Drag::Stroke);
+    if (drag_ != Drag::Stroke) return;
+    updateNodes(std::move(edited));
+    finish(Phase::End);
+}
+
+juce::PopupMenu AdiShaperPanel::curveMenu() {
+    juce::PopupMenu menu;
+    if (!freeCurve()) return menu;
+    menu.addSectionHeader(group_.empty() ? "Whole curve" : "Selected points");
+    const auto add = [&](const char* title, CurveCommand command) {
+        juce::Component::SafePointer<AdiShaperPanel> safe(this);
+        menu.addItem(title, [safe, target = key_, selection = group_, drawn = points(), command] {
+            if (safe && safe->key_ == target && safe->group_ == selection && safe->points() == drawn)
+                safe->transformCurve(command);
+        });
+    };
+    add("Smooth", CurveCommand::Smooth);
+    add("Snap to grid", CurveCommand::Snap);
+    add("Double time", CurveCommand::DoubleTime);
+    add("Triple time", CurveCommand::TripleTime);
+    add("Flip horizontally", CurveCommand::FlipHorizontal);
+    add("Flip vertically", CurveCommand::FlipVertical);
+    return menu;
+}
+
 void AdiShaperPanel::showStages(Pos) {
     juce::PopupMenu menu;
     for (int s = 0; s < static_cast<int>(stageIds.size()); ++s)
@@ -1529,6 +1596,10 @@ void AdiShaperPanel::mouseDown(const juce::MouseEvent &e) {
     const auto p = logical(e.position);
     previous_ = down_ = p;
     clearPenPreview();
+    if ((e.mods.isRightButtonDown() || (!isPen() && e.mods.isPopupMenu())) && freeCurve() && graph().contains(p)) {
+        curveMenu().showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
+        return;
+    }
     const bool pointerTool = tool_ == Tool::Edit || (isPen() && (e.mods.isCtrlDown() || e.mods.isShiftDown()));
     if (pointerTool && e.getNumberOfClicks() == 1 && freeCurve() && !group_.empty() &&
         startGroup(p))
