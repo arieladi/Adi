@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Kept Freeze and Bounce verification
+on:
+  push:
+    branches: [verify/audio-files-kept-renders-msvc]
+permissions:
+  contents: read
+concurrency:
+  group: audio-files-kept-renders-${{ github.sha }}
+  cancel-in-progress: true
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check the local test filesystem
+        shell: pwsh
+        run: Get-Volume -DriveLetter C | Select-Object DriveLetter,FileSystemType,DriveType | Format-List
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh
+      - name: Build and test with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git -C s rev-parse HEAD)" = "$GITHUB_SHA"
+          build="C:/b/rt-${GITHUB_RUN_ID}"
+          test_temp="C:/b/rt-temp-${GITHUB_RUN_ID}"
+          mkdir -p "$test_temp"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target adi_document_freeze_recipe_tests adi_freeze_commands_tests adi_material_commands_tests adi_document_owned_import_tests adi_retirement_ledger_tests adi_media_reachability_fuzz_tests adi_song_trash_dispatch_tests adi_collect_export_tests adi_collect_export_admission_tests adi_background_budget_tests adi_decode_tests adi_analysis_cache_tests
+          TEMP="$test_temp" TMP="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --timeout 300 -R '^adi_(document_freeze_recipe|freeze_commands|material_commands|document_owned_import|retirement_ledger|media_reachability_fuzz|song_trash_dispatch|collect_export|collect_export_admission|background_budget|decode|analysis_cache)_tests$'
+  full-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned dependencies
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build the entire headless set
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-retirement"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4
+      - name: Run the entire headless set except performance tests
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-retirement"
+          test_temp="$RUNNER_TEMP/adi-retirement-tmp"
+          mkdir -p "$test_temp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 4 -LE performance
