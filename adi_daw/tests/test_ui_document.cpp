@@ -6,10 +6,12 @@
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/library/index.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/recording_commands.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/ui/playback_problems.hpp"
 #include "adi/ui/plugin_hold_off.hpp"
@@ -3721,6 +3723,147 @@ void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
     check(uncounted && uncounted->ok && uncounted->message.find("dropout") == std::string::npos,
           "dropouts: a device that cannot count its dropouts adds nothing");
 }
+// ADR-0271 d13/d14: a take recovered after a crash lands saying where the disk could not keep up, in the
+// words a live take uses. The take is made by the engine's recorder on the project (its free-space check
+// holds the writer, as a slow disk would, so the small ring fills and three blocks become a gap) and is
+// left on disk unplaced, as a crash leaves it; the document then recovers and lands it.
+void recoveredTakeSaysItsGaps(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto file = dir / "recovered-gaps.adi";
+    std::string error;
+    {
+        auto created = ui::ProjectDocument::open(file, true, {}, error);
+        check(created != nullptr, "recovered gaps: a project to recover into");
+        if (!created)
+            return;
+    }
+    const auto root = dir / "takes";
+    fs::create_directories(root);
+    constexpr std::uint32_t block = 128;
+    constexpr std::int64_t songStart = 12 * 48000;
+    constexpr std::uint64_t total = 7 * block;
+    const auto sample = [](std::uint64_t frame) { return static_cast<float>(frame + 1) / 8192.f; };
+    engine::recording_recovery::LaunchTake launch;
+    {
+        StoreError opened{};
+        auto store = Store::open(file, opened);
+        check(store != nullptr, "recovered gaps: open the project for the engine's recorder");
+        if (!store)
+            return;
+        // Declared before the Session, so that the writer never outlives them.
+        std::atomic<unsigned> spaceChecks{0};
+        std::atomic<bool> holdWriter{true};
+        engine::Session session;
+        struct Release {
+            std::atomic<bool> &hold;
+            ~Release() { hold.store(false); }
+        } release{holdWriter};
+        engine::SessionSpec format{2, 48000, static_cast<int>(block)};
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store, {}, format)) {
+            check(false, "recovered gaps: load the project into the engine");
+            return;
+        }
+        engine::AudioRecordingSpec request;
+        request.workFolder = root;
+        request.sampleRate = 48000;
+        request.maxFrames = block;
+        request.ringFrames = 2 * block;
+        request.targets = {{4, {0}}};
+        request.freeSpace = [&](const fs::path &) -> std::optional<std::uintmax_t> {
+            if (spaceChecks.fetch_add(1) > 0)
+                while (holdWriter.load())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return std::uintmax_t{1} << 40;
+        };
+        if (!adi::recording::configureRecovery(*store, request, error) || !session.startRecording(request, error)) {
+            check(false, error.c_str());
+            return;
+        }
+        session.transport().locate(songStart);
+        session.transport().play();
+        std::array<float, block> source{};
+        const float *inputs[]{source.data()};
+        std::array<float, 2 * block> out{};
+        float *outputs[]{out.data(), out.data() + block};
+        std::uint64_t stream = 0;
+        const auto feed = [&] {
+            for (std::uint32_t frame = 0; frame < block; ++frame)
+                source[frame] = sample(stream + frame);
+            engine::AudioIo io;
+            io.in = inputs;
+            io.numIn = 1;
+            io.out = outputs;
+            io.numOut = 2;
+            io.frames = static_cast<int>(block);
+            io.streamTimeSamples = static_cast<std::int64_t>(stream);
+            session.process(io);
+            stream += block;
+        };
+        // Two blocks fill the ring; the next three find no room: one gap of 384 frames (8 ms) at frame 256.
+        for (int count = 0; count < 5; ++count)
+            feed();
+        holdWriter.store(false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (session.recording().queuedFrames() != 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (int count = 0; count < 2; ++count)
+            feed();
+        session.recording().stop();
+        engine::AudioIo idle;
+        idle.frames = 1;
+        idle.out = outputs;
+        idle.numOut = 2;
+        session.process(idle);
+        std::optional<engine::AudioRecordingResult> recorded;
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+             !recorded && std::chrono::steady_clock::now() < until;) {
+            recorded = session.recording().poll();
+            if (!recorded)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(recorded && recorded->failure == engine::RecordingFailure::None && recorded->frames == total &&
+                  recorded->gaps().size() == 1,
+              "recovered gaps: the slow disk left one gap in the take, which went on");
+        if (!recorded || recorded->gaps().size() != 1)
+            return;
+        launch.directory = recorded->directory();
+        launch.recordingId = recorded->recordingId();
+        launch.sourceProject = request.sourceProject;
+        launch.projectUuid = request.recoveryProjectUuid;
+        launch.tracks = {4};
+    } // The take stays on disk, unplaced, as a crash leaves it; the project is closed.
+    auto doc = ui::ProjectDocument::open(file, false, {}, error);
+    check(doc != nullptr, "recovered gaps: reopen the project");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(launch), "recovered gaps: start recovering the take");
+    check(doc->settleRecording(), "recovered gaps: the recovery lands");
+    const auto landed = doc->takeLanded();
+    if (landed)
+        std::printf("recovered gaps: %s\n", landed->message.c_str());
+    check(landed && landed->ok && landed->clips.size() == 1 &&
+              landed->message.rfind("Recovered the interrupted audio recording.", 0) == 0 &&
+              landed->message.find(" The disk could not keep up once: 8 ms of input is silence in the take, at "
+                                   "0:12.0 in the song.") != std::string::npos,
+          "recovered gaps: the recovered take lands and says its gap, as a live take does");
+    if (!landed || landed->clips.size() != 1)
+        return;
+    SQLite::Statement take(doc->store().db(), "SELECT m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                              "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+    take.bind(1, landed->clips.front());
+    if (!take.executeStep()) {
+        check(false, "recovered gaps: the take has a file");
+        return;
+    }
+    audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(take.getColumn(0).getString()));
+    std::vector<float> heard(static_cast<std::size_t>(saved.frames()));
+    bool exact = saved.channels() == 1 && saved.frames() == total &&
+                 saved.read(heard.data(), static_cast<std::uint32_t>(heard.size())) == heard.size();
+    for (std::size_t frame = 0; exact && frame < heard.size(); ++frame)
+        exact = heard[frame] == (frame >= 256 && frame < 640 ? 0.f : sample(frame));
+    check(exact, "recovered gaps: the placed take holds the input at its time and silence in the gap");
+}
 void mixedRecordingLatency(const std::filesystem::path &dir) {
     constexpr int rate = 48000, frames = 64, reportedSamples = 32;
     constexpr const char *setting = "audio.driverErrorCompensationMs";
@@ -6339,6 +6482,8 @@ int main(int argc, char **argv) {
         refusedDeviceBlockEndsTheTake(refusedBlockDir.path());
         test::TempDirectory dropoutsDir("ui_document", "dropouts");
         dropoutsWhileRecordingAreSaid(dropoutsDir.path());
+        test::TempDirectory recoveredGapsDir("ui_document", "recovered-gaps");
+        recoveredTakeSaysItsGaps(recoveredGapsDir.path());
         test::TempDirectory mixedLatencyDir("ui_document", "mixed-latency");
         mixedRecordingLatency(mixedLatencyDir.path());
         test::TempDirectory refusedPublicationDir{"ui_document", "recording_publication_refused"};
