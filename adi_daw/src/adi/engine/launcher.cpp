@@ -1340,6 +1340,17 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
                 scene.velocity,block,view,now);
     }
     for (const auto& due : follow) applyFollow(due,block,view,now);
+    // Both candidates must come from this drained callback prefix, before
+    // ascending track traversal can emit either track's outgoing tails.
+    if (sink.stagePairedScheduledCarry && uninterrupted && !block.arrangementWrap &&
+        !frozen && active.size() == 2 && !userScene_ && !followScene_) {
+        const auto first = scheduledCarryCandidate(active.front(),block,view);
+        const auto second = scheduledCarryCandidate(active.back(),block,view);
+        if (first && second) {
+            const std::array pair{*first,*second};
+            sink.stagePairedScheduledCarry(sink.context,pair);
+        }
+    }
     auto cursor = std::int32_t{0};
     while (cursor < block.frames) {
         const auto sceneOffset = [&](const std::optional<ScenePending>& pending) {
@@ -1367,6 +1378,36 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
     nextTick_ = atSample(block,nextSample_);
     publishStatus(block,view,sink,true,nextTick_);
     return true;
+}
+
+std::optional<LaunchScheduledCarryCandidate> Launcher::scheduledCarryCandidate(
+        const Track& track,const LaunchBlock& block,const LaunchView& view) const noexcept {
+    if (!track.user || track.back || track.gateStop || track.dueScene || track.follow ||
+        track.repeat || track.sceneFollow || track.regionEdit) return {};
+    const auto& due = *track.user;
+    if (due.action != Action::Start || !due.repeat || due.grid == LaunchQuantization::None ||
+        due.sceneGesture || due.prepared || due.earliestSample > block.sample ||
+        due.tick == lastTick || block.sampleAtTick(block.clock,due.tick) != block.sample) return {};
+    const auto* target = findSlot(view,track.id,due.scene);
+    const auto& run = track.run;
+    const auto* previous = findSlot(view,track.id,run.scene);
+    if (!occupied(target) || target->clip != due.clip || !target->legato || !target->fade ||
+        target->mode != LaunchMode::Repeat || target->physicalFrames > 0 || loops(*target) ||
+        !occupied(previous) || previous->clip != run.clip || target->clip == run.clip ||
+        !run.serial || run.arrangement || run.fade || previous->fade || loops(*previous) || run.region ||
+        run.physicalRegion || run.nativePlacement) return {};
+    const auto lap = cuedPhysicalLap(previous,run.completedLoops,run.physicalCueFrame);
+    const auto elapsed = run.frames-run.pcmAnchorFrame;
+    if (elapsed < 0 || (lap.startFrame >= 0 ? elapsed >= lap.length()
+        : run.sourceTick < previous->startTick || run.sourceTick >= sourceEnd(*previous))) return {};
+    const auto priorEnd = add(run.anchorTick,std::max<std::int64_t>(0,sourceEnd(*previous)-run.anchorSourceTick));
+    if (lap.startFrame < 0 && (priorEnd == lastTick || block.sampleAtTick(block.clock,priorEnd) <= block.sample))
+        return {};
+    auto cue = cueFromPrevious(*target,previous,lap,elapsed,run.sourceTick);
+    const auto restart = launch_quantize::nextGridTick(add(due.tick,1),due.grid,block.meters).value_or(lastTick);
+    cue.repeat = repeatCue(block,*target,due.tick,restart,due.grid);
+    if (!cue.repeat) return {};
+    return LaunchScheduledCarryCandidate{target,cue,due.tick,run.serial};
 }
 
 std::optional<LaunchLegatoForecast> Launcher::queuedLegatoSourceCue(const Track& track, const Pending& pending,

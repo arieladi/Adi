@@ -142,9 +142,11 @@ struct LaunchSourceCue {
     struct ScheduledRepeat {
         std::int64_t tick, sourceTick, followingTick;
         LaunchQuantization grid;
+        bool operator==(const ScheduledRepeat&) const = default;
     };
     std::int64_t tick = 0, physicalFrame = -1;
     std::optional<ScheduledRepeat> repeat{};
+    bool operator==(const LaunchSourceCue&) const = default;
 };
 
 struct LaunchQueuedStatus {
@@ -181,6 +183,13 @@ struct LaunchLegatoForecast {
     LaunchCueAdmission admission;
 };
 
+struct LaunchScheduledCarryCandidate {
+    const LaunchSlot* target = nullptr;
+    LaunchSourceCue cue;
+    std::int64_t tick = 0;
+    std::uint64_t outgoingRun = 0;
+};
+
 struct LaunchSink {
     void* context = nullptr;
     void (*section)(void*, const LaunchSection&) noexcept = nullptr;
@@ -204,6 +213,7 @@ struct LaunchSink {
                                               std::uint64_t incomingRun,std::int64_t sample) noexcept = nullptr;
     bool (*keepsNativePlacement)(void*,std::int64_t track,std::int64_t clip,
                                  std::uint64_t run,bool continuous) noexcept = nullptr;
+    void (*stagePairedScheduledCarry)(void*,std::span<const LaunchScheduledCarryCandidate,2>) noexcept = nullptr;
 };
 
 enum class TimedSceneActionKind { Start, Stop, Continue, KeepIdle };
@@ -354,6 +364,8 @@ private:
                     std::int64_t projectedEnd = -1) noexcept;
     [[nodiscard]] std::optional<LaunchLegatoForecast> queuedLegatoSourceCue(const Track&, const Pending&,
         const LaunchSlot& target, const LaunchSlot* current, const LaunchBlock&, std::int64_t endSample) const noexcept;
+    [[nodiscard]] std::optional<LaunchScheduledCarryCandidate> scheduledCarryCandidate(
+        const Track&,const LaunchBlock&,const LaunchView&) const noexcept;
     void prefetchLinkedLegato(const Track&, const LaunchView&, const LaunchBlock&, LaunchSink,
                               std::int64_t endSample) const noexcept;
     [[nodiscard]] LaunchTrackStatus trackStatus(const Track&, const LaunchBlock&, const LaunchView&, std::int64_t,

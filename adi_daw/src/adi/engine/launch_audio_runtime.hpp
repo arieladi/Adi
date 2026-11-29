@@ -291,6 +291,7 @@ private:
     std::int32_t maxFrames_;
     bool active_ = false;
     std::array<bool,2> savedFadeTracks_{};
+    bool twoTrackZeroSourceDelay_ = true;
     std::uint64_t compatibleGainRevision_;
     // Sized once from the rendered track catalog on the owner. Ordinary
     // generations do not need a timed plan buffer.

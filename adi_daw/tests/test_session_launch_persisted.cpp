@@ -28,6 +28,20 @@
 
 namespace adi::engine {
 struct LaunchAudioCarryTestAccess {
+    static unsigned pairedCarry(const LaunchAudioRuntime& runtime,bool captured) noexcept {
+        const auto bit = [captured](const auto& ranges) {
+            return captured ? ranges.carriedFade.has_value() : ranges.warpCuePages != nullptr && ranges.carryFadeAt == 6000;
+        };
+        return (bit(runtime.ranges_.front()) ? 1u : 0u) | (bit(runtime.ranges_.back()) ? 2u : 0u);
+    }
+    static bool hasOlderPairTail(const LaunchAudioRuntime& runtime) noexcept {
+        const auto& ranges = runtime.ranges_.back();
+        if (ranges.tailCount == 0) return false;
+        const auto& tail = ranges.tails.front();
+        return tail.range.pcm && tail.range.pcm->clip() == 108 &&
+            tail.range.offset == 0 && tail.range.frames == 128 &&
+            tail.range.fadeElapsed == 64 && tail.fadeInAtExit == 236;
+    }
     static bool firstTrackHasCarryCapacity(const LaunchAudioRuntime& runtime, LaunchAudioDriver& driver) noexcept {
         return runtime.hasCarriedFadeCapacity(driver,runtime.ranges_.front());
     }
@@ -3413,10 +3427,475 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         static_cast<long long>(due),static_cast<long long>(dueTick),static_cast<long long>(nativePhase),delay);
 }
 
+enum class PairedCarryCase { Exact, ExistingTail, ColdPeer };
+
+void pairedCarriedRePitch(PairedCarryCase testCase) {
+    const auto older = testCase == PairedCarryCase::ExistingTail;
+    const auto refused = testCase == PairedCarryCase::ColdPeer;
+    constexpr std::int64_t olderStarts = 2100, olderStops = 2336, queueAfterOlder = 2350;
+    constexpr std::int64_t olderClip = 108, olderScene = 62;
+    constexpr std::int64_t due = 2400, period = 600, nextCut = 6191, tiedStop = 6600;
+    constexpr std::int32_t dueFrames = 3791, fadeFrames = 192;
+    constexpr std::uint32_t rate = 48'000;
+    constexpr std::int64_t bpm = 600, sourceFrames = 431'000, offsetTrackTwo = 2*8192;
+    constexpr std::uint64_t incarnation = 91;
+    constexpr auto ticks = [](std::int64_t frames) {
+        return (frames * textproj::kPPQ + 2400)/4800;
+    };
+    constexpr auto start = ticks(2000), end = start+ticks(period);
+    constexpr std::array<std::int64_t,2> tracks{1,2}, dryClips{101,103}, targetClips{106,107};
+    constexpr std::array<std::int64_t,2> pageIds{21,23};
+    Fixture fixture;
+    fixture.write("peer-dry.wav",rate,24'000,-.125f,.25f);
+    auto& db = fixture.store->db();
+    db.exec("UPDATE tempo_map SET bpm=600 WHERE pos_ticks=0;"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'audio','Other source',2);"
+            "INSERT INTO scenes(id,ord,name) VALUES(60,9,'Exact carry'),(61,10,'Tempo cue');"
+            "UPDATE scenes SET tempo_bpm=140,tempo_enabled=1 WHERE id=61;"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES"
+            "(5,'peer-dry','peer-dry.wav','wav'),(6,'carry-one','carry-one.wav','wav'),"
+            "(7,'carry-two','carry-two.wav','wav');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(103,2,'audio',0,46126080),(106,1,'audio',0,40360320),(107,2,'audio',0,40360320);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(103,5,24000);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,10,103),(1,60,106),(2,60,107);"
+            "INSERT INTO clip_launch(clip_id,ram_mode) VALUES(103,1);"
+            "INSERT INTO clip_launch(clip_id,legato,ram_mode,launch_mode,launch_quant,clip_fade) VALUES"
+            "(106,1,0,3,14,1),(107,1,0,3,14,1)");
+    if (older) {
+        fixture.write("older-fade.wav",rate,24'000,.375f,-.3125f);
+        db.exec("INSERT INTO scenes(id,ord,name) VALUES(62,11,'Older fade');"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(8,'older-fade','older-fade.wav','wav');"
+                "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(108,2,'audio',0,46126080);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(108,8,24000);"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,62,108);"
+                "INSERT INTO clip_launch(clip_id,legato,ram_mode,clip_fade) VALUES(108,1,1,1);"
+                "UPDATE clip_launch SET legato=1 WHERE clip_id=103");
+    }
+    for (std::size_t i=0;i<tracks.size();++i) {
+        const auto rawOffset = i == 0 ? 0 : offsetTrackTwo;
+        std::vector<float> waveform(static_cast<std::size_t>(sourceFrames)*2);
+        for (std::size_t frame=0;frame<static_cast<std::size_t>(sourceFrames);++frame) {
+            const auto source = static_cast<float>(static_cast<std::int64_t>(frame)-rawOffset) / 20'000.f;
+            waveform[2*frame] = i == 0 ? .1f + .3f*source : .2f - .09f*source;
+            waveform[2*frame+1] = i == 0 ? -.2f - .1f*source : .15f + .12f*source;
+        }
+        audio::WavWriter wav(fixture.directory.path()/(i == 0 ? "carry-one.wav" : "carry-two.wav"),
+                             rate,2,audio::WavFormat::Float32);
+        wav.write(waveform.data(),static_cast<std::uint32_t>(sourceFrames));
+        wav.close();
+        const auto map = audio::writeWarpMap(std::vector<WarpMarker>{{0,0},{150'000,ticks(1000)},
+            {160'000+rawOffset,ticks(1600)},{164'340+rawOffset,start},{174'300+rawOffset,end-ticks(100)},
+            {174'500+rawOffset,end},{178'100+rawOffset,end+ticks(1800)},{sourceFrames,ticks(96'000)}},sourceFrames);
+        require(static_cast<bool>(map),"encode independent native crop geometry");
+        SQLite::Statement source(db,"INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers)"
+                                    " VALUES(?,?,431000,1,'re-pitch',?)");
+        source.bind(1,targetClips[i]); source.bind(2,static_cast<std::int64_t>(6+i));
+        source.bind(3,map.bytes.data(),static_cast<int>(map.bytes.size()));
+        source.exec();
+        SQLite::Statement range(db,"UPDATE clips SET content_offset_ticks=?,length_ticks=? WHERE id=?");
+        range.bind(1,start); range.bind(2,end-start); range.bind(3,targetClips[i]); range.exec();
+        SQLite::Statement crop(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(?,?)");
+        crop.bind(1,targetClips[i]); crop.bind(2,end); crop.exec();
+    }
+    TempoMap clock;
+    clock.events.push_back({0,static_cast<double>(bpm),0});
+    const auto bankFor = [&](bool ram) {
+        db.exec(ram ? "UPDATE clip_launch SET ram_mode=1 WHERE clip_id IN (106,107)"
+                    : "UPDATE clip_launch SET ram_mode=0 WHERE clip_id IN (106,107)");
+        const auto image = readClipProject(*fixture.store,rows::readModel(*fixture.store),true);
+        std::vector<std::string> problems;
+        auto bank = prepareStoredLaunchProject(*image,clock,rate,2,dueFrames,incarnation,problems);
+        require(bank && bank->stored() && problems.empty(),"prepare the stored zero-delay pair");
+        return bank;
+    };
+    struct WorkerProbe {
+        std::atomic<unsigned> evicted{0};
+        std::atomic<std::int64_t> held{-1}, onlyHold{-1};
+        std::atomic<bool> armed{false}, opened{false};
+    } gate;
+    const ClipPlayback::RequestSnapshotProbeForTest probe{
+        .context=&gate,
+        .beforePageClaim=[](void* data,std::int64_t,std::int64_t page) noexcept {
+            auto& state=*static_cast<WorkerProbe*>(data);
+            const auto only=state.onlyHold.load(std::memory_order_relaxed);
+            if (!state.armed.load(std::memory_order_acquire) || (page != 21 && page != 23) ||
+                (only >= 0 && only != page)) return;
+            state.held.store(page,std::memory_order_release);
+            while (!state.opened.load(std::memory_order_acquire)) std::this_thread::yield();
+        },
+        .afterPageClaimAttempt=[](void* data,std::int64_t old,std::int64_t page,bool claimed) noexcept {
+            auto& state=*static_cast<WorkerProbe*>(data);
+            if (claimed && old != page && (old == 21 || old == 23))
+                state.evicted.fetch_or(old == 21 ? 1u : 2u,std::memory_order_relaxed);
+        }};
+    const auto residentBank = bankFor(true), bank = bankFor(false);
+    const std::array resident{residentBank->clip(106),residentBank->clip(107)};
+    const std::array target{bank->clip(106),bank->clip(107)};
+    require(resident[0] && resident[1] && !resident[0]->usesPages() && !resident[1]->usesPages() &&
+            target[0] && target[1] && target[0]->warpPageReader() && target[1]->warpPageReader() &&
+            target[0]->warpPageReader()!=target[1]->warpPageReader() &&
+            target[0]->latencySamples()==0 && target[1]->latencySamples()==0,
+            "real separate native page readers and independent resident stereo at zero delay");
+    const std::array pages{target[0]->warpPageReader(),target[1]->warpPageReader()};
+    for (const auto* reader : pages)
+        require(reader->player().sourceEndsAt(end),"each actual private reader has the exact saved crop");
+
+    struct OpenOnExit {
+        WorkerProbe& gate;
+        LaunchWarpSource& reader;
+        ~OpenOnExit() {
+            gate.opened.store(true,std::memory_order_release);
+            ClipPlayback::setWarpRequestSnapshotProbeForTest(reader,nullptr);
+        }
+    } open{gate,*pages.front()};
+    ClipPlayback::setWarpRequestSnapshotProbeForTest(*pages[0],&probe);
+    const auto wait = [](auto ready) {
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (!ready() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return ready();
+    };
+    const auto reserve = [&](std::size_t i,LaunchWarpPosition position,std::int32_t frames) {
+        audio::CallbackScope callback;
+        if (!target[i]->reserveWarpCue(position,frames,{})) return false;
+        pages[i]->releaseCue();
+        return true;
+    };
+    const auto prefetch = [&](std::size_t i,LaunchWarpPosition position,std::int32_t frames) {
+        audio::CallbackScope callback;
+        target[i]->prefetchWarp(position,{},frames);
+    };
+    const auto placement = [&](std::int64_t anchor,std::int64_t at) {
+        return LaunchWarpPosition{at,ticks(anchor),start};
+    };
+    struct Stereo {
+        std::array<float,dueFrames> left{},right{};
+        std::array<double,dueFrames> wideLeft{},wideRight{};
+        AudioIo io(std::int32_t frames, float* (&out)[2],double* (&out64)[2]) {
+            out[0]=left.data(); out[1]=right.data();
+            out64[0]=wideLeft.data(); out64[1]=wideRight.data();
+            AudioIo result{out,nullptr,2,0,frames,0};
+            result.out64=out64;
+            return result;
+        }
+    };
+    std::array<Stereo,2> output, oracle;
+    struct Ledger {
+        std::array<std::array<LaunchTransition,16>,2> edges{};
+        std::array<std::size_t,2> counts{};
+    } ledger;
+    LaunchAudioDriver driver(2);
+    LaunchAudioRuntime runtime(bank,{1,2},dueFrames);
+    Transport transport;
+    transport.locate(5);
+    transport.play();
+    LaunchQuantization global = LaunchQuantization::None;
+    unsigned admission = 0, captured = 0;
+    bool olderTailAtDue = false;
+    const auto render = [&](std::int32_t frames) {
+        LaunchBlock block;
+        block.frames = frames;
+        block.global = global;
+        block.clock=&clock;
+        block.tickAtSample=[](const void* raw,std::int64_t sample) noexcept {
+            return static_cast<const TempoMap*>(raw)->secondsToTicks(static_cast<double>(sample)/rate);
+        };
+        block.sampleAtTick=[](const void* raw,std::int64_t tick) noexcept -> std::int64_t {
+            return std::llround(static_cast<const TempoMap*>(raw)->ticksToSeconds(tick)*rate);
+        };
+        for (auto& track : output) track = {};
+        {
+            audio::CallbackScope callback;
+            runtime.begin(driver,block,transport,transport.position(),&ledger,
+                [](void* raw,const LaunchTransition& edge,std::int64_t) noexcept {
+                    auto& out=*static_cast<Ledger*>(raw);
+                    const auto track=edge.track==1 ? 0u : 1u;
+                    if (out.counts[track] < out.edges[track].size()) out.edges[track][out.counts[track]++]=edge;
+                },nullptr,nullptr,nullptr,bpm);
+            if (transport.position()==due) {
+                admission=LaunchAudioCarryTestAccess::pairedCarry(runtime,false);
+                olderTailAtDue=LaunchAudioCarryTestAccess::hasOlderPairTail(runtime);
+            }
+            if (transport.position()==nextCut)
+                captured=LaunchAudioCarryTestAccess::pairedCarry(runtime,true);
+            for (std::size_t i=0;i<tracks.size();++i) {
+                float* out[2]{};
+                double* out64[2]{};
+                (void)output[i].io(frames,out,out64);
+                NodeIo io;
+                io.out=out; io.out64=out64; io.channels=2; io.frames=frames; io.sampleRate=rate;
+                runtime.overlay(tracks[i],io);
+            }
+            runtime.finish(driver);
+        }
+        transport.advance(frames);
+    };
+    const auto stop = [&](std::size_t i) {
+        return LaunchRequest{LaunchRequestKind::StopTrack,tracks[i],{},{},incarnation};
+    };
+    const auto postPair = [&](std::int64_t scene,const auto& clips) {
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,tracks[0],scene,clips[0],incarnation},
+                                       LaunchRequest{LaunchRequestKind::SlotPress,tracks[1],scene,clips[1],incarnation}}),
+                "post the two independently saved slot presses");
+    };
+    const auto compare = [&](std::int32_t frames) {
+        const auto size=static_cast<std::size_t>(frames);
+        unsigned mask=0;
+        for (std::size_t i=0;i<tracks.size();++i) {
+            const auto matches = [size](const auto& a,const auto& b) {
+                return std::equal(a.begin(),a.begin()+static_cast<std::ptrdiff_t>(size),b.begin());
+            };
+            if (matches(output[i].left,oracle[i].left) && matches(output[i].right,oracle[i].right) &&
+                matches(output[i].wideLeft,oracle[i].wideLeft) && matches(output[i].wideRight,oracle[i].wideRight))
+                mask |= 1u << i;
+        }
+        return mask;
+    };
+    const auto oracleWith = [&](std::int32_t frames,auto prepare) {
+        for (std::size_t i=0;i<tracks.size();++i) {
+            oracle[i]={};
+            float* out[2]{};
+            double* out64[2]{};
+            const auto io=oracle[i].io(frames,out,out64);
+            prepare(io,*resident[i]);
+        }
+    };
+    const auto segment = [](const AudioIo& io,const LaunchAudioClip& clip,std::int32_t offset,
+                            std::int32_t frames,LaunchWarpPosition at,std::int64_t age) {
+        renderLaunchAudio(io,offset,frames,&clip,0,1.f,age,at);
+    };
+    const auto fade = [](const AudioIo& io,const LaunchAudioClip& clip,std::int32_t offset,
+                         std::int32_t frames,LaunchWarpPosition at,std::int64_t age) {
+        mixLaunchAudioTail(io,offset,frames,clip,0,1,age,period,at);
+    };
+
+    postPair(10,dryClips);
+    render(1883);
+    require(transport.position()==1888 && ledger.counts==std::array<std::size_t,2>{1,1},
+            "both outgoing dry runs start before the scheduled request");
+    if (older) {
+        render(static_cast<std::int32_t>(olderStarts-transport.position()));
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,tracks[1],olderScene,olderClip,incarnation}}),
+                "start an unrelated authored Fade with an actual slot press");
+        render(static_cast<std::int32_t>(olderStops-olderStarts));
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,tracks[1],10,dryClips[1],incarnation}}),
+                "replace the matured faded run before posting the scheduled pair");
+        render(static_cast<std::int32_t>(queueAfterOlder-olderStops));
+        require(ledger.counts==std::array<std::size_t,2>{1,3} &&
+                ledger.edges[1][1].sample==olderStarts && ledger.edges[1][1].newClip==olderClip &&
+                ledger.edges[1][2].sample==olderStops && ledger.edges[1][2].oldClip==olderClip &&
+                ledger.edges[1][2].newClip==dryClips[1] && ledger.edges[1][2].oldFade && !ledger.edges[1][2].fade &&
+                ledger.edges[1][1].sourceTick>0 && ledger.edges[1][2].sourceTick>ledger.edges[1][1].sourceTick,
+                "both preparatory starts preserve phase and the earlier unrelated run spills its true Fade");
+    }
+    const std::array<std::size_t,2> firstDue{1,older ? 3u : 1u};
+    postPair(60,targetClips);
+    render(static_cast<std::int32_t>(due-transport.position()));
+    require(transport.position()==due && ledger.counts==firstDue,
+            "both requests stay queued to their saved grid");
+    const auto requestEviction=[&](std::size_t i,LaunchWarpPosition bodyWindow) {
+        const auto& player=pages[i]->player();
+        const auto wanted = [&](LaunchWarpPosition position,std::int64_t last) {
+            const auto placed=player.launchAt(static_cast<double>(position.anchorTick),static_cast<double>(position.anchorSourceTick));
+            std::array<bool,64> result{};
+            player.sourceRanges(placed,position.frame,last,[&](audio::WarpSourceRange range) {
+                if (range.first >= range.last) return;
+                for (auto page=range.first/8192;page<=(range.last-1)/8192;++page)
+                    if (page>=0 && page<static_cast<std::int64_t>(result.size()))
+                        result[static_cast<std::size_t>(page)]=true;
+            });
+            return result;
+        };
+        const auto body=wanted(bodyWindow,bodyWindow.frame);
+        const auto bodyCount=std::ranges::count(body,true);
+        require(bodyCount>0 && bodyCount<8 && !body[static_cast<std::size_t>(pageIds[i])],
+                "the saved body has a nonempty raw page set disjoint from the old End");
+        std::int32_t demand=0;
+        LaunchWarpPosition dense{};
+        for (std::int64_t phase : {0,125,250,375,500,625})
+            for (std::int32_t frames=10;frames<650 && demand==0;++frames) {
+                const auto at=bodyWindow.frame+1-frames;
+                dense={at,ticks(at),ticks(phase)};
+                const auto requested=wanted(dense,bodyWindow.frame);
+                bool disjoint=!requested[static_cast<std::size_t>(pageIds[i])];
+                for (std::size_t page=0;page<body.size();++page)
+                    disjoint=disjoint && !(body[page] && requested[page]);
+                if (disjoint && std::ranges::count(requested,true)==8-bodyCount) demand=frames;
+            }
+        require(demand>0,"find a dense raw span whose demand excludes the old End and complements the body");
+        const std::array savedBody{bodyWindow};
+        {
+            audio::CallbackScope callback;
+            target[i]->prefetchWarp(dense,savedBody,demand);
+        }
+    };
+    if (refused) {
+        const auto dueBody=placement(due,due);
+        const auto dueEnd=placement(due,due+period-1);
+        require(wait([&] {return reserve(0,dueBody,static_cast<std::int32_t>(period)) &&
+                                        reserve(1,dueEnd,1);}),
+                "the first candidate and the peer endpoint are initially warm");
+        requestEviction(1,dueBody);
+        require(wait([&] {return (gate.evicted.load()&2u) && !reserve(1,dueEnd,1) &&
+                                        reserve(1,dueBody,1) && reserve(0,dueBody,static_cast<std::int32_t>(period));}),
+                "ordinary traffic leaves only the peer cue end cold");
+        gate.onlyHold.store(pageIds[1],std::memory_order_relaxed);
+        gate.armed.store(true,std::memory_order_release);
+        prefetch(1,dueBody,1);
+        require(wait([&] {return gate.held.load()==pageIds[1];}) && !reserve(1,dueEnd,1) &&
+                    reserve(1,dueBody,1) && reserve(0,dueBody,static_cast<std::int32_t>(period)),
+                "park the peer's actual missing page before attempting the paired lease");
+        render(dueFrames);
+        require(admission==0 && ledger.counts==std::array<std::size_t,2>{8,8} &&
+                    ledger.edges[0][1].sample==due && ledger.edges[1][1].sample==due &&
+                    pages[0]->underrunSamples()==0 && pages[1]->underrunSamples()>0,
+                "refusal of the second full cue keeps normal starts and admits neither carry");
+        require(reserve(0,placement(6000,nextCut),1) && allocations==0 && audio::callbackFileIo==0,
+                "rollback releases the first reader's real admission without allocation or disk");
+        gate.opened.store(true,std::memory_order_release);
+        std::puts("PASS -- cold peer refuses paired carry and rolls back the warm first cue");
+        return;
+    }
+    if (older)
+        require(wait([&] {return reserve(0,placement(due,due),static_cast<std::int32_t>(period)) &&
+                                        reserve(1,placement(due,due),static_cast<std::int32_t>(period));}),
+                "both scheduled readers can reserve the whole saved body");
+    render(dueFrames);
+    require(transport.position()==nextCut && ledger.counts==std::array{firstDue[0]+7,firstDue[1]+7},
+            "both complete schedules reach the real callback cut");
+    if (older)
+        require(olderTailAtDue && admission==0,
+                "an older unrelated live Fade in the callback prefix bars the paired carry");
+    for (std::size_t i=0;i<tracks.size();++i) {
+        const auto& first=ledger.edges[i][firstDue[i]];
+        require(first.sample==due && first.oldClip==dryClips[i] && first.newClip==targetClips[i] &&
+                first.sourceTick==start && !first.oldFade,
+                "both actual scheduled requests start at their saved phase and the shared due sample");
+        for (std::size_t k=1;k<7;++k) {
+            const auto& edge=ledger.edges[i][firstDue[i]+k];
+            require(edge.sample==due+static_cast<std::int64_t>(k)*period &&
+                    edge.oldClip==targetClips[i] && edge.newClip==targetClips[i],
+                    "check every actual saved-Start deadline and old run");
+        }
+    }
+    oracleWith(dueFrames,[&](const auto& io,const auto& clip) {
+        for (std::int32_t at=0;at<dueFrames;at+=static_cast<std::int32_t>(period)) {
+            const auto size=std::min(dueFrames-at,static_cast<std::int32_t>(period));
+            segment(io,clip,at,size,placement(due+at,due+at),0);
+        }
+        for (std::int32_t at=static_cast<std::int32_t>(period);at<dueFrames;at+=static_cast<std::int32_t>(period))
+            fade(io,clip,at,dueFrames-at,placement(due+at-period,due+at),0);
+    });
+    if (older) {
+        const auto* reference=residentBank->clip(olderClip);
+        require(reference && reference->frames()>0 && !reference->followsTempo() && !reference->usesPages(),
+                "use a separately prepared resident copy for the older raw Fade");
+        const auto age=due-olderStops;
+        const auto elapsed=olderStops-olderStarts;
+        float* out[2]{};
+        double* out64[2]{};
+        const auto io=oracle[1].io(dueFrames,out,out64);
+        mixLaunchAudioTail(io,0,fadeFrames-static_cast<std::int32_t>(age),*reference,0,1.f,age,elapsed);
+    }
+    require(compare(dueFrames)==3 && pages[0]->underrunSamples()==0 && pages[1]->underrunSamples()==0,
+            "both warm body and Fade buffers match independent resident stereo in both widths");
+
+    const auto endpoint=placement(5400,5999), next=placement(6000,nextCut);
+    for (std::size_t i=0;i<tracks.size();++i) {
+        std::array<float,2> got{}, want{};
+        float* out[]{&got[0],&got[1]};
+        float* ref[]{&want[0],&want[1]};
+        const AudioIo one{out,nullptr,2,0,1,0}, independent{ref,nullptr,2,0,1,0};
+        bool hit=false;
+        {
+            audio::CallbackScope callback;
+            if (target[i]->reserveWarpCue(endpoint,1,{})) {
+                hit=target[i]->renderWarp(one,0,1,endpoint,1.0,-1);
+                pages[i]->releaseCue();
+            }
+        }
+        segment(independent,*resident[i],0,1,endpoint,-1);
+        require(hit && got==want,"each paged End−1 first matches independently rendered raw stereo");
+        const auto placed=pages[i]->player().launchAt(static_cast<double>(endpoint.anchorTick),static_cast<double>(endpoint.anchorSourceTick));
+        struct Tap { std::int64_t page; bool hit; } tap{pageIds[i],false};
+        const audio::WarpStreamInput input{&tap,[](void* raw,std::int64_t frame,std::uint16_t) noexcept {
+            auto& targetTap=*static_cast<Tap*>(raw); targetTap.hit |= frame>=0 && frame/8192==targetTap.page;
+            return .25f;
+        }};
+        require(pages[i]->player().renderFrame(placed,endpoint.frame,input,got) && tap.hit,
+                "both actual DSP endpoints read their respective disjoint raw pages");
+    }
+    gate.evicted.store(0);
+    for (std::size_t i=0;i<tracks.size();++i) requestEviction(i,next);
+    const auto coldPair = wait([&] {return gate.evicted.load()==3 && !reserve(0,endpoint,1) && !reserve(1,endpoint,1) &&
+                                    reserve(0,next,1) && reserve(1,next,1);});
+    require(coldPair,"real worker traffic evicts both endpoint pages while preserving both current bodies");
+    gate.armed.store(true,std::memory_order_release);
+    prefetch(0,next,1);
+    prefetch(1,next,1);
+    require(wait([&] {return gate.held.load()>=0;}) && !reserve(0,endpoint,1) && !reserve(1,endpoint,1) &&
+            reserve(0,next,1) && reserve(1,next,1),
+            "the paused worker has two genuinely absent endpoints but both saved bodies are warm");
+    render(1);
+    oracleWith(1,[&](const auto& io,const auto& clip) {
+        segment(io,clip,0,1,next,fadeFrames-1);
+        fade(io,clip,0,1,placement(5400,nextCut),fadeFrames-1);
+    });
+    const auto exact=compare(1);
+    require(oracle[0].left[0]>0 && oracle[0].right[0]<0 && oracle[1].left[0]<0 && oracle[1].right[0]>0,
+            "the independent references contribute opposite signed stereo");
+
+    const auto sum32=std::array{output[0].left[0]+output[1].left[0],output[0].right[0]+output[1].right[0]};
+    const auto sum64=std::array{output[0].wideLeft[0]+output[1].wideLeft[0],output[0].wideRight[0]+output[1].wideRight[0]};
+    const auto sumExact = sum32==std::array{oracle[0].left[0]+oracle[1].left[0],oracle[0].right[0]+oracle[1].right[0]} &&
+        sum64==std::array{oracle[0].wideLeft[0]+oracle[1].wideLeft[0],oracle[0].wideRight[0]+oracle[1].wideRight[0]};
+    const auto lost=std::array{pages[0]->underrunSamples(),pages[1]->underrunSamples()};
+    const auto expectedMask = older ? 0u : 3u;
+    require(admission==expectedMask && captured==expectedMask && exact==expectedMask && sumExact==(expectedMask==3),
+            "the admitted pair contributes both exact signed endpoint samples");
+    require(lost[0]==((expectedMask&1u) ? 0u : 1u) && lost[1]==((expectedMask&2u) ? 0u : 1u),
+            "each missing endpoint is heard exactly when its carry was held");
+    gate.opened.store(true,std::memory_order_release);
+    const auto stopSample=transport.position();
+    const auto stopBody=placement(6000,stopSample);
+    const auto stopTail=placement(6000,tiedStop);
+    for (std::size_t i=0;i<tracks.size();++i) prefetch(i,stopBody,static_cast<std::int32_t>(tiedStop-stopSample));
+    require(wait([&] {return reserve(0,stopBody,static_cast<std::int32_t>(tiedStop-stopSample)) &&
+                                    reserve(1,stopBody,static_cast<std::int32_t>(tiedStop-stopSample));}),
+            "rewarm both exact Stop bodies and End−1 independently");
+    global=LaunchQuantization::ThirtySecond;
+    require(driver.post(std::array{stop(0),stop(1)}),"post both tied Stops while holding Repeat");
+    render(dueFrames);
+    oracleWith(dueFrames,[&](const auto& io,const auto& clip) {
+        const auto count=static_cast<std::int32_t>(tiedStop-stopSample);
+        segment(io,clip,0,count,stopBody,stopSample-6000);
+        fade(io,clip,count,dueFrames-count,stopTail,0);
+    });
+    const std::array stopIndices{firstDue[0]+7,firstDue[1]+7};
+    const std::array finalCounts{stopIndices[0]+1,stopIndices[1]+1};
+    require(compare(dueFrames)==3 && ledger.counts==finalCounts &&
+            ledger.edges[0][stopIndices[0]].newClip==0 && ledger.edges[1][stopIndices[1]].newClip==0 &&
+            ledger.edges[0][stopIndices[0]].sample==tiedStop && ledger.edges[1][stopIndices[1]].sample==tiedStop &&
+            lost==std::array{pages[0]->underrunSamples(),pages[1]->underrunSamples()},
+            "both tied Stops own the deadline and their real endpoint Fades before silence");
+    render(dueFrames);
+    oracleWith(dueFrames,[](const auto&,const auto&){});
+    require(compare(dueFrames)==3 && ledger.counts==finalCounts &&
+            allocations==0 && audio::callbackFileIo==0,
+            "stopped tracks never restart or touch callback allocation and disk");
+    std::puts(older ? "PASS -- older Fade blocks a scheduled native pair" :
+                     "PASS -- paired scheduled native End Fades survive both cold pages and stop exactly");
+}
+
+
 } // namespace
 
 int main() {
     try {
+        pairedCarriedRePitch(PairedCarryCase::Exact);
+        pairedCarriedRePitch(PairedCarryCase::ExistingTail);
+        pairedCarriedRePitch(PairedCarryCase::ColdPeer);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveFadedGridOneShotBeforeSavedEnd);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveFadedGridOneShotBeforeSavedEndWithSpill);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapBeforeSavedEnd);

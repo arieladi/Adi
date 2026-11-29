@@ -756,9 +756,10 @@ LaunchAudioRuntime::LaunchAudioRuntime(std::shared_ptr<const LaunchAudioProject>
         throw std::invalid_argument("Session audio runtime needs known tracks in ascending order");
     if (tracks_.size() == 2 && project_->stored() && !beforeClock_) {
         for (const auto& slot : project_->view().slots) {
-            if (slot.clip == 0 || !slot.fade) continue;
-            if (slot.track == tracks_.front()) savedFadeTracks_.front() = true;
-            if (slot.track == tracks_.back()) savedFadeTracks_.back() = true;
+            if (slot.clip == 0 || (slot.track != tracks_.front() && slot.track != tracks_.back())) continue;
+            if (slot.fade) savedFadeTracks_[slot.track == tracks_.front() ? 0u : 1u] = true;
+            if (const auto* clip = project_->clip(slot.clip); clip && clip->latencySamples() != 0)
+                twoTrackZeroSourceDelay_ = false;
         }
     }
     if (owner && project_->stored()) {
@@ -1602,6 +1603,14 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         bool arrangementLoop;
         std::uint32_t fixedTempoBpm;
         std::int32_t offset = 0;
+        struct PairedCarry {
+            LaunchScheduledCarryCandidate launch;
+            LaunchWarpSource* reader = nullptr;
+            std::int64_t lastReset = -1, nextReset = -1, period = 0;
+            std::uint64_t activeRun = 0;
+            bool admitted = false, emitted = false;
+        };
+        std::array<PairedCarry,2> paired{};
     };
     if (streamSample < 0 || streamSample > std::numeric_limits<std::int64_t>::max() - frames) {
         observer = nullptr;
@@ -1614,10 +1623,36 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         auto& call = *static_cast<Context*>(state);
         call.runtime.add(call.driver, *call.media, section, call.block, call.offset, call.capture);
     }, [](void* state, const LaunchTransition& edge) noexcept {
-        const auto& call = *static_cast<const Context*>(state);
+        auto& call = *static_cast<Context*>(state);
         const auto& before = call.runtime.beforeClock_;
         const auto* outgoing = before && edge.sample == call.runtime.clockSample_ ? before.get() : call.media;
+        const auto planned = std::ranges::find_if(call.paired,[&edge](const auto& item) {
+            return item.admitted && item.launch.target->track == edge.track;
+        });
+        bool carriedReset = false;
+        if (planned != call.paired.end()) {
+            const auto clip = planned->launch.target->clip;
+            if (edge.sample == call.block.sample && edge.oldRun == planned->launch.outgoingRun &&
+                edge.newClip == clip && edge.sourceTick == planned->launch.cue.tick) {
+                planned->activeRun = edge.newRun;
+            } else {
+                const bool expected = planned->activeRun != 0 && edge.oldRun == planned->activeRun &&
+                    edge.oldClip == clip && edge.newClip == clip && edge.newRun != edge.oldRun && edge.oldFade &&
+                    edge.sample == planned->nextReset && edge.sourceTick == planned->launch.cue.repeat->sourceTick;
+                carriedReset = expected && edge.sample == planned->lastReset;
+                planned->activeRun = expected && !carriedReset ? edge.newRun : 0;
+                if (expected && !carriedReset) planned->nextReset += planned->period;
+            }
+            // Only this observed repeat edge can authorize the carried endpoint.
+            call.runtime.trackRanges(edge.track)->carryFadeAt = carriedReset ? edge.sample : -1;
+        }
+        const auto oldCount = call.driver.tailCount_;
         call.runtime.fadeOut(call.driver, *outgoing, edge, call.offset + edge.offset, call.frames);
+        if (carriedReset && call.driver.tailCount_ == oldCount + 1) {
+            const auto& tail = call.driver.tails_.data()[oldCount];
+            planned->emitted = tail.track == edge.track && tail.clip == planned->launch.target->clip &&
+                               tail.heldEndpoint.has_value();
+        }
         call.driver.retireRun(edge.track,edge.oldRun);
         if (call.capture || call.observer) {
             auto logicalEdge = edge;
@@ -1716,6 +1751,19 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
            std::int32_t offset, LaunchCueAdmission cueAdmission) noexcept {
         auto& call = *static_cast<Context*>(state);
         if (!call.media->stored()) return true;
+        for (auto& planned : call.paired) {
+            if (!planned.reader || planned.admitted || planned.launch.target->track != target.track) continue;
+            const auto fresh = std::ranges::count_if(call.paired,[](const auto& item) {return item.emitted;});
+            if (call.driver.tailCount_ == static_cast<std::size_t>(fresh) &&
+                cueAdmission == LaunchCueAdmission::Scheduled && offset == 0 && planned.launch.tick == tick &&
+                planned.launch.target == &target && cue == planned.launch.cue) {
+                call.runtime.trackRanges(target.track)->warpCuePages = planned.reader;
+                planned.admitted = true;
+                return true;
+            }
+            planned.reader->releaseCue();
+            planned = {};
+        }
         const auto physical = target.physicalFrames > 0;
         if (const auto* staged = call.runtime.trackRanges(target.track); staged &&
             call.block.preparedScene && call.block.sample == call.runtime.clockSample_ && offset == 0 &&
@@ -1948,6 +1996,59 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         if (!entry || !entry->source->pcm.warpPageReader()) return false;
         if (!continuous) liveDriver.retireRun(track,run);
         return continuous;
+    }, [](void* state,std::span<const LaunchScheduledCarryCandidate,2> pair) noexcept {
+        auto& call = *static_cast<Context*>(state);
+        auto& runtime = call.runtime;
+        if (runtime.beforeClock_ || call.arrangementLoop || call.offset || call.block.frames != call.frames ||
+            !call.media->stored() || runtime.tracks_.size() != 2 || !runtime.twoTrackZeroSourceDelay_ ||
+            call.driver.tails_.size() < 2 || call.driver.tailCount_ != 0) return;
+        struct Ready {
+            const LaunchAudioClip* clip = nullptr;
+            LaunchWarpSource* reader = nullptr;
+            LaunchWarpPosition position;
+            NativeCueWraps wraps;
+            std::int64_t firstReset = -1, period = 0;
+        };
+        std::array<Ready,2> ready;
+        for (std::size_t i=0; i<ready.size(); ++i) {
+            const auto& launch = pair[i];
+            const auto& target = *launch.target;
+            auto* ranges = runtime.trackRanges(target.track);
+            const auto* clip = call.media->clip(target.clip);
+            auto* reader = clip ? clip->warpPageReader() : nullptr;
+            // A prior tail can finish inside this block and remain only in its track ranges.
+            if (!ranges || ranges->tailCount || ranges->cuePages || ranges->warpCuePages ||
+                !reader || (i && reader == ready.front().reader) || clip->latencySamples() != 0 ||
+                !clip->stereoOutput() || !reader->player().isRePitch() ||
+                !nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),target.clip))
+                return;
+            const LaunchWarpPosition position{call.block.sample,launch.tick,launch.cue.tick};
+            const auto wraps = nativeCueRepeatWithIntegralPeriod(call.block,target,position,call.frames,launch.cue,
+                true,*reader,call.fixedTempoBpm,clip->rate(),true);
+            if (!wraps.bounded || wraps.carryFadeAt < 0 || (i && wraps.carryFadeAt != ready.front().wraps.carryFadeAt))
+                return;
+            const auto& repeat = *launch.cue.repeat;
+            const auto first = call.block.sampleAtTick(call.block.clock,repeat.tick);
+            const auto following = call.block.sampleAtTick(call.block.clock,repeat.followingTick);
+            if (first <= call.block.sample || following <= first || first > wraps.carryFadeAt ||
+                (wraps.carryFadeAt-first) % (following-first) != 0) return;
+            ready[i] = {clip,reader,position,wraps,first,following-first};
+        }
+        // Hold both leases locally. Admission transfers each one to its track.
+        const auto reserve = [&call](const Ready& item) noexcept {
+            const auto& wraps = item.wraps;
+            const auto demand = wraps.demandFrames > 0 ? wraps.demandFrames : call.frames;
+            return item.clip->reserveWarpCue(item.position,demand,wraps.span(),wraps.endAtFirstWrap);
+        };
+        if (!reserve(ready.front())) return;
+        if (!reserve(ready.back())) {
+            ready.front().reader->releaseCue();
+            return;
+        }
+        for (std::size_t i=0; i<ready.size(); ++i) {
+            const auto& staged = ready[i];
+            call.paired[i] = {pair[i],staged.reader,staged.wraps.carryFadeAt,staged.firstReset,staged.period};
+        }
     }};
     while (context.offset < frames) {
         block.sample = transport.sampleAt(context.offset);
@@ -1981,6 +2082,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         driver.loopEnd_ = transport.loopEnd();
         driver.transportRevision_ = transport.revision();
     }
+    for (const auto& planned : context.paired)
+        if (planned.reader && !planned.admitted) planned.reader->releaseCue();
 }
 
 bool LaunchAudioRuntime::hasScene(std::int64_t scene) const noexcept {
