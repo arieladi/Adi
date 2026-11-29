@@ -2791,8 +2791,21 @@ void Session::publishDeviceFormat(double sampleRate, std::int32_t maxFrames) noe
 
 static std::int64_t reprojectCursor(std::int64_t sample, double oldRate, double newRate) noexcept {
     if (oldRate == newRate) return sample;
-    const auto projected = static_cast<long double>(sample) * newRate / oldRate;
     constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    constexpr auto maximumWholeRate = std::numeric_limits<std::uint32_t>::max();
+    if (oldRate >= 1 && oldRate <= maximumWholeRate && oldRate == std::floor(oldRate) &&
+        newRate >= 1 && newRate <= maximumWholeRate && newRate == std::floor(newRate)) {
+        // Transport positions are nonnegative. Split the product to preserve
+        // exact hardware-rate rounding even with 53-bit long double.
+        const auto position = static_cast<std::uint64_t>(sample);
+        const auto from = static_cast<std::uint64_t>(oldRate);
+        const auto to = static_cast<std::uint64_t>(newRate);
+        const auto whole = position / from;
+        const auto tail = ((position % from) * to + from / 2) / from;
+        if (whole > (static_cast<std::uint64_t>(last) - tail) / to) return last;
+        return static_cast<std::int64_t>(whole * to + tail);
+    }
+    const auto projected = static_cast<long double>(sample) * newRate / oldRate;
     return projected >= static_cast<long double>(last) ? last : std::llround(projected);
 }
 
