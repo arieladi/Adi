@@ -77,13 +77,13 @@ inline void drawShifterGroups(juce::Graphics &graphics, juce::Rectangle<float> b
     const auto y = [bounds](float position) { return bounds.getY() + bounds.getHeight() * position; };
     graphics.setColour(look::outline);
     graphics.drawHorizontalLine(juce::roundToInt(bounds.getY()), bounds.getX(), bounds.getRight());
-    constexpr std::array<float, 3> boundaries{.256f, .543f, .837f};
+    constexpr std::array<float, 3> boundaries{.256f, .543f, .869f};
     for (const auto boundary : boundaries)
         graphics.drawVerticalLine(juce::roundToInt(x(boundary)), y(.08f), bounds.getBottom());
     graphics.setColour(look::textDim);
     graphics.setFont(look::font(8.f, true));
     constexpr std::array<std::pair<float, const char *>, 4> sections{{
-        {0.f, "DELAY"}, {.277f, "LFO"}, {.563f, "ENVELOPE"}, {.858f, "DRIVE"}
+        {0.f, "DELAY"}, {.277f, "LFO"}, {.563f, "ENVELOPE"}, {.886f, "DRIVE"}
     }};
     for (const auto &[position, label] : sections)
         graphics.drawText(label, juce::Rectangle<float>(x(position), y(.08f), bounds.getWidth() * .14f, y(.25f) - y(.08f)),

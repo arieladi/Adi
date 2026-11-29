@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     env:
-      DEVICE_PANELS_SOURCE: '4a04b1bf862e7e60e5935e2c0c2ea10eb5061ed1'
+      DEVICE_PANELS_SOURCE: 'a10a055ffe9ffac11ad10a16c179e404aadf46a9'
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     steps:

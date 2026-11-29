@@ -192,13 +192,12 @@ inline std::size_t handles(const DevicePanelData &data, const Selection &selecti
     const auto shape = selectedShape(mapping, selection);
     const auto first = mapping.firstPoint[shape];
     if (data.parameters().empty()) return 0;
-    constexpr std::array<std::string_view, 8> labels{
-        "Point 1", "Point 2", "Point 3", "Point 4", "Point 5", "Point 6", "Point 7", "Point 8"};
-    const auto count = std::min(output.size(), labels.size());
+    constexpr std::size_t pointCount = 8;
+    const auto count = std::min(output.size(), pointCount);
     for (std::size_t i = 0; i < count; ++i) {
         const auto id = first + static_cast<int>(i);
         output[i] = {static_cast<float>(i) / 8.f, static_cast<float>(parameterValue(data, id)), {}, numericId(id),
-                     -1, look::accent.getARGB(), labels[i], true};
+                     -1, look::accent.getARGB(), {}, true};
     }
     return count;
 }
