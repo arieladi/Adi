@@ -45,9 +45,8 @@ std::optional<std::int64_t> sampleForTick(long double tick,
 }
 
 template <class SampleAt>
-std::optional<std::int64_t> releaseAtPhase(long double phase, long double gridTicks, std::int64_t eventSample,
-                                          std::int64_t forgivenessSamples, SampleAt sampleAt) noexcept {
-    const auto line = std::floor(phase / gridTicks);
+std::optional<std::int64_t> releaseAtLine(long double line, long double gridTicks, std::int64_t eventSample,
+                                         std::int64_t forgivenessSamples, SampleAt sampleAt) noexcept {
     if (!std::isfinite(line)) return std::nullopt;
     const auto previous = sampleAt(line * gridTicks);
     if (!previous || *previous > eventSample) return std::nullopt;
@@ -57,11 +56,13 @@ std::optional<std::int64_t> releaseAtPhase(long double phase, long double gridTi
     return std::max(eventSample, *next);
 }
 
+constexpr long double projectGridScale = static_cast<long double>(textproj::kPPQ) / playQuantizePpq;
+
 template <class FrameAt>
 std::optional<std::int64_t> releaseOnProjectClock(long double phase, double gridTicks, std::int64_t eventSample,
                                                 std::int64_t forgivenessSamples, FrameAt frameAt) noexcept {
-    constexpr long double scale = static_cast<long double>(textproj::kPPQ) / playQuantizePpq;
-    return releaseAtPhase(phase, gridTicks * scale, eventSample, forgivenessSamples,
+    const auto grid = gridTicks * projectGridScale;
+    return releaseAtLine(std::floor(phase/grid),grid,eventSample,forgivenessSamples,
         [&](long double tick) {
             if (tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
                 return std::optional<std::int64_t>{};
@@ -87,7 +88,7 @@ std::optional<std::int64_t> playQuantizeRelease(std::int64_t eventSample,
             ? std::min(eventSample, tempo[i+1].sample) : eventSample;
         phase += static_cast<long double>(end - tempo[i].sample) * ticksPerSample(tempo[i], sampleRate);
     }
-    return releaseAtPhase(phase, gridTicks, eventSample, forgivenessSamples,
+    return releaseAtLine(std::floor(phase/gridTicks),gridTicks,eventSample,forgivenessSamples,
         [&](long double tick) { return sampleForTick(tick, tempo, sampleRate); });
 }
 
@@ -105,7 +106,27 @@ std::optional<std::int64_t> playQuantizeReleaseOnClock(std::int64_t eventSample,
     const WarpArrangementClock& clock, double gridTicks, std::int64_t forgivenessSamples) noexcept {
     if (!validReleaseInput(eventSample, gridTicks, forgivenessSamples)) return std::nullopt;
     const auto phase = clock.tickAtFrame(static_cast<double>(eventSample));
-    return releaseOnProjectClock(phase, gridTicks, eventSample, forgivenessSamples,
-        [&](long double tick) { return clock.frameAtTick(static_cast<double>(tick)); });
+    const auto grid = gridTicks * projectGridScale;
+    auto line = std::floor(phase/grid);
+    const auto exactAt = [&](long double tick) -> std::optional<std::int64_t> {
+        if (tick < 0 || tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()) ||
+            tick != std::trunc(tick))
+            return std::nullopt;
+        return clock.exactCeilingSampleAtTick(static_cast<std::int64_t>(tick));
+    };
+
+    // The inverse can round onto a grid line whose first feasible sample
+    // is still ahead. Check only its adjacent lines against the exact clock.
+    if (const auto candidate = exactAt(line*grid); candidate && *candidate > eventSample)
+        --line;
+    else if (const auto next = exactAt((line+1)*grid); next && *next <= eventSample)
+        ++line;
+    return releaseAtLine(line,grid,eventSample,forgivenessSamples,
+        [&](long double tick) {
+            if (tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
+                return std::optional<std::int64_t>{};
+            if (const auto exact = exactAt(tick)) return exact;
+            return ceilingSample(clock.frameAtTick(static_cast<double>(tick)),std::numeric_limits<double>::epsilon());
+        });
 }
 } // namespace adi::engine

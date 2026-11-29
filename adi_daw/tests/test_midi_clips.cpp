@@ -10,6 +10,8 @@
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/mpe_output.hpp"
+#include "adi/engine/play_quantize.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
@@ -1151,6 +1153,68 @@ void livePlayQuantizeRamp() {
         }
     }
 }
+void monitoredFractionalCeiling() {
+    constexpr std::int64_t rate = 44100, sixteenth = textproj::kPPQ/4, samplesPerSixteenthBpm = rate*15;
+    const auto run = [&]<std::size_t N>(const std::array<std::int64_t,N>& bpms,
+                                        const std::array<std::int64_t,N>& lengths, std::int64_t earlier) {
+        std::int64_t denominator = 1;
+        for (const auto bpm : bpms) denominator *= bpm;
+        std::int64_t numerator = 0;
+        for (std::size_t order = 0; order < N; ++order)
+            numerator += samplesPerSixteenthBpm*lengths[order]*(denominator/bpms[order]);
+        check(numerator == earlier*denominator+1,"the independent rational sixteenth is strictly after the earlier integer");
+        const auto firstFeasible = earlier+1;
+        const auto followingNumerator = numerator + samplesPerSixteenthBpm*(denominator/bpms.back());
+        const auto following = (followingNumerator+denominator-1)/denominator;
+        for (const auto input : {firstFeasible-8,firstFeasible-1,firstFeasible,firstFeasible+1}) {
+            Fixture f(rate,64);
+            f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1");
+            std::int64_t position = 0;
+            for (std::size_t step = 0; step < N; ++step) {
+                OpRequest tempo;
+                tempo.opType = "project.insertTempoEvent";
+                tempo.payload = {{"pos",position},{"bpm",bpms[step]}};
+                const auto saved = OpJournal(*f.store).commit(tempo);
+                if (!saved.ok) throw std::runtime_error(saved.error);
+                position += lengths[step]*sixteenth;
+            }
+            OpRequest setting;
+            setting.opType = "track.setPlayQuantize";
+            setting.payload = {{"id",1},{"on",true},{"grid","1/16"},{"forgivenessMs",0.0}};
+            if (!OpJournal(*f.store).commit(setting).ok) throw std::runtime_error("save the Play-Q setting");
+            f.store.reset();
+            StoreError error{};
+            f.store = Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error(toString(error));
+            const WarpArrangementClock clock(rows::readModel(*f.store).tempo,rate);
+            const auto pure = playQuantizeReleaseOnClock(input,clock,240).value_or(-1);
+            f.load();
+            f.clock = firstFeasible-32;
+            f.session.transport().locate(f.clock);
+            if (!f.session.enqueueMidiInput(input,{0,EventType::NoteOn,0,66,1,0,.75}) ||
+                !f.session.enqueueMidiInput(input+13,{0,EventType::NoteOff,0,66,1,0,0}))
+                throw std::runtime_error("queue the monitored note and release");
+            while (f.clock < following+64) f.render();
+            const auto& events = f.instrument->heard;
+            const auto expected = input <= firstFeasible ? firstFeasible : following;
+            std::printf("Play-Q grid %zu steps, input %lld: pure %lld, hosted %lld/%lld, expected %lld/%lld\n",
+                N,static_cast<long long>(input),static_cast<long long>(pure),static_cast<long long>(events[0].clock),
+                static_cast<long long>(events[1].clock),static_cast<long long>(expected),static_cast<long long>(expected+13));
+            check(pure == expected && f.instrument->count == 2 &&
+                  events[0].e.type == EventType::NoteOn && events[1].e.type == EventType::NoteOff &&
+                  events[0].e.noteId == events[1].e.noteId &&
+                  events[0].clock == expected && events[1].clock == expected+13,
+                  "reopened Play-Q waits for its feasible grid sample and preserves the note duration");
+        }
+    };
+    run(std::array<std::int64_t,4>{71,137,167,179},
+        std::array<std::int64_t,4>{70,122,157,120},2306609);
+    // Here the floating inverse can already equal the upcoming tick at
+    // the earlier sample. The physical ceiling still owns the decision.
+    run(std::array<std::int64_t,5>{71,137,167,179,181},
+        std::array<std::int64_t,5>{20,9,47,60,9},670589);
+}
+
 void roundedSessionMetadata() {
     constexpr auto quarter = textproj::kPPQ;
     constexpr auto edge = 4 * quarter, nextEdge = 10 * quarter;
@@ -3302,6 +3366,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "play-quantize") livePlayQuantize(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "play-quantize-ramp") livePlayQuantizeRamp(); }
+    catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all") monitoredFractionalCeiling(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "rounded-metadata") roundedSessionMetadata(); }
     catch (const std::exception& e) { check(false, e.what()); }

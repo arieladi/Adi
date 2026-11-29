@@ -42,6 +42,8 @@ public:
     [[nodiscard]] std::optional<std::int64_t> exactPrefixSample(std::int64_t tick) const noexcept;
     // Exact nearest sample on a held span with a bounded rational absolute origin.
     [[nodiscard]] std::optional<std::int64_t> exactSampleAtTick(std::int64_t tick) const noexcept;
+    // First physical sample at or after a certified held grid tick.
+    [[nodiscard]] std::optional<std::int64_t> exactCeilingSampleAtTick(std::int64_t tick) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
     /// Invert a driver sample without rounding the large whole tick into its fractional part.
     [[nodiscard]] TempoTickPosition positionAtFrameExact(std::int64_t frame) const noexcept;
@@ -71,6 +73,7 @@ public:
 private:
     struct Segment;
     void prepareExactSampleAnchors() noexcept;
+    [[nodiscard]] std::optional<std::int64_t> exactHeldSampleAtTick(std::int64_t tick, bool ceil) const noexcept;
     [[nodiscard]] const Segment& segmentAtTick(double tick) const noexcept;
     [[nodiscard]] const Segment& segmentAtFrame(double frame) const noexcept;
     [[nodiscard]] const Segment& segmentAtExactTick(std::int64_t tick) const noexcept;

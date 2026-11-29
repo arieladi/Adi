@@ -164,6 +164,10 @@ struct FixedFrameParts {
     [[nodiscard]] std::int64_t rounded() const noexcept {
         return whole + (remainder >= denominator - remainder ? 1 : 0);
     }
+
+    [[nodiscard]] std::int64_t ceiling() const noexcept {
+        return whole + (remainder != 0 ? 1 : 0);
+    }
 };
 
 std::optional<FixedFrameParts> fixedFrameParts(std::int64_t ticks, FixedTempoRatio ratio,
@@ -340,7 +344,7 @@ struct WarpArrangementClock::Segment {
     TempoEvent left, right;
     double startSeconds, startFrame, endFrame;
     std::int64_t heldEndTick = -1;
-    std::int64_t exactBeginSample = -1;
+    std::int64_t exactBeginSample = -1, exactBeginCeiling = -1;
     std::optional<ExactHeldPhase> exactHeld{};
 
     [[nodiscard]] long double secondsAtTick(long double tick) const noexcept {
@@ -396,7 +400,10 @@ void WarpArrangementClock::prepareExactSampleAnchors() noexcept {
         if (segment.left.posTicks != nextTick) break;
         // The previous interval can prove its closing edge even if the
         // new interval is a ramp or cannot use a bounded exact ratio.
-        if (nextTick != 0) segment.exactBeginSample = anchor.rounded();
+        if (nextTick != 0) {
+            segment.exactBeginSample = anchor.rounded();
+            segment.exactBeginCeiling = anchor.ceiling();
+        }
         if (isRamp(segment.left,segment.right)) break;
         segment.exactHeld = prepareHeldPhase(anchor,sampleRate_,segment.left.bpm);
         if (!segment.exactHeld) break;
@@ -504,13 +511,21 @@ std::optional<std::int64_t> WarpArrangementClock::exactPrefixSample(std::int64_t
 
 std::optional<std::int64_t> WarpArrangementClock::exactSampleAtTick(std::int64_t tick) const noexcept {
     if (const auto prefix = exactPrefixSample(tick)) return prefix;
+    return exactHeldSampleAtTick(tick,false);
+}
+
+std::optional<std::int64_t> WarpArrangementClock::exactCeilingSampleAtTick(std::int64_t tick) const noexcept {
+    return exactHeldSampleAtTick(tick,true);
+}
+
+std::optional<std::int64_t> WarpArrangementClock::exactHeldSampleAtTick(std::int64_t tick, bool ceil) const noexcept {
     if (tick < 0) return std::nullopt;
     const auto& segment = segmentAtExactTick(tick);
     if (tick == segment.left.posTicks && segment.exactBeginSample >= 0)
-        return segment.exactBeginSample;
+        return ceil ? segment.exactBeginCeiling : segment.exactBeginSample;
     if (segment.exactHeld) {
         if (const auto sample = segment.exactHeld->at(tick-segment.left.posTicks))
-            return sample->rounded();
+            return ceil ? sample->ceiling() : sample->rounded();
     }
     return std::nullopt;
 }
