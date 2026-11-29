@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -152,6 +153,285 @@ private:
     const Char* const name_;
     std::optional<std::filesystem::path::string_type> saved_;
 };
+
+constexpr std::uint32_t reverseSourceStart = 263, reverseSourceFrames = 32768;
+constexpr std::int64_t reverseOutputFrames = 40960, reverseOrigin = 1379, reversePageFrames = 8192;
+constexpr std::int32_t reverseBlockFrames = 257;
+
+constexpr std::int64_t reverseTick(std::int64_t sample) {
+    return (sample*q+12000)/24000;
+}
+
+struct SavedReverseAudition {
+    test::TempDirectory files{"warp_playback","saved_reverse"};
+    std::unique_ptr<Store> store;
+    const std::int64_t begin, end;
+    SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength)
+        : begin(reverseOrigin+offset), end(begin+duration) {
+        const auto rendered = static_cast<std::int64_t>(sourceLength/4u*5u);
+        const auto wav = files.path()/"source.wav";
+        std::vector<float> stereo(static_cast<std::size_t>(reverseSourceStart+sourceLength)*2,.8125f);
+        for (std::uint32_t frame=0; frame<sourceLength; ++frame) {
+            const auto at = static_cast<std::size_t>(reverseSourceStart+frame)*2;
+            const auto time = static_cast<double>(frame);
+            stereo[at] = static_cast<float>(.32*std::cos(.051*time)+(frame>=821 && frame<863 ? .19 : 0));
+            stereo[at+1] = static_cast<float>(-.23*std::cos(.037*time+.22)-(frame>=1121 && frame<1162 ? .14 : 0));
+        }
+        {
+            audio::WavWriter writer(wav,48000,2,audio::WavFormat::Float32);
+            writer.write(stereo.data(),reverseSourceStart+sourceLength);
+            writer.close();
+        }
+        const auto identity = media::blake3File(wav);
+        if (!identity) throw std::runtime_error("hash the saved reverse WAV");
+
+        StoreError error{};
+        const auto project = files.path()/"song.adi";
+        store = Store::createEmpty(project,error);
+        if (!store) throw std::runtime_error(toString(error));
+        {
+            auto& db = store->db();
+            db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Reverse excerpt',48000);"
+                    "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Reverse'),(9,'master','Main');"
+                    "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+            SQLite::Statement mediaRow(db,"INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames)"
+                                         " VALUES(1,?,'source.wav','wav',48000,2,?)");
+            mediaRow.bind(1,identity.hex);
+            mediaRow.bind(2,reverseSourceStart+sourceLength);
+            mediaRow.exec();
+            SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks)"
+                                     " VALUES(7,1,'audio',?,?)");
+            clip.bind(1,reverseTick(reverseOrigin));
+            clip.bind(2,reverseTick(rendered));
+            clip.exec();
+            const auto markers = audio::writeWarpMap(
+                std::array{WarpMarker{0,0},WarpMarker{sourceLength,reverseTick(rendered)}},sourceLength);
+            if (!markers) throw std::runtime_error("write the endpoint-only reverse map");
+            SQLite::Statement audioRow(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
+                                         "warp_enabled,warp_mode,warp_markers,reverse) VALUES(7,1,?,?,1,'complex',?,1)");
+            audioRow.bind(1,reverseSourceStart);
+            audioRow.bind(2,sourceLength);
+            audioRow.bind(3,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
+            audioRow.exec();
+        }
+        const std::array<std::int64_t,1> tracks{1};
+        const auto scope = edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,reverseTick(3*48000)});
+        edit_plan::Options options;
+        options.policy.automationFollowsClips = false;
+        if (offset+duration != rendered) {
+            const auto resize = edit_plan::prepareResizeEnd(*store,scope,
+                {7,{0,reverseTick(reverseOrigin)+reverseTick(offset+duration)}},options);
+            if (!resize.ok) throw std::runtime_error(resize.error);
+            const auto committed = clip_edit::commitPrepared(*store,resize);
+            if (!committed.ok) throw std::runtime_error(committed.error);
+        }
+        if (offset > 0) {
+            const auto trim = edit_plan::prepareTrim(*store,scope,{7,{0,reverseTick(reverseOrigin)+reverseTick(offset)}},options);
+            if (!trim.ok) throw std::runtime_error(trim.error);
+            const auto committed = clip_edit::commitPrepared(*store,trim);
+            if (!committed.ok) throw std::runtime_error(committed.error);
+        }
+        store.reset();
+        store = Store::open(project,error);
+        if (!store) throw std::runtime_error(toString(error));
+        SQLite::Statement row(store->db(),"SELECT pos_ticks,length_ticks,content_offset_ticks FROM clips WHERE id=7");
+        check(row.executeStep() && row.getColumn(0).getInt64()==reverseTick(reverseOrigin)+reverseTick(offset) &&
+                  row.getColumn(1).getInt64()==reverseTick(offset+duration)-reverseTick(offset) &&
+                  row.getColumn(2).getInt64()==reverseTick(offset),
+              "reopened Resize End and Trim retain the exact authored reverse aperture");
+    }
+
+    void load(Session& session, std::int64_t seek, bool prepared = false) {
+        SessionSpec spec{2,48000,reverseBlockFrames};
+        spec.synchronousClipReads = prepared;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store,{},spec)) throw std::runtime_error(session.error());
+        session.transport().locate(seek);
+    }
+};
+
+struct ReversePageAudit {
+    std::atomic<std::uint64_t> pages{0};
+    std::atomic<bool> attached{false}, hold{false};
+    std::atomic<std::int64_t> waitingPage{-1};
+    ClipPlayback::RequestSnapshotProbeForTest probe{this,
+        [](void* context,std::int64_t) noexcept {
+            static_cast<ReversePageAudit*>(context)->attached.store(true,std::memory_order_release);
+        },nullptr,
+        [](void* context,std::int64_t,std::int64_t page) noexcept {
+            auto& self = *static_cast<ReversePageAudit*>(context);
+            if (!self.hold.load(std::memory_order_acquire)) return;
+            self.waitingPage.store(page,std::memory_order_release);
+            self.hold.wait(true,std::memory_order_acquire);
+        },
+        [](void* context,std::int64_t,std::int64_t page,bool claimed) noexcept {
+            if (!claimed) return;
+            const auto bit = page>=0 && page<63 ? std::uint64_t{1}<<page : std::uint64_t{1}<<63;
+            static_cast<ReversePageAudit*>(context)->pages.fetch_or(bit,std::memory_order_relaxed);
+        }};
+
+    void release() noexcept {
+        hold.store(false,std::memory_order_release);
+        hold.notify_all();
+    }
+};
+
+template<class Predicate>
+void waitForReversePageWorker(Predicate ready) {
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now()>=deadline) throw std::runtime_error("reverse worker did not reach the page rendezvous");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+bool reverseSourcesReady(Session& session, std::int64_t at, std::int32_t frames) {
+    const audio::CallbackScope callback;
+    return session.beginRender().sourcesReadyAt(at,frames,false);
+}
+
+void waitForReverseSources(Session& session, std::int64_t at, std::int32_t frames) {
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (!reverseSourcesReady(session,at,frames)) {
+        if (std::chrono::steady_clock::now()>=deadline) throw std::runtime_error("reverse audition pages did not become ready");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+using ReverseStereo = std::array<float,2>;
+
+bool sameReverseStereo(const ReverseStereo& left, const ReverseStereo& right) {
+    return std::bit_cast<std::uint32_t>(left[0])==std::bit_cast<std::uint32_t>(right[0]) &&
+           std::bit_cast<std::uint32_t>(left[1])==std::bit_cast<std::uint32_t>(right[1]);
+}
+
+std::vector<ReverseStereo> renderReverseAudition(Session& session, std::int32_t frames) {
+    std::array<float,reverseBlockFrames> left{},right{};
+    float* out[]{left.data(),right.data()};
+    {
+        const audio::CallbackScope callback;
+        session.process(AudioIo{out,nullptr,2,0,frames,0});
+    }
+    std::vector<ReverseStereo> pcm(static_cast<std::size_t>(frames));
+    for (std::size_t frame=0; frame<pcm.size(); ++frame) pcm[frame] = {left[frame],right[frame]};
+    return pcm;
+}
+
+void savedReverseAffineAudition() {
+    struct Case {
+        std::int64_t offset, duration;
+        bool bounded;
+        std::uint32_t sourceLength = reverseSourceFrames;
+        bool crossesPage = false;
+    };
+    const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
+    for (const auto& c : {Case{40897,63,true},Case{38912,192,true},Case{38911,192,false},
+                        Case{40950,50,false,32800,true},Case{0,reverseOutputFrames,false}}) {
+        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength);
+        const auto first = fixture.begin-8;
+        const auto count = static_cast<std::int32_t>(std::min<std::int64_t>(c.duration,200)+24);
+        Session reference;
+        fixture.load(reference,first,true);
+        reference.transport().play();
+        if (!reference.clips()->prime(std::chrono::seconds(10))) throw std::runtime_error("prime prepared reverse reference");
+        const auto expected = renderReverseAudition(reference,count);
+        check(reference.clips()->problems().size()==1 && !reference.clips()->readErrors(),
+              "reverse audition comparison reads independently prepared full PCM");
+        check(std::ranges::all_of(std::span(expected).first(8),silent),
+              "reopened reverse audition is silent before its placed start");
+        if (c.duration<=200) {
+            const auto stop = static_cast<std::size_t>(c.duration)+8;
+            check(!silent(expected[stop-1]) && std::ranges::all_of(std::span(expected).subspan(stop),silent),
+                  "prepared comparison has an audible last sample and silence from the exclusive end");
+        }
+
+        ReversePageAudit pages;
+        Session playback;
+        struct ReleaseWorker {
+            ReversePageAudit& pages;
+            ~ReleaseWorker() { pages.release(); }
+        } releaseWorker{pages};
+        fixture.load(playback,first);
+        pages.hold.store(true,std::memory_order_release);
+        playback.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+        waitForReversePageWorker([&] { return pages.attached.load(std::memory_order_acquire); });
+        const bool coldRefused = !reverseSourcesReady(playback,first,count);
+        waitForReversePageWorker([&] { return pages.waitingPage.load(std::memory_order_acquire)>=0; });
+        check(coldRefused && !reverseSourcesReady(playback,first,count) && !playback.transport().playing() &&
+                  playback.transport().position()==first && pages.pages.load()==0 &&
+                  pages.waitingPage.load()==c.offset/reversePageFrames,
+              "the cold reverse audition stays parked while its actual page worker is held before claiming");
+        pages.release();
+        waitForReverseSources(playback,first,count);
+        playback.transport().play();
+        const auto heard = renderReverseAudition(playback,count);
+        check(std::equal(heard.begin(),heard.end(),expected.begin(),sameReverseStereo),
+              "the saved reverse audition matches independent prepared stereo bit for bit");
+        check(!playback.clips()->readErrors() && !playback.clips()->underrunSamples() && !playback.graph().renderedLatency(),
+              "the reverse audition renders without a source fault, missing sample or graph delay");
+        check(playback.clips()->problems().empty()==c.bounded,
+              "the bounded route admits only the two certified saved reverse trims");
+        const auto page = std::uint64_t{1}<<(c.offset/reversePageFrames);
+        const auto claimedPages = pages.pages.load();
+        const auto expectedPages = c.crossesPage ? page|(page<<1) : page;
+        check((claimedPages&expectedPages)==expectedPages,
+              "the reopened trim requests its real page and the fallback seam requests both pages");
+        if ((claimedPages&expectedPages)!=expectedPages)
+            std::printf("reverse offset %lld claimed page bits %llx, required %llx\n",
+                static_cast<long long>(c.offset),static_cast<unsigned long long>(claimedPages),
+                static_cast<unsigned long long>(expectedPages));
+        if (!c.bounded) continue;
+        check(pages.pages.load()==page,"the bounded audition holds only its one reachable page");
+
+        const auto jump = fixture.end-13;
+        constexpr std::int32_t jumpFrames = 19;
+        playback.transport().play(false);
+        playback.transport().locate(jump);
+        check(reverseSourcesReady(playback,jump,jumpFrames),"stopped jump into the audition uses the resident page");
+        playback.transport().play();
+        const auto jumped = renderReverseAudition(playback,jumpFrames);
+        check(std::equal(jumped.begin(),jumped.end(),heard.begin()+static_cast<std::ptrdiff_t>(jump-first),sameReverseStereo) &&
+                  pages.pages.load()==page,"a stopped jump reuses the sole page and crosses the same exclusive end");
+
+        ReversePageAudit coldPages;
+        Session cold;
+        const auto seek = fixture.end-17;
+        constexpr std::int32_t seekFrames = 29;
+        fixture.load(cold,seek);
+        cold.clips()->setRequestSnapshotProbeForTest(&coldPages.probe);
+        waitForReverseSources(cold,seek,seekFrames);
+        cold.transport().play();
+        const auto sought = renderReverseAudition(cold,seekFrames);
+        check(std::equal(sought.begin(),sought.end(),heard.begin()+static_cast<std::ptrdiff_t>(seek-first),sameReverseStereo) &&
+                  coldPages.pages.load()==page,"a fresh cold seek renders through the exclusive end using only the certified page");
+    }
+}
+
+void timeSavedReverseAffineAudition(std::string_view shape) {
+    const bool natural = shape=="natural";
+    if (!natural && shape!="interior") throw std::runtime_error("unknown saved reverse timing shape");
+    const auto duration = natural ? 63 : 192;
+    SavedReverseAudition fixture(natural ? 40897 : 38912,duration,reverseSourceFrames);
+    Session session;
+    const auto first = fixture.begin-8;
+    const auto count = duration+24;
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    fixture.load(session,first);
+    const auto loaded = Clock::now();
+    waitForReverseSources(session,first,count);
+    const auto ready = Clock::now();
+    session.transport().play();
+    const auto pcm = renderReverseAudition(session,count);
+    check(!session.clips()->readErrors() && !session.clips()->underrunSamples(),"cold timing audition renders exact available pages");
+    std::uint64_t pcmHash = 14695981039346656037ull;
+    for (const auto& sample : pcm)
+        for (float channel : sample) pcmHash = (pcmHash^std::bit_cast<std::uint32_t>(channel))*1099511628211ull;
+    const auto ms = [](Clock::duration elapsed) { return std::chrono::duration<double,std::milli>(elapsed).count(); };
+    std::printf("AFFINE_TIMING %s %s %.4f %.4f %016llx\n",natural ? "natural" : "interior",
+                session.clips()->problems().empty() ? "bounded" : "prepared",ms(loaded-started),ms(ready-loaded),
+                static_cast<unsigned long long>(pcmHash));
+}
 
 void longWarpResponse(bool prepared = false) {
     constexpr std::uint32_t rate = 48000;
@@ -1409,7 +1689,9 @@ int main(int argc,char** argv) {
 #else
         if(setenv("ADI_HOME",home.path().c_str(),1)!=0)throw std::runtime_error("set Warp playback app data");
 #endif
-        if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        if(argc==2 && std::string_view(argv[1])=="--saved-reverse-affine-only")savedReverseAffineAudition();
+        else if(argc==3 && std::string_view(argv[1])=="--saved-reverse-affine-cold-time")timeSavedReverseAffineAudition(argv[2]);
+        else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
@@ -1439,6 +1721,7 @@ int main(int argc,char** argv) {
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
             warpFadeProjectionAndSharing();warpFadesAcrossTempoAndLinearSplit();
+            savedReverseAffineAudition();
         }
     } catch(const std::exception& error){check(false,error.what());}
     check(callbackAllocations.load()==0 && audio::callbackFileIo.load()==0,
