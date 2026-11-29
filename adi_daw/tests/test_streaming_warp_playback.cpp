@@ -1637,11 +1637,17 @@ struct DelayedTonesDriver final : BlockProcessor {
     Session& session;
     ui::TransportMailbox mailbox;
     std::int32_t latency=0;
-    bool rendered=false;
+    bool rendered=false, direct=false;
     explicit DelayedTonesDriver(Session& owner):session(owner){}
     void prepare(double rate,std::int32_t frames) override { session.prepare(rate,frames); }
     void release() override { session.release(); }
     void process(const AudioIo& io) noexcept override {
+        if (direct) {
+            session.process(io);
+            latency=session.graph().renderedLatency();
+            rendered=true;
+            return;
+        }
         auto block=session.beginRender();
         latency=block.latencySamples();
         mailbox.drain(session.transport(),[](std::int64_t) noexcept {},[&](std::int64_t from) noexcept {
@@ -1973,6 +1979,7 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
                  playback.core.streamTime()==delay+1 && !oldClips->underrunSamples(),
                  "actual Device elapsed delay resolves the exact tail and real wrapped sample");
 
+    if (visibleEnd) (void)session.graph().collect();
     const auto exactAdoption=[&] {
         requireUnity(transport.position()>cut,"ordinary owner priming sees the actual clock beyond visible End");
         OpRequest tempo;
@@ -2001,6 +2008,40 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
         requireUnity(hold.claims.load()==tailBit,"the actual tail is ready before the cold head");
     }
     const auto swaps=session.graph().stats().swaps;
+    const auto previousHistory = session.graph().stats().historyCarried;
+    if (visibleEnd) {
+        const auto* previous = session.graph().renderedTransportState();
+        const auto position = transport.position();
+        const auto streamed = transport.streamedFrames();
+        const auto revision = transport.revision();
+        std::array<float,delayedFrames+1> left{},right{};
+        std::array<double,delayedFrames+1> left64{},right64{};
+        left.fill(1.f);
+        right.fill(1.f);
+        left64.fill(1.0);
+        right64.fill(1.0);
+        float* outputs[]{left.data(),right.data()};
+        double* output64[]{left64.data(),right64.data()};
+        AudioIo invalid{outputs,nullptr,2,0,delayedFrames+1,playback.core.streamTime()};
+        invalid.out64 = output64;
+        session.process(invalid);
+        const auto collected = session.graph().collect();
+        const auto zero = [](auto value) noexcept { return value==0; };
+        const bool silentAtBothWidths = std::ranges::all_of(left,zero) && std::ranges::all_of(right,zero) &&
+            std::ranges::all_of(left64,zero) && std::ranges::all_of(right64,zero);
+        std::printf("malformed delayed authored callback: old clock %d, swaps %lld, PDC carries %lld, "
+                    "collected %zu, physical position %lld/%lld, streamed %lld/%lld, silent %d\n",
+                    session.graph().renderedTransportState()==previous,
+                    static_cast<long long>(session.graph().stats().swaps-swaps),
+                    static_cast<long long>(session.graph().stats().historyCarried-previousHistory),collected,
+                    static_cast<long long>(position),static_cast<long long>(transport.position()),
+                    static_cast<long long>(streamed),static_cast<long long>(transport.streamedFrames()),silentAtBothWidths);
+        requireUnity(session.graph().renderedTransportState()==previous && session.graph().stats().swaps==swaps &&
+                     session.graph().stats().historyCarried==previousHistory && collected==0 &&
+                     transport.position()==position && transport.streamedFrames()==streamed &&
+                     transport.revision()==revision && silentAtBothWidths,
+                     "malformed input preserves the prior delayed graph before readiness, PDC transfer or retirement");
+    }
     std::array<StereoFrame,delayedFrames> tail{};
     std::array<StereoFrame,afterWrap+quiet> next{};
     if (songLoop) {
@@ -2019,7 +2060,17 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
         requireUnity(hold.claims.load()==(tailBit|headBit) && admitted(),
                      "only actual tail and head are needed, excluding distant and hypothetical clip-loop pages");
     }
+    playback.driver.direct=visibleEnd;
     playback.render(tail);
+    playback.driver.direct=false;
+    if (visibleEnd) {
+        const auto carries=session.graph().stats().historyCarried-previousHistory;
+        const auto collected=session.graph().collect();
+        std::printf("valid delayed authored retry: PDC carries %lld, collected %zu\n",
+                    static_cast<long long>(carries),collected);
+        requireUnity(carries==2 && collected==1,
+                     "the valid direct DeviceCore callback carries and retires both actual histories once");
+    }
     requireUnity(session.graph().stats().swaps==swaps+(visibleEnd ? 1 : 0),
                  "actual graph adopts a terminal tail, otherwise keeps the outgoing source through the held wrap");
     playback.render(std::span(next).first(1));
@@ -2504,6 +2555,8 @@ int main(int argc,char** argv) {
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-runway-only") {
             reverseTonesColdRunway();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--broken-first-authored-callback") {
+            reverseTonesDelayedWrap(DelayedTonesWrap::VisibleEnd);
         } else if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-delayed-wrap-only") {
             reversedTonesDelayedWraps();
         } else {

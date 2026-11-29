@@ -243,7 +243,7 @@ void clearOutput(const AudioIo& io) noexcept {
 }
 }
 
-const PublishedGraph* GraphHost::acquireRender() noexcept {
+const PublishedGraph* GraphHost::acquireRender(const void* context,AdmitPhysicalCandidate admit) noexcept {
     stats_.blocks.fetch_add(1, std::memory_order_relaxed);
     ++renderSerial_;
     renderActive_ = true;
@@ -256,7 +256,9 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
     if (adopting) {
         if (lastSnap_ != nullptr) {
             const auto* state = snap->transportState();
-            if (state && !state->readyToAdopt(lastSnap_->transportState())) return lastSnap_;
+            const auto* prior = lastSnap_->transportState();
+            if (admit && !admit(context,prior,state)) return lastSnap_;
+            if (state && !state->readyToAdopt(prior)) return lastSnap_;
         }
         // Accepted MIDI ownership is independent of the optional audio ring
         // history policy. Transfer pending deliveries before the old graph can
@@ -302,8 +304,10 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
     return snap;
 }
 
-GraphHost::RenderBlock::RenderBlock(GraphHost& host) noexcept
-    : host_(host), snapshot_(host.acquireRender()), serial_(host.renderSerial_) {
+GraphHost::RenderBlock::RenderBlock(GraphHost& host) noexcept : RenderBlock(host,nullptr,nullptr) {}
+
+GraphHost::RenderBlock::RenderBlock(GraphHost& host,const void* context,AdmitPhysicalCandidate admit) noexcept
+    : host_(host), snapshot_(host.acquireRender(context,admit)), serial_(host.renderSerial_) {
     // Transport/latency queries and every logical slice must observe the same
     // physically admitted compensation plan, before any samples are rendered.
     if (snapshot_) snapshot_->graph().graph().pinPhysicalPdc(serial_);

@@ -269,6 +269,7 @@ public:
     /// logical slices. Acquiring the next handle expires this one even when the
     /// publication did not change. Keep it on the single driver's stack; owner
     /// publication/collection is allowed throughout its lifetime.
+    using AdmitPhysicalCandidate = bool (*)(const void*,const GraphTransportState*,const GraphTransportState*) noexcept;
     class RenderBlock final {
     public:
         ~RenderBlock();
@@ -287,11 +288,17 @@ public:
     private:
         friend class GraphHost;
         explicit RenderBlock(GraphHost&) noexcept;
+        RenderBlock(GraphHost&,const void* context,AdmitPhysicalCandidate admit) noexcept;
         GraphHost& host_;
         const PublishedGraph* snapshot_ = nullptr;
         std::uint64_t serial_ = 0;
     };
     [[nodiscard]] RenderBlock beginRender() noexcept { return RenderBlock(*this); }
+    /// Driver only. The physical input predicate runs on the single pinned
+    /// pair before source readiness can reserve pages or adoption can retire it.
+    [[nodiscard]] RenderBlock beginRender(const void* context,AdmitPhysicalCandidate admit) noexcept {
+        return RenderBlock(*this,context,admit);
+    }
 
     /// Render one block through whatever is current. Allocates nothing, locks
     /// nothing, waits for nothing.
@@ -304,7 +311,7 @@ public:
 private:
     using Pub = SnapshotPublisher<PublishedGraph>;
 
-    const PublishedGraph* acquireRender() noexcept;
+    const PublishedGraph* acquireRender(const void*,AdmitPhysicalCandidate) noexcept;
 
     void fadeIn(const AudioIo& io) noexcept;
 

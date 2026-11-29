@@ -162,6 +162,10 @@ struct OfflineSourceInfo {
 };
 
 class Session final : public BlockProcessor {
+    struct PhysicalInputAdmission {
+        const AudioIo& io;
+        mutable bool refused = false;
+    };
 public:
     /// One device row the session resolved, placeholder or not.
     struct Entry {
@@ -364,6 +368,7 @@ public:
     private:
         friend class Session;
         explicit RenderBlock(Session&) noexcept;
+        RenderBlock(Session&,const PhysicalInputAdmission*) noexcept;
         [[nodiscard]] bool admitSources(const Transport&,std::int32_t,bool,
                                         ClipPlayback::ReadinessIntent) const noexcept;
         // CallbackScope precedes acquisition and outlives the graph handle.
@@ -722,6 +727,8 @@ private:
         void applyLoop() const noexcept;
         [[nodiscard]] bool projectLoop(Transport&) const noexcept;
         [[nodiscard]] bool readyToAdopt(const GraphTransportState*) const noexcept override;
+        [[nodiscard]] static bool admitPhysicalCandidate(const void*,const GraphTransportState*,
+                                                         const GraphTransportState*) noexcept;
         [[nodiscard]] TransportInfo at(const Transport& transport) const noexcept;
         [[nodiscard]] double quartersAt(std::int64_t sample,
                                         std::optional<double>* activeRampTick = nullptr) const noexcept;
