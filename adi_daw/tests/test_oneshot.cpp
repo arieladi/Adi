@@ -1565,6 +1565,64 @@ Stereo holdNote(OneShot &d, int count, std::initializer_list<engine::Event> even
     }
     return out;
 }
+// SC-482, the parity list's test for the LFO's six shapes: a full-depth LFO
+// on the volume of a 0.5 sample gives 0.25 (1 + lfo) a voice, so the output
+// is the shape itself. Two notes 1,200 samples apart, each voice on its own
+// phase; samples where either phase is within 1/1000 of a jump are skipped
+// (the phase is a running sum, so a jump may land a sample either side).
+void lfoShapes() {
+    OneShot d;
+    configure(d);
+    check(d.publishSample(std::vector<float>(16384, .5f), 1, 48000), "LFO shapes sample publishes");
+    set(d, OneShot::LfoOn, 1);
+    set(d, OneShot::LfoRate, 10);  // 4,800 samples a cycle
+    set(d, OneShot::LfoVolume, 100);
+    constexpr double pi = 3.141592653589793;
+    const auto shape = [](int s, double phase) {
+        phase -= std::floor(phase);
+        return s == 0   ? std::sin(2 * pi * phase)
+               : s == 1 ? (phase < .5 ? 1. : -1.)
+               : s == 2 ? 1 - 4 * std::abs(phase - .5)
+               : s == 3 ? 1 - 2 * phase
+                        : 2 * phase - 1;
+    };
+    const auto nearJump = [](double phase) {
+        phase -= std::floor(phase);
+        return phase < 1e-3 || phase > 1 - 1e-3 || std::abs(phase - .5) < 1e-3;
+    };
+    const char *names[] = {"sine", "square", "triangle", "falling saw", "rising saw"};
+    for (int s = 0; s < 5; ++s) {
+        set(d, OneShot::LfoShape, s);
+        const auto x = playNotes(d, 8192, {{0, 60}, {1200, 72}});
+        bool alone = true, both = true;
+        for (int t = kAttackFrames; t < 8192; ++t) {
+            const double a = t / 4800., b = (t - 1200) / 4800.;
+            const double got = x[static_cast<std::size_t>(t)];
+            if (t < 1200) {
+                if (!nearJump(a))
+                    alone &= std::abs(got - .25 * (1 + shape(s, a))) < 1e-5;
+            } else if (t >= 1200 + kAttackFrames && !nearJump(a) && !nearJump(b)) {
+                both &= std::abs(got - .25 * (2 + shape(s, a) + shape(s, b))) < 1e-5;
+            }
+        }
+        check(alone && both, (std::string("the LFO's ") + names[s] +
+                              " on two staggered notes, each on its own phase").c_str());
+    }
+    // Random: a value held for a cycle, a new one each cycle, within -1..1.
+    set(d, OneShot::LfoShape, 5);
+    const auto x = playNotes(d, 14400, {{0, 60}});
+    double held[3]{};
+    bool steady = true;
+    for (int c = 0; c < 3; ++c) {
+        held[c] = x[static_cast<std::size_t>(c * 4800 + 10)] / .25 - 1;
+        for (int t = c * 4800 + 10; t < (c + 1) * 4800 - 10; ++t)
+            steady &= std::abs(x[static_cast<std::size_t>(t)] / .25 - 1 - held[c]) < 1e-5;
+        steady &= held[c] >= -1 - 1e-6 && held[c] <= 1 + 1e-6;
+    }
+    std::printf("METRIC LFO random: %.4f, %.4f, %.4f\n", held[0], held[1], held[2]);
+    check(steady && (std::abs(held[1] - held[0]) > .01 || std::abs(held[2] - held[1]) > .01),
+          "the LFO's random shape holds a value for each cycle and draws a new one");
+}
 // SC-482, the parity list's tests for the LFO rows OneShot already plays
 // (sync to the song's tempo, pan, filter) and for Transpose automated.
 void lfoTargets() {
@@ -1728,6 +1786,7 @@ int main() {
     modEnvelopeLoops();
     lfoControls();
     lfoTargets();
+    lfoShapes();
     glideModes();
     panControls();
     spreadVoices();
