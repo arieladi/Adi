@@ -11,10 +11,11 @@
 | D1.5 quality | `basics/foundry-chain` `fbb639c61` | Reject silence, clipping at samples and true peaks, boundary or isolated clicks, per-channel DC and near-duplicates. Return a reason and the matching kept sound when applicable. | Debug Werror covered every class. Disabling duplicate rejection failed the gain, padding and small waveform change regression. A 96-candidate OneShot assay passed all 96 through the gate at seed 20261129. | PR requested. |
 | D1.6 kit | `basics/foundry-chain` `09157e80d` | Build a fresh template and audition clip with a single Sampler mapped to MIDI keys 36–47. Its trace binds each slot and key to relative audio and recipe names and both digests. The engine device and its host adapter are the existing files changed. | Debug Werror reopened and played all twelve pitches, verified legacy Sampler behavior, and checked the clean Undo baseline. The pre-mapping host failed the twelve-slot regression. A full run with one consent checked all twelve byte-identical replays and the original project file, digest, and Undo head unchanged. | PR requested. |
 | D1.7 listing | `basics/foundry-chain` `322f49da6` | The existing Browser worker mounts Foundry under Places when a session root exists. Verified pairs are searchable and previewable, the template opens from its ordinary file row, and the model resolves each recipe. The Window seat’s Browser and app library worker reuse the existing look. | Debug Werror tested native Browser indexing, missing partners, same-size edits, cancellation, all twelve real files, the actual template row and independent recipe lookup. | PR requested. |
+| D1.8 journal | `basics/foundry-chain` `786c86ec7` | Flush the started recipe before rendering, then record what was kept or dropped and why. Keep duplicate ordinals, durations and a terminal summary. Validate the existing Browser and kit file inputs against redirected paths. | All ten Foundry Debug Werror suites passed. The full run matched journal entries to the twelve digests and replayed each file independently. Removing the journal tail guard failed the corrupt-tail regression. An interrupted attempt retains its last durable Started row. | PR requested. |
 
 ## Reservations
 
-Reserve: the Foundry D1 plan row under DF-R2 and stable command IDs for Start Foundry, Cancel Foundry and Discard Foundry when the window work starts.
+Reserve: the Foundry D1 plan row under DF-R2 and stable command IDs for Start Foundry, Cancel Foundry and Discard Foundry when the window work starts. The template uses existing Store ops and versioned Sampler state. No Store schema minor or new Store op is needed for this implementation.
 
 ## For the director
 
@@ -22,8 +23,29 @@ A. The opening picture needs to show where the user starts a session and sees it
 
 B. The job picture needs to place stopped transport, progress, Cancel and a budget stop. I recommend the shared background-job surface wherever that picture places it.
 
-C. The Browser picture needs to place completed and partial sessions, playable sounds, each recipe, the kit, and Discard Session. I recommend a Foundry source with one group per session and a discard command on the group.
+C. The Browser picture needs to place completed and partial sessions, playable sounds, each recipe, the kit, and Discard Session. The current Browser uses ordinary Places and preview rows. The picture needs to decide the session display name, how a selected sound opens its recipe, and where the whole-session discard action sits. I recommend one group per session with the full recipe available from the selected sound, and a discard action on the group. The Browser scans the default Foundry folder under ADI application data.
+
+
+## Measurements
+
+Linux Debug Werror, seed 20261129, bundled Snare Dry and 48 kHz stereo float WAVE. Each C4 lasts half a second in a one-second rendered file. The kit run attempted and kept twelve sounds. No AI model or hosted plugin was used.
+
+| Measurement | Result |
+|---|---|
+| Offline render per one-shot | 15.982 ms mean, 14.269–22.390 ms range. All twelve renders took 191.784 ms. |
+| Complete session | 2.233 s from start to worker exit, including quality checks, audio and journal writes, and the template. |
+| Twelve sounds and recipes | 4,609,128 WAVE bytes plus 42,036 recipe bytes, 4,651,164 bytes total. |
+| Full twelve-sound session | 19,094,588 bytes including the template, source and journal. The filesystem allocated 19,132,416 bytes including directories. |
+| Projected three hundred | 116,279,100 bytes for sounds and recipes at this rate and duration. Twenty-five complete sessions of this size would use 477,364,700 file bytes. |
+| Replay on the same build and machine | All twelve full WAVE files matched byte for byte. Zero changed PCM samples and zero peak absolute sample difference. |
+
+| Native instrument | Writable controls | Seeded quality-gate assay |
+|---|---:|---|
+| OneShot | 41 | Production bounded rules passed 96/96 on the bundled snare. |
+| Sampler | 24 | In a separate fixed-source probe, bounded settings passed 31/32, with one near-duplicate. A uniform full-range walk passed 17/32, with 14 below the level floor and one clipping. |
+
+The counts exclude OneShot's one sample slot and Sampler's thirty-two sample slots. Writability was checked by setting and reading back each declared control. The Sampler probe used six varied controls, seed 20261129, 48 kHz stereo, fixed note and one-second files. The results measure these rules and this source against the Foundry gate.
 
 ## Verification
 
-Native MSVC `/WX` verification uses a separate [Windows-only job](https://github.com/arieladi/Adi/actions/runs/46264382536) so it does not queue other platforms.
+The final Linux Debug Werror run passed all ten Foundry suites. The acceptance set passed on the kit item, and the Browser and app passed the Debug window shell with no display. A final full Linux pass is running. Native MSVC `/WX` verification for this exact source is in the [Windows-only job](https://github.com/arieladi/Adi/actions/runs/46265909951).
