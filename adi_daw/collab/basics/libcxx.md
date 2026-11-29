@@ -34,6 +34,12 @@ Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/worksp
 
 ## Results
 
+### 29 November 2026, 10:04 IST — seats/stretcher-chain `13b1af0eda22c0ec2406288835568a9b9bbfb228`
+
+Strict Apple Silicon macOS 14 syntax under the macOS 26.1 SDK rejected `adi_daw/src/adi/audio/warp.cpp:883` and `:892`. The shared `WarpRenderCache` header lacked the constructor taking `media::AnalysisCache&` and the request overload taking `WarpTimingSettings`. The resulting calls failed at `:904` and `:917`. Forward-declaring `media::AnalysisCache` and adding both declarations in `adi_daw/src/adi/audio/warp_render_cache.hpp` cleared all diagnostics in an isolated SDK check. Fifteen other priority Link, Session and Warp translation units passed.
+
+The source author published the equivalent correction in `c12986606`. Source tip `d360c87b` superseded this commit before the Linux gate was scheduled, so the complete Linux run is on the newer source tip. The standalone local patch `156597428` has been kept for reference.
+
 ### 28 November 2026, 21:05 IST — seats/stretcher-chain `5e5f8583392e846a8e01603c1542660b613c3a21`
 
 Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 295 registered non-performance CTest suites passed with `ctest -LE performance`.
