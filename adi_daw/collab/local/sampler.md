@@ -177,7 +177,13 @@ touch, so round 2 works on **`local/sampler-r2`**, made from `local/sampler` (28
 | 217c5598d (the merge, before any change) | core, filter `adi_library_tests` | **fails: timeout (120 s)**, as it did on b66b26316 (three times alone). So its timeout is not this branch's work: it is the build PC's load (eight sessions) or a fault already on main. Settled. |
 | c90d6fada | core, filter: the four Sampler suites (`adi_sampler_tests`, `adi_builtin_devices_tests`, `adi_oneshot*`, `adi_sample_slots`) | 4 of 5 passed; `adi_builtin_devices_tests` failed two of its new checks (the test's own two mistakes: see a7f2ddca6). Built clean, MSVC Debug, warnings as errors. |
 | a7f2ddca6 | core, the same filter | **5 of 5 passed.** |
-| a7f2ddca6 | **all** | FULL_CHECK_RESULT |
+| a7f2ddca6 | **all** | core: **287 of 291 passed**, 4 failed: `adi_project_files_tests` (a busy external writer's timing), `adi_agent_log_tests` (its three child-process checks, as on the merge 217c5598d), `adi_progressive_decode_tests` (a concurrent publication), `adi_ui_document_tests` ("opening yields to the owner between slow plug-in loads"). `adi_library_tests` passed this time. ui: **3 of 4 passed**, `adi_ui_document_tests` the same check. Built clean in both (MSVC Debug, warnings as errors). |
+| 438f3ffd2 (a7f2ddca6 and this log) | core, filter: the three besides `adi_agent_log_tests` | `adi_project_files_tests` and `adi_progressive_decode_tests` **pass alone** (the load). `adi_ui_document_tests` fails again, the same check: a timing check of opening a project with slow plug-ins, which failed on the merge 217c5598d before any change of mine too (round 1's first row) and reaches nothing this round changed (two new files called only by the Sampler's tests, and a comment in `sampler.hpp`). |
+
+**What remains, and why it is not this work's.** `adi_agent_log_tests` and
+`adi_ui_document_tests` failed on the merge 217c5598d before any change of mine and fail the
+same way now; the code this round added is reached only by its own tests. Whoever lands the
+chain should run both on main on a quiet build PC.
 
 ## For the director
 
