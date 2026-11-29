@@ -293,7 +293,7 @@ std::int64_t sharedLength(const Clip &clip, const edit::TimeMap &time, std::size
         break;
     case FadeRelation::SameShare: {
         const auto span = sharing.anchor.placement[base].length();
-        const auto share = span > 0 ? static_cast<long double>(wanted.value) / span : 0.L;
+        const auto share = span > 0 ? static_cast<long double>(wanted.value) / static_cast<long double>(span) : 0.L;
         wanted.value = scale(clip.placement[base].length(), share);
         break;
     }

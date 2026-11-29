@@ -3617,7 +3617,10 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
 }
 namespace {
 FadeEdit createFadesFor(const engine::Snapshot &current, const Selection &sel, const std::vector<std::int64_t> &tracks) {
-    return createFades(current.tracks, tracks, sel.start, sel.end);
+    auto picked = sel.pickedClips;
+    if (!picked.empty() && sel.clip != 0)
+        picked.push_back(sel.clip);
+    return createFades(current.tracks, tracks, sel.start, sel.end, picked);
 }
 } // namespace
 bool AdiRootComponent::selectionCrossfades() const {
@@ -3641,6 +3644,8 @@ bool AdiRootComponent::createFades() {
     if (!committed)
         return false;
     arrangement.changed();
+    if (edit.crossfade && edit.touchingJoin)
+        say("Crossfaded overlaps. Skipped clips that only touch.");
     return true;
 }
 bool AdiRootComponent::deleteFades() {

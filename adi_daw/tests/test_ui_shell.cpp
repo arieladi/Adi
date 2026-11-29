@@ -18198,6 +18198,12 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
         sel.track = 4;
         sel.start = bar / 2;
         sel.end = bar + bar / 4;
+        const auto overlapRange = sel;
+        sel.clip = first;
+        sel.pickedClips = {second};
+        sel.start = sel.end = 0;
+        check(root.selectionCrossfades(), "overlapping picked clips ask for a crossfade without a time range");
+        sel = overlapRange;
         check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "a crossfade over the overlap");
         root.frame();
         check(document->ops().nextUndo() && document->ops().nextUndo()->label == "Create Crossfade" &&

@@ -1797,11 +1797,12 @@ void renderClipFadesIntoAudio(const Store& store, const rows::Model& model, cons
     if (first >= last) throw std::runtime_error("fade render needs a nonempty clip placement");
     auto& node = *sources.front();
     audio::WavWriter writer(output, sampleRate, channelCount, audio::WavFormat::Float32);
-    std::vector<float> planar(static_cast<std::size_t>(blockSize) * channelCount);
+    const auto stride = static_cast<std::size_t>(blockSize);
+    std::vector<float> planar(stride * channelCount);
     std::vector<float> pcm(planar.size());
     std::vector<float*> outputs(channelCount);
     for (std::size_t channel = 0; channel < channelCount; ++channel)
-        outputs[channel] = planar.data() + channel * blockSize;
+        outputs[channel] = planar.data() + channel * stride;
     NodeIo io;
     io.channels = channelCount;
     io.sampleRate = sampleRate;

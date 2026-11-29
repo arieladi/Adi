@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 namespace adi::ui {
 // Live's audio clip fades (Live 12 manual 6.8; E4, N17; PLAN ED-10). A fade is a property of its
@@ -93,15 +95,16 @@ struct FadeEdit {
     std::vector<OpRequest> ops;
     std::string refusal;
     bool crossfade = false;
+    bool touchingJoin = false;
     std::vector<std::int64_t> crossfadeClips;
 };
 // Classify the time selection before building single-edge edits. A selection
 // around a join requests a crossfade, and the engine verifies its real overlap.
 inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std::int64_t> &selected,
-                            std::int64_t start, std::int64_t end) {
+                            std::int64_t start, std::int64_t end, std::span<const std::int64_t> picked = {}) {
     FadeEdit edit;
     const auto from = std::min(start, end), to = std::max(start, end);
-    if (from == to) {
+    if (from == to && picked.empty()) {
         edit.refusal = "Select the time to fade first: over an audio clip's start or end, or two clips' boundary.";
         return edit;
     }
@@ -109,27 +112,30 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
         return clip && fade_edits_detail::isAudio(*clip) && clip->lengthTicks > 0 &&
                clip->posTicks >= 0 && clip->posTicks <= std::numeric_limits<std::int64_t>::max() - clip->lengthTicks;
     };
-    bool touches = false;
-    for (const auto id : selected) {
-        const auto *track = track_edits_detail::find(tracks, id);
-        if (!track)
+    for (const auto &track : tracks) {
+        if (!track || (picked.empty() && std::ranges::find(selected, track->id) == selected.end()))
             continue;
         std::vector<const engine::ClipNode *> audioClips;
         for (const auto &clip : track->clips)
-            if (valid(clip))
+            if (valid(clip) && (picked.empty() || std::ranges::find(picked, clip->id) != picked.end()))
                 audioClips.push_back(clip.get());
-        std::ranges::sort(audioClips, {}, &engine::ClipNode::posTicks);
+        std::ranges::sort(audioClips, {}, [](const auto *clip) {
+            return std::tuple{clip->posTicks, clip->lengthTicks, clip->id};
+        });
         for (std::size_t index = 1; index < audioClips.size(); ++index) {
             const auto &earlier = *audioClips[index - 1];
             const auto &later = *audioClips[index];
             const auto earlierEnd = earlier.posTicks + earlier.lengthTicks;
             const auto laterEnd = later.posTicks + later.lengthTicks;
-            if (earlier.posTicks >= from || from > later.posTicks || later.posTicks > earlierEnd ||
-                earlierEnd > to || to >= laterEnd || later.posTicks >= to || from >= earlierEnd)
+            if (later.posTicks > earlierEnd)
+                continue;
+            if (picked.empty() && (earlier.posTicks >= from || from > later.posTicks ||
+                std::min(earlierEnd, laterEnd) > to || to >= std::max(earlierEnd, laterEnd) ||
+                later.posTicks >= to || from >= earlierEnd))
                 continue;
             edit.crossfade = true;
             if (later.posTicks == earlierEnd) {
-                touches = true;
+                edit.touchingJoin = true;
                 continue;
             }
             for (const auto clipId : {earlier.id, later.id})
@@ -138,7 +144,7 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
         }
     }
     if (edit.crossfade) {
-        if (touches)
+        if (edit.crossfadeClips.empty())
             edit.refusal = "Clips that only touch cannot crossfade. Select overlapping audio.";
         return edit;
     }

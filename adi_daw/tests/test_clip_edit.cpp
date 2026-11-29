@@ -180,7 +180,8 @@ void clipVolumeThroughFirstBeatWarp() {
     import.clipId = 19;
     import.mediaId = 90;
     import.at = {0, 5765760};
-    const auto added = clip_edit::commitMaterial(store, clip_edit::prepareImportAudio(store, import, 48000));
+    auto preparedImport = clip_edit::prepareImportAudio(store, import, 48000);
+    const auto added = clip_edit::commitMaterial(store, preparedImport);
     if (!added.ok) throw std::runtime_error(added.error);
     const clip_volume::Envelope shape{{0, -18}, {static_cast<double>(leading), -6}, {20000, -12}};
     const auto edited = OpJournal(store).commit(clip_volume::set(19, shape));
