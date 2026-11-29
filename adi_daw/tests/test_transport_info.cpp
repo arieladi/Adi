@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <sstream>
 #include <thread>
@@ -60,6 +61,9 @@ struct Capture final : Node {
     const TransportInfo* expected = nullptr;
     int calls = 0, nulls = 0;
     bool pointerMatches = true;
+    bool wantsClock = false;
+    std::optional<DeviceTransport> deviceClock;
+    [[nodiscard]] bool wantsDeviceTransport() const noexcept override { return wantsClock; }
     // Enabled before the render thread starts; checked only on that thread.
     bool concurrent = false;
     std::atomic<int> observedBpm{0};
@@ -67,6 +71,7 @@ struct Capture final : Node {
     void process(const NodeIo& io) noexcept override {
         ++calls;
         if (expected) pointerMatches = pointerMatches && io.transport == expected;
+        if (io.deviceTransport) deviceClock = *io.deviceTransport;
         if (!io.transport) ++nulls;
         else {
             last = *io.transport; // Never retain the callback's pointer.
@@ -258,6 +263,78 @@ void nullableAndSegments() {
           "every segment receives the exact block-start pointer and values");
 }
 
+void hostedRampSamplePosition() {
+    constexpr std::int64_t width = 1000, originSample = 48'000;
+    constexpr double rate = 96'000;
+    for (const bool bezier : {false,true}) {
+        Fixture fixture;
+        fixture.capture.wantsClock = true;
+        fixture.store->db().exec("DELETE FROM tempo_map;"
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,120,0,0),(" +
+            std::to_string(ppq) + (bezier ? ",120,2,1),(" : ",120,1,0),(") +
+            std::to_string(ppq + width) + ",240,0,0);");
+        StoreError error{};
+        fixture.store.reset();
+        fixture.store = Store::open(fixture.dir.path()/"transport.adi",error);
+        if (!fixture.store) throw std::runtime_error("reopen the independently sampled tempo ramp");
+        fixture.load(32,rate);
+        fixture.session.transport().play();
+
+        // At tension +1, musical progress is 2s-s² and tempo is 120+120s².
+        // Integrating 60/BPM along that progress gives these elapsed quarters.
+        const auto bezierTime = [](long double s) { return std::atan(s)-std::log1p(s*s)/2; };
+        const long double duration = bezier ? bezierTime(1) : std::log(2.0L)/2;
+        const auto spanFrames = duration*width*rate/ppq;
+        const auto end = originSample+std::llround(spanFrames);
+        {
+            const auto block = fixture.session.beginRender();
+            check(block.sampleAtTick(ppq)==originSample && block.sampleAtTick(ppq+width)==end &&
+                  ((static_cast<long double>(end-originSample)<spanFrames)==bezier),
+                  "authored ramp start and end have independent nearest-frame ownership");
+        }
+        for (const auto sample : std::array<std::int64_t,7>{originSample-1,originSample,originSample+1,
+                                                           originSample+3,end-1,end,end+1}) {
+            fixture.session.transport().locate(sample);
+            fixture.capture.deviceClock.reset();
+            const auto transport = fixture.render(1);
+            if (!fixture.capture.deviceClock) throw std::runtime_error("hosted device did not receive its transport");
+            const auto& hosted = *fixture.capture.deviceClock;
+            check(hosted.sample==sample && transport.timelineSample==sample,
+                  "hosted transport and block owner observe the actual requested sample");
+            if (sample<=originSample || sample>=end) {
+                const auto bpm = sample<=originSample ? 120.0 : 240.0;
+                check(hosted.bpm==bpm && (sample<end || hosted.quarterNotes>=1+width/static_cast<double>(ppq)),
+                      "held tempo and rounded ramp-end ownership remain exact");
+                continue;
+            }
+
+            const long double elapsed = static_cast<long double>(sample-originSample)*ppq/(rate*width);
+            auto progress = std::expm1(2*elapsed);
+            auto expectedBpm = 120*(1+progress);
+            if (bezier) {
+                long double low = 0, high = 1;
+                for (int i=0; i<80; ++i) {
+                    const auto middle = (low+high)/2;
+                    if (bezierTime(middle)<elapsed) low=middle;
+                    else high=middle;
+                }
+                const auto s=(low+high)/2;
+                progress=2*s-s*s;
+                expectedBpm=120*(1+s*s);
+            }
+            const auto expectedQuarters = 1+progress*width/ppq;
+            const auto phaseMatches = std::abs(hosted.quarterNotes-expectedQuarters)<1e-11L;
+            const auto bpmMatches = std::abs(hosted.bpm-expectedBpm)<1e-7L;
+            if (!phaseMatches || !bpmMatches)
+                std::printf("Hosted %s ramp sample %lld: phase %.15f / %.15Lf BPM %.12f / %.12Lf\n",
+                            bezier ? "Bezier" : "linear",static_cast<long long>(sample),
+                            hosted.quarterNotes,expectedQuarters,hosted.bpm,expectedBpm);
+            check(phaseMatches,"hosted musical phase agrees with the independent active ramp integral");
+            check(bpmMatches,"hosted tempo is evaluated at that same physical point inside the ramp");
+        }
+    }
+}
+
 void concurrentEdits() {
     Fixture f;
     f.store->db().exec("DELETE FROM tempo_map; DELETE FROM time_signature_map;"
@@ -293,7 +370,7 @@ void concurrentEdits() {
 
 int main() {
     try {
-        boundaries(); defaultsAndBlocks(); nullableAndSegments(); concurrentEdits();
+        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); concurrentEdits();
         check(allocations.load() == 0, "zero allocations in Session::process including live edits");
         check(audio::callbackFileIo.load() == 0, "zero file I/O in Session::process");
     } catch (const std::exception& e) {

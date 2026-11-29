@@ -458,6 +458,12 @@ double WarpArrangementClock::bpmAt(std::int64_t tick) const noexcept {
     return segmentBpm(segment.left,segment.right,static_cast<long double>(tick));
 }
 
+double WarpArrangementClock::bpmAtPosition(double tick) const noexcept {
+    if (tick < 0) return leadInBpm_;
+    const auto& segment = segmentAtTick(tick);
+    return segmentBpm(segment.left,segment.right,tick);
+}
+
 long double WarpArrangementClock::secondsAtPosition(long double ticks) const noexcept {
     if (ticks < 0) return ticks * 60 / (ticksPerQuarter * bpmAt(0));
     return interpolateTickSeconds(ticks,[this](std::int64_t tick) { return ticksToSeconds(tick); });

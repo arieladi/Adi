@@ -53,6 +53,7 @@ public:
     [[nodiscard]] std::int64_t secondsToTicks(double seconds) const noexcept;
     [[nodiscard]] std::int64_t storedNanosecondsToTicks(std::int64_t nanos) const noexcept;
     [[nodiscard]] double bpmAt(std::int64_t tick) const noexcept;
+    [[nodiscard]] double bpmAtPosition(double tick) const noexcept;
     [[nodiscard]] long double secondsAtPosition(long double tick) const noexcept;
     [[nodiscard]] long double positionAtSeconds(long double seconds) const noexcept;
     [[nodiscard]] long double integratedSecondsAtPosition(long double tick) const noexcept;
