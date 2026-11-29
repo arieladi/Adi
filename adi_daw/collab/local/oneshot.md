@@ -33,6 +33,13 @@ code is laid out is written there ("How the work is laid out") and holds unchang
 | 29 Nov 00:11 | dd4f1aaa | core, filter `oneshot\|sampl\|builtin\|device_presets\|project_files` | 12 of 12 (`adi_project_files_tests` passes here: its earlier failure was load). |
 | 29 Nov 00:29 | 09b2ac88 | core, filter `oneshot` | 2 of 2 (`adi_oneshot_tests`, `adi_oneshot_pd_tests`). |
 | 29 Nov 00:55 | 1f252efc | core, filter `oneshot\|sampl\|builtin` | 10 of 10. |
+| 29 Nov 01:15 | 4ff39383 (all work) | **all** | Validators ok. Core 287 of 291; UI 4 of 4. Failed: `adi_link_playback_tests` (as on the base), `adi_clip_playback_tests` (passes alone at 02:13: load), `adi_agent_log_tests`, `adi_library_tests` (timeout). |
+| 29 Nov 02:13 - 03:30 | re-runs | core, filters | `adi_agent_log_tests` ("all three child writers append", separate processes) fails the same way on the BASE 49b2704c at 02:39. `adi_library_tests` timed out on 4ff39383 (twice more), on 430c5785 (oneshot files only) and on the BASE 49b2704c at 03:23, after passing on the base at 22:57 and 02:39: a hang that comes and goes with the build PC's state, not with this work (it is the library index's scan threads and SQLite; it runs none of OneShot's or sample_slots' code). |
+
+**State of the full check:** every failure left fails on the base too, in the same tonight's
+conditions: `adi_link_playback_tests` (known), `adi_agent_log_tests` and `adi_library_tests`
+(environment on the build PC: multi-process and thread-timing tests while eight sessions build).
+Nothing in OneShot, the sample slots or their tests fails. Worth one quiet-PC run of those three.
 
 ## Unfinished (in the parity list's order), for whoever continues
 
