@@ -132,6 +132,73 @@ void measureOnLateTempoLeadIn() {
               "the default measurement commits only the measured track gain");
     }
 }
+void measureExclusiveArrangementEnd() {
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr std::uint32_t rate=48000, last=24000;
+    for (const bool musical : {false,true}) {
+        for (const bool roundsUp : {false,true}) {
+            Fixture f(512,.1,false);
+            std::vector<float> pcm(last*2);
+            for (std::size_t sample=0;sample<last;++sample) {
+                const auto amplitude=sample<4800 ? .375f : .125f;
+                pcm[sample*2]=amplitude;
+                pcm[sample*2+1]=-amplitude;
+            }
+            {
+                audio::WavWriter writer(f.dir.path()/"window.wav",rate,2,audio::WavFormat::Float32);
+                writer.write(pcm.data(),last);
+                writer.close();
+            }
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+                        "UPDATE media_files SET rel_path='window.wav'; UPDATE audio_clips SET src_len_frames=24000");
+                if (musical) {
+                    SQLite::Statement row(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=0,length_ticks=?");
+                    row.bind(1,quarter-(roundsUp ? 60 : 180));
+                    row.exec();
+                } else {
+                    SQLite::Statement row(db,"UPDATE clips SET length_ns=?");
+                    row.bind(1,static_cast<std::int64_t>(roundsUp ? 499994792 : 499984375));
+                    row.exec();
+                }
+            }
+            const auto path=f.store->path();
+            if (!f.store->close()) throw std::runtime_error("close the fractional-end gain stage project");
+            f.store.reset();
+            StoreError error{};
+            f.store=Store::open(path,error);
+            if (!f.store) throw std::runtime_error(toString(error));
+            Session session;
+            if (!session.load(*f.store,{}, {2,rate,512})) throw std::runtime_error(session.error());
+            const auto automatic=session.autoGainStage(*f.store);
+            GainStageOptions range;
+            range.endSample=last-(roundsUp ? 0 : 1);
+            const auto explicitEnd=session.autoGainStage(*f.store,range);
+            range.endSample=last;
+            const auto containsNextWindow=session.autoGainStage(*f.store,range);
+            const auto heard=[](const GainStageResult& result) {
+                return result.commit.ok && !result.tracks.empty() && !result.tracks.front().silent;
+            };
+            check(heard(automatic) && heard(explicitEnd) && heard(containsNextWindow),
+                  "all three physical measurement endpoints hear the synthetic stereo track");
+            if (!heard(automatic) || !heard(explicitEnd) || !heard(containsNextWindow)) continue;
+            const auto& expected=explicitEnd.tracks.front();
+            const auto& actual=automatic.tracks.front();
+            const auto nextDb=containsNextWindow.tracks.front().measuredDb;
+            std::printf("Gain range musical %d, rounds up %d: automatic %.8f, physical %.8f, full window %.8f dBFS\n",
+                        musical,roundsUp,actual.measuredDb,expected.measuredDb,nextDb);
+            if (!roundsUp) {
+                constexpr auto firstWindowMean=(.375*.375+3*.125*.125)/4;
+                check(std::abs(expected.measuredDb-10*std::log10(firstWindowMean))<.0001 &&
+                          nextDb<expected.measuredDb-1,
+                      "one added silent frame changes the number of complete measurement windows");
+            }
+            check(actual.measuredDb==expected.measuredDb && actual.peakDbTP==expected.peakDbTP,
+                  "the automatic range ends on the actual exclusive Arrangement frame");
+        }
+    }
+}
 void firstBlockMeasurement() {
     for (const int block : {32,512}) {
         Fixture f(block);
@@ -268,7 +335,8 @@ void modes() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     if(argc==2 && std::string(argv[1])=="--placement") placement();
-    else { transaction(); modes(); measureOnLateTempoLeadIn(); firstBlockMeasurement(); placement(); stale(); }
+    else if(argc==2 && std::string(argv[1])=="--exclusive-end") measureExclusiveArrangementEnd();
+    else { transaction(); modes(); measureOnLateTempoLeadIn(); measureExclusiveArrangementEnd(); firstBlockMeasurement(); placement(); stale(); }
     std::printf("%s -- %d checks, %d failures\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }
