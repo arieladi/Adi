@@ -4046,6 +4046,25 @@ class AdiApplication final : public juce::JUCEApplication,
         if (enabled == true && !appControl_->start(error)) juce::Logger::writeToLog(juce::String(error));
     }
 
+    static BrowserPanel::AgentCard agentBrowserCard(const control::ProposalCard &card) {
+        BrowserPanel::AgentCard shown;
+        shown.id = card.id;
+        shown.request = card.request;
+        shown.changes = card.changeCount;
+        shown.steps = card.freshness.steps;
+        shown.canAskAgain = card.fromAdiAgent;
+        using F = control::Freshness;
+        using M = BrowserPanel::AgentCard::Moved;
+        switch (card.freshness.state) {
+        case F::Current: shown.moved = M::No; break;
+        case F::Behind: shown.moved = M::Behind; break;
+        case F::Ahead: shown.moved = M::Ahead; break;
+        case F::Elsewhere: shown.moved = M::Elsewhere; break;
+        case F::Unknown: shown.moved = M::Unknown; break;
+        }
+        return shown;
+    }
+
     // The Browser's AI mode (ADR-0261 d2 and d7, ADR-0262): its label and cards follow the agent's
     // readiness, the waiting proposals and the song's head. The cards are read (one history read each)
     // only when one of those changed, at most four times a second, never from a paint.
@@ -4057,11 +4076,12 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         agentModeCheckedMs_ = now;
         const auto project = appControl_ ? appControl_->liveProject() : std::string{};
+        const auto readiness = project.empty() ? control::AgentCheck{} : appControl_->agentReadiness(project);
         std::string stamp;
         if (!project.empty()) {
-            stamp = project + (appControl_->agentReadiness(project).canAnswer() ? " ready" : " idle");
-            for (const auto &waiting : appControl_->proposals())
-                stamp += " " + waiting.id;
+            stamp = project + " " + std::to_string(static_cast<int>(readiness.state)) + " " + readiness.detail;
+            for (const auto &id : appControl_->reviewIds(project))
+                stamp += " " + id;
             const auto head = History(document_->store()).head();
             stamp += " @" + (head ? std::to_string(*head) : std::string("-"));
         }
@@ -4070,49 +4090,61 @@ class AdiApplication final : public juce::JUCEApplication,
         agentModeStamp_ = stamp;
         BrowserPanel::AgentMode mode;
         if (!project.empty()) {
-            mode.canAnswer = appControl_->agentReadiness(project).canAnswer();
-            mode.head = "Agent \xc2\xb7 asks first";
-            for (const auto &card : appControl_->reviewCards(project)) {
-                BrowserPanel::AgentCard shown;
-                shown.id = card.id;
-                shown.request = card.request;
-                shown.changes = card.changeCount;
-                shown.steps = card.freshness.steps;
-                shown.canAskAgain = card.fromAdiAgent;
-                using F = control::Freshness;
-                using M = BrowserPanel::AgentCard::Moved;
-                switch (card.freshness.state) {
-                case F::Current: shown.moved = M::No; break;
-                case F::Behind: shown.moved = M::Behind; break;
-                case F::Ahead: shown.moved = M::Ahead; break;
-                case F::Elsewhere: shown.moved = M::Elsewhere; break;
-                case F::Unknown: shown.moved = M::Unknown; break;
-                }
-                mode.cards.push_back(std::move(shown));
-            }
+            mode.canAnswer = readiness.canAnswer();
+            for (const auto &card : appControl_->reviewCards(project))
+                mode.cards.push_back(agentBrowserCard(card));
+            if (mode.canAnswer)
+                mode.head = "Agent \xc2\xb7 asks first";
+            else if (!readiness.detail.empty())
+                mode.head = readiness.detail;
+            else
+                mode.head = mode.cards.empty() ? "Agent unavailable" : "Proposals for review";
         }
         auto &browser = root_->browser;
         if (!browser.onApplyCard) {
             const auto review = [this](const std::string &id, bool approve) {
-                if (!appControl_)
-                    return;
+                if (!appControl_ || !root_)
+                    return false;
                 const auto result = appControl_->review(id, approve);
                 if (!result.ok && !result.error.empty())
                     root_->say(result.error);
                 agentModeStamp_.clear(); // read the cards again on the next turn
                 agentModeCheckedMs_ = 0;
+                return result.ok;
             };
             browser.onApplyCard = [review](const std::string &id) { review(id, true); };
             browser.onRejectCard = [review](const std::string &id) { review(id, false); };
-            // DF owed (see the agent stream's log): the floating window of ADR-0262 d2, and Ask again,
-            // which runs the agent on a worker as the floating search will.
-            browser.onOpenCardList = [this](const std::string &) {
-                root_->say("The full list of a proposed change opens in its own window in a later build.");
+            browser.onOpenCardList = [this, review](const std::string &id) {
+                if (!appControl_ || !floating_ || !root_)
+                    return;
+                const auto proposal = appControl_->reviewDetails(appControl_->liveProject(), id);
+                if (!proposal || !proposal->preview) {
+                    root_->say("The proposal is no longer waiting for review.");
+                    return;
+                }
+                juce::String changes;
+                const auto absent = juce::String::charToString(0x2014);
+                for (const auto &change : proposal->preview->changes) {
+                    changes << juce::String::fromUTF8(change.label.empty() ? change.opType.c_str() : change.label.c_str());
+                    if (!change.targetKind.empty())
+                        changes << "  |  " << juce::String::fromUTF8(change.targetKind.c_str());
+                    if (change.targetId)
+                        changes << " " << juce::String(std::to_string(*change.targetId));
+                    changes << "\nBefore  " << (change.before ? juce::String::fromUTF8(change.before->dump().c_str()) : absent)
+                            << "\nAfter   " << (change.after ? juce::String::fromUTF8(change.after->dump().c_str()) : absent)
+                            << "\n\n";
+                }
+                if (!proposal->preview->diff.empty())
+                    changes << "Project diff\n" << juce::String::fromUTF8(proposal->preview->diff.c_str());
+                if (!showAgentProposal(*floating_, agentBrowserCard(proposal->card), std::move(changes), review))
+                    root_->say("The proposal window could not open.");
             };
             browser.onAskAgain = [this](const std::string &) {
                 root_->say("Ask again comes with the agent's conversation in a later build; Reject it and ask anew.");
             };
         }
+        if (floating_)
+            syncAgentProposal(*floating_, mode.cards);
         browser.setAgentMode(std::move(mode));
     }
 

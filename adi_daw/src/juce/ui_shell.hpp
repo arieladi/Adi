@@ -477,6 +477,7 @@ class BrowserResizer final : public juce::Component {
     AdiRootComponent &root_;
     struct Drag {
         int visibleWidth, storedWidth, direction;
+        bool agent;
     };
     std::optional<Drag> drag_;
 };
@@ -1244,6 +1245,8 @@ class AdiRootComponent final : public juce::Component,
         mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
     int shownPanelWidth(const PanelGeometry &) const noexcept;
+    int browserWidthPreference(bool agent) const noexcept;
+    friend class BrowserResizer;
     std::string error_;
     std::unique_ptr<juce::DialogWindow> playbackProblemsWindow_;
     void refreshPlaybackProblemList();

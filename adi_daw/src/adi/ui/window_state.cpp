@@ -129,6 +129,11 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         if (!std::isfinite(zoom) || zoom < .25 || zoom > 8 || height < 0 || height > 4000)
             return state;
         state.panels = PanelLayout(a, b, 240);
+        if (const auto saved = j.find("agentBrowserWidth"); saved != j.end()) {
+            const auto width = integerOr(*saved, 0);
+            if (width >= state.panels.find(Panel::Browser)->minWidth && width <= 10000)
+                state.agentBrowserWidth = static_cast<int>(width);
+        }
         state.zoom = zoom;
         state.setDeviceHeight(height);
         state.docked = j.at("docked").get<bool>();
@@ -281,6 +286,11 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
                 error = "Invalid panel width";
                 return false;
             }
+        if (state.agentBrowserWidth &&
+            (*state.agentBrowserWidth < state.panels.find(Panel::Browser)->minWidth || *state.agentBrowserWidth > 10000)) {
+            error = "Invalid AI column width";
+            return false;
+        }
         nlohmann::json j = {{"version", 1},
                             {"zoom", state.zoom},
                             {"deviceHeight", state.deviceHeight},
@@ -345,6 +355,7 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
             j["panels"].push_back({{"id", static_cast<int>(p.panel)},
                                    {"width", p.width},
                                    {"collapsed", p.collapsed}});
+        if (state.agentBrowserWidth) j["agentBrowserWidth"] = *state.agentBrowserWidth;
         if (state.mixStackBaseHeight) j["mixview.stack.baseHeight"] = *state.mixStackBaseHeight;
         j["folded"] = state.foldedDevices;
         j["foldedGroups"] = state.foldedGroups;

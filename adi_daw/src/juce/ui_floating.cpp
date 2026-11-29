@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <chrono>
 namespace adi::ui {
 namespace {
@@ -196,6 +197,98 @@ struct FloatingHost::Entry {
     };
     std::unique_ptr<Window> window;
 };
+namespace {
+class AgentProposalPane final : public juce::Component {
+public:
+    explicit AgentProposalPane(FloatingHost &host) : host_(host) {
+        request_.setColour(juce::Label::textColourId, look::text);
+        state_.setColour(juce::Label::textColourId, look::textDim);
+        changes_.setComponentID("changes");
+        changes_.setMultiLine(true, true);
+        changes_.setReadOnly(true);
+        changes_.setScrollbarsShown(true);
+        changes_.setCaretVisible(false);
+        changes_.setColour(juce::TextEditor::backgroundColourId, look::ink);
+        changes_.setColour(juce::TextEditor::textColourId, look::text);
+        apply_.setComponentID("apply");
+        reject_.setComponentID("reject");
+        apply_.setColour(juce::TextButton::buttonColourId, look::accent);
+        apply_.setColour(juce::TextButton::textColourOffId, look::ink);
+        apply_.onClick = [this] { decide(true); };
+        reject_.onClick = [this] { decide(false); };
+        for (auto *child : std::array<juce::Component *, 5>{&request_, &state_, &changes_, &apply_, &reject_})
+            addAndMakeVisible(child);
+        setSize(650, 490);
+    }
+
+    void show(const BrowserPanel::AgentCard &card, const juce::String &changes, AgentProposalDecision decision) {
+        id_ = card.id;
+        decision_ = std::move(decision);
+        request_.setText(juce::String::fromUTF8(card.request.c_str()), juce::dontSendNotification);
+        changes_.setText(changes, false);
+        changes_.setCaretPosition(0);
+        update(card);
+    }
+
+    const std::string &proposal() const noexcept { return id_; }
+
+    void update(const BrowserPanel::AgentCard &card) {
+        state_.setText(BrowserPanel::agentCardDetail(card), juce::dontSendNotification);
+        apply_.setEnabled(card.moved == BrowserPanel::AgentCard::Moved::No);
+    }
+
+    void paint(juce::Graphics &graphics) override { graphics.fillAll(look::panel); }
+
+    void resized() override {
+        auto area = getLocalBounds().reduced(12);
+        request_.setBounds(area.removeFromTop(26));
+        state_.setBounds(area.removeFromTop(22));
+        auto buttons = area.removeFromBottom(26);
+        area.removeFromBottom(8);
+        changes_.setBounds(area);
+        apply_.setBounds(buttons.removeFromLeft(76));
+        buttons.removeFromLeft(6);
+        reject_.setBounds(buttons.removeFromLeft(76));
+    }
+
+private:
+    void decide(bool approve) {
+        if (approve && !apply_.isEnabled()) return;
+        if (decision_ && decision_(id_, approve)) host_.requestClose(kAgentProposalWindow);
+    }
+
+    FloatingHost &host_;
+    std::string id_;
+    AgentProposalDecision decision_;
+    juce::Label request_, state_;
+    juce::TextEditor changes_;
+    juce::TextButton apply_{"Apply"}, reject_{"Reject"};
+};
+} // namespace
+
+bool showAgentProposal(FloatingHost &host, const BrowserPanel::AgentCard &card, juce::String changes,
+                       AgentProposalDecision decide) {
+    host.collect();
+    if (auto *open = dynamic_cast<AgentProposalPane *>(host.content(kAgentProposalWindow))) {
+        open->show(card, changes, std::move(decide));
+        host.show(kAgentProposalWindow, true);
+        if (auto *window = host.window(kAgentProposalWindow); window && window->isOnDesktop())
+            window->toFront(true);
+        return true;
+    }
+    auto pane = std::make_unique<AgentProposalPane>(host);
+    pane->show(card, changes, std::move(decide));
+    return host.openView(kAgentProposalWindow, 0, std::move(pane), {}, true, {}, true);
+}
+
+void syncAgentProposal(FloatingHost &host, std::span<const BrowserPanel::AgentCard> cards) {
+    auto *open = dynamic_cast<AgentProposalPane *>(host.content(kAgentProposalWindow));
+    if (!open) return;
+    const auto selected = std::ranges::find(cards, open->proposal(), &BrowserPanel::AgentCard::id);
+    if (selected == cards.end()) host.requestClose(kAgentProposalWindow);
+    else open->update(*selected);
+}
+
 FloatingHost::FloatingHost(AdiRootComponent &r, AppCommands &c, ViewStateStore &s,
                            engine::ProjectView &p, std::function<bool(std::int64_t)> alive,
                            bool native)

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <span>
 #include <unordered_set>
 namespace adi::ui {
 namespace {
@@ -27,13 +28,16 @@ int cardHeight(const BrowserPanel::AgentCard &card) {
 }
 // The buttons a card offers, left to right: Apply only on a current card; Ask again in its place on a
 // moved card of ADI's own agent.
-std::vector<BrowserPanel::CardButton> cardButtons(const BrowserPanel::AgentCard &card) {
+std::span<const BrowserPanel::CardButton> cardButtons(const BrowserPanel::AgentCard &card) {
     using B = BrowserPanel::CardButton;
+    static constexpr std::array current{B::Apply, B::Reject, B::OpenList};
+    static constexpr std::array canRetry{B::AskAgain, B::Reject, B::OpenList};
+    static constexpr std::array reviewOnly{B::Reject, B::OpenList};
     if (card.moved == BrowserPanel::AgentCard::Moved::No)
-        return {B::Apply, B::Reject, B::OpenList};
+        return current;
     if (card.canAskAgain)
-        return {B::AskAgain, B::Reject, B::OpenList};
-    return {B::Reject, B::OpenList};
+        return canRetry;
+    return reviewOnly;
 }
 int cardButtonWidth(BrowserPanel::CardButton b) {
     using B = BrowserPanel::CardButton;
@@ -833,7 +837,9 @@ struct BrowserListPosition {
 } // namespace
 void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     // The AI mode's pane takes the list's place.
-    list.setVisible(!agentChosen());
+    const bool showAgent = agentChosen();
+    const bool paneChanged = list.isVisible() == showAgent;
+    list.setVisible(!showAgent);
     std::optional<BrowserListPosition> previous;
     if (keepListPosition) {
         auto &position = previous.emplace();
@@ -888,6 +894,8 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
             list.selectRow(selectRow);
     }
     list.repaint();
+    if (paneChanged && onAgentPaneChanged)
+        onAgentPaneChanged();
 }
 void BrowserPanel::refillRows() {
     shown_.clear();
@@ -1992,14 +2000,16 @@ juce::String BrowserPanel::agentCardDetail(const AgentCard &card) {
 void BrowserPanel::setAgentMode(AgentMode mode) {
     const bool wasChosen = agentChosen();
     agentMode_ = std::move(mode);
-    agentHead_ = juce::String::fromUTF8(agentMode_.head.c_str());
+    agentConnected_ = agentConnected_ || agentMode_.canAnswer;
+    agentHead_ = agentMode_.head.empty() && agentConnected_ && !agentMode_.canAnswer
+        ? juce::String("Agent unavailable") : juce::String::fromUTF8(agentMode_.head.c_str());
     agentRequests_.clear();
     agentDetails_.clear();
     for (const auto &card : agentMode_.cards) {
         agentRequests_.push_back(juce::String::fromUTF8(card.request.c_str()));
         agentDetails_.push_back(agentCardDetail(card));
     }
-    const bool removed = setAgentLabelVisible(agentMode_.shown());
+    const bool removed = setAgentLabelVisible(agentConnected_ || agentMode_.shown());
     if (removed || wasChosen != agentChosen())
         refill();
     repaint();

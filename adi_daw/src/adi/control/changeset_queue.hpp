@@ -34,6 +34,12 @@ class ProjectAccess;
 enum class Review { AwaitingReview, Applied, Rejected, Stale, Expired };
 [[nodiscard]] std::string_view toString(Review);
 
+/// The full owner-side preview, from the rolled-back project edit.
+struct ProposalPreview {
+    std::vector<agent::Change> changes;
+    std::string diff;
+};
+
 struct QueuedChangeset {
     std::string id;
     std::string credential;       ///< whose it is; never shown
@@ -57,6 +63,23 @@ struct QueuedChangeset {
     /// "egress", "remark" (AGT-09). Empty: it waits because of the tier.
     std::vector<std::string> reviewReasons;
     std::weak_ptr<ProjectAccess> projectAccess;  ///< exactly the attachment that previewed the edit
+    std::shared_ptr<const ProposalPreview> reviewPreview = {};  ///< local, while awaiting review
+};
+
+struct QueuedProposalSummary {
+    std::string id;
+    std::string credential;       ///< for local agent attribution
+    std::string request;
+    std::string clientLabel;
+    RunOrigin origin;
+    std::vector<std::string> reviewReasons;
+    std::size_t changeCount;
+    std::optional<std::int64_t> baseHead;
+};
+
+struct QueuedProposalDetails {
+    QueuedProposalSummary summary;
+    std::shared_ptr<const ProposalPreview> preview;
 };
 
 struct RejectedChangeset {
@@ -92,6 +115,11 @@ public:
                                                       const std::string& credential) const;
     /// Owner-side review seam. Never exposed by the control transport.
     [[nodiscard]] std::vector<QueuedChangeset> forReview() const;
+    /// Pending proposals for one exact live attachment, oldest first. These
+    /// do not copy the operations, RPC response or complete preview.
+    [[nodiscard]] std::vector<std::string> reviewIds(const ProjectAccess&) const;
+    [[nodiscard]] std::vector<QueuedProposalSummary> reviewSummaries(const ProjectAccess&) const;
+    [[nodiscard]] std::optional<QueuedProposalDetails> reviewDetails(const ProjectAccess&, std::string_view id) const;
     /// Stop Agent: the local user rejects every proposal still awaiting a decision.
     [[nodiscard]] std::vector<RejectedChangeset> rejectPending(std::string_view surface);
     void add(QueuedChangeset entry);
