@@ -22,6 +22,12 @@ inline constexpr std::array<std::string_view, 2> shapesCrush{"Bits", "Hold Rate"
 inline constexpr std::array<std::string_view, 2> interpolation{"Hold", "Line"};
 inline constexpr std::array<std::string_view, 2> clocks{"Beat", "Hz"};
 inline constexpr std::array<std::string_view, 3> slopes{"6", "12", "24 dB"};
+inline constexpr std::array<std::string_view, 5> filterTypes{"LP 6", "LP 12", "HP 6", "HP 12", "BP 12"};
+inline constexpr std::array<std::string_view, 3> driveTypes{"Saturate", "Hard Clip", "Rectify"};
+inline constexpr std::uint32_t selectedBandColour = 0xff56c560;
+inline constexpr std::array stageEnables{dsp::AdiShaper::FilterOn, dsp::AdiShaper::SweepOn,
+                                         dsp::AdiShaper::DriveOn, dsp::AdiShaper::CrushOn};
+inline constexpr std::array<std::string_view, 4> stageSwitches{"filter-on", "sweep-on", "drive-on", "crush-on"};
 
 struct ShaperParameters {
     int on = 0;
@@ -59,7 +65,6 @@ constexpr ShaperParameters shaperParameters(int stageIndex, int bandIndex) noexc
         return result;
     }
 
-    constexpr std::array stageEnables{Core::FilterOn, Core::SweepOn, Core::DriveOn, Core::CrushOn};
     result.on = stageEnables[static_cast<std::size_t>(stageIndex - static_cast<int>(Stage::Filter))] + 1;
     result.bands = result.on + 1;
     result.split = {result.on + 2, result.on + 3};
@@ -139,7 +144,8 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &data
     if (id == "high-split") return idOf(mapping.split[1]);
     if (id == "low-slope") return idOf(mapping.slope[0]);
     if (id == "high-slope") return idOf(mapping.slope[1]);
-    if (id == "stage-on") return idOf(mapping.on);
+    if (const auto on = std::find(stageSwitches.begin(), stageSwitches.end(), id); on != stageSwitches.end())
+        return idOf(stageEnables[static_cast<std::size_t>(on - stageSwitches.begin())] + 1);
     if (id == "filter-type") return idOf(stage == Stage::Filter ? mapping.type : 0);
     if (id == "sweep-type") return idOf(stage == Stage::Sweep ? mapping.type : 0);
     if (id == "drive-type") return idOf(stage == Stage::Drive ? mapping.type : 0);
@@ -192,7 +198,7 @@ inline std::size_t handles(const DevicePanelData &data, const Selection &selecti
     for (std::size_t i = 0; i < count; ++i) {
         const auto id = first + static_cast<int>(i);
         output[i] = {static_cast<float>(i) / 8.f, static_cast<float>(parameterValue(data, id)), {}, numericId(id),
-                     -1, look::accent.getARGB(), labels[i]};
+                     -1, look::accent.getARGB(), labels[i], true};
     }
     return count;
 }
@@ -207,14 +213,16 @@ inline bool enabled(std::string_view id, const DevicePanelData &data, const Sele
 inline std::uint32_t tint(std::string_view id, const DevicePanelData &data, const Selection &selection) noexcept {
     const auto mapped = resolve(id, data, selection);
     const auto mapping = parameters(selection);
-    if (mapped.empty() || mapped == "1" || mapped == numericId(mapping.on) || mapped == numericId(mapping.bands) ||
+    if (mapped.empty() || mapped == "1" || mapped == numericId(mapping.bands) ||
         mapped == numericId(mapping.curve[selectedShape(mapping, selection)]) || mapped == numericId(mapping.clock))
         return 0;
+    for (const auto stageEnable : stageEnables)
+        if (mapped == numericId(stageEnable + 1)) return 0;
     return bandColour(static_cast<std::size_t>(std::clamp(selection.index[1], 0, 2))).getARGB();
 }
 
 inline void paintBandStrip(juce::Graphics &graphics, juce::Rectangle<float> bounds, const DevicePanelData &data,
-                           const Selection &selection, const engine::Snapshot *) {
+                           const Selection &selection) {
     const auto mapping = parameters(selection);
     const int mode = std::clamp(static_cast<int>(std::lround(parameterValue(data, mapping.bands) * 3.)), 0, 3);
     // Match the split limits used by AdiShaper::updateSplits. The two knobs
@@ -254,10 +262,30 @@ inline void paintBandStrip(juce::Graphics &graphics, juce::Rectangle<float> boun
     if ((mode & 2) != 0) graphics.drawVerticalLine(static_cast<int>(highX), bounds.getY() + 2.f, bounds.getBottom() - 2.f);
 }
 
+inline void paintOpened(juce::Graphics &graphics, juce::Rectangle<float> bounds, const DevicePanelData &data,
+                        const Selection &selection, const engine::Snapshot *) {
+    const auto panel = [&](Area area) {
+        return juce::Rectangle<float>{bounds.getX() + bounds.getWidth() * (static_cast<float>(area.x) / 1000.f),
+                                      bounds.getY() + bounds.getHeight() * (static_cast<float>(area.y) / 1000.f),
+                                      bounds.getWidth() * (static_cast<float>(area.w) / 1000.f),
+                                      bounds.getHeight() * (static_cast<float>(area.h) / 1000.f)};
+    };
+    paintBandStrip(graphics, panel({16, 121, 640, 88}), data, selection);
+    const auto selected = static_cast<std::size_t>(std::clamp(selection.index[1], 0, 2));
+    const auto colour = bandColour(selected);
+    const auto bandPane = panel({693, 117, 293, 551});
+    graphics.setColour(colour.withAlpha(.095f));
+    graphics.fillRoundedRectangle(bandPane, 5.f);
+    graphics.setColour(colour.withAlpha(.28f));
+    graphics.drawRoundedRectangle(bandPane, 5.f, 1.f);
+    graphics.setColour(look::outline.withAlpha(.70f));
+    graphics.drawRoundedRectangle(panel({693, 682, 293, 300}), 5.f, 1.f);
+}
+
 inline constexpr std::array faceSelectors{
     Selector{{24, 16, 952, 96}, 0, stages},
-    Selector{{24, 629, 314, 95}, 1, bands},
-    Selector{{364, 629, 290, 95}, 2, {}, shapeLabels},
+    Selector{{24, 617, 314, 95}, 1, bands, nullptr, selectedBandColour},
+    Selector{{364, 617, 290, 95}, 2, {}, shapeLabels},
 };
 inline constexpr std::array faceControls{
     Control{"mix", {28, 727, 142, 253}, Style::Knob, "Mix"},
@@ -265,61 +293,64 @@ inline constexpr std::array faceControls{
     Control{"hertz-rate", {173, 727, 150, 253}, Style::Knob, "Rate"},
     Control{"curve", {364, 753, 290, 94}, Style::Choices, "Between Points", interpolation},
     Control{"clock", {364, 866, 290, 94}, Style::Choices, "Clock", clocks},
-    Control{"1", {792, 656, 177, 331}, Style::Main, "Master Mix"},
+    Control{"1", {787, 646, 186, 342}, Style::Main, "Master Mix"},
 };
 
 inline constexpr std::array openedSelectors{
-    Selector{{16, 15, 968, 89}, 0, stages},
-    Selector{{716, 132, 268, 87}, 1, bands},
-    Selector{{16, 253, 273, 87}, 2, {}, shapeLabels},
+    Selector{{16, 15, 843, 89}, 0, stages},
+    Selector{{716, 132, 268, 87}, 1, bands, nullptr, selectedBandColour},
+    Selector{{16, 220, 273, 72}, 2, {}, shapeLabels},
 };
 inline constexpr std::array openedControls{
-    Control{"mix", {707, 223, 107, 257}, Style::Main, "Mix"},
-    Control{"cycle", {818, 245, 76, 214}, Style::Knob, "Cycle"},
-    Control{"rate", {901, 245, 77, 214}, Style::Knob, "Rate"},
-    Control{"filter-type", {707, 497, 277, 72}, Style::Choices, "Filter Type"},
-    Control{"sweep-type", {707, 497, 184, 72}, Style::Menu, "Sweep Type"},
-    Control{"polarity", {895, 497, 89, 72}, Style::Switch, "Polarity"},
-    Control{"drive-type", {707, 497, 277, 72}, Style::Choices, "Drive Style"},
-    Control{"input-trim", {707, 586, 126, 72}, Style::Field, "Input Trim"},
-    Control{"output-trim", {850, 586, 134, 72}, Style::Field, "Output Trim"},
-    Control{"dither", {707, 497, 126, 72}, Style::Switch, "Dither"},
-    Control{"delay-blend", {707, 497, 152, 72}, Style::Field, "Delay Blend"},
-    Control{"low-split", {707, 677, 132, 72}, Style::Field, "Low Split"},
-    Control{"high-split", {707, 758, 132, 72}, Style::Field, "High Split"},
-    Control{"low-slope", {848, 677, 136, 72}, Style::Choices, "Low Slope", slopes},
-    Control{"high-slope", {848, 758, 136, 72}, Style::Choices, "High Slope", slopes},
-    Control{"bands", {16, 891, 284, 79}, Style::Choices, "Bands", modes},
-    Control{"curve", {311, 891, 183, 79}, Style::Choices, "Between Points", interpolation},
-    Control{"clock", {505, 891, 151, 79}, Style::Choices, "Clock", clocks},
-    Control{"1", {707, 838, 96, 153}, Style::Main, "Master Mix"},
-    Control{"stage-on", {879, 859, 105, 79}, Style::Switch, "Shaper On"},
-    Control{"point-1", {16, 796, 74, 73}, Style::Field, "Point 1"},
-    Control{"point-2", {97, 796, 74, 73}, Style::Field, "Point 2"},
-    Control{"point-3", {178, 796, 74, 73}, Style::Field, "Point 3"},
-    Control{"point-4", {259, 796, 74, 73}, Style::Field, "Point 4"},
-    Control{"point-5", {340, 796, 74, 73}, Style::Field, "Point 5"},
-    Control{"point-6", {421, 796, 74, 73}, Style::Field, "Point 6"},
-    Control{"point-7", {502, 796, 74, 73}, Style::Field, "Point 7"},
-    Control{"point-8", {583, 796, 73, 73}, Style::Field, "Point 8"},
+    Control{"mix", {705, 221, 104, 205}, Style::Main, "Mix"},
+    Control{"cycle", {811, 226, 80, 195}, Style::Knob, "Cycle"},
+    Control{"rate", {894, 226, 80, 195}, Style::Knob, "Rate"},
+    Control{"filter-type", {704, 431, 273, 71}, Style::Choices, "Filter Type", filterTypes},
+    Control{"sweep-type", {704, 431, 166, 71}, Style::Menu, "Sweep Type"},
+    Control{"polarity", {872, 431, 105, 71}, Style::Switch, "Polarity"},
+    Control{"drive-type", {704, 431, 273, 71}, Style::Choices, "Drive Style", driveTypes},
+    Control{"input-trim", {16, 220, 148, 72}, Style::Field, "Input Trim"},
+    Control{"output-trim", {174, 220, 158, 72}, Style::Field, "Output Trim"},
+    Control{"dither", {704, 431, 126, 71}, Style::Switch, "Dither"},
+    Control{"delay-blend", {704, 431, 157, 71}, Style::Field, "Delay Blend"},
+    Control{"low-split", {704, 514, 134, 66}, Style::Field, "Low Split"},
+    Control{"high-split", {704, 589, 134, 66}, Style::Field, "High Split"},
+    Control{"low-slope", {844, 514, 133, 66}, Style::Choices, "Low Slope", slopes},
+    Control{"high-slope", {844, 589, 133, 66}, Style::Choices, "High Slope", slopes},
+    Control{"bands", {16, 891, 295, 79}, Style::Choices, "Bands", modes},
+    Control{"curve", {323, 891, 177, 79}, Style::Choices, "Between Points", interpolation},
+    Control{"clock", {512, 891, 144, 79}, Style::Choices, "Clock", clocks},
+    Control{"1", {703, 698, 131, 274}, Style::Main, "Master Mix"},
+    Control{stageSwitches[0], {868, 698, 107, 62}, Style::Switch, stages[3]},
+    Control{stageSwitches[1], {868, 768, 107, 62}, Style::Switch, stages[4]},
+    Control{stageSwitches[2], {868, 838, 107, 62}, Style::Switch, stages[5]},
+    Control{stageSwitches[3], {868, 908, 107, 62}, Style::Switch, stages[6]},
+    Control{"point-1", {16, 796, 75, 73}, Style::Field, "1"},
+    Control{"point-2", {97, 796, 75, 73}, Style::Field, "2"},
+    Control{"point-3", {178, 796, 75, 73}, Style::Field, "3"},
+    Control{"point-4", {259, 796, 75, 73}, Style::Field, "4"},
+    Control{"point-5", {340, 796, 75, 73}, Style::Field, "5"},
+    Control{"point-6", {421, 796, 75, 73}, Style::Field, "6"},
+    Control{"point-7", {502, 796, 75, 73}, Style::Field, "7"},
+    Control{"point-8", {583, 796, 73, 73}, Style::Field, "8"},
 };
 
 } // namespace shaper_card
 
 inline constexpr Profile shaper{
     .uid = "org.adidaw.builtin.adi-shaper",
-    .face = {.width = 510, .controls = shaper_card::faceControls, .graph = {24, 137, 952, 468},
+    .face = {.width = 410, .controls = shaper_card::faceControls, .graph = {24, 132, 952, 468},
              .meter = {703, 656, 55, 302}, .selectors = shaper_card::faceSelectors},
-    .opened = {.width = 870, .controls = shaper_card::openedControls, .graph = {16, 353, 640, 429},
-               .meter = {818, 862, 48, 103}, .selectors = shaper_card::openedSelectors,
-               .complete = true, .decoration = {16, 124, 640, 104}},
+    .opened = {.width = 590, .controls = shaper_card::openedControls, .graph = {16, 307, 640, 475},
+               .meter = {835, 750, 28, 211}, .selectors = shaper_card::openedSelectors,
+               .complete = true, .decoration = {0, 0, 1000, 1000}},
     .signal = Signal::Waveform,
     .curve = shaper_card::curve,
     .secondCurve = shaper_card::secondCurve,
     .handles = shaper_card::handles,
     .resolve = shaper_card::resolve,
     .initial = {{0, 1, 0}},
-    .decorate = shaper_card::paintBandStrip,
+    .decorate = shaper_card::paintOpened,
     .enabled = shaper_card::enabled,
     .tint = shaper_card::tint,
 };

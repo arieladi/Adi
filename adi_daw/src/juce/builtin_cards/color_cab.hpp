@@ -11,6 +11,10 @@ inline constexpr Control face[]{
     {"2", {70, 568, 218, 397}, Style::Main, "Dry / Wet"},
 };
 
+inline juce::String controlText(std::string_view id, const DevicePanelData &data, const Selection &) {
+    return id == "2" ? sample_graphics::percentage(value(data, id)) : juce::String{};
+}
+
 inline bool response(const DevicePanelData &data, const engine::Snapshot *snapshot, std::span<float> result) noexcept {
     if (!snapshot) return false;
     const auto found = std::find_if(snapshot->sampleSlots.begin(), snapshot->sampleSlots.end(),
@@ -40,9 +44,10 @@ inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, cons
 inline constexpr Profile colorCab{
     .uid = "org.adidaw.builtin.color-cab",
     .face = {.width = 510, .controls = color_cab_card::face, .graph = {511, 37, 466, 400}, .sample = {24, 37, 471, 400},
-             .meter = {24, 600, 33, 345}, .complete = true, .decoration = {24, 37, 953, 942}},
+             .meter = {24, 600, 33, 345}, .decoration = {24, 37, 953, 942}},
     .signal = Signal::Spectrum,
     .decorate = color_cab_card::decorate,
+    .sliderText = color_cab_card::controlText,
     .snapshotCurve = color_cab_card::response,
 };
 } // namespace adi::ui::builtin_card

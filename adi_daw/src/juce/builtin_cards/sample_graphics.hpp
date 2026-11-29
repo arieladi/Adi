@@ -14,6 +14,11 @@ inline const auto orange = juce::Colour(0xffffaa38);
 inline const auto edge = juce::Colour(0xff32343a);
 inline const auto screen = juce::Colour(0xff15161a);
 inline const auto caption = juce::Colour(0xffa1a8b4);
+inline constexpr std::uint32_t modulationTint = 0xff4dbfe3;
+
+inline juce::String percentage(double fraction) {
+    return juce::String(juce::roundToInt(100. * fraction)) + " %";
+}
 
 inline void title(juce::Graphics &graphics, juce::Rectangle<float> area, juce::String text) {
     graphics.setColour(caption);

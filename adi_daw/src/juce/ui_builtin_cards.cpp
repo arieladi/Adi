@@ -71,20 +71,27 @@ const juce::Colour cardBorder{0xff3c3e46}, cardWell{0xff16171b};
 juce::String cardString(std::string_view text) {
     return text.empty() ? juce::String{} : juce::String::fromUTF8(text.data(), static_cast<int>(text.size()));
 }
+juce::String cardReadout(const juce::String &text) {
+    if (text.endsWith(" dB") && !text.containsIgnoreCase("inf") && std::abs(text.getDoubleValue()) < .001)
+        return "0.0 dB";
+    if (text.endsWith(" Hz") && text.getDoubleValue() >= 1000.)
+        return juce::String(text.getDoubleValue() / 1000., 2) + " kHz";
+    return text;
+}
 juce::Rectangle<int> place(juce::Rectangle<int> body, Area area) noexcept {
     return {body.getX() + body.getWidth() * area.x / 1000, body.getY() + body.getHeight() * area.y / 1000,
             body.getWidth() * area.w / 1000, body.getHeight() * area.h / 1000};
 }
-void cardPill(juce::Graphics &graphics, juce::Rectangle<float> bounds, bool on, juce::Colour tint) {
+void cardPill(juce::Graphics &graphics, juce::Rectangle<float> bounds, bool on, juce::Colour tint, float opacity) {
     if (bounds.isEmpty()) return;
     const auto radius = bounds.getHeight() * .48f;
     if (on) {
-        graphics.setColour(tint.withAlpha(.18f));
+        graphics.setColour(tint.withAlpha(.18f * opacity));
         graphics.fillRoundedRectangle(bounds.expanded(2.f), radius + 2.f);
     }
-    graphics.setColour(on ? tint : cardWell);
+    graphics.setColour((on ? tint : cardWell).withMultipliedAlpha(opacity));
     graphics.fillRoundedRectangle(bounds, radius);
-    graphics.setColour(on ? tint.brighter(.25f) : cardBorder);
+    graphics.setColour((on ? tint.brighter(.25f) : cardBorder).withMultipliedAlpha(opacity));
     graphics.drawRoundedRectangle(bounds, radius, .7f);
 }
 class CardButton final : public juce::TextButton {
@@ -94,16 +101,17 @@ class CardButton final : public juce::TextButton {
         const auto bounds = getLocalBounds().toFloat().reduced(1.f);
         const bool on = getToggleState();
         juce::Graphics::ScopedSaveState state(graphics);
-        if (!isEnabled()) graphics.setOpacity(.42f);
-        cardPill(graphics, bounds, on, down ? tint.darker(.15f) : tint);
-        graphics.setColour(on ? juce::Colours::black : over ? cardInk.brighter() : cardInk);
+        const auto opacity = isEnabled() ? 1.f : .42f;
+        cardPill(graphics, bounds, on, down ? tint.darker(.15f) : tint, opacity);
+        graphics.setColour((on ? juce::Colours::black : over ? cardInk.brighter() : cardInk).withMultipliedAlpha(opacity));
         graphics.setFont(look::font(std::clamp(bounds.getHeight() * .64f, 8.f, 12.f), on));
         graphics.drawFittedText(getButtonText(), bounds.toNearestInt().reduced(2, 0), juce::Justification::centred, 1, .65f);
     }
 };
-void knob(juce::Graphics &graphics, juce::Rectangle<float> area, float amount, juce::Colour tint, bool hero) {
+void knob(juce::Graphics &graphics, juce::Rectangle<float> area, float amount, juce::Colour tint, bool hero,
+          float opacity) {
     const float radius = .5f * std::min(area.getWidth(), area.getHeight());
-    if (radius < 4.f) return;
+    if (radius < 3.f) return;
     const auto center = area.getCentre();
     const float angleBegin = juce::MathConstants<float>::pi * 1.23f;
     const float angleEnd = angleBegin + juce::MathConstants<float>::pi * 1.54f;
@@ -111,28 +119,28 @@ void knob(juce::Graphics &graphics, juce::Rectangle<float> area, float amount, j
     const float stroke = std::clamp(radius * (hero ? .14f : .105f), 1.4f, 5.8f);
     const float ring = radius - stroke;
     const auto centerBounds = area.withSizeKeepingCentre(ring * 1.56f, ring * 1.56f);
-    graphics.setColour(juce::Colours::black.withAlpha(.72f));
+    graphics.setColour(juce::Colours::black.withAlpha(.72f * opacity));
     graphics.fillEllipse(centerBounds.translated(0.f, 2.f));
-    graphics.setGradientFill(juce::ColourGradient{juce::Colour(0xff42454d), centerBounds.getX(), centerBounds.getY(),
-        juce::Colour(0xff18191d), centerBounds.getRight(), centerBounds.getBottom(), false});
+    graphics.setGradientFill(juce::ColourGradient{juce::Colour(0xff42454d).withAlpha(opacity), centerBounds.getX(),
+        centerBounds.getY(), juce::Colour(0xff18191d).withAlpha(opacity), centerBounds.getRight(), centerBounds.getBottom(), false});
     graphics.fillEllipse(centerBounds);
-    graphics.setColour(juce::Colour(0xff101114));
+    graphics.setColour(juce::Colour(0xff101114).withAlpha(opacity));
     graphics.drawEllipse(centerBounds, .85f);
     juce::Path arc;
     arc.addCentredArc(center.x, center.y, ring, ring, 0.f, angleBegin, angleEnd, true);
-    graphics.setColour(juce::Colour(0xff101114));
+    graphics.setColour(juce::Colour(0xff101114).withAlpha(opacity));
     graphics.strokePath(arc, juce::PathStrokeType(stroke + 2.f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    graphics.setColour(cardBorder);
+    graphics.setColour(cardBorder.withAlpha(opacity));
     graphics.strokePath(arc, juce::PathStrokeType(stroke, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     if (amount > .001f) {
         arc.clear();
         arc.addCentredArc(center.x, center.y, ring, ring, 0.f, angleBegin, angle, true);
-        graphics.setColour(tint.withAlpha(.14f));
+        graphics.setColour(tint.withAlpha(.14f * opacity));
         graphics.strokePath(arc, juce::PathStrokeType(stroke + 5.f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        graphics.setColour(tint);
+        graphics.setColour(tint.withAlpha(opacity));
         graphics.strokePath(arc, juce::PathStrokeType(stroke, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
-    graphics.setColour(tint);
+    graphics.setColour(tint.withAlpha(opacity));
     graphics.drawLine({center.getPointOnCircumference(ring * .6f, angle),
                        center.getPointOnCircumference(ring * .75f, angle)}, hero ? 2.f : 1.2f);
 }
@@ -245,15 +253,15 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
     const auto kind = visual.style->style;
     if (kind == Style::Choices) return;
     juce::Graphics::ScopedSaveState state(graphics);
-    if (!isEnabled()) graphics.setOpacity(.42f);
+    const auto opacity = isEnabled() ? 1.f : .42f;
     const auto bounds = getLocalBounds().reduced(2, 1);
     const auto label = visual.style->label.empty() ? name.getText() : cardString(visual.style->label);
-    const auto readout = !visual.display.isEmpty() ? visual.display : value.getText();
+    const auto readout = !visual.display.isEmpty() ? visual.display : cardReadout(value.getText());
     if (kind == Style::Switch || kind == Style::Menu || kind == Style::Field ||
         (record->shape == panel::Shape::Switch && kind != Style::Main)) {
         const bool lit = record->shape == panel::Shape::Switch && record->playing >= .5;
-        cardPill(graphics, bounds.toFloat(), lit, visual.tint);
-        graphics.setColour(lit ? juce::Colours::black : cardInk);
+        cardPill(graphics, bounds.toFloat(), lit, visual.tint, opacity);
+        graphics.setColour((lit ? juce::Colours::black : cardInk).withAlpha(opacity));
         graphics.setFont(look::font(std::clamp(static_cast<float>(bounds.getHeight()) * .62f, 8.f, 11.5f), lit));
         graphics.drawFittedText(kind == Style::Switch || record->shape == panel::Shape::Switch ? label :
             label.isEmpty() ? readout : label + "  " + readout, bounds.reduced(3, 0), juce::Justification::centred, 1, .6f);
@@ -261,15 +269,16 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
     }
     auto dial = bounds;
     const bool hero = kind == Style::Main;
-    graphics.setFont(look::font(hero ? 11.f : 9.5f));
-    graphics.setColour(cardDim);
-    graphics.drawFittedText(label.toUpperCase(), dial.removeFromTop(std::clamp(bounds.getHeight() / 6, 10, 15)),
+    const bool tight = bounds.getHeight() < 36;
+    graphics.setFont(look::font(hero ? 11.f : tight ? 8.f : 9.5f));
+    graphics.setColour(cardDim.withAlpha(opacity));
+    graphics.drawFittedText(label.toUpperCase(), dial.removeFromTop(std::clamp(bounds.getHeight() / 5, 6, 15)),
                             juce::Justification::centred, 1, .7f);
     const bool inside = hero || (dial.getHeight() >= 46 && dial.getWidth() >= 48);
-    const auto readoutArea = inside ? dial : dial.removeFromBottom(std::clamp(dial.getHeight() / 4, 10, 13));
-    knob(graphics, dial.toFloat(), static_cast<float>(std::clamp(record->playing, 0., 1.)), visual.tint, hero);
-    graphics.setColour(cardInk);
-    graphics.setFont(look::font(hero ? std::clamp(static_cast<float>(dial.getHeight()) * .20f, 12.f, 19.f) : 10.f, true));
+    const auto readoutArea = inside ? dial : dial.removeFromBottom(std::clamp(dial.getHeight() / 4, 7, 13));
+    knob(graphics, dial.toFloat(), static_cast<float>(std::clamp(record->playing, 0., 1.)), visual.tint, hero, opacity);
+    graphics.setColour(cardInk.withAlpha(opacity));
+    graphics.setFont(look::font(hero ? std::clamp(static_cast<float>(dial.getHeight()) * .20f, 11.f, 18.f) : tight ? 8.5f : 10.f, true));
     graphics.drawFittedText(readout, readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 0, 0),
                             juce::Justification::centred, 1, .5f);
 }
@@ -443,6 +452,7 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
             option.setVisible(itemIndex < labels.size());
             if (itemIndex >= labels.size()) continue;
             const auto caption = cardString(labels[itemIndex]);
+            option.tint = spec->colour ? juce::Colour(spec->colour) : cardOrange;
             if (option.getButtonText() != caption) {
                 option.setButtonText(caption);
                 option.setTitle(caption);
@@ -567,6 +577,12 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
     graphics.fillRoundedRectangle(titleBounds, 4.f);
     graphics.setColour(strip.selectionActsOn(id) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
     graphics.drawRoundedRectangle(bounds, 6.f, 1.f);
+    const auto power = enabled.getBounds().toFloat().getCentre();
+    juce::Path switchRing;
+    switchRing.addCentredArc(power.x, power.y, 4.5f, 4.5f, 0.f, .55f, juce::MathConstants<float>::twoPi - .55f, true);
+    graphics.setColour(enabled.getToggleState() ? cardOrange : cardDim);
+    graphics.strokePath(switchRing, juce::PathStrokeType(1.3f));
+    graphics.drawVerticalLine(juce::roundToInt(power.x), power.y - 5.5f, power.y - .6f);
     if (!card.graph.isEmpty()) {
         const auto graph = card.graph.toFloat();
         graphics.setColour(cardWell);
@@ -602,10 +618,10 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
             const auto count = std::min(handles.size(), card.profile->handles(*data, card.selection, handles));
             for (std::size_t index = 0; index < count; ++index) {
                 const auto &handle = handles[index];
-                const auto marker = graphPoint(graph, handle.x, handle.y);
                 const auto tint = handle.colour ? juce::Colour(handle.colour) : cardOrange;
                 const bool selected = handle.select >= 0 && handle.select == card.selection.index[0];
                 const auto diameter = handle.label.empty() ? selected ? 9.f : 7.f : selected ? 17.f : 13.f;
+                const auto marker = graph.reduced(diameter * .5f + 1.f).getConstrainedPoint(graphPoint(graph, handle.x, handle.y));
                 const juce::Rectangle<float> circle{marker.x - diameter * .5f, marker.y - diameter * .5f, diameter, diameter};
                 graphics.setColour(tint.withAlpha(.24f));
                 graphics.fillEllipse(circle.expanded(2.f));

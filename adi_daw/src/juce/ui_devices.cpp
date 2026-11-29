@@ -586,11 +586,9 @@ void SampleTile::paint(juce::Graphics &g) {
         return;
     }
     g.drawText(fileName_, fileNameBounds(), juce::Justification::centredLeft, true);
+    paintCardPlayback(g);
     const auto area = waveformBounds();
-    if (!peaks_ || peaks_->channels == 0 || area.isEmpty()) {
-        paintCardPlayback(g);
-        return;
-    }
+    if (!peaks_ || peaks_->channels == 0 || area.isEmpty()) return;
     const auto channels = std::min(peaks_->channels, 2u);
     const auto framesPerPixel = static_cast<double>(peaks_->frames) / area.getWidth();
     const float band = static_cast<float>(area.getHeight()) / static_cast<float>(channels);
@@ -605,7 +603,6 @@ void SampleTile::paint(juce::Graphics &g) {
             g.fillRect(static_cast<float>(area.getX() + x), top, 1.f, std::max(1.f, bottom - top));
         }
     }
-    paintCardPlayback(g);
 }
 bool SampleTile::drop(const juce::String &path) {
     setDropPreview(false);
@@ -1884,6 +1881,7 @@ void DevicePanelView::layoutCompactControls(int top) {
 void DevicePanelView::layoutTitle(bool isFolded) {
     const int markSpace = playbackProblemPresented_ ? static_cast<int>(kPlaybackProblemMarkSize) + 2 : 0;
     enabled.setBounds(2, 1, 16, 15);
+    enabled.setAlpha(!isFolded && builtinCardView() ? 0.f : 1.f);
     title.setVisible(!isFolded);
     configureButton.setVisible(!mixCard_ && !isFolded && allowsConfigure());
     wrench.setVisible(!isFolded && data != nullptr && data->plugin);

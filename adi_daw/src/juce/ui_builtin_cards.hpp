@@ -36,6 +36,7 @@ struct Selector {
     int index;
     std::span<const std::string_view> labels;
     std::span<const std::string_view> (*resolveLabels)(const DevicePanelData &, const Selection &) noexcept = nullptr;
+    std::uint32_t colour = 0;
 };
 struct Handle {
     float x = 0.f, y = 0.f;

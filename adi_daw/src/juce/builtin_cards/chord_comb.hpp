@@ -30,6 +30,11 @@ inline std::array<int, baseNotes.size()> notes(const DevicePanelData &data) noex
     return pitches;
 }
 
+inline juce::String controlText(std::string_view id, const DevicePanelData &data, const Selection &) {
+    if (id == "4" || id == "5") return sample_graphics::percentage(value(data, id));
+    return {};
+}
+
 struct Resonator {
     double delay = 0., allpass = 0., feedback = 0.;
 };
@@ -112,6 +117,7 @@ inline constexpr Profile chordComb{
              .meter = {24, 671, 35, 283}, .complete = true, .decoration = {25, 24, 954, 942}},
     .signal = Signal::Spectrum,
     .decorate = chord_comb_card::decorate,
+    .sliderText = chord_comb_card::controlText,
     .curveSamples = chord_comb_card::curveSamples,
 };
 } // namespace adi::ui::builtin_card

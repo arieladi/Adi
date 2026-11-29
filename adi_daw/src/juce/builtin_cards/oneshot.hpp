@@ -81,6 +81,10 @@ inline double filterAt(const DevicePanelData &data, double position, double rate
     return std::clamp(.73 + decibels / 48., 0., 1.);
 }
 
+inline std::uint32_t tint(std::string_view id, const DevicePanelData &, const Selection &) noexcept {
+    return id.size() == 2 && id >= "32" && id <= "40" ? sample_graphics::modulationTint : 0;
+}
+
 inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, const DevicePanelData &data,
                      const Selection &, const engine::Snapshot *snapshot) {
     using namespace sample_graphics;
@@ -110,5 +114,6 @@ inline constexpr Profile oneShot{
                .meter = {950, 496, 29, 453}, .complete = true, .decoration = {15, 449, 925, 531}},
     .signal = Signal::None,
     .decorate = oneshot_card::decorate,
+    .tint = oneshot_card::tint,
 };
 } // namespace adi::ui::builtin_card

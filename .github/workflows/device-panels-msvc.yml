@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: device-panels-msvc-verification
+  group: device-panels-msvc-verification-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     env:
-      DEVICE_PANELS_SOURCE: '8dc188a0f7fbb90c30196adeaba131a71d1e2f8d'
+      DEVICE_PANELS_SOURCE: '4a04b1bf862e7e60e5935e2c0c2ea10eb5061ed1'
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     steps:

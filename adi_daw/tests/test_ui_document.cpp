@@ -1986,7 +1986,9 @@ void builtinEqPairedGesture(const std::filesystem::path &dir) {
     };
     check(moved && valuesAre(draggedFrequency, draggedGain), "DEV-36: dragging the EQ node takes both values");
     if (!moved) return;
-    check(document->ops().undo().ok && document->synchronise() && valuesAre(originalFrequency, originalGain),
+    const auto undone = document->ops().undo();
+    document->tick(1);
+    check(undone.ok && valuesAre(originalFrequency, originalGain),
           "DEV-36: one Undo restores both values of the EQ node");
 #else
     (void)dir;

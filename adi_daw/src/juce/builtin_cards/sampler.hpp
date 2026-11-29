@@ -49,6 +49,10 @@ inline double envelopeCurve(const DevicePanelData &data, const Selection &, doub
     return sample_graphics::envelopeAt(sample_graphics::envelope(data, "3", "4", "5", "6"), position);
 }
 
+inline std::uint32_t tint(std::string_view id, const DevicePanelData &, const Selection &) noexcept {
+    return id.size() == 2 && id >= "14" && id <= "22" ? sample_graphics::modulationTint : 0;
+}
+
 inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, const DevicePanelData &data,
                      const Selection &selection, const engine::Snapshot *snapshot) {
     using namespace sample_graphics;
@@ -89,10 +93,10 @@ inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, cons
     title(graphics, subArea(area, {2, 533, 277, 43}), "SOUND");
     title(graphics, subArea(area, {307, 533, 281, 43}), "ENVELOPE");
     title(graphics, subArea(area, {307, 893, 229, 43}), "FILTER TYPE");
-    title(graphics, subArea(area, {624, 533, 278, 43}), "FILTER");
-    title(graphics, subArea(area, {624, 714, 45, 43}), "LFO");
+    title(graphics, subArea(area, {655, 533, 258, 43}), "FILTER");
+    title(graphics, subArea(area, {655, 714, 44, 43}), "LFO");
     graphics.setColour(edge);
-    for (const int division : {293, 612}) {
+    for (const int division : {293, 641}) {
         const float x = subArea(area, {division, 0, 0, 0}).getX();
         graphics.drawVerticalLine(juce::roundToInt(x), area.getY() + area.getHeight() * .56f, area.getBottom());
     }
@@ -109,5 +113,6 @@ inline constexpr Profile sampler{
     .signal = Signal::None,
     .curve = sampler_card::envelopeCurve,
     .decorate = sampler_card::decorate,
+    .tint = sampler_card::tint,
 };
 } // namespace adi::ui::builtin_card
