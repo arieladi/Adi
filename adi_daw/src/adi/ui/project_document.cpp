@@ -988,22 +988,9 @@ void ProjectDocument::advanceSave() {
         if (job.copy.wait_for(0ms) != std::future_status::ready) return;
         const auto result = job.copy.get();
         if (!result.ok) {
-            // N9: a copy made again that did not finish leaves the one it was replacing at the destination.
-            // After a first save that copy may no longer reach its audio: takeStaleCopy took back the media
-            // it had published, and they are still only in the unnamed folder. It is removed, as no save
-            // happened. Where it cannot be removed (hosts without compare-and-remove keep the media too),
-            // or after Save As, which moves no media, it is a whole copy and stays.
-            const bool staleCopyKept = [&] {
-                if (job.repeats == 0)
-                    return false;
-                if (job.kind != SaveKind::firstSave || !job.expectedTarget)
-                    return true;
-                std::error_code statusError;
-                return media::removePublishedFile(job.path, *job.expectedTarget) ||
-                       std::filesystem::exists(std::filesystem::symlink_status(job.path, statusError));
-            }();
             if (job.file.cancelled()) {
-                warning_ = staleCopyKept ? "A copy was saved. The original project remains active." : "";
+                // A copy made again was cancelled: the one it was replacing is still at the destination.
+                warning_ = job.repeats > 0 ? "A copy was saved. The original project remains active." : "";
                 error_.clear();
                 job.phase = Phase::cancelled;
             } else {
