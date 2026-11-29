@@ -65,6 +65,41 @@ void portableSnapshot() {
     portable["continuation"] = project.at("continuation");
     check(portable == project, "the portable snapshot retains every other authored Limiter state field");
 }
+void unrealisedRackFunction() {
+    test::TempDirectory temp("mix_preset_document", "rack");
+    std::string error;
+    auto doc = ui::ProjectDocument::open(temp.path() / "rack.adi", true, device::withBuiltinDevices(), error);
+    if (!doc || !doc->addMixFunction(mix::Function::Eq, 2) || !doc->addMixFunction(mix::Function::Limiter, 2))
+        throw std::runtime_error(doc ? doc->error() : error);
+    const auto eq = shown(*doc, mix::Function::Eq);
+    const auto limiter = shown(*doc, mix::Function::Limiter);
+    const auto submit = [&](std::string type, Payload values) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(values);
+        const auto result = doc->ops().submit(request);
+        if (!result.ok)
+            throw std::runtime_error(result.error);
+    };
+    submit("device.insert", {{"id", 1000}, {"chain", eq.chain}, {"ord", 2}, {"rack", true}, {"name", "Effects"}});
+    submit("chain.create", {{"id", 1001}, {"device", 1000}, {"name", "Effects chain"}});
+    submit("device.move", {{"id", limiter.id}, {"chain", 1001}, {"ord", 0}});
+    if (!doc->synchronise())
+        throw std::runtime_error(doc->error());
+    const auto head = OpJournal(doc->store()).headSeq();
+    const auto empty = temp.path() / "empty.adimixset";
+    const auto destination = temp.path() / "with-rack.adimixset";
+    const auto part = temp.path() / "eq.adifunction";
+    check(doc->saveMixSetPreset(3, empty), "an unrelated channel may still save an empty set");
+    check(!doc->saveMixSetPreset(2, destination) && !std::filesystem::exists(destination),
+          "an unrealised nested function refuses a partial Mix Set save");
+    check(!doc->loadMixSetPreset(2, empty) && OpJournal(doc->store()).headSeq() == head &&
+              doc->store().db().execAndGet("SELECT count(*) FROM devices WHERE chain_id=1001").getInt() == 1,
+          "a Mix Set cannot remove an unrealised rack function or add a partial Undo step");
+    const auto remaining = shown(*doc, mix::Function::Eq);
+    check(doc->saveFunctionPreset(remaining, part) && doc->loadFunctionPreset(remaining, part),
+          "the root EQ still saves and loads its own preset while another function is in a rack");
+}
 void releasedPresetFixture(const std::filesystem::path &file, bool accepted, bool targetCompressor) {
     test::TempDirectory temp("mix_preset_document", "fixture");
     std::string error;
@@ -236,6 +271,7 @@ int main(int argc, char **argv) {
     try {
         run();
         portableSnapshot();
+        unrealisedRackFunction();
         for (int index = 1; index < argc; index += 2) {
             const std::string_view action = argv[index];
             if (index + 1 >= argc || (action != "--accept" && action != "--reject" && action != "--reject-compressor"))

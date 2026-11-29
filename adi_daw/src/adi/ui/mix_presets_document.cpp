@@ -68,6 +68,36 @@ bool ProjectDocument::captureNativePresets(std::int64_t track, std::optional<std
         error_ = "That native function is no longer available.";
         return false;
     }
+    if (!only) {
+        // Some stored devices, including children of unrealised racks, have no Session entry.
+        // Saving their siblings alone would later delete the omitted functions on replacement.
+        SQLite::Statement stored(store_->db(),
+            "WITH RECURSIVE chains(id) AS (SELECT id FROM device_chains WHERE track_id=? "
+            "UNION SELECT child.id FROM chains JOIN devices rack ON rack.chain_id=chains.id "
+            "JOIN device_chains child ON child.parent_device_id=rack.id) "
+            "SELECT d.id,p.uid FROM chains JOIN devices d ON d.chain_id=chains.id "
+            "JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE p.format='internal'");
+        stored.bind(1, track);
+        std::size_t matched = 0;
+        while (stored.executeStep()) {
+            const auto *kind = mix::functionForUid(stored.getColumn(1).getString());
+            if (!kind)
+                continue;
+            const auto id = stored.getColumn(0).getInt64();
+            const auto present = std::any_of(output.begin(), output.end(), [&](const auto &capture) {
+                return capture.device == id && capture.image.kind == kind->kind;
+            });
+            if (!present) {
+                error_ = "A native function on this channel is unavailable. Move it out of its rack or restore it before using a Mix Set.";
+                return false;
+            }
+            ++matched;
+        }
+        if (matched != output.size()) {
+            error_ = "The channel's functions changed. Open the Mix Set again.";
+            return false;
+        }
+    }
     return true;
 }
 bool ProjectDocument::applyNativePreset(mix::PreparedPresetLoad prepared) {
