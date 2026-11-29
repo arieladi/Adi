@@ -98,8 +98,9 @@ void configuredCapture() {
     const auto job = capture(*document, source, true);
     auto accept = work(job);
     require(accept.pending && accept.material.edit.ok, accept.material.edit.error);
+    accept.pending.reset();
     auto held = exclude(document->store());
-    auto blocked = work(job, accept.pending);
+    auto blocked = work(job);
     check(!blocked.pending, "exclusive retirement keeps the pending capture from reading the source");
     check(!blocked.material.edit.ok, "exclusive retirement defers verification and import preparation");
 
@@ -144,6 +145,14 @@ void pathReplacement(bool configured) {
         check(result.pending && result.material.edit.ok, "unconfigured jobs keep the legacy admission-free routes");
     }
     require(document->saveCopy(snapshot, true), document->error());
+#if defined(_WIN32)
+    if (prepared.pending) {
+        // Keep the placement data while letting Windows replace the old native file.
+        auto placement = std::make_shared<engine::PendingArrangementClip>(*prepared.pending);
+        placement->admission.reset();
+        prepared.pending = std::move(placement);
+    }
+#endif
     document.reset();
     fs::rename(origin, parked);
     fs::rename(snapshot, origin);
@@ -203,9 +212,10 @@ void plainAdmission(bool configured) {
         check(blocked.ok, "unconfigured ordinary capture keeps its admission-free route");
     held.reset();
 
-    const auto preview = ProjectDocument::capturePendingMaterial(capture(*document, source));
+    auto preview = ProjectDocument::capturePendingMaterial(capture(*document, source));
     require(bool(preview), "prepare an exact pending audition for ordinary capture");
     auto prepared = capturePlain(job, source, preview);
+    preview.reset();
     require(prepared.ok && bool(prepared.imported.verifyPending), prepared.error);
     auto edit = planPlain(*document, std::move(prepared.imported));
     require(edit.refusal.empty(), edit.refusal);

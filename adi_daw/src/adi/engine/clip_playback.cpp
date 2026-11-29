@@ -433,7 +433,8 @@ struct Clip {
     std::shared_ptr<PreparedSource> prepared;
     std::optional<media::ClipPitchRenderPlan> pitchComparisonPlan;
     std::shared_ptr<audio::ProgressiveFile> progressive;
-    std::shared_ptr<const PendingArrangementClip> pendingPcm;
+    // Keep the captured admission until after the native reader has closed.
+    std::shared_ptr<const PendingArrangementClip> pendingCapture;
     bool reverse = false;
     bool monitorInputOnly = false;
     bool failed = false; // page worker only
@@ -649,8 +650,8 @@ struct Clip {
         // The worker reads each requested source span contiguously. In a reversed
         // window, that span lives at the reflected offset with the frames reversed.
         first=sourceStart+(reverse?sourceLength-first-count:first);
-        if (pendingPcm) {
-            if (!media::readPendingPcm(pendingPcm->waveform, first,
+        if (pendingCapture && pendingCapture->waveform.decodedPrefix) {
+            if (!media::readPendingPcm(pendingCapture->waveform, first,
                                        std::span(out,static_cast<std::size_t>(count)*channels)))
                 throw MissingClipMedia("pending PCM source changed or exceeded its captured prefix");
         } else if(progressive) {
@@ -1258,9 +1259,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 if (a->warpEnabled || pitch) throw std::runtime_error("pending audio must use native playback");
                 const auto& pending = project->pending->waveform;
                 clip->path = pending.path;
+                if (pending.decodedPrefix || project->pending->admission) clip->pendingCapture = project->pending;
                 if (pending.decodedPrefix) {
                     if (!media::currentPendingPcm(pending)) throw MissingClipMedia("pending PCM source changed");
-                    clip->pendingPcm = project->pending;
                     clip->channels = pending.channels;
                     clip->sourceRate = pending.sampleRate;
                     sourceFrames = pending.frames;
@@ -2420,7 +2421,8 @@ bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
 }
 bool ClipPlayback::readsPendingPcm(const PendingArrangementClip& pending) const noexcept {
     if (audio::onAudioThread) return false;
-    return std::ranges::any_of(impl_->clips, [&](const auto& clip) { return clip->pendingPcm.get() == &pending; });
+    return pending.waveform.decodedPrefix &&
+        std::ranges::any_of(impl_->clips, [&](const auto& clip) { return clip->pendingCapture.get() == &pending; });
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {

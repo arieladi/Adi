@@ -282,6 +282,57 @@ bool audibleAt(engine::Session& session, std::int64_t position) {
     return before == audio::callbackFileIo.load() && hasSignal(left) && hasSignal(right);
 }
 
+void configuredPreviewAdmission(const fs::path& folder, const fs::path& compressed = {}) {
+    fs::create_directories(folder);
+    const auto path = folder / (compressed.empty() ? fs::path("Incoming.wav") : compressed.filename());
+    if (compressed.empty()) writeWave(path, 0.25f);
+    else fs::copy_file(compressed, path);
+
+    constexpr std::uint32_t domain = 67;
+    std::string error;
+    auto document = ui::ProjectDocument::open(folder / "Song.adi", true, {}, error, nullptr,
+        [](const Store& store) {
+            return media::SongTrashConfiguration{"test-vault",
+                media::MediaRetirementLedger::forStore("test.pending.preview.admission", store),
+                domain, [](media::SongTrashRetirementJob){}};
+        });
+    if (!document || document->store().songTrashAdmissionDomain() != domain)
+        throw std::runtime_error("open a configured pending-preview song: " + error);
+    document->prepare(48000, 64);
+    auto& store = document->store();
+    const auto track = store.db().execAndGet("SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64();
+    const auto job = document->materialBatchJob({{media::pathUtf8(path), "Incoming"}}, track, 0, false, {}, {}, 1);
+    const auto exclude = [&] {
+        std::error_code failure;
+        const auto& bound = *store.boundFileLease();
+        return media::ProjectJobAdmission::acquire(bound.path(), bound.identity(), domain,
+                                                   media::ProjectJobAdmissionMode::exclusive, failure);
+    };
+    auto pending = std::async(std::launch::async, [&] {
+        return ui::ProjectDocument::capturePendingMaterial(job);
+    }).get();
+    if (!pending) throw std::runtime_error("capture a native-revision pending preview");
+    check(!exclude(), "the captured preview retains shared admission before owner presentation");
+    auto& session = document->session();
+    session.graph().setFadeFrames(0);
+    if (!document->presentPendingMaterial(job, pending))
+        throw std::runtime_error("present the configured pending preview: " + session.error());
+    check(audibleAt(session, 0), "configured pending pages play through the real graph without callback I/O");
+
+    const std::weak_ptr<const engine::PendingArrangementClip> original = pending;
+    document->clearPendingMaterial(std::move(pending));
+    (void)session.graph().collect();
+    check(!original.expired() && !exclude(),
+          "a retired pending graph still owns its preview and admission before driver handoff");
+    check(plays(session, 0), "the next callback adopts the cleared graph without callback I/O");
+    check(!original.expired() && !exclude(),
+          "driver handoff leaves the old preview and admission for owner reclamation");
+    (void)session.graph().collect();
+    check(original.expired() && bool(exclude()),
+          "owner reclamation closes pending page readers and releases shared native admission");
+    document->release();
+}
+
 void compressedDropPreview(const fs::path& folder, const fs::path& fixture, std::uint32_t sourceRate = 48000) {
     fs::create_directory(folder);
     const auto project = folder / "Original.adi";
@@ -402,6 +453,8 @@ int main() {
         const auto limits = cache.limits();
         cache.setLimits({limits.maxBytes, 0});
         const auto fixtures = fs::path(ADI_PENDING_AUDIO_FIXTURES);
+        configuredPreviewAdmission(temp.path() / "admitted-wav");
+        configuredPreviewAdmission(temp.path() / "admitted-aiff", fixtures / "decode/tone.aiff");
         compressedDropPreview(temp.path() / "aiff", fixtures / "decode/tone.aiff");
         compressedDropPreview(temp.path() / "aifc", fixtures / "decode/tone.aifc");
         compressedDropPreview(temp.path() / "mp3", fixtures / "decode/tone.mp3");

@@ -3420,7 +3420,8 @@ std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePe
         if (!waveform || waveform->channels > 2 || stop.stop_requested()) return {};
         const auto startNs = options.at.base == 0 ? edit::TimeMap(project->db()).nanos(options.at.value) : options.at.value;
         return std::make_shared<const engine::PendingArrangementClip>(engine::PendingArrangementClip{
-            options.track, options.clipId, options.mediaId, startNs, std::move(*waveform)});
+            options.track, options.clipId, options.mediaId, startNs, std::move(*waveform),
+            std::move(readSource.admission)});
     } catch (const std::exception &) {
         // Sources without a verified native revision use the normal import worker.
         return {};
