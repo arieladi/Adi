@@ -1,8 +1,32 @@
-PR requested: basics/integrate-4 at 4c1091f187f89ab7602621d32d6fadc776c420ef
+PR requested · basics/device-chain at `80be659692df79c47596d340594937f5eb5dfb4b`
 
 # Basics integration
 
+## Chain recovery · 29 November 2026
+
+### Device
+
+Merged main `17faaa0ea062b2831c05b17101f0349ce9270eda` into owner tip `c1baac8309db1e9da5934751b5ed8a8486087cc4` as `7640c3ad8a1979a68220bab7f9ed8e6580552ff2`. Published head `80be659692df79c47596d340594937f5eb5dfb4b` contains the MSVC shadow fix. Main was at #850 when the source was pushed. The published head also merges cleanly with the subsequently landed #853 in a merge-tree check.
+
+Resolved SC-484 and SC-485.
+
+| Conflict | Resolution |
+| --- | --- |
+| `adi_daw/src/adi/ui/project_document.cpp` | Kept main’s indexed hash and stale prepared-state checks in the Device worker’s single commit and publication path. Size changes, sample assignment and a no-op Size selection retain their distinct behavior. |
+| `adi_daw/src/adi/ui/project_document.hpp` | Kept the expected-hash and stale-state API alongside the worker job, result and publication helper declarations. |
+| `adi_daw/src/juce/ui_devices.cpp` | Reset the hosted Configure reorder gesture before applying the folded-strip handler. The strip still handles double-clicks throughout its bounds. The folded activator still defers a mouse single-click and responds immediately to keyboard activation. Color Cab still displays preparation progress. |
+| `adi_daw/src/juce/ui_shell.cpp` | Kept main’s centralized media-alias deduplication and command IDs. The Device worker wiring merged in `ui_main.cpp`. |
+| `adi_daw/tests/test_ui_shell.cpp` | Kept main’s command-ID assertion and the independent Color Cab, Chord Comb and folded-device fixtures. The live worker, Undo and Redo fixtures merged in `test_ui_document.cpp`. |
+
+Renamed the sample-assignment callback’s local to `samplePath` so it does not hide the project-file parameter.
+
+Linux GCC 14 Debug with JUCE, Pd and warnings as errors built every target, including `adi_app` and `adi_play`. The display-free Shell and Document focus passed 2/2. The complete non-performance, dedicated display-free window, and acceptance runs passed 385/385, 19/19, and 3/3. Six validators, the landing-check helper tests and all 15 Node helper tests passed.
+
+The published head passed the native Windows MSVC `/WX` build with JUCE enabled and Pd disabled. The Windows peerless step passed 26 of 27 suites. Shell failed its inherited SC-313 assertion about desktop-wide always-on-top, and the workflow skipped the subsequent native smoke. Main now has `6071c9346cdeaa3f4a9b612bee5de916fde7563d`, which tests hidden native window ownership independently of activation and passed in #853. The clean merge-tree check against current main contains that fixture and both Device cases. The single Device source push remains at the head above. [Exact Windows job](https://github.com/arieladi/Adi/actions/runs/46280936518/job/141403748970) [Landed SC-313 fix](https://github.com/arieladi/Adi/commit/6071c9346cdeaa3f4a9b612bee5de916fde7563d)
+
 ## Integrate-4
+
+PR requested: basics/integrate-4 at 4c1091f187f89ab7602621d32d6fadc776c420ef
 
 Started from `land/basics-1128c` at `16064c0a6d8e3f435ed5cb9626e09d2b73f042cd` while #838 was open. [Landing stack](https://github.com/arieladi/Adi/pull/838)
 
