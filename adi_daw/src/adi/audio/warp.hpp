@@ -98,5 +98,8 @@ private:
     std::atomic<bool> ready_{false};
     friend class WarpRenderCache;
 };
+enum class WarpInputChannel : std::uint8_t { Left, Right };
 [[nodiscard]] std::shared_ptr<const WarpTask> requestWarp(WarpRenderPlan plan);
+[[nodiscard]] std::shared_ptr<const WarpTask> requestWarp(WarpRenderPlan plan,
+    std::optional<WarpInputChannel> selectedChannel);
 } // namespace adi::audio

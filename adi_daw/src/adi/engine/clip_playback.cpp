@@ -1261,7 +1261,13 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     if (!nativeIdentity && !clip->reversedUnityR3 && !clip->reversedAffineR3) {
                         clip->sourceStart=0;clip->sourceLength=spec.anchors.back().outputFrame;clip->sourceRate=clip->rate;
                         clip->length=static_cast<std::int64_t>(clip->sourceLength);
-                        auto task = audio::requestWarp(std::move(spec));
+                        std::optional<audio::WarpInputChannel> selectedChannel;
+                        if (!a->reverse && clip->channels == 2 &&
+                            (spec.mode == audio::WarpMode::Complex || spec.mode == audio::WarpMode::ComplexPro)) {
+                            if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
+                            else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;
+                        }
+                        auto task = audio::requestWarp(std::move(spec),selectedChannel);
                         if(!task)throw std::runtime_error("cannot request Warp preparation here");
                         auto& shared = warpedReaders[task.get()];
                         clip->warp = shared.lock();

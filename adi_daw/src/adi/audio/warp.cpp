@@ -253,7 +253,7 @@ template<class Read, class Write>
 void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t channels,
               Read&& readSource,Write&& write,std::stop_token stop,
               std::optional<std::uint64_t> stopAfterOutput = std::nullopt,
-              bool durationOnly = false) {
+              bool durationOnly = false,std::optional<WarpInputChannel> selectedChannel = {}) {
     using Stretcher=RubberBand::RubberBandStretcher;
     auto options=Stretcher::OptionProcessOffline|Stretcher::OptionEngineFiner|Stretcher::OptionThreadingNever;
     if(plan.mode==WarpMode::Tones) {
@@ -289,6 +289,11 @@ void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t 
     auto read=[&](std::uint64_t position,std::uint32_t frames) {
         cancelled(stop);
         readSource(plan.sourceStart + position,interleaved.data(),frames);
+        if (channels == 2 && selectedChannel) {
+            const auto selected = *selectedChannel == WarpInputChannel::Right ? 1u : 0u;
+            for (std::size_t frame = 0; frame < frames; ++frame)
+                interleaved[2*frame+(1-selected)] = interleaved[2*frame+selected];
+        }
         for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<channels;++channel)
             planes[channel][frame]=std::isfinite(interleaved[static_cast<std::size_t>(frame)*channels+channel])?interleaved[static_cast<std::size_t>(frame)*channels+channel]:0;
     };
@@ -329,7 +334,8 @@ void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t 
     if(written!=outputFrames || stretcher.available()!=-1)throw Failure{WarpError::Process,"R3 did not produce its declared duration"};
 }
 
-void renderR3(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std::stop_token stop) {
+void renderR3(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std::stop_token stop,
+              std::optional<WarpInputChannel> selectedChannel) {
     auto cursor=std::numeric_limits<std::uint64_t>::max();
     renderR3(plan,reader.sampleRate(),reader.channels(),
         [&](std::uint64_t first,float* output,std::uint32_t frames) {
@@ -338,7 +344,7 @@ void renderR3(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std
             cursor=first+frames;
         },[&](std::uint64_t,const float* pcm,std::uint32_t frames) {
             writer.write(pcm,frames);
-        },stop);
+        },stop,std::nullopt,false,selectedChannel);
 }
 }
 
@@ -533,7 +539,8 @@ PreparedWarp::~PreparedWarp() {
         std::error_code error;std::filesystem::remove_all(directory_,error);
     }
 }
-WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop) {
+static WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop,
+                              std::optional<WarpInputChannel> selectedChannel) {
     WarpResult result;
     if(onAudioThread){result.error=WarpError::Realtime;return result;}
     try {
@@ -573,7 +580,7 @@ WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop) {
                 case WarpMode::RePitch:renderRePitch(working,*reader,writer,stop);break;
                 case WarpMode::Tones:
                 case WarpMode::Complex:
-                case WarpMode::ComplexPro:renderR3(working,*reader,writer,stop);break;
+                case WarpMode::ComplexPro:renderR3(working,*reader,writer,stop,selectedChannel);break;
                 default:throw Failure{WarpError::UnsupportedMode,"unknown warp mode"};
             }
             cancelled(stop);writer.close();
@@ -582,6 +589,10 @@ WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop) {
     } catch(const Failure& failure){result.error=failure.code;result.detail=failure.text;}
       catch(const std::exception& failure){result.error=WarpError::Io;result.detail=failure.what();}
     return result;
+}
+
+WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop) {
+    return prepareWarp(plan,stop,std::nullopt);
 }
 
 namespace {
@@ -597,15 +608,18 @@ WarpSourceStamp warpSourceStamp(const fs::path& source) {
     if (!identity) throw std::runtime_error("cannot identify the Warp source");
     return {*identity, fs::file_size(source), fs::last_write_time(source)};
 }
-std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan) {
+std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan,std::optional<WarpInputChannel> selectedChannel) {
     nlohmann::json anchors = nlohmann::json::array();
     for (const auto& anchor : plan.anchors) anchors.push_back({anchor.sourceFrame, anchor.outputFrame});
     // Change the recipe version when the generated PCM can change.
-    return nlohmann::json::to_cbor(nlohmann::json::array({
+    auto recipe = nlohmann::json::array({
         "adi-warp-v1", plan.sourceStart, plan.sourceFrames, plan.outputRate, plan.mode,
         plan.transposeSemis, plan.formantScale, plan.grainSeconds, plan.fluctuation,
         plan.transientEnvelope, plan.transientLoop, plan.seed, plan.transients, std::move(anchors)
-    }));
+    });
+    // Original inputs keep their existing recipe and persistent cache keys.
+    if (selectedChannel) recipe.push_back(static_cast<std::uint8_t>(*selectedChannel));
+    return nlohmann::json::to_cbor(recipe);
 }
 }
 
@@ -614,8 +628,8 @@ public:
     explicit WarpRenderCache(DecodeCache& cache)
         : cache_(cache), worker_([this](std::stop_token stop) { work(stop); }) {}
 
-    std::shared_ptr<const WarpTask> request(WarpRenderPlan plan) {
-        auto recipe = warpRecipe(plan);
+    std::shared_ptr<const WarpTask> request(WarpRenderPlan plan,std::optional<WarpInputChannel> selectedChannel) {
+        auto recipe = warpRecipe(plan,selectedChannel);
         const auto stamp = warpSourceStamp(plan.source);
         const auto recipeHash = media::blake3Bytes(std::as_bytes(std::span(recipe)));
         if (!recipeHash) throw std::runtime_error("cannot hash the Warp recipe");
@@ -635,7 +649,7 @@ public:
         }
         std::erase_if(queue_, [](const Queued& entry) { return entry.task.use_count() == 1; });
         auto task = std::make_shared<WarpTask>();
-        queue_.push_back({std::move(plan), std::move(recipe), stamp, task});
+        queue_.push_back({std::move(plan), std::move(recipe), stamp, selectedChannel, task});
         recent = {stamp, task};
         wake_.notify_one();
         return task;
@@ -650,6 +664,7 @@ private:
         WarpRenderPlan plan;
         std::vector<std::uint8_t> recipe;
         WarpSourceStamp stamp;
+        std::optional<WarpInputChannel> selectedChannel;
         std::shared_ptr<WarpTask> task;
     };
 
@@ -695,7 +710,7 @@ private:
             }
         }
 
-        auto result = prepareWarp(plan, stop);
+        auto result = prepareWarp(plan,stop,job.selectedChannel);
         if (!result) return result;
         const auto after = media::blake3File(plan.source, stop);
         cancelled(stop);
@@ -755,8 +770,11 @@ std::shared_ptr<const WarpResult> WarpTask::result() const noexcept {
     return result_;
 }
 std::shared_ptr<const WarpTask> requestWarp(WarpRenderPlan plan) {
+    return requestWarp(std::move(plan),std::nullopt);
+}
+std::shared_ptr<const WarpTask> requestWarp(WarpRenderPlan plan,std::optional<WarpInputChannel> selectedChannel) {
     if (onAudioThread) return {};
     static WarpRenderCache cache(defaultDecodeCache());
-    return cache.request(std::move(plan));
+    return cache.request(std::move(plan),selectedChannel);
 }
 } // namespace adi::audio

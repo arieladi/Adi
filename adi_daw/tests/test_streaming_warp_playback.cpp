@@ -3,6 +3,7 @@
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
 
+#include "adi/audio/decode.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -26,7 +27,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <numbers>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1220,6 +1223,173 @@ void forwardR3SelectedChannel() {
           }), "ordinary stereo retains distinct channel output on the new tempo");
 }
 
+namespace prepared_channel {
+constexpr std::uint32_t inputFrames = 48000;
+constexpr std::size_t preparedFrames = 19200;
+
+struct SavedProject {
+    test::TempDirectory folder{"prepared_channel", "project"};
+    const std::filesystem::path projectPath = folder.path() / "saved.adi";
+
+    SavedProject(audio::WarpMode warpMode, int selected, bool otherAudible) {
+        const auto source = folder.path() / "source.wav";
+        std::vector<float> pcm(inputFrames * 2);
+        const auto channel = selected == 2 ? 1u : 0u;
+        for (std::size_t frame = 0; frame < inputFrames; ++frame) {
+            const auto phase = 2.0 * std::numbers::pi * static_cast<double>(frame) / sourceRate;
+            const auto fade = std::min({1., static_cast<double>(frame) / 191.,
+                static_cast<double>(inputFrames - 1 - frame) / 191.});
+            pcm[2 * frame + channel] = static_cast<float>(
+                (.25 * std::sin(440. * phase) + .032 * std::sin(523. * phase + .3)) * fade);
+            if (otherAudible) {
+                const auto moving = .36 * std::sin(444. * phase + .7 + .32 * std::sin(3. * phase));
+                pcm[2 * frame + (1 - channel)] = static_cast<float>(
+                    (moving + .13 * std::sin(432. * phase - .11) + .09 * std::sin(311. * phase)) * fade);
+            }
+        }
+        {
+            audio::WavWriter writer(source, sourceRate, 2, audio::WavFormat::Float32);
+            writer.write(pcm.data(), inputFrames);
+            writer.close();
+        }
+        const auto digest = media::blake3File(source);
+        if (!digest) throw std::runtime_error("hash the prepared channel-mode source");
+        StoreError error{};
+        const auto seed = Store::createEmpty(folder.path() / "seed.adi", error);
+        if (!seed) throw std::runtime_error(toString(error));
+        {
+            auto& db = seed->db();
+            db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Prepared channel mode',48000);"
+                    "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Warp',0),(9,'master','Main',1);"
+                    "DELETE FROM tempo_map;");
+            SQLite::Statement mediaRow(db, "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                                           "VALUES(1,?,'source.wav','wav',48000,2,?)");
+            mediaRow.bind(1, digest.hex);
+            mediaRow.bind(2, inputFrames);
+            mediaRow.exec();
+            SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,1,'audio',0,?)");
+            clip.bind(1, 2 * quarter);
+            clip.exec();
+            const auto map = audio::writeWarpMap(std::array{WarpMarker{0,0}, WarpMarker{inputFrames,2*quarter}}, inputFrames);
+            if (!map) throw std::runtime_error("write prepared channel-mode source map");
+            SQLite::Statement warp(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers,"
+                                       "transpose_semis) VALUES(7,1,?,1,?,?,3)");
+            warp.bind(1, inputFrames);
+            warp.bind(2, audio::warpModeName(warpMode));
+            warp.bind(3, map.bytes.data(), static_cast<int>(map.bytes.size()));
+            warp.exec();
+        }
+        // A 120 BPM source at an authored 300 BPM has stretch ratio .4.
+        // The real forward R3 admission falls back to prepared playback.
+        OpRequest tempo;
+        tempo.opType = "project.insertTempoEvent";
+        tempo.payload = {{"pos",0},{"bpm",300.0},{"curve",0}};
+        if (!OpJournal(*seed).commit(tempo).ok || !seed->saveAs(projectPath).ok)
+            throw std::runtime_error("save the typed prepared fallback tempo");
+    }
+
+    std::vector<StereoFrame> hear(int mode, bool reversed = false) const {
+        StoreError error{};
+        {
+            const auto editor = Store::open(projectPath, error);
+            if (!editor) throw std::runtime_error(toString(error));
+            SQLite::Statement channel(editor->db(), "UPDATE audio_clips SET channel_mode=?,reverse=? WHERE clip_id=7");
+            channel.bind(1, mode);
+            channel.bind(2, reversed ? 1 : 0);
+            channel.exec();
+        }
+        const auto reopened = Store::open(projectPath, error);
+        if (!reopened) throw std::runtime_error(toString(error));
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*reopened, {}, SessionSpec{2,sourceRate,maxFrames}))
+            throw std::runtime_error(session.error());
+        const auto& problems = session.clips()->problems();
+        check(session.graph().currentGraph()->latencySamples() == 0 &&
+              problems.size() == 1 && problems.front().find("new prepared Warp render") != std::string::npos &&
+              session.clips()->fatalProblems().empty(), "the saved project selects actual prepared R3 with zero delay");
+        if (!session.clips()->waitForWarp()) throw std::runtime_error("prepare the selected channel source");
+        session.transport().locate(0);
+        session.transport().play();
+        std::vector<StereoFrame> heard(preparedFrames + 64);
+        render(session, Precision::Float32, heard, maxFrames);
+        check(std::all_of(heard.begin()+preparedFrames, heard.end(), [](const auto& sample) { return sample == StereoFrame{}; }) &&
+              session.clips()->underrunSamples() == 0 && session.clips()->readErrors() == 0,
+              "prepared channel-mode playback is ready and ends at the exact saved cutoff");
+        heard.resize(preparedFrames);
+        return heard;
+    }
+};
+
+std::set<std::filesystem::path> cachedWaves() {
+    std::set<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(audio::defaultDecodeCache().folder()))
+        if (entry.path().extension() == ".wav") paths.insert(entry.path().filename());
+    return paths;
+}
+
+bool copiedLane(std::span<const StereoFrame> stereo, std::span<const StereoFrame> copies, bool right) {
+    return std::equal(stereo.begin(), stereo.end(), copies.begin(), copies.end(), [right](const auto& pair,const auto& copy) {
+        const auto expected = std::bit_cast<std::uint32_t>(right ? pair.right : pair.left);
+        return std::bit_cast<std::uint32_t>(copy.left) == expected && std::bit_cast<std::uint32_t>(copy.right) == expected;
+    });
+}
+}
+
+void forwardPreparedR3SelectedChannel() {
+    using namespace prepared_channel;
+    {
+        // One saved source keeps the media hash and resolved path throughout
+        // Stereo -> Left -> Right -> Left -> Stereo.
+        SavedProject project(audio::WarpMode::Complex, 1, true);
+        const auto before = cachedWaves();
+        const auto stereo = project.hear(0);
+        const auto afterStereo = cachedWaves();
+        const auto left = project.hear(1);
+        const auto afterLeft = cachedWaves();
+        const auto right = project.hear(2);
+        const auto afterRight = cachedWaves();
+        check(afterStereo.size() == before.size()+1 && afterLeft.size() == afterStereo.size()+1 &&
+              afterRight.size() == afterLeft.size()+1, "prepared Stereo, Left and Right use distinct cache recipes for the same saved WAV");
+        check(!bitEqual(left,right) && std::ranges::any_of(stereo, [](const auto& pair) {
+                  return std::abs(pair.left-pair.right) > 0.1f;
+              }), "ordinary prepared Stereo and each selected side are audible and distinct");
+        check(bitEqual(left,project.hear(1)) && bitEqual(stereo,project.hear(0)) && cachedWaves() == afterRight,
+              "returning to a saved channel mode reuses its original prepared cache entry");
+        const auto hash = media::blake3Bytes(std::as_bytes(std::span(stereo)));
+        std::vector<std::filesystem::path> stereoKey;
+        std::ranges::set_difference(afterStereo,before,std::back_inserter(stereoKey));
+        std::printf("prepared Stereo PCM %s, cache %s\n", hash.hex.c_str(),
+                    stereoKey.size()==1 ? stereoKey.front().string().c_str() : "missing");
+        std::vector<std::filesystem::path> leftKey, rightKey;
+        std::ranges::set_difference(afterLeft,afterStereo,std::back_inserter(leftKey));
+        std::ranges::set_difference(afterRight,afterLeft,std::back_inserter(rightKey));
+        std::printf("prepared cache Left %s, Right %s\n",
+                    leftKey.size()==1 ? leftKey.front().string().c_str() : "shared",
+                    rightKey.size()==1 ? rightKey.front().string().c_str() : "shared");
+        auto reversed = stereo;
+        std::ranges::reverse(reversed);
+        check(copiedLane(reversed,project.hear(1,true),false) && copiedLane(reversed,project.hear(2,true),true) &&
+              cachedWaves() == afterRight, "prepared reverse keeps its historical Stereo recipe and selects the rendered lane");
+    }
+    for (const auto mode : {audio::WarpMode::Complex, audio::WarpMode::ComplexPro}) {
+        for (const int direction : {1,2}) {
+            const SavedProject quiet(mode,direction,false), mixed(mode,direction,true);
+            const auto selected = mixed.hear(direction);
+            const auto reference = quiet.hear(direction);
+            check(bitEqual(selected,reference), "changing the discarded WAV lane leaves selected prepared R3 PCM bit exact");
+            check(copiedLane(selected,selected,false) && std::ranges::any_of(selected, [](const auto& pair) {
+                      return std::abs(pair.left) > 0.1f;
+                  }), "prepared R3 duplicates the audible selected lane");
+            float peak = 0;
+            for (std::size_t frame = 0; frame < selected.size(); ++frame)
+                peak = std::max(peak,std::abs(selected[frame].left-reference[frame].left));
+            std::printf("prepared %s channel %d, %zu frames, discarded-input peak %.9f FS\n",
+                audio::warpModeName(mode),direction,selected.size(),static_cast<double>(peak));
+        }
+    }
+}
+
 void reversedUnityPreparedParity(std::uint32_t rate,audio::WarpMode mode,
                                  UnityMarkerShape shape=UnityMarkerShape::Endpoints) {
     SavedWindow source(rate,mode,shape);
@@ -1340,6 +1510,7 @@ int main() {
         typedTempo("beats", 4 * framesPerBeat, 4);
         typedTempo("complex", 12 * 8192 + 64, 160);
         forwardR3SelectedChannel();
+        forwardPreparedR3SelectedChannel();
         r3UsesLocalTempoDomain();
         steadyTempo("beats", 120.0);
         steadyTempo("re-pitch", 100.0);
