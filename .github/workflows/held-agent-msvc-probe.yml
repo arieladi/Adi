@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: s
-          ref: 78e5a74d5cb2b005834d91b4413c7e943716e32c
+          ref: 6627b8176437c6516f33660c212b8d7224ff551b
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: actions/setup-node@v4
         with:
@@ -32,7 +32,7 @@ jobs:
       - name: Build the app and window tests with MSVC warnings as errors
         run: |
           set -euo pipefail
-          test "$(git -C s rev-parse HEAD)" = "78e5a74d5cb2b005834d91b4413c7e943716e32c"
+          test "$(git -C s rev-parse HEAD)" = "6627b8176437c6516f33660c212b8d7224ff551b"
           build="C:/b/ha-${GITHUB_RUN_ID}"
           cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON -DADI_AGENT_HELPER_TESTS=ON
           cmake --build "$build" --parallel 4 --target adi_app adi_ui_shell_tests adi_ui_window_state_tests adi_ui_floating_search_tests adi_ui_param_capture_tests adi_ui_seams_tests adi_ui_analysis_comparison_tests adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_shared_analysis_tests adi_ui_document_tests adi_ui_stack_model_tests adi_ui_note_geometry_tests adi_ui_note_edits_tests adi_ui_shared_spectrum_tests adi_ui_mix_functions_tests adi_ui_eq_pages_tests adi_ui_triggered_scope_tests adi_agent_worker_tests adi_agent_launch_settings_tests adi_agent_runtime_tests adi_agent_injection_tests adi_agent_log_tests adi_jobs_tests adi_settings_tests adi_app_control_tests adi_control_mcp_tests adi_control_projection_tests
