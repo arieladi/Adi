@@ -91,11 +91,15 @@ jobs:
             python "adi_daw/tools/validate_$validator.py"
           done | tee "$RUNNER_TEMP/adi-validators.log"
       - name: Run all headless suites less performance
+        timeout-minutes: 65
         run: |
           set -euo pipefail
           export TEMP="$ADI_BENCH_TEMP" TMP="$ADI_BENCH_TEMP"
-          ctest --test-dir "$ADI_BENCH_BUILD" -LE performance --parallel 2 --output-on-failure \
-            2>&1 | tee "$RUNNER_TEMP/adi-ctest.log"
+          ctest --test-dir "$ADI_BENCH_BUILD" -LE performance --show-only=json-v1 \
+            > "$RUNNER_TEMP/adi-ctest-inventory.json"
+          ctest --test-dir "$ADI_BENCH_BUILD" -LE performance --timeout 600 --parallel 2 \
+            --output-on-failure --output-log "$RUNNER_TEMP/adi-ctest.log" \
+            --output-junit "$RUNNER_TEMP/adi-ctest.xml"
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -105,6 +109,10 @@ jobs:
             ${{ runner.temp }}/adi-configure.log
             ${{ runner.temp }}/adi-build.log
             ${{ runner.temp }}/adi-ctest.log
+            ${{ runner.temp }}/adi-ctest-inventory.json
+            ${{ runner.temp }}/adi-ctest.xml
+            D:/b/adi-msvc-bench-${{ github.run_id }}/Testing/Temporary/LastTest.log
+            D:/b/adi-msvc-bench-${{ github.run_id }}/Testing/Temporary/LastTestsFailed.log
             ${{ runner.temp }}/adi-smoke.log
             ${{ runner.temp }}/adi-callback-smoke.csv
             ${{ runner.temp }}/adi-primed-pro.csv
