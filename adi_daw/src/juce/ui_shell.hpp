@@ -440,7 +440,10 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     void setExportProgress(std::optional<int> percent);
     const juce::String &exportProgressText() const noexcept { return exportProgressText_; }
     void finishExport(std::string message, std::filesystem::path output = {});
-    juce::TextButton showExportedFile{"Show File"};
+    // SC-470: the one "Show in folder" (the Export sheet's, export-1; the director's word, 29 November), on
+    // the line that names the exported file; 98 points wide, as the sheet draws it.
+    juce::TextButton showExportedFile{"Show in folder"};
+    static constexpr int kShowInFolderWidth = 98;
     std::function<void(const std::filesystem::path &)> revealExportedFile;
     void setTrackRenderProgress(juce::String text, bool canCancel);
     juce::TextButton cancelTrackRender{"Cancel"};
@@ -639,6 +642,8 @@ class AdiRootComponent final : public juce::Component,
     juce::File writeKeyboardReference() const;
     // The Export page's starting choices, from the frame's snapshot and selection.
     ExportChoices exportDefaults() const;
+    // The Export page's Range: the loop's brace and the time selection where they are set, and the song.
+    ExportRanges exportRanges() const;
     // A mixer drag heard while it moves (MX-23, SRF-02): the document's live gesture. The strip begins it
     // on the control's drag start with its kind and its track or send, and the selected tracks go with
     // it when the dragged one is among them; each value goes to `mixerDrag`; the release commits one undo

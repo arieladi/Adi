@@ -37,6 +37,10 @@ enum class OfflineAdmission { Foreground, Background };
 // request also refuses input monitoring, since it cannot capture the live inputs.
 [[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground);
+// ADR-0270 d2, before an export starts: the plug-ins the playing engine could not load that the chosen
+// sources would play through, by name. The export leaves each out, as playback does (SC-395); the same
+// filter the render applies when it says so afterwards.
+[[nodiscard]] std::vector<std::string> unavailableForExport(const engine::Session&, std::span<const Source>);
 struct Encoding {
     audio::WavFormat format = audio::WavFormat::Pcm24;
     audio::WavDither dither = audio::WavDither::Triangular;

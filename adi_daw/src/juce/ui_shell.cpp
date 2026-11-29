@@ -1437,7 +1437,7 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
             root_.showPlaybackProblems();
     };
     addChildComponent(showExportedFile);
-    showExportedFile.setTitle("Show Exported File");
+    showExportedFile.setTitle("Show in folder");
     showExportedFile.onClick = [this] {
         if (exportedFile_.empty())
             return;
@@ -1512,7 +1512,7 @@ void StatusBar::resized() {
     mixerOptions.setBounds(w - 49, 11, 8, 16);
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
     if (showExportedFile.isVisible()) {
-        showExportedFile.setBounds(actions.removeFromRight(64));
+        showExportedFile.setBounds(actions.removeFromRight(kShowInFolderWidth));
         actions.removeFromRight(4);
     }
     if (cancelTrackRender.isVisible()) {
@@ -5070,6 +5070,18 @@ ExportChoices AdiRootComponent::exportDefaults() const {
     if (current && current->sampleRate > 0)
         c.sampleRate = static_cast<int>(current->sampleRate);
     return c;
+}
+ExportRanges AdiRootComponent::exportRanges() const {
+    ExportRanges ranges;
+    const auto &sel = arrangement.geometry.selection;
+    if (sel.end != sel.start)
+        ranges.selection = ExportRange{std::min(sel.start, sel.end), std::abs(sel.end - sel.start)};
+    if (const auto current = view_.current();
+        current && current->transport.loopEndTicks > current->transport.loopStartTicks)
+        ranges.loop = ExportRange{current->transport.loopStartTicks,
+                                  current->transport.loopEndTicks - current->transport.loopStartTicks};
+    ranges.song = ExportRange{0, arrangementEnd()};
+    return ranges;
 }
 void AdiRootComponent::setAutomationMode(bool on) {
     automationMode_ = on;

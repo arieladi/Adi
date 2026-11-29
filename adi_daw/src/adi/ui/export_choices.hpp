@@ -35,8 +35,10 @@ struct ExportChoices {
     std::vector<std::int64_t> stemTracks;
     std::int64_t startTicks = 0, lengthTicks = 0; // Render Start and Render Length
     bool includeReturnAndMain = false;       // Direct track exports are available
+    bool includeTail = false;                // the sheet's "Include the tail of reverbs and delays" (ADI's)
     bool renderAsLoop = false;
     bool convertToMono = false;
+    bool monoFileToo = false;                // the sheet's "Create a mono file too": a second, mono file
     bool normalize = false;
     bool createAnalysisFile = false;
     int sampleRate = 48000;
@@ -46,7 +48,22 @@ struct ExportChoices {
     std::string dither = "No Dither";        // No Dither, Rectangular, Triangular, Shaped 1, 2, 3
     bool encodeMp3 = false;
     bool video = false;
-    render::Normalization normalization{render::NormalizeMode::Peak, -14, 0};
+    // Peak is Live's Normalize and ignores the ceiling; the ceiling is the sheet's -1 dBTP until a loudness
+    // target uses it.
+    render::Normalization normalization{render::NormalizeMode::Peak, -14, -1};
+};
+// The loudness targets the page offers besides Off and Live's Normalize (peak at 0 dB). READING: Live 12 has
+// no loudness target; these are the streaming services' (-14), the podcasts' (-16) and EBU R128's (-23).
+inline constexpr std::array<double, 3> kExportLoudnessTargets{-14, -16, -23};
+// A range the page's Range offers: where it starts and how long it runs, in ticks; and the three it offers,
+// the loop and the time selection where the song has them.
+struct ExportRange {
+    std::int64_t start = 0, length = 0;
+    bool operator==(const ExportRange &) const = default;
+};
+struct ExportRanges {
+    std::optional<ExportRange> loop, selection;
+    ExportRange song;
 };
 inline constexpr std::array<int, 8> kExportSampleRates{22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
 inline constexpr std::array<const char *, 4> kExportFileTypes{"WAV", "AIFF", "FLAC", "AAC"};
@@ -64,29 +81,36 @@ inline std::string unsupported(const ExportChoices &c, const char *choice) {
     if (what == "includeReturnAndMain" && (c.track != 0 || c.tracks != ExportTracks::One) &&
         c.includeReturnAndMain)
         return "Turn Include Return and Main Effects off to export individual track signals.";
+    // The renderer stops at the range's end: a tail needs it to run on until the reverbs and delays fall silent.
+    if (what == "includeTail" && c.includeTail)
+        return "The tail of reverbs and delays cannot be rendered yet. Turn it off to export the range as it is.";
     if (what == "renderAsLoop" && c.renderAsLoop)
         return "Loop export is unavailable. Turn off Render as Loop to export the selected range.";
     if (what == "convertToMono" && c.convertToMono)
         return "Mono export is unavailable. Turn off Convert to Mono to export in stereo.";
+    if (what == "monoFileToo" && c.monoFileToo)
+        return "A mono file beside the stereo one cannot be written yet. Turn off Create a mono file too.";
     if (what == "createAnalysisFile" && c.createAnalysisFile)
         return "Analysis files are unavailable. Turn off Create Analysis File to export audio.";
     if (what == "fileType" && c.fileType != "WAV" && c.fileType != "AIFF")
         return c.fileType + " export is unavailable. Choose WAV or AIFF.";
-    if (what == "dither" && c.dither.starts_with("Shaped "))
+    // A float file is never dithered: the dither the greyed-out control holds then counts for nothing.
+    if (what == "dither" && c.bitDepth != 32 && c.dither.starts_with("Shaped "))
         return "Shaped dither is unavailable. Choose triangular, rectangular or no dither.";
     if (what == "encodeMp3" && c.encodeMp3)
-        return "MP3 export is unavailable. Turn off Encode MP3 to export audio.";
+        return "MP3 export is unavailable. Choose WAV or AIFF.";
     if (what == "video" && c.video)
         return "Video export is unavailable. Turn off Export Video to export audio.";
-    if (what == "encodePcm" && !c.encodePcm)
+    // MP3 alone is one choice of the File type; its own line says why.
+    if (what == "encodePcm" && !c.encodePcm && !c.encodeMp3)
         return "Turn on Encode PCM to export an audio file.";
     return {};
 }
 // Every reason the choices cannot render now, in the dialog's order: empty when Export can go.
 inline std::vector<std::string> exportRefusals(const ExportChoices &c) {
     std::vector<std::string> out;
-    for (const char *choice : {"includeReturnAndMain", "renderAsLoop", "convertToMono", "createAnalysisFile",
-                               "encodePcm", "fileType", "dither", "encodeMp3", "video"})
+    for (const char *choice : {"includeReturnAndMain", "includeTail", "renderAsLoop", "convertToMono", "createAnalysisFile",
+                               "encodePcm", "fileType", "dither", "encodeMp3", "monoFileToo", "video"})
         if (auto why = unsupported(c, choice); !why.empty())
             out.push_back(std::move(why));
     if (c.lengthTicks <= 0)
@@ -167,7 +191,7 @@ inline render::Job exportJob(const ExportChoices &c, const std::filesystem::path
     job.encoding.format = c.bitDepth == 16 ? audio::WavFormat::Pcm16
                           : c.bitDepth == 32 ? audio::WavFormat::Float32
                                              : audio::WavFormat::Pcm24;
-    job.encoding.dither = c.dither == "No Dither" ? audio::WavDither::None
+    job.encoding.dither = c.bitDepth == 32 || c.dither == "No Dither" ? audio::WavDither::None
                           : c.dither == "Rectangular" ? audio::WavDither::Rectangular
                                                       : audio::WavDither::Triangular;
     if (c.normalize)

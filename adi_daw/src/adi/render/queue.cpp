@@ -109,17 +109,18 @@ void appendAdmissionError(Result& result, const std::string& message) {
     result.admissionError += message;
 }
 
-void unavailableDevices(const engine::Session& session, const Job& job, OfflineAdmission admission,
-                        std::vector<std::string>& blocking, Result& result) {
+// Each placeholder the source plays through, skipping one the playing engine holds, one switched off for
+// good, and an effect after the tap.
+template <class Visit>
+void forEachUnavailable(const engine::Session& session, const Source& source,
+                        const std::vector<std::int64_t>& playing, Visit&& visit) {
     if (!session.stats().placeholders) return;
     const auto& model = session.model();
-    const auto tracks = offlineTracks(model, std::span(&job.source, 1));
-    const bool background = admission == OfflineAdmission::Background;
-    auto& messages = background ? blocking : result.warnings;
+    const auto tracks = offlineTracks(model, std::span(&source, 1));
     for (std::size_t i = 0; i < session.entryCount(); ++i) {
         const auto& entry = session.entryAt(i);
         if (!entry.placeholder || entry.retired || entry.parked ||
-            std::find(job.playingDevices.begin(), job.playingDevices.end(), entry.deviceId) != job.playingDevices.end())
+            std::find(playing.begin(), playing.end(), entry.deviceId) != playing.end())
             continue;
         const auto track = tracks.find(entry.trackId);
         if (track == tracks.end()) continue;
@@ -132,12 +133,21 @@ void unavailableDevices(const engine::Session& session, const Job& job, OfflineA
                 [&](const auto& row) { return row.id == *entry.resolvedPluginRef; });
             if (ref != model.pluginRefs.end() && ref->subtype == "effect") continue;
         }
+        visit(entry);
+    }
+}
+
+void unavailableDevices(const engine::Session& session, const Job& job, OfflineAdmission admission,
+                        std::vector<std::string>& blocking, Result& result) {
+    const bool background = admission == OfflineAdmission::Background;
+    auto& messages = background ? blocking : result.warnings;
+    forEachUnavailable(session, job.source, job.playingDevices, [&](const auto& entry) {
         auto message = entry.name + (background ? " could not be loaded for the render."
                                               : " was bypassed in the export because it is unavailable.");
         if (background) appendAdmissionError(result, message);
         if (!entry.error.empty()) message += " " + entry.error;
         messages.push_back(std::move(message));
-    }
+    });
 }
 
 // Match the library's pinned STABLE + COMPOSE + CASEFOLD policy. The key is
@@ -495,6 +505,15 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         }
     }
     return error;
+}
+
+std::vector<std::string> unavailableForExport(const engine::Session& session, std::span<const Source> sources) {
+    std::vector<std::string> names;
+    for (const auto& source : sources)
+        forEachUnavailable(session, source, {}, [&](const auto& entry) {
+            if (std::find(names.begin(), names.end(), entry.name) == names.end()) names.push_back(entry.name);
+        });
+    return names;
 }
 
 const char* pcmSuffix(PcmContainer container) {

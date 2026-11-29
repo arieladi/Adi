@@ -23318,48 +23318,243 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     sel.end = 3840;
     check(root.command(AppCommands::ExportAudio) && asked->startTicks == 3840 && asked->lengthTicks == 3840 * 4,
           "a selection made right to left is the same range");
+    {
+        const auto ranges = root.exportRanges();
+        const auto now = root.reader().transport();
+        check(ranges.selection == ExportRange{3840, 3840 * 4} && ranges.song == ExportRange{0, songLength} &&
+                  ranges.loop == (now.loopEndTicks > now.loopStartTicks
+                                      ? std::optional<ExportRange>(ExportRange{now.loopStartTicks, now.loopEndTicks - now.loopStartTicks})
+                                      : std::nullopt),
+              "SC-471: the page's ranges: the selection made right to left, the song, the loop brace on or off");
+    }
     sel.start = sel.end = 0;
-    // The page: Live's rows in Live's order, Main and the tracks to render.
+    // SC-471, the agreed sheet (collab/window/design/proposals/export-1, ADR-0243 d1): one page in four parts,
+    // in the sheet's order and at its measures.
     ExportChoices c = *asked;
+    c.startTicks = 0;
     c.lengthTicks = textproj::kWhole * 2; // two 4/4 bars
+    c.sampleRate = 48000;
+    ExportSurroundings around;
+    around.song = ExportRange{0, songLength};
+    around.selection = ExportRange{textproj::kWhole, textproj::kWhole * 4};
+    around.projectRate = 48000;
+    around.secondsAt = [](std::int64_t tick) { return 2.0 * static_cast<double>(tick) / textproj::kWhole; }; // 2 s a bar
+    around.songFolder = dir / "Norway";
+    around.destination = dir / "Norway" / "Exports" / "Norway.wav";
+    std::vector<ExportNotice> blockers;
+    around.beforeItStarts = [&](const ExportChoices &) { return blockers; };
+    double clock = 0;
+    around.clock = [&] { return clock; };
     ExportPage page(c, {{4, "3 Audio", true}, {6, "A Reverb"}, {3, "2 MIDI", true, false}, {0, "Main"}},
-                    root.reader().meters());
+                    root.reader().meters(), around);
     std::vector<juce::String> titles;
-    for (auto *control : std::initializer_list<juce::Component *>{&page.renderedTrack, &page.start, &page.length,
-                                                                   &page.includeReturnAndMain, &page.renderAsLoop,
-                                                                   &page.convertToMono, &page.normalize,
-                                                                   &page.createAnalysisFile, &page.sampleRate,
-                                                                   &page.encodePcm, &page.fileType, &page.bitDepth,
-                                                                   &page.dither, &page.encodeMp3, &page.video})
+    for (auto *control : std::initializer_list<juce::Component *>{&page.renderedTrack, &page.range, &page.start, &page.length,
+                                                                   &page.includeTail, &page.renderAsLoop, &page.fileType,
+                                                                   &page.sampleRate, &page.bitDepth, &page.dither,
+                                                                   &page.monoFileToo, &page.loudness, &page.truePeak,
+                                                                   &page.choose})
         titles.push_back(control->getTitle());
-    check(titles == std::vector<juce::String>{"Rendered Track", "Render Start", "Render Length",
-                                              "Include Return and Main Effects", "Render as Loop", "Convert to Mono",
-                                              "Normalize", "Create Analysis File", "Sample Rate", "Encode PCM",
-                                              "File Type", "Bit Depth", "Dither Options", "Encode MP3", "Export Video"},
-          "Live's choices in Live's order [P:export#2]");
+    check(titles == std::vector<juce::String>{"Source", "Range", "Start", "Length",
+                                              "Include the tail of reverbs and delays", "Render as Loop", "File type",
+                                              "Sample rate", "Bit depth", "Dither", "Create a mono file too", "Loudness",
+                                              "True peak ceiling", "Choose..."},
+          "SC-471: the sheet's rows in its order: What, File, Level, Where");
+    {
+        const int x = ExportPage::kWidth - ExportPage::kPad - ExportPage::kControlWidth;
+        check(page.getWidth() == 590 && page.getHeight() == ExportPage::kHeight &&
+                  page.renderedTrack.getBounds() == juce::Rectangle<int>(x, 34, 250, 20) &&
+                  page.range.getY() - page.renderedTrack.getY() == 28 &&
+                  page.start.getBounds() == juce::Rectangle<int>(x, page.renderedTrack.getY() + 56, 120, 20) &&
+                  page.length.getBounds() == page.start.getBounds().translated(130, 0) &&
+                  page.fileType.getY() - page.renderAsLoop.getY() == 36 + 12 &&
+                  page.loudness.getY() - page.monoFileToo.getY() == 36 + 12 && page.truePeak.getWidth() == 120 &&
+                  page.choose.getBounds() == juce::Rectangle<int>(590 - 18 - 82, page.truePeak.getY() + 48, 82, 22) &&
+                  page.exportButton.getBounds() == juce::Rectangle<int>(590 - 18 - 100, page.getHeight() - 48, 100, 30) &&
+                  page.cancelButton.getBounds() == juce::Rectangle<int>(590 - 18 - 100 - 8 - 92, page.getHeight() - 48, 92, 30),
+              "SC-471: the sheet's measures: 590 wide, rows 28 apart, controls 250 by 20, a section 36 and its head 12");
+    }
     check(page.renderedTrack.getNumItems() == 6 && page.renderedTrack.getText() == "Main" &&
               page.start.getText() == "1.1.1" && page.length.getText() == "2.0.0" && page.refusals().empty() &&
-              page.exportButton.isEnabled(),
-          "Main, from 1.1.1 for 2.0.0: Export is offered [P:export#1] [P:export#3]");
+              page.exportButton.isEnabled() && page.exportButton.getToggleState() && page.state() == ExportPage::State::SetUp,
+          "Main, from 1.1.1 for 2.0.0: Export is offered, lit [P:export#1] [P:export#3]");
     check(page.dither.getText() == "No Dither", "SC-469: the Export command opens with No Dither");
-    {
-        // The range as filled is kept exact while its fields are unchanged; the project's rate is offered
-        // when the list lacks it.
-        ExportChoices odd = c;
-        odd.lengthTicks = textproj::kWhole + 7;
-        odd.sampleRate = 192000;
-        ExportPage exact(odd, {}, root.reader().meters());
-        check(exact.choices().lengthTicks == textproj::kWhole + 7 && exact.choices().sampleRate == 192000 &&
-                  exact.sampleRate.getText() == "192000",
-              "an unedited range stays exact past the sixteenths it shows, and 192 kHz stays 192 kHz [P:export#7]");
-    }
-    page.encodeMp3.setToggleState(true, juce::dontSendNotification);
-    page.encodeMp3.onClick();
+    check(page.sampleRate.getText() == "48000 Hz  (the project's)" && page.choices().sampleRate == 48000 &&
+              page.fileType.choice() == 0 && page.bitDepth.choice() == 1 &&
+              page.loudness.getText() == "Off  (as it plays)" && !page.truePeak.isEnabled() &&
+              page.truePeak.getText() == "-1.0 dBTP" && !page.includeTail.getToggleState(),
+          "SC-471: WAV, the project's 48 kHz, 24 bit, no loudness change, the ceiling -1 dBTP and idle, no tail");
+    // What: the Range fills the start and length; a range the song lacks cannot be chosen.
+    check(page.range.choice() == -1 && !page.range.isItemEnabled(0) && page.range.isItemEnabled(1) &&
+              page.range.isItemEnabled(2),
+          "SC-471: no loop brace, no Loop; two bars from the start are none of the three");
+    page.range.setChoice(2, juce::sendNotificationSync);
+    check(page.start.getText() == "1.1.1" && page.length.getText() == "11.0.0" &&
+              page.choices().startTicks == 0 && page.choices().lengthTicks == songLength,
+          "SC-471: Whole song is the song's start and length");
+    page.range.setChoice(1, juce::sendNotificationSync);
+    check(page.start.getText() == "2.1.1" && page.length.getText() == "4.0.0" &&
+              page.choices().startTicks == textproj::kWhole && page.choices().lengthTicks == 4 * textproj::kWhole,
+          "SC-471: Selection is the time selection's");
+    page.length.setText("3.0.0", false);
+    page.length.onTextChange();
+    check(page.range.choice() == -1 && page.choices().lengthTicks == 3 * textproj::kWhole,
+          "SC-471: a length typed away from the selection lights none of the three");
+    page.start.setText("1.1.1", false);
+    page.start.onTextChange();
+    page.length.setText("2.0.0", false);
+    page.length.onTextChange();
+    // The line under the box: the length in bars, its time on the tempo and the file's size.
+    check(page.summaryText() == juce::String::fromUTF8("Length 2 bars  \xc2\xb7  0:04  \xc2\xb7  about 1.2 MB") &&
+              page.whereText() == "Norway / Exports / Norway.wav",
+          "SC-471: the length, its time and its size, and the file from the song's folder");
+    // File: the type changes the file's extension; MP3 is one of the types and says why it cannot be made.
+    page.fileType.setChoice(1, juce::sendNotificationSync);
+    check(page.choices().fileType == "AIFF" && page.choices().encodePcm && page.destination().extension() == ".aiff" &&
+              page.whereText() == "Norway / Exports / Norway.aiff" && page.exportButton.isEnabled(),
+          "SC-471: AIFF writes Norway.aiff");
+    page.fileType.setChoice(3, juce::sendNotificationSync);
+    check(page.choices().encodeMp3 && !page.choices().encodePcm && page.destination().extension() == ".mp3" &&
+              page.refusals() == std::vector<std::string>{"MP3 export is unavailable. Choose WAV or AIFF."} &&
+              !page.exportButton.isEnabled() &&
+              page.summaryText().endsWith(juce::String::fromUTF8("about 0.2 MB")),
+          "SC-471: MP3 says why under Before it starts, and its size is 320 kbps's");
+    page.fileType.setChoice(0, juce::sendNotificationSync);
+    page.dither.setSelectedId(4, juce::sendNotificationSync); // Shaped 1, which the renderer cannot make
+    page.bitDepth.setChoice(2, juce::sendNotificationSync);
+    check(page.choices().bitDepth == 32 && !page.dither.isEnabled() && page.exportButton.isEnabled() &&
+              page.refusals().empty(),
+          "32 bit float greys the dither, as Live's, and a dither it holds counts for nothing");
+    page.dither.setSelectedId(1, juce::sendNotificationSync);
+    page.bitDepth.setChoice(1, juce::sendNotificationSync);
+    check(page.dither.isEnabled() && page.choices().bitDepth == 24, "24 bit offers the dither again");
+    // Level: a loudness target under its true-peak ceiling; Off and Live's Normalize leave the ceiling idle.
+    page.loudness.setSelectedId(3, juce::sendNotificationSync);
+    check(page.loudness.getText() == "-14 LUFS" && page.choices().normalize &&
+              page.choices().normalization.mode == render::NormalizeMode::Loudness &&
+              page.choices().normalization.targetLufs == -14 && page.choices().normalization.truePeakCeilingDb == -1 &&
+              page.truePeak.isEnabled(),
+          "SC-471: -14 LUFS under the -1 dBTP ceiling");
+    page.truePeak.setText("3", false);
+    page.truePeak.onTextChange();
+    check(!page.exportButton.isEnabled() &&
+              page.refusals() == std::vector<std::string>{"The true peak ceiling is a level from -12 to 0 dBTP."},
+          "a ceiling above 0 dBTP is refused, by its reason");
+    page.truePeak.setText("-0.5 dBTP", false);
+    page.truePeak.onTextChange();
+    check(page.exportButton.isEnabled() && page.choices().normalization.truePeakCeilingDb == -0.5,
+          "the ceiling as typed, with its unit");
+    page.loudness.setSelectedId(2, juce::sendNotificationSync);
+    check(page.choices().normalize && page.choices().normalization.mode == render::NormalizeMode::Peak &&
+              !page.truePeak.isEnabled(),
+          "Peak at 0 dB is Live's Normalize, and the ceiling is idle");
+    page.loudness.setSelectedId(1, juce::sendNotificationSync);
+    check(!page.choices().normalize, "Off leaves the level as it plays");
+    // What the renderer cannot do yet is said under Before it starts, by the control to turn off.
+    page.includeTail.setToggleState(true, juce::dontSendNotification);
+    page.includeTail.onClick();
+    check(!page.exportButton.isEnabled() &&
+              page.refusals() == std::vector<std::string>{
+                                     "The tail of reverbs and delays cannot be rendered yet. Turn it off to export the range as it is."},
+          "the tail says it cannot be rendered yet");
+    page.includeTail.setToggleState(false, juce::dontSendNotification);
+    page.includeTail.onClick();
+    page.monoFileToo.setToggleState(true, juce::dontSendNotification);
+    page.monoFileToo.onClick();
     check(!page.exportButton.isEnabled() && page.refusals().size() == 1 &&
-              page.refusals()[0] == "MP3 export is unavailable. Turn off Encode MP3 to export audio.",
-          "MP3 on: Export names the unavailable format and the control to turn off");
-    page.encodeMp3.setToggleState(false, juce::dontSendNotification);
-    page.encodeMp3.onClick();
+              page.summaryText().endsWith(juce::String::fromUTF8("about 1.7 MB")),
+          "a mono file too says it cannot be written yet, and counts in the size");
+    page.monoFileToo.setToggleState(false, juce::dontSendNotification);
+    page.monoFileToo.onClick();
+    // ADR-0270 d2: what would make the file differ from what plays is named before it starts.
+    blockers = {{"Keys sends MIDI to hardware and needs real-time rendering.", true},
+                {"\"Saturator X\" could not be loaded and is left out of the file, as it is in playback.", false}};
+    page.renderAsLoop.onClick();
+    check(!page.exportButton.isEnabled() &&
+              page.refusals() == std::vector<std::string>{"Keys sends MIDI to hardware and needs real-time rendering."} &&
+              page.notes() == std::vector<std::string>{blockers[1].text},
+          "ADR-0270 d2: a track through a hardware MIDI output is named and keeps Export back; a plug-in that "
+          "could not be loaded is named as left out");
+    blockers.erase(blockers.begin());
+    page.renderAsLoop.onClick();
+    check(page.exportButton.isEnabled() && page.refusals().empty() && page.notes().size() == 1,
+          "ADR-0270 d2: a plug-in left out as in playback is said, and Export goes on");
+    blockers.clear();
+    page.renderAsLoop.onClick();
+    page.showProblem("Wait for the audio import to finish before exporting.");
+    check(page.state() == ExportPage::State::SetUp && page.exportButton.isEnabled() && page.refusals().empty() &&
+              page.notes() == std::vector<std::string>{"Wait for the audio import to finish before exporting."},
+          "a problem before anything ran keeps the page set up and says why, without keeping Export back");
+    {
+        int attempts = 0;
+        page.onExport = [&](const ExportChoices &) { ++attempts; };
+        page.exportButton.onClick();
+        check(attempts == 1 && page.notes().empty(), "the next attempt clears the last one's problem");
+        page.onExport = nullptr;
+    }
+    page.showProblem("Norway.wav could not be replaced.");
+    page.renderAsLoop.onClick();
+    check(page.notes().empty() && page.exportButton.isEnabled(), "a change of a choice clears the problem");
+    // Where: Choose... asks the owner for a file; the file keeps the type's extension.
+    int chooses = 0;
+    page.onChoose = [&] { ++chooses; };
+    page.choose.onClick();
+    page.setDestination(dir / "Mixes" / "Final.WAV");
+    check(chooses == 1 && page.destination() == dir / "Mixes" / "Final.wav" &&
+              page.whereText().endsWith("Mixes / Final.wav"),
+          "SC-471: Choose... picks the file Export writes");
+    check(page.destinationChosen(), "a chosen file is the page's from then on");
+    page.setDefaultDestination(dir / "Moved" / "Norway.wav", dir / "Moved");
+    check(page.destination() == dir / "Mixes" / "Final.wav",
+          "a song that moves (Save As) does not move a file chosen with Choose...");
+    {
+        // The default file follows the song when Choose... has not picked one.
+        ExportPage fresh(c, {{0, "Main"}}, root.reader().meters(), around);
+        fresh.setDefaultDestination(dir / "Moved" / "Norway.wav", dir / "Moved");
+        check(!fresh.destinationChosen() && fresh.destination() == dir / "Moved" / "Norway.wav" &&
+                  fresh.whereText() == "Moved / Norway.wav",
+              "the default file follows the song after Save As");
+        // A range chosen on the Range stays exact past the sixteenths its fields show; typing drops it.
+        ExportSurroundings odd = around;
+        odd.song = ExportRange{0, 11 * textproj::kWhole + 7};
+        ExportPage exact(c, {{0, "Main"}}, root.reader().meters(), odd);
+        exact.range.setChoice(2, juce::sendNotificationSync);
+        check(exact.choices().lengthTicks == 11 * textproj::kWhole + 7 && exact.length.getText() == "11.0.0" &&
+                  exact.range.choice() == 2,
+              "Whole song stays exact past the sixteenths it shows [P:export#7]");
+        exact.length.setText("11.0.1", false);
+        exact.length.onTextChange();
+        check(exact.choices().lengthTicks == 11 * textproj::kWhole + textproj::kWhole / 16 && exact.range.choice() == -1,
+              "a length typed is the length typed");
+        // The one-of answers the keyboard and the mouse, never on a choice the song lacks.
+        exact.range.setChoice(1, juce::sendNotificationSync);
+        check(exact.range.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && exact.range.choice() == 1,
+              "Left does not move onto Loop when the song has no loop brace");
+        check(exact.range.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && exact.range.choice() == 2 &&
+                  exact.choices().lengthTicks == 11 * textproj::kWhole + 7,
+              "Right moves to Whole song and fills it");
+        check(!exact.range.keyPressed(juce::KeyPress('a')), "another key is left to the page");
+        const auto click = [&](OneOfChoice &one, int cell) {
+            const auto at = controls::oneOfCell(one.getLocalBounds().toFloat(), one.labels().size(), cell).getCentre();
+            juce::MouseEvent e(juce::Desktop::getInstance().getMainMouseSource(), at, {}, juce::MouseInputSource::defaultPressure,
+                               0.f, 0.f, 0.f, 0.f, &one, &one, juce::Time::getCurrentTime(), at,
+                               juce::Time::getCurrentTime(), 1, false);
+            one.mouseDown(e);
+        };
+        click(exact.range, 0);
+        check(exact.range.choice() == 2, "a click on Loop does nothing when the song has no loop brace");
+        click(exact.fileType, 1);
+        check(exact.fileType.choice() == 1 && exact.choices().fileType == "AIFF", "a click on AIFF chooses it");
+        // The stored true-peak ceiling is kept exact while its field, at one decimal, is unchanged.
+        ExportChoices fine = c;
+        fine.normalize = true;
+        fine.normalization.mode = render::NormalizeMode::Loudness;
+        fine.normalization.truePeakCeilingDb = -1.25;
+        ExportPage ceiling(fine, {{0, "Main"}}, root.reader().meters(), around);
+        check(ceiling.truePeak.getText() == "-1.3 dBTP" || ceiling.truePeak.getText() == "-1.2 dBTP",
+              "the ceiling shows one decimal");
+        check(ceiling.choices().normalization.truePeakCeilingDb == -1.25 && ceiling.exportButton.isEnabled(),
+              "and keeps -1.25 dBTP exact until it is typed");
+    }
     check(page.dither.getItemText(3) == "Shaped 1" && page.dither.getItemText(4) == "Shaped 2" &&
               page.dither.getItemText(5) == "Shaped 3",
           "the dither menu uses the agreed shaped dither names");
@@ -23391,21 +23586,12 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "an individual track is ready to export on selection");
     for (const int target : {2, 3, 4}) {
         page.renderedTrack.setSelectedId(target, juce::sendNotificationSync);
-        page.includeReturnAndMain.setToggleState(true, juce::dontSendNotification);
-        page.includeReturnAndMain.onClick();
-        const auto refusals = page.refusals();
-        check(!page.exportButton.isEnabled() &&
-                  refusals == std::vector<std::string>{
-                                  "Turn Include Return and Main Effects off to export individual track signals."},
-              "individual and batch track exports name the unsupported Return and Main Effects setting");
-        page.includeReturnAndMain.setToggleState(false, juce::dontSendNotification);
-        page.includeReturnAndMain.onClick();
-        check(page.exportButton.isEnabled() && page.refusals().empty(),
-              "turning Return and Main Effects off enables direct track export again");
+        check(!page.choices().includeReturnAndMain && page.exportButton.isEnabled() && page.refusals().empty(),
+              "SC-471: a track or a batch exports its own signal; the sheet's page has no Return and Main switch");
     }
     page.length.setText("one bar", false);
     page.length.onTextChange();
-    check(!page.exportButton.isEnabled() && page.refusals()[0].find("Render Length is not a length") != std::string::npos,
+    check(!page.exportButton.isEnabled() && page.refusals()[0].find("The length is not a length") != std::string::npos,
           "a length that is not one is refused [P:export#7]");
     page.length.setText("1.2.0", false);
     page.length.onTextChange();
@@ -23482,10 +23668,66 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     page.cancelButton.onClick();
     check(cancelRequests == 1 && !page.cancelButton.isEnabled() && !page.exportButton.isEnabled(),
           "Cancel locks the page until the in-flight render has actually finished");
-    page.showDone("Exported.");
-    check(sawWork && disabledWhileRendering && page.exportButton.isEnabled() && page.length.isEnabled() &&
-              page.cancelButton.isEnabled(),
-          "render work locks the Export choices but keeps Cancel active until completion");
+    page.showDone("The export failed: the disk is full.");
+    check(sawWork && disabledWhileRendering && page.state() == ExportPage::State::Done && page.closeButton.isVisible() &&
+              !page.cancelButton.isVisible() && !page.exportButton.isEnabled() &&
+              page.headlineText() == "Nothing was written" && page.detailText() == "The export failed: the disk is full.",
+          "render work locks the Export choices, keeps Cancel until it ends, and a failure ends on Close");
+    {
+        // SC-471, the sheet's Running and Done (export-1, states 2 and 3).
+        ExportPage sheet(c, {{0, "Main"}}, root.reader().meters(), around);
+        int cancels = 0;
+        sheet.onCancel = [&] { ++cancels; };
+        sheet.showPreparing("Stopping playback\xe2\x80\xa6");
+        const auto index = [&](juce::Component &child) { return sheet.getIndexOfChildComponent(&child); };
+        check(sheet.state() == ExportPage::State::Running && sheet.veil.isVisible() &&
+                  sheet.headlineText() == "Exporting Norway.wav" &&
+                  sheet.progressText() == juce::String::fromUTF8("Stopping playback\xe2\x80\xa6") &&
+                  !sheet.exportButton.isEnabled() && !sheet.renderedTrack.isEnabled() && !sheet.choose.isEnabled() &&
+                  index(sheet.veil) > index(sheet.renderedTrack) && index(sheet.veil) > index(sheet.exportButton) &&
+                  index(sheet.cancelButton) > index(sheet.veil) && sheet.cancelButton.isEnabled() &&
+                  sheet.cancelButton.getBounds() == juce::Rectangle<int>(590 / 2 - 50, ExportPage::kHeight / 2 + 124, 100, 30),
+              "SC-471: Running dims the page under the file's name, with Cancel in its middle");
+        clock = 10;
+        sheet.showProgress(0);
+        clock = 11;
+        sheet.showProgress(0.5);
+        check(sheet.progressText() == "Bar 2 of 2" &&
+                  sheet.remainingText() == juce::String::fromUTF8("50 %  \xc2\xb7  about 1 s left"),
+              "SC-471: the bar being rendered of the range's last, the percent and the time left");
+        sheet.cancelButton.onClick();
+        sheet.showCancelling();
+        sheet.cancelButton.onClick();
+        check(cancels == 1 && !sheet.cancelButton.isEnabled() &&
+                  sheet.progressText() == juce::String::fromUTF8("Cancelling the export\xe2\x80\xa6"),
+              "Cancel is asked once and the page says it is cancelling");
+        ExportCompletion written("Exported Norway.wav.", dir / "Norway" / "Exports" / "Norway.wav");
+        written.files = 1;
+        written.seconds = 32;
+        written.sampleRate = 48000;
+        written.bitDepth = 24;
+        written.bytes = 9200000;
+        written.peakDb = -1.4;
+        written.lufs = -13.8;
+        sheet.showWritten(written);
+        bool pageShowsFolder = false;
+        for (auto *child : sheet.getChildren())
+            if (auto *button = dynamic_cast<juce::Button *>(child))
+                pageShowsFolder = pageShowsFolder || button->getButtonText().containsIgnoreCase("folder");
+        const auto dot = juce::String::fromUTF8("  \xc2\xb7  ");
+        check(sheet.state() == ExportPage::State::Done && sheet.headlineText() == "Norway.wav is written" &&
+                  sheet.detailText() == "0:32" + dot + "48 kHz" + dot + "24 bit" + dot + "9.2 MB" &&
+                  sheet.measureText() == "Peak -1.4 dBTP" + dot + "-13.8 LUFS integrated" &&
+                  sheet.closeButton.isVisible() && !sheet.cancelButton.isVisible() && !pageShowsFolder &&
+                  index(sheet.closeButton) > index(sheet.veil),
+              "SC-470, SC-471: Done names the file, its length, format, size and level, with Close and no second "
+              "Show in folder");
+        sheet.closeButton.onClick();
+        check(cancels == 2, "Close hands the page back to its owner");
+        written.files = 3;
+        sheet.showWritten(written);
+        check(sheet.headlineText() == "Norway.wav and 2 more are written", "a batch counts the files written");
+    }
     {
         ExportInterruption interruption;
         int proceeded = 0;
@@ -23548,15 +23790,21 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         };
         std::vector<render::Entry> entries(1);
         entries.front().result = result;
+        entries.front().job = job;
         const auto completion = exportCompletion(entries, false);
+        check(completion.files == 1 && completion.bytes == std::filesystem::file_size(result.output) &&
+                  completion.sampleRate == 44100 && completion.bitDepth == 16 &&
+                  std::abs(completion.seconds - static_cast<double>(result.framesWritten) / 44100.0) < 1e-9,
+              "SC-471: the written file's length, rate, depth and bytes, as Done shows them");
         root.status.finishExport(completion.message, completion.output);
         root.frame();
         const auto &showFile = root.status.showExportedFile;
         const auto box = showFile.getBounds();
         check(root.status.messageText() == "Exported Song {mix}.wav." && showFile.isVisible() &&
-                  box.getWidth() == 64 && box.getHeight() == 16 && root.status.messageField().contains(box) &&
+                  box.getWidth() == StatusBar::kShowInFolderWidth && box.getHeight() == 16 &&
+                  showFile.getButtonText() == "Show in folder" && root.status.messageField().contains(box) &&
                   !box.intersects(root.status.secondField()),
-              "SC-470: the Status Bar names the completed export and places Show File in the message field");
+              "SC-470: the Status Bar names the completed export and places the one Show in folder in the message field");
         showFile.onClick();
         check(reveals == 1 && revealed == result.output,
               "SC-470: Show File hands the exact existing output path to the file-manager action");
@@ -23732,11 +23980,13 @@ void exportPreferences(const std::filesystem::path &dir) {
           "the first Export page reads the configured defaults and render folder");
 
     first.renderedTrack.setSelectedId(5, juce::sendNotificationSync);
-    first.fileType.setSelectedId(1, juce::sendNotificationSync);
-    first.bitDepth.setSelectedId(2, juce::sendNotificationSync);
+    check(first.fileType.choice() == 2 && first.bitDepth.choice() == 0 && first.loudness.getText() == "-16 LUFS" &&
+              first.truePeak.getText() == "-2.0 dBTP" && first.truePeak.isEnabled(),
+          "SC-471: the page shows the configured FLAC, 16 bit and -16 LUFS under -2 dBTP");
+    first.fileType.setChoice(0, juce::sendNotificationSync);
+    first.bitDepth.setChoice(1, juce::sendNotificationSync);
     first.dither.setSelectedId(1, juce::sendNotificationSync);
-    first.normalize.setToggleState(false, juce::dontSendNotification);
-    first.normalize.onClick();
+    first.loudness.setSelectedId(1, juce::sendNotificationSync);
     preferences.remember(first.choices());
     preferences.rememberFolder(settings, lastFolder);
 

@@ -1,29 +1,112 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_export.hpp"
 #include "adi/media/media_ops.hpp"
+#include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 namespace adi::ui {
 namespace {
-// A choice the renderer cannot take yet is shown, and says why under the page.
-void fill(juce::ComboBox &box, const std::vector<juce::String> &items, const juce::String &current) {
+void fill(juce::ComboBox &box, const std::vector<juce::String> &items, int current) {
     box.clear(juce::dontSendNotification);
     for (std::size_t i = 0; i < items.size(); ++i)
         box.addItem(items[i], static_cast<int>(i) + 1);
-    const auto at = std::find(items.begin(), items.end(), current);
-    box.setSelectedId(at == items.end() ? 1 : static_cast<int>(at - items.begin()) + 1, juce::dontSendNotification);
+    box.setSelectedId(current + 1, juce::dontSendNotification);
+}
+juce::String utf8(const std::string &text) { return juce::String::fromUTF8(text.c_str()); }
+juce::String fileName(const std::filesystem::path &path) { return utf8(media::pathUtf8(path.filename())); }
+// "0:32", "3:12", "1:02:05".
+juce::String duration(double seconds) {
+    const auto total = static_cast<long long>(std::llround(std::max(0.0, seconds)));
+    const auto h = total / 3600, m = total / 60 % 60, s = total % 60;
+    char text[32];
+    if (h > 0)
+        std::snprintf(text, sizeof text, "%lld:%02lld:%02lld", h, m, s);
+    else
+        std::snprintf(text, sizeof text, "%lld:%02lld", m, s);
+    return text;
+}
+// "9.2 MB", "86 MB", "1.9 GB" (decimal units).
+juce::String size(double bytes) {
+    const double mb = bytes / 1e6;
+    if (mb >= 1000)
+        return juce::String(mb / 1000, 1) + " GB";
+    if (mb >= 10)
+        return juce::String(static_cast<long long>(std::llround(mb))) + " MB";
+    return juce::String(mb, 1) + " MB";
+}
+juce::String rate(double hz) {
+    const double khz = hz / 1000;
+    return (std::abs(khz - std::round(khz)) < 1e-6 ? juce::String(static_cast<int>(std::round(khz)))
+                                                    : juce::String(khz, 1)) +
+           " kHz";
+}
+juce::String depth(int bits) { return bits == 32 ? juce::String("32 bit float") : juce::String(bits) + " bit"; }
+juce::String plural(std::int64_t n, const char *one) { return juce::String(n) + " " + one + (n == 1 ? "" : "s"); }
+// A length in the song as words: "16 bars", "1 bar 2 beats".
+juce::String bars(const BarPosition &span) {
+    juce::String text;
+    if (span.bar > 0 || (span.beat == 0 && span.sixteenth == 0))
+        text = plural(span.bar, "bar");
+    if (span.beat > 0)
+        text << (text.isEmpty() ? "" : " ") << plural(span.beat, "beat");
+    if (span.sixteenth > 0)
+        text << (text.isEmpty() ? "" : " ") << plural(span.sixteenth, "sixteenth");
+    return text;
+}
+const char *suffixOf(int type) {
+    static constexpr const char *suffixes[] = {".wav", ".aiff", ".flac", ".mp3"};
+    return type >= 0 && type < 4 ? suffixes[type] : ".wav";
+}
+// The caution box's colours (the sheet's amber over the panel), from the theme so a light one keeps them apart.
+juce::Colour cautionFill() { return look::panel.interpolatedWith(look::accent, 0.08f).darker(0.15f); }
+juce::Colour cautionEdge() { return look::panel.interpolatedWith(look::accent, 0.3f); }
+juce::Colour cautionHead() { return look::accent.interpolatedWith(look::text, 0.5f); }
+// A row's label: between the theme's text and its dim text, as the sheet's #bdbdbd.
+juce::Colour labelColour() { return look::text.interpolatedWith(look::textDim, 0.35f); }
+juce::Font headFont() {
+    auto font = look::font(look::fontCaption, true);
+    font.setExtraKerningFactor(0.08f);
+    return font;
 }
 } // namespace
 ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, bool cancelled) {
-    const auto succeeded = static_cast<std::size_t>(std::count_if(entries.begin(), entries.end(), [](const auto &entry) {
-        return entry.result.state == render::JobState::Completed && !entry.result.output.empty();
-    }));
+    std::size_t succeeded = 0;
+    std::uintmax_t bytes = 0;
+    for (const auto &entry : entries)
+        if (entry.result.state == render::JobState::Completed && !entry.result.output.empty()) {
+            ++succeeded;
+            std::error_code error;
+            const auto size = std::filesystem::file_size(entry.result.output, error);
+            if (!error)
+                bytes += size;
+        }
     if (!entries.empty() && succeeded == entries.size()) {
-        const auto &output = entries.front().result.output;
-        auto message = "Exported " + media::pathUtf8(output.filename());
+        const auto &first = entries.front();
+        ExportCompletion done;
+        done.output = first.result.output;
+        done.message = "Exported " + media::pathUtf8(done.output.filename());
         if (succeeded > 1)
-            message += " and " + std::to_string(succeeded - 1) + " more";
-        return {message + ".", output};
+            done.message += " and " + std::to_string(succeeded - 1) + " more";
+        done.message += ".";
+        done.files = succeeded;
+        done.bytes = bytes;
+        done.sampleRate = first.job.session.sampleRate;
+        if (done.sampleRate > 0)
+            done.seconds = static_cast<double>(first.result.framesWritten) / done.sampleRate;
+        done.bitDepth = first.job.encoding.format == audio::WavFormat::Pcm16   ? 16
+                        : first.job.encoding.format == audio::WavFormat::Float32 ? 32
+                                                                                 : 24;
+        // The level as written: measured after a target, or the source's moved by the gain applied.
+        if (const auto &report = first.result.normalization) {
+            const auto moved = [&](const std::optional<double> &out, const std::optional<double> &in) {
+                return out ? out : in ? std::optional<double>(*in + report->appliedGainDb) : std::nullopt;
+            };
+            done.peakDb = moved(report->outputTruePeakDb, report->sourceTruePeakDb);
+            done.lufs = moved(report->outputLufs, report->sourceLufs);
+        }
+        return done;
     }
     const auto failed = std::find_if(entries.begin(), entries.end(), [](const auto &entry) {
         return entry.result.state == render::JobState::Failed;
@@ -32,11 +115,76 @@ ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, boo
                              : "The export failed: " + (failed == entries.end() ? std::string("no output") : failed->result.error);
     if (succeeded > 0)
         message += " " + std::to_string(succeeded) + " tracks were exported.";
-    return {std::move(message), {}};
+    ExportCompletion ended;
+    ended.message = std::move(message);
+    return ended;
 }
-ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
-                       std::vector<textproj::Meter> meters)
-    : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)) {
+// --- OneOfChoice -------------------------------------------------------------------------------------------
+OneOfChoice::OneOfChoice(juce::StringArray labels)
+    : labels_(std::move(labels)), enabled_(static_cast<std::size_t>(labels_.size()), true) {
+    setWantsKeyboardFocus(true);
+}
+void OneOfChoice::setChoice(int index, juce::NotificationType notification) {
+    if (index < -1 || index >= labels_.size() || index == choice_)
+        return;
+    choice_ = index;
+    repaint();
+    if (notification != juce::dontSendNotification && onChange)
+        onChange();
+}
+void OneOfChoice::setItemEnabled(int index, bool enabled) {
+    if (index >= 0 && index < labels_.size() && enabled_[static_cast<std::size_t>(index)] != enabled) {
+        enabled_[static_cast<std::size_t>(index)] = enabled;
+        repaint();
+    }
+}
+bool OneOfChoice::isItemEnabled(int index) const {
+    return index >= 0 && index < labels_.size() && enabled_[static_cast<std::size_t>(index)];
+}
+void OneOfChoice::paint(juce::Graphics &g) {
+    // The sheet's one-of: equal cells in a group, the chosen one lit; a choice that cannot be made is faint.
+    const auto r = getLocalBounds().toFloat();
+    controls::group(g, r);
+    g.setFont(look::font(look::fontCaption, true));
+    for (int i = 0; i < labels_.size(); ++i) {
+        const auto cell = controls::oneOfCell(r, labels_.size(), i);
+        const bool lit = i == choice_;
+        if (lit) {
+            g.setColour(isEnabled() ? look::accent : look::accent.withMultipliedAlpha(0.5f));
+            g.fillRoundedRectangle(cell.reduced(2.f), std::min(look::radiusBox, cell.getHeight() / 2 - 2.f));
+        }
+        g.setColour(lit ? look::ink : isEnabled() && isItemEnabled(i) ? look::textDim : look::textFaint);
+        g.drawText(labels_[i], cell, juce::Justification::centred, true);
+    }
+}
+void OneOfChoice::mouseDown(const juce::MouseEvent &e) {
+    if (!isEnabled())
+        return;
+    for (int i = 0; i < labels_.size(); ++i)
+        if (isItemEnabled(i) && controls::oneOfCell(getLocalBounds().toFloat(), labels_.size(), i).contains(e.position))
+            setChoice(i, juce::sendNotificationSync);
+}
+bool OneOfChoice::keyPressed(const juce::KeyPress &key) {
+    const int step = key == juce::KeyPress::leftKey ? -1 : key == juce::KeyPress::rightKey ? 1 : 0;
+    if (step == 0 || !isEnabled())
+        return false;
+    for (int i = choice_ + step; i >= 0 && i < labels_.size(); i += step)
+        if (isItemEnabled(i)) {
+            setChoice(i, juce::sendNotificationSync);
+            break;
+        }
+    return true;
+}
+// --- ExportPage --------------------------------------------------------------------------------------------
+ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, std::vector<textproj::Meter> meters,
+                       ExportSurroundings around)
+    : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)),
+      around_(std::move(around)), destination_(around_.destination) {
+    // The page draws only what it shows: Live's other choices stay as Live starts them.
+    choices_.includeReturnAndMain = choices_.convertToMono = choices_.createAnalysisFile = choices_.video = false;
+    if (!around_.song)
+        around_.song = ExportRange{choices_.startTicks, choices_.lengthTicks};
+    // Source: Main, every track, the selected ones, or one track.
     renderedTrack.addItem("Main", 1);
     renderedTrack.addItem("All Individual Tracks", 2);
     renderedTrack.addItem("Selected Tracks Only", 3);
@@ -51,76 +199,153 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
         if (track.id == 0)
             continue;
         const int item = static_cast<int>(i) + 4;
-        renderedTrack.addItem(juce::String::fromUTF8(track.name.c_str()), item);
+        renderedTrack.addItem(utf8(track.name), item);
         if (choices_.tracks == ExportTracks::One && choices_.track == track.id)
             currentTrack = item;
     }
     renderedTrack.setSelectedId(currentTrack, juce::dontSendNotification);
-    std::vector<juce::String> rates;
-    for (const int r : kExportSampleRates)
-        rates.push_back(juce::String(r));
-    // The project's own rate is always offered, where the list does not hold it (192 kHz, say).
-    if (choices_.sampleRate > 0 &&
-        std::find(kExportSampleRates.begin(), kExportSampleRates.end(), choices_.sampleRate) == kExportSampleRates.end())
-        rates.push_back(juce::String(choices_.sampleRate));
-    fill(sampleRate, rates, juce::String(choices_.sampleRate));
-    fill(fileType, {kExportFileTypes.begin(), kExportFileTypes.end()}, juce::String(choices_.fileType));
-    fill(bitDepth, {"16", "24", "32"}, juce::String(choices_.bitDepth));
-    fill(dither, {kExportDithers.begin(), kExportDithers.end()}, juce::String(choices_.dither));
+    // Range, and its start and length. The fields show sixteenths; the range they were filled from is kept
+    // exact while they are unchanged, so the song's last part is not cut to a sixteenth.
+    for (int which = 0; which < 3; ++which)
+        range.setItemEnabled(which, rangeOf(which).has_value());
     const auto pos = barPosition(choices_.startTicks, meters_);
     start.setText(juce::String(pos.bar) + "." + juce::String(pos.beat) + "." + juce::String(pos.sixteenth), false);
     length.setText(exportLengthText(choices_.startTicks, choices_.lengthTicks, meters_), false);
-    // The fields show sixteenths; the range they were filled from is kept exact while they are unchanged,
-    // so the song's last part is not cut to a sixteenth.
     shownStart_ = start.getText();
     shownLength_ = length.getText();
     exactStart_ = choices_.startTicks;
     exactLength_ = choices_.lengthTicks;
-    includeReturnAndMain.setToggleState(choices_.includeReturnAndMain, juce::dontSendNotification);
+    includeTail.setToggleState(choices_.includeTail, juce::dontSendNotification);
     renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
-    convertToMono.setToggleState(choices_.convertToMono, juce::dontSendNotification);
-    normalize.setToggleState(choices_.normalize, juce::dontSendNotification);
-    createAnalysisFile.setToggleState(choices_.createAnalysisFile, juce::dontSendNotification);
-    encodePcm.setToggleState(choices_.encodePcm, juce::dontSendNotification);
-    encodeMp3.setToggleState(choices_.encodeMp3, juce::dontSendNotification);
-    video.setToggleState(choices_.video, juce::dontSendNotification);
-    // Live's order (manual 5.2.1).
-    rows_ = {{"Rendered Track", &renderedTrack},
-             {"Render Start", &start},
-             {"Render Length", &length},
-             {"Include Return and Main Effects", &includeReturnAndMain},
+    // File: the type (MP3 is one of them), the rate, the depth, the dither, a mono file too.
+    if (choices_.encodeMp3 && !choices_.encodePcm)
+        fileType.setChoice(3);
+    else
+        for (int i = 0; i < 3; ++i)
+            if (choices_.fileType == fileType.labels()[i].toStdString())
+                fileType.setChoice(i);
+    std::vector<int> rates(kExportSampleRates.begin(), kExportSampleRates.end());
+    // The project's own rate is always offered, where the list does not hold it (192 kHz, say).
+    for (const int own : {choices_.sampleRate, around_.projectRate})
+        if (own > 0 && std::find(rates.begin(), rates.end(), own) == rates.end())
+            rates.push_back(own);
+    std::vector<juce::String> rateItems;
+    int currentRate = 0;
+    for (std::size_t i = 0; i < rates.size(); ++i) {
+        rateItems.push_back(juce::String(rates[i]) + " Hz" + (rates[i] == around_.projectRate ? "  (the project's)" : ""));
+        if (rates[i] == choices_.sampleRate)
+            currentRate = static_cast<int>(i);
+    }
+    fill(sampleRate, rateItems, currentRate);
+    for (int i = 0; i < 3; ++i)
+        if (choices_.bitDepth == kExportBitDepths[static_cast<std::size_t>(i)])
+            bitDepth.setChoice(i);
+    int currentDither = 0;
+    for (std::size_t i = 0; i < kExportDithers.size(); ++i)
+        if (choices_.dither == kExportDithers[i])
+            currentDither = static_cast<int>(i);
+    fill(dither, {kExportDithers.begin(), kExportDithers.end()}, currentDither);
+    monoFileToo.setToggleState(choices_.monoFileToo, juce::dontSendNotification);
+    // Level: off as it plays, Live's Normalize, or a loudness target held under a true-peak ceiling.
+    targets_.assign(kExportLoudnessTargets.begin(), kExportLoudnessTargets.end());
+    const bool loud = choices_.normalize && choices_.normalization.mode == render::NormalizeMode::Loudness;
+    if (loud && std::none_of(targets_.begin(), targets_.end(),
+                             [&](double t) { return std::abs(t - choices_.normalization.targetLufs) < 1e-9; }))
+        targets_.push_back(choices_.normalization.targetLufs);
+    std::vector<juce::String> levels{"Off  (as it plays)", "Peak at 0 dB  (Normalize)"};
+    int currentLevel = !choices_.normalize ? 0 : loud ? -1 : 1;
+    for (std::size_t i = 0; i < targets_.size(); ++i) {
+        levels.push_back(juce::String(targets_[i], 1).trimCharactersAtEnd("0").trimCharactersAtEnd(".") + " LUFS");
+        if (loud && std::abs(targets_[i] - choices_.normalization.targetLufs) < 1e-9)
+            currentLevel = static_cast<int>(i) + 2;
+    }
+    fill(loudness, levels, currentLevel);
+    truePeak.setText(juce::String(choices_.normalization.truePeakCeilingDb, 1) + " dBTP", false);
+    // The ceiling shows one decimal; the stored one is kept exact while the field is unchanged.
+    shownPeak_ = truePeak.getText();
+    exactPeak_ = choices_.normalization.truePeakCeilingDb;
+    // The sheet's order, in its four parts.
+    rows_ = {{"Source", &renderedTrack},
+             {"Range", &range},
+             {"Start and length", &start},
+             {"Include the tail of reverbs and delays", &includeTail},
              {"Render as Loop", &renderAsLoop},
-             {"Convert to Mono", &convertToMono},
-             {"Normalize", &normalize},
-             {"Create Analysis File", &createAnalysisFile},
-             {"Sample Rate", &sampleRate},
-             {"Encode PCM", &encodePcm},
-             {"File Type", &fileType},
-             {"Bit Depth", &bitDepth},
-             {"Dither Options", &dither},
-             {"Encode MP3", &encodeMp3},
-             {"Export Video", &video}};
+             {"File type", &fileType},
+             {"Sample rate", &sampleRate},
+             {"Bit depth", &bitDepth},
+             {"Dither", &dither},
+             {"Create a mono file too", &monoFileToo},
+             {"Loudness", &loudness},
+             {"True peak ceiling", &truePeak}};
+    int y = 22;
+    const auto head = [&](const char *title) {
+        heads_.emplace_back(title, y);
+        y += kHeadGap;
+    };
+    const auto rowsOf = [&](std::size_t from, std::size_t to) {
+        for (auto i = from; i < to; ++i) {
+            rows_[i].top = y;
+            y += i + 1 == to ? kSectionGap : kRow;
+        }
+    };
+    head("WHAT");
+    rowsOf(0, 5);
+    head("FILE");
+    rowsOf(5, 10);
+    head("LEVEL");
+    rowsOf(10, 12);
+    head("WHERE");
+    whereTop_ = y;
+    boxTop_ = y + 34;
     const auto changed = [this] {
+        problems_.clear();
         read();
         judge();
         repaint();
     };
-    for (auto *box : {&renderedTrack, &sampleRate, &fileType, &bitDepth, &dither})
+    range.onChange = [this, changed] {
+        fillRange(range.choice());
+        changed();
+    };
+    fileType.onChange = [this, changed] {
+        if (!destination_.empty() && fileType.choice() >= 0)
+            destination_.replace_extension(suffixOf(fileType.choice()));
+        changed();
+    };
+    for (auto *box : {&renderedTrack, &sampleRate, &dither, &loudness})
         box->onChange = changed;
-    for (auto *toggle : {&includeReturnAndMain, &renderAsLoop, &convertToMono, &normalize, &createAnalysisFile, &encodePcm,
-                         &encodeMp3, &video})
+    bitDepth.onChange = changed;
+    for (auto *toggle : {&includeTail, &renderAsLoop, &monoFileToo})
         toggle->onClick = changed;
-    for (auto *field : {&start, &length}) {
-        field->onTextChange = changed;
-        field->setFont(look::font(look::fontField));
+    for (auto *field : {&start, &length})
+        field->onTextChange = [this, changed] {
+            changed();
+            showRangeChoice();
+        };
+    truePeak.onTextChange = changed;
+    for (auto *field : {&start, &length, &truePeak}) {
+        field->setFont(look::font(look::fontLabel));
+        field->applyFontToAllText(look::font(look::fontLabel)); // the text already in it too
+        field->setJustification(juce::Justification::centred);
     }
-    for (auto &[label, control] : rows_) {
-        control->setTitle(label);
-        addAndMakeVisible(*control);
+    start.setTitle("Start");
+    length.setTitle("Length");
+    for (auto &row : rows_) {
+        if (row.control != &start)
+            row.control->setTitle(row.label);
+        addAndMakeVisible(*row.control);
     }
+    addAndMakeVisible(length);
+    choose.setTitle("Choose...");
+    choose.onClick = [this] {
+        if (state_ == State::SetUp && onChoose)
+            onChoose();
+    };
+    exportButton.setToggleState(true, juce::dontSendNotification); // the lit button, as the sheet's
     exportButton.onClick = [this] {
-        if (rendering_)
+        if (state_ != State::SetUp)
             return;
+        problems_.clear(); // the last attempt's problem; this attempt says its own
         read();
         judge();
         if (refusals_.empty() && onExport)
@@ -130,13 +355,64 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
         if (onCancel && !cancelling_)
             onCancel();
     };
-    addAndMakeVisible(exportButton);
+    closeButton.onClick = [this] {
+        if (onCancel)
+            onCancel();
+    };
+    veil.painter = [this](juce::Graphics &g) { paintVeil(g); };
+    for (auto *button : {&choose, &exportButton})
+        addAndMakeVisible(*button);
+    addChildComponent(veil);
     addAndMakeVisible(cancelButton);
+    addChildComponent(closeButton);
     read();
+    showRangeChoice();
     judge();
-    setSize(kWidth, kRow * static_cast<int>(rows_.size()) + 24 + 4 * 36 + 38 + 40);
+    setSize(kWidth, kHeight);
 }
 ExportPage::~ExportPage() = default;
+std::optional<ExportRange> ExportPage::rangeOf(int which) const {
+    const auto &r = which == 0 ? around_.loop : which == 1 ? around_.selection : around_.song;
+    return r && r->length > 0 ? r : std::nullopt;
+}
+void ExportPage::fillRange(int which) {
+    const auto r = rangeOf(which);
+    if (!r)
+        return;
+    const auto pos = barPosition(r->start, meters_);
+    start.setText(juce::String(pos.bar) + "." + juce::String(pos.beat) + "." + juce::String(pos.sixteenth), false);
+    length.setText(exportLengthText(r->start, r->length, meters_), false);
+    shownStart_ = start.getText();
+    shownLength_ = length.getText();
+    exactStart_ = r->start;
+    exactLength_ = r->length;
+}
+void ExportPage::showRangeChoice() {
+    // The range the fields hold, where it is one of the three; none lit once they are typed away from it.
+    int lit = -1;
+    for (int which = 0; which < 3 && lit < 0; ++which)
+        if (const auto r = rangeOf(which); r && r->start == choices_.startTicks && r->length == choices_.lengthTicks)
+            lit = which;
+    range.setChoice(lit);
+}
+void ExportPage::setDefaultDestination(std::filesystem::path file, std::filesystem::path songFolder) {
+    around_.songFolder = std::move(songFolder);
+    if (chosen_)
+        return repaint();
+    destination_ = std::move(file);
+    if (fileType.choice() >= 0 && !destination_.empty())
+        destination_.replace_extension(suffixOf(fileType.choice()));
+    repaint();
+}
+void ExportPage::setDestination(std::filesystem::path path) {
+    chosen_ = true;
+    destination_ = std::move(path);
+    if (fileType.choice() >= 0 && !destination_.empty())
+        destination_.replace_extension(suffixOf(fileType.choice()));
+    problems_.clear();
+    judge();
+    repaint();
+}
 void ExportPage::read() {
     const int source = renderedTrack.getSelectedId();
     const int track = source - 4;
@@ -168,103 +444,342 @@ void ExportPage::read() {
             lengthOk_ = true;
         }
     }
-    choices_.includeReturnAndMain = includeReturnAndMain.getToggleState();
+    choices_.includeTail = includeTail.getToggleState();
     choices_.renderAsLoop = renderAsLoop.getToggleState();
-    choices_.convertToMono = convertToMono.getToggleState();
-    choices_.normalize = normalize.getToggleState();
-    choices_.createAnalysisFile = createAnalysisFile.getToggleState();
+    if (const int type = fileType.choice(); type == 3) {
+        choices_.fileType = "WAV";
+        choices_.encodePcm = false;
+        choices_.encodeMp3 = true;
+    } else if (type >= 0) {
+        choices_.fileType = fileType.labels()[type].toStdString();
+        choices_.encodePcm = true;
+        choices_.encodeMp3 = false;
+    }
     choices_.sampleRate = sampleRate.getText().getIntValue();
-    choices_.encodePcm = encodePcm.getToggleState();
-    choices_.fileType = fileType.getText().toStdString();
-    choices_.bitDepth = bitDepth.getText().getIntValue();
+    if (bitDepth.choice() >= 0)
+        choices_.bitDepth = kExportBitDepths[static_cast<std::size_t>(bitDepth.choice())];
     choices_.dither = dither.getText().toStdString();
-    choices_.encodeMp3 = encodeMp3.getToggleState();
-    choices_.video = video.getToggleState();
+    choices_.monoFileToo = monoFileToo.getToggleState();
+    const int level = loudness.getSelectedId() - 1;
+    choices_.normalize = level > 0;
+    if (level == 1)
+        choices_.normalization.mode = render::NormalizeMode::Peak;
+    else if (level >= 2 && static_cast<std::size_t>(level - 2) < targets_.size()) {
+        choices_.normalization.mode = render::NormalizeMode::Loudness;
+        choices_.normalization.targetLufs = targets_[static_cast<std::size_t>(level - 2)];
+    }
+    // The ceiling as typed, with or without its unit; the renderer takes -12 to 0 dBTP.
+    const auto typed = truePeak.getText().trim();
+    const double ceiling = typed.getDoubleValue();
+    peakOk_ = typed.containsAnyOf("0123456789") && ceiling >= -12 && ceiling <= 0;
+    if (truePeak.getText() == shownPeak_) {
+        peakOk_ = true;
+        choices_.normalization.truePeakCeilingDb = exactPeak_;
+    } else if (peakOk_)
+        choices_.normalization.truePeakCeilingDb = ceiling;
 }
 void ExportPage::judge() {
-    includeReturnAndMain.setEnabled(!rendering_ && (choices_.tracks != ExportTracks::One || choices_.track != 0));
-    refusals_ = exportRefusals(choices_);
-    if (!startOk_)
-        refusals_.insert(refusals_.begin(), "Render Start is not a position in the song (bar.beat.sixteenth).");
-    if (!lengthOk_)
-        refusals_.insert(refusals_.begin(), "Render Length is not a length (bars.beats.sixteenths).");
-    exportButton.setEnabled(refusals_.empty() && !rendering_);
-}
-void ExportPage::setRendering(bool rendering) {
-    if (rendering_ == rendering)
-        return;
-    rendering_ = rendering;
+    const bool setUp = state_ == State::SetUp;
+    const bool loud = choices_.normalize && choices_.normalization.mode == render::NormalizeMode::Loudness;
     for (const auto &row : rows_)
-        row.second->setEnabled(!rendering);
-    if (!rendering) {
-        cancelling_ = false;
-        cancelButton.setEnabled(true);
+        row.control->setEnabled(setUp);
+    length.setEnabled(setUp);
+    choose.setEnabled(setUp);
+    // Live greys the dither at 32-bit float; the ceiling counts only under a loudness target.
+    dither.setEnabled(setUp && choices_.bitDepth != 32);
+    truePeak.setEnabled(setUp && loud);
+    // A control that cannot be used while the page is set up is dimmed (the veil covers them all otherwise).
+    for (const auto &row : rows_)
+        row.control->setAlpha(!setUp || row.control->isEnabled() ? 1.f : 0.45f);
+    refusals_ = exportRefusals(choices_);
+    if (loud && !peakOk_)
+        refusals_.insert(refusals_.begin(), "The true peak ceiling is a level from -12 to 0 dBTP.");
+    if (!startOk_)
+        refusals_.insert(refusals_.begin(), "The start is not a position in the song (bar.beat.sixteenth).");
+    if (!lengthOk_)
+        refusals_.insert(refusals_.begin(), "The length is not a length (bars.beats.sixteenths).");
+    notes_.clear();
+    if (around_.beforeItStarts)
+        for (auto &notice : around_.beforeItStarts(choices_))
+            (notice.blocks ? refusals_ : notes_).push_back(std::move(notice.text));
+    notes_.insert(notes_.end(), problems_.begin(), problems_.end());
+    exportButton.setEnabled(refusals_.empty() && setUp);
+}
+double ExportPage::seconds(std::int64_t from, std::int64_t span) const {
+    return around_.secondsAt ? around_.secondsAt(from + span) - around_.secondsAt(from) : 0;
+}
+juce::String ExportPage::summaryText() const {
+    // "Length 16 bars · 0:32 · about 9 MB": the time and the size where the page knows the tempo.
+    auto text = "Length " + bars(barSpan(choices_.startTicks, choices_.lengthTicks, meters_));
+    const double s = seconds(choices_.startTicks, choices_.lengthTicks);
+    if (!around_.secondsAt || s <= 0)
+        return text;
+    text << juce::String::fromUTF8("  \xc2\xb7  ") << duration(s);
+    const double frames = s * choices_.sampleRate;
+    const int width = choices_.bitDepth == 16 ? 2 : choices_.bitDepth == 32 ? 4 : 3;
+    const auto files = choices_.tracks == ExportTracks::One ? std::size_t{1} : choices_.stemTracks.size();
+    // MP3 at 320 kbps; FLAC at about 60 % of its PCM (READING: a typical mix's ratio).
+    double each = choices_.encodeMp3 && !choices_.encodePcm ? s * 320000 / 8 : frames * 2 * width;
+    if (choices_.fileType == "FLAC" && choices_.encodePcm)
+        each *= 0.6;
+    if (choices_.monoFileToo)
+        each += frames * width;
+    text << juce::String::fromUTF8("  \xc2\xb7  about ") << size(each * static_cast<double>(files));
+    return text;
+}
+juce::String ExportPage::whereText() const {
+    // The file from the song's folder ("Norway / Exports / Norway.wav"), else its whole path.
+    if (destination_.empty())
+        return {};
+    auto from = around_.songFolder.parent_path();
+    juce::StringArray parts;
+    const auto relative = from.empty() ? std::filesystem::path{} : destination_.lexically_relative(from);
+    const auto &shown = relative.empty() || *relative.begin() == ".." ? destination_ : relative;
+    for (const auto &part : shown)
+        if (!part.empty() && part != shown.root_name() && part != shown.root_directory())
+            parts.add(utf8(media::pathUtf8(part)));
+    return parts.joinIntoString(" / ");
+}
+void ExportPage::setState(State state) {
+    state_ = state;
+    const bool setUp = state == State::SetUp;
+    veil.setVisible(!setUp);
+    closeButton.setVisible(state == State::Done);
+    cancelButton.setVisible(state != State::Done);
+    cancelButton.setEnabled(!cancelling_);
+    if (!setUp) {
+        veil.toFront(false);
+        cancelButton.toFront(false);
+        closeButton.toFront(false);
     }
     judge();
-}
-void ExportPage::showPreparing(std::string message) {
-    if (cancelling_ || (rendering_ && status_ == message))
-        return;
-    setRendering(true);
-    status_ = std::move(message);
+    resized();
     repaint();
 }
+void ExportPage::showPreparing(std::string message) {
+    if (cancelling_ || (state_ == State::Running && progressLeft_ == utf8(message)))
+        return;
+    if (state_ != State::Running) {
+        warnings_.clear();
+        progress_ = startedAt_ = -1;
+        headline_ = "Exporting " + (choices_.tracks == ExportTracks::One || choices_.stemTracks.size() == 1
+                                        ? fileName(destination_)
+                                        : plural(static_cast<std::int64_t>(choices_.stemTracks.size()), "file"));
+        setState(State::Running);
+    }
+    progressLeft_ = utf8(message);
+    progressRight_.clear();
+    veil.repaint();
+}
 void ExportPage::showProgress(double fraction) {
-    showPreparing("Exporting: " + std::to_string(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100)) + " %");
+    if (cancelling_)
+        return;
+    if (state_ != State::Running)
+        showPreparing({});
+    fraction = std::clamp(fraction, 0.0, 1.0);
+    progress_ = fraction;
+    const double now = around_.clock ? around_.clock() : juce::Time::getMillisecondCounterHiRes() / 1000.0;
+    if (startedAt_ < 0)
+        startedAt_ = now;
+    // "Bar 15 of 24": the bar of the song being rendered, of the range's last; a batch says which file too.
+    const auto files = choices_.tracks == ExportTracks::One ? std::size_t{1} : std::max<std::size_t>(1, choices_.stemTracks.size());
+    const double scaled = fraction * static_cast<double>(files);
+    const auto file = std::min(files - 1, static_cast<std::size_t>(scaled));
+    const double local = std::clamp(scaled - static_cast<double>(file), 0.0, 1.0);
+    progressLeft_.clear();
+    if (choices_.lengthTicks > 0) {
+        const auto last = choices_.startTicks + choices_.lengthTicks - 1;
+        const auto at = std::min(last, choices_.startTicks + static_cast<std::int64_t>(local * static_cast<double>(choices_.lengthTicks)));
+        progressLeft_ = "Bar " + juce::String(barPosition(at, meters_).bar) + " of " + juce::String(barPosition(last, meters_).bar);
+    }
+    if (files > 1)
+        progressLeft_ = "File " + juce::String(static_cast<int>(file) + 1) + " of " + juce::String(static_cast<int>(files)) + juce::String::fromUTF8("  \xc2\xb7  ") + progressLeft_;
+    progressRight_ = juce::String(static_cast<int>(fraction * 100)) + " %";
+    // The time left once there is enough to go by.
+    const double elapsed = now - startedAt_;
+    if (fraction >= 0.02 && fraction < 1 && elapsed >= 0.5) {
+        const double left = elapsed * (1 - fraction) / fraction;
+        progressRight_ << juce::String::fromUTF8("  \xc2\xb7  about ")
+                       << (left < 60 ? juce::String(static_cast<int>(std::ceil(left))) + " s"
+                                     : juce::String(static_cast<int>(std::lround(left / 60))) + " min")
+                       << " left";
+    }
+    veil.repaint();
 }
 void ExportPage::showWarning(const std::string &message) {
-    if (std::find(warnings_.begin(), warnings_.end(), message) == warnings_.end()) {
+    if (!message.empty() && std::find(warnings_.begin(), warnings_.end(), message) == warnings_.end()) {
         warnings_.push_back(message);
-        repaint();
+        veil.repaint();
     }
 }
 void ExportPage::showCancelling() {
     cancelling_ = true;
+    if (state_ != State::Running)
+        showPreparing({});
     cancelButton.setEnabled(false);
-    status_ = "Cancelling export…";
-    repaint();
+    progressLeft_ = juce::String::fromUTF8("Cancelling the export\xe2\x80\xa6");
+    progressRight_.clear();
+    veil.repaint();
+}
+void ExportPage::showWritten(const ExportCompletion &done) {
+    cancelling_ = false;
+    written_ = true;
+    headline_ = fileName(done.output) + (done.files > 1 ? " and " + juce::String(static_cast<int>(done.files) - 1) + " more are written" : " is written");
+    const auto dot = juce::String::fromUTF8("  \xc2\xb7  ");
+    detail_ = duration(done.seconds) + dot + rate(done.sampleRate) + dot + depth(done.bitDepth) + dot +
+              size(static_cast<double>(done.bytes));
+    measure_.clear();
+    if (done.peakDb)
+        measure_ << "Peak " << juce::String(*done.peakDb, 1) << " dBTP";
+    if (done.lufs)
+        measure_ << (measure_.isEmpty() ? "" : dot) << juce::String(*done.lufs, 1) << " LUFS integrated";
+    if (!done.warning.empty())
+        showWarning(done.warning);
+    setState(State::Done);
 }
 void ExportPage::showDone(const std::string &message) {
-    setRendering(false);
-    status_ = message;
-    warnings_.clear();
-    repaint();
+    cancelling_ = false;
+    written_ = false;
+    headline_ = "Nothing was written";
+    detail_ = utf8(message);
+    measure_.clear();
+    setState(State::Done);
+}
+void ExportPage::showProblem(const std::string &message) {
+    // Before anything ran: Set up stays, and the problem is listed until a choice changes or Export is pressed
+    // again. It does not keep Export back: what it named may have gone by then (an import that finished).
+    cancelling_ = false;
+    if (std::find(problems_.begin(), problems_.end(), message) == problems_.end())
+        problems_.push_back(message);
+    setState(State::SetUp);
 }
 void ExportPage::resized() {
-    int y = 12;
-    for (auto &[label, control] : rows_) {
-        control->setBounds(kLabel + 16, y + 2, getWidth() - kLabel - 32, kRow - 4);
-        y += kRow;
+    const int x = kWidth - kPad - kControlWidth;
+    for (const auto &row : rows_) {
+        const int w = row.control == &start || row.control == &truePeak ? kBoxWidth : kControlWidth;
+        row.control->setBounds(x, row.top, w, kControlHeight);
     }
-    cancelButton.setBounds(getWidth() - 16 - 90, getHeight() - 34, 90, 24);
-    exportButton.setBounds(cancelButton.getX() - 8 - 90, getHeight() - 34, 90, 24);
+    length.setBounds(x + kBoxWidth + 10, rows_[2].top, kBoxWidth, kControlHeight);
+    choose.setBounds(getWidth() - kPad - 82, whereTop_, 82, 22);
+    exportButton.setBounds(getWidth() - kPad - 100, getHeight() - 48, 100, kButtonHeight);
+    veil.setBounds(getLocalBounds());
+    const int cy = getHeight() / 2;
+    if (state_ == State::SetUp)
+        cancelButton.setBounds(exportButton.getX() - 8 - 92, getHeight() - 48, 92, kButtonHeight);
+    else
+        cancelButton.setBounds(getWidth() / 2 - 50, cy + 124, 100, kButtonHeight);
+    closeButton.setBounds(getWidth() / 2 - 80, cy + 84, 160, kButtonHeight);
 }
 void ExportPage::paint(juce::Graphics &g) {
     g.fillAll(look::panel);
+    const int pw = getWidth() - 2 * kPad;
+    g.setFont(headFont());
+    g.setColour(look::textFaint);
+    for (const auto &[title, top] : heads_)
+        g.drawText(title, kPad, top - 9, pw, 12, juce::Justification::bottomLeft, false);
+    g.setFont(look::font(look::fontBody));
+    g.setColour(labelColour());
+    for (const auto &row : rows_)
+        g.drawText(row.label, kPad, row.top, pw - kControlWidth - 8, kControlHeight, juce::Justification::centredLeft, true);
+    // The ceiling's note, beside its box.
+    g.setFont(look::font(look::fontSmall));
+    g.setColour(look::textFaint);
+    g.drawText("used with a loudness target", kWidth - kPad - kControlWidth + kBoxWidth + 12, rows_[11].top,
+               kControlWidth - kBoxWidth - 12, kControlHeight, juce::Justification::centredLeft, true);
+    // Where: the file in a well, and Choose... beside it.
+    const juce::Rectangle<float> well(static_cast<float>(kPad), static_cast<float>(whereTop_), static_cast<float>(pw - 90), 22.f);
+    g.setColour(look::boxFill);
+    g.fillRoundedRectangle(well, look::radiusBox);
+    g.setColour(look::boxEdge);
+    g.drawRoundedRectangle(well.reduced(0.5f), look::radiusBox, 1.f);
     g.setColour(look::text);
-    g.setFont(look::font(look::fontField));
-    int y = 12;
-    for (auto &[label, control] : rows_) {
-        g.drawText(label, 16, y, kLabel, kRow, juce::Justification::centredLeft, true);
-        y += kRow;
+    g.setFont(look::font(look::fontLabel));
+    g.drawFittedText(whereText(), well.reduced(8, 0).toNearestInt(), juce::Justification::centredLeft, 1, 0.9f);
+    // Before it starts: what stands in the way of Export, each by name.
+    int y = boxTop_;
+    std::vector<const std::string *> lines;
+    for (const auto *list : {&refusals_, &notes_})
+        for (const auto &line : *list)
+            lines.push_back(&line);
+    if (!lines.empty()) {
+        const int shown = static_cast<int>(std::min<std::size_t>(lines.size(), 4));
+        juce::Rectangle<float> box(static_cast<float>(kPad), static_cast<float>(y), static_cast<float>(pw),
+                                   static_cast<float>(38 + 18 * shown));
+        g.setColour(cautionFill());
+        g.fillRoundedRectangle(box, look::radiusPanel);
+        g.setColour(cautionEdge());
+        g.drawRoundedRectangle(box.reduced(0.5f), look::radiusPanel, 1.f);
+        g.setColour(cautionHead());
+        g.setFont(look::font(look::fontBody, true));
+        g.drawText("Before it starts", kPad + 12, y + 8, pw - 24, 16, juce::Justification::centredLeft, false);
+        g.setColour(look::text);
+        g.setFont(look::font(look::fontLabel));
+        for (int i = 0; i < shown; ++i) {
+            auto line = juce::String::fromUTF8("\xe2\x80\xa2 ") + utf8(*lines[static_cast<std::size_t>(i)]);
+            if (i == 3 && lines.size() > 4)
+                line << " (and " << juce::String(static_cast<int>(lines.size()) - 4) << " more)";
+            g.drawFittedText(line, kPad + 12, y + 28 + 18 * i, pw - 24, 16, juce::Justification::centredLeft, 1, 0.85f);
+        }
+        y += static_cast<int>(box.getHeight()) + 12;
     }
-    // Why Export is not offered, then the render's progress or how it ended.
     g.setColour(look::textDim);
-    for (std::size_t i = 0; i < refusals_.size() && i < 4; ++i) {
-        g.drawFittedText(juce::String::fromUTF8(refusals_[i].c_str()), 16, y + 4, getWidth() - 32, 36,
-                         juce::Justification::centredLeft, 2);
-        y += 36;
+    g.setFont(look::font(look::fontLabel));
+    g.drawText(summaryText(), kPad, y, pw, 16, juce::Justification::centredLeft, true);
+    g.setColour(look::textFaint);
+    g.drawText("Playback stops while ADI exports.", kPad, getHeight() - 40, pw - 220, 16,
+               juce::Justification::centredLeft, true);
+}
+void ExportPage::paintVeil(juce::Graphics &g) {
+    // The page dimmed under the running or done state, centred as the sheet's.
+    g.fillAll(look::frame.withAlpha(0.95f));
+    const int w = getWidth(), cy = getHeight() / 2;
+    const auto centred = [&](const juce::String &text, int baseline, float size, juce::Colour colour, bool bold = false) {
+        g.setColour(colour);
+        g.setFont(look::font(size, bold));
+        g.drawFittedText(text, 24, baseline - static_cast<int>(size) - 2, w - 48, static_cast<int>(size) + 6,
+                         juce::Justification::centredBottom, 2, 0.9f);
+    };
+    int warningsAt = cy + 200;
+    if (state_ == State::Running) {
+        centred(headline_, cy, look::fontTitle, look::text, true);
+        const juce::Rectangle<float> track(60.f, static_cast<float>(cy + 26), static_cast<float>(w - 120), 10.f);
+        g.setColour(look::display);
+        g.fillRoundedRectangle(track, 5.f);
+        if (progress_ > 0) {
+            g.setColour(look::accent);
+            g.fillRoundedRectangle(track.withWidth(std::max(10.f, track.getWidth() * static_cast<float>(progress_))), 5.f);
+        }
+        g.setColour(look::textDim);
+        g.setFont(look::font(look::fontBody));
+        g.drawText(progressLeft_, 60, cy + 46, (w - 120) * 2 / 3, 16, juce::Justification::centredLeft, true);
+        g.drawText(progressRight_, w / 2, cy + 46, w / 2 - 60, 16, juce::Justification::centredRight, true);
+        centred("Playback is stopped and the song cannot be edited until this ends.", cy + 100, look::fontBody, labelColour());
+        centred("Cancel leaves no part of a file, and puts back a file it was replacing.", cy + 176, look::fontCaption,
+                look::textFaint);
+    } else {
+        if (written_) {
+            const juce::Point<float> c(static_cast<float>(w) / 2, static_cast<float>(cy - 34));
+            g.setColour(look::play);
+            g.drawEllipse(c.x - 18, c.y - 18, 36, 36, 2.4f);
+            juce::Path tick;
+            tick.startNewSubPath(c.x - 8, c.y);
+            tick.lineTo(c.x - 2, c.y + 6);
+            tick.lineTo(c.x + 9, c.y - 6);
+            g.strokePath(tick, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        centred(headline_, cy + 10, look::fontTitle, look::text, true);
+        centred(detail_, cy + 34, look::fontBody, look::textDim);
+        if (measure_.isNotEmpty())
+            centred(measure_, cy + 56, look::fontBody, look::textDim);
+        if (written_)
+            centred("The Status Bar keeps this line, with Show in folder.", cy + 140, look::fontCaption, look::textFaint);
+        warningsAt = cy + 164;
     }
-    if (!status_.empty() || !warnings_.empty()) {
-        auto summary = juce::String::fromUTF8(status_.c_str());
-        for (const auto &warning : warnings_)
-            summary << "\n" << juce::String::fromUTF8(warning.c_str());
-        g.drawFittedText(summary, 16, getHeight() - 34 - 38, getWidth() - 32, 36,
-                         juce::Justification::centredLeft, 2);
-    }
+    for (std::size_t i = 0; i < warnings_.size() && i < 3; ++i)
+        centred(utf8(warnings_[i]), warningsAt + 18 * static_cast<int>(i), look::fontCaption, cautionHead());
 }
 AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Component *owner, bool native)
-    : DialogWindow("Export Audio/Video", look::panel, false, native) {
+    : DialogWindow("Export Audio", look::panel, false, native) {
     if (native) {
         setUsingNativeTitleBar(true);
         setAssociatedComponent(owner);
