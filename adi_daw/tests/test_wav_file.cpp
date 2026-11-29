@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/wav_file.hpp"
+#include "adi/audio/io_audit.hpp"
+#include "adi/media/blake3.hpp"
 #include "temp_directory.hpp"
 #include <array>
 #include <bit>
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 using namespace adi::audio;
 namespace {
 // std::getenv, with MSVC's C4996 silenced at ONE site -- the same helper as
@@ -166,6 +169,52 @@ void dither(const std::filesystem::path& p) {
   check(bounded && std::abs(sum/frames-0.25)<0.01,"rectangular half-LSB dither removes quarter-LSB DC rounding bias");
  }
 }
+void openedRevision(const std::filesystem::path& path) {
+ namespace fs = std::filesystem;
+ namespace media = adi::media;
+ constexpr std::array<float,4> original{.25f,-.375f,.5f,-.625f};
+ const auto write = [](const fs::path& destination, const std::array<float,4>& pcm) {
+  WavWriter writer(destination,48000,2,WavFormat::Float32);
+  writer.write(pcm.data(),2);
+  writer.close();
+ };
+ write(path,original);
+ std::optional<media::FileRevision> parsed;
+ WavReader reader(path,parsed);
+ std::error_code error;
+ check(parsed && parsed==media::readFileRevision(path,error) && !error,
+       "the parsed WAV revision agrees with the same stable regular pathname");
+ if (!parsed) return;
+ const auto digest = media::blake3File(path);
+ check(digest && media::blake3File(path,*parsed,{}).hex==digest.hex,
+       "the bound hash of the same WAV revision keeps the existing digest");
+ std::array<float,4> pcm{};
+ check(reader.read(pcm.data(),1)==1 && reader.revision(error)==parsed &&
+       reader.read(pcm.data()+2,1)==1 && pcm==original,
+       "inspecting the opened revision leaves the signed PCM cursor unchanged");
+ {
+  CallbackScope callback;
+  check(!reader.revision(error) && error==std::errc::operation_not_permitted,
+        "an opened WAV revision refuses the audio callback");
+ }
+#if !defined(_WIN32)
+ // POSIX can rename an open source while this reader keeps its descriptor.
+ const auto retained = path.parent_path()/"retained.wav";
+ fs::rename(path,retained);
+ constexpr std::array<float,4> replacement{-.75f,.5f,-.25f,.125f};
+ write(path,replacement);
+ WavReader current(path);
+ reader.seek(0);
+ std::array<float,4> currentPcm{};
+ const auto retainedRevision=reader.revision(error);
+ check(retainedRevision && retainedRevision->identity==parsed->identity &&
+       current.revision(error)!=retainedRevision && reader.read(pcm.data(),2)==2 && pcm==original &&
+       current.read(currentPcm.data(),2)==2 && currentPcm==replacement,
+       "the held WAV and the replacement pathname still read their own signed PCM");
+ check(media::blake3File(path,*parsed,{}).error==media::HashError::read,
+       "the bound hash of a reopened path rejects a different regular file");
+#endif
+}
 void big(const std::filesystem::path& p) {
  if(!envVar("ADI_WAV_BIG") || std::strcmp(envVar("ADI_WAV_BIG"),"1")!=0){std::puts("SKIP real >4GiB test (set ADI_WAV_BIG=1)");return;}
  constexpr std::uint32_t block=262144; constexpr std::uint64_t frames=(std::uint64_t{1}<<30)+block;
@@ -175,7 +224,7 @@ void big(const std::filesystem::path& p) {
 }
 }
 int main() {
- try {adi::test::TempDirectory tmp("wav_file","suite");auto p=tmp.path()/"test.wav";roundTrips(p);auto b=promotion(p);corrupt(p,b);shortSizes(p,b);metadata(p);doubleQuantization(p);dither(p);big(p);}
+ try {adi::test::TempDirectory tmp("wav_file","suite");auto p=tmp.path()/"test.wav";roundTrips(p);auto b=promotion(p);corrupt(p,b);shortSizes(p,b);metadata(p);doubleQuantization(p);dither(p);openedRevision(p);big(p);}
  catch(const std::exception& e){check(false,e.what());}
  std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;
 }

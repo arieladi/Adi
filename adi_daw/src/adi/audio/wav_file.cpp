@@ -5,10 +5,14 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#endif
 
 namespace adi::audio {
 namespace {
@@ -23,13 +27,41 @@ std::streamoff offset(std::uint64_t n) {
 void put(std::ostream& f, std::uint64_t v, unsigned n) {
     for(unsigned i=0;i<n;++i) { f.put(static_cast<char>(v & 255U)); v >>= 8; }
 }
-std::uint64_t get(std::istream& f, unsigned n) {
+void readExact(std::FILE* file,void* out,std::size_t size) {
+    if (std::fread(out,1,size,file)!=size) throw std::ios_base::failure("short WAV read");
+}
+void seekFile(std::FILE* file,std::uint64_t at,int origin=SEEK_SET) {
+#if defined(_WIN32)
+    using Offset=std::int64_t;
+#else
+    using Offset=off_t;
+#endif
+    require(at<=static_cast<std::uint64_t>(std::numeric_limits<Offset>::max()));
+#if defined(_WIN32)
+    const auto result=::_fseeki64(file,static_cast<Offset>(at),origin);
+#else
+    const auto result=::fseeko(file,static_cast<Offset>(at),origin);
+#endif
+    if (result!=0) throw std::ios_base::failure("seek WAV");
+}
+std::uint64_t tellFile(std::FILE* file) {
+#if defined(_WIN32)
+    const auto at=::_ftelli64(file);
+#else
+    const auto at=::ftello(file);
+#endif
+    if (at<0) throw std::ios_base::failure("locate WAV");
+    return static_cast<std::uint64_t>(at);
+}
+std::uint64_t get(std::FILE* file, unsigned n) {
+    std::array<unsigned char,8> bytes{};
+    readExact(file,bytes.data(),n);
     std::uint64_t v=0;
-    for(unsigned i=0;i<n;++i) v |= static_cast<std::uint64_t>(static_cast<unsigned char>(f.get())) << (i*8);
+    for(unsigned i=0;i<n;++i) v |= static_cast<std::uint64_t>(bytes[i]) << (i*8);
     return v;
 }
 void tag(std::ostream& f, const char* s) { f.write(s,4); }
-std::string tag(std::istream& f) { std::array<char,4> b{}; f.read(b.data(),4); return {b.data(),4}; }
+std::string tag(std::FILE* file) { std::array<char,4> b{}; readExact(file,b.data(),4); return {b.data(),4}; }
 void zeros(std::ostream& f, unsigned n) { for(unsigned i=0;i<n;++i) f.put(0); }
 void textField(std::ostream& f, const std::string& s, unsigned n) {
     const auto count=std::min<std::size_t>(s.size(),n);
@@ -149,31 +181,39 @@ template<class Sample> void WavWriter::writeSamples(const Sample* input, std::ui
 }
 void WavWriter::close() { if(file_.is_open()) { header(); file_.close(); } }
 
-WavReader::WavReader(const std::filesystem::path& path) {
+WavReader::WavReader(const std::filesystem::path& path) : WavReader(path,nullptr) {}
+WavReader::WavReader(const std::filesystem::path& path,std::optional<media::FileRevision>& parsedRevision)
+    : WavReader(path,&parsedRevision) {}
+WavReader::WavReader(const std::filesystem::path& path,std::optional<media::FileRevision>* parsedRevision) {
     fileIoPoint();
-    file_.exceptions(std::ios::failbit|std::ios::badbit); file_.open(path,std::ios::binary);
-    file_.seekg(0,std::ios::end); const auto physical=static_cast<std::uint64_t>(file_.tellg());
-    require(physical>=12); file_.seekg(0);
-    const auto kind=tag(file_); const bool large=kind=="RF64"||kind=="BW64";
-    require(large||kind=="RIFF"); const auto shortSize=get(file_,4); require(tag(file_)=="WAVE");
+    if (parsedRevision) parsedRevision->reset();
+    file_ = media::openReadStream(path);
+    if (!file_) throw std::ios_base::failure("open WAV");
+    std::error_code error;
+    const auto before=parsedRevision ? revision(error) : std::nullopt;
+    auto* const file=file_.get();
+    seekFile(file,0,SEEK_END); const auto physical=tellFile(file);
+    require(physical>=12); seekFile(file,0);
+    const auto kind=tag(file); const bool large=kind=="RF64"||kind=="BW64";
+    require(large||kind=="RIFF"); const auto shortSize=get(file,4); require(tag(file)=="WAVE");
     std::uint64_t limit=physical, dataSize64=0, sampleCount64=0;
     struct ChunkSize { std::string id; std::uint64_t size; bool used=false; };
     std::vector<ChunkSize> table;
     std::uint64_t at=12;
     if(large) {
-        require(physical-at>=36 && tag(file_)=="ds64"); const auto size=get(file_,4);
+        require(physical-at>=36 && tag(file)=="ds64"); const auto size=get(file,4);
         require(size>=28 && size<=physical-20);
-        const auto storedRiff=get(file_,8); const auto riff=shortSize==sentinel?storedRiff:shortSize; dataSize64=get(file_,8); sampleCount64=get(file_,8); const auto entries=get(file_,4);
+        const auto storedRiff=get(file,8); const auto riff=shortSize==sentinel?storedRiff:shortSize; dataSize64=get(file,8); sampleCount64=get(file,8); const auto entries=get(file,4);
         require(riff>=4 && riff<=physical-8 && entries<=(size-28)/12);
         limit=riff+8; require(size<=limit-20);
         // Bounds-check on disk; no allocation proportional to unknown chunk bodies.
-        for(std::uint64_t i=0;i<entries;++i) { auto id=tag(file_); auto n=get(file_,8); table.push_back({id,n,false}); }
+        for(std::uint64_t i=0;i<entries;++i) { auto id=tag(file); auto n=get(file,8); table.push_back({id,n,false}); }
         at=20+size+(size&1U); require(at<=limit);
     } else { require(shortSize>=4 && shortSize<=physical-8); limit=shortSize+8; }
     bool fmt=false, data=false;
     std::uint64_t dataSize=0;
     while(at<limit) {
-        require(limit-at>=8); file_.seekg(offset(at)); const auto id=tag(file_); auto size=get(file_,4); at+=8;
+        require(limit-at>=8); seekFile(file,at); const auto id=tag(file); auto size=get(file,4); at+=8;
         if(size==sentinel) {
             require(large);
             if(id=="data") size=dataSize64;
@@ -184,15 +224,15 @@ WavReader::WavReader(const std::filesystem::path& path) {
         }
         require(size<=limit-at && (size&1U)<=limit-at-size);
         if(id=="fmt ") {
-            require(!fmt && size>=16); const auto encoding=get(file_,2);
-            channels_=static_cast<std::uint16_t>(get(file_,2)); rate_=static_cast<std::uint32_t>(get(file_,4));
-            const auto byteRate=get(file_,4); align_=static_cast<std::uint16_t>(get(file_,2)); const auto bits=get(file_,2);
+            require(!fmt && size>=16); const auto encoding=get(file,2);
+            channels_=static_cast<std::uint16_t>(get(file,2)); rate_=static_cast<std::uint32_t>(get(file,4));
+            const auto byteRate=get(file,4); align_=static_cast<std::uint16_t>(get(file,2)); const auto bits=get(file,2);
             auto actual=encoding;
             if(encoding==0xfffe) {
-                require(size>=40); const auto extension=get(file_,2); require(extension>=22 && extension<=size-18);
-                require(get(file_,2)==bits); (void)get(file_,4); actual=get(file_,4);
-                for(auto expected:guidTail) require(get(file_,1)==expected);
-            } else if(size>16) { require(size>=18); require(get(file_,2)<=size-18); }
+                require(size>=40); const auto extension=get(file,2); require(extension>=22 && extension<=size-18);
+                require(get(file,2)==bits); (void)get(file,4); actual=get(file,4);
+                for(auto expected:guidTail) require(get(file,1)==expected);
+            } else if(size>16) { require(size>=18); require(get(file,2)<=size-18); }
             require((actual==1 && (bits==16||bits==24))||(actual==3 && bits==32));
             bytes_=static_cast<std::uint16_t>(bits/8);
             require(channels_ && rate_ && static_cast<std::uint32_t>(channels_)*bytes_==align_ && static_cast<std::uint64_t>(rate_)*align_==byteRate);
@@ -206,12 +246,16 @@ WavReader::WavReader(const std::filesystem::path& path) {
     // BW64 reserves the RF64 sampleCount words and mandates ignoring them.
     require(kind!="RF64" || sampleCount64==0 || sampleCount64==frames_);
     seek(0);
+    if (before && before==revision(error)) *parsedRevision=before;
 }
 WavReader::~WavReader() { fileIoPoint(); }
+std::optional<media::FileRevision> WavReader::revision(std::error_code& error) const noexcept {
+    return media::readOpenFileRevision(file_.get(),error);
+}
 
 void WavReader::seek(std::uint64_t frame) {
     fileIoPoint();
-    require(frame<=frames_); file_.seekg(offset(dataOffset_+frame*align_)); position_=frame;
+    require(frame<=frames_); seekFile(file_.get(),dataOffset_+frame*align_); position_=frame;
 }
 std::uint32_t WavReader::read(float* output, std::uint32_t frames) {
     fileIoPoint();
@@ -220,7 +264,7 @@ std::uint32_t WavReader::read(float* output, std::uint32_t frames) {
     std::array<unsigned char,65536> buffer{}; const auto capacity=buffer.size()/bytes_;
     for(std::uint64_t pos=0;pos<samples;) {
         const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(capacity,samples-pos));
-        file_.read(reinterpret_cast<char*>(buffer.data()),static_cast<std::streamsize>(count*bytes_));
+        readExact(file_.get(),buffer.data(),count*bytes_);
         for(std::size_t i=0;i<count;++i) {
             std::uint32_t bits=0; for(unsigned j=0;j<bytes_;++j) bits|=static_cast<std::uint32_t>(buffer[i*bytes_+j])<<(j*8);
             float value;

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/media/publish_file.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 
 namespace adi::audio {
@@ -58,6 +60,10 @@ private:
 class WavReader {
 public:
     explicit WavReader(const std::filesystem::path&);
+    // Request an open revision that agreed before and after parsing this
+    // reader's header. An unavailable stamp leaves ordinary reads usable.
+    WavReader(const std::filesystem::path&, std::optional<media::FileRevision>& parsedRevision);
+    [[nodiscard]] std::optional<media::FileRevision> revision(std::error_code&) const noexcept;
     ~WavReader();
     WavReader(const WavReader&) = delete;
     WavReader& operator=(const WavReader&) = delete;
@@ -68,7 +74,8 @@ public:
     std::uint32_t read(float* interleaved, std::uint32_t frames);
     void seek(std::uint64_t frame); // frame==frames() is EOF; beyond EOF throws
 private:
-    std::ifstream file_;
+    WavReader(const std::filesystem::path&, std::optional<media::FileRevision>* parsedRevision);
+    media::ReadStream file_;
     WavFormat format_ = WavFormat::Pcm16;
     std::uint32_t rate_ = 0;
     std::uint16_t channels_ = 0, bytes_ = 0, align_ = 0;
