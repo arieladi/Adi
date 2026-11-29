@@ -910,8 +910,8 @@ void testStoppedRateColdAdmission(Store& store) {
     checkArrangementRateFirstBlock(test, store, 96000, 254278);
 }
 
-void testMixedProjectRateFence() {
-    section("a genuinely paused Session slot fences the Arrangement rate remap");
+void testMixedProjectRateCursor() {
+    section("a successful grant projects the song cursor with a genuine paused Session run");
     test::TempDirectory directory{"arrangement-rate", "held-slot"};
     auto store = makeArrangementRateProject(directory.path(), 1);
     test::applySessionSchema(store->db());
@@ -953,20 +953,18 @@ void testMixedProjectRateFence() {
     test.render();
     const auto held = heldSlot();
     const auto cursor = transport.position();
-    const auto revision = transport.revision();
-    const auto locate = transport.lastLocateRevision();
     check(!transport.playing() && !status.transportPlaying && held.run == playing.run &&
           held.clip == playing.clip && cursor == 127139,
           "global pause leaves a real Session run at the old Arrangement clock");
 
     check(test.core.changeBlockSize(96000, 512, 64).opened &&
-          test.session.deviceFormatReady(96000, 64) && transport.position() == cursor &&
-          transport.revision() == revision && transport.lastLocateRevision() == locate,
-          "the held Session run excludes the Arrangement-only cursor transaction");
+          test.session.deviceFormatReady(96000, 64) && transport.position() == cursor*2 &&
+          !transport.playing(),
+          "successful rate acceptance maps the old paused song position into new physical samples");
     test.render();
     check(test.driver.rendered && test.probe.clock && test.probe.rate == 96000 &&
-          test.probe.clock->sample == cursor && !transport.playing() && transport.position() == cursor,
-          "the exact hardware graph first renders at the unreprojected mixed-project cursor");
+          test.probe.clock->sample == cursor*2 && !transport.playing() && transport.position() == cursor*2,
+          "the exact hardware graph sees the same held song time in the new rate domain");
 }
 
 void testStoppedArrangementRatePdc() {
@@ -1071,7 +1069,7 @@ void testStoppedArrangementRate() {
     testStoppedRateCursorPrecision(*first);
     testStoppedRateColdAdmission(*first);
     testStoppedArrangementRatePdc();
-    testMixedProjectRateFence();
+    testMixedProjectRateCursor();
 }
 
 }  // namespace
