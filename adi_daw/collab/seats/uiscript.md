@@ -1,5 +1,32 @@
 # Real-window script seat
 
+## 29 November 2026 — One usable session
+
+Added `adi_daw/tests/ui_scripts/one-usable-session.jsonl`, with an expectation at each of the
+nine steps in ADR-0248 d2. It uses the application’s default new project, records through a
+software audio callback, loads OneShot through Instruments, plays its computer MIDI keys,
+edits notes and arrangement clips, hears a fader change while held, adds a return and group,
+draws and hears a volume ramp, saves and reopens the same song, and exports Main.
+
+Linux headless proof used the Pd-enabled application and warnings-as-errors objects. It exited
+0, produced 11 PNGs and a transcript, and exported six bars of stereo WAV at 48 kHz
+(576,000 frames). The fader had already changed the rendered level while the undo head still
+held its prior value. Removing the C4 resize gesture failed the duration expectation and exited
+1. A separate `--project` run opened the copy and preserved the source file’s SHA-256. A run
+that quits before a terminal transcript record also exits 1.
+
+The Arrangement sheet draws Spectrogram and Spectrum selectors above the Info View analyser.
+The scripted 07-automation capture shows the spectrogram without a visible selector. The four
+modes are reached by right-click in the current window. The Windows 10 walk’s DF-W50 reading
+is still open. The seat left the design to the window lane.
+
+To repeat the walk, build `adi_ui_script` with JUCE and Pd, then run
+`adi_ui_script --new adi_daw/tests/ui_scripts/one-usable-session.jsonl --out <empty-folder>`.
+The output includes the isolated ADI_HOME and the saved song.
+
+**PR requested** — the nine-step walk at `303e8b669f92a03d8971ed214b90ff8340d07db9` on
+`seats/uiscript-chain`.
+
 ## 29 November 2026 — CTL-09
 
 Finished the app host’s Clients page. The listener stays off by default. The page shows the
@@ -54,8 +81,14 @@ handle. The assertions do not change the dispatch results.
 ## For win
 
 - Claimed the WTS-05, WTS-06 and CTL-09 slice assigned by ADR-0257 d11.
-- Reservations for WTS-05. Op name, application command ID and schema minor are unused.
-  UiControl's `ui.*` names and component IDs are local to the window.
+- Reservations for this chain. No new Store op, application command ID or schema minor is
+  needed. UiControl's `ui.*` names and component IDs are local to the window.
+- The existing three-leg window workflow includes the AT-13 runner test. For the full walk on
+  those legs, enable Pd in the workflow’s configure step. The Pd-enabled shell suite already
+  includes `adi_ui_script_session_tests` through its CTest fixture. MSVC and macOS verification
+  remain pending.
+- CTL-09 uses the existing control setting keys and changes the listener only for one-client
+  disconnect. The catalogue’s paired-surface visual streams still have their own backlog row.
 
 ## For the director
 
