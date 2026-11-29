@@ -257,7 +257,7 @@ and that ADI not grow several competing runtimes. The plan keeps three levels, o
   subprojects and keep-partial, Pro Tools session import, a relay service, Re-scan Faulty, key
   macros, directory templates in export names, an ACID chunk by default. (Reading Live Sets,
   `.als`, is not struck here: it is his choice, Q-P in §6.3.)
-- Notation (excluded); audio pitch editing is P1 by ADR-0241 ~~and has no row yet~~ *[its row is TM-PE-01]*; video sync (P3) *[video clips and the Video Window, as Live: pending the director's answer, asked on 29 November 2026: P2 if he scores to picture, P3 if not]*; hardware CV/Gate (ADI 2).
+- Notation (excluded); audio pitch editing is P1 by ADR-0241 ~~and has no row yet~~ *[its row is TM-PE-01]*; video sync (P3) *[video clips and the Video Window, as Live, stand at P2 (ADR-0207 d3, which ADR-0234 did not cancel); whether they stay P2 or return to P3 now that the bridge is cancelled was put to the director on 29 November 2026; P2 until he answers]*; hardware CV/Gate (ADI 2).
 - ADiJ, the DJ application, is roadmap step 13, held in FEATURES §10.6 (ADR-0105, ADR-0191, ADR-0235); ADI Mobile is step 15, designed now and built last (ADR-0200).
 - From the intake of 25 November (ADR-0254 d22): a wrapper on every insert, a strip-level shaper,
   level and EQ per stem inside one clip, a transient unlimiter, a model inside the DAW, and a
@@ -886,7 +886,7 @@ step comes; until then this table is its place in the plan.
 | The overview's edge handles, after the parity rows pass | after parity | ADR-0129 d2 |
 | A view of which devices are suspended, with the always-process flag | not given | ADR-0043 d4 |
 | ADI Mobile, step 15, with what the desktop must not foreclose now | step 15 | ADR-0200 d5 |
-| Video clips and the Video Window, as Live (the Live 12 manual, ch. 27) | pending the director's answer, asked on 29 November 2026: P2 if he scores to picture, P3 if not | ADR-0203 d7 |
+| Video clips and the Video Window, as Live (the Live 12 manual, ch. 27) | P2, the standing ruling; whether it stays P2 or returns to P3 now that the bridge is cancelled was put to the director on 29 November 2026; P2 until he answers | ADR-0207 d3 ("Live's video clips and Video Window stay at P2"), which ADR-0234 did not cancel; ADR-0203 d7 |
 | Hybrid tracks (one track holding audio and MIDI clips) | pending the director's answer, asked on 29 November 2026: a later addition at P2, tracks as Live's until then, or dropped | ADR-0045 |
 
 ### The lanes, milestone by milestone
