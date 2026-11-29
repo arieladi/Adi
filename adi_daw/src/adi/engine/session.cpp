@@ -4263,9 +4263,10 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
     }
     if (driver) {
         const auto resolved = driver->performedSceneToken();
-        const bool nativeReblock = (zeroDelay || mixerNativeTrack > 0) && spec.maxFrames > 0 &&
+        const bool mixerReblock = mixerNativeTrack > 0 && spec.precision == previous->spec.precision;
+        const bool nativeReblock = (zeroDelay || mixerReblock) && spec.maxFrames > 0 &&
             spec.maxFrames < previous->spec.maxFrames && sampleRate == previous->sampleRate &&
-            spec.channels == previous->spec.channels && spec.precision == previous->spec.precision &&
+            spec.channels == previous->spec.channels &&
             spec.delayCompensation == previous->spec.delayCompensation && tempoRevision == previous->tempoRevision &&
             (!preparedScene || preparedScene->token <= resolved) &&
             (!previous->preparedScene || previous->preparedScene->token <= resolved);
