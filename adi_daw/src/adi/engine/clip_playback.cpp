@@ -350,9 +350,10 @@ struct Clip {
             if(to<=from) return;
             if (r3Warp) { sourceRange(from,to-from); return; }
             if (streamingWarp) {
+                const bool fits = sourceEnd > 0 && (sourceEnd-1)/pageFrames < static_cast<std::int64_t>(slots);
                 streamingWarp->sourceRanges(from, to-1, [&](audio::WarpSourceRange range) {
                     sourceRange(range.first, range.last-range.first);
-                });
+                }, fits ? sourceEnd : 0);
                 return;
             }
             auto n=from-start+offset;

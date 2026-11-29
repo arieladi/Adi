@@ -36,6 +36,8 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <functional>
+#include <numeric>
 #include <numbers>
 #include <optional>
 #include <stop_token>
@@ -69,7 +71,7 @@ struct Fixture {
         if(!session.load(*store,{},spec))throw std::runtime_error(session.error());
         session.transport().locate(0);session.transport().play();
     }
-    std::vector<double> render(std::size_t frames,Precision width) {
+    std::vector<double> render(std::size_t frames,Precision width,std::size_t blockFrames = 1024) {
         std::vector<double> result(frames*2);std::array<float,2048> narrow{};std::array<double,2048> wide{};
         float* out[]={narrow.data(),narrow.data()+1024};double* out64[]={wide.data(),wide.data()+1024};
         // Compare Arrangement frames at their compensated output positions,
@@ -79,7 +81,7 @@ struct Fixture {
         const auto preroll=static_cast<std::size_t>(std::max<std::int64_t>(0,delay-session.transport().streamedFrames()));
         const auto rawFrames=frames+preroll;
         for(std::size_t first=0;first<rawFrames;) {
-            const auto count=static_cast<std::int32_t>(std::min<std::size_t>(1024,rawFrames-first));
+            const auto count=static_cast<std::int32_t>(std::min(blockFrames,rawFrames-first));
             if(!session.clips()->prime(std::chrono::seconds(5)))throw std::runtime_error("prime warped project");
             AudioIo io;io.frames=count;io.numOut=2;if(width==Precision::Float64)io.out64=out64;else io.out=out;
             {audio::CallbackScope scope;session.process(io);}
@@ -1903,6 +1905,176 @@ void savedNativeLoopCrossesStep(int stepLap) {
             }
 }
 
+void nativeLongMiddleLapPages(audio::WarpMode mode, bool secondStep, int completeLaps) {
+    constexpr std::uint32_t rate=44100, sourceFrames=49152;
+    constexpr std::int64_t common=1320;
+    constexpr std::int64_t pageFrames=(8192*std::int64_t{rate}+47999)/48000;
+    const auto divisor=completeLaps>4 ? 3 : 1;
+    const std::int64_t lapTicks=137280/divisor, step=329472/divisor, next=7*lapTicks/2;
+    const auto clipEnd=completeLaps*lapTicks+lapTicks/10;
+    const auto project=[&](std::int64_t tick) {
+        const auto change=secondStep ? std::min(tick,next) : tick;
+        const auto numerator=(std::min(tick,step)*(common/120)+std::max(std::int64_t{0},change-step)*(common/55)+
+            (tick-change)*(common/110))*60*rate;
+        return (numerator+(q*common)/2)/(q*common);
+    };
+    const auto wrap=[&](std::int64_t lap) { return project(lap*lapTicks); };
+    const auto audition=static_cast<std::int32_t>(project(clipEnd));
+    Fixture f(rate);
+    const std::array markers{WarpMarker{0,0},WarpMarker{pageFrames-400/divisor,lapTicks/2},
+        WarpMarker{pageFrames+2000,lapTicks},WarpMarker{sourceFrames,q}};
+    std::vector<float> stereo(sourceFrames*2);
+    for (std::uint32_t i=0;i<sourceFrames;++i) {
+        stereo[i*2]=.3f+static_cast<float>((i*11)%13)/1024;
+        stereo[i*2+1]=-.2f-static_cast<float>((i*13)%11)/1024;
+    }
+    {
+        audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+        writer.write(stereo.data(),sourceFrames);writer.close();
+    }
+    {
+        auto& db=f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        SQLite::Statement row(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
+        row.bind(1,clipEnd);row.bind(2,lapTicks);row.exec();
+        const auto blob=audio::writeWarpMap(markers,sourceFrames);
+        if (!blob) throw std::runtime_error("write the middle-lap guard map");
+        SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode=?,warp_markers=? WHERE clip_id=7");
+        media.bind(1,sourceFrames);media.bind(2,audio::warpModeName(mode));
+        media.bind(3,blob.bytes.data(),static_cast<int>(blob.bytes.size()));media.exec();
+    }
+    OpRequest edit;
+    edit.opType="project.insertTempoEvent";
+    edit.payload={{"pos",step},{"bpm",55},{"curve",0}};
+    if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("author the middle-lap tempo step");
+    if (secondStep) {
+        edit.payload={{"pos",next},{"bpm",110},{"curve",0}};
+        if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("author the second middle-lap tempo step");
+    }
+    const auto saved=f.temporary.path()/"saved.adi";
+    if (!f.store->saveAs(saved).ok) throw std::runtime_error("save the middle-lap guard");
+    f.store.reset();
+    StoreError error{};
+    f.store=Store::open(saved,error);
+    if (!f.store) throw std::runtime_error(toString(error));
+    const auto load=[&](Session& session,int block) {
+        session.graph().setFadeFrames(0);
+        if (!session.load(*f.store,{}, {2,rate,block})) throw std::runtime_error(session.error());
+    };
+    const auto length=static_cast<std::size_t>(audition+12);
+    load(f.session,256);
+    f.session.transport().play();
+    const auto rolling=f.render(length,Precision::Float32,256);
+    check(!f.session.clips()->underrunSamples() && !f.session.clips()->readErrors(),
+          "short rolling blocks cover the true raw page support");
+
+    // Independent integer lap boundaries drive the same source algorithm
+    // with an in-memory reader. Track the raw support the DSP touches.
+    TempoMap tempo;
+    tempo.events={{0,120,0},{step,55,0}};
+    if (secondStep) tempo.events.push_back({next,110,0});
+    const WarpArrangementClock clock(tempo,rate);
+    struct LocalClock {
+        const WarpArrangementClock& clock;
+        double originTick, originFrame;
+        audio::WarpStreamClock view() const noexcept {
+            return {this,[](const void* context,double frame) noexcept {
+                const auto& self=*static_cast<const LocalClock*>(context);
+                return self.clock.tickAtFrame(frame+self.originFrame)-self.originTick;
+            },[](const void* context,double tick) noexcept {
+                const auto& self=*static_cast<const LocalClock*>(context);
+                return self.clock.frameAtTick(tick+self.originTick)-self.originFrame;
+            },clock.maxTicksPerFrame()};
+        }
+    };
+    struct Input {
+        const std::vector<float>& stereo;
+        std::uint64_t pages=0;
+        audio::WarpStreamInput view() noexcept {
+            return {this,[](void* context,std::int64_t frame,std::uint16_t channel) noexcept {
+                auto& self=*static_cast<Input*>(context);
+                if (frame<0 || static_cast<std::size_t>(frame)>=self.stereo.size()/2) return 0.0f;
+                self.pages|=std::uint64_t{1}<<(frame/pageFrames);
+                return self.stereo[static_cast<std::size_t>(frame)*2+channel];
+            }};
+        }
+    };
+    audio::WarpRenderPlan plan;
+    plan.source=f.temporary.path()/"source.wav";
+    plan.outputRate=rate;plan.sourceFrames=sourceFrames;plan.mode=mode;
+    if (mode==audio::WarpMode::Beats) {
+        audio::WavReader reader(plan.source);
+        const auto onsets=audio::detectTransients(reader,0,sourceFrames,50);
+        if (!onsets) throw std::runtime_error("read the independent middle-lap onset map");
+        plan.transients=onsets.frames;
+    }
+    const audio::StreamingWarp scalar(plan,markers,rate,2);
+    Input input{stereo};
+    std::vector<double> truth(length*2);
+    std::vector<std::uint64_t> support(static_cast<std::size_t>(audition));
+    auto lap=std::int64_t{0};
+    for (std::int64_t at=0;at<audition;++at) {
+        if (at==wrap(lap+1)) ++lap;
+        const LocalClock local{clock,static_cast<double>(lap*lapTicks),static_cast<double>(wrap(lap))};
+        std::array<float,2> sample{};
+        input.pages=0;
+        if (!scalar.renderFrame(at-wrap(lap),input.view(),local.view(),sample))
+            throw std::runtime_error("render the independent middle-lap waveform");
+        const auto i=static_cast<std::size_t>(at);
+        support[i]=input.pages;
+        truth[i*2]=sample[0];truth[i*2+1]=sample[1];
+    }
+    const auto expectedPages=std::accumulate(support.begin(),support.end(),std::uint64_t{0},std::bit_or<>{});
+    check(rolling==truth && (mode==audio::WarpMode::Beats ? expectedPages==0x3 : expectedPages!=0),
+          "rolling stereo matches the independent step clock and its raw pages");
+
+    for (const auto seek : {std::int64_t{0},wrap(1)-3,wrap(4)-3}) {
+        ReversePageAudit pages;
+        Session cold;
+        load(cold,4096);
+        cold.transport().locate(seek);
+        cold.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+        const auto count=static_cast<std::int32_t>(audition+12-seek);
+        waitForReverseSources(cold,seek,count);
+        const auto claimed=pages.pages.load();
+        const auto from=support.begin()+seek;
+        const auto required=std::accumulate(from,support.end(),std::uint64_t{0},std::bit_or<>{});
+        cold.transport().play();
+        std::vector<float> left(static_cast<std::size_t>(count)),right(left.size());
+        float* out[]{left.data(),right.data()};
+        const auto allocations=callbackAllocations.load(), reads=audio::callbackFileIo.load();
+        {audio::CallbackScope scope;cold.process(AudioIo{out,nullptr,2,0,count,0});}
+        auto difference=left.size();
+        for (std::size_t i=0;i<left.size();++i) {
+            const auto at=static_cast<std::size_t>(seek)+i;
+            if (left[i]!=truth[at*2] || right[i]!=truth[at*2+1]) { difference=i; break; }
+        }
+        if ((claimed&required)!=required || difference!=left.size())
+            std::printf("%s long %d laps second step %d seek %lld block %d raw %#llx claimed %#llx "
+                    "mismatch %lld underruns %u errors %u\n",audio::warpModeName(mode),completeLaps,secondStep,
+                    static_cast<long long>(seek),count,
+                    static_cast<unsigned long long>(required),static_cast<unsigned long long>(claimed),
+                    difference==left.size() ? -1 : static_cast<long long>(seek+static_cast<std::int64_t>(difference)),
+                    cold.clips()->underrunSamples(),cold.clips()->readErrors());
+        const auto sourceMask=(std::uint64_t{1}<<((sourceFrames-1)/pageFrames+1))-1;
+        check((claimed&required)==required && (completeLaps>=8 ? claimed==sourceMask :
+              mode==audio::WarpMode::Beats ? claimed==required : claimed<sourceMask),
+              "stopped readiness reserves every raw page used by the actual dynamic laps");
+        check(difference==left.size() && !cold.clips()->underrunSamples() && !cold.clips()->readErrors() &&
+              !cold.graph().renderedLatency() && callbackAllocations.load()==allocations &&
+              audio::callbackFileIo.load()==reads,
+              "large rolling and cold-seek blocks match signed stereo with zero callback allocation or I/O");
+    }
+}
+
+void nativeLongMiddleLapPaging() {
+    for (const auto mode : {audio::WarpMode::Beats,audio::WarpMode::Texture}) {
+        nativeLongMiddleLapPages(mode,false,4);
+        nativeLongMiddleLapPages(mode,true,4);
+        nativeLongMiddleLapPages(mode,true,11);
+    }
+}
+
 void reverseNativeEndAtHeldHalfFrame() {
     constexpr std::uint32_t rate = 44100;
     constexpr std::int64_t bpm = 55, tie = 6292;
@@ -2904,6 +3076,7 @@ int main(int argc,char** argv) {
             savedNativeLoopCrossesStep(1);
             savedNativeLoopCrossesStep(2);
         }
+        else if(argc==2 && std::string_view(argv[1])=="--long-native-page-proof")nativeLongMiddleLapPaging();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-trimmed-native-loop")steppedHeldNativeLoops(0,true);
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-trimmed-loop-guards") {
@@ -2953,6 +3126,7 @@ int main(int argc,char** argv) {
             steppedHeldNativeLoops(3,true);
             savedNativeLoopCrossesStep(1);
             savedNativeLoopCrossesStep(2);
+            nativeLongMiddleLapPaging();
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);
