@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Color Cab
+
+**PR requested** · `basics/device-panels-chain` · [`b40674736e`](https://github.com/arieladi/Adi/commit/b40674736e16c3c816f4835c7849ed38c35a4fe0)
+
+The source tile, stored colour target, output spectrum, Dry/Wet and stereo meter use the approved arrangement. Main exposes Dry/Wet and its sample slot. Size, Gamma, Smoothing and Pitch Offset in the drawing have no controls on this base, so their space is empty.
+
+[Sheet 8](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-8.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved color-cab](device-panels/color-cab-sheet.png) | ![Built color-cab](device-panels/color-cab.png) |
+
 ## Chord Comb
 
 **PR requested** · `basics/device-panels-chain` · [`c2e539993c`](https://github.com/arieladi/Adi/commit/c2e539993c955801467736686b427b3bb96c9f37)
