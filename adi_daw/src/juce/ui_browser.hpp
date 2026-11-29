@@ -202,8 +202,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     juce::KeyListener &searchKeys() noexcept { return searchKeys_; }
 
     // The AI mode (ADR-0261 d2 and d7, ADR-0262; collab/window/design/proposals/browser-2.png, states
-    // C and D): the last label of Categories, there only while ADI's agent can answer or a proposal
-    // waits. Choosing it shows in the content pane who answers and how far it may go, and each waiting
+    // C and D): the last label of Categories, shown for this session after the agent can answer, or
+    // while a proposal waits. Choosing it shows who answers and how far it may go, and each waiting
     // proposal as a card: its request, its count of changes, Apply, Reject and Open the list. A card
     // whose song moved on offers no Apply: it says how far the song moved and offers Ask again.
     struct AgentCard {
@@ -242,6 +242,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
 
   private:
     AgentMode agentMode_;
+    bool agentConnected_ = false;
     std::vector<juce::String> agentRequests_, agentDetails_; // built in setAgentMode, drawn by paint
     juce::String agentHead_;
     void paintAgentPane(juce::Graphics &);

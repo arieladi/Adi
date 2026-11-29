@@ -4290,6 +4290,16 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
         c.canAskAgain = canAskAgain;
         return c;
     };
+    BrowserPanel::AgentMode reviewOnly;
+    reviewOnly.cards.push_back(card("external", "An outside proposal", 1, Card::Moved::No, 0, false));
+    browser.setAgentMode(reviewOnly);
+    browser.choose(labelIndex("AI"));
+    check(browser.agentChosen() && !browser.agentMode().canAnswer,
+          "ADR-0261 d2: an outside proposal exposes review while the agent cannot answer");
+    browser.setAgentMode({});
+    check(labelIndex("AI") < 0 && browser.list.isVisible() && chosenName() == "All" &&
+              browser.sidebar().size() == rosterBefore,
+          "ADR-0261 d2: a label shown only for review goes when its last proposal is gone");
     BrowserPanel::AgentMode ready;
     ready.canAnswer = true;
     ready.head = "Agent \xc2\xb7 asks first \xc2\xb7 local model";
@@ -4351,11 +4361,18 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
           "AGT-05: each button hands its seam its own card's id, and a click beside them does nothing");
     check(!browser.pressAgentButton(1, B::Apply) && applied.size() == 1,
           "ADR-0261 d7: Apply cannot be pressed on a moved card");
+    allocations = 0;
+    audit = true;
+    const auto applyBounds = browser.agentButtonArea(0, B::Apply);
+    const auto rejectBounds = browser.agentButtonArea(2, B::Reject);
+    audit = false;
+    check(allocations == 0 && !applyBounds.isEmpty() && !rejectBounds.isEmpty(),
+          "AGT-05: the card paint's button geometry allocates nothing");
 
     browser.setAgentMode({});
-    check(labelIndex("AI") < 0 && !browser.agentChosen() && browser.list.isVisible() && chosenName() == "All" &&
-              browser.sidebar().size() == rosterBefore,
-          "AGT-05: when the agent cannot answer and nothing waits, the label goes and the Browser returns to All");
+    check(labelIndex("AI") >= 0 && browser.agentChosen() && !browser.agentMode().canAnswer &&
+              !browser.list.isVisible() && chosenName() == "AI",
+          "ADR-0261 d2: after a successful check the AI label stays when the agent drops");
 }
 void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;
