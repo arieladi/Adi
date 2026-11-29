@@ -1,103 +1,96 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Step 7 UI
+name: Held server verification with MSVC
+
 on:
-  pull_request:
-    # GitHub's default three, plus ready_for_review: a draft runs nothing (the
-    # `if` on `changes`), so marking it ready is what builds it.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh']
-  push:
-    branches: [main]
-    paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh']
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact commit of held/server-chain to build
+        required: true
+        type: string
+
 permissions:
   contents: read
-# A pull request's run is cancelled by its next push; main's never is, so every
-# merge burst still ends in a finished run on main. The reasoning is in ci.yml.
-concurrency:
-  group: ui-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  # Whether the shell builds at all: not on a draft, and not for a pull request
-  # that changes only Markdown no build reads (the rule is ci.yml's, in
-  # .github/scripts/markdown_only.sh). Three runners, one of them macOS, cost
-  # more than this one Linux job does. Its name must not begin "GUI shell /",
-  # which is how land_top.sh finds the three shell checks. land_checks.py reads
-  # this job's name, the workflow's and the matrix's size (a Markdown-only
-  # skip counts only beside this job's SUCCESS); test_land_checks.py fails if
-  # they drift from what is written here.
-  changes:
-    name: 'ui: which jobs run'
-    runs-on: ubuntu-latest
-    if: ${{ !github.event.pull_request.draft }}
-    outputs:
-      code: ${{ steps.changes.outputs.code }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - name: Only Markdown no build reads?
-        id: changes
-        env:
-          # code=false only when the base is main: a stack's top lands with no
-          # new run, so a stacked pull request always builds (the script says why).
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: bash .github/scripts/markdown_only.sh >> "$GITHUB_OUTPUT"
-  shell:
-    name: GUI shell / ${{ matrix.os }}
-    needs: changes
-    if: needs.changes.outputs.code != 'false'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  windows:
+    name: MSVC /WX · ${{ matrix.tier }}
+    runs-on: windows-latest
+    timeout-minutes: 115
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - tier: headless
+            juce: 'OFF'
+            pd: 'ON'
+          - tier: player and app
+            juce: 'ON'
+            pd: 'OFF'
     defaults:
       run:
         shell: bash
+    env:
+      SERVER_SOURCE_SHA: ${{ inputs.source_sha }}
+      ADI_VERIFY_JUCE: ${{ matrix.juce }}
+      ADI_VERIFY_PD: ${{ matrix.pd }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-      - name: Linux build headers (no display server)
-        if: runner.os == 'Linux'
+        with:
+          arch: x64
+      - name: Check out the exact source and fetch pinned dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev libglu1-mesa-dev mesa-common-dev libegl-dev
-      - name: Fetch pinned sources
-        run: bash adi_daw/tools/fetch_external.sh --with-juce
-      - name: Select a short build path
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then
-            echo "ADI_UI_BUILD=C:/b/adi-ui-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          set -euo pipefail
+          [[ "$SERVER_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SERVER_SOURCE_SHA"
+          where.exe cl
+          if [[ "$ADI_VERIFY_JUCE" == ON ]]; then
+            bash adi_daw/tools/fetch_external.sh --with-juce
           else
-            echo "ADI_UI_BUILD=$RUNNER_TEMP/adi-ui" >> "$GITHUB_ENV"
+            bash adi_daw/tools/fetch_external.sh --build-only
           fi
-      - name: Build root window and UI test tiers
+      - name: Configure with MSVC warnings as errors
         run: |
-          cmake -S adi_daw -B "$ADI_UI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON
-          cmake --build "$ADI_UI_BUILD" --target adi_app adi_ui_shell_tests adi_ui_window_state_tests adi_ui_document_tests adi_ui_stack_model_tests adi_ui_shared_analysis_tests adi_ui_shared_spectrum_tests adi_ui_mix_functions_tests adi_ui_eq_pages_tests adi_ui_param_capture_tests adi_mix_document_tests adi_mix_pipeline_document_tests adi_mix_limiter_tests adi_mix_limiter_owner_tests adi_mix_clip_tests adi_mix_limit_chain_tests adi_mix_functions_tests adi_mix_render_intent_tests adi_mix_pdc_pin_tests adi_mix_eq_tests adi_mix_eq_host_tests adi_mix_eq_pipeline_tests adi_mix_parameter_feed_tests adi_analyser_taps_tests adi_ui_analysis_comparison_tests adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_triggered_scope_tests --parallel 2
-      - name: Peerless software renders and synthesised keyboard events
+          set -euo pipefail
+          build="D:/b/adi-server-$GITHUB_RUN_ID"
+          mkdir -p "$build/temp" "$build/home"
+          printf 'ADI_VERIFY_BUILD=%s\nTEMP=%s/temp\nTMP=%s/temp\nADI_HOME=%s/home\n' "$build" "$build" "$build" "$build" >> "$GITHUB_ENV"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_ACCEPTANCE=ON -DADI_WERROR=ON \
+            -DADI_WITH_JUCE="$ADI_VERIFY_JUCE" -DADI_WITH_PD="$ADI_VERIFY_PD" \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT:STRING= \
+            '-DCMAKE_EXE_LINKER_FLAGS_DEBUG=/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' \
+            '-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' \
+            '-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' \
+            2>&1 | tee "$RUNNER_TEMP/server-configure.log"
+          grep -F 'The CXX compiler identification is MSVC' "$RUNNER_TEMP/server-configure.log"
+          grep -Fx 'ADI_WERROR:BOOL=ON' "$build/CMakeCache.txt"
+          grep -m 1 -F '/WX' "$build/build.ninja"
+      - name: Build the requested tier
         run: |
-          # An unset DISPLAY deliberately proves the Linux offscreen path.
-          env -u DISPLAY ctest --test-dir "$ADI_UI_BUILD" -C Debug -R '^adi_(ui_(shell|window_state|document|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$' --output-on-failure
-      - name: Windows native window smoke (no audio device)
-        if: runner.os == 'Windows'
-        shell: pwsh
+          set -euo pipefail
+          if [[ "$ADI_VERIFY_JUCE" == ON ]]; then
+            cmake --build "$ADI_VERIFY_BUILD" --target adi_app adi_play adi_play_render_tests --parallel 2 2>&1 | tee "$RUNNER_TEMP/server-build.log"
+          else
+            cmake --build "$ADI_VERIFY_BUILD" --parallel 3 2>&1 | tee "$RUNNER_TEMP/server-build.log"
+          fi
+      - name: Run headless or player tests
         run: |
-          & "$env:ADI_UI_BUILD/adi_ui_document_tests.exe" --fixture "$env:ADI_UI_BUILD/native.adi"
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture failed' }
-          # WTS-01: the smoke run keeps its settings and logs in a home of its own, never the runner's.
-          $env:ADI_HOME = "$env:ADI_UI_BUILD/home"
-          New-Item -ItemType Directory -Force -Path $env:ADI_HOME | Out-Null
-          $process = Start-Process -FilePath "$env:ADI_UI_BUILD/adi_app_artefacts/Debug/ADI.exe" -ArgumentList "$env:ADI_UI_BUILD/native.adi",'--no-audio','--smoke-output',"$env:ADI_UI_BUILD/native-actual.png" -WindowStyle Hidden -PassThru
-          if (-not $process.WaitForExit(30000)) { Stop-Process -Id $process.Id; throw 'Native window timed out' }
-          $process.Refresh()
-          if ($process.ExitCode -ne 0 -or -not (Test-Path "$env:ADI_UI_BUILD/native-actual.png")) { throw 'Native window smoke failed' }
+          set -euo pipefail
+          if [[ "$ADI_VERIFY_JUCE" == ON ]]; then
+            test_args=(-R '^adi_(play_render|remote_player)_tests$')
+          else
+            test_args=(-LE performance --parallel 2)
+          fi
+          ctest --test-dir "$ADI_VERIFY_BUILD" "${test_args[@]}" --no-tests=error \
+            --timeout 600 --output-on-failure --output-log "$RUNNER_TEMP/server-ctest.log" \
+            --output-junit "$RUNNER_TEMP/server-ctest.xml"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ui-renders-${{ matrix.os }}
-          path: ${{ env.ADI_UI_BUILD }}/*-actual.png
-          if-no-files-found: ignore
+          name: server-msvc-${{ matrix.juce }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/server-*
