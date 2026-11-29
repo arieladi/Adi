@@ -50,6 +50,8 @@ class AdiShaperPanel final : public juce::Component, public juce::SettableToolti
     void setSpectrum(std::span<const float> logBandDb);
     void select(Key);
     void selectSyncDivision(int position);
+    enum class CurveCommand { Smooth, Snap, DoubleTime, TripleTime, FlipHorizontal, FlipVertical };
+    juce::PopupMenu curveMenu();
     Key selection() const noexcept { return key_; }
     juce::Rectangle<float> curveBounds() const;
     void paint(juce::Graphics &) override;
@@ -104,6 +106,7 @@ class AdiShaperPanel final : public juce::Component, public juce::SettableToolti
     void previewPen(Pos logicalPoint, juce::ModifierKeys);
     void clearPenPreview();
     void controlDrag(Pos);
+    void transformCurve(CurveCommand);
     void chooseShape(Shape, float weight = 0);
     void writeShape(int);
     void showStages(Pos);
