@@ -1,4 +1,49 @@
-# Undo review, local rounds 1 and 2 (night of 28 to 29 November 2026)
+# Undo review, local rounds 1 to 3 (night of 28 to 29 November 2026)
+
+## Round 3 (29 Nov, from 06:00)
+
+**The branch.** `local/review-undo-r2` is checked out in round 2's worktree, so round 3 is on
+**`local/review-undo-r3`**, made from `local/review-undo-r2` at `1cf201a19` (round 2's last commit). It holds
+rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoever continues: take
+`local/review-undo-r3`; the other two are its ancestors. U3 and U4 have no answer yet (nothing in
+`ADI-local` or on the branches), so Delete Time's loop handling and the walk's skip are unchanged.
+
+| Commit | What |
+|---|---|
+| `68c17e747` | **The seeded walk widened** (`tests/test_undo_sequences.cpp`, `seededWalk`), as round 2 asked. The song now starts with content (a real WAV file in the song's `audio/` folder with its `media_files` row, two plug-in state blobs) and is then built by edits, each a remembered head, so Undo can go below it: a device chain and a device on the audio track, one stored parameter, a stored state, an automation lane on the device's parameter and one on the MIDI track, two device automation points, an audio clip, an audio take on its own take lane and a MIDI take with a note on another. New edits in the walk: an audio clip (create and attach, one step), a device parameter, the device's state (between the two blobs), the device on or off, Remove Device, automation writes on either lane, deleting automation points, Copy Take to Main Lane on any take lane, a new take lane with a clip, Split of any clip. Every tenth reopen is a **Save As** to a new file in the same folder first (head, every row and the controls checked after the Save As and again after the reopen). Four more walks (seeds 9 to 12) run with an **Undo budget of six steps**, so the history is compacted again and again under the walk; a move in the history list now picks among the points the list still offers (`readTimeline`), and the song before any edit only while nothing was compacted. **The project check** (`checkProject`) must stay clean after every edit and every history move when the song was clean before the walk; the first finding is printed with the last ten actions, and the walk goes on. |
+| `94340466f` | The walk was wrong in one place, found by its first run: a move in the history list across a compacted baseline is refused unless the caller says it is ready to reload ("stored history point requires a prepared document reload", seeds 9 and 12). That is the documented contract (`History::moveTo`, `StoredRestore`), and `test_history_retention_fuzz.cpp` passes `SessionReloadPrepared` for the same reason. The walk now asks plainly first, proves that the refusal changed nothing (head and every row), and then asks again as the ready caller it is (no player, no window). Comment in the test. |
+| `b1d26df28` | Widened again: a new track (audio or MIDI), **Delete Track** of any track but the Main one (the walk's own two take the device, its lanes, the takes and the clips with them), a clip move to either track, a clip resize, **Duplicate Time**, **Reverse** of an audio clip. 27 kinds of edit in all. The walk prints its time and the project check's share (seen only when it fails, since ctest keeps a passing test's output to itself). |
+| `d91b4dd6f` | `adi_undo_sequence_tests` took 395 s alone on a loaded PC, so it now runs as three ctest entries of the same executable (`CMakeLists.txt`): `adi_undo_sequence_tests` (the mixed sequences, the net, walks 1 to 4), `adi_undo_walk_tests` (5 to 8) and `adi_undo_walk_budget_tests` (9 to 12, budget 6). With no argument the executable runs everything. |
+
+### Round 3 checks
+
+- **`adi_link_playback_tests` alone on origin/main** (`411b3a5ca`, round 2's request), slot 1, 06:02 to
+  06:14: build OK, **passed** (1 of 1). It passed alone on this chain too (round 1, `5afaa380f`). So its
+  failures in the full checks are the load on the build PC, on main as on the chain; nothing in this chain
+  reaches the Link clock.
+- **The walk alone at `68c17e747`**, slot 1, 06:15 to 06:27: build OK; 6267 checks, **2 failed**, both the
+  test's own mistake fixed in `94340466f` (a move across a compacted baseline without saying the caller
+  is ready). Seeds 1 to 8 ran all 150 steps (43 to 61 edits, 9 to 20 reopens each, one or two of them
+  after Save As); 9 to 11 ran to step 141 or 150; seed 12 stopped at step 22 on the same refusal. The
+  project check found nothing in any seed: Remove Device, Delete Clip, the take edits and the automation
+  writes left no dangling row, at any head.
+- **The walk alone at `94340466f`**, slot 1, 06:28 to 06:45: build OK, **passed** (544 s on a loaded PC).
+- **The walk alone at `b1d26df28`** (with tracks, moves, resizes, Duplicate Time, Reverse), slot 1, 06:48
+  to 07:04: build OK, **passed** (395 s).
+- Validators at `d91b4dd6f` (run here): schema, ops, pd, ci, parity all ok.
+- **Full check (mode all) at `d91b4dd6f`**: started 07:06; the result follows below when it finishes.
+
+### What the widened walk proves, and what it does not
+
+- Proved, on twelve seeds of 150 steps: for every head the walk made, every later visit by Undo, Redo, a
+  move in the history list on any branch, after a reopen or after a Save As finds exactly the stored rows
+  of that head, with the step-free controls clicked in between and kept as set; with a six-step Undo budget
+  the same holds for every point the list still offers, and Undo stops at the retained root; a refused
+  edit changes nothing; and the project check stays clean.
+- Not covered: a hosted plug-in's own state (that needs the window's document, as
+  `hostedStateStepBeforeRemoveAndCopy` has); recording; the session view; a replay of the walk's line onto a
+  blank song (the time edits would refuse there for the known cause, the loop read outside the journal,
+  so it waits on d9); Delete Time over the whole loop (left out until U3).
 
 ## Round 2 (29 Nov, from 02:45)
 
