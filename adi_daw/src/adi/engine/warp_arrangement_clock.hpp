@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -73,6 +74,13 @@ public:
     /// BPM when the whole interval lies in one held tempo, or zero otherwise.
     [[nodiscard]] double fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept;
     [[nodiscard]] double maxTicksPerFrame() const noexcept;
+    // A driver admission compares an integral minimum lap against this
+    // complete clock bound. A double can round INT64_MAX up to 2^63.
+    [[nodiscard]] std::optional<std::int64_t> maximumWholeTicksPerFrame() const noexcept {
+        const auto bound = std::ceil(maxTicksPerFrame());
+        return std::isfinite(bound) && bound > 0.0 && bound < 0x1p63
+            ? std::optional{static_cast<std::int64_t>(bound)} : std::nullopt;
+    }
     [[nodiscard]] double minTicksPerFrame() const noexcept;
 
 private:

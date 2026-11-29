@@ -28,6 +28,22 @@
 #include <thread>
 
 namespace adi::engine {
+struct TimedSceneOverlayTestAccess {
+    static const LaunchAudioProject* audibleBank(const Session& session) noexcept {
+        return at(session.graph_.adoptedTransportState(),session.transport_.position());
+    }
+    static const LaunchAudioProject* publishedBank(const Session& session) noexcept {
+        return at(session.graph_.currentTransportState(),session.transport_.position());
+    }
+private:
+    static const LaunchAudioProject* at(const GraphTransportState* state,std::int64_t sample) noexcept {
+        const auto* timing = dynamic_cast<const Session::TimingView*>(state);
+        return timing && timing->launchAudio ? timing->launchAudio->mediaAt(sample).get() : nullptr;
+    }
+};
+}
+
+namespace adi::engine {
 struct LaunchAudioCarryTestAccess {
     static const LaunchPagedAudio* bodyReader(const LaunchAudioRuntime& runtime,std::size_t index) noexcept {
         const auto& ranges=runtime.ranges_[index];
@@ -3337,6 +3353,468 @@ void ramModes(Fixture& fixture) {
         static_cast<unsigned long long>(resident->bytes()),
         static_cast<unsigned long long>(paged->pageReader()->pageBytesCeiling()));
 }
+namespace authoredNativeFollow {
+
+constexpr std::uint32_t sampleRate = 48000, nativeOldFrames = 192000, nativeNewFrames = 480000;
+constexpr std::int32_t blockSize = 257;
+constexpr std::int64_t q = textproj::kPPQ;
+constexpr std::int64_t oldStart = q/4, oldHead = q, oldEnd = 11*q/4, targetStart = 2*q, sourceEnd = 8*q;
+constexpr std::int64_t dueTick = 3*q, wrapTick = oldEnd-oldStart;
+constexpr std::int64_t exactCut = 60000, exactWrap = 51000, roundedCut = 59978, roundedWrap = 50983;
+constexpr std::int64_t oldSourceAtCut = 3*q/2, targetCue = targetStart + oldSourceAtCut-oldStart;
+constexpr std::int64_t nativeCueFrame = 195000, nativeCuePage = nativeCueFrame/8192;
+constexpr std::uint64_t incarnation = 71;
+
+void require(bool ok, const char* label) { if (!ok) throw std::runtime_error(label); }
+
+struct StoreFixture {
+    test::TempDirectory files{"native-linked-step","saved"};
+    std::unique_ptr<Store> store;
+    StoreFixture(bool manual, bool rounded) {
+        StoreError error{};
+        store = Store::createEmpty(files.path()/"song.adi",error);
+        require(static_cast<bool>(store), "open saved project");
+        test::applySessionSchema(store->db());
+        write("outgoing.wav",nativeOldFrames,true);
+        write("incoming.wav",nativeNewFrames,false);
+        auto& db = store->db();
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Native Linked clock change',48000);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Source',0),(9,'master','Main',1);"
+                "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Outgoing'),(20,1,'Follow'),(30,2,'Manual');"
+                "DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0);"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) VALUES"
+                "(1,'native-linked-step-old','outgoing.wav','wav',48000,2,192000),"
+                "(2,'native-linked-step-new','incoming.wav','wav',48000,2,480000);");
+        {
+            SQLite::Statement change(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(?,?,0)");
+            change.bind(1,q);
+            change.bind(2,rounded ? 160.1 : 160.0);
+            change.exec();
+        }
+        add(101,10,1,nativeOldFrames,true);
+        add(102,20,2,nativeNewFrames,false);
+        if (manual) add(103,30,2,nativeNewFrames,false);
+        store.reset();
+        store = Store::open(files.path()/"song.adi",error);
+        require(static_cast<bool>(store), "reopen the persisted source and tempo rows");
+    }
+    void write(const char* path, std::uint32_t count, bool outgoing) const {
+        std::vector<float> pcm(static_cast<std::size_t>(count)*2);
+        for (std::uint32_t i=0;i<count;++i) {
+            const auto j = static_cast<std::size_t>(i)*2;
+            pcm[j] = (outgoing ? .38f : -.38f) + .11f*std::sin(static_cast<float>(i)*.019f);
+            pcm[j+1] = (outgoing ? -.31f : .31f) + .09f*std::cos(static_cast<float>(i)*.023f);
+        }
+        audio::WavWriter wav(files.path()/path,sampleRate,2,audio::WavFormat::Float32);
+        wav.write(pcm.data(),count);
+        wav.close();
+    }
+    void add(int clip, int scene, int media, std::uint32_t frames, bool outgoing) {
+        auto& db = store->db();
+        SQLite::Statement row(db,"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks,"
+                                  "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(?,1,'audio',0,?,?,?,?,?)");
+        const auto start = outgoing ? oldStart : targetStart;
+        row.bind(1,clip); row.bind(2,sourceEnd-start); row.bind(3,start);
+        row.bind(4,outgoing ? 1 : 0); row.bind(5,outgoing ? oldHead : 0); row.bind(6,outgoing ? oldEnd-oldHead : 0);
+        row.exec();
+        const auto marker = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{frames,sourceEnd}}},frames);
+        require(static_cast<bool>(marker),"save exact native Re-Pitch markers");
+        SQLite::Statement src(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
+                                 "warp_enabled,warp_mode,warp_markers) VALUES(?,?,0,?,1,'re-pitch',?)");
+        src.bind(1,clip); src.bind(2,media); src.bind(3,frames);
+        src.bind(4,marker.bytes.data(),static_cast<int>(marker.bytes.size())); src.exec();
+        SQLite::Statement slot(db,"INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,?,?)");
+        slot.bind(1,scene); slot.bind(2,clip); slot.exec();
+        SQLite::Statement launch(db,"INSERT INTO clip_launch(clip_id,launch_quant,legato,ram_mode,clip_fade,"
+                                    "follow_enabled,follow_linked,follow_loop_count,follow_a) VALUES(?,?,?,?,0,?,1,1,?)");
+        launch.bind(1,clip); launch.bind(2,outgoing ? 1 : 8); launch.bind(3,outgoing ? 0 : 1);
+        launch.bind(4,outgoing ? 1 : 0); launch.bind(5,outgoing ? 1 : 0); launch.bind(6,outgoing ? 4 : 0);
+        launch.exec();
+    }
+};
+
+template<class IsReady> bool waitFor(IsReady ready, std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
+    const auto until = std::chrono::steady_clock::now()+timeout;
+    while (!ready() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return ready();
+}
+
+struct RawPageHold {
+    std::atomic<bool> blocked{false}, release{false};
+    ClipPlayback::RequestSnapshotProbeForTest probe{.context=this,
+        .beforePageClaim=[](void* context,std::int64_t,std::int64_t number) noexcept {
+            if (number != nativeCuePage) return;
+            auto& hold = *static_cast<RawPageHold*>(context);
+            hold.blocked.store(true,std::memory_order_release);
+            while (!hold.release.load(std::memory_order_acquire)) std::this_thread::yield();
+        }};
+};
+
+enum class Case { Warm, Cold, Manual, Stop, Rounded };
+
+void exercise(Case kind) {
+    const bool manualPress = kind == Case::Manual;
+    const bool cold = kind == Case::Cold;
+    const bool stop = kind == Case::Stop;
+    const bool rounded = kind == Case::Rounded;
+    const auto cut = rounded ? roundedCut : exactCut;
+    const auto wrapAt = rounded ? roundedWrap : exactWrap;
+    StoreFixture fixture(manualPress,rounded);
+    const auto rows = rows::readModel(*fixture.store);
+    const auto tempo = TempoMap::fromRows(rows.tempo);
+    const WarpArrangementClock clock(tempo,sampleRate);
+    const auto sampled = clock.secondsToTicks(static_cast<double>(cut)/sampleRate);
+    const auto precise = clock.tickAtFrame(static_cast<double>(cut));
+    const auto selectedCue = targetCue + sampled - dueTick;
+    const LaunchWarpPosition targetPlacement{cut,dueTick,selectedCue};
+    const LaunchWarpPosition oldPlacement{cut,wrapTick,oldHead};
+    require(clock.constantFramesPerTick() == 0 && clock.bpmAt(0) == 120 &&
+            clock.bpmAt(dueTick) == (rounded ? 160.1 : 160.0) &&
+            std::llround(clock.ticksToSeconds(wrapTick)*sampleRate) == wrapAt &&
+            std::llround(clock.ticksToSeconds(dueTick)*sampleRate) == cut,
+            "the saved step projects onto the independently calculated wrap and cut samples");
+    if (rounded) {
+        // The second quarter at 160.1 BPM ends at 59,977.514... frames.
+        // Its integer sample lies later. Keep the legacy path available.
+        const long double independent = (1.0L + (static_cast<long double>(roundedCut)-24000.0L)*160.1L/(sampleRate*60.0L))*q;
+        require(sampled == static_cast<std::int64_t>(independent) && sampled > dueTick &&
+                std::abs(precise-static_cast<double>(independent)) < 1e-7,
+                "the rounded Quarter has a genuinely distinct integer and fractional sample inverse");
+    } else {
+        require(clock.exactSampleAtTick(wrapTick) == wrapAt && clock.exactSampleAtTick(dueTick) == cut &&
+                sampled == dueTick && precise == static_cast<double>(dueTick),
+                "the exact authored Quarter has the same clock position at its rendered sample");
+    }
+    const auto prepare = [&](bool resident) {
+        fixture.store->db().exec(resident ? "UPDATE clip_launch SET ram_mode=1 WHERE clip_id=102"
+                                         : "UPDATE clip_launch SET ram_mode=0 WHERE clip_id=102");
+        const auto project = readClipProject(*fixture.store,rows,true);
+        std::vector<std::string> errors;
+        auto bank = prepareStoredLaunchProject(*project,tempo,sampleRate,2,blockSize,incarnation,errors);
+        if (!bank || !errors.empty()) {
+            for (const auto& error : errors) std::printf("bank error: %s\n",error.c_str());
+            throw std::runtime_error("prepare saved native banks");
+        }
+        return bank;
+    };
+    RawPageHold coldTarget, coldManual;
+    const auto reference = prepare(true);
+    const auto bank = prepare(false);
+    struct Release {
+        RawPageHold& target;
+        RawPageHold& manual;
+        ~Release() {
+            target.release.store(true,std::memory_order_release);
+            manual.release.store(true,std::memory_order_release);
+        }
+    } release{coldTarget,coldManual};
+    const auto* source = bank->clip(101);
+    const auto* target = bank->clip(102);
+    const auto* manual = bank->clip(103);
+    require(source && source->followsTempo() && source->warpPlayer() && source->warpPlayer()->isRePitch() &&
+            !source->warpPlayer()->hasConstantClock() && target && target->warpPageReader() &&
+            target->warpPlayer() && target->warpPlayer()->isRePitch() && !target->warpPlayer()->hasConstantClock() &&
+            !target->warpPageReader()->wholeSourceFitsPageCache(),
+            "actual saved runtime keeps an outgoing native Warp and a long paged native target under the step");
+    const auto oldRegion = source->warpPlayer()->launchAt(wrapTick,oldHead);
+    const auto newRegion = target->warpPlayer()->launchAt(dueTick,static_cast<double>(selectedCue));
+    const auto oldPhase = source->warpPlayer()->sourcePhaseAt(oldRegion,cut);
+    const auto incomingPhase = target->warpPlayer()->sourcePhaseAt(newRegion,cut);
+    require(oldRegion.firstFrame == wrapAt && newRegion.firstFrame == cut && oldPhase && incomingPhase,
+            "both actual native players resolve their prepared placements at the heard frame");
+    if (rounded) {
+        require(std::abs((*oldPhase-static_cast<double>(oldSourceAtCut)) - (precise-dueTick)) < 1e-7 &&
+                std::abs((*incomingPhase-static_cast<double>(selectedCue)) - (precise-dueTick)) < 1e-7 &&
+                *incomingPhase != static_cast<double>(selectedCue),
+                "reusing a rounded musical cue would add the sample-grid residual to the incoming phase");
+    } else {
+        require(*oldPhase == static_cast<double>(oldSourceAtCut) && *incomingPhase == static_cast<double>(targetCue),
+                "actual native DSP phase at the rendered sample matches the independent inherited phase");
+    }
+    if (cold) ClipPlayback::setWarpRequestSnapshotProbeForTest(*target->warpPageReader(),&coldTarget.probe);
+    if (manualPress) require(manual && manual->warpPageReader(),"prepare separate manual native reader");
+
+    LaunchAudioRuntime runtime(bank,{1},blockSize);
+    LaunchAudioDriver driver(1);
+    Transport transport;
+    transport.play();
+    std::array<LaunchTransition,8> edges{};
+    std::size_t edgeCount = 0;
+    struct Edges { std::array<LaunchTransition,8>& values; std::size_t& count; } observes{edges,edgeCount};
+    std::array<float,blockSize> left{},right{};
+    bool immediateStop = false;
+    const auto through = [&](std::int64_t end) {
+        while (transport.position() < end) {
+            LaunchBlock block;
+            block.frames = static_cast<std::int32_t>(std::min<std::int64_t>(blockSize,end-transport.position()));
+            block.global = immediateStop ? LaunchQuantization::None : LaunchQuantization::Bar;
+            block.clock = &clock;
+            block.tickAtSample = [](const void* value,std::int64_t sample) noexcept {
+                return static_cast<const WarpArrangementClock*>(value)->secondsToTicks(static_cast<double>(sample)/sampleRate);
+            };
+            block.sampleAtTick = [](const void* value,std::int64_t tick) noexcept {
+                const auto& index = *static_cast<const WarpArrangementClock*>(value);
+                if (const auto exact = index.exactSampleAtTick(tick)) return *exact;
+                return static_cast<std::int64_t>(std::llround(index.ticksToSeconds(tick)*sampleRate));
+            };
+            std::ranges::fill(left,0.f); std::ranges::fill(right,0.f);
+            float* channels[]{left.data(),right.data()};
+            NodeIo io;
+            io.out=channels; io.channels=2; io.frames=block.frames; io.sampleRate=sampleRate;
+            {
+                const audio::CallbackScope scope;
+                runtime.begin(driver,block,transport,transport.position(),&observes,
+                    [](void* value,const LaunchTransition& edge,std::int64_t) noexcept {
+                        auto& result = *static_cast<Edges*>(value);
+                        if (result.count < result.values.size()) result.values[result.count++] = edge;
+                    });
+                runtime.overlay(1,io);
+                runtime.finish(driver);
+            }
+            transport.advance(block.frames);
+        }
+    };
+    const auto ready = [&](const LaunchAudioClip& clip) {
+        const audio::CallbackScope scope;
+        if (!clip.reserveWarpCue(targetPlacement,blockSize)) return false;
+        clip.warpPageReader()->releaseCue();
+        return true;
+    };
+    require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,10,101,incarnation}}),"post saved source");
+    through(cut-blockSize);
+    std::array<LaunchTrackStatus,1> status{};
+    LaunchStatusHeader header;
+    require(driver.readStatus(status,header) && status[0].clip == 101 && status[0].completedLoops == 1 &&
+            status[0].queued.action == LaunchQueuedAction::None && edgeCount == 1,
+            "actual outgoing run crossed the authored step and one repeat before private Follow");
+    const auto oldRun = status[0].run;
+    if (!cold) {
+        if (rounded) require(!ready(*target), "the rounded legacy boundary does not enter the exact-step forecast");
+        if (!ready(*target)) {
+            const audio::CallbackScope scope;
+            target->prefetchWarp(targetPlacement);
+        }
+        require(waitFor([&] { return ready(*target); }),"prepare the due target page for warm and precedence controls");
+    } else {
+        const auto preforecast = waitFor([&] { return coldTarget.blocked.load(std::memory_order_acquire); },
+                                        std::chrono::seconds(3));
+        require(preforecast,"the exact-step forecast itself requests the required raw page");
+        std::printf("  required page %lld forecast before explicit request %d\n",static_cast<long long>(nativeCuePage),preforecast);
+        require(waitFor([&] { return coldTarget.blocked.load(std::memory_order_acquire); }) && !ready(*target),
+                "actual required raw target page is held cold at the due source phase");
+    }
+    if (manualPress) {
+        // The shared source bank has one worker. Hold the manual page only
+        // after the distinct automatic target's cue has been certified warm.
+        require(!ready(*manual),"manual source page has not been warmed by the automatic target");
+        ClipPlayback::setWarpRequestSnapshotProbeForTest(*manual->warpPageReader(),&coldManual.probe);
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,30,103,incarnation}}),
+                "post the coincident cold quantized manual press");
+        through(cut-1);
+        require(waitFor([&] { return coldManual.blocked.load(std::memory_order_acquire); }) && !ready(*manual),
+                "the tied manual candidate's actual native page is cold");
+        require(ready(*target),"the coincident automatic cue is still warm");
+    }
+    through(cut);
+    if (stop) {
+        immediateStop = true;
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::StopTrack,1,{},{},incarnation}}),
+                "post an unquantized Stop at the same physical cut");
+    }
+    allocations.store(0);
+    audio::callbackFileIo.store(0);
+    through(cut+blockSize);
+    require(driver.readStatus(status,header) && status[0].queued.action == LaunchQueuedAction::None,
+            "the due operation is settled");
+    std::array<float,blockSize> expectedLeft{},expectedRight{};
+    float* outputs[]{expectedLeft.data(),expectedRight.data()};
+    AudioIo io{outputs,nullptr,2,0,blockSize,cut};
+    if (!stop)
+        renderLaunchAudio(io,0,blockSize,reference->clip(cold || manualPress ? 101 : 102),0,1.f,-1,
+                          cold || manualPress ? oldPlacement : targetPlacement);
+    const bool exact = left==expectedLeft && right==expectedRight;
+    std::printf("  cut %lld cue %lld active clip %lld run %llu transitions %zu sampled edge %lld stereo exact %d alloc %u io %llu\n",
+            static_cast<long long>(cut),static_cast<long long>(selectedCue),static_cast<long long>(status[0].clip),
+            static_cast<unsigned long long>(status[0].run),edgeCount,
+            static_cast<long long>(edgeCount>1 ? edges[1].sourceTick : -1),exact,allocations.load(),
+            static_cast<unsigned long long>(audio::callbackFileIo.load()));
+    require(allocations.load()==0 && audio::callbackFileIo.load()==0,"no callback allocation or file access");
+    if (cold || manualPress) {
+        require(status[0].clip==101 && status[0].run==oldRun && edgeCount==1 && exact,
+                "a blocked due cue preserves the old run and every stereo frame");
+        coldTarget.release.store(true,std::memory_order_release);
+        coldManual.release.store(true,std::memory_order_release);
+        through(cut+3*blockSize);
+        require(driver.readStatus(status,header) && status[0].clip==101 && status[0].run==oldRun && edgeCount==1,
+                "warming cannot replay the refused automatic or manual cut");
+    } else if (stop) {
+        require(status[0].clip==0 && edgeCount==2 && edges[1].newClip==0 && edges[1].sample==cut && exact,
+                "a tied explicit Stop clears the run and the private Follow never replaces it");
+    } else {
+        require(status[0].clip==102 && status[0].run!=oldRun && edgeCount==2 &&
+                edges[1].sample==cut && edges[1].tick==dueTick && edges[1].sourceTick==selectedCue && exact,
+                rounded ? "the declined rounded crop preserves the prior warm launch and stereo placement"
+                        : "warm paged Follow matches independently placed native stereo at the exact adopted phase");
+    }
+}
+
+void clockBounds() {
+    for (const double lateBpm : {1.e25, 1.e308}) {
+        TempoMap tempo;
+        tempo.events = {{0,120,0},{q,160,0},{7*q,lateBpm,0}};
+        const WarpArrangementClock clock(tempo,sampleRate);
+        require(clock.exactSampleAtTick(dueTick) == exactCut &&
+                clock.tickAtFrame(static_cast<double>(exactCut)) == static_cast<double>(dueTick),
+                "a late extreme rate leaves the earlier exact cut projection valid");
+        require(clock.maxTicksPerFrame() >= 0x1p63 && !clock.maximumWholeTicksPerFrame() &&
+                std::isfinite(clock.maxTicksPerFrame()) == (lateBpm < 1.e100),
+                "both finite-overlarge and nonfinite maxima refuse the integral Follow bound");
+    }
+    TempoMap tempo;
+    tempo.events = {{0,120,0},{q,160,0}};
+    const WarpArrangementClock clock(tempo,sampleRate);
+    require(clock.maximumWholeTicksPerFrame() == 321,
+            "the ordinary saved step has a bounded conservative maximum of 321 ticks per sample");
+}
+
+enum class Refresh { SameBank, ReplacementBeforeCut, ReplacementAtCut };
+
+void exerciseRefresh(Refresh kind) {
+    const bool replace = kind != Refresh::SameBank;
+    const bool atCut = kind == Refresh::ReplacementAtCut;
+    StoreFixture fixture(false,false);
+    const LaunchWarpPosition wanted{exactCut,dueTick,targetCue};
+    const LaunchWarpPosition outgoing{exactCut,wrapTick,oldHead};
+    fixture.store->db().exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=102");
+    const auto savedRows = rows::readModel(*fixture.store);
+    const auto tempo = TempoMap::fromRows(savedRows.tempo);
+    const auto image = readClipProject(*fixture.store,savedRows,true);
+    std::vector<std::string> errors;
+    const auto resident = prepareStoredLaunchProject(*image,tempo,sampleRate,2,blockSize,incarnation,errors);
+    require(resident && errors.empty() && resident->clip(102),"prepare independent resident target before Session loading");
+    fixture.store->db().exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=102");
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*fixture.store,{}, {2,sampleRate,blockSize}))
+        throw std::runtime_error(session.error());
+    session.transport().play();
+    using Output = std::array<float,blockSize>;
+    Output left{},right{};
+    struct Receipt {
+        std::array<LaunchTransition,4> edges{};
+        std::size_t size = 0;
+    } receipt;
+    const auto through = [&](std::int64_t end) {
+        while (session.transport().position() < end) {
+            const auto sample = session.transport().position();
+            const auto frames = static_cast<std::int32_t>(std::min<std::int64_t>(blockSize,end-sample));
+            std::ranges::fill(left,0.f);
+            std::ranges::fill(right,0.f);
+            float* channels[]{left.data(),right.data()};
+            AudioIo io{channels,nullptr,2,0,frames,sample};
+            bool rendered = false;
+            {
+                const audio::CallbackScope callback;
+                auto block = session.beginRender();
+                block.observeLaunchTransitions(&receipt,[](void* raw,const LaunchTransition& edge,std::int64_t) noexcept {
+                    auto& result = *static_cast<Receipt*>(raw);
+                    if (result.size < result.edges.size()) result.edges[result.size++] = edge;
+                });
+                rendered = block.process(io);
+            }
+            require(rendered,"render the normal Session generation");
+        }
+    };
+    const auto cueReady = [&](const LaunchAudioProject& bank) {
+        const auto* target = bank.clip(102);
+        if (!target || !target->warpPageReader()) return false;
+        const audio::CallbackScope callback;
+        if (!target->reserveWarpCue(wanted,blockSize)) return false;
+        target->warpPageReader()->releaseCue();
+        return true;
+    };
+    const auto helpTarget = [&](const LaunchAudioProject& bank) {
+        const auto* target = bank.clip(102);
+        require(target && target->warpPageReader(),"replacement retains a native paged target");
+        {
+            const audio::CallbackScope callback;
+            target->prefetchWarp(wanted);
+        }
+        require(waitFor([&] { return cueReady(bank); }),"the new bank's cue is explicitly warm before the deadline");
+    };
+    require(session.postLaunchGesture(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,10,101,
+                                                                  session.launchIncarnation()}}),
+            "queue the saved Re-Pitch source on the normal Session");
+    through(exactCut-blockSize);
+    std::array<LaunchTrackStatus,1> track{};
+    LaunchStatusHeader header;
+    require(session.readLaunchStatus(track,header) && track[0].clip == 101 &&
+            track[0].completedLoops == 1 && receipt.size == 1,"observe the active original run ahead of the cut");
+    const auto oldRun = track[0].run;
+    const auto* initial = TimedSceneOverlayTestAccess::audibleBank(session);
+    require(initial && waitFor([&] { return cueReady(*initial); }),"the actual Session forecast warms the original bank's cue");
+    const auto bankRevision = initial->pcmRevision();
+    if (atCut) through(exactCut);
+    const auto publications = session.graph().stats().published;
+    if (replace) {
+        fixture.write("replacement.wav",nativeOldFrames,false);
+        fixture.store->db().exec("UPDATE media_files SET rel_path='replacement.wav',"
+                                 "hash_blake3='native-linked-new-source' WHERE id=1");
+        require(session.refresh(*fixture.store),"ordinary Store refresh replaces the outgoing saved backing");
+    } else {
+        require(session.rebuild(),"ordinary same-source graph rebuild");
+    }
+    require(session.graph().stats().published == publications+1,"the owner published a distinct graph");
+    through(exactCut);
+    const auto* chosen = atCut ? TimedSceneOverlayTestAccess::publishedBank(session)
+                               : TimedSceneOverlayTestAccess::audibleBank(session);
+    require(chosen && (chosen->pcmRevision() != bankRevision) == replace &&
+            session.readLaunchStatus(track,header) && track[0].run == oldRun && track[0].clip == 101 &&
+            receipt.size == 1,
+            "the owner preserves the running track and only the replacement changes its bank revision");
+    const auto chosenRevision = chosen->pcmRevision();
+    helpTarget(*chosen);
+
+    allocations.store(0);
+    audio::callbackFileIo.store(0);
+    through(exactCut+blockSize);
+    const auto* adopted = TimedSceneOverlayTestAccess::audibleBank(session);
+    require(adopted && adopted->pcmRevision() == chosenRevision,
+            "the exact bank under comparison was actually selected by the due callback");
+    Output expectedLeft{},expectedRight{};
+    float* channels[]{expectedLeft.data(),expectedRight.data()};
+    AudioIo io{channels,nullptr,2,0,blockSize,exactCut};
+    const auto* comparison = replace ? adopted->clip(101) : resident->clip(102);
+    require(comparison,"the exact phase reference exists for the selected publication");
+    renderLaunchAudio(io,0,blockSize,comparison,0,1.f,-1,replace ? outgoing : wanted);
+    const bool exact = left == expectedLeft && right == expectedRight;
+    require(session.readLaunchStatus(track,header),"read due status after ordinary graph adoption");
+    const char* label = atCut ? "replacing at cut" : replace ? "replacing before cut" : "same bank";
+    std::printf("  %s refresh old/new bank %llu/%llu due clip %lld run %llu edges %zu exact %d alloc %u io %llu\n",
+        label,static_cast<unsigned long long>(bankRevision),
+        static_cast<unsigned long long>(adopted->pcmRevision()),static_cast<long long>(track[0].clip),
+        static_cast<unsigned long long>(track[0].run),receipt.size,exact,allocations.load(),
+        static_cast<unsigned long long>(audio::callbackFileIo.load()));
+    require(exact && allocations.load() == 0 && audio::callbackFileIo.load() == 0,
+            "the refreshed path renders exact stereo and does not do callback IO");
+    if (replace) {
+        require(track[0].clip == 101 && track[0].run == oldRun && receipt.size == 1,
+                "replacement invalidates the original Follow even when the new target window is already ready");
+        through(exactCut+3*blockSize);
+        require(receipt.size == 1,"the invalidated Follow never replays in the replacement bank");
+    } else {
+        require(track[0].clip == 102 && track[0].run != oldRun && receipt.size == 2 &&
+                receipt.edges[1].sample == exactCut && receipt.edges[1].sourceTick == targetCue,
+                "a same-bank graph replacement retains the certified exact Follow");
+    }
+}
+
+
+} // namespace authoredNativeFollow
+
 enum class NativeFollowCase {
     Warm, Cold, Manual, Stop, ProjectionChanged, ForecastOrder, StopTailAfterUnrelated, StopTailCold
 };
@@ -4974,6 +5452,14 @@ int main() {
                 for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold})
                     nativeLegatoHandoff(noGrid,testCase,noGrid ? 4 : 2,blockSize,outgoing);
         nativeLegatoHandoff(false,NativeFollowCase::ProjectionChanged,2,blockSize,NativeFollowSource::Native);
+        for (const auto mode : {authoredNativeFollow::Case::Warm, authoredNativeFollow::Case::Cold,
+                                authoredNativeFollow::Case::Manual, authoredNativeFollow::Case::Stop,
+                                authoredNativeFollow::Case::Rounded})
+            authoredNativeFollow::exercise(mode);
+        authoredNativeFollow::clockBounds();
+        authoredNativeFollow::exerciseRefresh(authoredNativeFollow::Refresh::SameBank);
+        authoredNativeFollow::exerciseRefresh(authoredNativeFollow::Refresh::ReplacementBeforeCut);
+        authoredNativeFollow::exerciseRefresh(authoredNativeFollow::Refresh::ReplacementAtCut);
         nativeLegatoHandoff(true,NativeFollowCase::Warm,5);
         nativeLegatoHandoff(true,NativeFollowCase::Warm,6);
         nativeLegatoHandoff(true,NativeFollowCase::Cold,6);

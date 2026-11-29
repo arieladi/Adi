@@ -84,6 +84,16 @@ public:
     }
     [[nodiscard]] bool hasConstantClock() const noexcept { return framesPerTick_ != 0; }
     [[nodiscard]] double constantFramesPerTick() const noexcept { return framesPerTick_; }
+    [[nodiscard]] std::optional<std::int64_t> maximumWholeClockTicksPerFrame() const noexcept {
+        return tempo_.maximumWholeTicksPerFrame();
+    }
+    [[nodiscard]] bool ownsExactSteppedGrid(std::int64_t tick, std::int64_t frame) const noexcept {
+        constexpr auto tickLimit = std::int64_t{1} << std::numeric_limits<double>::digits;
+        constexpr auto frameLimit = std::int64_t{1} << 50;
+        return tick >= 0 && tick < tickLimit && frame >= 0 && frame < frameLimit &&
+            tempo_.exactSampleAtTick(tick) == frame &&
+            tempo_.tickAtFrame(static_cast<double>(frame)) == static_cast<double>(tick);
+    }
     [[nodiscard]] bool sourceEndAtLeast(std::int64_t tick) const noexcept {
         return endTick_ >= static_cast<double>(tick);
     }

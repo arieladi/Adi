@@ -113,6 +113,12 @@ struct LaunchTransition {
     bool explicitImmediateStopTrack = false;
 };
 
+struct NativeLinkedFollowAuthority {
+    std::uint64_t pcmRevision = 0, run = 0;
+    std::int64_t sourceClip = 0;
+    explicit operator bool() const noexcept { return pcmRevision != 0; }
+};
+
 struct LaunchFollowRequest {
     LaunchRequest request;
     std::int64_t tick = 0;
@@ -120,6 +126,7 @@ struct LaunchFollowRequest {
     bool linked = false;
     std::int64_t minimumMusicalLapTicks = 0;
     bool recheckNativeLoopCue = false;
+    NativeLinkedFollowAuthority nativeAuthority{};
 };
 
 struct LaunchSceneTransition {
@@ -215,6 +222,8 @@ struct LaunchSink {
     bool (*keepsNativePlacement)(void*,std::int64_t track,std::int64_t clip,
                                  std::uint64_t run,bool continuous) noexcept = nullptr;
     void (*stagePairedScheduledCarry)(void*,std::span<const LaunchScheduledCarryCandidate,2>) noexcept = nullptr;
+    // Resolve the actual media bank in this forecast/deadline callback.
+    bool (*currentNativeFollowBank)(void*,std::uint64_t pcmRevision) noexcept = nullptr;
 };
 
 enum class TimedSceneActionKind { Start, Stop, Continue, KeepIdle };
@@ -292,6 +301,7 @@ private:
         std::int64_t physicalLaps = 0, minimumMusicalLapTicks = 0;
         bool recheckNativeLoopCue = false;
         bool explicitImmediateStopTrack = false;
+        NativeLinkedFollowAuthority nativeAuthority{};
     };
     [[nodiscard]] static bool supportsNativeLoopCue(const Pending&, const LaunchSlot*, LaunchSink) noexcept;
     struct Run {
@@ -339,6 +349,7 @@ private:
         float velocity = 1.0f;
     };
 
+    [[nodiscard]] static bool currentNativeFollow(const Track&,const Pending&,LaunchSink) noexcept;
     [[nodiscard]] Track* findTrack(std::int64_t) noexcept;
     void adopt(const LaunchBlock&, const LaunchView&, LaunchSink) noexcept;
     [[nodiscard]] bool valid(const LaunchRequest&, const LaunchBlock&, const LaunchView&) noexcept;
@@ -368,7 +379,7 @@ private:
         const LaunchSlot& target, const LaunchSlot* current, const LaunchBlock&, std::int64_t endSample) const noexcept;
     [[nodiscard]] std::optional<LaunchScheduledCarryCandidate> scheduledCarryCandidate(
         const Track&,const LaunchBlock&,const LaunchView&) const noexcept;
-    void prefetchLinkedLegato(const Track&, const LaunchView&, const LaunchBlock&, LaunchSink,
+    void prefetchLinkedLegato(Track&, const LaunchView&, const LaunchBlock&, LaunchSink,
                               std::int64_t endSample) const noexcept;
     [[nodiscard]] LaunchTrackStatus trackStatus(const Track&, const LaunchBlock&, const LaunchView&, std::int64_t,
         std::optional<LaunchSourceCue::ScheduledRepeat>*) const noexcept;

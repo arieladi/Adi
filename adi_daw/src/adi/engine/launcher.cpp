@@ -569,6 +569,7 @@ void Launcher::applyFollow(const LaunchFollowRequest& follow, const LaunchBlock&
             track.follow->linkedAdmission = LaunchCueAdmission::MusicalLinked;
             track.follow->minimumMusicalLapTicks = follow.minimumMusicalLapTicks;
             track.follow->recheckNativeLoopCue = follow.recheckNativeLoopCue;
+            track.follow->nativeAuthority = follow.nativeAuthority;
         }
     }
     if (request.kind == LaunchRequestKind::StopTrack) {
@@ -891,6 +892,12 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
         if (next) {
             auto pending = **next;
             next->reset();
+            if (next == &track.follow && !currentNativeFollow(track,pending,sink)) {
+                // A new media bank or source authority cannot inherit this
+                // exact-step cue as an ordinary unleased Follow.
+                tick = nextTick;
+                continue;
+            }
             if (usesPhysicalLaps(pending) && pending.grid != LaunchQuantization::None) {
                 const auto sample = block.sample + cursor;
                 const auto target = gridAtOrAfterSample(block,pending.grid,sample);
@@ -1537,10 +1544,24 @@ bool Launcher::supportsNativeLoopCue(const Pending& pending, const LaunchSlot* t
         sink.supportsNativeLoopCue && sink.supportsNativeLoopCue(sink.context,*target);
 }
 
-void Launcher::prefetchLinkedLegato(const Track& track, const LaunchView& view, const LaunchBlock& block,
+bool Launcher::currentNativeFollow(const Track& track,const Pending& pending, LaunchSink sink) noexcept {
+    const auto& authority = pending.nativeAuthority;
+    if (!authority) return true;
+    return track.run.serial == authority.run && track.run.clip == authority.sourceClip &&
+        !track.run.region && !track.run.physicalRegion && !track.run.nativePlacement &&
+        sink.currentNativeFollowBank && sink.currentNativeFollowBank(sink.context,authority.pcmRevision);
+}
+
+void Launcher::prefetchLinkedLegato(Track& track, const LaunchView& view, const LaunchBlock& block,
                                     LaunchSink sink, std::int64_t endSample) const noexcept {
     if (!track.follow || track.follow->linkedAdmission == LaunchCueAdmission::None || !track.run.clip) return;
     const auto& pending = *track.follow;
+    if (!currentNativeFollow(track,pending,sink)) {
+        // A source bank observed on the driver supersedes this cue even
+        // if an older bank is later republished before the deadline.
+        track.follow.reset();
+        return;
+    }
     const auto* target = findSlot(view,track.id,pending.scene);
     if (!occupied(target) || target->clip != pending.clip ||
         (pending.linkedAdmission == LaunchCueAdmission::MusicalLinked && target->physicalFrames > 0)) return;

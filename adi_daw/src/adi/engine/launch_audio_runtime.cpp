@@ -46,7 +46,9 @@ bool nativeLinkedTarget(const LaunchSlot& slot, const LaunchWarpSource& pages,
     if (slot.mode == LaunchMode::Repeat) return false;
     const auto looping = slot.loopEndTick > slot.loopStartTick;
     if (admission == LaunchCueAdmission::Linked) return !looping || !slot.fade;
-    if (admission != LaunchCueAdmission::MusicalLinked || !pages.player().hasConstantClock()) return false;
+    if (admission != LaunchCueAdmission::MusicalLinked) return false;
+    if (!pages.player().hasConstantClock())
+        return !looping && !slot.fade && slot.mode == LaunchMode::Trigger && pages.player().isRePitch();
     if (!looping) return true;
     // Even a cut immediately before the first wrap must fit the explicit
     // wrap list. Leave one sample for the independently rounded boundaries.
@@ -69,6 +71,18 @@ const LaunchSlot* nativeMusicalCueTarget(const LaunchAudioClip& clip, LaunchView
     if (slot == end || std::pair{slot->track,slot->scene} != key || slot->clip != clip.clip() ||
         !nativeLinkedTarget(*slot,*pages,LaunchCueAdmission::MusicalLinked,frames)) return nullptr;
     return slot;
+}
+
+bool exactDynamicMusicalCue(const LaunchBlock& block, const WarpClipPlayer& player,
+                            LaunchWarpPosition cue) noexcept {
+    if (player.hasConstantClock()) return true;
+    constexpr auto tickLimit = std::int64_t{1} << std::numeric_limits<double>::digits;
+    if (cue.anchorSourceTick < 0 || cue.anchorSourceTick >= tickLimit ||
+        !player.ownsExactSteppedGrid(cue.anchorTick,cue.frame) ||
+        block.tickAtSample(block.clock,cue.frame) != cue.anchorTick) return false;
+    const auto position = player.launchAt(static_cast<double>(cue.anchorTick),static_cast<double>(cue.anchorSourceTick));
+    return position.firstFrame == cue.frame &&
+        player.sourcePhaseAt(position,cue.frame) == static_cast<double>(cue.anchorSourceTick);
 }
 
 struct NativeCueWraps {
@@ -1726,16 +1740,36 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             // original path when a prepared clock pair or Arrangement wrap
             // can rebase the pending deadline.
             const auto* native = target ? nativeMusicalCueTarget(*target,call.view,next->request,call.runtime.maxFrames_) : nullptr;
-            if (!call.runtime.beforeClock_ && !call.arrangementLoop && source &&
+            const auto* targetWarp = native ? target->warpPlayer() : nullptr;
+            const auto* sourceWarp = source ? source->warpPlayer() : nullptr;
+            const bool dynamicNative = targetWarp && !targetWarp->hasConstantClock();
+            bool exactAuthoredGrid = !dynamicNative;
+            if (dynamicNative && sourceWarp && !source->usesPages() && sourceWarp->isRePitch() &&
+                !sourceWarp->hasConstantClock() && native->quantization == LaunchQuantization::Quarter) {
+                if (const auto grid = launch_quantize::nextGridTick(std::max(next->tick,edge.tick),
+                        LaunchQuantization::Quarter,call.block.meters)) {
+                    const auto frame = call.block.sampleAtTick(call.block.clock,*grid);
+                    exactAuthoredGrid = sourceWarp->ownsExactSteppedGrid(*grid,frame) &&
+                        targetWarp->ownsExactSteppedGrid(*grid,frame);
+                }
+            }
+            if (exactAuthoredGrid && !call.runtime.beforeClock_ && !call.arrangementLoop && source &&
                 (source->followsTempo() || source->latencySamples() > 0) && target &&
                 (needsWorkerCueLease(*target) || (native &&
                     nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),target->clip())))) {
                 // Shorter laps can put two adjacent wraps on one sample.
-                // The shared forecast and transition then keep the old path.
-                const auto ticksPerSample = static_cast<long double>(call.media->bpm()) * textproj::kPPQ /
-                    (60.0L * source->rate());
-                next->minimumMusicalLapTicks = static_cast<std::int64_t>(std::ceil(ticksPerSample));
-                next->recheckNativeLoopCue = native && native->loopEndTick > native->loopStartTick;
+                // For a step use the native reader's entire clock bound.
+                if (dynamicNative) {
+                    if (const auto bound = sourceWarp->maximumWholeClockTicksPerFrame()) {
+                        next->minimumMusicalLapTicks = *bound;
+                        next->nativeAuthority = {call.media->pcmRevision(),edge.newRun,edge.newClip};
+                    }
+                } else {
+                    const auto ticksPerSample = static_cast<long double>(call.media->bpm()) * textproj::kPPQ /
+                        (60.0L * source->rate());
+                    next->minimumMusicalLapTicks = static_cast<std::int64_t>(std::ceil(ticksPerSample));
+                    next->recheckNativeLoopCue = native && native->loopEndTick > native->loopStartTick;
+                }
             }
         }
         return next;
@@ -1871,6 +1905,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 if (sameReader(rendered->tails.data()[index].range)) return true;
             const auto remaining = call.frames - call.offset - offset;
             const LaunchWarpPosition position{call.block.sample + offset,tick,cue.tick};
+            if (nativeLinked && musicalLinked && !exactDynamicMusicalCue(call.block,nativePages->player(),position))
+                return false;
             // For Linked loops use the same full window as the forecast.
             // A shorter due slice could cross fewer wraps and calculate
             // a different union of source pages.
@@ -2014,6 +2050,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 nativeLinkedTarget(target,*native,forecast.admission,call.runtime.maxFrames_) && !native->wholeSourceFitsPageCache() &&
                 nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),target.clip)) {
                 const LaunchWarpPosition position{forecast.sample,forecast.tick,forecast.cue.tick};
+                if (forecast.admission == LaunchCueAdmission::MusicalLinked &&
+                    !exactDynamicMusicalCue(call.block,native->player(),position)) return;
                 const auto wraps = nativeCueWrapsWithConstantLap(call.block,target,position,call.runtime.maxFrames_,*native,
                                                      call.fixedTempoBpm,clip->rate(),forecast.admission);
                 if (wraps.bounded) clip->prefetchWarp(position,wraps.span(),wraps.demandFrames);
@@ -2109,6 +2147,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto& staged = ready[i];
             call.paired[i] = {pair[i],staged.reader,staged.wraps.carryFadeAt,staged.firstReset,staged.period};
         }
+    }, [](void* raw,std::uint64_t pcmRevision) noexcept {
+        const auto& call = *static_cast<Context*>(raw);
+        return !call.runtime.beforeClock_ && !call.arrangementLoop &&
+            call.media->pcmRevision() == pcmRevision;
     }};
     while (context.offset < frames) {
         block.sample = transport.sampleAt(context.offset);
