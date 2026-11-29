@@ -107,7 +107,13 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
             firstOutputFrame_ = checkedFrame(static_cast<double>(*held));
     }
     originRounding_ = originFrame - static_cast<double>(firstOutputFrame_);
-    endOutputFrame_ = checkedFrame(tempo_.frameAtTick(originTick_ + endTick) - originRounding_);
+    // Steady one-shots advance from the rounded tile origin on their relative clock.
+    const auto relativeEnd = steadyFramesPerTick_ != 0 && loopLengthTicks_ == 0 &&
+        endTick < 0x1p53 && endTick == std::trunc(endTick)
+        ? tempo_.exactPrefixSample(static_cast<std::int64_t>(endTick)) : std::nullopt;
+    endOutputFrame_ = checkedFrame(relativeEnd
+        ? static_cast<double>(firstOutputFrame_ + *relativeEnd)
+        : tempo_.frameAtTick(originTick_ + endTick) - originRounding_);
     endFileFrame_ = static_cast<double>(plan.sourceFrames);
     if (steadyFramesPerTick_ == 0) endFileFrame_ = std::min(endFileFrame_, sourceAtTick(endTick));
     if (loopLengthTicks_ > 0) {
