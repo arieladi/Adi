@@ -40,12 +40,12 @@ Sensitivity (Slice by Transient) picks one of 21 lists found when the sample is
 prepared, 0 % to 100 % in 5 % steps; 50 %, the default, is the list OneShot
 found before the control existed (above 0.05 and three times the envelope, 10
 ms apart), each step 2^(1/5) stricter or looser. Up to 64 slices in each.
-Slices placed by hand (Slice by Manual) live in the sample slot's state as its
-optional `slices` field (frames; 0 is always a slice); `prepareSampleSlices` in
-`src/adi/sample_slots.cpp` sets the list, so adding, moving and deleting a
-marker are each one Undo step, and `OneShot::transientSlices` gives the window
-the transient list to turn a transient into a marker. Changing Sensitivity
-leaves the markers alone.
+Hand-placed Manual and Transient markers live in separate lists in the
+device's `slices` state. Frame 0 is implicit. `prepareSampleSlices` in
+`src/adi/sample_slots.cpp` changes one list in one Undo step. It leaves the
+sample bytes and the Warp map intact. `OneShot::transientSlices` returns the
+selected detector list with hand-placed Transient markers merged in.
+Changing Sensitivity leaves those authored positions in place.
 Reverse and Crop (Simpler's context-menu commands) are `prepareSampleReverse`
 and `prepareSampleCrop` in `src/adi/sample_slots.cpp`: each writes a changed
 copy of the slot's sample to `Samples/Processed/Reverse` or `.../Crop` in the
@@ -83,9 +83,18 @@ independent pitch changes and loop crossfades are bypassed while warped.
 The sample tempo establishes the fit when `Warp as` is zero. Enter a number
 of quarter notes to give the sample an explicit duration, then use
 `Warp duration` to halve or double it. The fit follows tempo changes while
-a note sounds. This mode fits two endpoints. Importing intermediate Warp
-Markers and the modes that stretch time independently of pitch need their
-own work.
+a note sounds.
+
+A musical Re-Pitch clip can supply a sample region, loop bounds and a Warp
+map. With two endpoints OneShot uses the affine fit. With interior markers
+it keeps the source window and original AWRP bytes in the source-bound
+`warp` state, separately from the PCM and slice markers. Playback advances
+in musical time and reads source frames by linear interpolation between
+adjacent markers. Loop wraps and Beat Slice divisions follow that clock.
+Snap still resolves the bounds against the source waveform. Turning Warp
+off during a note keeps its current read position and resumes ordinary
+pitched playback. Warp modes that stretch time independently of pitch
+remain open.
 
 Since DEV-21 step 1 the ranges, units and defaults of the controls OneShot
 shares with Simpler are Live 12.4's own, read from the default Simpler preset
@@ -139,5 +148,6 @@ Tests cover independent synthetic gain/pitch oracles, event timing,
 state/file round trips, immutable replacement and clearing, sample publication
 during rendering, real-Pd wiring and allocation/deallocation checks. Failure
 plants prove the synthetic oracles reject wrong gain and timing. No measured
-Live 11 or Live 12 output fixture is included. Warp, proprietary filter models,
-waveform/zone editing and the other original #206 parity gaps remain open.
+Live 11 or Live 12 output fixture is included. The remaining Warp modes,
+proprietary filter models, waveform editing and the other original #206
+parity gaps remain open.
