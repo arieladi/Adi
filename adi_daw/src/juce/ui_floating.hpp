@@ -4,6 +4,7 @@
 #include "adi/engine/scope.hpp"
 #include "ui_shell.hpp"
 #include <array>
+#include <span>
 #include <thread>
 #include <vector>
 namespace adi::ui {
@@ -135,4 +136,10 @@ void syncMixView(FloatingHost &, AdiRootComponent &, bool restore = false);
 // One project-owned analyzer window, following selection when opened for a channel. Main
 // remains the default for the Mix/Info analyzer. Its Mix View button returns to that channel.
 bool showAnalyzerWindow(FloatingHost &, AdiRootComponent &, std::int64_t track);
+
+inline constexpr char kAgentProposalWindow[] = "Proposed change";
+using AgentProposalDecision = std::function<bool(const std::string &, bool approve)>;
+bool showAgentProposal(FloatingHost &, const BrowserPanel::AgentCard &, juce::String changes,
+                       AgentProposalDecision);
+void syncAgentProposal(FloatingHost &, std::span<const BrowserPanel::AgentCard>);
 } // namespace adi::ui

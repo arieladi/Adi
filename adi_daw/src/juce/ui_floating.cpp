@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <chrono>
 namespace adi::ui {
 namespace {
@@ -131,6 +132,8 @@ struct FloatingHost::Entry {
             return style;
         }
         bool keyPressed(const juce::KeyPress &k, juce::Component *) override {
+            if (k == AppCommands::stopAgentKey())
+                return h.commands_.key(k, h.root_, false);
             // Esc closes an owned window, when it reaches the window: a plug-in that takes the key
             // keeps it (WIN-03).
             if (e.ownedKind && k == juce::KeyPress(juce::KeyPress::escapeKey)) {
@@ -143,6 +146,13 @@ struct FloatingHost::Entry {
                 h.zoom(e.key, id == AppCommands::ZoomIn);
                 return true;
             }
+            if (e.component.getComponent() == &h.root_.mixViewPanel) {
+                if (id == AppCommands::CommandPalette)
+                    return h.root_.openFloatingSearch(h.root_.mixViewPanel);
+                if ((id == AppCommands::ToggleBrowser || k == juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                    h.root_.closeAgentConversation())
+                    return true;
+            }
             if (e.key == "Mix View" && (id == AppCommands::FocusBrowser || id == AppCommands::SearchBrowser))
                 return h.root_.mixViewPanel.focusChannelSearch();
             return h.commands_.key(k, h.root_, !e.ownedKind);
@@ -151,8 +161,10 @@ struct FloatingHost::Entry {
         bool keyStateChanged(bool isKeyDown, juce::Component *) override { return h.root_.keyStateChanged(isKeyDown); }
         void closeButtonPressed() override {
             e.closing = true;
-            if (e.component.getComponent() == &h.root_.mixViewPanel)
+            if (e.component.getComponent() == &h.root_.mixViewPanel) {
+                h.root_.closeAgentConversation(false);
                 h.root_.mixViewPanel.stack.suspendParameters(true);
+            }
             setVisible(false);
         }
         // WIN-02: saved once it stands still after a move, so it keeps its place after a kill; kept on a
@@ -196,6 +208,98 @@ struct FloatingHost::Entry {
     };
     std::unique_ptr<Window> window;
 };
+namespace {
+class AgentProposalPane final : public juce::Component {
+public:
+    explicit AgentProposalPane(FloatingHost &host) : host_(host) {
+        request_.setColour(juce::Label::textColourId, look::text);
+        state_.setColour(juce::Label::textColourId, look::textDim);
+        changes_.setComponentID("changes");
+        changes_.setMultiLine(true, true);
+        changes_.setReadOnly(true);
+        changes_.setScrollbarsShown(true);
+        changes_.setCaretVisible(false);
+        changes_.setColour(juce::TextEditor::backgroundColourId, look::ink);
+        changes_.setColour(juce::TextEditor::textColourId, look::text);
+        apply_.setComponentID("apply");
+        reject_.setComponentID("reject");
+        apply_.setColour(juce::TextButton::buttonColourId, look::accent);
+        apply_.setColour(juce::TextButton::textColourOffId, look::ink);
+        apply_.onClick = [this] { decide(true); };
+        reject_.onClick = [this] { decide(false); };
+        for (auto *child : std::array<juce::Component *, 5>{&request_, &state_, &changes_, &apply_, &reject_})
+            addAndMakeVisible(child);
+        setSize(650, 490);
+    }
+
+    void show(const BrowserPanel::AgentCard &card, const juce::String &changes, AgentProposalDecision decision) {
+        id_ = card.id;
+        decision_ = std::move(decision);
+        request_.setText(juce::String::fromUTF8(card.request.c_str()), juce::dontSendNotification);
+        changes_.setText(changes, false);
+        changes_.setCaretPosition(0);
+        update(card);
+    }
+
+    const std::string &proposal() const noexcept { return id_; }
+
+    void update(const BrowserPanel::AgentCard &card) {
+        state_.setText(BrowserPanel::agentCardDetail(card), juce::dontSendNotification);
+        apply_.setEnabled(card.moved == BrowserPanel::AgentCard::Moved::No);
+    }
+
+    void paint(juce::Graphics &graphics) override { graphics.fillAll(look::panel); }
+
+    void resized() override {
+        auto area = getLocalBounds().reduced(12);
+        request_.setBounds(area.removeFromTop(26));
+        state_.setBounds(area.removeFromTop(22));
+        auto buttons = area.removeFromBottom(26);
+        area.removeFromBottom(8);
+        changes_.setBounds(area);
+        apply_.setBounds(buttons.removeFromLeft(76));
+        buttons.removeFromLeft(6);
+        reject_.setBounds(buttons.removeFromLeft(76));
+    }
+
+private:
+    void decide(bool approve) {
+        if (approve && !apply_.isEnabled()) return;
+        if (decision_ && decision_(id_, approve)) host_.requestClose(kAgentProposalWindow);
+    }
+
+    FloatingHost &host_;
+    std::string id_;
+    AgentProposalDecision decision_;
+    juce::Label request_, state_;
+    juce::TextEditor changes_;
+    juce::TextButton apply_{"Apply"}, reject_{"Reject"};
+};
+} // namespace
+
+bool showAgentProposal(FloatingHost &host, const BrowserPanel::AgentCard &card, juce::String changes,
+                       AgentProposalDecision decide) {
+    host.collect();
+    if (auto *open = dynamic_cast<AgentProposalPane *>(host.content(kAgentProposalWindow))) {
+        open->show(card, changes, std::move(decide));
+        host.show(kAgentProposalWindow, true);
+        if (auto *window = host.window(kAgentProposalWindow); window && window->isOnDesktop())
+            window->toFront(true);
+        return true;
+    }
+    auto pane = std::make_unique<AgentProposalPane>(host);
+    pane->show(card, changes, std::move(decide));
+    return host.openView(kAgentProposalWindow, 0, std::move(pane), {}, true, {}, true);
+}
+
+void syncAgentProposal(FloatingHost &host, std::span<const BrowserPanel::AgentCard> cards) {
+    auto *open = dynamic_cast<AgentProposalPane *>(host.content(kAgentProposalWindow));
+    if (!open) return;
+    const auto selected = std::ranges::find(cards, open->proposal(), &BrowserPanel::AgentCard::id);
+    if (selected == cards.end()) host.requestClose(kAgentProposalWindow);
+    else open->update(*selected);
+}
+
 FloatingHost::FloatingHost(AdiRootComponent &r, AppCommands &c, ViewStateStore &s,
                            engine::ProjectView &p, std::function<bool(std::int64_t)> alive,
                            bool native)
@@ -431,8 +535,10 @@ void FloatingHost::frame(const std::string &key) {
     auto &e = *it->second;
     if (!alive_(e.device)) {
         e.closing = true;
-        if (e.component.getComponent() == &root_.mixViewPanel)
+        if (e.component.getComponent() == &root_.mixViewPanel) {
+            root_.closeAgentConversation(false);
             root_.mixViewPanel.stack.suspendParameters(true);
+        }
         e.window->setVisible(false);
         return;
     }
@@ -494,8 +600,10 @@ void FloatingHost::close(const std::string &key) {
     auto &e = *it->second;
     e.window->place.save = nullptr; // closed: its last place is the one saved now
     save(e, false);
-    if (e.component.getComponent() == &root_.mixViewPanel)
+    if (e.component.getComponent() == &root_.mixViewPanel) {
+        root_.closeAgentConversation(false);
         root_.mixViewPanel.stack.suspendParameters(true);
+    }
     // Gone before its content leaves it: an empty window never shows (the director's R3).
     e.window->setVisible(false);
     e.window->clearContentComponent();
@@ -536,8 +644,10 @@ void FloatingHost::closeAll(bool remember) {
     while (!entries_.empty()) {
         auto &e = *entries_.begin()->second;
         save(e, remember);
-        if (e.component.getComponent() == &root_.mixViewPanel)
+        if (e.component.getComponent() == &root_.mixViewPanel) {
+            root_.closeAgentConversation(false);
             root_.mixViewPanel.stack.suspendParameters(true);
+        }
         e.window->setVisible(false);
         e.window->clearContentComponent();
         if (e.dock && e.component) {

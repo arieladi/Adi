@@ -10,6 +10,7 @@
 #include "ui_computer_midi_keys.hpp"
 #include "ui_controls.hpp"
 #include "ui_floating.hpp"
+#include "ui_palette.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/interchange/midi_clip_file.hpp"
@@ -42,6 +43,149 @@
 #include <unordered_map>
 #include <vector>
 namespace adi::ui {
+
+class FloatingSearchOverlay final : public juce::Component, private juce::FocusChangeListener {
+  public:
+    explicit FloatingSearchOverlay(AdiRootComponent &root) : search(root) {
+        setVisible(false);
+        addChildComponent(search);
+        search.onDismiss = [this](bool heldFocus) {
+            setVisible(false);
+            const auto focus = std::exchange(previousFocus_, {});
+            if (restoreFocus_ && heldFocus && focus && focus->isShowing() && focus->getWantsKeyboardFocus())
+                focus->grabKeyboardFocus();
+        };
+        juce::Desktop::getInstance().addFocusChangeListener(this);
+    }
+    ~FloatingSearchOverlay() override {
+        juce::Desktop::getInstance().removeFocusChangeListener(this);
+        close(false);
+    }
+
+    void openOn(juce::Component &surface) {
+        if (getParentComponent() != &surface) {
+            close(false);
+            surface.addChildComponent(*this);
+        }
+        if (!isVisible())
+            previousFocus_ = juce::Component::getCurrentlyFocusedComponent();
+        restoreFocus_ = true;
+        top_ = surface.getTopLevelComponent();
+        setBounds(surface.getLocalBounds());
+        setVisible(true);
+        toFront(false);
+        search.open();
+    }
+    void close(bool restoreFocus) {
+        restoreFocus_ = restoreFocus;
+        search.dismiss();
+    }
+    void resized() override {
+        search.setBounds(0, 0, std::clamp(getWidth() - 16, 0, FloatingSearch::kWidth), search.getHeight());
+        centreSearch();
+    }
+    void childBoundsChanged(juce::Component *child) override {
+        if (child == &search)
+            centreSearch();
+    }
+    void parentSizeChanged() override {
+        if (auto *parent = getParentComponent())
+            setBounds(parent->getLocalBounds());
+    }
+    void parentHierarchyChanged() override {
+        if (isVisible() && getTopLevelComponent() != top_.getComponent())
+            close(false);
+    }
+    void paint(juce::Graphics &g) override { g.fillAll(juce::Colours::black.withAlpha(0.34f)); }
+    void mouseDown(const juce::MouseEvent &) override { close(true); }
+
+    FloatingSearch search;
+    juce::Component *underlyingFocus() const noexcept { return previousFocus_.getComponent(); }
+
+  private:
+    void globalFocusChanged(juce::Component *focus) override {
+        if (isVisible() && focus != this && (!focus || !isParentOf(focus)))
+            close(false);
+    }
+    void centreSearch() {
+        search.setTopLeftPosition((getWidth() - search.getWidth()) / 2,
+                                   std::clamp(getHeight() - search.getHeight(), 0, 48));
+    }
+    juce::Component::SafePointer<juce::Component> previousFocus_, top_;
+    bool restoreFocus_ = false;
+};
+
+class DetachedAgentConversation final : public juce::Component {
+  public:
+    explicit DetachedAgentConversation(AdiRootComponent &root) : browser(root) {
+        setVisible(false);
+        addAndMakeVisible(browser);
+        browser.ask.getTextValue().referTo(root.browser.ask.getTextValue());
+        const auto forward = [&root](auto member) {
+            return [&root, member](const std::string &id) {
+                if (auto action = root.browser.*member)
+                    action(id);
+            };
+        };
+        browser.onApplyCard = forward(&BrowserPanel::onApplyCard);
+        browser.onRejectCard = forward(&BrowserPanel::onRejectCard);
+        browser.onOpenCardList = forward(&BrowserPanel::onOpenCardList);
+        browser.onAskAgain = forward(&BrowserPanel::onAskAgain);
+        browser.onSubmitAsk = [&root](std::string line) {
+            if (auto ask = root.onAskAgent)
+                return ask(std::move(line), true);
+            return false;
+        };
+    }
+
+    bool show(juce::Component &host, int width, bool left, juce::Component *focus) {
+        if (!getParentComponent()) {
+            if (!browser.chooseAgentPane())
+                return false;
+            previousFocus_ = focus && focus->getTopLevelComponent() == host.getTopLevelComponent() ? focus : nullptr;
+            host.addChildComponent(*this);
+        }
+        width_ = width;
+        left_ = left;
+        browser.ask.syncDraft();
+        parentSizeChanged();
+        setVisible(true);
+        toFront(false);
+        if (browser.isShowing())
+            browser.grabKeyboardFocus();
+        return true;
+    }
+    bool close(bool restoreFocus) {
+        auto *host = getParentComponent();
+        if (!host)
+            return false;
+        const auto *active = getCurrentlyFocusedComponent();
+        const bool heldFocus = !active || active == this || isParentOf(active);
+        const auto focus = std::exchange(previousFocus_, {});
+        const bool sameWindow = focus && focus->getTopLevelComponent() == host->getTopLevelComponent();
+        setVisible(false);
+        host->removeChildComponent(this);
+        if (restoreFocus && heldFocus && sameWindow && focus && focus->isShowing() && focus->getWantsKeyboardFocus())
+            focus->grabKeyboardFocus();
+        return true;
+    }
+    void resized() override { browser.setBounds(getLocalBounds()); }
+    void parentSizeChanged() override {
+        if (const auto *host = getParentComponent()) {
+            const int gap = look::gap;
+            const int width = std::clamp(width_, 0, std::max(0, host->getWidth() - 2 * gap));
+            setBounds(left_ ? gap : host->getWidth() - width - gap, 0, width, host->getHeight());
+        }
+    }
+
+    BrowserPanel browser;
+
+  private:
+    juce::Component::SafePointer<juce::Component> previousFocus_;
+    int width_ = 0;
+    bool left_ = true;
+};
+
 namespace {
 bool deviceOrTrackEditCommand(int id) noexcept {
     return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
@@ -167,13 +311,13 @@ void AppCommands::reload() {
     if (const auto overrides = settings_.get("shortcuts.overrides"); overrides.is_object())
         for (const auto &[stable, chords] : overrides.items()) {
             const int command = commandFor(stable);
-            if (command == 0 || !chords.is_array())
+            if (command == 0 || command == StopAgent || !chords.is_array())
                 continue;
             auto *mappings = manager.getKeyMappings();
             mappings->clearAllKeyPresses(command);
             for (const auto &chord : chords)
                 if (chord.is_string())
-                    if (const auto key = parseChord(chord.get<std::string>()))
+                    if (const auto key = parseChord(chord.get<std::string>()); key && *key != stopAgentKey())
                         mappings->addKeyPress(command, *key);
         }
     if (active_ && armModeChanged)
@@ -183,6 +327,8 @@ settings::Value AppCommands::userKeys() const {
     auto out = settings::Value::object();
     const auto *mappings = manager.getKeyMappings();
     for (int id = PlayStop; id <= LastId; ++id) {
+        if (id == StopAgent)
+            continue;
         juce::ApplicationCommandInfo info(id);
         const_cast<AppCommands *>(this)->getCommandInfo(id, info);
         std::vector<std::string> mine, theirs;
@@ -198,12 +344,22 @@ settings::Value AppCommands::userKeys() const {
     return out;
 }
 bool AppCommands::storeUserKeys(std::string &why) {
+    // JUCE's mapping editor can reassign another command's key even if that command is read-only.
+    auto *mappings = manager.getKeyMappings();
+    const auto fixed = stopAgentKey();
+    const auto stopKeys = mappings->getKeyPressesAssignedToCommand(StopAgent);
+    if (stopKeys.size() != 1 || stopKeys[0] != fixed || mappings->findCommandForKeyPress(fixed) != StopAgent) {
+        mappings->removeKeyPress(fixed);
+        mappings->clearAllKeyPresses(StopAgent);
+        mappings->addKeyPress(StopAgent, fixed);
+    }
     const auto held = settings_.get("shortcuts.overrides");
     auto keys = userKeys();
     if (held.is_object()) {
-        const auto *mappings = manager.getKeyMappings();
         for (const auto &[stable, chords] : held.items()) {
             const int command = commandFor(stable);
+            if (command == StopAgent)
+                continue;
             // A stable id this build does not know (a later build's command) keeps its keys.
             if (command == 0) {
                 keys[stable] = chords;
@@ -418,6 +574,9 @@ const StableEntry *stableEntry(int id) noexcept {
         {"file.open-backup", "File"}, // OpenBackup
         {"edit.consolidate", "Edit"}, // ConsolidateMidi
         {"options.audio-engine", "Options"}, // AudioEngine
+        {"view.command-palette", "View"}, // CommandPalette
+        {"options.stop-agent", "Options"}, // StopAgent
+        {"options.rearm-agent", "Options"}, // RearmAgent
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -457,6 +616,9 @@ int AppCommands::commandFor(const std::string &stable) noexcept {
         if (const auto *e = stableEntry(id); e != nullptr && stable == e->id)
             return id;
     return 0;
+}
+juce::KeyPress AppCommands::stopAgentKey() noexcept {
+    return {juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier, 0};
 }
 std::string AppCommands::chordText(const juce::KeyPress &k) {
     std::string out;
@@ -667,9 +829,18 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Favorite", "Toggle Red Collection",
                                   "Toggle Orange Collection", "Toggle Yellow Collection", "Toggle Green Collection",
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
-                                  "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off"};
+                                  "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
+                                  "Floating Search...", "Stop Agent", "Re-arm Agent"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
+    if (id == StopAgent || id == RearmAgent) {
+        if (id == StopAgent) {
+            info.flags |= juce::ApplicationCommandInfo::readOnlyInKeyEditor;
+            info.addDefaultKeypress(stopAgentKey().getKeyCode(), stopAgentKey().getModifiers());
+        }
+        info.setActive(active_ != nullptr && active_->agentCommandEnabled(id));
+        return;
+    }
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
         if (id != ToggleFavorite)
             info.addDefaultKeypress('1' + id - ToggleCollectionRed, 0);
@@ -1234,6 +1405,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress('e', cmd | shift);
         info.setActive(active_ != nullptr && active_->midiClipForExport() != 0);
         break;
+    case CommandPalette:
+        info.addDefaultKeypress('p', cmd);
+        info.setActive(active_ != nullptr);
+        break;
     case ExportAudio: // manual 5.2.1 and §41.3: Ctrl/Cmd+Shift+R
         info.addDefaultKeypress('r', cmd | shift);
         break;
@@ -1304,6 +1479,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(false);
 }
 bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, bool allowComputerMidi) {
+    if (pressed == stopAgentKey()) {
+        activate(root);
+        root.command(StopAgent);
+        return true;
+    }
     if (!root.isEnabled())
         return true;
     activate(root);
@@ -1436,6 +1616,15 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
         else
             root_.showPlaybackProblems();
     };
+    addChildComponent(agentNotice);
+    agentNotice.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+    agentNotice.setTitle("AI conversation");
+    agentNotice.setTooltip("Open the AI conversation.");
+    agentNotice.getProperties().set(controls::iconTooltip, true);
+    agentNotice.onClick = [this] {
+        if (agentNotice.isVisible())
+            root_.showAgentConversation(false);
+    };
     addChildComponent(showExportedFile);
     showExportedFile.setTitle("Show Exported File");
     showExportedFile.onClick = [this] {
@@ -1477,6 +1666,14 @@ bool StatusBar::setPlaybackProblems(const std::vector<std::string> &problems) {
     repaint();
     return true;
 }
+void StatusBar::setAgentNotice(bool answerReady, bool proposalWaiting) {
+    const bool visible = answerReady || proposalWaiting;
+    if (agentNotice.isVisible() == visible)
+        return;
+    agentNotice.setVisible(visible);
+    resized();
+    repaint();
+}
 void StatusBar::setMissingCueOutput(std::optional<int> firstChannel) {
     if (firstChannel == missingCueOutput_)
         return;
@@ -1511,6 +1708,10 @@ void StatusBar::resized() {
     mixerToggle.setBounds(w - 86, 11, 36, 16);
     mixerOptions.setBounds(w - 49, 11, 8, 16);
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
+    if (agentNotice.isVisible()) {
+        agentNotice.setBounds(actions.removeFromRight(actions.getHeight()));
+        actions.removeFromRight(4);
+    }
     if (showExportedFile.isVisible()) {
         showExportedFile.setBounds(actions.removeFromRight(64));
         actions.removeFromRight(4);
@@ -1672,12 +1873,19 @@ void StatusBar::paint(juce::Graphics &g) {
         controls::roundButton(g, c, state);
         look::triangle(g, c.reduced(5.f), -juce::MathConstants<float>::halfPi, controls::labelColour(state));
     }
+    if (agentNotice.isVisible() && !agentNotice.getBounds().isEmpty()) {
+        const auto bounds = agentNotice.getBounds().toFloat();
+        const auto state = controls::stateOf(false, agentNotice.isOver(), agentNotice.isDown(), agentNotice.isEnabled());
+        controls::roundButton(g, bounds, state);
+        look::agentSpark(g, bounds.reduced(2.f), look::accent);
+    }
     g.setColour(look::text);
     g.setFont(look::font(look::fontHeading));
     const auto actionWidth = (audioSettings.isVisible() ? audioSettings.getWidth() + 4 : 0) +
                              (playbackIssues.isVisible() ? playbackIssues.getWidth() + 4 : 0) +
                              (showExportedFile.isVisible() ? showExportedFile.getWidth() + 4 : 0) +
-                             (cancelTrackRender.isVisible() ? cancelTrackRender.getWidth() + 4 : 0);
+                             (cancelTrackRender.isVisible() ? cancelTrackRender.getWidth() + 4 : 0) +
+                             (agentNotice.isVisible() ? agentNotice.getWidth() + 4 : 0);
     auto textArea = message.reduced(8, 0).withTrimmedRight(actionWidth);
     if (exportProgressText_.isNotEmpty())
         g.drawText(exportProgressText_, textArea.removeFromLeft(128), juce::Justification::centredLeft);
@@ -1701,14 +1909,15 @@ void BrowserResizer::mouseDown(const juce::MouseEvent &event) {
     if (!event.mods.isLeftButtonDown() || root_.browserArea().isEmpty()) return;
     const auto &panels = root_.state().panels;
     const int direction = panels.slotOf(Panel::Browser) == 0 ? 1 : -1;
-    drag_ = Drag{root_.browserArea().getWidth() + look::gap, panels.find(Panel::Browser)->width, direction};
+    const bool agent = root_.browser.agentChosen();
+    drag_ = Drag{root_.browserArea().getWidth() + look::gap, root_.browserWidthPreference(agent), direction, agent};
 }
 void BrowserResizer::mouseDrag(const juce::MouseEvent &event) {
-    if (drag_)
+    if (drag_ && drag_->agent == root_.browser.agentChosen())
         root_.resizeBrowser(drag_->visibleWidth + drag_->direction * event.getDistanceFromDragStartX());
 }
 void BrowserResizer::mouseUp(const juce::MouseEvent &) {
-    if (drag_ && root_.state().panels.find(Panel::Browser)->width != drag_->storedWidth)
+    if (drag_ && root_.browserWidthPreference(drag_->agent) != drag_->storedWidth)
         (void)root_.persist();
     drag_.reset();
 }
@@ -1725,6 +1934,12 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     // Live's look for everything this window holds (ui_look.hpp).
     setLookAndFeel(&look::liveLook());
     browser.syncPreviewToggle();
+    browser.onAgentPaneChanged = [this] {
+        if (agentConversation_ && !browser.agentChosen())
+            closeAgentConversation();
+        else
+            resized();
+    };
     undoHistory.setLookAndFeel(&look::liveLook());
     auto& store = submitter_.store();
     const auto opening = store.openingHistory();
@@ -1824,6 +2039,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     juce::Desktop::getInstance().addFocusChangeListener(this);
 }
 AdiRootComponent::~AdiRootComponent() {
+    floatingSearch_.reset();
+    detachedAgentConversation_.reset();
     playbackProblemsWindow_.reset();
     juce::Desktop::getInstance().removeFocusChangeListener(this);
     releaseComputerMidiKeys();
@@ -1831,6 +2048,112 @@ AdiRootComponent::~AdiRootComponent() {
     commands_.detach(*this);
     setLookAndFeel(nullptr);
     undoHistory.setLookAndFeel(nullptr);
+}
+bool AdiRootComponent::openFloatingSearch() {
+    const auto *focus = juce::Component::getCurrentlyFocusedComponent();
+    const bool dockedMix = state_.mixView && !state_.mixViewDetached;
+    const bool detachedMix = state_.mixViewDetached && mixViewPanel.isShowing() && focus &&
+        mixViewPanel.getTopLevelComponent() != getTopLevelComponent() &&
+        mixViewPanel.getTopLevelComponent() == focus->getTopLevelComponent();
+    return openFloatingSearch(dockedMix || detachedMix ? static_cast<juce::Component &>(mixViewPanel) : *this);
+}
+bool AdiRootComponent::openFloatingSearch(juce::Component &surface) {
+    if (!isEnabled() || (&surface != this && &surface != &mixViewPanel))
+        return false;
+    if (&surface == &mixViewPanel)
+        closeAgentConversation();
+    if (!floatingSearch_) {
+        floatingSearch_ = std::make_unique<FloatingSearchOverlay>(*this);
+        floatingSearch_->search.onSubmitAgent = [this](std::string line) {
+            if (auto ask = onAskAgent)
+                return ask(std::move(line), floatingSearch_->getParentComponent() == &mixViewPanel);
+            return false;
+        };
+    }
+    floatingSearch_->search.setAgentAvailable(floatingSearchAgentAvailable_ && static_cast<bool>(onAskAgent));
+    floatingSearch_->openOn(surface);
+    return true;
+}
+void AdiRootComponent::setFloatingSearchAgentAvailable(bool available) {
+    floatingSearchAgentAvailable_ = available;
+    if (floatingSearch_)
+        floatingSearch_->search.setAgentAvailable(available && static_cast<bool>(onAskAgent));
+}
+void AdiRootComponent::refreshFloatingSearchSources() {
+    if (floatingSearch_)
+        floatingSearch_->search.refreshSources();
+}
+FloatingSearch *AdiRootComponent::floatingSearch() noexcept {
+    return floatingSearch_ ? &floatingSearch_->search : nullptr;
+}
+void AdiRootComponent::setAgentMode(BrowserPanel::AgentMode mode) {
+    browser.setAgentMode(std::move(mode));
+    if (detachedAgentConversation_ && detachedAgentConversation_->getParentComponent()) {
+        auto &presentation = detachedAgentConversation_->browser;
+        presentation.mirrorAgentMode(browser);
+        if (!presentation.agentChosen())
+            detachedAgentConversation_->close(true);
+    }
+}
+bool AdiRootComponent::agentConversationVisible() const noexcept {
+    return (browser.agentChosen() && browser.isShowing()) ||
+           (detachedAgentConversation_ && detachedAgentConversation_->browser.agentChosen() &&
+            detachedAgentConversation_->browser.isShowing());
+}
+bool AdiRootComponent::agentConversationOverMix() const noexcept {
+    return agentConversation_.has_value() || (detachedAgentConversation_ && detachedAgentConversation_->getParentComponent());
+}
+bool AdiRootComponent::isAgentConversationBrowser(const BrowserPanel &panel) const noexcept {
+    if (&panel == &browser)
+        return agentConversation_.has_value();
+    return detachedAgentConversation_ && detachedAgentConversation_->getParentComponent() &&
+           &panel == &detachedAgentConversation_->browser;
+}
+bool AdiRootComponent::showAgentConversation(bool fromMixView) {
+    auto *current = juce::Component::getCurrentlyFocusedComponent();
+    if (floatingSearch_ && current && floatingSearch_->isParentOf(current))
+        current = floatingSearch_->underlyingFocus();
+    if (fromMixView && state_.mixViewDetached) {
+        if (!state_.mixView || !mixViewPanel.isShowing() || mixViewPanel.getParentComponent() == this)
+            return false;
+        if (!detachedAgentConversation_)
+            detachedAgentConversation_ = std::make_unique<DetachedAgentConversation>(*this);
+        detachedAgentConversation_->browser.mirrorAgentMode(browser);
+        return detachedAgentConversation_->show(mixViewPanel, browserWidthPreference(true) - look::gap,
+                                                state_.panels.slotOf(Panel::Browser) == 0, current);
+    }
+    if (state_.mixView && !state_.mixViewDetached) {
+        if (!agentConversation_) {
+            const juce::Component::SafePointer<juce::Component> focused(current);
+            agentConversation_ = browser.beginAgentOverlay();
+            if (!agentConversation_)
+                return false;
+            previousMixConversationFocus_ = focused;
+        }
+    } else {
+        if (!browser.chooseAgentPane())
+            return false;
+        if (state_.panels.find(Panel::Browser)->collapsed && !toggle(Panel::Browser))
+            return false;
+    }
+    browser.ask.syncDraft();
+    resized();
+    if (browser.isShowing())
+        browser.grabKeyboardFocus();
+    return true;
+}
+bool AdiRootComponent::closeAgentConversation(bool restoreFocus) {
+    if (detachedAgentConversation_ && detachedAgentConversation_->close(restoreFocus))
+        return true;
+    auto restore = std::exchange(agentConversation_, std::nullopt);
+    if (!restore)
+        return false;
+    auto focused = std::exchange(previousMixConversationFocus_, {});
+    browser.endAgentOverlay(std::move(*restore));
+    resized();
+    if (restoreFocus && focused && focused->isShowing() && focused->getWantsKeyboardFocus())
+        focused->grabKeyboardFocus();
+    return true;
 }
 void AdiRootComponent::refreshPlaybackProblemList() {
     if (!playbackProblemsWindow_)
@@ -2214,7 +2537,14 @@ double AdiRootComponent::bpm() const noexcept {
                        tempo->secondsToTicks(rate > 0 ? static_cast<double>(position_) / rate : 0))
                  : 120.;
 }
+int AdiRootComponent::browserWidthPreference(bool agent) const noexcept {
+    constexpr int agentColumnWidth = 420; // Browser sheet 2, state D (ADR-0262 d1).
+    return agent ? state_.agentBrowserWidth.value_or(agentColumnWidth + look::gap)
+                 : state_.panels.find(Panel::Browser)->width;
+}
 int AdiRootComponent::shownPanelWidth(const PanelGeometry &panel) const noexcept {
+    if (panel.panel == Panel::Browser && !panel.collapsed && browser.agentChosen())
+        return browserWidthPreference(true);
     const int width = state_.panels.occupied(panel);
     const bool roomForInOut = width >= MixerPanel::kInOutWidth + MixerPanel::kControlsWidth + MixerPanel::kRightStrip;
     return panel.panel == Panel::Mixer && !state_.inOut && roomForInOut ? width - MixerPanel::kInOutWidth : width;
@@ -2235,9 +2565,11 @@ void AdiRootComponent::resized() {
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
     if (fullMix) {
         for (auto *child : std::initializer_list<juce::Component*>{
-                 &arrangement, &arrangement.overview, &namesBar, &mixer, &strip, &browser, &browserResizer,
+                 &arrangement, &arrangement.overview, &namesBar, &mixer, &strip, &browserResizer,
                  &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
             child->setVisible(false);
+        if (!agentConversation_)
+            browser.setVisible(false);
         browserArea_ = mixerArea_ = mixerViewArea_ = stripArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
         infoSpectrum.setBounds({});
@@ -2245,6 +2577,14 @@ void AdiRootComponent::resized() {
             mixViewPanel.setBounds(mixViewArea_);
             if (!mixViewPanel.isVisible() && reader_) mixViewPanel.frame(reader());
             mixViewPanel.setVisible(true);
+        }
+        if (agentConversation_) {
+            const int width = std::clamp(browserWidthPreference(true) - gap, 0, std::max(0, w - 2 * gap));
+            const bool left = state_.panels.slotOf(Panel::Browser) == 0;
+            browserArea_ = {left ? gap : w - width - gap, top, width, body};
+            browser.setBounds(browserArea_);
+            browser.setVisible(!browserArea_.isEmpty());
+            browser.toFront(false);
         }
         dirty_.mark(DirtySet::All);
         return;
@@ -2524,7 +2864,11 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
     }
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
+    if (key == AppCommands::stopAgentKey())
+        return commands_.key(key, *this);
     if (!isEnabled())
+        return true;
+    if (agentConversation_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && closeAgentConversation())
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -2638,6 +2982,14 @@ void AdiRootComponent::resizeBrowser(int width) {
     const int maximum = available - panels.arrangementMinWidth() - panels.occupied(mixerPanel);
     if (browserPanel.collapsed || maximum < browserPanel.minWidth) return;
     width = std::clamp(width, browserPanel.minWidth, maximum);
+    if (browser.agentChosen()) {
+        width = std::min(width, 10000);
+        if (width != browserWidthPreference(true)) {
+            state_.agentBrowserWidth = width;
+            resized();
+        }
+        return;
+    }
     if (width != browserPanel.width && !panels.setWidth(Panel::Browser, width, available))
         resized();
 }
@@ -2805,6 +3157,8 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
     if (wasOpen != open) mixViewPanel.mainMeter.suspend(!open);
     if (!alive) return false;
     if (wasOpen != open || wasDetached != detached) {
+        closeAgentConversation(false);
+        if (!alive) return false;
         mixViewPanel.song.cancelSeek();
         mixViewPanel.stack.cancelInteractions(); devices.cancelFunctionInteractions();
     }
@@ -6601,7 +6955,21 @@ juce::File AdiRootComponent::writeKeyboardReference() const {
     const auto file = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("ADI Keyboard Shortcuts.html");
     return file.replaceWithText(html, false, false, "\n") ? file : juce::File();
 }
+void AdiRootComponent::setAgentCommandState(bool available, bool stopped) {
+    if (agentCommandsAvailable_ == available && agentStopped_ == stopped)
+        return;
+    agentCommandsAvailable_ = available;
+    agentStopped_ = stopped;
+    commands_.manager.commandStatusChanged();
+}
+bool AdiRootComponent::agentCommandEnabled(int id) const {
+    if (!agentCommandsAvailable_ || !applicationCommand)
+        return false;
+    return id == AppCommands::StopAgent ? !agentStopped_ : id == AppCommands::RearmAgent && agentStopped_ && isEnabled();
+}
 bool AdiRootComponent::command(int id) {
+    if (id == AppCommands::StopAgent || id == AppCommands::RearmAgent)
+        return agentCommandEnabled(id) && applicationCommand(id);
     if (!isEnabled())
         return false;
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
@@ -6804,6 +7172,8 @@ bool AdiRootComponent::command(int id) {
         if (id == AppCommands::ExportMidiClip && midiClipForExport() == 0)
             return fail("Select one MIDI clip to export.");
         return applicationCommand && applicationCommand(id);
+    case AppCommands::CommandPalette:
+        return openFloatingSearch();
     case AppCommands::ExportAudio:
         if (!exportAudio)
             return fail("Export runs in the application.");
@@ -6847,6 +7217,9 @@ bool AdiRootComponent::command(int id) {
         break;
     }
     case AppCommands::ToggleBrowser:
+        if (agentConversation_ && closeAgentConversation())
+            break;
+        [[fallthrough]];
     case AppCommands::ToggleMixer:
         if (!toggle(id == AppCommands::ToggleBrowser ? Panel::Browser : Panel::Mixer))
             return false;
@@ -7299,7 +7672,7 @@ const std::vector<MenuEntries> &menuBar() {
           C::ZoomToSelection, C::ZoomBack, C::OptimizeWidth, C::OptimizeHeight, C::LargeTracks, 0,
           C::ArrangePanelsAutomatically, C::ArrangePanelsHorizontally, C::ArrangePanelsVertically, 0,
           C::FoldToNotes, C::FoldToScale, C::HighlightScales, 0,
-          C::SwapPanels}},
+          C::SwapPanels, 0, C::CommandPalette}},
         // Follow (§6.2) and the grid's commands (§6.10) are the Options menu's; so is Solo in Place
         // (§18.6), in its own group after the grid's, as Live 12's menu places it (read on Live 12,
         // 5 November: Solo Switches, Cue Switches, Solo in Place, before Settings), and Settings on
@@ -7310,12 +7683,13 @@ const std::vector<MenuEntries> &menuBar() {
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
+          C::DelayCompensation, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::StopAgent, C::RearmAgent}},
 #else
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
+          C::DelayCompensation, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::StopAgent, C::RearmAgent,
+          0, C::Settings}},
 #endif
         // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
         // Learn View come with those views; the Mixer with its keyboard.
@@ -7628,6 +8002,8 @@ void followTooltips(juce::Component &window, const AppCommands &commands,
     }
 }
 bool AdiWindow::keyPressed(const juce::KeyPress &key, juce::Component *) {
+    if (key == AppCommands::stopAgentKey())
+        return commands_.key(key, *root_);
     if (!root_->isEnabled())
         return true;
 #if !JUCE_MAC

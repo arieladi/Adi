@@ -4263,7 +4263,8 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
                                                   document->views(), document->sessionState(), "browser-agent");
     auto &browser = root->browser;
-    browser.setSize(308, 443);
+    const auto normalWidth = root->browserArea().getWidth();
+    const auto normalPreference = root->state().panels.find(Panel::Browser)->width;
     const auto labelIndex = [&browser](const char *name) {
         for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
             if (!browser.sidebar()[i].heading && browser.sidebar()[i].name == name)
@@ -4294,12 +4295,12 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     reviewOnly.cards.push_back(card("external", "An outside proposal", 1, Card::Moved::No, 0, false));
     browser.setAgentMode(reviewOnly);
     browser.choose(labelIndex("AI"));
-    check(browser.agentChosen() && !browser.agentMode().canAnswer,
-          "ADR-0261 d2: an outside proposal exposes review while the agent cannot answer");
+    check(browser.agentChosen() && !browser.agentMode().canAnswer && root->browserArea().getWidth() == 420,
+          "ADR-0261 d2: an outside proposal exposes the widened AI review while the agent cannot answer");
     browser.setAgentMode({});
     check(labelIndex("AI") < 0 && browser.list.isVisible() && chosenName() == "All" &&
-              browser.sidebar().size() == rosterBefore,
-          "ADR-0261 d2: a label shown only for review goes when its last proposal is gone");
+              browser.sidebar().size() == rosterBefore && root->browserArea().getWidth() == normalWidth,
+          "ADR-0261 d2: losing the transient review label restores All and the ordinary width");
     BrowserPanel::AgentMode ready;
     ready.canAnswer = true;
     ready.head = "Agent \xc2\xb7 asks first \xc2\xb7 local model";
@@ -4311,6 +4312,29 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     browser.choose(ai);
     check(browser.agentChosen() && !browser.list.isVisible() && browser.agentCardArea(0).isEmpty(),
           "AGT-05: choosing AI shows its pane in the list's place; with nothing waiting, no card");
+    check(root->browserArea().getWidth() == 420 && root->state().panels.find(Panel::Browser)->width == normalPreference,
+          "ADR-0262 d1: choosing AI widens the visible column to state D without changing the normal width");
+
+    auto &edge = root->browserResizer;
+    const auto grip = edge.getLocalBounds().getCentre().toFloat();
+    const juce::ModifierKeys down(juce::ModifierKeys::leftButtonModifier);
+    edge.mouseDown(pressAt(edge, grip, down));
+    edge.mouseDrag(dragAt(edge, grip, grip.translated(42.f, 0.f), down));
+    edge.mouseUp(pressAt(edge, grip));
+    const auto remembered = document->views().load("browser-agent");
+    check(root->browserArea().getWidth() == 462 &&
+              remembered.panels.find(Panel::Browser)->width == normalPreference,
+          "ADR-0262 d1: an AI drag keeps only the AI column's own preferred width");
+    browser.choose(labelIndex("Samples"));
+    check(root->browserArea().getWidth() == normalWidth, "leaving AI gives the normal column its width back");
+    browser.choose(ai);
+    check(root->browserArea().getWidth() == 462, "returning to AI restores its dragged width");
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{"instrument", "Hot-Swap target"});
+    check(!browser.agentChosen() && root->browserArea().getWidth() == normalWidth,
+          "Hot-Swap uses the normal Browser width");
+    browser.setHotSwap(std::nullopt);
+    check(browser.agentChosen() && root->browserArea().getWidth() == 462,
+          "leaving Hot-Swap restores the selected AI pane's width");
     const auto lit = browser.sidebarRowBounds(ai);
     check(renderedPixel(browser, {lit.getRight() - 2, lit.getY() + 1}) == look::accent,
           "AGT-05: the chosen AI label is lit in the accent, as the sheet draws it");
@@ -4371,8 +4395,220 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
 
     browser.setAgentMode({});
     check(labelIndex("AI") >= 0 && browser.agentChosen() && !browser.agentMode().canAnswer &&
-              !browser.list.isVisible() && chosenName() == "AI",
+              !browser.list.isVisible() && chosenName() == "AI" && root->browserArea().getWidth() == 462,
           "ADR-0261 d2: after a successful check the AI label stays when the agent drops");
+
+    root.reset();
+    auto reopened = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                      document->views(), document->sessionState(), "browser-agent");
+    reopened->browser.setAgentMode(ready);
+    check(!reopened->browser.agentChosen() && reopened->browserArea().getWidth() == normalWidth,
+          "a fresh window opens at the normal Browser width");
+    const auto &labels = reopened->browser.sidebar();
+    const auto aiAgain = std::ranges::find_if(labels, [](const auto &label) { return label.name == "AI"; });
+    if (aiAgain != labels.end())
+        reopened->browser.choose(static_cast<int>(aiAgain - labels.begin()));
+    check(reopened->browser.agentChosen() && reopened->browserArea().getWidth() == 462,
+          "the AI width is remembered after reopening the window, independently of entering AI");
+}
+void statusAgentNotice(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "status-agent-notice.adi", true, {}, error);
+    check(document != nullptr, "ADR-0262 d3: a project for the agent's Status Bar mark");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "status-agent-notice");
+    root.setSize(1200, 720);
+    auto &status = root.status;
+    BrowserPanel::AgentMode ready;
+    ready.canAnswer = true;
+    root.browser.setAgentMode(ready);
+    status.agentNotice.onClick();
+    check(!status.agentNotice.isVisible() && !root.browser.agentChosen(),
+          "ADR-0261 d5: agent readiness alone leaves the mark hidden and inert");
+
+    status.setTrackRenderProgress("Rendering", true);
+    status.setAgentNotice(true, false);
+    const auto mark = status.agentNotice.getBounds();
+    check(status.agentNotice.isVisible() && status.messageField().contains(mark) && mark.getWidth() == 16 &&
+              !mark.intersects(status.cancelTrackRender.getBounds()) &&
+              renderedPixel(status, mark.getCentre()) == look::accent,
+          "ADR-0261 d5: a ready answer lights a spark beside other Status Bar actions");
+    status.agentNotice.onClick();
+    check(root.browser.agentChosen() && !root.agentConversationOverMix(),
+          "ADR-0262 d3: the mark opens the Browser's AI pane from Arrange");
+
+    status.setAgentNotice(false, false);
+    root.browser.choose(0);
+    check(root.setMixView(true, false) && root.browserArea().isEmpty(),
+          "ADR-0262 d3: docked Mix starts with the Browser out of view");
+    ready.canAnswer = false;
+    BrowserPanel::AgentCard waiting;
+    waiting.id = "waiting-proposal";
+    ready.cards.push_back(waiting);
+    root.browser.setAgentMode(ready);
+    status.setAgentNotice(false, true);
+    status.agentNotice.onClick();
+    check(status.agentNotice.isVisible() && root.agentConversationOverMix() && root.browser.agentChosen() &&
+              !root.browserArea().isEmpty(),
+          "ADR-0262 d3: a waiting proposal's mark opens the same conversation over docked Mix");
+    check(root.closeAgentConversation() && root.browserArea().isEmpty(),
+          "ADR-0262 d3: closing the conversation restores the docked Mix layout");
+    status.setAgentNotice(false, false);
+    status.agentNotice.onClick();
+    check(!status.agentNotice.isVisible() && !root.agentConversationOverMix(),
+          "ADR-0261 d5: no ready answer or waiting proposal leaves no active mark");
+}
+void browserAgentConversation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-conversation.adi", true, {}, error);
+    check(document != nullptr, "AGT-05: a project for the Browser conversation");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "browser-conversation");
+    root.setSize(1200, 520);
+    auto &browser = root.browser;
+    settings::AppSettings preferences(appdata::App::Daw, dir / "browser-conversation-settings.json");
+    browser.restoreLabel(preferences);
+    const auto label = [&browser](const char *name) {
+        const auto &labels = browser.sidebar();
+        const auto at = std::ranges::find_if(labels, [name](const auto &entry) { return entry.name == name; });
+        return at == labels.end() ? -1 : static_cast<int>(at - labels.begin());
+    };
+    browser.choose(label("Samples"));
+    browser.search.setText("ordinary sample query", false);
+    std::vector<std::string> sent;
+    bool accept = false;
+    browser.onSubmitAsk = [&](std::string line) {
+        sent.push_back(std::move(line));
+        return accept;
+    };
+
+    using Message = BrowserPanel::AgentMessage;
+    using Speaker = Message::Speaker;
+    using CardReference = BrowserPanel::AgentCardReference;
+    BrowserPanel::AgentMode mode;
+    mode.canAnswer = true;
+    mode.project = "project";
+    browser.setAgentMode(mode);
+    browser.choose(label("AI"));
+    check(browser.ask.isVisible() && browser.ask.isEnabled() && browser.ask.getText().isEmpty() &&
+              !browser.search.isVisible() && preferences.get("browser.lastLabel") == "label:Samples",
+          "ADR-0261 d4: AI shows a separate Ask draft and preserves the last ordinary label");
+    const juce::KeyPress enter(juce::KeyPress::returnKey);
+    browser.ask.keyPressed(enter);
+    browser.ask.setText("  tighten the drums  ", true);
+    browser.ask.keyPressed({juce::KeyPress::returnKey, juce::ModifierKeys::shiftModifier, 0});
+    browser.search.onReturnKey();
+    check(sent.empty(), "typing, an empty Ask, a modified Return and Search Return send nothing");
+    browser.ask.keyPressed(enter);
+    check(sent == std::vector<std::string>{"tighten the drums"} && browser.ask.getText().isNotEmpty(),
+          "Ask Enter submits one trimmed request and keeps a draft the host declines");
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{"instrument", "Replace instrument"});
+    browser.search.setText("hot-swap filter", false);
+    browser.ask.keyPressed(enter);
+    check(browser.search.isVisible() && !browser.ask.isVisible() && sent.size() == 1,
+          "Hot-Swap uses ordinary search and cannot submit an Ask");
+    browser.setHotSwap(std::nullopt);
+    check(browser.ask.isVisible() && browser.ask.getText() == "  tighten the drums  ",
+          "returning to AI restores the unsent Ask draft");
+    accept = true;
+    browser.ask.keyPressed(enter);
+    check(sent.size() == 2 && browser.ask.getText().isEmpty(), "only an accepted submission clears its draft");
+    check(root.command(AppCommands::SearchBrowser) && browser.selected() == label("All") &&
+              browser.search.isVisible() && browser.search.getText() == "ordinary sample query",
+          "Ctrl/Cmd+F goes to All and restores search without sending");
+
+    mode.cards = {{"older", "First proposal", 1}, {"newer", "Second proposal", 2}};
+    mode.timeline = {Message{Speaker::User, "Why is the bass silent?"}, CardReference{"older"},
+                     CardReference{"older"}};
+    for (int row = 0; row < 22; ++row)
+        mode.timeline.push_back(Message{Speaker::Agent, "A reply wraps across the pane and stays in the conversation."});
+    mode.timeline.push_back(CardReference{"newer"});
+    browser.setAgentMode(mode);
+    browser.choose(label("AI"));
+    check(browser.agentCardArea(0).isEmpty() && !browser.agentCardArea(1).isEmpty(),
+          "the chronological conversation follows its newest card, with older cards reachable by scrolling");
+    const auto wheel = [&browser](float vertical) {
+        juce::MouseWheelDetails details{};
+        details.deltaY = vertical;
+        browser.mouseWheelMove(pressAt(browser, browser.contentArea().getCentre().toFloat()), details);
+    };
+    wheel(20.f);
+    const auto older = browser.agentCardArea(0);
+    check(!older.isEmpty() && older.getY() > browser.nameHeaderArea().getBottom() + 8 &&
+              browser.agentCardArea(1).isEmpty(),
+          "scrolling reveals the older card below the earlier message");
+    mode.timeline.push_back(Message{Speaker::User, "Another question"});
+    browser.setAgentMode(mode);
+    check(browser.agentCardArea(0) == older && browser.agentButtonArea(1, BrowserPanel::CardButton::Apply).isEmpty(),
+          "new messages keep a scrolled reading position and hidden cards have no live hit area");
+    mode.canAnswer = false;
+    browser.setAgentMode(mode);
+    browser.ask.setText("waiting, agent unavailable", false);
+    browser.ask.keyPressed(enter);
+    check(browser.agentChosen() && !browser.ask.isEnabled() && sent.size() == 2,
+          "waiting proposals retain the pane while an unavailable agent receives no request");
+    mode.project = "another project";
+    browser.setAgentMode(mode);
+    check(browser.ask.getText().isEmpty(), "the Ask draft never follows the user into another project");
+}
+
+void agentProposalWindow(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "agent-proposal-window.adi", true, {}, error);
+    check(document != nullptr, "AGT-05: a project for the floating proposal view");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "agent-proposal-window");
+    root.setSize(1280, 880);
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    using Card = BrowserPanel::AgentCard;
+    Card card{"proposal", "Tighten the drums", 2, Card::Moved::No, 0, true};
+    const juce::String details{"Rename\nBefore  Kick\nAfter   Tight kick\n\nMove note\nBefore  0\nAfter   1"};
+    std::vector<std::pair<std::string, bool>> decisions;
+    bool acceptDecision = false;
+    const auto decide = [&](const std::string &id, bool approve) {
+        decisions.emplace_back(id, approve);
+        return acceptDecision;
+    };
+    BrowserPanel::AgentMode waiting;
+    waiting.cards.push_back(card);
+    root.browser.setAgentMode(std::move(waiting));
+    const auto &labels = root.browser.sidebar();
+    const auto aiLabel = std::ranges::find_if(labels, [](const auto &entry) { return entry.name == "AI"; });
+    check(aiLabel != labels.end(), "AGT-05: a waiting proposal exposes the AI label");
+    if (aiLabel == labels.end()) return;
+    root.browser.choose(static_cast<int>(aiLabel - labels.begin()));
+    root.browser.onOpenCardList = [&](const std::string &id) {
+        check(id == card.id && showAgentProposal(host, card, details, decide), "AGT-05: Open list opens its own window");
+    };
+    check(root.browser.pressAgentButton(0, BrowserPanel::CardButton::OpenList), "AGT-05: the card opens its full list");
+    auto *pane = host.content(kAgentProposalWindow);
+    check(pane && host.count() == 1 && host.shown(kAgentProposalWindow), "AGT-05: one project-owned window");
+    if (!pane) return;
+    auto *changes = dynamic_cast<juce::TextEditor *>(pane->findChildWithID("changes"));
+    auto *apply = dynamic_cast<juce::TextButton *>(pane->findChildWithID("apply"));
+    auto *reject = dynamic_cast<juce::TextButton *>(pane->findChildWithID("reject"));
+    check(changes && changes->getText() == details && apply && reject,
+          "AGT-05: both changes and their before and after values are in the review window");
+    if (!apply || !reject) return;
+    apply->onClick();
+    check(decisions == std::vector<std::pair<std::string, bool>>{{card.id, true}} && host.shown(kAgentProposalWindow),
+          "AGT-05: a refused Apply keeps the current proposal open");
+    card.moved = Card::Moved::Behind;
+    card.steps = 1;
+    syncAgentProposal(host, std::span{&card, 1});
+    apply->onClick();
+    check(!apply->isEnabled() && reject->isEnabled() && decisions.size() == 1,
+          "AGT-05: moving the head disables Apply in the floating window");
+    acceptDecision = true;
+    reject->onClick();
+    check(decisions.size() == 2 && decisions.back() == std::pair{card.id, false} && !host.shown(kAgentProposalWindow),
+          "AGT-05: Reject forwards its exact proposal and closes on success");
+    host.collect();
+    check(!host.contains(kAgentProposalWindow), "AGT-05: the application can collect the closed review window");
 }
 void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;
@@ -30660,6 +30896,93 @@ void redoShortcut(const std::filesystem::path &dir) {
           "SC-449: the shifted-Z command reapplies the edit with this platform's modifiers");
     window.menu()->removeListener(&observer);
 }
+void agentStopCommands(const std::filesystem::path &dir) {
+    using C = AppCommands;
+    settings::AppSettings settings(appdata::App::Daw, dir / "agent-stop-settings.json");
+    AppCommands commands(settings);
+    std::string why;
+    auto document = ProjectDocument::open(dir / "agent-stop.adi", true, {}, why);
+    check(document != nullptr, "ADR-0259: a project for the Stop Agent commands");
+    if (!document)
+        return;
+    auto panel = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                    document->views(), document->sessionState(), "agent-stop");
+    AdiWindow window(std::move(panel), commands, false);
+    auto &root = window.root();
+    UiPeerRoot host;
+    host.setSize(1200, 720);
+    window.setBounds(host.getLocalBounds());
+    host.addAndMakeVisible(window);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    juce::TextEditor editor;
+    editor.setBounds(80, 90, 200, 30);
+    editor.setText("draft");
+    root.addAndMakeVisible(editor);
+
+    const juce::KeyPress fixed(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier, 0);
+    auto *mappings = commands.manager.getKeyMappings();
+    for (const char *preset : {"live", "cubase", "bitwig"}) {
+        check(settings.set("shortcuts.preset", std::string(preset), {}, why), "ADR-0259: set a keyboard preset");
+        commands.reload();
+        juce::ApplicationCommandInfo stop(C::StopAgent), rearm(C::RearmAgent);
+        commands.getCommandInfo(C::StopAgent, stop);
+        commands.getCommandInfo(C::RearmAgent, rearm);
+        check(stop.defaultKeypresses.size() == 1 && stop.defaultKeypresses[0] == fixed &&
+                  (stop.flags & juce::ApplicationCommandInfo::readOnlyInKeyEditor) != 0 &&
+                  mappings->findCommandForKeyPress(fixed) == C::StopAgent && rearm.defaultKeypresses.isEmpty(),
+              "ADR-0259: every preset maps the one read-only Stop chord and gives Re-arm no default key");
+    }
+    check(C::commandFor("options.stop-agent") == C::StopAgent && C::commandFor("options.rearm-agent") == C::RearmAgent,
+          "ADR-0259: Stop and Re-arm use stable command IDs");
+    settings::Value overrides = {{"options.stop-agent", {"F12"}}, {"view.browser", {"Shift+F12"}}};
+    check(settings.set("shortcuts.overrides", overrides, {}, why), "ADR-0259: load conflicting custom shortcuts");
+    commands.reload();
+    check(mappings->findCommandForKeyPress(fixed) == C::StopAgent &&
+              mappings->getKeyPressesAssignedToCommand(C::StopAgent).size() == 1,
+          "ADR-0259: existing user shortcuts cannot clear Stop or assign its chord elsewhere");
+
+    const auto menuEnabled = [&](int id) -> std::optional<bool> {
+        auto *bar = window.menu();
+        const auto menu = bar->getMenuForIndex(bar->getMenuBarNames().indexOf("Options"), "Options");
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().itemID == id)
+                return it.getItem().isEnabled;
+        return std::nullopt;
+    };
+    check(menuEnabled(C::StopAgent) == false && menuEnabled(C::RearmAgent) == false,
+          "ADR-0259: both commands are in Options and inactive without a bound agent service");
+    std::vector<int> invoked;
+    root.applicationCommand = [&](int id) {
+        invoked.push_back(id);
+        root.setAgentCommandState(true, id == C::StopAgent);
+        return true;
+    };
+    root.setAgentCommandState(true, false);
+    check(menuEnabled(C::StopAgent) == true && menuEnabled(C::RearmAgent) == false,
+          "ADR-0259: while armed, Options offers Stop but not Re-arm");
+
+    // Model the key editor's transient reassignment, before its asynchronous settings listener runs.
+    mappings->removeKeyPress(fixed);
+    mappings->addKeyPress(C::ToggleBrowser, fixed);
+    editor.grabKeyboardFocus();
+    auto *peer = host.getPeer();
+    check(editor.hasKeyboardFocus(false) && peer && peer->handleKeyPress(fixed) &&
+              editor.getText() == "draft" && invoked == std::vector<int>{C::StopAgent},
+          "ADR-0259: the fixed chord reaches Stop through a focused text field even during reassignment");
+    check(commands.storeUserKeys(why) && mappings->findCommandForKeyPress(fixed) == C::StopAgent &&
+              !settings.get("shortcuts.overrides").contains("options.stop-agent"),
+          "ADR-0259: saving the key editor restores the reserved chord and drops its invalid override");
+    check(menuEnabled(C::StopAgent) == false && menuEnabled(C::RearmAgent) == true &&
+              root.keyPressed(fixed) && root.command(C::RearmAgent) &&
+              invoked == std::vector<int>{C::StopAgent, C::RearmAgent},
+          "ADR-0259: a stopped agent can re-arm and another Stop press does nothing");
+
+    root.setEnabled(false);
+    check(root.keyPressed(fixed) && invoked == std::vector<int>{C::StopAgent, C::RearmAgent, C::StopAgent} &&
+              !root.command(C::RearmAgent),
+          "ADR-0259: an unavailable editing surface still allows emergency Stop but blocks Re-arm");
+}
 void keymapGolden(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir, bool write) {
 #if JUCE_MAC
     const char *family = "mac";
@@ -31307,6 +31630,16 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--browser-search-speed-only") {
         browserSearchSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Browser search)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--status-agent-notice-only") {
+        statusAgentNotice(commands, temp.path());
+        std::printf("%d checks, %d failures (agent Status Bar mark)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--agent-stop-only") {
+        agentStopCommands(temp.path());
+        std::printf("%d checks, %d failures (Stop Agent commands)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--automation-demand-only") {
@@ -32475,9 +32808,9 @@ int main(int argc, char **argv) {
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, 0, C::SoloSwitches,
-                                                   C::CueSwitches, C::SoloInPlace},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, then "
-              "Solo in Place (§18.6)");
+                                                   C::CueSwitches, C::SoloInPlace, 0, C::StopAgent, C::RearmAgent},
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, "
+              "Solo in Place (§18.6), then the agent commands");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio,
                                                 C::ExportMidiClip},
@@ -32494,11 +32827,9 @@ int main(int argc, char **argv) {
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
                                                    C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, 0, C::SoloSwitches,
-                                                   C::CueSwitches, C::SoloInPlace, 0,
-                                                   C::Settings},
+                                                   C::CueSwitches, C::SoloInPlace, 0, C::StopAgent, C::RearmAgent, 0, C::Settings},
               "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Solo in "
-              "Place (§18.6), then Settings off the Mac "
-              "(§2.3)");
+              "Place (§18.6), agent commands, then Settings off the Mac (§2.3)");
 #endif
         {
             const auto fileIndex = names.indexOf("File");
@@ -32603,7 +32934,8 @@ int main(int argc, char **argv) {
                       C::ToggleCollectionRed == C::ToggleFavorite + 1 && C::ToggleCollectionGray == C::ToggleCollectionRed + 6 &&
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
-                      C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 && C::LastId == C::AudioEngine,
+                      C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
+                      C::CommandPalette == C::AudioEngine + 1 && C::LastId == C::CommandPalette,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -32612,7 +32944,7 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, and Audio Engine");
+                  "Open Backup, Consolidate, Audio Engine, and Floating Search");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -35336,6 +35668,9 @@ int main(int argc, char **argv) {
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
     trace("browserAgentMode", [&] { browserAgentMode(commands, temp.path()); });
+    trace("statusAgentNotice", [&] { statusAgentNotice(commands, temp.path()); });
+    trace("browserAgentConversation", [&] { browserAgentConversation(commands, temp.path()); });
+    trace("agentProposalWindow", [&] { agentProposalWindow(commands, temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
@@ -35402,6 +35737,7 @@ int main(int argc, char **argv) {
     trace("redoShortcut", [&] { redoShortcut(temp.path()); });
     trace("keymapGolden", [&] { keymapGolden(commands, settings, temp.path(), write); });
     trace("userShortcuts", [&] { userShortcuts(commands, settings); });
+    trace("agentStopCommands", [&] { agentStopCommands(temp.path()); });
     trace("launchIsolation", [&] { launchIsolation(commands); });
     trace("diagnosticLogFollowsPrivacy", [&] { diagnosticLogFollowsPrivacy(temp.path()); });
     trace("untitledProjects", [&] { untitledProjects(temp.path()); });

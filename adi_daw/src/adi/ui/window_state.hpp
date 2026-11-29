@@ -36,6 +36,8 @@ struct WindowState {
         : panels({Panel::Browser, d.browser, 120, false}, {Panel::Mixer, d.mixer, 120, false}, 240),
           deviceHeight(d.deviceFloor), deviceFloor(d.deviceFloor) {}
     PanelLayout panels;
+    // The AI column has a separate width in the same units as the Browser slot.
+    std::optional<int> agentBrowserWidth;
     double zoom = 1; // the arrangement's own zoom; interface zoom is the window's
     int deviceHeight;
     int deviceFloor; // from DesktopDefaults, never persisted

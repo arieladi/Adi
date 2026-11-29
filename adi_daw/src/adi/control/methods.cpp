@@ -20,6 +20,7 @@
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -821,7 +822,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
 
             auto limits = ctx.readLimits ? ctx.readLimits() : ctx.limits;
             limits.measureClipImpact = call.tier == Tier::Apply && project->allowsAutomaticApply();
-            const agent::Preview pv = project->preview(cs, limits);
+            auto pv = project->preview(cs, limits);
             if (ctx.agentWrites && !ctx.agentWrites->stillAdmitted(call.agentWriteEpoch))
                 return Outcome::fail(errc::AgentStopped, "agent writes are stopped");
             if (!pv.ok) {
@@ -850,20 +851,21 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             Json changes = Json::array();
             for (std::size_t i = 0; i < pv.changes.size() && i < kMaxChangesShown; ++i)
                 changes.push_back(changeJson(pv.changes[i]));
-            std::string diff = pv.unifiedDiff;
-            const bool diffCut = diff.size() > kMaxDiffBytes;
+            const auto& fullDiff = pv.unifiedDiff;
+            std::size_t diffBytes = fullDiff.size();
+            const bool diffCut = diffBytes > kMaxDiffBytes;
             if (diffCut) {
                 // At the last whole line that fits; a newline byte is never
                 // inside a UTF-8 sequence. A single line longer than the cap
                 // is cut on a character boundary instead.
-                std::size_t cut = diff.rfind('\n', kMaxDiffBytes - 1);
+                std::size_t cut = fullDiff.rfind('\n', kMaxDiffBytes - 1);
                 if (cut == std::string::npos || cut == 0) {
                     cut = kMaxDiffBytes;
-                    while (cut > 0 && (static_cast<unsigned char>(diff[cut]) & 0xC0u) == 0x80u) --cut;
+                    while (cut > 0 && (static_cast<unsigned char>(fullDiff[cut]) & 0xC0u) == 0x80u) --cut;
                 } else {
                     ++cut;   // keep the newline
                 }
-                diff.resize(cut);
+                diffBytes = cut;
             }
 
             // The changeset itself, in adi_tool's form, so the user can save
@@ -874,7 +876,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                              {"baseHead", headJson(baseHead)},
                              {"request", cs.request},
                              {"ops", cs.ops.size()},
-                             {"diff", std::move(diff)},
+                             {"diff", fullDiff.substr(0, diffBytes)},
                              {"changes", std::move(changes)},
                              {"changeset", changesetJson(cs)},
                              {"undo", "applied as one transaction: one undo step restores the project"},
@@ -939,14 +941,16 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 proposal.erase("apply");
                 entry.proposal = proposal;
             }
-            ctx.queue.add(std::move(entry));
-            if (diffIncludesRemarkText(proposal.at("diff").get_ref<const std::string&>()) ||
+            const bool includesRemarks = diffIncludesRemarkText(proposal.at("diff").get_ref<const std::string&>()) ||
                 std::any_of(pv.changes.begin(), pv.changes.end(), [](const agent::Change& change) {
                     return change.opType.starts_with("remark.") &&
                            change.before && change.before->contains("text");
-                })) {
-                recordRemarkRead(ctx, call);
-            }
+                });
+            if (entry.state == Review::AwaitingReview && project->live())
+                entry.reviewPreview = std::make_shared<const ProposalPreview>(
+                    ProposalPreview{std::move(pv.changes), std::move(pv.unifiedDiff)});
+            ctx.queue.add(std::move(entry));
+            if (includesRemarks) recordRemarkRead(ctx, call);
             return Outcome::ok(std::move(proposal));
         };
         service.add(std::move(m));

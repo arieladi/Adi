@@ -289,11 +289,17 @@ void testReviewCards(const std::filesystem::path& executable) {
     require(first.request == "Name the track" && first.fromAdiAgent && first.client == "ADI agent" &&
                 first.origin == RunOrigin::Direct && first.whyWaits == std::vector<std::string>{"tier"},
             "the card says what was asked, by whom, and that it waits because the agent may only propose");
-    require(first.changeCount == 1 && first.changes.size() == 1 && !first.changesTruncated &&
-                first.changes[0].at("op") == "track.rename" && first.changes[0].at("before").dump().find("Keys") !=
-                std::string::npos && first.changes[0].at("after").dump().find("Agent name") != std::string::npos &&
-                first.diff.find("Agent name") != std::string::npos,
-            "the full list carries each change before and after, for the floating window");
+    const auto firstList = app.reviewDetails(uuid, first.id);
+    require(app.reviewIds(uuid) == std::vector<std::string>{first.id} &&
+                !app.reviewDetails("other project", first.id) && !app.reviewDetails(uuid, "unknown proposal"),
+            "the ids and list lookup are scoped to the exact open project and proposal");
+    require(firstList && first.changeCount == 1 && firstList->card.id == first.id &&
+                firstList->preview->changes.size() == 1 && firstList->preview->diff.find("Agent name") != std::string::npos,
+            "opening the list supplies the full preview for this card");
+    const auto& rename = firstList->preview->changes.front();
+    require(rename.opType == "track.rename" && rename.before && rename.before->at("name") == "Keys" &&
+                rename.after && rename.after->at("name") == "Agent name",
+            "the full list carries the change before and after");
     require(first.freshness.state == Freshness::Current && first.freshness.steps == 0,
             "a card made on the head is current");
 
@@ -303,12 +309,19 @@ void testReviewCards(const std::filesystem::path& executable) {
     cards = cardsNow();
     require(cards.size() == 1 && cards[0].freshness.state == Freshness::Behind && cards[0].freshness.steps == 2,
             "the card counts the two edits made after it");
+    const auto movedList = app.reviewDetails(uuid, first.id);
+    require(movedList && movedList->preview == firstList->preview && movedList->card.freshness.state == Freshness::Behind &&
+                movedList->card.freshness.steps == 2,
+            "reopening the same preview reads freshness against the current head");
     require(app.review(first.id, true).refusal == agent::Refusal::Stale &&
                 document->view().committed()->findTrack(101)->name == "User two",
             "Apply refuses the moved head and writes nothing");
     require(document->ops().undo().ok && cardsNow().at(0).freshness.steps == 1 && document->ops().undo().ok,
             "each Undo brings the card one step closer");
-    require(cardsNow().at(0).freshness.state == Freshness::Current, "undoing back makes the card current");
+    const auto undoneList = app.reviewDetails(uuid, first.id);
+    require(cardsNow().at(0).freshness.state == Freshness::Current && undoneList &&
+                undoneList->card.freshness.state == Freshness::Current,
+            "undoing back makes the card and its list current");
     require(document->ops().undo().ok && cardsNow().at(0).freshness.state == Freshness::Ahead &&
                 cardsNow().at(0).freshness.steps == 1,
             "undoing past it says one Redo makes it current");
@@ -318,13 +331,32 @@ void testReviewCards(const std::filesystem::path& executable) {
     require(submit("track.rename", {{"id", 101}, {"name", "User three"}}) &&
                 cardsNow().at(0).freshness.state == Freshness::Behind,
             "a new edit on a fresh branch moves the song on again");
+    auto remote = launch;
+    remote.provider.kind = AgentProviderKind::Lan;
+    remote.provider.endpoint = "https://ask-again.example.invalid/v1";
+    require(app.checkAgent(remote, uuid).state == AgentReadiness::ConsentRequired,
+            "checking the remote configuration asks before the helper launches");
+    const auto checks = app.takeConsentQuestions();
+    require(checks.size() == 1 && checks.front().capability == ConsentCapability::ModelProvider &&
+                app.answerConsent(checks.front(), ConsentTerm::ThisTime) && app.checkAgent(remote, uuid).canAnswer(),
+            "owner can approve exactly the remote helper's Check");
+    const auto blocked = owner.roundTrip([&] { return app.askAgain(remote, first.id); });
+    const auto questions = app.takeConsentQuestions();
+    require(blocked.reason == "consent_required" && questions.size() == 1 &&
+                questions.front().disclosureFingerprint != checks.front().disclosureFingerprint &&
+                app.reviewIds(uuid) == std::vector<std::string>{first.id},
+            "a separate request grant is needed and the stale proposal still waits for the owner");
+    require(app.checkAgent(launch, uuid).canAnswer(), "restore the local provider for the original retry");
     const auto again = owner.roundTrip([&] { return app.askAgain(launch, first.id); });
     require(again.reason == "completed", "Ask again runs the same request on a fresh read");
     cards = cardsNow();
     require(cards.size() == 1 && cards[0].id != first.id && cards[0].request == "Name the track" &&
-                cards[0].freshness.state == Freshness::Current &&
-                cards[0].changes[0].at("before").dump().find("User three") != std::string::npos,
-            "the old card is gone and the new one is built on the song as it is now");
+                cards[0].freshness.state == Freshness::Current && !app.reviewDetails(uuid, first.id),
+            "the rejected card's list is no longer available");
+    const auto refreshedList = app.reviewDetails(uuid, cards[0].id);
+    require(refreshedList && refreshedList->preview->changes.at(0).before &&
+                refreshedList->preview->changes.at(0).before->at("name") == "User three",
+            "the new card is built on the song as it is now");
     const auto log = app.agentHistory(uuid);
     require(log && std::any_of(log->begin(), log->end(), [&](const AgentLogEntry& entry) {
                 return entry.event.kind == AgentLogKind::ProposalOutcome && entry.event.id == first.id &&
@@ -343,8 +375,8 @@ void testReviewCards(const std::filesystem::path& executable) {
     require(step && step->label == "Name the track" && step->actor == "agent",
             "the Edit menu's undo step is named from the request and says the agent made it (AGT-12)");
     require(owner.roundTrip([&] { return app.askAgain(launch, second); }).reason == "not_waiting" &&
-                app.reviewCards(uuid).empty(),
-            "an applied card cannot be asked again");
+                app.reviewCards(uuid).empty() && !app.reviewDetails(uuid, second),
+            "an applied card cannot be opened or asked again");
 }
 
 /// ADR-0273 d16. Equal request text must not make distinct accepted proposals
@@ -603,12 +635,34 @@ void testAppControl(const std::filesystem::path& executable) {
     require(OpJournal(copy->store()).headSeq() == beforeShutdown,
             "the preserved copy can diverge and still have the same numeric head");
     args["baseHead"] = *beforeShutdown;
+    auto wideArgs = args;
+    wideArgs["ops"] = Json::array();
+    for (int i = 1; i <= 201; ++i)
+        wideArgs["ops"].push_back({{"op", "track.rename"},
+                                    {"payload", {{"id", 101}, {"name", "Bulk " + std::to_string(i)}}}});
+    require(needsConsent(call(callTool(35, "changeset_propose", wideArgs, "wide"))),
+            "a large preview still needs disclosure consent");
+    approveDisclosure(app, uuid, ConsentData::ChangesetPreview);
+    const auto wide = call(callTool(36, "changeset_propose", wideArgs, "wide")).at("structuredContent");
+    require(wide.at("ops") == 201 && wide.at("changes").size() == 200 && wide.at("changesTruncated") == true,
+            "the wire preview retains its existing 200-row limit");
+    const auto wideId = wide.at("id").get<std::string>();
+    const auto wideList = app.reviewDetails(uuid, wideId);
+    require(wideList && wideList->card.changeCount == 201 && wideList->preview->changes.size() == 201,
+            "the owner's list shows all 201 operations");
+    const auto& last = wideList->preview->changes.back();
+    require(last.before && last.before->at("name") == "Bulk 200" && last.after && last.after->at("name") == "Bulk 201",
+            "the 201st operation keeps both the preceding preview value and its new value");
+    require(app.review(wideId, false).ok && OpJournal(document->store()).headSeq() == beforeShutdown,
+            "the wide proposal can be discarded without committing anything");
+
     args["ops"][0]["payload"]["name"] = "Original file only";
     require(needsConsent(call(callTool(31, "changeset_propose", args, "original only"))),
             "the external caller asks to preview another edit in the original");
     approveDisclosure(app, uuid, ConsentData::ChangesetPreview);
     const auto originalOnly = call(callTool(32, "changeset_propose", args, "original only")).at("structuredContent");
     const auto originalId = originalOnly.at("id").get<std::string>();
+    require(app.reviewDetails(uuid, originalId).has_value(), "the list can be opened on the original attachment");
 
     AgentLaunch launch;
     launch.command.executable = executable;
@@ -621,6 +675,8 @@ void testAppControl(const std::filesystem::path& executable) {
     auto originalTurn = owner.takeFor(3s);
     require(static_cast<bool>(originalTurn), "the helper's proposal is waiting on the owner thread");
     app.attach(copy.get());
+    require(app.reviewIds(uuid).empty() && app.reviewCards(uuid).empty() && !app.reviewDetails(uuid, originalId),
+            "the exact attached project, even with the same UUID, scopes the card and its opened list");
 
     require(app.review(originalId, true).refusal == agent::Refusal::ReadOnly &&
             OpJournal(copy->store()).headSeq() == beforeShutdown &&

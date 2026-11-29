@@ -54,6 +54,9 @@ struct Address;
 namespace adi::ui {
 class AdiRootComponent;
 class FloatingHost;
+class FloatingSearch;
+class FloatingSearchOverlay;
+class DetachedAgentConversation;
 
 struct AdditionalAutomationLane {
     AutomationTarget target;
@@ -216,7 +219,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         OpenBackup,
         ConsolidateMidi,
         AudioEngine, // SC-385: Live's audio engine off and on, Ctrl+Alt+Shift+E: frees the interface
-        LastId = AudioEngine
+        CommandPalette, // ADI floating search, Ctrl/Cmd+P (ADR-0262 d4)
+        StopAgent, // ADR-0259 d1: fixed in the window across keyboard presets
+        RearmAgent,
+        LastId = RearmAgent
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -230,6 +236,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // command key (Ctrl off the Mac), Ctrl the Mac's own; then Alt, Shift, the key. And back.
     static std::string chordText(const juce::KeyPress &);
     static std::optional<juce::KeyPress> parseChord(const std::string &);
+    static juce::KeyPress stopAgentKey() noexcept;
     // The keys that differ from the key map's, as shortcuts.overrides holds them; written only when
     // they differ from what it holds (false with why when the write fails).
     settings::Value userKeys() const;
@@ -426,6 +433,8 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::TextButton playbackIssues{""};
     bool setPlaybackProblems(const std::vector<std::string> &problems);
     std::function<void(const std::vector<std::string> &)> onPlaybackProblems;
+    juce::TextButton agentNotice{""};
+    void setAgentNotice(bool answerReady, bool proposalWaiting);
     void setMissingCueOutput(std::optional<int> firstChannel);
     juce::String messageText() const;
     juce::Rectangle<int> messageField() const noexcept { return {35, 8, std::max(0, getWidth() - 419), 22}; }
@@ -477,6 +486,7 @@ class BrowserResizer final : public juce::Component {
     AdiRootComponent &root_;
     struct Drag {
         int visibleWidth, storedWidth, direction;
+        bool agent;
     };
     std::optional<Drag> drag_;
 };
@@ -569,6 +579,8 @@ class AdiRootComponent final : public juce::Component,
     // The application's commands (New, Open, Take Snapshot, Save As, Settings) and
     // the engine refresh after an edit belong to whoever owns the document.
     std::function<bool(int)> applicationCommand;
+    void setAgentCommandState(bool available, bool stopped);
+    bool agentCommandEnabled(int id) const;
     std::function<void()> openAudioSettings;
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openProjectFile;
@@ -822,6 +834,18 @@ class AdiRootComponent final : public juce::Component,
     // project already holds for the plug-in overrides. Unset outside the application.
     std::function<bool(rows::PluginRef, std::int64_t track, std::optional<std::int64_t> before, bool kindGuessed)> loadPlugin;
     bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before);
+    bool openFloatingSearch();
+    bool openFloatingSearch(juce::Component &surface);
+    void setFloatingSearchAgentAvailable(bool);
+    void refreshFloatingSearchSources();
+    FloatingSearch *floatingSearch() noexcept;
+    // The AI column is temporarily layered over the active Mix surface.
+    void setAgentMode(BrowserPanel::AgentMode);
+    bool showAgentConversation(bool fromMixView);
+    bool closeAgentConversation(bool restoreFocus = true);
+    bool agentConversationOverMix() const noexcept;
+    bool agentConversationVisible() const noexcept;
+    bool isAgentConversationBrowser(const BrowserPanel &) const noexcept;
     DeviceChainStrip devices;
     DockResizer dockResizer;
     // Live's Clip View, above the Device View in the detail row (STEP-7-PLAN 7.7).
@@ -1161,6 +1185,7 @@ class AdiRootComponent final : public juce::Component,
 
   private:
     std::int64_t titleDevicePasteTrack() const;
+    bool agentCommandsAvailable_ = false, agentStopped_ = false;
     std::int64_t stoppedSetLocatorTick() const noexcept;
     bool restoreHistoryHead(std::optional<std::int64_t> head);
     bool quantizeArrangement();
@@ -1244,6 +1269,8 @@ class AdiRootComponent final : public juce::Component,
         mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
     int shownPanelWidth(const PanelGeometry &) const noexcept;
+    int browserWidthPreference(bool agent) const noexcept;
+    friend class BrowserResizer;
     std::string error_;
     std::unique_ptr<juce::DialogWindow> playbackProblemsWindow_;
     void refreshPlaybackProblemList();
@@ -1268,6 +1295,16 @@ class AdiRootComponent final : public juce::Component,
     TapTempo tap_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
     double tapBpm_ = 0;
+
+  public:
+    std::function<bool(std::string, bool fromMixView)> onAskAgent;
+
+  private:
+    std::unique_ptr<FloatingSearchOverlay> floatingSearch_;
+    bool floatingSearchAgentAvailable_ = false;
+    std::optional<BrowserPanel::AgentOverlayState> agentConversation_;
+    juce::Component::SafePointer<juce::Component> previousMixConversationFocus_;
+    std::unique_ptr<DetachedAgentConversation> detachedAgentConversation_;
 };
 // The interface zoom's steps, 50 % to 200 % (ADR-0129 d3): the next one in or out of
 // `now`, or nothing at either end.

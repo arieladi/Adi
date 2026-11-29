@@ -6,6 +6,8 @@
 
 #include "adi/settings/catalogue.hpp"
 
+#include "adi/settings/registry.hpp"
+
 namespace adi::settings {
 
 const char* toString(Absence a) {
@@ -311,7 +313,8 @@ const std::vector<AnsweredRow>& answeredRows() {
         {"3. AI agent / Rate cap",
          {"agent.maxOpsPerMinute", "agent.maxOpsPerRequest"}},
         {"3. AI agent / Endpoint",
-         {"agent.endpoint"}},
+         {kNativeAgentEnabledKey, kAgentNodeExecutableKey, kAgentHelperEntryKey, kAgentModelKey,
+          kAgentProviderLocationKey, kAgentEndpointKey, kAgentCredentialAccountKey}},
         {"3. AI agent / Stem separation and other async services",
          {"agent.asyncServices", "agent.resultsFolder"}},
         {"4. Windows and views / View states",

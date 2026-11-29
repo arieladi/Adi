@@ -6,6 +6,18 @@
 #include <utility>
 
 namespace adi::control {
+namespace {
+
+bool awaitsFor(const QueuedChangeset& entry, const ProjectAccess& project) {
+    return entry.state == Review::AwaitingReview && entry.projectAccess.lock().get() == &project;
+}
+
+QueuedProposalSummary summarize(const QueuedChangeset& entry) {
+    return {entry.id, entry.credential, entry.changeset.request, entry.clientLabel, entry.origin,
+            entry.reviewReasons, entry.changeset.ops.size(), entry.changeset.baseHead};
+}
+
+}  // namespace
 
 std::string_view toString(Review r) {
     switch (r) {
@@ -97,12 +109,38 @@ std::vector<QueuedChangeset> ChangesetQueue::forReview() const {
     return result;
 }
 
+std::vector<std::string> ChangesetQueue::reviewIds(const ProjectAccess& project) const {
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> ids;
+    for (const auto& entry : entries_)
+        if (awaitsFor(entry, project)) ids.push_back(entry.id);
+    return ids;
+}
+
+std::vector<QueuedProposalSummary> ChangesetQueue::reviewSummaries(const ProjectAccess& project) const {
+    std::lock_guard lock(mutex_);
+    std::vector<QueuedProposalSummary> summaries;
+    for (const auto& entry : entries_)
+        if (awaitsFor(entry, project)) summaries.push_back(summarize(entry));
+    return summaries;
+}
+
+std::optional<QueuedProposalDetails> ChangesetQueue::reviewDetails(const ProjectAccess& project,
+                                                                   std::string_view id) const {
+    std::lock_guard lock(mutex_);
+    for (const auto& entry : entries_)
+        if (entry.id == id && awaitsFor(entry, project) && entry.reviewPreview)
+            return QueuedProposalDetails{summarize(entry), entry.reviewPreview};
+    return std::nullopt;
+}
+
 std::vector<RejectedChangeset> ChangesetQueue::rejectPending(std::string_view surface) {
     std::lock_guard lock(mutex_);
     std::vector<RejectedChangeset> rejected;
     for (auto& entry : entries_) {
         if (entry.state == Review::AwaitingReview) {
             entry.state = Review::Rejected;
+            entry.reviewPreview.reset();
             rejected.push_back({entry.id, entry.projectUuid});
             if (observer_) observer_(entry, false, "user", surface);
         }
@@ -117,6 +155,7 @@ bool ChangesetQueue::setState(std::string_view id, const std::string& credential
         if (e.id == id && e.credential == credential) {
             if (e.state != state) {
                 e.state = state;
+                if (state != Review::AwaitingReview) e.reviewPreview.reset();
                 if (observer_) observer_(e, false, actor, source);
             }
             return true;
@@ -132,6 +171,7 @@ bool ChangesetQueue::rejectAwaiting(std::string_view id, const std::string& cred
         if (e.id != id || e.credential != credential) continue;
         if (e.state != Review::AwaitingReview) return false;
         e.state = Review::Rejected;
+        e.reviewPreview.reset();
         if (observer_) observer_(e, false, actor, source);
         return true;
     }
@@ -143,6 +183,7 @@ void ChangesetQueue::expire(std::int64_t nowMs) {
     for (auto& e : entries_) {
         if (e.state == Review::AwaitingReview && nowMs - e.createdMs > kReviewWindowMs) {
             e.state = Review::Expired;
+            e.reviewPreview.reset();
             if (observer_) observer_(e, false, "system", "review window");
         }
     }
