@@ -21668,6 +21668,15 @@ thing in it are not his word, and are marked so that nobody takes them for it.
     clips have it (DF-W67); an album made of several separate songs on one album timeline (DF-W68); the one
     sentence that says what the agent is, offered from his panel (DF-C10).
 
+23. **A second question that was already ruled.** On 28 November win asked him where the switch between
+    Session and Arrangement sits, and ADR-0269 d2 records his "a". It had been ruled before: the Session
+    View takes the centre of the main window in place of the Arrangement, switched as Live switches, and
+    detaches freely into a window of its own; F3 shows it; Tab switches the two views; the Cubase-style
+    MixConsole view inside it, with its button, stands (ADR-0101 d3, ADR-0117 section 1, ADR-0203 d6 and
+    d10). ADR-0269 d2 agrees with these and adds nothing. The sheet `proposals/session-1` leaves out F3,
+    the detaching and the MixConsole view, and is redrawn with them. The question a session of win's left
+    in its log on the same point, whether F3 stands beside Tab, is answered by ADR-0203 d6: it does.
+
 **The plan does not yet say what these entries decide.** `docs/PLAN.md` still places the clip's volume
 curve (AU-07) and take lanes (CT-01 to CT-05) late, and has no rows for the fade system, the Export
 page's advanced side, the Foundry or the rows drafted from the three devices' lists. Bringing the plan up
