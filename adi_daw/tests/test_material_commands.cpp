@@ -107,6 +107,101 @@ void externalCopyOwnership() {
     check(!refused.ok && changed.store->db().execAndGet("SELECT count(*) FROM media_files").getInt()==0 && std::filesystem::exists(notCopied.source),
           "external material changes refuse native commit without deleting that source");
 }
+void writeFadesIntoAudio() {
+    Project fixture;
+    auto& store = *fixture.store;
+    auto& db = store.db();
+    auto imported = clip_edit::prepareImportAudio(store, fixture.options(), 48000);
+    if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("fade import fixture failed");
+    db.exec("UPDATE clips SET name='Reverse take',color=8,gain_db=-6,muted=1,length_ns=10666667 WHERE id=7;"
+            "UPDATE audio_clips SET src_start_frames=64,src_len_frames=896,reverse=1,channel_mode=2 WHERE clip_id=7;"
+            "UPDATE clip_playback_details SET content_offset_ns=1333333,source_end_ns=20000000 WHERE clip_id=7;");
+    OpRequest fades;
+    fades.opType = "clip.setFades";
+    fades.payload = {{"id", 7}, {"in", {{"startTicks", 6000}, {"ticks", 30000}, {"curve", 2}, {"tension", 0.25}}},
+                                {"out", {{"ticks", 30000}, {"curve", 0}}}};
+    if (!OpJournal(store).commit(fades).ok) throw std::runtime_error("authored fade fixture failed");
+    const auto before = digestProject(store).text;
+    const auto originalPath = media::projectFolder(store) /
+        media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString());
+    auto captured = clip_edit::prepareWriteFadesIntoAudio(store, 7, 9, 100);
+    check(captured.edit.ok && digestProject(store).text == before,
+          "fade rendering prepares in private without changing any project rows");
+    const auto committed = clip_edit::commitMaterial(store, captured);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    const auto step = History(store).nextUndo();
+    check(committed.seqs.size() == 3 && step && step->label == "Write Fades into Audio" &&
+              db.execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
+              std::filesystem::exists(originalPath),
+          "one named edit publishes and swaps a new file while retaining the original audio");
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND name='Reverse take' AND color=8 AND gain_db=-6 "
+                        "AND muted=1 AND length_ns=10666667 AND fade_in_ticks=0 AND fade_out_ticks=0 AND fade_in_curve=2")
+              .getInt() == 1 &&
+          db.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=7 AND media_id=9 AND reverse=1 AND channel_mode=2 "
+                        "AND src_start_frames=64 AND src_len_frames=896").getInt() == 1 &&
+          db.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND content_offset_ns=1333333 "
+                        "AND source_end_ns=20000000 AND in_tension=0.25 AND in_begin_ns IS NULL").getInt() == 1,
+          "only the source and baked fade handles change, leaving clip and source controls editable");
+    const auto targetPath = media::projectFolder(store) /
+        media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files WHERE id=9").getString());
+    {
+        audio::WavReader oldInput(originalPath), fadedInput(targetPath);
+        std::vector<float> original(2048), written(2048);
+        check(oldInput.read(original.data(), 1024) == 1024 && fadedInput.read(written.data(), 1024) == 1024 &&
+              fadedInput.sampleRate() == 48000 && fadedInput.channels() == 2 && fadedInput.frames() == 1024,
+              "faded audio retains the original dimensions");
+        const auto frameEqual = [&](std::size_t frame) {
+            return written[frame*2] == original[frame*2] && written[frame*2+1] == original[frame*2+1];
+        };
+        const auto silence = [&](std::size_t frame) { return written[frame*2] == 0 && written[frame*2+1] == 0; };
+        check(silence(895) && silence(384) && frameEqual(896) && frameEqual(383) && frameEqual(640) &&
+                  original[895*2+1] > 0 && original[384*2+1] > 0,
+              "both heard edges fade in the reverse source window, while hidden frames and unity-level audio stay exact");
+    }
+    const auto after = digestProject(store).text;
+    History history(store);
+    check(history.undo().ok && digestProject(store).text == before && std::filesystem::exists(originalPath) &&
+              std::filesystem::exists(targetPath),
+          "one Undo restores the original sample, clip controls and fade domains and keeps both files readable");
+    check(history.redo().ok && digestProject(store).text == after,
+          "one Redo restores the exact baked clip and media state");
+    check(!clip_edit::prepareWriteFadesIntoAudio(store, 7, 10, 101).edit.ok,
+          "a clip whose fades are already baked makes no further edit");
+}
+
+void writeFadesRefusals() {
+    Project fixture;
+    auto& store = *fixture.store;
+    auto& db = store.db();
+    auto options = fixture.options();
+    options.copyIn = false;
+    options.edgeFades = true;
+    auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+    if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("fade failure fixture failed");
+    auto captured = clip_edit::prepareWriteFadesIntoAudio(store, 7, 9, 100);
+    OpRequest rename;
+    rename.opType = "track.rename";
+    rename.payload = {{"id", 21}, {"name", "Intervening edit"}};
+    if (!OpJournal(store).commit(rename).ok) throw std::runtime_error("stale fade fixture failed");
+    const auto before = digestProject(store).text;
+    const auto stale = clip_edit::commitMaterial(store, captured);
+    check(captured.edit.ok && !stale.ok && stale.stale && digestProject(store).text == before,
+          "a stale fade capture cannot change a clip or publish a replacement");
+    std::stop_source cancel;
+    cancel.request_stop();
+    check(!clip_edit::prepareWriteFadesIntoAudio(store, 7, 9, 103, cancel.get_token()).edit.ok &&
+              db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=7").getInt64() == 8,
+          "cancelling the fade render keeps the original clip attachment");
+    captured = clip_edit::prepareWriteFadesIntoAudio(store, 7, 9, 101);
+    check(captured.edit.ok, "capture a current fade render before losing its original");
+    std::filesystem::remove(options.source);
+    check(!clip_edit::commitMaterial(store, captured).ok && digestProject(store).text == before &&
+              std::filesystem::is_empty(fixture.temporary.path()/"audio"),
+          "missing original audio refuses at commit without exposing the baked file or clip changes");
+    auto missing = clip_edit::prepareWriteFadesIntoAudio(store, 7, 9, 102);
+    check(!missing.edit.ok && !clip_edit::commitMaterial(store, missing).ok && digestProject(store).text == before,
+          "failed render preparation cannot create a media row or change fades");
+}
 void batchImports() {
     Project p;
     auto &db = p.store->db();
@@ -360,4 +455,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();externalCopyOwnership();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

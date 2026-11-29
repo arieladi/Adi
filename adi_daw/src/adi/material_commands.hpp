@@ -59,6 +59,10 @@ struct BounceOptions {
 /// Captures a private SQLite backup (including WAL) before rendering; the live
 /// Session is never processed. The output becomes media+clip in one undo step.
 [[nodiscard]] MaterialEdit prepareBounce(Store&,const BounceOptions&,engine::DeviceLoader={},render::Control={});
+/// Write an independent, unwarped Arrangement clip's active fades into owned audio.
+/// Existing placement, trim, source transforms, channel settings and clip gain stay editable.
+[[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, std::int64_t clipId, std::int64_t mediaId,
+                                                      std::int64_t importedUtc, std::stop_token = {});
 /// Publication is no-clobber, immediately before SQL commit. Failure removes
 /// only files this attempt created; private originals survive for same-job
 /// retry after late SQL failure. Successful undo retains imported media.

@@ -27,6 +27,11 @@ struct ClipMediaSource {
 };
 // Read the media hints and immutable rows off the callback. No Store survives.
 std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false);
+/// Render editable fades into a private, native-rate copy of an unwarped one-shot source.
+/// The original source layout, gain, channels, trim and direction remain editable.
+void writeClipFadesIntoSource(const rows::Clip&, const rows::AudioClip&, const TempoMap&,
+                              const std::filesystem::path& source, const std::filesystem::path& output,
+                              std::stop_token = {});
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;

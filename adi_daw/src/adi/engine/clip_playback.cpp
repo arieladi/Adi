@@ -259,8 +259,9 @@ struct WavSource {
     struct File {
         fs::path path;
         bool pinned;
-        File(const fs::path& input, bool decode)
-            : path(decode ? audio::playableFile(input) : input), pinned(path != input) {}
+        File(const fs::path& input, bool decode, std::stop_token stop)
+            : path(!decode ? input : stop.stop_possible() ? audio::defaultDecodeCache().playable(input, stop)
+                                                         : audio::playableFile(input)), pinned(path != input) {}
         ~File() {
             if (pinned) try { audio::defaultDecodeCache().release(path); } catch (...) {}
         }
@@ -271,7 +272,8 @@ struct WavSource {
     audio::WavReader wav;
     std::mutex mutex;
 
-    explicit WavSource(const fs::path& path, bool decode = false) : file(path, decode), wav(file.path) {}
+    explicit WavSource(const fs::path& path, bool decode = false, std::stop_token stop = {})
+        : file(path, decode, stop), wav(file.path) {}
     void read(std::uint64_t first, float* out, std::uint32_t count) {
         // Page workers can read different offsets from this file. Seek and
         // read share a cursor and must run together, off the audio thread.
@@ -805,6 +807,40 @@ struct Clip {
         return worked;
     }
 };
+template <typename TickDuration>
+void configureClipFades(Clip& clip, const rows::Clip& row, bool warped, const TempoMap& tempo,
+                        std::int64_t origin, std::int64_t endTicks, const TickDuration& sourceDuration) {
+    if (row.fadeInCurve < 0 || row.fadeInCurve > 5 || row.fadeOutCurve < 0 || row.fadeOutCurve > 5)
+        throw std::runtime_error("fade curve unsupported");
+    const auto& fadeClock = warped ? row.fadeClockTicks : row.fadeClockNs;
+    for (std::size_t i = 0; i < fadeClock.size(); i += 2) {
+        if (fadeClock[i].has_value() != fadeClock[i + 1].has_value())
+            throw std::runtime_error("incomplete fade clock");
+        if (!fadeClock[i]) continue;
+        const auto first = warped ? sourceDuration(*fadeClock[i]) : samplesAtNs(*fadeClock[i], clip.rate);
+        const auto last = warped ? sourceDuration(*fadeClock[i + 1]) : samplesAtNs(*fadeClock[i + 1], clip.rate);
+        // A valid stored span can quantize to a single boundary at this rate.
+        if (last < first) throw std::runtime_error("fade clock is reversed");
+        clip.fadeClock[i] = first;
+        clip.fadeClock[i + 1] = last;
+    }
+    if (row.fadeInTicks < 0 || origin > std::numeric_limits<std::int64_t>::max() - row.fadeInTicks ||
+        row.fadeOutTicks < 0)
+        throw std::runtime_error("invalid fade duration");
+    clip.fadeIn = samples(tempo.ticksToSeconds(origin + row.fadeInTicks) - tempo.ticksToSeconds(origin), clip.rate);
+    // A fade-out covering the whole placement spans exactly the rendered frames.
+    const auto tickSpan = endTicks - origin;
+    const auto frameSpan = clip.end - clip.start;
+    clip.fadeOut = row.fadeOutTicks > 0 && row.fadeOutTicks >= tickSpan ? frameSpan : std::min(frameSpan,
+        samples(tempo.ticksToSeconds(endTicks) - tempo.ticksToSeconds(endTicks - row.fadeOutTicks), clip.rate));
+    if ((row.fadeInTension && (!std::isfinite(*row.fadeInTension) || std::abs(*row.fadeInTension) > 1)) ||
+        (row.fadeOutTension && (!std::isfinite(*row.fadeOutTension) || std::abs(*row.fadeOutTension) > 1)))
+        throw std::runtime_error("invalid fade tension");
+    clip.inCurve = row.fadeInCurve;
+    clip.outCurve = row.fadeOutCurve;
+    clip.inTension = row.fadeInTension;
+    clip.outTension = row.fadeOutTension;
+}
 struct PitchComparison : Sequenced {
     const Clip* clip = nullptr;
     mutable audio::PitchComparePlayback playback;
@@ -1159,7 +1195,6 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                  *warpMode==audio::WarpMode::ComplexPro);
             if(!a->warpEnabled && !(std::abs(a->transposeSemis)<=48.)) throw std::runtime_error("invalid unwarped pitch");
             if(row.aliasOf) throw std::runtime_error("alias resolution unsupported");
-            if(row.fadeInCurve<0 || row.fadeInCurve>5 || row.fadeOutCurve<0 || row.fadeOutCurve>5) throw std::runtime_error("fade curve unsupported");
             if(a->channelMode<0 || a->channelMode>3) throw std::runtime_error("unknown channel mode");
             openingMedia = true;
             if (!source) throw MissingClipMedia("missing media");
@@ -1402,33 +1437,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 if (legacyLoopFallback && clip->offset >= clip->length)
                     clip->offset = 0;
             }
-            const auto& fadeClock=a->warpEnabled?row.fadeClockTicks:row.fadeClockNs;
-            for(std::size_t i=0;i<4;i+=2) {
-                if(fadeClock[i].has_value()!=fadeClock[i+1].has_value())throw std::runtime_error("incomplete fade clock");
-                if(fadeClock[i]) {
-                    const auto first=a->warpEnabled?sourceDuration(*fadeClock[i]):fixedTime(*fadeClock[i]);
-                    const auto last=a->warpEnabled?sourceDuration(*fadeClock[i+1]):fixedTime(*fadeClock[i+1]);
-                    // A valid stored span can quantize to a single boundary
-                    // at this device rate. Render it as a step at that sample.
-                    if(last<first)throw std::runtime_error("fade clock is reversed");
-                    clip->fadeClock[i]=first;clip->fadeClock[i+1]=last;
-                }
-            }
-            clip->fadeIn = duration(row.fadeInTicks);
-            if (row.fadeOutTicks < 0) throw std::runtime_error("invalid fade-out duration");
-            // A fade-out covering the whole placement spans exactly the
-            // rendered frames. A legacy resize can leave one wider, and
-            // clip.resize clamps it to the span: both render the same.
-            // Retained split domains are evaluated independently in shaped().
-            const auto tickSpan = endTicks - origin;
-            const auto frameSpan = clip->end - clip->start;
-            clip->fadeOut = row.fadeOutTicks > 0 && row.fadeOutTicks >= tickSpan ? frameSpan : std::min(frameSpan,
-                samples(tempo.ticksToSeconds(endTicks) - tempo.ticksToSeconds(endTicks - row.fadeOutTicks), rate));
-            clip->inCurve=row.fadeInCurve;clip->outCurve=row.fadeOutCurve;
-            if((row.fadeInTension && (!std::isfinite(*row.fadeInTension) || std::abs(*row.fadeInTension)>1)) ||
-               (row.fadeOutTension && (!std::isfinite(*row.fadeOutTension) || std::abs(*row.fadeOutTension)>1)))
-                throw std::runtime_error("invalid fade tension");
-            clip->inTension=row.fadeInTension;clip->outTension=row.fadeOutTension;
+            configureClipFades(*clip, row, a->warpEnabled, tempo, origin, endTicks, sourceDuration);
             if (stream) {
                 const auto tail = map.markers.back().tick;
                 const auto end = row.loopEnabled ? tail : std::min(tail,row.endMarkerTicks.value_or(tail));
@@ -1522,6 +1531,82 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     }
 }
 ClipPlayback::~ClipPlayback()=default;
+
+void writeClipFadesIntoSource(const rows::Clip& row, const rows::AudioClip& audioRow, const TempoMap& tempo,
+                              const fs::path& source, const fs::path& output, std::stop_token stop) {
+    if (audio::onAudioThread || stop.stop_requested()) throw std::runtime_error("fade render cancelled");
+    if (row.kind != "audio" || row.aliasOf || audioRow.warpEnabled || row.loopEnabled ||
+        audioRow.formantShift != 0 || !(std::abs(audioRow.transposeSemis) <= 48.0))
+        throw std::runtime_error("fade source render requires an independent, unwarped audio clip without looping");
+    WavSource reader(source, true, stop);
+    const auto nativeRate = reader.wav.sampleRate();
+    const auto channelCount = reader.wav.channels();
+    const auto sourceFrames = reader.wav.frames();
+    if (nativeRate == 0 || nativeRate > audio::kMaxDecodeRate || channelCount == 0 ||
+        channelCount > audio::kMaxDecodeChannels || audioRow.srcStartFrames < 0 || audioRow.srcLenFrames <= 0)
+        throw std::runtime_error("fade render has an invalid source format or window");
+    const auto sourceStart = static_cast<std::uint64_t>(audioRow.srcStartFrames);
+    const auto sourceLength = static_cast<std::uint64_t>(audioRow.srcLenFrames);
+    if (sourceStart > sourceFrames || sourceLength > sourceFrames - sourceStart)
+        throw std::runtime_error("fade render window exceeds the source audio");
+
+    Clip mechanics;
+    // One source frame per sample of this clock, as in unwarped playback.
+    mechanics.rate = static_cast<std::uint32_t>(audio::pitchedSampleRate(nativeRate, audioRow.transposeSemis));
+    if (mechanics.rate == 0) throw std::runtime_error("invalid pitched sample rate");
+    const bool linear = row.timeBase == 1;
+    const auto beginNs = row.posNs.value_or(0);
+    const auto origin = linear ? tempo.storedNanosecondsToTicks(beginNs) : row.posTicks.value_or(0);
+    const auto duration = [&](std::int64_t ticks) {
+        if (ticks < 0) throw std::runtime_error("negative clip source duration");
+        return samples(tempo.ticksToSeconds(edit::addTime(origin, ticks)) - tempo.ticksToSeconds(origin), mechanics.rate);
+    };
+    const auto endNs = linear ? edit::addTime(beginNs, row.lengthNs.value_or(0)) : 0;
+    const auto endTicks = linear ? tempo.storedNanosecondsToTicks(endNs)
+                                 : edit::addTime(origin, row.lengthTicks.value_or(0));
+    mechanics.start = linear ? samplesAtNs(beginNs, mechanics.rate) : samples(tempo.ticksToSeconds(origin), mechanics.rate);
+    mechanics.end = linear ? samplesAtNs(endNs, mechanics.rate) : samples(tempo.ticksToSeconds(endTicks), mechanics.rate);
+    mechanics.offset = row.contentOffsetNs ? samplesAtNs(*row.contentOffsetNs, mechanics.rate)
+                                            : duration(row.contentOffsetTicks);
+    mechanics.length = audioRow.srcLenFrames;
+    if (row.sourceEndNs)
+        mechanics.length = std::min(mechanics.length, samplesAtNs(*row.sourceEndNs, mechanics.rate));
+    else if (row.endMarkerTicks) {
+        const auto marker = *row.endMarkerTicks;
+        const auto markerSamples = !linear ? duration(marker)
+            : !row.contentOffsetNs && marker - row.contentOffsetTicks == endTicks - origin
+                ? mechanics.offset + mechanics.end - mechanics.start
+                : samplesAtNs(edit::addTime(beginNs, edit::nanosFromSeconds(
+                    tempo.ticksToSeconds(edit::addTime(origin, marker)) - tempo.ticksToSeconds(origin))), mechanics.rate)
+                    - mechanics.start;
+        mechanics.length = std::min(mechanics.length, markerSamples);
+    }
+    configureClipFades(mechanics, row, false, tempo, origin, endTicks, duration);
+    const auto visibleEnd = std::min(mechanics.length, mechanics.offset + mechanics.end - mechanics.start);
+    if (visibleEnd <= mechanics.offset) throw std::runtime_error("the faded source has no audible frames");
+
+    audio::WavWriter writer(output, nativeRate, channelCount, audio::WavFormat::Float32);
+    constexpr std::uint32_t blockSize = 4096;
+    std::vector<float> pcm(static_cast<std::size_t>(blockSize) * channelCount);
+    for (std::uint64_t first = 0; first < sourceFrames;) {
+        if (stop.stop_requested()) throw std::runtime_error("fade render cancelled");
+        const auto frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(blockSize, sourceFrames - first));
+        reader.read(first, pcm.data(), frames);
+        for (std::uint32_t frame = 0; frame < frames; ++frame) {
+            const auto absolute = first + frame;
+            if (absolute < sourceStart || absolute - sourceStart >= sourceLength) continue;
+            const auto sourceFrame = static_cast<std::int64_t>(absolute - sourceStart);
+            const auto offsetFrame = audioRow.reverse ? audioRow.srcLenFrames - 1 - sourceFrame : sourceFrame;
+            if (offsetFrame < mechanics.offset || offsetFrame >= visibleEnd) continue;
+            const auto gain = mechanics.shaped(mechanics.start + offsetFrame - mechanics.offset, 1.0f);
+            for (std::uint16_t channel = 0; channel < channelCount; ++channel)
+                pcm[static_cast<std::size_t>(frame) * channelCount + channel] *= gain;
+        }
+        writer.write(pcm.data(), frames);
+        first += frames;
+    }
+    writer.close();
+}
 
 namespace {
 class PagedLaunchWarpSource final : public LaunchWarpSource {

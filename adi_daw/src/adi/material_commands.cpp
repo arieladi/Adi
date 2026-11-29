@@ -6,11 +6,15 @@
 #include "adi/audio/transients.hpp"
 #include "adi/audio/warp_source_analysis.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/engine/clip_playback.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/freeze_groups.hpp"
+#include "adi/pitch_edit_store.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -474,6 +478,92 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
         }
         for(auto& request:result.edit.requests)request.label="Bounce";
     } catch(const std::exception& exception){result.edit.ok=false;result.edit.error=exception.what();}
+    return result;
+}
+MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::int64_t mediaId,
+                                       std::int64_t importedUtc, std::stop_token stop) {
+    if (audio::onAudioThread) return {};
+    MaterialEdit result;
+    constexpr auto label = "Write Fades into Audio";
+    try {
+        if (store.readOnly()) throw std::runtime_error("project is read-only");
+        if (clipId <= 0 || mediaId <= 0 || stop.stop_requested())
+            throw std::runtime_error("invalid or cancelled fade render");
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(store.db().getHandle()) != 0)
+            read.emplace(store.db(), SQLite::TransactionBehavior::DEFERRED);
+        const auto expected = OpJournal(store).headSeq();
+        const auto model = rows::readModel(store);
+        const auto clip = std::ranges::find(model.clips, clipId, &rows::Clip::id);
+        const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
+        if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end())
+            throw std::runtime_error("choose an independent Arrangement audio clip with its own sample");
+        if (source->warpEnabled || clip->loopEnabled)
+            throw std::runtime_error("writing fades into warped or looping audio requires rendering its playback first");
+        const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
+        if (track == model.tracks.end() || track->frozen)
+            throw std::runtime_error("unfreeze the clip's track before writing fades into audio");
+        for (const auto& [groupId, members] : freeze::groups(store.db()))
+            if (groupId == clip->trackId || std::ranges::find(members, clip->trackId, &freeze::GroupMember::id) != members.end())
+                throw std::runtime_error("unfreeze the clip's group before writing fades into audio");
+
+        OpRequest clear;
+        clear.opType = "clip.setFades";
+        clear.targetKind = "clip";
+        clear.targetId = clipId;
+        clear.payload = {{"id", clipId}};
+        if (clip->fadeInTicks != 0 || clip->fadeClockNs[0] || clip->fadeClockNs[1])
+            clear.payload["in"] = {{"ticks", 0}};
+        if (clip->fadeOutTicks != 0 || clip->fadeClockNs[2] || clip->fadeClockNs[3])
+            clear.payload["out"] = {{"ticks", 0}};
+        if (clear.payload.size() == 1) throw std::runtime_error("the clip has no fades to write");
+
+        const auto original = media::mediaRow(store.db(), source->mediaId);
+        const auto hash = original.at("hash_blake3").get<std::string>();
+        const auto pitch = readClipPitchEdits(store, clipId);
+        if (pitch.blocksSource(hash) || (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty()))
+            throw std::runtime_error("writing these fades requires rendering the clip's pitch edits first");
+        std::string error;
+        const auto input = media::resolveMedia(media::projectFolder(store), original, error, stop);
+        if (input.empty()) throw std::runtime_error(error.empty() ? "the original audio is unavailable" : error);
+        std::error_code revisionError;
+        const auto revision = media::readFileRevision(input, revisionError);
+        if (!revision) throw std::runtime_error("cannot verify the original audio: " + revisionError.message());
+
+        auto render = stage(media::projectFolder(store));
+        const auto rendered = render->directory / "fades.wav";
+        engine::writeClipFadesIntoSource(*clip, *source, engine::TempoMap::fromRows(model.tempo), input, rendered, stop);
+        const auto actual = media::blake3FileWithRevision(input, stop);
+        if (actual.revision != revision || !actual.hash || actual.hash.hex != hash)
+            throw std::runtime_error("the original audio changed during fade rendering");
+
+        const auto imported = stageRenderedAudio(store, result, rendered, mediaId, importedUtc, stop);
+        if (!imported.ok || !imported.audio)
+            throw std::runtime_error(imported.error.empty() ? "cannot stage the faded audio" : imported.error);
+        auto swap = prepareSetSource(store, clipId, imported.mediaId, imported.audio->frames, imported.audio->sampleRate);
+        if (!swap.ok) throw std::runtime_error(swap.error);
+        result.edit.sourceFile = std::move(swap.sourceFile);
+        result.edit.options.expectHead.emplace(expected);
+        for (auto& request : swap.requests) result.edit.requests.push_back(std::move(request));
+        result.edit.requests.push_back(std::move(clear));
+        for (auto& request : result.edit.requests) request.label = label;
+        const auto verifyStaged = std::move(result.edit.options.beforeCommit);
+        result.edit.options.beforeCommit = [verifyStaged, original, input, hash, revision, stop, originalId = source->mediaId]
+            (SQLite::Database& db, std::int64_t transaction, std::string& why) {
+                if (verifyStaged && !verifyStaged(db, transaction, why)) return false;
+                const auto current = media::blake3FileWithRevision(input, stop);
+                if (media::mediaRow(db, originalId) != original || !current.hash || current.hash.hex != hash ||
+                    current.revision != revision) {
+                    why = "the original audio changed after capturing the fades";
+                    return false;
+                }
+                return true;
+            };
+        result.edit.ok = true;
+    } catch (const std::exception& error) {
+        result = {};
+        result.edit.error = error.what();
+    }
     return result;
 }
 namespace {
