@@ -47,6 +47,7 @@ struct DevicePanelData {
     std::int32_t sidechainChannels = 0;
     std::string name;
     bool enabled = true; // saved manual switch
+    std::string presetName; // Last recalled preset in the project.
     bool activatorAvailable = false;
     std::optional<bool> playingEnabled{}; // observed host Activator, when an envelope plays
     [[nodiscard]] bool enabledNow() const noexcept { return playingEnabled.value_or(enabled); }

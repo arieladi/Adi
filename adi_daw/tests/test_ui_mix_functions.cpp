@@ -2273,6 +2273,61 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
     if(recovery.size()==1 && recovery[0].action)recovery[0].action();
     check(recovery.size()==1 && recovery[0].name=="None" && actions==3 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
 }
+void recalledPresetCaption(AppCommands &commands, const std::filesystem::path &directory) {
+    const auto project = directory / "preset-caption.adi";
+    const auto file = directory / "Vocal punch.adifunction";
+    std::string error;
+    auto document = ProjectDocument::open(project, true, device::withBuiltinDevices(), error);
+    if (!document || !document->addMixFunction(mix::Function::Limiter, 2)) {
+        check(false, "prepare a native function to test its project-backed caption");
+        return;
+    }
+    const auto exercise = [&](bool reopened) {
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                              document->views(), document->sessionState(), "preset-caption");
+        root.setSize(960, 620);
+        auto &strip = root.devices;
+        strip.setVisible(true);
+        strip.publication = [&] { return document->parameterFeed().current(); };
+        strip.presetFile = [](std::optional<DevicePanelData>, std::int64_t, bool, juce::Rectangle<int>) {};
+        int sequence = 0;
+        const auto caption = [&]() -> juce::String {
+            document->tick(sequence++);
+            strip.frame(2);
+            for (const auto &panel : strip.panels)
+                if (panel->functionPresetButton.isVisible())
+                    return panel->functionPresetButton.getButtonText();
+            return {};
+        };
+        if (reopened) {
+            check(caption() == "Vocal punch", "reopening the project restores the recalled name at the device");
+            return;
+        }
+        check(caption() == "Presets", "fresh function has no authored preset caption");
+        const auto current = document->parameterFeed().current();
+        const auto device = std::find_if(current->begin(), current->end(), [](const DevicePanelData &panel) {
+            return panel.uid == mix::functionInfo(mix::Function::Limiter)->uid;
+        });
+        if (device == current->end()) {
+            check(false, "Limiter is present for the caption test");
+            return;
+        }
+        check(document->saveFunctionPreset(*device, file) && caption() == "Presets",
+              "saving a library file leaves the last recalled name alone");
+        check(document->loadFunctionPreset(*device, file) && caption() == "Vocal punch",
+              "loading an unchanged sound still publishes its recalled name to the same card");
+        check(document->ops().undo().ok && document->synchronise() && caption() == "Presets",
+              "the preset Undo restores the previous card caption");
+        check(document->ops().redo().ok && document->synchronise() && caption() == "Vocal punch",
+              "the preset Redo restores the loaded card caption");
+    };
+    exercise(false);
+    document.reset();
+    document = ProjectDocument::open(project, false, device::withBuiltinDevices(), error);
+    check(document != nullptr, "the native preset test project reopens");
+    if (document)
+        exercise(true);
+}
 void presetMenus(AppCommands& commands,const std::filesystem::path& directory) {
     std::string error;
     auto document=ProjectDocument::open(directory/"preset-menu.adi",true,{},error);
@@ -2287,11 +2342,21 @@ void presetMenus(AppCommands& commands,const std::filesystem::path& directory) {
     int actions=0;bool saved=false;std::int64_t target=0;std::optional<DevicePanelData> function;
     strip.presetFile=[&](std::optional<DevicePanelData> f,std::int64_t track,bool save,juce::Rectangle<int>){
         ++actions;function=std::move(f);target=track;saved=save;};
-    strip.functionPresetName=[](const DevicePanelData&){return juce::String("Vocal punch");};
+    strip.frame(2);
+    check(strip.panels.front()->functionPresetButton.isVisible() &&
+              strip.panels.front()->functionPresetButton.getButtonText()=="Presets",
+          "a fresh native device opens its preset list at the card");
+    publication=std::make_shared<ParameterPublication>(*publication);
+    publication->front().presetName="Vocal punch";
     strip.frame(2);
     check(strip.panels.front()->functionPresetButton.isVisible() &&
               strip.panels.front()->functionPresetButton.getButtonText()=="Vocal punch",
-          "the native device card displays the chosen preset");
+          "the native device card displays the name published by the document");
+    publication=std::make_shared<ParameterPublication>(*publication);
+    publication->front().presetName.clear();
+    strip.frame(2);
+    check(strip.panels.front()->functionPresetButton.getButtonText()=="Presets",
+          "the card drops the old label on the next model publication");
     const auto invoke=[](const juce::PopupMenu& menu,const char* name){
         for(const auto& item:menuItems(menu))if(item.name==name && item.enabled && item.action) {
             item.action();return true;
@@ -2371,6 +2436,7 @@ int main() {
     cleanCompressor(commands, temporary.path());
     keyMenus(commands, temporary.path());
     presetMenus(commands, temporary.path());
+    recalledPresetCaption(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

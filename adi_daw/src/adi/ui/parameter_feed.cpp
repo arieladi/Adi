@@ -17,7 +17,7 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
     const auto card = [](const DevicePanelData &d) {
         // The instance stamp includes the preparation shape and token epoch.
         return std::tie(d.id, d.track, d.chain, d.instance, d.available, d.latency,
-                        d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
+                        d.name, d.presetName, d.enabled, d.activatorAvailable, d.playingEnabled,
                         d.instrument, d.plugin, d.uid, d.route, d.sidechainChannels,
                         d.processingIssue, d.loadIssue,
                         d.pluginTouch, d.recentPluginTouches,
@@ -142,6 +142,7 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             DevicePanelData data;
             data.id = row.id; data.track = *chain.trackId; data.chain = chain.id;
             data.name = row.name; data.enabled = row.enabled;
+            data.presetName = row.presetName;
             if (row.pluginRefId)
                 for (const auto &ref : model.pluginRefs)
                     if (ref.id == *row.pluginRefId) {

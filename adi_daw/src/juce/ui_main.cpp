@@ -2142,7 +2142,6 @@ class AdiApplication final : public juce::JUCEApplication,
                                                        document_->views(),
                                                        document_->sessionState(), "main");
         root_ = root.get();
-        mixPresetNames_.clear();
         root->sendComputerMidi = [this](const engine::Event &event) {
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
@@ -2252,11 +2251,6 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.presetFile = [this](std::optional<DevicePanelData> function,
                                          std::int64_t track, bool save, juce::Rectangle<int> anchor) {
             chooseMixPreset(std::move(function), track, save, anchor);
-        };
-        root->devices.functionPresetName = [this](const DevicePanelData &target) {
-            const auto found = mixPresetNames_.find(target.id);
-            return found != mixPresetNames_.end() && target.runtime.sameInstance(found->second.runtime)
-                       ? found->second.name : juce::String{};
         };
         root->devices.functionAvailability = device::mixFunctionAvailability;
         root->devices.addFunction = [this](mix::Function kind, std::int64_t track) {
@@ -3103,12 +3097,6 @@ class AdiApplication final : public juce::JUCEApplication,
             return false;
         }
         target->head = OpJournal(document_->store()).headSeq();
-        if (function) {
-            const auto name = juce::String::fromUTF8(media::pathUtf8(path.stem()).c_str());
-            mixPresetNames_[function->id] = {target->track, document_->session().deviceRuntimeToken(function->id), name};
-        } else if (!save) {
-            std::erase_if(mixPresetNames_, [&](const auto &entry) { return entry.second.track == target->track; });
-        }
         if (save) refreshDevicePresets();
         root_->say(document_->error().empty() ? (save ? "Preset saved." : "Preset loaded.") : document_->error());
         return true;
@@ -4860,12 +4848,6 @@ class AdiApplication final : public juce::JUCEApplication,
     };
     std::optional<SwapTarget> hotSwap_;
     juce::Component::SafePointer<juce::AlertWindow> snapshotPrompt_;
-    struct DisplayedMixPreset {
-        std::int64_t track;
-        engine::DeviceRuntimeToken runtime;
-        juce::String name;
-    };
-    std::map<std::int64_t, DisplayedMixPreset> mixPresetNames_;
     juce::Component::SafePointer<juce::AlertWindow> presetPrompt_;
     std::unique_ptr<SettingsWindow> settingsWindow_;
     // The Export page (EX-11) and its render: the worker, its stop, and the job counter the renderer

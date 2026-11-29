@@ -1625,8 +1625,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
         title.setButtonText(caption);
     }
     if (nativeFunction() && strip.presetFile) {
-        const auto presetName = strip.functionPresetName ? strip.functionPresetName(d) : juce::String{};
-        const auto label = presetName.isEmpty() ? juce::String("Presets") : presetName;
+        const auto label = d.presetName.empty() ? juce::String("Presets") : juce::String::fromUTF8(d.presetName.c_str());
         if (functionPresetButton.getButtonText() != label)
             functionPresetButton.setButtonText(label);
     }

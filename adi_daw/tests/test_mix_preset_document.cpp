@@ -184,7 +184,11 @@ void run() {
     std::ofstream(gain) << R"({"format":"adi.native-presets","version":1,"scope":"function","functions":[)"
                           R"({"uid":"org.adidaw.mix.limiter","enabled":true,"parameters":{"0":0.2},"states":{}}]})";
     const auto presetCaption = [&] {
-        return doc->store().db().execAndGet("SELECT preset_name FROM devices WHERE id=" + std::to_string(l.id)).getString();
+        const auto stored = doc->store().db().execAndGet(
+            "SELECT preset_name FROM devices WHERE id=" + std::to_string(l.id)).getString();
+        check(shown(*doc, mix::Function::Limiter).presetName == stored,
+              "the panel publishes the same preset name as the authored device");
+        return stored;
     };
     const auto old = doc->session().instanceFor(l.id)->saveState("state");
     const auto headBeforeLoad = OpJournal(doc->store()).headSeq();
