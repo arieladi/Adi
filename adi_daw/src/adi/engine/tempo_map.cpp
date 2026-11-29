@@ -37,10 +37,16 @@ double tensionOf(const TempoEvent& event) noexcept {
     return event.curve == 2 && std::isfinite(event.tension) ? std::clamp(event.tension, -1.0, 1.0) : 0.0;
 }
 
-long double integral(long double start, long double change, long double shape,
-                     long double x) noexcept {
+long double integral(long double start, long double finish, long double change,
+                     long double shape, long double x) noexcept {
     if (x <= 0) return 0;
-    if (shape == 0) return std::log1p(change * x / start) / change;
+    if (shape == 0) {
+        const auto relativeChange = change * x / start;
+        if (relativeChange >= -.5L) return std::log1p(relativeChange) / change;
+        // Preserve a positive endpoint too small to survive subtraction from the start.
+        const auto bpm = (1 - x) * start + x * finish;
+        return (std::log(bpm) - std::log(start)) / change;
+    }
 
     // The same quadratic Bezier as curveShape. Solve x(s) for its parameter.
     const auto edge = 1 + shape;
@@ -73,9 +79,9 @@ long double rampSeconds(const TempoEvent& left, const TempoEvent& right, long do
     const auto quarters = static_cast<long double>(span.lastTick - span.firstTick) / ticksPerQuarter;
     const long double change = static_cast<long double>(span.lastBpm) - span.firstBpm;
     const auto tension = tensionOf(left);
-    const auto begin = integral(span.firstBpm, change, tension,
+    const auto begin = integral(span.firstBpm, span.lastBpm, change, tension,
                                 fraction(span, static_cast<long double>(left.posTicks)));
-    const auto end = integral(span.firstBpm, change, tension, fraction(span, tick));
+    const auto end = integral(span.firstBpm, span.lastBpm, change, tension, fraction(span, tick));
     return 60 * quarters * (end - begin);
 }
 

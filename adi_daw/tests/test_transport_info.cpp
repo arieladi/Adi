@@ -15,6 +15,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <sstream>
 #include <thread>
 
@@ -335,6 +336,54 @@ void hostedRampSamplePosition() {
     }
 }
 
+void fallingTempoRampEndpoint() {
+    constexpr double low = 1e-18;
+    // Independent 90-digit log integral of the saved 120 to low BPM line.
+    // The last authored tick has a finite endpoint even though the BPM
+    // difference alone is indistinguishable from a difference to zero.
+    struct Probe { double rate; std::int64_t middle, previous, end; };
+    constexpr std::array probes{
+        Probe{44'100,15'284,343'262,1'019'460},
+        Probe{48'000,16'636,373'619,1'109'617},
+        Probe{96'000,33'271,747'237,2'219'233}
+    };
+    for (const auto& probe : probes) {
+        for (const auto curve : {1,2}) {
+            Fixture f;
+            {
+                auto& db = f.store->db();
+                db.exec("DELETE FROM tempo_map;");
+                SQLite::Statement start(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,?)");
+                start.bind(1,curve); start.exec();
+                SQLite::Statement end(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?)");
+                end.bind(1,ppq); end.bind(2,low); end.exec();
+            }
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.dir.path()/"transport.adi",error);
+            if (!f.store) throw std::runtime_error("reopen the falling tempo ramp");
+            f.load(32,probe.rate);
+            const auto map = f.tempo();
+            const auto seconds = map.ticksToSeconds(ppq);
+            check(std::isfinite(seconds) && std::abs(seconds*probe.rate-static_cast<double>(probe.end))<.5,
+                  "the saved falling ramp ends at its independently integrated finite sample");
+            {
+                const auto block = f.session.beginRender();
+                check(block.sampleAtTick(ppq/2)==probe.middle && block.sampleAtTick(ppq-1)==probe.previous &&
+                      block.sampleAtTick(ppq)==probe.end,
+                      "the same finite endpoint clock places the middle, preceding tick, and actual End");
+            }
+            f.session.transport().play();
+            f.session.transport().locate(probe.end-1);
+            const auto previous=f.render(1);
+            const auto boundary=f.render(1);
+            check(previous.timelineSample==probe.end-1 && previous.bpm>low &&
+                  boundary.timelineSample==probe.end && boundary.bpm==low,
+                  "the driver changes to the saved terminal BPM on the independently rounded sample");
+        }
+    }
+}
+
 void concurrentEdits() {
     Fixture f;
     f.store->db().exec("DELETE FROM tempo_map; DELETE FROM time_signature_map;"
@@ -368,9 +417,14 @@ void concurrentEdits() {
 }
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
     try {
-        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); concurrentEdits();
+        if (argc==2 && std::string_view(argv[1])=="--falling-ramp-only") {
+            fallingTempoRampEndpoint();
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures == 0 ? 0 : 1;
+        }
+        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); fallingTempoRampEndpoint(); concurrentEdits();
         check(allocations.load() == 0, "zero allocations in Session::process including live edits");
         check(audio::callbackFileIo.load() == 0, "zero file I/O in Session::process");
     } catch (const std::exception& e) {
