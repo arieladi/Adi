@@ -1124,7 +1124,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         clip->sourceStart=0;clip->sourceLength=spec.anchors.back().outputFrame;clip->sourceRate=clip->rate;
                         clip->length=static_cast<std::int64_t>(clip->sourceLength);
                         std::optional<audio::WarpInputChannel> selectedChannel;
-                        if (!a->reverse && clip->channels == 2 &&
+                        // Both bounded reverse R3 routes require zero transpose.
+                        if ((!a->reverse || spec.transposeSemis != 0) && clip->channels == 2 &&
                             (spec.mode == audio::WarpMode::Complex || spec.mode == audio::WarpMode::ComplexPro)) {
                             if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
                             else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;
