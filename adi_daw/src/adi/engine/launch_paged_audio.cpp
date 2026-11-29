@@ -64,14 +64,30 @@ bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
     const auto checkNativeRevision = [](const Entry& entry) {
         const auto& source = entry.source;
         if (!source.rawRevision) return false;
-        const auto backing = ClipPlayback::checkRawBacking(*entry.playback,&*source.rawRevision);
+        const auto backing = ClipPlayback::checkRawBacking(*entry.playback,&*source.rawRevision,
+                                                           source.retainRawFollowWindow);
         if (backing==ClipPlayback::RawBacking::ChangedNative)
             throw std::runtime_error("Session clips#" + std::to_string(source.clip) +
                                      ": opened raw WAV changed during page preparation");
         return backing==ClipPlayback::RawBacking::ExactNative;
     };
+    const auto retained = std::ranges::find_if(sources_,[](const Entry& entry) {
+        return entry.source.retainRawFollowWindow;
+    });
+    if (retained != sources_.end()) {
+        const auto& source = retained->source;
+        const auto start = physicalWindowStart(source);
+        const auto width = source.endFrame - start;
+        if (width <= 0 || width > 3 * ClipPlayback::readAheadFrames(sampleRate_) ||
+            ClipPlayback::nativeRawEnd(*retained->playback) != source.endFrame || !checkNativeRevision(*retained)) return false;
+        Transport unrolled;
+        unrolled.locate(start);
+        unrolled.play();
+        if (!pages_.primeTrackWindow(source.sourceTrack,unrolled,static_cast<std::int32_t>(width),timeout)) return false;
+    }
     std::erase_if(sources_, [&](const Entry& entry) {
         const auto& source = entry.source;
+        if (source.retainRawFollowWindow) return false;
         (void)checkNativeRevision(entry);
         Transport first, loop;
         const bool looping = source.loopEndFrame > source.loopBeginFrame;
@@ -101,7 +117,7 @@ bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
     });
     for (auto& entry : sources_) {
         entry.preparedNativeRawRevision = checkNativeRevision(entry);
-        if (entry.source.legato || entry.source.warmPhysicalWindow)
+        if (entry.source.legato || entry.source.warmPhysicalWindow || entry.source.retainRawFollowWindow)
             entry.retained = pages_.retainedTrackRange(entry.source.sourceTrack);
     }
     return !sources_.empty();
@@ -197,6 +213,14 @@ bool LaunchPagedAudio::retainsRange(std::int64_t clip, std::int64_t first, std::
     const auto* entry = find(clip);
     return entry && entry->retained && first >= entry->retained->first &&
         end >= first && end <= entry->retained->second;
+}
+
+std::optional<LaunchPagedAudio::RawFollowWindow> LaunchPagedAudio::retainedRawFollowWindow(std::int64_t clip) const noexcept {
+    const auto* entry = find(clip);
+    if (!entry || !entry->source.retainRawFollowWindow || !entry->preparedNativeRawRevision || !entry->retained) return {};
+    const auto& source = entry->source;
+    if (entry->retained->first > physicalWindowStart(source) || entry->retained->second != source.endFrame) return {};
+    return RawFollowWindow{source.firstFrame,source.loopBeginFrame,source.loopEndFrame};
 }
 
 void LaunchPagedAudio::prefetch(std::int64_t id, std::int64_t firstFrame) noexcept {

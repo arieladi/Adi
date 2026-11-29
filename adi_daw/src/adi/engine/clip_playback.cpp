@@ -3099,13 +3099,48 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     }
     auto follow = std::make_shared<const LaunchFollowPlayer>(data);
     if (!paged.empty()) {
+        LaunchPagedSource* rawFollowWindow = nullptr;
+        if (!fixedProjection && !preparedBpm && steadyWarp && tracks.size() == 1 && launchSlots.size() == 2 &&
+            paged.size() == 2 && data.scenes().size() == 2 && sceneClocks.empty()) {
+            const auto index = launchSlots.front().nativePcmClock ? 0u : 1u;
+            const auto& source = launchSlots[index];
+            const auto& target = launchSlots[1u - index];
+            auto& window = paged[index];
+            const auto settings = data.settings(source.clip);
+            const auto targetSettings = data.settings(target.clip);
+            const auto& first = data.scenes().front();
+            const auto& second = data.scenes().back();
+            if (source.nativePcmClock && !target.nativePcmClock && source.track == target.track &&
+                source.scene == first.id && target.scene == second.id && !first.follow.enabled && !second.follow.enabled &&
+                source.mode == LaunchMode::Trigger && target.mode == LaunchMode::Trigger && !source.fade && !target.fade &&
+                !source.legato && target.legato && source.physicalStartFrame < 0 && target.physicalStartFrame < 0 &&
+                source.loopEndTick > source.loopStartTick && target.loopEndTick <= target.loopStartTick &&
+                window.clip == source.clip && paged[1u - index].clip == target.clip && window.rawRevision &&
+                !pagedApertures[index].aperture && window.loopEndFrame > window.loopBeginFrame &&
+                window.endFrame >= window.loopEndFrame &&
+                window.endFrame - std::min(window.firstFrame,window.loopBeginFrame) <= 3 * ClipPlayback::readAheadFrames(rate) &&
+                settings && settings->follow.enabled && settings->follow.linked && settings->follow.loopCount == 1 &&
+                settings->follow.first.action == FollowAction::Next && settings->follow.secondChancePercent == 0.0 &&
+                (!targetSettings || !targetSettings->follow.enabled)) {
+                window.retainRawFollowWindow = true;
+                rawFollowWindow = &window;
+            }
+        }
+
         const auto certifyStreamingRaw = !fixedProjection && paged.size()==1 && launchSlots.size()==1 &&
             scenes.size()==1 && sceneClocks.empty() && !pagedApertures.front().aperture &&
             launchSlots.front().nativePcmClock && launchSlots.front().mode==LaunchMode::Trigger &&
             !launchSlots.front().fade && !follow->hasClipOrSceneActions(paged.front().clip);
-        auto reader = std::make_shared<LaunchPagedAudio>(std::move(pagedProject),paged,rate,channels,maxFrames,
-            certifyStreamingRaw);
-        if (reader->prime()) {
+        auto reader = std::make_shared<LaunchPagedAudio>(pagedProject,paged,rate,channels,maxFrames,certifyStreamingRaw);
+        auto ready = reader->prime();
+        if (rawFollowWindow && !reader->retainedRawFollowWindow(rawFollowWindow->clip)) {
+            // A failed optional fill cannot poison the ordinary streaming reader.
+            reader.reset();
+            rawFollowWindow->retainRawFollowWindow = false;
+            reader = std::make_shared<LaunchPagedAudio>(pagedProject,paged,rate,channels,maxFrames,certifyStreamingRaw);
+            ready = reader->prime();
+        }
+        if (ready) {
             for (std::size_t index = 0; index < paged.size(); ++index) {
                 const auto id = paged[index].clip;
                 if (!reader->hasClip(id)) continue;
@@ -3221,7 +3256,8 @@ std::int64_t ClipPlayback::nativeRawEnd(const Node& node, std::optional<std::uin
     return std::min(clip.end,clip.pageSourceEnd());
 }
 
-ClipPlayback::RawBacking ClipPlayback::checkRawBacking(const Node& node, const media::FileRevision* expected) {
+ClipPlayback::RawBacking ClipPlayback::checkRawBacking(const Node& node, const media::FileRevision* expected,
+                                                         bool checkSelectedPath) {
     if (audio::onAudioThread) return RawBacking::Unavailable;
     const auto* track = dynamic_cast<const TrackSource*>(&node);
     if (!track || track->clips.size() != 1) return RawBacking::Unavailable;
@@ -3234,8 +3270,9 @@ ClipPlayback::RawBacking ClipPlayback::checkRawBacking(const Node& node, const m
     // Compare it with the same open stream we parsed and filled pages from.
     const std::lock_guard lock(reader->mutex);
     std::error_code error;
-    return reader->parsedRevision==*expected && reader->wav.revision(error)==*expected
-        ? RawBacking::ExactNative : RawBacking::ChangedNative;
+    const bool exact = reader->parsedRevision == *expected &&
+        (checkSelectedPath ? reader->matchesParsedRevision() : reader->wav.revision(error) == *expected);
+    return exact ? RawBacking::ExactNative : RawBacking::ChangedNative;
 }
 
 bool ClipPlayback::armCheckedRawPages(Node& node, const media::FileRevision& expected) noexcept {

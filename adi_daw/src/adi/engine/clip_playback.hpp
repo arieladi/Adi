@@ -233,7 +233,7 @@ private:
     friend class LaunchPagedAudio;
     enum class Backing { Ordinary, CheckRetry, CheckLaunchRaw };
     enum class RawBacking { Unavailable, Converted, ExactNative, ChangedNative };
-    [[nodiscard]] static RawBacking checkRawBacking(const Node&, const media::FileRevision*);
+    [[nodiscard]] static RawBacking checkRawBacking(const Node&, const media::FileRevision*, bool checkSelectedPath = false);
     // Held by the owner outside the published generation. Same immutable
     // project and format may transfer a completed value into a fresh build.
     struct ReverseTerminalPrepare {

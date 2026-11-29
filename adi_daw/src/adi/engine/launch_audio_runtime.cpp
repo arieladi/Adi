@@ -150,10 +150,11 @@ CueTempoUnits cueTempoUnits(std::uint32_t bpm, std::uint32_t rate) noexcept {
     return {denominator / factor,numerator / factor};
 }
 
-std::optional<std::int64_t> exactResidentRawFollow(const LaunchAudioClip& pcm,const LaunchSlot& source,
+std::optional<std::int64_t> exactPreparedRawFollow(const LaunchAudioClip& pcm,const LaunchSlot& source,
     const LaunchSlot& target,const LaunchTransition& edge,const LaunchBlock& block,
     std::int64_t followTick,std::uint32_t bpm) noexcept {
-    if (!bpm || block.sampleRate!=pcm.rate() || !pcm.hasDirectPcm() || pcm.usesPages() || pcm.followsTempo() ||
+    const auto* pages = pcm.pageReader();
+    if (!bpm || block.sampleRate!=pcm.rate() || (!pages && (!pcm.hasDirectPcm() || pcm.usesPages())) || pcm.followsTempo() ||
         pcm.latencySamples()!=0 || pcm.legacyAperture() || !source.nativePcmClock || source.fade || source.legato ||
         source.mode!=LaunchMode::Trigger || source.physicalStartFrame>=0 || source.physicalFrames!=0 ||
         source.startTick<0 || source.loopStartTick<source.startTick || source.loopEndTick<=source.loopStartTick ||
@@ -171,6 +172,10 @@ std::optional<std::int64_t> exactResidentRawFollow(const LaunchAudioClip& pcm,co
     if (!start || !head || !end || static_cast<std::uint64_t>(*end)>pcm.frames() ||
         pcm.frameForTick(source.startTick,bpm)!=*start || pcm.frameForTick(source.loopStartTick,bpm)!=*head ||
         pcm.frameForTick(source.loopEndTick,bpm)!=*end) return {};
+    if (pages) {
+        const auto window = pages->retainedRawFollowWindow(source.clip);
+        if (!window || window->start != *start || window->head != *head || window->end != *end) return {};
+    }
     const auto due=launch_quantize::nextGridTick(std::max(followTick,edge.tick),*target.quantization,block.meters);
     const auto launch=frameAt(edge.tick), cut=due ? frameAt(*due) : std::nullopt;
     if (!launch || !cut || *launch!=edge.sample || *cut<=*launch ||
@@ -804,7 +809,9 @@ LaunchAudioProject::LaunchAudioProject(std::uint64_t incarnation, double bpm, st
                 (slot.physicalLoopEndFrame > 0 ? std::min(slot.physicalStartFrame,slot.physicalLoopBeginFrame)
                                                : slot.physicalStartFrame) : pcm->frameForTick(slot.startTick,bpm_);
             const auto last = physical ? slot.physicalStartFrame + slot.physicalFrames : pcm->frameForTick(slot.endTick,bpm_);
-            slot.liveRegionSupported = pcm->pageReader()->retainsRange(slot.clip,first,last);
+            // The checked raw window is retained only for this saved Follow.
+            slot.liveRegionSupported = !pcm->pageReader()->retainedRawFollowWindow(slot.clip) &&
+                pcm->pageReader()->retainsRange(slot.clip,first,last);
         }
         previous = key;
     }
@@ -2270,6 +2277,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto* source = call.media->clip(edge.newClip);
             const auto* target = call.media->clip(*next->request.clip);
             if (source && sourceSlot && target && target->pageReader() && target->stereoOutput() &&
+                (!source->pageReader() || source->pageReader() == target->pageReader()) &&
                 !target->followsTempo() && needsWorkerCueLease(*target) && target->rate()==source->rate() &&
                 call.fixedTempoBpm!=0 && call.fixedTempoBpm==call.media->bpm() &&
                 !call.runtime.beforeClock_ && !call.arrangementLoop && next->request.track && next->request.scene &&
@@ -2279,7 +2287,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                     return std::pair{slot.track,slot.scene};
                 });
                 if (linked!=call.view.slots.end() && std::pair{linked->track,linked->scene}==key && linked->clip==target->clip()) {
-                    if (const auto lap=exactResidentRawFollow(*source,*sourceSlot,*linked,edge,call.block,next->tick,call.fixedTempoBpm)) {
+                    if (const auto lap=exactPreparedRawFollow(*source,*sourceSlot,*linked,edge,call.block,next->tick,call.fixedTempoBpm)) {
                         next->minimumMusicalLapTicks=*lap;
                         next->nativeAuthority={call.media->pcmRevision(),edge.newRun,edge.newClip};
                         return next;
@@ -2715,7 +2723,9 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         const bool sameSourceEdit=call.driver.hasSourceEdit() &&
             call.driver.sourceEdit_.address.clip==authority.sourceClip &&
             call.driver.sourceEdit_.address.run==authority.run;
-        return call.fixedTempoBpm!=0 && call.fixedTempoBpm==call.media->bpm() && !sameSourceEdit;
+        const auto* pages = source->pageReader();
+        return call.fixedTempoBpm!=0 && call.fixedTempoBpm==call.media->bpm() && !sameSourceEdit &&
+            (!pages || pages->retainedRawFollowWindow(authority.sourceClip));
     };
     sink.rawSourceTickAfterBankChange =
         [](void* state, std::int64_t clip, std::int64_t oldAnchor, std::int64_t elapsed) noexcept

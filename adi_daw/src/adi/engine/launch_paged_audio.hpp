@@ -22,6 +22,7 @@ struct LaunchPagedSource {
     bool legato = false;
     // The independently sampled saved source, also checked against the opened WAV at prime.
     std::optional<media::FileRevision> rawRevision{};
+    bool retainRawFollowWindow = false;
 };
 
 /// One paged player for a published collection of unrolled slot sources. A
@@ -66,6 +67,9 @@ public:
     /// Immutable after publication. Ordinary streaming pages cannot prove
     /// coverage because subsequent worker requests can recycle them.
     [[nodiscard]] bool retainsRange(std::int64_t clip, std::int64_t first, std::int64_t end) const noexcept;
+    struct RawFollowWindow { std::int64_t start, head, end; };
+    /// Published only after the complete raw source window is primed from its checked native WAV.
+    [[nodiscard]] std::optional<RawFollowWindow> retainedRawFollowWindow(std::int64_t clip) const noexcept;
     [[nodiscard]] bool hasCheckedStreamingRawPages(std::int64_t clip) const noexcept;
     [[nodiscard]] ClipPlayback::RawCue reserveCheckedRawCue(std::int64_t clip,std::int64_t frame,
                                                            std::int32_t frames) noexcept;

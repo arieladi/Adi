@@ -1234,8 +1234,8 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
             "the warm cue is sample-exact through track PDC and the cold cue keeps the old run with no late replay");
 }
 
-enum class WorkerFollowCase { Warm, Cold, Manual, Stop, Region, RegionTie };
-enum class WorkerFollowSource { Physical, Native, Aligned, ResidentRaw };
+enum class WorkerFollowCase { Warm, Cold, Manual, Stop, Region, RegionTie, BeyondRawWindow };
+enum class WorkerFollowSource { Physical, Native, Aligned, ResidentRaw, RetainedRaw };
 
 constexpr float rawFollowWitness(std::int64_t frame,std::size_t channel,bool target=false) {
     const auto sign=target ? -1.F : 1.F;
@@ -1248,9 +1248,12 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     const auto physical = sourceKind == WorkerFollowSource::Physical;
     const auto aligned = sourceKind == WorkerFollowSource::Aligned;
     const auto residentRaw = sourceKind == WorkerFollowSource::ResidentRaw;
-    constexpr int savedStart = 2400;
-    const auto loopHead = physical ? 124800 : residentRaw ? 29250 : 29280;
-    const auto loopEnd = physical ? 134400 : residentRaw ? 39900 : 39937;
+    const auto retainedRaw = sourceKind == WorkerFollowSource::RetainedRaw;
+    const auto signedRaw = residentRaw || retainedRaw;
+    const auto beyondRawWindow = testCase == WorkerFollowCase::BeyondRawWindow;
+    constexpr int savedStart = 2400, rawTrimEnd = 43500;
+    const auto loopHead = physical ? 124800 : signedRaw ? 29250 : 29280;
+    const auto loopEnd = physical ? 134400 : signedRaw ? 39900 : 39937;
     const auto firstEnd = loopEnd - savedStart, period = loopEnd - loopHead;
     constexpr int cue = 18*8192-1, manualCue = 16*8192-1, cutFrames = blockFrames-17;
     constexpr std::uint64_t incarnation = 113;
@@ -1282,7 +1285,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     addSlot(*store,101,10,.55f,extent,phaseAt(due+140),false);
     addSlot(*store,102,20,-.8f,extent,cue+40,true);
     if (manual) addSlot(*store,103,30,-.7f,extent,manualCue+40,true);
-    if (residentRaw) {
+    if (signedRaw) {
         constexpr auto frames=240000u;
         std::vector<float> signedPcm(frames*2);
         for (const auto clip:{101,102}) {
@@ -1304,10 +1307,18 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     db.exec("UPDATE clip_launch SET launch_quant=1,follow_enabled=1,follow_linked=1,"
             "follow_loop_count=1,follow_a=4 WHERE clip_id=101;"
             "UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL WHERE id>=102");
-    if (residentRaw)
-        db.exec("UPDATE audio_clips SET warp_enabled=0,warp_markers=NULL WHERE clip_id=101;"
-                "UPDATE clip_launch SET ram_mode=1 WHERE clip_id=101");
-    else if (physical)
+    if (signedRaw) {
+        db.exec("UPDATE audio_clips SET warp_enabled=0,warp_markers=NULL WHERE clip_id=101");
+        if (residentRaw) db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=101");
+        else {
+            db.exec("DELETE FROM scenes WHERE id=30");
+            if (!beyondRawWindow) {
+                SQLite::Statement end(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(101,?)");
+                end.bind(1,frameToTick(rawTrimEnd));
+                end.exec();
+            }
+        }
+    } else if (physical)
         db.exec("UPDATE audio_clips SET warp_enabled=0,warp_markers=NULL WHERE clip_id=101;"
                 "UPDATE clip_launch SET ram_mode=1 WHERE clip_id=101;"
                 "UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,length_ns=4500000000 WHERE id=101");
@@ -1343,8 +1354,21 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     struct Gate {
         std::int64_t heldPage;
         std::atomic<bool> entered{false}, warmed{false}, resume{false};
+        bool observeTarget = false;
+        std::atomic<std::int64_t> firstTargetPage{-1};
+        std::atomic<unsigned> targetSnapshots{0};
     } gate{cold ? 18 : manual && !noGrid ? 16 : -1};
+    gate.observeTarget = beyondRawWindow;
     const ClipPlayback::RequestSnapshotProbeForTest probe{.context=&gate,
+        .afterSnapshot=[](void* opaque,std::int64_t firstPage) noexcept {
+            auto& state = *static_cast<Gate*>(opaque);
+            // This control's raw Start and loop are in pages 0-4. Its aligned
+            // target starts at page 13 and the inherited suffix at page 17.
+            if (state.observeTarget && firstPage >= 13) {
+                state.firstTargetPage.store(firstPage,std::memory_order_relaxed);
+                state.targetSnapshots.fetch_add(1,std::memory_order_release);
+            }
+        },
         .beforePageClaim=[](void* opaque,std::int64_t,std::int64_t number) noexcept {
             auto& state = *static_cast<Gate*>(opaque);
             if (number == 19) state.warmed.store(true,std::memory_order_release);
@@ -1362,9 +1386,23 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     require(target && outgoing && target->pageReader() && target->latencySamples() == 2048 &&
             !target->allWorkerPhasesPrimed() && problems.empty() &&
             bank->view().slots.front().physicalStartFrame == (physical ? savedStart : -1) &&
-            outgoing->followsTempo() == (!physical && !aligned && !residentRaw) &&
+            outgoing->followsTempo() == (!physical && !aligned && !signedRaw) &&
             outgoing->latencySamples() == (aligned ? 2048 : 0),
             "prepare the requested outgoing loop and a long aligned incoming source");
+    if (retainedRaw) {
+        const auto view = bank->view();
+        const auto& slot = view.slots.front();
+        require(slot.nativePcmClock && slot.physicalFrames == 0 && !slot.liveRegionSupported &&
+                outgoing->usesPages() && !outgoing->hasDirectPcm() &&
+                !outgoing->legacyAperture() && outgoing->pageReader() == target->pageReader() &&
+                outgoing->pageReader()->hasPreparedNativeRawRevision(101) &&
+                slot.startTick == frameToTick(savedStart) && slot.loopStartTick == frameToTick(loopHead) &&
+                slot.loopEndTick == frameToTick(loopEnd) &&
+                slot.endTick == frameToTick(beyondRawWindow ? 240000 : rawTrimEnd) &&
+                outgoing->frames() == static_cast<std::uint64_t>(beyondRawWindow ? 240000 : rawTrimEnd) &&
+                store->db().execAndGet("SELECT ram_mode FROM clip_launch WHERE clip_id=101").getInt() == 0,
+                "the two-slot bank is an actual saved native raw pager with no physical pins or legacy one-shot aperture");
+    }
     if (residentRaw) {
         const auto view=bank->view();
         const auto& source=view.slots.front();
@@ -1387,7 +1425,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     transport.play();
     const auto finish = due+delay+blockFrames+100;
     std::vector<float> pcm(static_cast<std::size_t>(finish));
-    std::vector<float> rightPcm(residentRaw ? pcm.size() : 0);
+    std::vector<float> rightPcm(signedRaw ? pcm.size() : 0);
     struct Trace { std::array<LaunchTransition,4> edges{}; std::size_t count = 0; } trace;
     const auto through = [&](int end) {
         while (transport.position() < end) {
@@ -1404,7 +1442,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
             };
             std::array<float,blockFrames> right{};
             float* channels[]{pcm.data()+transport.position(),
-                residentRaw ? rightPcm.data()+transport.position() : right.data()};
+                signedRaw ? rightPcm.data()+transport.position() : right.data()};
             NodeIo io;
             io.out = channels;
             io.channels = 2;
@@ -1416,7 +1454,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                     [](void* opaque,const LaunchTransition& edge,std::int64_t) noexcept {
                         auto& report = *static_cast<Trace*>(opaque);
                         if (report.count < report.edges.size()) report.edges[report.count++] = edge;
-                    },nullptr,nullptr,nullptr,residentRaw ? 120u : 0u);
+                    },nullptr,nullptr,nullptr,signedRaw ? 120u : 0u);
                 source->process(io);
                 runtime->finish();
             }
@@ -1458,18 +1496,43 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     require(driver.readStatus(rows,status) && rows[0].clip == 101 && rows[0].queued.action == LaunchQueuedAction::None,
             "a Linked Follow does not occupy public queued status");
     const auto oldRun = rows[0].run;
-    require(observed(cold ? gate.entered : gate.warmed),"private forecast requests the exact far R3 PCM pages");
-    if (residentRaw && cold) {
+    if (beyondRawWindow) {
+        constexpr auto pageSize = 8192;
+        require(pages.firstFrame(102) / pageSize == 13 && cue / pageSize == 17,
+                "the old raw, ordinary target and inherited target page requests are distinct");
+        const auto earlier = gate.targetSnapshots.load(std::memory_order_acquire);
+        require(waitUntil([&] { return gate.targetSnapshots.load(std::memory_order_acquire) > earlier+1; }) &&
+                gate.firstTargetPage.load(std::memory_order_relaxed) == 13 && !gate.warmed.load(std::memory_order_acquire),
+                "the oversized old raw aperture leaves the private inherited-page forecast absent");
+        { const audio::CallbackScope callback; pages.prefetch(102,cue); }
+        require(waitUntil([&] {
+            const audio::CallbackScope callback;
+            if (!pages.reserveWorkerCue(102,cue,blockFrames,false)) return false;
+            pages.releaseCue(102);
+            return true;
+        }),"warm the ordinary R3 cue explicitly for the unqualified old raw aperture");
+    } else {
+        require(observed(cold ? gate.entered : gate.warmed),"private forecast requests the exact far R3 PCM pages");
+    }
+    if (retainedRaw) {
+        require(pages.retainsRange(101,savedStart,beyondRawWindow ? 240000 : rawTrimEnd) == !beyondRawWindow,
+                "only the bounded old raw aperture has immutable complete retention");
+        const audio::CallbackScope callback;
+        require(pages.reserveCue(101,loopEnd-17,blockFrames,false),
+                "the old pager can read its complete tail and wrap independently while the target is gated");
+        pages.releaseCue(101);
+    }
+    if (signedRaw && cold) {
         const audio::CallbackScope callback;
         require(pages.reserveWorkerCue(102,cue,1,false),"the actual first sample on page 17 is already warm");
         pages.releaseCue(102);
         require(!pages.reserveWorkerCue(102,cue,cutFrames,false),"the actual mandatory page 18 remains cold");
     }
     std::array<float,cutFrames> expected{}, expectedRight{};
-    if (testCase == WorkerFollowCase::Warm) {
+    if (testCase == WorkerFollowCase::Warm || beyondRawWindow) {
         std::shared_ptr<const LaunchAudioProject> separate;
         auto* oracle=&pages;
-        if (residentRaw) {
+        if (signedRaw) {
             separate=prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,incarnation+1,problems);
             const auto* item=separate ? separate->clip(102) : nullptr;
             require(item && item->pageReader() && item->pageReader()!=&pages && problems.empty(),
@@ -1486,7 +1549,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
         const audio::CallbackScope callback;
         require(oracle->read(102,cue,cutFrames,false),"measure the exact aligned cue");
         std::ranges::copy(oracle->channel(0),expected.begin());
-        if (residentRaw) std::ranges::copy(oracle->channel(1),expectedRight.begin());
+        if (signedRaw) std::ranges::copy(oracle->channel(1),expectedRight.begin());
     }
     if (residentRaw && region) {
         through(600);
@@ -1547,7 +1610,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     }
     through(finish);
     const auto heard = due+delay;
-    const auto warm = testCase == WorkerFollowCase::Warm;
+    const auto warm = testCase == WorkerFollowCase::Warm || beyondRawWindow;
     const auto pass = warm
         ? (trace.count == 2 && trace.edges[1].newClip == 102 && trace.edges[1].sample == due &&
            target->frameForTick(trace.edges[1].sourceTick,120) == cue &&
@@ -1558,7 +1621,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                : (trace.count == 1 && rows[0].run == oldRun &&
                   (physical ? pcm[static_cast<std::size_t>(heard+140)] == .55f
                             : *std::max_element(pcm.begin()+heard+124,pcm.begin()+heard+157) > .45f));
-    if (residentRaw) {
+    if (signedRaw) {
         for (int frame=0;frame<(warm ? heard+cutFrames : finish);++frame) {
             for (std::size_t channel=0;channel<2;++channel) {
                 const auto logical=frame-delay;
@@ -1568,7 +1631,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                     rawFollowWitness(phase,channel);
                 const auto actual=(channel==0 ? pcm : rightPcm)[static_cast<std::size_t>(frame)];
                 if (actual!=wanted) {
-                    std::fprintf(stderr,"resident raw Follow %d: signed mismatch at %d channel %zu: %.9g vs %.9g\n",
+                    std::fprintf(stderr,"saved raw Follow %d: signed mismatch at %d channel %zu: %.9g vs %.9g\n",
                                  static_cast<int>(testCase),frame,channel,actual,wanted);
                     throw std::runtime_error("the entire old prefix and selected aligned suffix match independent signed PCM");
                 }
@@ -1846,6 +1909,10 @@ int main() {
                 linkedWorkerLegato(noGrid,testCase,WorkerFollowSource::ResidentRaw);
         linkedWorkerLegato(false,WorkerFollowCase::Region,WorkerFollowSource::ResidentRaw);
         linkedWorkerLegato(false,WorkerFollowCase::RegionTie,WorkerFollowSource::ResidentRaw);
+        for (const auto noGrid:{false,true})
+            for (const auto testCase:{WorkerFollowCase::Warm,WorkerFollowCase::Cold,WorkerFollowCase::Stop})
+                linkedWorkerLegato(noGrid,testCase,WorkerFollowSource::RetainedRaw);
+        linkedWorkerLegato(false,WorkerFollowCase::BeyondRawWindow,WorkerFollowSource::RetainedRaw);
         workerTempoScene(SceneCase::Restart);
         workerTempoScene(SceneCase::Legato);
         retainedWorkerTempoScene(false);
