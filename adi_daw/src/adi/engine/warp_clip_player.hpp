@@ -30,7 +30,7 @@ public:
                    double loopStart, double loopLength, bool reverseSynthesis = false,
                    std::optional<std::int64_t> fixedTerminalFrame = {},
                    std::optional<std::int64_t> exactArrangementEnd = {}, double localArrangementFramesPerTick = 0,
-                   std::optional<std::int64_t> exactArrangementOrigin = {})
+                   std::optional<std::int64_t> exactArrangementOrigin = {}, bool exactSteppedLaps = false)
         : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
           sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
@@ -40,8 +40,9 @@ public:
           arrangementFramesPerTick_(localArrangementFramesPerTick > 0 ? localArrangementFramesPerTick : framesPerTick_),
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
           reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
-          heldArrangementLoop_(arrangementFramesPerTick_ != 0 && loopLength_ > 0 && reverseEndTick_ == 0 &&
-              heldSampleAt(sourceOrigin + loopStart_ + loopLength_,framesPerTick_ == 0).has_value()),
+          exactArrangementLoop_(exactSteppedLaps ||
+              (arrangementFramesPerTick_ != 0 && loopLength_ > 0 && reverseEndTick_ == 0 &&
+               heldSampleAt(sourceOrigin + loopStart_ + loopLength_,framesPerTick_ == 0).has_value())),
           fixedTerminalFrame_(fixedTerminalFrame) {
         if (pendingPlan_.mode == audio::WarpMode::Beats && pendingPlan_.transients.empty())
             onsetJob_ = requestWarpOnsets(pendingPlan_.source, pendingPlan_.sourceStart,
@@ -83,7 +84,7 @@ public:
 
     bool renderFrame(std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
-        return renderPlacedFrame(arrangement_,frame,input,output,heldArrangementClock());
+        return renderPlacedFrame(arrangement_,frame,input,output,usesExactArrangementSamples());
     }
 
     bool renderFrame(Placement placement, std::int64_t frame, audio::WarpStreamInput input,
@@ -93,7 +94,7 @@ public:
 
     template<class Add>
     void sourceRanges(std::int64_t first, std::int64_t last, Add&& add) const noexcept {
-        placedSourceRanges(arrangement_,first,last,add,heldArrangementClock());
+        placedSourceRanges(arrangement_,first,last,add,usesExactArrangementSamples());
     }
 
     template<class Add>
@@ -250,7 +251,7 @@ public:
 
     bool renderFrame(RenderCursor& cursor, std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
-        const auto exactClock = heldArrangementClock();
+        const auto exactClock = usesExactArrangementSamples();
         if (!exactClock && (!reverseTexture_ || framesPerTick_ != 0))
             return renderFrame(frame,input,output);
         const auto* player = get();
@@ -274,8 +275,8 @@ public:
     }
 
 private:
-    [[nodiscard]] bool heldArrangementClock() const noexcept {
-        return heldArrangementLoop_ || arrangement_.firstFrame >= 0;
+    [[nodiscard]] bool usesExactArrangementSamples() const noexcept {
+        return exactArrangementLoop_ || arrangement_.firstFrame >= 0;
     }
 
     [[nodiscard]] const audio::StreamingWarp* get() const noexcept {
@@ -290,7 +291,7 @@ private:
     double endTick_, loopStart_, loopLength_;
     Placement arrangement_;
     double framesPerTick_, arrangementFramesPerTick_, reverseEndTick_;
-    bool reverseTexture_, heldArrangementLoop_;
+    bool reverseTexture_, exactArrangementLoop_;
     std::optional<std::int64_t> fixedTerminalFrame_;
     std::shared_ptr<const WarpOnsetJob> onsetJob_;
     std::unique_ptr<audio::StreamingWarp> player_;
