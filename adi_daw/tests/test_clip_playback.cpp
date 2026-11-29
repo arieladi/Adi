@@ -3,6 +3,8 @@
 #include "adi/engine/session.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/clip_fade.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
+#include "adi/engine/warp_projection.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/history.hpp"
 #include "adi/edit_plan.hpp"
@@ -777,6 +779,101 @@ void exactHeldLegacySourceRange() {
             std::printf("Held legacy source %d, delta %d, projected sample %lld, exact %d\n",
                         static_cast<int>(shape),delta,static_cast<long long>(round(tick)),exact);
             check(exact,"saved legacy source offset, loop or exclusive End uses the exact device clock");
+        }
+    }
+}
+void activeRampClosesHeldInterval() {
+    constexpr std::int64_t start = 3003, end = 9009;
+    for (const int curve : {1,2}) {
+        const TempoMap tempo{{{0,120,0},{100,120,0},
+            {start,120,curve,0.375,TempoRampSpan{2000,12012,120,150}},{end,120,0},{end+10,120,0}}};
+        const WarpArrangementClock clock(tempo,48'000);
+        const auto held = [&](std::int64_t first, std::int64_t last, double expected) {
+            return tempo.fixedBpmForInterval(first,last)==expected && clock.fixedBpmForInterval(first,last)==expected;
+        };
+        check(tempo.bpmAt(start+1)>120 && held(0,start,120) && held(0,start+1,0) && held(start,start+1,0),
+              "a true clipped ramp closes the prior equal steps exactly on its first tick");
+        check(held(end-1,end,0) && held(end,end+11,120),
+              "the completed ramp ends before the following equal held steps");
+    }
+}
+
+void effectiveHeldRelativeDurations() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr std::int64_t origin = quarter/2, rampEnd = quarter/4, redundantOffset = 101;
+    constexpr std::int64_t tie = 3003, sourceOffset = 17;
+    constexpr std::uint32_t rate = 48'000;
+    static_assert(tie*24'000*2==25*quarter);
+    enum class Interval { Held, Redundant, RealStep };
+    for (const bool completedRamp : {false,true}) {
+        for (const auto interval : {Interval::Held,Interval::Redundant,Interval::RealStep}) {
+            for (const auto delta : {-1,0,1}) {
+                const auto duration = tie + delta;
+                const auto intended = interval == Interval::RealStep
+                    ? (redundantOffset*24'000+(duration-redundantOffset)*12'000+quarter/2)/quarter
+                    : (duration*24'000+quarter/2)/quarter;
+                Fixture f(rate,2,30'000);
+                for (std::size_t index = 1; index < f.media.size(); index += 2)
+                    f.media[index] = -f.media[index];
+                {
+                    audio::WavWriter writer(f.dir.path()/"audio.wav",rate,2,audio::WavFormat::Float32);
+                    writer.write(f.media.data(),30'000);
+                    writer.close();
+                }
+                f.add(1,0,24'000,sourceOffset,29'000);
+                auto& db = f.store->db();
+                db.exec(completedRamp
+                    ? "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,90,1),(1441440,120,0)"
+                    : "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                {
+                    SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,"
+                        "length_ticks=?,fade_in_ticks=?,fade_in_curve=1 WHERE id=1");
+                    clip.bind(1,origin);clip.bind(2,quarter);clip.bind(3,duration);clip.exec();
+                    if (interval != Interval::Held) {
+                        SQLite::Statement point(db,"INSERT INTO tempo_map(pos_ticks,bpm,tension) VALUES(?,?,0.125)");
+                        point.bind(1,origin+redundantOffset);
+                        point.bind(2,interval == Interval::Redundant ? 120 : 240);
+                        point.exec();
+                    }
+                }
+                StoreError error{};
+                f.store.reset();
+                f.store=Store::open(f.dir.path()/"session.adi",error);
+                if (!f.store) throw std::runtime_error(toString(error));
+                const auto tempo = TempoMap::fromRows(rows::readModel(*f.store).tempo);
+                const WarpArrangementClock clock(tempo,rate);
+                const auto scalar = warpSourceSamples(tempo,origin,duration,rate);
+                const auto indexed = warpSourceSamples(clock,origin,duration,rate);
+                if (completedRamp) {
+                    check(tempo.bpmAt(rampEnd/2)==105 && tempo.bpmAt(rampEnd)==120 &&
+                          !tempo.fixedBpmForInterval(rampEnd-1,origin) &&
+                          !clock.fixedBpmForInterval(rampEnd-1,origin),
+                          "an actual saved incoming ramp still excludes the held proof");
+                }
+                if (interval != Interval::RealStep) {
+                    const std::array markers{WarpMarker{0,0},WarpMarker{60,duration}};
+                    const auto projected = projectWarpAnchors(markers,tempo,clock,origin,rate);
+                    check(projected.size()==2 && projected.back().outputFrame==static_cast<std::uint64_t>(intended),
+                          "relative Warp anchor keeps exact half-frame width across a redundant row");
+                }
+                f.load(64,rate);
+                f.session.transport().locate(completedRamp ? 12'904 : 12'000);
+                constexpr std::size_t frames = 16;
+                const auto heard=f.render(frames);
+                bool exact = f.session.problems().empty() && f.session.clips()->underrunSamples()==0;
+                for (std::size_t channel=0; channel<2; ++channel) {
+                    for (std::size_t frame=0; frame<frames; ++frame) {
+                        const auto gain = std::min(1.,static_cast<double>(frame)/static_cast<double>(intended));
+                        const auto input = (frame+static_cast<std::size_t>(sourceOffset))*2+channel;
+                        exact = exact && std::abs(heard[channel*frames+frame]-f.media[input]*gain)<1e-7;
+                    }
+                }
+                std::printf("relative fade after ramp %d, row %d, delta %d: width %lld, scalar %lld, indexed %lld, signed PCM %d\n",
+                    completedRamp,static_cast<int>(interval),delta,static_cast<long long>(intended),
+                    static_cast<long long>(scalar),static_cast<long long>(indexed),exact);
+                check(scalar==intended && indexed==intended,"scalar and indexed source widths match the exact device span");
+                check(exact,"reopened Arrangement fade matches signed stereo source samples");
+            }
         }
     }
 }
@@ -2368,6 +2465,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="fade-lead")editedFadesUseSavedTempoLeadIn();
         if(only=="all" || only=="fade-held")exactHeldFadeDurations();
+        if(only=="all" || only=="held-redundant-interval"){activeRampClosesHeldInterval();effectiveHeldRelativeDurations();}
         if(only=="all" || only=="source-held")exactHeldLegacySourceRange();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();

@@ -60,7 +60,7 @@ public:
     [[nodiscard]] std::pair<double, double> framesPerTickRange(double firstTick, double endTick) const noexcept;
     [[nodiscard]] double constantFramesPerTick() const noexcept;
     [[nodiscard]] bool matchesFixedTempo(std::uint32_t bpm, std::uint32_t rate) const noexcept;
-    /// BPM when the whole interval lies in one step, or zero otherwise.
+    /// BPM when the whole interval lies in one held tempo, or zero otherwise.
     [[nodiscard]] double fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept;
     [[nodiscard]] double maxTicksPerFrame() const noexcept;
     [[nodiscard]] double minTicksPerFrame() const noexcept;

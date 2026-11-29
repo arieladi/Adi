@@ -24,8 +24,8 @@ bool isRamp(const TempoEvent& left, const TempoEvent& right) noexcept {
     return (left.curve == 1 || left.curve == 2) && span.firstBpm != span.lastBpm;
 }
 
-double fixedBpmBefore(const TempoEvent& left, const TempoEvent* right, std::int64_t endTick) noexcept {
-    return !right || (endTick <= right->posTicks && !isRamp(left, *right)) ? left.bpm : 0;
+bool continuesHeldTempo(const TempoEvent& left, const TempoEvent& right) noexcept {
+    return left.bpm == right.bpm && !isRamp(left,right);
 }
 
 long double fraction(const TempoRampSpan& span, long double tick) noexcept {
@@ -219,7 +219,7 @@ bool TempoMap::heldThroughEvent(std::size_t index) const noexcept {
     const auto& point = events[index];
     if (index != 0) {
         const auto& before = events[index - 1];
-        if (before.bpm != point.bpm || isRamp(before,point)) return false;
+        if (!continuesHeldTempo(before,point)) return false;
     }
     return index + 1 == events.size() || !isRamp(point,events[index + 1]);
 }
@@ -229,10 +229,15 @@ double TempoMap::fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTic
     if (endTick <= 0) return bpmAt(0);
     const auto* first = events.data();
     const auto* last = first + events.size();
-    const auto* next = std::upper_bound(first, last, std::max(std::int64_t{0}, firstTick),
+    auto* next = std::upper_bound(first, last, std::max(std::int64_t{0}, firstTick),
         [](std::int64_t tick, const TempoEvent& event) { return tick < event.posTicks; });
-    if (next == first) return endTick <= next->posTicks ? next->bpm : 0;
-    return fixedBpmBefore(*(next - 1), next == last ? nullptr : next, endTick);
+    const TempoEvent leadIn{0,first->bpm};
+    auto* left = next == first ? &leadIn : next-1;
+    for (; next != last && next->posTicks < endTick; ++next) {
+        if (!continuesHeldTempo(*left,*next)) return 0;
+        left = next;
+    }
+    return next != last && isRamp(*left,*next) ? 0 : left->bpm;
 }
 
 double TempoMap::ticksToSeconds(std::int64_t ticks) const noexcept {
@@ -280,6 +285,7 @@ long double TempoMap::positionAtSeconds(long double seconds) const noexcept {
 struct WarpArrangementClock::Segment {
     TempoEvent left, right;
     double startSeconds, startFrame, endFrame;
+    std::int64_t heldEndTick = -1;
 
     [[nodiscard]] long double secondsAtTick(long double tick) const noexcept {
         if (isRamp(left, right)) return rampSeconds(left, right, tick);
@@ -314,7 +320,16 @@ WarpArrangementClock::WarpArrangementClock(const TempoMap& tempo, double sampleR
     // The final point holds its BPM. Discard any performance-only curve span
     // on that point since it has no outgoing destination.
     left.curve = 0;
-    segments_.push_back({left, left, seconds, seconds * sampleRate_, std::numeric_limits<double>::infinity()});
+    segments_.push_back({left, left, seconds, seconds * sampleRate_, std::numeric_limits<double>::infinity(), highestTick});
+    // Each held interval may close at the next real step or ramp start.
+    // Propagate its closing tick back through equal steps once on the owner.
+    for (auto index = segments_.size()-1; index > 0; --index) {
+        auto& segment = segments_[index-1];
+        const auto& following = segments_[index];
+        if (isRamp(segment.left,segment.right)) continue;
+        segment.heldEndTick = following.heldEndTick >= 0 && continuesHeldTempo(segment.left,following.left)
+            ? following.heldEndTick : segment.right.posTicks;
+    }
 }
 
 WarpArrangementClock::~WarpArrangementClock() = default;
@@ -582,9 +597,7 @@ bool WarpArrangementClock::matchesFixedTempo(std::uint32_t bpm, std::uint32_t ra
 double WarpArrangementClock::fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept {
     if (endTick <= 0) return bpmAt(0);
     const auto& segment = segmentAtExactTick(std::max(std::int64_t{0}, firstTick));
-    const auto* next = &segment + 1;
-    return fixedBpmBefore(segment.left, next == segments_.data() + segments_.size() ? nullptr : &segment.right,
-                          endTick);
+    return endTick <= segment.heldEndTick ? segment.left.bpm : 0;
 }
 
 double WarpArrangementClock::maxTicksPerFrame() const noexcept {
