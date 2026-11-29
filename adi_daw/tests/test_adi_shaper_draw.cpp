@@ -4,6 +4,7 @@
 // Built to the manual, not yet measured against the model.
 #include "adi/dsp/adi_shaper.hpp"
 #include "adi/dsp/adi_shaper_draw.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -487,6 +488,55 @@ void emptyPoolChangesNothing() {
     check(equal && draw::readCurve(edited->waveWords(), 0).empty(), "a pool edit that leaves no point changes no sample");
 }
 
+// Clear Tails with a drawn return: a point at zero clears the tail though no
+// sample lands on it, at any block size; a positive lowest point keeps it.
+void drawnReturnClearsTails() {
+    constexpr int frames = 145000;
+    std::vector<float> input(frames), left(frames), right(frames);
+    std::uint32_t rng = 13;
+    for (auto& sample : input) {
+        rng = rng * 1664525U + 1013904223U;
+        sample = static_cast<float>(rng >> 8) * 0x1p-24f - .5f;
+    }
+    const auto render = [&](int blockSize, double bpm, float lowest, bool clear) {
+        auto rack = std::make_unique<Shaper>();
+        rack->prepare(48000);
+        rack->tempo(bpm);
+        rack->set(Shaper::ReverbOn, 1.f);
+        rack->set(Shaper::modParam(Stage::Reverb, Band::Mid, Shaper::ModMix), 50.f);
+        rack->set(Shaper::reverbParam(Band::Mid, Shaper::RoomClearTails), clear ? 1.f : 0.f);
+        // A V: down to its lowest point at a third of the cycle, up again to the top at two thirds.
+        writeCurve(*rack, Shaper::waveCurve(Stage::Reverb, Band::Mid, 1),
+                   Points{{0.f, .5f, 0.f, Shape::Line}, {1.f / 3.f, lowest, 0.f, Shape::Line},
+                          {2.f / 3.f, 1.f, 0.f, Shape::Line}});
+        for (int pos = 0; pos < frames; pos += blockSize) {
+            const auto count = static_cast<std::size_t>(std::min(blockSize, frames - pos));
+            rack->sync(pos * bpm / (60. * 48000.));
+            rack->process(input.data() + pos, input.data() + pos, left.data() + pos, right.data() + pos, count);
+        }
+        return left;
+    };
+    const auto rms = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double sum = 0;
+        for (std::size_t i = 96000; i < a.size(); ++i) {
+            const double d = static_cast<double>(a[i]) - b[i];
+            sum += d * d;
+        }
+        return std::sqrt(sum / static_cast<double>(a.size() - 96000));
+    };
+    bool independent = true, cleared = true;
+    for (const double bpm : {120., 119.73}) {
+        const auto smaller = render(256, bpm, 0.f, true);
+        const auto larger = render(2048, bpm, 0.f, true);
+        const auto retained = render(256, bpm, 0.f, false);
+        independent = independent && rms(smaller, larger) < 2e-7;
+        cleared = cleared && rms(smaller, retained) > 1e-4;
+    }
+    check(independent, "a drawn zero clears the tail at the same frame at any block size");
+    check(cleared, "a drawn zero between two samples clears the tail");
+    check(render(256, 120., 1e-4f, true) == render(256, 120., 1e-4f, false), "a positive lowest point keeps the tail");
+}
+
 void heldShapesSwitchByNote() {
     auto rack = std::make_unique<Shaper>();
     rack->prepare(48000);
@@ -655,6 +705,7 @@ int main() {
     poolWords();
     drawnCurveIsHeard();
     emptyPoolChangesNothing();
+    drawnReturnClearsTails();
     heldShapesSwitchByNote();
     restartByNote();
     noteGridHolds();

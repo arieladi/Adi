@@ -142,6 +142,32 @@ void applyWidth(float width, float& left, float& right) noexcept {
     left = mid + side;
     right = mid - side;
 }
+
+// Does a drawn point at zero lie in the cycle from `begin` to `begin + step`
+// (the first end open, the second closed)? A point at x sits at x / 8191 of
+// the cycle. A rounded corner is left out: its spline need not reach it.
+bool drawnZeroCrossed(const AdiShaperWaveBank::View& view, float scale, float offset, std::uint64_t begin,
+                      std::uint64_t step) noexcept {
+    using Node = AdiShaperWaveBank::Node;
+    constexpr double width = 8191.0;
+    const auto nodes = view.nodes;
+    const auto zero = [&](const Node& n) {
+        return n.shape != AdiShaperWaveBank::Shape::SourceCorner && n.y * scale + offset == 0.f;
+    };
+    const auto within = [&](double lo, double hi) {
+        auto it = std::upper_bound(nodes.begin(), nodes.end(), lo,
+                                   [](double position, const Node& n) { return position < n.x; });
+        for (; it != nodes.end() && it->x <= hi; ++it)
+            if (zero(*it)) return true;
+        return false;
+    };
+    const double from = static_cast<double>(begin) * (width / 0x1p64);
+    const double span = static_cast<double>(step) * (width / 0x1p64);
+    if (span >= width) return std::any_of(nodes.begin(), nodes.end(), zero);
+    const double to = from + span;
+    // Past the cycle's end the span goes on from its start, where x 0 lies.
+    return to <= width ? within(from, to) : within(from, width) || within(-1.0, to - width);
+}
 } // namespace
 
 AdiShaper::AdiShaper() noexcept : free_(new (std::nothrow) FreeCurves) {
@@ -1214,7 +1240,9 @@ void AdiShaper::PanHistory::process(const Tap& tap, float& left, float& right) n
 }
 
 float AdiShaper::Contour::returnAt(std::uint64_t position, std::uint64_t step) const noexcept {
-    // A free curve's zero is heard where the curve reaches it (not checked between samples).
+    // A drawn point at zero clears as the eight points' zero node does: it is
+    // given to the frame nearest it, so a zero between two samples is not skipped.
+    if (free && step != 0 && drawnZeroCrossed(*free, freeScale, freeOffset, position - step / 2, step)) return 0.f;
     if (linear && !constant && step != 0 && !free) {
         // A linear return may touch zero between samples. Assign a crossed
         // node to its nearest frame so transport resync and callback size
