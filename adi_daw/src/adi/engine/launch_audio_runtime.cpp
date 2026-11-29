@@ -321,10 +321,10 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         (pages.player().isRePitch() || pages.player().isBeats() || pages.player().isTexture());
     const auto fadedEndRepeat = scheduledFadedEnd || (slot.fade && !scheduled && (!singleEnd || allowCarriedFade));
     const auto ordinaryWrapCandidate = scheduled && looping && wraps.count == 0;
-    const auto oneShotGap = scheduled && !looping && !slot.fade && wraps.count == 0 && pages.player().isRePitch();
+    const auto oneShotGapCandidate = scheduled && !looping && wraps.count == 0 && pages.player().isRePitch();
     const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) ||
-        (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate && !scheduledFadedEnd && !oneShotGap) ||
+        (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate && !scheduledFadedEnd && !oneShotGapCandidate) ||
         !cue.repeat || (slot.fade && !fadedEndRepeat) ||
         (looping && slot.loopStartTick < 0) || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
         frames <= 0 || position.frame < 0 || position.frame > exactCueFrameLimit-frames ||
@@ -337,6 +337,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         sourceEnd > exactCueTickLimit) return wraps;
     const auto untilFirst = restart.tick-position.anchorTick;
     const auto untilEnd = sourceEnd-position.anchorSourceTick;
+    const auto oneShotGap = oneShotGapCandidate && (!slot.fade || untilFirst > untilEnd);
     if ((untilFirst > untilEnd) != (ordinaryWrapCandidate || oneShotGap)) return wraps;
     const auto savedSpan = sourceEnd-restart.sourceTick;
     auto step = savedSpan;
@@ -394,7 +395,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     // An inherited one-shot gap needs separate windows even when its resets
     // fit the explicit planner's array.
-    if ((!oneShotGap && resets <= explicitLimit) || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    if (((!oneShotGap || slot.fade) && resets <= explicitLimit) ||
+        resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
     if (scheduledFadedEnd && !gridAtEnd) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
@@ -468,16 +470,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         const auto saved = pages.player().launchAt(static_cast<double>(restart.tick),static_cast<double>(restart.sourceTick));
         if (!inherited || !saved) return wraps;
         const auto inheritedEnd = ordinaryCount == 0 ? first : ordinaryWraps.data()[0].frame;
-        if (fadedEndRepeat) {
-            // At an exact natural End the tail repeats End-1. Both endpoint
-            // samples are already in the admitted ranges.
-            const auto fadeFrames = launchFadeFrames(rate);
-            const auto lastReset = next-period;
-            const auto spills = end-lastReset < fadeFrames;
-            if (!pages.player().sourceEndsAt(sourceEnd) || inherited.endFrame != first || saved.endFrame != first+period ||
-                period < fadeFrames || (spills && !allowCarriedFade)) return wraps;
-            if (spills) wraps.carryFadeAt = lastReset;
-        } else if (oneShotGap) {
+        if (oneShotGap) {
             const auto gapUnits = (untilFirst-untilEnd)/tickUnits;
             if (gapUnits > (first-position.frame-1)/frameUnits ||
                 savedSpan/tickUnits > (exactCueFrameLimit-first)/frameUnits) return wraps;
@@ -488,8 +481,19 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             if (inherited.endFrame != oldEnd || saved.endFrame != savedEnd ||
                 block.sampleAtTick(block.clock,position.anchorTick+untilEnd) != oldEnd ||
                 block.sampleAtTick(block.clock,restart.tick+savedSpan) != savedEnd) return wraps;
-        } else if (inherited.endFrame < inheritedEnd ||
-                   saved.endFrame < first+savedMinimumFrames) {
+        }
+        if (fadedEndRepeat) {
+            // At an exact natural End the tail repeats End-1. Both endpoint
+            // samples are already in the admitted ranges.
+            const auto fadeFrames = launchFadeFrames(rate);
+            const auto lastReset = next-period;
+            const auto spills = end-lastReset < fadeFrames;
+            const auto fitsInheritedFade = oneShotGap ? first-inherited.endFrame > fadeFrames : inherited.endFrame == first;
+            if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || saved.endFrame != first+period ||
+                period < fadeFrames || (spills && (!allowCarriedFade || oneShotGap))) return wraps;
+            if (spills) wraps.carryFadeAt = lastReset;
+        } else if (!oneShotGap && (inherited.endFrame < inheritedEnd ||
+                                  saved.endFrame < first+savedMinimumFrames)) {
             // A non-tied grid still needs one sample beyond the saved span.
             return wraps;
         }
