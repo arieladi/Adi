@@ -120,7 +120,6 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
     if(audio::onAudioThread)return {};
     MaterialEdit result;
     try {
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         if(options.stop.stop_requested())throw std::runtime_error("import cancelled");
         if(!std::isfinite(referenceRate) || referenceRate<=0 || referenceRate>768000)
             throw std::runtime_error("invalid reference render rate");
@@ -443,18 +442,23 @@ media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const 
 MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::DeviceLoader loader,render::Control control) {
     MaterialEdit result;
     try {
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
-        {
+        auto job=options.job;
+        if (control.pinnedProject) {
+            job.project=control.pinnedProject->path();
+        } else {
             SQLite::Transaction read(store.db(),SQLite::TransactionBehavior::DEFERRED);
             if(OpJournal(store).headSeq()!=expected)throw std::runtime_error("project changed before bounce capture");
-            snapshot(store,files->directory/"capture.adi");
+            job.project=files->directory/"capture.adi";
+            snapshot(store,job.project);
         }
-        auto job=options.job;job.project=files->directory/"capture.adi";job.directory=files->directory;
+        job.directory=files->directory;
         job.nameTemplate="bounce";job.regionId.reset();
         const auto rendered=render::renderWav(job,std::move(loader),control);
         if(rendered.state!=render::JobState::Completed)throw std::runtime_error(rendered.error.empty()?"bounce cancelled":rendered.error);
+        if (!rendered.snapshot || rendered.snapshot->journalHead != expected.value_or(0))
+            throw std::runtime_error("project changed before bounce capture");
         if(control.stop.stop_requested())throw std::runtime_error("bounce cancelled");
         auto destination=options.destination;destination.source=rendered.output;destination.copyIn=true;destination.warp=false;destination.stop=control.stop;
         result=prepareImportAudio(store,destination,job.session.sampleRate);

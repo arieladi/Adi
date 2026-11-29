@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/render/heavy_job.hpp"
+
+#include <barrier>
+#include <cstdio>
+#include <thread>
+
+int main() {
+    using namespace adi::render;
+    bool passed = true;
+    const auto check = [&](bool condition, const char* name) {
+        if (condition) return;
+        std::fprintf(stderr, "FAIL %s\n", name);
+        passed = false;
+    };
+
+    LivePlaybackReservation first, second;
+    check(first.tryAcquire() && first.tryAcquire() && second.tryAcquire(), "two independent playing documents reserve playback");
+    check(!tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly), "playing documents refuse a stopped-only job");
+    auto foreground = tryStartHeavyJob("Foreground export");
+    check(foreground && !foreground->blocksPlayback() && !heavyJobBlocksPlayback(), "foreground export keeps its own Stop handshake");
+    foreground.reset();
+    first.release();
+    check(!tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly), "stopping one document keeps the other reservation");
+    second.release();
+
+    auto stopped = tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly);
+    check(stopped && stopped->blocksPlayback() && heavyJobBlocksPlayback(), "a stopped-only job reserves stopped transport");
+    check(!first.tryAcquire() && !second.tryAcquire(), "new playback is refused while the job owns transport");
+    if (stopped) {
+        auto worker = stopped;
+        stopped->requestStop();
+        stopped.reset();
+        check(worker->stopToken().stop_requested() && heavyJobBlocksPlayback() && !first.tryAcquire(),
+              "cancel keeps the block until the last holder finishes cleanup");
+        worker.reset();
+    }
+    check(!heavyJobBlocksPlayback() && first.tryAcquire(), "playback resumes admission only after cleanup releases the lease");
+    first.release();
+
+    bool exclusive = true;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        std::barrier start(2), acquired(2);
+        bool driverWon = false;
+        std::jthread driver([&] {
+            LivePlaybackReservation playback;
+            start.arrive_and_wait();
+            driverWon = playback.tryAcquire();
+            acquired.arrive_and_wait();
+        });
+        start.arrive_and_wait();
+        auto job = tryStartHeavyJob("Racing render", HeavyJobPlayback::stoppedOnly);
+        acquired.arrive_and_wait();
+        exclusive = exclusive && (static_cast<bool>(job) != driverWon);
+    }
+    check(exclusive, "one side wins simultaneous playback and job admission");
+    if (passed) std::puts("Heavy job stopped-transport admission passed, including 100 races");
+    return passed ? 0 : 1;
+}

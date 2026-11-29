@@ -14,7 +14,7 @@
 
 namespace adi::control {
 
-enum class JobState { Pending, Running, Completed, Failed, Cancelled };
+enum class JobState { Pending, Running, AwaitingReview, Completed, Failed, Cancelled };
 enum class JobRevisionPolicy { CheckAtStartOnly, StableUntilCompletion };
 enum class JobOwnership { Ordinary, Agent, Foundry };
 
@@ -43,6 +43,7 @@ struct JobInfo {
 struct JobRead {
     std::string key;
     std::string version;
+    friend bool operator==(const JobRead&, const JobRead&) = default;
 };
 using JobReadSet = std::vector<JobRead>;
 
@@ -62,20 +63,27 @@ public:
     [[nodiscard]] std::optional<std::stop_token> start(std::string_view id, JobReadSet = {});
     [[nodiscard]] bool progress(std::string_view id, double fraction);
 
-    /// Call from the project owner when publishing into a project. The guard
-    /// reads the declared inputs, and the publisher runs synchronously on that
-    /// same owner after admission. Both run without the book lock. Cancel can
-    /// win during the guard, until the job enters the publication safe point.
-    [[nodiscard]] std::optional<JobInfo> complete(
-        std::string_view id, const std::function<bool(const JobReadSet&)>& matchesReadSet = {},
-        const std::function<bool()>& publish = {});
+    /// A CheckAtStartOnly job finishes without proposing a project edit.
+    [[nodiscard]] std::optional<JobInfo> complete(std::string_view id);
+
+    /// The owner checks a committing job's inputs before making its result
+    /// available for review. There is no publication at this point.
+    [[nodiscard]] std::optional<JobInfo> offer(
+        std::string_view id, const std::function<bool(const JobReadSet&)>& matchesReadSet);
+
+    /// Local acceptance. Check the original inputs again before the owner
+    /// publishes in one action. Cancellation can win until publication starts.
+    /// Both functions run synchronously without the book lock.
+    [[nodiscard]] std::optional<JobInfo> accept(
+        std::string_view owner, std::string_view id,
+        const std::function<bool(const JobReadSet&)>& matchesReadSet, const std::function<bool()>& publish);
 
     [[nodiscard]] std::optional<JobInfo> fail(std::string_view id, std::string error);
 
     /// External workers such as render::Queue can report an already settled
     /// result. Only CheckAtStartOnly may report an already-published success.
     [[nodiscard]] std::optional<JobInfo> workerFinished(std::string_view id, JobState terminal,
-                                                       std::string error = {});
+                                                       std::string error = {}, bool conflict = false);
 
     /// A wrong owner gets the same answer as an unknown job. Poll consumes
     /// only this owner's events. Rapid progress updates coalesce until polled.
@@ -91,6 +99,7 @@ public:
 
 private:
     enum class Completion { Open, Checking, Publishing };
+    enum class Action { Complete, Offer, Accept };
 
     struct Entry {
         std::string owner;
@@ -112,14 +121,17 @@ private:
     void emit(const Entry&, bool progressOnly = false);
     [[nodiscard]] JobInfo settle(Entry&, JobState, std::string error = {}, bool conflict = false);
     [[nodiscard]] bool requestCancellation(Entry&, std::stop_source&);
+    [[nodiscard]] std::optional<JobInfo> resolve(
+        Action, std::string_view id, std::string_view owner,
+        const std::function<bool(const JobReadSet&)>& matchesReadSet, const std::function<bool()>& publish);
 
     std::function<std::int64_t()> nowMs_;
     std::function<std::string()> newId_;
     std::mutex mutex_;
     bool agentJobsArmed_ = true;
     std::vector<Entry> entries_;
-    // Each retained job contributes at most five events: Pending, Running,
-    // latest progress, a cancel request, and its terminal state.
+    // Each retained job contributes at most six events: Pending, Running,
+    // latest progress, AwaitingReview, a cancel request, and its terminal state.
     std::deque<Event> events_;
 };
 
