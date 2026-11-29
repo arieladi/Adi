@@ -33,7 +33,14 @@ Round 3 in short:
      song is stopped, and a note inside a host block (`9d7b469d7`, test only; no code needed changing).
    - The free curve's two known gaps closed: Clear Tails now hears a drawn return's zero point between samples
      (`b92ebfa26`, `c241b493a`), and a flat drawn Crush hold curve takes the flat capture (`50bab574e`).
-4. Checks: see "Checks" (round 3 rows).
+4. Checks: the full check (`all`) of `597a9dbab` passed 294/297 core and 3/4 window; every shaper suite passed.
+   The four failures are the same four as round 2's, in suites this branch does not touch (see "Checks", round 3).
+
+Next, in this order: the director's A, B and C (with "A a": append the pool's Pd declarations and the reserved
+switches to `ADI-Shaper.pd` and update the descriptor test that rejects 2049); one run of `adi_library_tests`
+and `adi_ui_document_tests` on a quiet PC; then the Reserve items under "Unfinished". Nothing else on the
+mission's list is left that needs no id: the free curve, its drawing operations, the held shapes, tempo sync and
+restart by note are all built in the core and tested.
 
 **Round 2 (29 November, unattended) is on the branch `local/shaper-r2`**, which starts at `local/shaper`'s head
 `261a69593` and adds this round's commits. Why a second name: `local/shaper` is still checked out in round 1's
@@ -203,8 +210,12 @@ Built to the manual, not yet measured against the model.
 - **A flat drawn Crush hold is flat** (`50bab574e`). A drawn curve never claims to be constant, so a drawn hold
   curve with every point at one height did not take the flat capture eight equal points take (the one that,
   at the top, passes every frame and skips the prefilter). Now it does, when the pool says the curve is
-  constant. Test `drawnFlatHoldIsFlat`: drawn at heights 1 and 0.5 against eight points at 100 and 50, within
-  1e-6, over 2,048 frames.
+  constant. Test `drawnFlatHoldIsFlat`: a drawn flat hold at the top against eight points at 100, within 1e-6,
+  over 2,048 frames. I first wrote it at 0.5 too, and it failed at frame 15 (`808fba524` prints where): the pool
+  keeps a height in 16 bits, so a drawn 0.5 plays as 0.5000076, which moves the hold clock and so the held
+  frames. The check was wrong there, not the code (the flat capture differs from the moving one only at the
+  top), so it compares the top only, with a comment saying why (`597a9dbab`). Worth knowing for any later
+  "drawn equals eight points" check: compare heights the 16 bits hold exactly.
 
 What a drawn curve still does not do: a flat drawn curve still takes the per-sample path in the other stages (it
 costs, it sounds the same: tested for Pan and Width in round 1).
@@ -253,6 +264,17 @@ missing, 3 out** (178). If the director answers "A a" and the Devices seat forwa
 | `f50d0c89b` (the log only, on top) | `core`, `adi_library_tests` + draw | Draw passed; `adi_library_tests` timed out again. Its CMake comment says why: the index worker runs at background priority and took 137 s instead of 2 s beside busy suites; this branch touches no library file. **The build PC's load, not this branch.** |
 | `f50d0c89b` | `ui`, twice | 3/4 both times; `adi_ui_document_tests` failed the same timing check (and once the SC-430 Save As check too). The printed line: 1,586 ms wall with one owner turn of 898 ms, so one turn was held off the processor for most of a second; the check wants under a third of the wall. |
 | `0498e529c` (round 1's code, between those two runs) | `ui` | 4/4 passed. Round 2 changed no file the window suites use but `adi_shaper_draw.*` (functions nothing in them calls), so I read the three failures as load: the run times grew 203 s, 319 s, 376 s as the night went on. Re-run `adi_ui_document_tests` and `adi_library_tests` on a quiet PC before landing. |
+
+Round 3 (branch `local/shaper-r3`):
+
+| Head | Mode, filter | Result |
+|---|---|---|
+| `023b481ba` (round 2's head) | `core`, `^adi_library_tests$` | Build OK. **Timed out at 120 s** again, the only test in the slot, no output. Seven other sessions were building; see "Round 3 in short", item 2. |
+| `9d7b469d7` | `core`, `shaper_draw` | Build OK; 1/1 passed (`repeatingASelection`, `noteGridHolds` new). |
+| `b92ebfa26` | `core`, `shaper` | **Build failed**: MSVC C4459, the helper's local `nodes` hid the file's Chebyshev roots. Renamed in `c241b493a`. |
+| `c241b493a` | `core`, `shaper` | Build OK; 12/13 passed. `adi_shaper_draw_tests` failed one check, the flat hold at 0.5 (the check was wrong there: see "Round 3"). Every other shaper suite passed, so the Clear Tails change leaves the existing settings as they were. |
+| `808fba524` | `core`, `shaper_draw` | Build OK; failed, and printed the first difference (0.5 only; the top matched). |
+| `597a9dbab` | `all` | Five validators OK. **Core build OK; 294/297 passed**: all 13 shaper suites, `adi_shaper_draw_tests` with this round's four new functions among them. Failed: `adi_agent_log_tests` (three child writers) and `adi_link_playback_tests` (tempo restart and backward-seek repair), both of which fail on `origin/main` too (round 1's row above); `adi_library_tests` (timeout, as above). **Window: build OK, 3/4 passed**; `adi_ui_document_tests` failed "SC-430: staged Save As publishes with the warning saved alongside its result" (523 s run; the same check failed once in round 2 under load). These are the four that failed at round 2's head, for the same reasons; this round touched only `adi_shaper.cpp`, `adi_shaper_draw.*` and their test. |
 
 Five validators pass at every head above (run here before each full check, and by the slot).
 
