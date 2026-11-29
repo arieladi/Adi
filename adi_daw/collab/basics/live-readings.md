@@ -55,3 +55,57 @@ spacing times the division.
 | 21 | 303000 | 1/16384 | a sixteenth | 1 ms |
 | 22 | 488000 | (blank, no lines) | a sixteenth | 1 ms |
 | 30 | the closest zoom (about 2·10^7 by the ×1.6 rule) | (blank) | — | under one label per lane width |
+
+# Readings of Ableton Live 12, 29 November 2026
+
+Four readings that were owed and held by no seat, taken in Live itself, in this order: R47 (Mute, Solo
+and Arm in Undo), the right-click menus of SC-478, the Live side of the Warp comparison (ADR-0273 d14),
+and MIDI loop recording in the Arrangement (ADR-0272 d4). ADI was not driven on the director's desktop;
+only Live was.
+
+**Where they stand:** R47 is done.
+
+**The record (ADR-0220 d1), common to every row below unless a row says otherwise:**
+
+- **Program:** Ableton Live 12 Suite, 12.4 (the program file's version reads 12.4).
+- **Machine class:** Windows 11 IoT Enterprise LTSC, build 26100; AMD Ryzen 7 5700X3D (8 cores, 16 logical);
+  ASIO4ALL at 48 kHz; the screen 1920 x 1080 at 100 %.
+- **Profile:** the existing account (not factory settings). Every reading used a new Set, saved nothing
+  and touched nothing in the library. Settings changed for a reading are named in its row and were
+  put back.
+- **Fixture:** none for R47 (Live's own default Set).
+- **Raw evidence** stays on the seat's machine (ADR-0220 d5); nothing of Live's is committed here.
+
+## R47: are Mute, Solo and Arm steps of Undo? (ADR-0269 d13)
+
+**Method:** the tracks seat's steps (`basics/tracks-log`). In a new, stopped Set, track 4 was renamed
+"Undo sentinel". Track 3 (an ordinary audio track) was the one clicked. For each of the three switches:
+
+1. Read the Edit menu before and after the click.
+2. Undo once, and read the switch and the sentinel's name.
+3. With the rename undone (so Redo offers it), click the switch again, read the Edit menu, press Redo,
+   and see whether the rename comes back.
+
+Each switch was tried in its own new Set.
+
+The Edit menu's two first entries were read in the open menu and checked against Live's Undo History
+panel (View > Undo History).
+
+**Gate, declared before the run:** same text (the Edit menu's labels), observed (the switch, the name, Redo).
+
+| Switch | After the click, Edit menu | One Undo | Click with the rename undone, then Redo | Verdict |
+|---|---|---|---|---|
+| Track Activator (Mute) | `Undo Change "Speaker On"` / `Nothing to Redo`. The Undo History gains a row "Change "Speaker On"". | Turns the Track Activator back on; the name stays "Undo sentinel" | After the click, the Edit menu read `Undo Change "Speaker On"` / `Nothing to Redo`. **The Redo line is cut**: Ctrl+Y does nothing and the name stays "4 Audio". | measured: **a step of Undo** |
+| Solo | `Undo Change "Track Name"` / `Nothing to Redo` (unchanged). No row is added. | Undoes the **rename** ("4 Audio" again); Solo stays on | After the click (Solo off), the Edit menu read `Nothing to Undo` / `Redo Change "Track Name"`. **The Redo line is kept**: Ctrl+Y brings back "Undo sentinel", and Solo stays off. | measured: **not a step** |
+| Arm | `Undo Change "Track Name"` / `Nothing to Redo` (unchanged). No row is added. | Undoes the rename; Arm stays on | After the click (disarmed), the Edit menu read `Nothing to Undo` / `Redo Change "Track Name"`. Ctrl+Y brings back "Undo sentinel", and Arm stays off. | measured: **not a step** (agrees with ADR-0272 d6) |
+
+**What this says against ADR-0269 d13 ("mute and solo are undoable and arm is not"):**
+- **Mute agrees.** Live's Track Activator is a step, named `Change "Speaker On"`, and a click on it
+  cuts the Redo line as any edit does.
+- **Solo does not agree.** In Live 12.4, Solo is never a step: it adds nothing to Undo, an Undo passes
+  over it, and a click on it keeps the Redo line. It behaves as Arm does. ADI's tracks chain
+  (`98e73c411`) keeps Solo an Undo step; that is the difference to settle.
+
+**Note on the run:** the first attempt went wrong and was thrown away. A stray keystroke from the operator's
+focus helper deleted three tracks of that Set (Live's Undo History showed three "Delete Track(s)" rows). The
+Set was discarded unsaved, and the readings above are from fresh Sets only.
