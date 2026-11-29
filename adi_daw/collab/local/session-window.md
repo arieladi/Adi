@@ -13,7 +13,8 @@ repository).
 ## How to continue
 
 - `git switch local/session-window` in a worktree of this repository. Build place: slot 7,
-  `bash /d/adibuild-tools/slot.sh local 7 <core|ui|all> [filter]`, then `slot.sh wait 7`.
+  `slot.sh local 7 <core|ui|all> [filter]` from the build tools (the mission prompt names them), then
+  `slot.sh wait 7`.
 - Quick turns: core `adi_session_view_tests` (the layout); the window checks run inside
   `adi_ui_shell_tests` (the ui leg runs only four named suites: window state, seams, document, shell), and
   alone with `adi_ui_shell_tests --session-view-only`.
@@ -35,7 +36,8 @@ repository).
 | merge | `5fff4a0e6` | `origin/main` (`411b3a5ca`) merged into the chain: two commits, no conflict (RESERVATIONS, win.md, DEFERRED). | slot 7, "all", MSVC Debug, warnings as errors; five validators passed | core built; 312 of 314 passed. `adi_scan_cache_tests` (two refresh timing checks, 334 s) and `adi_ui_document_tests` ("first save names the active project", "opening yields to the owner between slow plug-in loads", 368 s) failed. ui built; 3 of 4 passed, `adi_ui_document_tests` failed again on the slow plug-in loads check (97 s). Nothing of this chain is in either suite; see the rerun below. |
 | layout | `ae4f5b30f` | `session_view::Layout` and its core checks. | slot 7, core, filter `adi_session_view_tests\|adi_scan_cache_tests\|adi_ui_document_tests` | build FAILED: the layout header used `MainView` without including `session_view_commands.hpp` (fixed in the next commit) |
 | panel | `3f6a3255f` | `SessionViewPanel`, the window checks, the include fix. | slot 7, "all", MSVC Debug, warnings as errors; five validators passed | core built; 308 of 314 passed, `adi_session_view_tests` among them (10 s). Failed, none touching this work (a timing fixture or a timeout under eight sessions' load): `adi_ui_document_tests` (first save names the active project, 628 s), `adi_warp_playback_tests` (prime warped project), `adi_clip_playback_tests` (timeout at 600 s), `adi_link_playback_tests` (four performed-history checks), `adi_agent_log_tests` (three child writers, as in the held rounds), `adi_library_tests` (timeout at 121 s). ui built (MSVC, JUCE, warnings as errors on `ui_session.cpp`); 4 of 4 window suites passed, `adi_ui_shell_tests` with the Session View checks. |
-| no mark | (this commit) | The Follow Actions mark taken out of the slot (the sheet draws none; no new look). This log. | slot 7, core, the six suites above alone with `adi_session_view_tests` | RERUN_PENDING |
+| no mark | `d3d4fb714` | The Follow Actions mark taken out of the slot (the sheet draws none; no new look). This log. | slot 7, "all" with the core filter of the six suites above and `adi_session_view_tests`; validators passed | core built; 4 of 7 passed: `adi_session_view_tests`, and alone `adi_ui_document_tests`, `adi_warp_playback_tests`, `adi_clip_playback_tests` now pass (so their failures above were the load). Still failing: `adi_agent_log_tests` (the same three writer checks), `adi_link_playback_tests` (three other performed-history checks), `adi_library_tests` (timeout at 121 s). ui built; 4 of 4 window suites passed. |
+| main alone | `411b3a5ca` (`origin/main`, detached for the check only) | nothing: the three suites still failing, on main without this chain | slot 7, core, filter `adi_agent_log_tests\|adi_library_tests\|adi_link_playback_tests` | 0 of 3 passed: the same agent log checks, link playback (eight checks this time), the library's timeout. They are main's under tonight's load, not this chain's. The agent log's fix is `ab0196602` ("Let agent log writers queue behind each other"), on `origin/win/adr-0269`, not yet on main. |
 
 ## What was built
 
@@ -104,6 +106,10 @@ selection in view.
   `follow` fact is there for it.
 - **The window checks live in `adi_ui_shell_tests`** because the ui leg of the build PC runs only four named
   suites; a fifth suite would never run there.
+
+## State of the full check
+
+Clean but for three suites that fail on `origin/main` alone at `411b3a5ca` the same way (`adi_agent_log_tests`, `adi_link_playback_tests`, `adi_library_tests`; see Steps). Every suite this chain touches passed: `adi_session_view_tests` and the four window suites. Linux and macOS not run (no CI tonight).
 
 ## Unfinished
 
