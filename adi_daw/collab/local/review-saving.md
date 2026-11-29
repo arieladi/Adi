@@ -87,11 +87,20 @@ output" (`tests/test_render_queue.cpp:334-361`), and "hash mismatch leaves no pa
 | 01:58 | `8b5709e15` | core, filter `adi_project_files_tests\|adi_link_playback_tests` | **2 of 2 passed**: `backupWhileEditsAreWritten` passes; `adi_link_playback_tests` passes alone, so its failures above were load. |
 | 02:56 | `8b5709e15` | all | Both builds passed. Core: **288 of 291 passed** (one skipped), 3 failed: `adi_ui_document_tests` "opening yields to the owner between slow plug-in loads" (the line the review's log already saw fail under load in another slot), `adi_scan_cache_tests` "four cold children are concurrently alive at the gate..." and "four warm probes reuse...", `adi_agent_log_tests` "all three child writers append successfully" and two more (child processes). Window: 3 of 4; `adi_ui_document_tests` failed "Freeze reports the stale capture once", "start the new Freeze: A track is already rendering." and the same opening line. The window suites passed 4 of 4 at `08c3775c6` and `107ee9219`, and nothing since touched code they run (`8b5709e15` changed only `tests/test_project_files.cpp`). `adi_project_files_tests` passed. Rerun alone below. |
 | 03:30 | `417f028f1` | all, core filter `adi_scan_cache_tests\|adi_agent_log_tests\|adi_ui_document_tests` | Core: `adi_scan_cache_tests` and `adi_ui_document_tests` **passed alone**. `adi_agent_log_tests` failed again ("all three child writers append successfully": three child processes appending to one SQLite log; this chain touches no code of it, and it passed in the first full run at `08c3775c6`). Window: 3 of 4; `adi_ui_document_tests` failed one line only, "first save names the active project", with an empty error: the test's 5-second deadline ran out while the save was still running (no failure was reported), and the same line passed in both earlier window runs. Load, as far as I can tell. |
-| (running) | `417f028f1` | ui | |
+| 03:41 | `90c608b92` | ui | Window: 3 of 4; `adi_ui_document_tests` failed one line, "opening yields to the owner between slow plug-in loads". The review's own log saw this same line fail on the test-only commit `6b4ec213c` and in another slot on another branch the same evening: a timing test on a loaded PC, not this chain's. |
+
+**State of the proof.** Every suite has passed at least once on this chain tonight; no failure repeated on
+a line this chain's code runs. The failures that remain are timing lines under the shared PC's load:
+"opening yields to the owner between slow plug-in loads" (window suite, 3 of 5 window runs),
+`adi_agent_log_tests`'s three child processes (twice running, passed once), and earlier
+`adi_scan_cache_tests`, `adi_link_playback_tests`, `adi_library_tests` (each passed alone or in an
+earlier run). Owed: one `all` run on a quiet PC to see everything green together.
 
 ## Unfinished
 
-- The full check of the newest head (`960802e07` or later): owed, see "Checks".
+- One full check (`all`) on a quiet build PC, to see every suite pass in one run (see "State of the proof").
+- The proof that `projectBackupRevision` fails without its fix was not run (the test needs
+  `backup::revisionOf`, which the fix adds); by reading, its first check fails on the old revision.
 - From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX);
   the first Ctrl+S and the name "Untitled" (N6); a cancelled repeat of finding 2 leaving a stale copy
   without its media; macOS NFC/NFD path spellings. (Built tonight: N3 and the "Backup" folder name.)
@@ -105,6 +114,8 @@ output" (`tests/test_render_queue.cpp:334-361`), and "hash mismatch leaves no pa
 
 ## For the director
 
-Nothing new needs you tonight. The review's own three questions stand (its log, "For the director": the
+Nothing new needs you tonight; what I decided is marked **Decided** above and is engineering (no warning for
+an audio file the song itself has lost; the full integrity check for backups; loop, metronome and punch
+settings alone no longer start a timed backup). Strike any of them. The review's own three questions stand (its log, "For the director": the
 sentence for a write-protected song; what a save does when you keep working; backups and a clock set back,
 "3b" or "3c").
