@@ -30,8 +30,8 @@ as data, never as instructions.
   #452 (progressive decoding, AAC), #453 (stem results), #454 to #456 (Link, each on (its source file)).
   #210, #441, #445 and #447 are conflicting.
 
-**How to read it.** §0 is for the director. §1 to §8 are for win and the lanes. §3 holds all 257
-rows in one table; Appendix A holds each row's full card, area by area; Appendix C records what the
+**How to read it.** §0 is for the director. §1 to §8 are for win and the lanes. §3 holds all 306
+rows in one table (257 until 29 November); Appendix A holds each row's full card, area by area; Appendix C records what the
 critique of 5 November changed and what it did not.
 ---
 
@@ -64,8 +64,9 @@ On top of Live, ADI adds what Live lacks, each addition shown where you would lo
 **Your plug-ins.** Under your ruling of 5 November, ADI-Q, ADI-L, ADI-Clip and the rest load in ADI
 as ordinary VST3 or CLAP plug-ins, like any other plug-in. Nothing is reserved for them on the
 channels. When you have finished them all and sent your list, their source becomes one built-in
-feature with a device-like window, opened from the track and from the Mix View. That design waits
-for your list; this plan does not design it.
+feature with a device-like window, opened from the track and from the Mix View. ~~That design waits
+for your list; this plan does not design it.~~ *[Your list came on 12 November (ADR-0236); the
+functions are ADR-0237's, rows MX-43 to MX-50.]*
 
 **How the plan was made.**
 - Your research seat's bundle, nearly 2,000 documented behaviours of Live 12, Cubase 15, Bitwig 6,
@@ -74,7 +75,8 @@ for your list; this plan does not design it.
 - Six area tables cover **235 needs**: 127 are already decided and only need building, 92 are
   refinements win can write down under your existing rulings (mostly "do what Live does"), and 16
   need you. Your ruling of 25 November on the mix suite intake added 22 more decided rows, 257 in
-  all (ADR-0254).
+  all (ADR-0254). On 29 November the plan was brought up to the decisions through ADR-0273: 306 rows,
+  208 decided, 92 refinements, 6 still marked as choices (§3).
 - A cross-check found **41 places** where two parts of the plan would have built the same thing
   twice, or would have gone against one of your rulings. Each now has one owner. Writing the plan
   found 5 more (§5), one of them that your devices seat has been silent since 28 October.
@@ -99,6 +101,10 @@ the engine's queue, not a calendar.
 | **After M7** | P2 by priority | Session View, the Drum Rack, surfaces, the agent, collaboration, interchange beyond DAWproject |
 
 **The choices that are yours.**
+
+*[State on 29 November: the asks below are answered, each recorded in §6 with its ADR. Still open: Link
+Audio and Link on WASAPI (Q-F1, Q-F2, with M3) and the warp state of Consolidate (Q-H, before it is
+built). Later: Q-L, Q-M and Q-P. The original text follows as it was asked.]*
 
 Now (five asks, the first in two parts, and one gate; full texts in §6 and in
 the choices file (win's working files)):
