@@ -1572,13 +1572,23 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                 if (clip->streamingWarp) { releaseAll(); return false; }
             }
             auto required=clip->wanted(target,frames,false);
-            // A cold 96 kHz reverse Tones start can reach the next slot
-            // before its worker finishes. Lease the reachable successor too.
+            // A cold 96 kHz reverse Tones start can reach another slot
+            // before its worker finishes. At an exact block-end wrap, use
+            // the actual loop head instead of its physical neighbor.
             if (!delayedOnly && clip->rate == 96000 && clip->reversedUnityR3 == audio::WarpMode::Tones &&
-                clip->playbackDelay == 0 && clip->loopLength == 0 && !target.looping() &&
-                required.front() >= 0 && required[1] < 0) {
-                const auto requested=clip->wanted(target,frames);
-                if (requested[1] == required.front()+1) required[1]=requested[1];
+                clip->playbackDelay == 0 && clip->loopLength == 0 && required.front() >= 0 && required[1] < 0) {
+                if (!target.looping()) {
+                    const auto requested=clip->wanted(target,frames);
+                    if (requested[1] == required.front()+1) required[1]=requested[1];
+                } else if (target.loopEnd()-target.position() == frames) {
+                    auto wrapped = target;
+                    wrapped.advance(frames);
+                    const auto head = clip->wanted(wrapped,1,false).front();
+                    if (head >= 0 && head != required.front()) {
+                        const auto requested=clip->wanted(target,frames);
+                        if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
+                    }
+                }
             }
             for(const auto number:required) {
                 if(number<0)continue;
