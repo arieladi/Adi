@@ -9,6 +9,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/warp_projection.hpp"
@@ -1789,6 +1790,123 @@ void reversedTonesKeepsExactWrapReady() {
                  "actual owner target/head mask reaches pages 7, 2, 3 and 4 and skips the unreachable physical page 8");
 }
 
+void reversedTonesKeepsAuthoredWrapReady(bool endsAtWrap) {
+    using Command = ui::TransportMailbox::Command;
+    SavedWindow source(96000,audio::WarpMode::Tones);
+    const auto head = 2*source.pageFrames+15017;
+    const auto loopEnd = 7*source.pageFrames+4096;
+    constexpr std::uint32_t offset = 57399;
+    const auto placed = placementFrame+offset;
+    const auto wrap = placed+loopEnd-offset;
+    constexpr std::int32_t frames=257;
+    constexpr std::uint32_t afterWrap=64;
+    const auto resume=wrap-static_cast<std::uint32_t>(frames);
+    constexpr std::uint64_t tailBit=1u<<7,headBit=1u<<2;
+    const auto silent=[](const StereoFrame& sample){return sample==StereoFrame{};};
+    std::vector<StereoFrame> excluded;
+    if (!endsAtWrap) {
+        Session atEnd;
+        source.load(atEnd,true,wrap);
+        excluded=compensatedPlayback(atEnd,1,1);
+    }
+    const std::array<std::int64_t,1> tracks{1};
+    const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,source.tick(300000)});
+    edit_plan::Options options;
+    options.policy.automationFollowsClips=false;
+    const auto trim=edit_plan::prepareTrim(*source.store,scope,{7,{0,source.tick(placementFrame)+source.tick(offset)}},options);
+    requireUnity(trim.ok && clip_edit::commitPrepared(*source.store,trim).ok,"commit real nonzero source offset through Trim");
+    if (endsAtWrap) {
+        const auto resize=edit_plan::prepareResizeEnd(*source.store,scope,
+            {7,{0,source.tick(placementFrame)+source.tick(loopEnd)}},options);
+        requireUnity(resize.ok && clip_edit::commitPrepared(*source.store,resize).ok,"commit visible End exactly at the would-be authored wrap");
+    }
+    OpRequest loop;
+    loop.opType="clip.setLoop";
+    loop.payload={{"id",7},{"on",true},{"start",source.tick(head)},{"length",source.tick(loopEnd)-source.tick(head)}};
+    requireUnity(OpJournal(*source.store).commit(loop).ok,"commit the actual authored clip Loop Begin and End");
+    const auto saved=source.directory.path()/"clip-loop.adi";
+    requireUnity(source.store->saveAs(saved).ok,"save a new native project with the authored clip Loop");
+    StoreError problem{};
+    source.store.reset();
+    source.store=Store::open(saved,problem);
+    requireUnity(static_cast<bool>(source.store),"reopen the saved authored clip Loop");
+    {
+        SQLite::Statement row(source.store->db(),"SELECT pos_ticks,length_ticks,content_offset_ticks,loop_enabled,loop_start_ticks,loop_len_ticks FROM clips WHERE id=7");
+        requireUnity(row.executeStep() && row.getColumn(0).getInt64()==source.tick(placementFrame)+source.tick(offset) &&
+                     row.getColumn(2).getInt64()==source.tick(offset) && row.getColumn(3).getInt()==1 &&
+                     row.getColumn(4).getInt64()==source.tick(head) && row.getColumn(5).getInt64()==source.tick(loopEnd)-source.tick(head),
+                     "reopened saved rows retain real Loop Begin, End and nonzero trimmed content offset");
+        requireUnity(row.getColumn(0).getInt64()+row.getColumn(1).getInt64()==
+                         source.tick(placementFrame)+source.tick(endsAtWrap ? loopEnd : source.windowFrames),
+                     "saved placed End is independent from the authored source loop boundary");
+    }
+    Session reference;
+    source.load(reference,true,resume);
+    const auto expected=compensatedPlayback(reference,frames+afterWrap,frames);
+    const auto pcm=std::span<const StereoFrame>(expected);
+    requireUnity(!silent(pcm[frames-1]),"the true final pre-wrap source frame is audible");
+    if (endsAtWrap) {
+        requireUnity(std::ranges::all_of(pcm.subspan(frames),silent),"the clipped visible End excludes every would-be wrapped sample");
+    } else {
+        requireUnity(!silent(pcm[frames]) && !bitEqual(pcm.subspan(frames,1),excluded),
+                     "the true authored Loop Begin is audible and differs from the excluded Loop End sample");
+    }
+    TonesPageHold hold{2};
+    Session playback;
+    ReleaseTonesPageWorker release{hold};
+    source.load(playback,false,resume);
+    playback.transport().play(false);
+    playback.clips()->setRequestSnapshotProbeForTest(&hold.probe);
+    {
+        auto graph=playback.beginRender();
+        requireUnity(!graph.loopBeginTick() && !playback.transport().looping() && graph.latencySamples()==0,
+                     "this is a clip-authored loop on the straight zero-delay Arrangement transport");
+    }
+    waitForTonesPages([&]{return hold.attached.load();});
+    ui::TransportMailbox mailbox;
+    requireUnity(mailbox.post(Command::Play),"queue actual cold Arrangement Play before a saved clip wrap");
+    std::array<StereoFrame,frames> before{};
+    renderTonesCallback(playback,mailbox,before);
+    requireUnity(std::ranges::all_of(before,silent) && !playback.transport().playing(),"cold first callback is initially parked");
+    if (endsAtWrap) {
+        waitForTonesPages([&]{return reverseTonesSourcesReady(playback,resume,frames);});
+        auto target=playback.transport();
+        target.play();
+        requireUnity(playback.clips()->primeAt(target,std::chrono::milliseconds(0),false) &&
+                     hold.claims.load()==tailBit && hold.waiting.load()<0,
+                     "visible Trim End needs only page 7 even when the actual head is held");
+    } else {
+        waitForTonesPages([&]{return hold.waiting.load()==2;});
+        requireUnity(hold.claims.load()==tailBit && !reverseTonesSourcesReady(playback,resume,frames+1),
+                     "an in-block authored wrap already requires the head after the tail publishes");
+        requireUnity(reverseTonesSourcesReady(playback,wrap-3*frames,frames),
+                     "a later authored wrap leaves its head outside the immediate readiness requirement");
+        renderTonesCallback(playback,mailbox,before);
+        requireUnity(std::ranges::all_of(before,silent) && !playback.transport().playing() &&
+                     playback.transport().position()==resume && !playback.clips()->underrunSamples(),
+                     "the exact authored wrap keeps cold Play silent and parked while the head is held");
+        hold.blockAt(3);
+        waitForTonesPages([&]{return hold.waiting.load()==3;});
+        requireUnity(hold.claims.load()==(tailBit|headBit) && reverseTonesSourcesReady(playback,resume,frames),
+                     "the unrelated ordinary page 3 can stay genuinely cold while pages 7 and 2 admit playback");
+    }
+    renderTonesCallback(playback,mailbox,before);
+    std::array<StereoFrame,afterWrap> after{};
+    renderTonesCallback(playback,mailbox,after);
+    requireUnity(bitEqual(before,pcm.first(frames)) && bitEqual(after,pcm.subspan(frames)) &&
+                 playback.transport().position()==wrap+afterWrap && !playback.clips()->readErrors() &&
+                 playback.clips()->problems().empty() && !playback.clips()->underrunSamples(),
+                 "rolling uses exact signed prepared PCM across the clip-local wrap or exclusive placed End");
+    if (!endsAtWrap) {
+        requireUnity(mailbox.post(Command::Stop) && mailbox.post(Command::Locate,wrap+19) && mailbox.post(Command::Play),
+                     "post a stopped seek within the wrapped authored phase");
+        std::array<StereoFrame,17> sought{};
+        renderTonesCallback(playback,mailbox,sought);
+        requireUnity(bitEqual(sought,pcm.subspan(frames+19,sought.size())) && hold.claims.load()==(tailBit|headBit),
+                     "the stopped seek matches prepared head PCM while optional page 3 is held");
+    }
+}
+
 void reversedComplexModesKeepPreparedAt96k() {
     audio::WarpRenderPlan plan;
     plan.outputRate = 96000;
@@ -1842,6 +1960,8 @@ int main() {
         reversedUnityPreparedParity(96000,audio::WarpMode::Tones);
         reversedTonesKeepsColdSuccessorReady();
         reversedTonesKeepsExactWrapReady();
+        reversedTonesKeepsAuthoredWrapReady(false);
+        reversedTonesKeepsAuthoredWrapReady(true);
         reversedComplexModesKeepPreparedAt96k();
         steadyTempo("texture", 120.0);
         // Real-time and offline R3 use different spectral histories around

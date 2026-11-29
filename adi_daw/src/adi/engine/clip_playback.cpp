@@ -1631,8 +1631,10 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
             // A cold 96 kHz reverse Tones start can reach another slot
             // before its worker finishes. At an exact block-end wrap, use
             // the actual loop head instead of its physical neighbor.
-            if (!delayedOnly && clip->rate == 96000 && clip->reversedUnityR3 == audio::WarpMode::Tones &&
-                clip->playbackDelay == 0 && clip->loopLength == 0 && required.front() >= 0 && required[1] < 0) {
+            const bool canLeaseTonesHead = !delayedOnly && clip->rate == 96000 &&
+                clip->reversedUnityR3 == audio::WarpMode::Tones && clip->playbackDelay == 0 &&
+                required.front() >= 0 && required[1] < 0;
+            if (canLeaseTonesHead && clip->loopLength == 0) {
                 if (!target.looping()) {
                     const auto requested=clip->wanted(target,frames);
                     if (requested[1] == required.front()+1) required[1]=requested[1];
@@ -1644,6 +1646,17 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                         const auto requested=clip->wanted(target,frames);
                         if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
                     }
+                }
+            } else if (canLeaseTonesHead && clip->loopLength > 0 && !target.looping() &&
+                clip->sourceAt(target.sampleAt(frames-1)) == clip->loopBegin+clip->loopLength-1 &&
+                clip->sourceAt(target.sampleAt(frames)) == clip->loopBegin) {
+                // The clip source clock also fences the visible Trim End.
+                // Only lease the actual next audible authored Loop Begin.
+                const auto head = clip->loopBegin/clip->pageFrames;
+                if (head != required.front()) {
+                    const auto requested=clip->wanted(target,frames,true,&complete);
+                    if (!complete) { releaseAll(); return false; }
+                    if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
                 }
             }
             for(const auto number:required) {
