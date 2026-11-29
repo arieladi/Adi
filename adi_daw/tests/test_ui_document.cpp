@@ -3736,6 +3736,10 @@ void recoveredTakeSaysItsGaps(const std::filesystem::path &dir) {
         check(created != nullptr, "recovered gaps: a project to recover into");
         if (!created)
             return;
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", 4}, {"armed", true}};
+        check(created->ops().submit(arm).ok && created->synchronise(), "recovered gaps: arm the audio track");
     }
     const auto root = dir / "takes";
     fs::create_directories(root);
