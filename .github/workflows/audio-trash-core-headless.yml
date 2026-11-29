@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Song trash core full headless verification
+on:
+  push:
+    branches: [verify/audio-files-trash-core-headless]
+permissions:
+  contents: read
+concurrency:
+  group: audio-files-trash-core-headless
+  cancel-in-progress: true
+jobs:
+  full-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned dependencies
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build the entire headless set
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          build="$RUNNER_TEMP/adi-trash-core"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4
+      - name: Run the entire headless set except performance tests
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-trash-core"
+          test_temp="$RUNNER_TEMP/adi-trash-core-tmp"
+          mkdir -p "$test_temp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 4 -LE performance
