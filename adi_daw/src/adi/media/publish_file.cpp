@@ -35,6 +35,7 @@
 #include <sys/syscall.h>
 #if defined(__linux__)
 #include <linux/magic.h>
+#include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #endif
 #endif
@@ -720,6 +721,61 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::createShared(const fs::path&
 std::shared_ptr<ProjectFileLease> ProjectFileLease::openExclusive(const fs::path& path,std::error_code& error) noexcept {return open(path,false,true,error);}
 FileIdentity ProjectFileLease::identity()const noexcept{return impl_->id;}
 const fs::path& ProjectFileLease::path()const noexcept{return impl_->path;}
+std::optional<std::array<std::int64_t, 2>> ProjectFileLease::birthTime(std::error_code& error) const noexcept {
+    error = std::make_error_code(std::errc::not_supported);
+    if (audio::onAudioThread) {
+        error = std::make_error_code(std::errc::operation_not_permitted);
+        return {};
+    }
+#if defined(_WIN32)
+    FILE_BASIC_INFO times{};
+    if (!GetFileInformationByHandleEx(impl_->file, FileBasicInfo, &times, sizeof(times))) {
+        error = nativeError();
+        return {};
+    }
+    if (times.CreationTime.QuadPart <= 0 || identity().scheme != FileIdentityScheme::Windows128) return {};
+    if (identityAt(path(), error) != identity()) {
+        if (!error) error = std::make_error_code(std::errc::state_not_recoverable);
+        return {};
+    }
+    return std::array<std::int64_t, 2>{times.CreationTime.QuadPart, 0};
+#elif defined(__APPLE__)
+    struct stat info{};
+    if (::stat(path().c_str(), &info) != 0) {
+        error = nativeError();
+        return {};
+    }
+    const FileIdentity current{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino)};
+    if (!S_ISREG(info.st_mode) || current != identity()) {
+        error = std::make_error_code(std::errc::state_not_recoverable);
+        return {};
+    }
+    const auto time = info.st_birthtimespec;
+    if (time.tv_sec <= 0) return {};
+    error.clear();
+    return std::array<std::int64_t, 2>{time.tv_sec, time.tv_nsec};
+#elif defined(__linux__) && defined(SYS_statx)
+    struct statx info{};
+    constexpr unsigned required = STATX_TYPE | STATX_INO | STATX_BTIME;
+    // A stat without opening another DB descriptor preserves SQLite's POSIX locks.
+    if (::syscall(SYS_statx, AT_FDCWD, path().c_str(), 0, required, &info) != 0) {
+        error = nativeError();
+        return {};
+    }
+    if ((info.stx_mask & required) != required || info.stx_btime.tv_sec <= 0) return {};
+    const auto volume = makedev(info.stx_dev_major, info.stx_dev_minor);
+    const FileIdentity current{static_cast<std::uint64_t>(volume), info.stx_ino};
+    if (!S_ISREG(info.stx_mode) || current != identity()) {
+        error = std::make_error_code(std::errc::state_not_recoverable);
+        return {};
+    }
+    error.clear();
+    return std::array<std::int64_t, 2>{info.stx_btime.tv_sec, info.stx_btime.tv_nsec};
+#else
+    return {};
+#endif
+}
+
 bool ProjectFileLease::removeExclusive(const FileRevision& expected, std::error_code& error,
                                        const std::function<std::error_code()>& validate) noexcept {
     if(audio::onAudioThread || !impl_->exclusive || impl_->file==invalidFile){
@@ -1113,7 +1169,8 @@ void PublicationReceipt::release() noexcept {
     impl_->file.value = invalidFile;
 }
 
-PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,PublishPolicy policy) noexcept {
+static PublishResult publishFileImpl(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                                     PublishPolicy policy, const FileRevision* expectedSource) noexcept {
     if(audio::onAudioThread)return {};
     bool copying = false;
     try {
@@ -1128,6 +1185,10 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
             identityError.clear();
             const auto status=fs::symlink_status(source,identityError);
             if(identityError || !fs::is_regular_file(status))return false;
+            if (expectedSource) {
+                const auto revision = readFileRevision(source, identityError);
+                return revision && *revision == *expectedSource && revision->identity == *identity;
+            }
             const auto current=identityAt(source,identityError);
             return current && *current==*identity;
         };
@@ -1193,5 +1254,13 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         result.usedFallback = true;
         return result;
     } catch (const std::exception& e) { return {PublishStatus::failed, copying, e.what()}; }
+}
+PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                          PublishPolicy policy) noexcept {
+    return publishFileImpl(source, target, hooks, policy, nullptr);
+}
+PublishResult publishVerifiedFile(const fs::path& source, const fs::path& target,
+                                  const FileRevision& expected) noexcept {
+    return publishFileImpl(source, target, {}, PublishPolicy::AtomicOnly, &expected);
 }
 }

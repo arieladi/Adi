@@ -80,6 +80,8 @@ public:
     static std::shared_ptr<ProjectFileLease> createShared(const std::filesystem::path&, std::error_code&) noexcept;
     static std::shared_ptr<ProjectFileLease> openExclusive(const std::filesystem::path&, std::error_code&) noexcept;
     FileIdentity identity() const noexcept;
+    // Refuses filesystems that cannot prove the bound file's creation time.
+    [[nodiscard]] std::optional<std::array<std::int64_t, 2>> birthTime(std::error_code&) const noexcept;
     const std::filesystem::path& path() const noexcept;
     // Remove a closed project under an exclusive lease if its revision still matches.
     bool removeExclusive(const FileRevision&, std::error_code&,
@@ -123,6 +125,9 @@ struct PublishHooks {
 [[nodiscard]] PublishResult publishFile(const std::filesystem::path& source,
     const std::filesystem::path& target, PublishHooks hooks = {},
     PublishPolicy policy = PublishPolicy::VerifiedCopyFallback) noexcept;
+// Atomically claim the destination only if the source still has this revision.
+[[nodiscard]] PublishResult publishVerifiedFile(const std::filesystem::path& source,
+    const std::filesystem::path& target, const FileRevision& expected) noexcept;
 struct ReplaceHooks {
     std::error_code (*syncFile)(const std::filesystem::path&) = nullptr;
     std::error_code (*rename)(const std::filesystem::path&, const std::filesystem::path&) = nullptr;

@@ -34,7 +34,12 @@ class Database;
 }
 
 namespace adi {
-namespace media { struct CollectionControl; struct FileIdentity; class ProjectFileLease; }
+namespace media {
+struct CollectionControl;
+struct FileIdentity;
+class ProjectFileLease;
+class MediaRetirementLedger;
+}
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
@@ -343,6 +348,7 @@ private:
                                                       const std::shared_ptr<media::ProjectFileLease>&);
     friend class StoreFileSave;
     friend class ui::ProjectDocument;
+    friend class media::MediaRetirementLedger;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
     [[nodiscard]] bool beginFileExport();
     void endFileExport() noexcept;
