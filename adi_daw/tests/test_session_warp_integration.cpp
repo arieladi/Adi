@@ -5539,7 +5539,7 @@ void heldRepeatProtectsSavedStart() {
             if (oldPage==7 && wanted!=7) status.evicted.store(true,std::memory_order_release);
             if (wanted==14) status.disjoint.store(true,std::memory_order_release);
         }};
-    LaunchPagedAudio pages(project,sources,rate,2,blockFrames);
+    LaunchPagedAudio pages(project,sources,rate,2,blockFrames,false);
     require(pages.prime(),"prime authored Start and loop head on the source worker");
     pages.setRequestSnapshotProbeForTest(&probe);
     const auto reserve = [&] {
