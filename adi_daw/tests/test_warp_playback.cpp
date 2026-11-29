@@ -8,6 +8,8 @@
 #include "adi/engine/session.hpp"
 #include "adi/ui/window_state.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
+#include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -1397,6 +1399,185 @@ void steppedNativeBeatsAndTexture(bool cropped, bool reverse = false) {
     }
 }
 
+void steppedHeldNativeLoops(int control = 0) {
+    constexpr std::uint32_t rate = 44100, frames = 6000;
+    constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292, denominator = q*55;
+    const auto headTick=(control==2 ? 13 : 41)*tie;
+    constexpr auto sourceEnd=40*tie;
+    constexpr auto loopTicks=21*tie, audibleEnd=4*loopTicks;
+    static_assert(step*60*rate==stepFrame*q*120);
+    static_assert(tie*60*rate*2==105*denominator);
+    const auto heldFrame = [](std::int64_t tick) {
+        return (tick*60*rate + denominator/2)/denominator;
+    };
+    for (const std::string_view mode : {"beats","texture"}) {
+        for (const auto width : {Precision::Float32,Precision::Float64}) {
+            for (const int delta : {-1,0,1}) {
+                if (control != 0 && (delta != 0 || width != Precision::Float32 || (control==2 && mode=="beats"))) continue;
+                const auto start = heldFrame(headTick+delta), end = heldFrame(headTick+delta+audibleEnd);
+                const auto hear = [&](bool stepped) {
+                    Fixture f(rate);
+                    std::vector<float> stereo(frames*2);
+                    {
+                        for (std::uint32_t frame=0; frame<frames; ++frame) {
+                            stereo[frame*2] = .35f + static_cast<float>((frame*11)%61)/1024;
+                            stereo[frame*2+1] = -.25f - static_cast<float>((frame*13)%53)/1024;
+                        }
+                        stereo[0]=.65f; stereo[1]=-.51f;
+                        stereo[2]=-.38f; stereo[3]=.27f;
+                        audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                        writer.write(stereo.data(),frames);
+                        writer.close();
+                    }
+                    const auto shift = stepped ? stepFrame : 0;
+                    const auto tick = (stepped ? step : 0)+headTick+delta;
+                    {
+                        auto& db = f.store->db();
+                        db.exec(stepped ?
+                            "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(137280,55)" :
+                            "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,55)");
+                        SQLite::Statement row(db,"UPDATE clips SET pos_ticks=?,length_ticks=?,loop_enabled=1,"
+                                                  "loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
+                        row.bind(1,tick); row.bind(2,audibleEnd); row.bind(3,loopTicks); row.exec();
+                        if (stepped && control==1) {
+                            SQLite::Statement future(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,110)");
+                            future.bind(1,tick+audibleEnd+4*tie);
+                            future.exec();
+                        }
+                        const auto map = audio::writeWarpMap(std::array{
+                            WarpMarker{0,0},WarpMarker{3000,21*tie},WarpMarker{frames,sourceEnd}},frames);
+                        if (!map) throw std::runtime_error("write the saved native Warp map");
+                        SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode=?,"
+                                                   "warp_markers=? WHERE clip_id=7");
+                        media.bind(1,frames); media.bind(2,mode.data());
+                        media.bind(3,map.bytes.data(),static_cast<int>(map.bytes.size())); media.exec();
+                    }
+                    StoreError error{};
+                    f.store.reset();
+                    f.store = Store::open(f.temporary.path()/"song.adi",error);
+                    if (!f.store) throw std::runtime_error(toString(error));
+                    const auto load = [&](Session& session) {
+                        session.graph().setFadeFrames(0);
+                        SessionSpec spec{2,rate,1024};
+                        spec.precision=width;
+                        if (!session.load(*f.store,{},spec)) throw std::runtime_error(session.error());
+                    };
+                    const auto native = [&](Session& session) {
+                        return session.graph().renderedLatency()==0 && session.problems().empty() &&
+                            session.clips()->underrunSamples()==0;
+                    };
+                    load(f.session);
+                    {
+                        auto block=f.session.beginRender();
+                        check(block.sampleAtTick(tick)==shift+start && block.sampleAtTick(tick+audibleEnd)==shift+end,
+                              "the reopened native mode owns the rounded Arrangement Start and End");
+                    }
+                    f.session.transport().play();
+                    constexpr std::int32_t seekFrames=8;
+                    auto pcm=f.render(static_cast<std::size_t>(shift+end+seekFrames+1),width);
+                    check(native(f.session),"the saved native mode renders without delay, preparation notices or source faults");
+                    if (stepped) {
+                        bool seeksMatch=true;
+                        const auto wrap=heldFrame(headTick+delta+loopTicks);
+                        const auto another=heldFrame(headTick+delta+3*loopTicks);
+                        for (const auto boundary : {start,wrap,another,end}) for (const int offset : {-1,0,1}) {
+                            Session cold;
+                            load(cold);
+                            const auto at=shift+boundary+offset;
+                            cold.transport().locate(at);
+                            cold.transport().play();
+                            if (!cold.clips()->prime(std::chrono::seconds(5)))
+                                throw std::runtime_error("prime the cold native loop");
+                            std::array<float,seekFrames> left{},right{};
+                            std::array<double,seekFrames> left64{},right64{};
+                            float* out[]{left.data(),right.data()};
+                            double* out64[]{left64.data(),right64.data()};
+                            AudioIo io;
+                            io.frames=seekFrames; io.numOut=2;
+                            if (width==Precision::Float32) io.out=out; else io.out64=out64;
+                            {audio::CallbackScope scope;cold.process(io);}
+                            const auto first=static_cast<std::size_t>(at)*2;
+                            for (std::size_t frame=0; frame<seekFrames; ++frame) {
+                                const auto a=width==Precision::Float32 ? left[frame] : left64[frame];
+                                const auto b=width==Precision::Float32 ? right[frame] : right64[frame];
+                                seeksMatch=seeksMatch && a==pcm[first+frame*2] && b==pcm[first+frame*2+1];
+                            }
+                            seeksMatch=seeksMatch && native(cold);
+                        }
+                        check(seeksMatch,"cold native seeks around Start, both wraps and End match rolling stereo");
+                    }
+                    if (stepped && control != 0) {
+                        TempoMap map;
+                        map.events = {{0,120,0},{step,55,0}};
+                        if (control==1) map.events.push_back({tick+audibleEnd+4*tie,110,0});
+                        const WarpArrangementClock clock(map,rate);
+                        audio::WarpRenderPlan plan;
+                        plan.source=f.temporary.path()/"source.wav";
+                        plan.sourceFrames=frames;
+                        plan.outputRate=rate;
+                        plan.mode=mode=="beats" ? audio::WarpMode::Beats : audio::WarpMode::Texture;
+                        const std::vector<WarpMarker> markers{{0,0},{3000,21*tie},{frames,sourceEnd}};
+                        // Independent projection through the dynamic processor.
+                        // This reader receives no held Arrangement certificate.
+                        WarpClipPlayer dynamic(clock,std::move(plan),markers,rate,2,static_cast<double>(tick),
+                                               static_cast<double>(sourceEnd),0,static_cast<double>(loopTicks));
+                        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                        while (!dynamic.prepare()) {
+                            if (std::chrono::steady_clock::now()>=deadline)
+                                throw std::runtime_error("prepare dynamic reference onset data");
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                        const audio::WarpStreamInput input{&stereo,[](void* context,std::int64_t frame,
+                                                                     std::uint16_t channel) noexcept {
+                            const auto& samples=*static_cast<const std::vector<float>*>(context);
+                            if (frame<0 || static_cast<std::size_t>(frame)>=samples.size()/2) return 0.0f;
+                            return samples[static_cast<std::size_t>(frame)*2+channel];
+                        }};
+                        bool same=true;
+                        for (auto at=shift+start;at<shift+end;++at) {
+                            std::array<float,2> output{};
+                            const auto index=static_cast<std::size_t>(at)*2;
+                            same=same && dynamic.renderFrame(at,input,output) &&
+                                pcm[index]==output[0] && pcm[index+1]==output[1];
+                        }
+                        check(same,"a Beats slice or Texture grain touching another tempo keeps the full dynamic waveform");
+                    }
+                    pcm.erase(pcm.begin(),pcm.begin()+static_cast<std::ptrdiff_t>(shift*2));
+                    return pcm;
+                };
+                const auto reference=hear(false), actual=hear(true);
+                const auto first=static_cast<std::size_t>(start)*2, exclusive=static_cast<std::size_t>(end)*2;
+                const auto mismatch=std::mismatch(actual.begin(),actual.end(),reference.begin());
+                const auto differing=static_cast<std::size_t>(mismatch.first-actual.begin());
+                const auto reset=static_cast<std::size_t>(heldFrame(headTick+delta+3*loopTicks))*2;
+                if (mismatch.first!=actual.end())
+                    std::printf("Loop %s delta %d width %d first difference at %zu.%zu: %.8f vs %.8f\n",
+                                mode.data(),delta,static_cast<int>(width),differing/2,differing%2,
+                                *mismatch.first,*mismatch.second);
+                std::printf("Loop %s delta %d width %d third wrap %zu: %.8f/%.8f (reference %.8f/%.8f)\n",
+                            mode.data(),delta,static_cast<int>(width),reset/2+static_cast<std::size_t>(stepFrame),
+                            actual[reset],actual[reset+1],reference[reset],reference[reset+1]);
+                const auto exact=[&](const std::vector<double>& pcm) {
+                    const auto from=pcm.begin()+static_cast<std::ptrdiff_t>(first);
+                    const auto to=pcm.begin()+static_cast<std::ptrdiff_t>(exclusive);
+                    return pcm[first]>.03 && pcm[first+1]<-.02 && pcm[exclusive-2]>.03 && pcm[exclusive-1]<-.02 &&
+                        std::all_of(pcm.begin(),from,[](double sample){return sample==0;}) &&
+                        std::all_of(to,pcm.end(),[](double sample){return sample==0;});
+                };
+                std::printf("Native %s delta %d width %d [%lld,%lld): head %.8f/%.8f, held %.8f/%.8f; "
+                            "tail %.8f then %.8f, held %.8f then %.8f\n",mode.data(),delta,static_cast<int>(width),
+                            static_cast<long long>(stepFrame+start),static_cast<long long>(stepFrame+end),
+                            actual[first],actual[first+1],reference[first],reference[first+1],
+                            actual[exclusive-2],actual[exclusive],reference[exclusive-2],reference[exclusive]);
+                check(exact(reference),"the independent held native reference preserves signed boundaries and outside silence");
+                if (control == 0)
+                    check(exact(actual) && actual==reference,
+                          "the stepped native loop consumes the same full waveform as the shifted 55 BPM reference");
+            }
+        }
+    }
+}
+
 void reverseNativeEndAtHeldHalfFrame() {
     constexpr std::uint32_t rate = 44100;
     constexpr std::int64_t bpm = 55, tie = 6292;
@@ -2393,6 +2574,11 @@ int main(int argc,char** argv) {
             steppedNativeBeatsAndTexture(false,true);
             steppedNativeBeatsAndTexture(true,true);
         }
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-held-loop-guards") {
+            steppedHeldNativeLoops(1);
+            steppedHeldNativeLoops(2);
+        }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-wrap")steppedNativeWarpLoops();
         else if(argc==2 && std::string_view(argv[1])=="--cross-step-native-wrap") {
@@ -2422,6 +2608,9 @@ int main(int argc,char** argv) {
             steppedNativeBeatsAndTexture(true);
             steppedNativeBeatsAndTexture(false,true);
             steppedNativeBeatsAndTexture(true,true);
+            steppedHeldNativeLoops();
+            steppedHeldNativeLoops(1);
+            steppedHeldNativeLoops(2);
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);

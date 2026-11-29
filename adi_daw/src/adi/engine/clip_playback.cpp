@@ -1381,25 +1381,35 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     const bool nativeOneShot = !row.loopEnabled && end <= endTicks-sourceOrigin &&
                         ((texture && !reverseSynthesis) ||
                             (beats && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-tail));
+                    const auto lapTicks = row.loopLenTicks.value_or(0);
+                    const bool forwardNativeLoop = row.loopEnabled && !reverseSynthesis && (beats || texture) &&
+                        row.contentOffsetTicks == 0 && row.loopStartTicks == 0 && lapTicks > 0 &&
+                        lapTicks <= tail && endTicks > sourceOrigin;
                     if (arrangementStreaming && row.timeBase == 0 && sourceOrigin >= 0 && warpClock.constantFramesPerTick() == 0 &&
-                        (rePitch || nativeOneShot)) {
+                        (rePitch || nativeOneShot || forwardNativeLoop)) {
                         // A one-shot needs the clock only through its audible End.
                         const auto clockEnd = !row.loopEnabled && end < endTicks-sourceOrigin ?
                             sourceOrigin+end : endTicks;
                         const auto exactStart = warpClock.exactSampleAtTick(sourceOrigin);
                         if (exactStart && warpClock.exactSampleAtTick(clockEnd)) {
                             const auto slope = warpClock.framesPerTickAt(warpSourceOrigin);
-                            // Forward Texture reads grain centers around the audible window.
-                            const auto phaseEnd = beats ? sourceOrigin+tail : clockEnd;
+                            // Include the next Beats slice as far as the tail of
+                            // the final audible lap. Texture can read grain centers
+                            // on either side of the audible window.
+                            const auto beatsOrigin = beats && forwardNativeLoop ?
+                                sourceOrigin + ((clockEnd-sourceOrigin-1)/lapTicks)*lapTicks : sourceOrigin;
+                            const bool boundedBeats = !beats || beatsOrigin <= std::numeric_limits<std::int64_t>::max()-tail;
+                            const auto phaseEnd = beats && boundedBeats ? beatsOrigin+tail : clockEnd;
                             const auto lookaround = texture ? std::ceil((std::ceil(spec.grainSeconds*rate/2) + 2) / slope) : 0;
                             const auto margin = lookaround >= 0 && lookaround < 0x1p63 ?
                                 static_cast<std::int64_t>(lookaround) : std::numeric_limits<std::int64_t>::max();
-                            if (sourceOrigin >= margin && phaseEnd <= std::numeric_limits<std::int64_t>::max()-margin &&
+                            if (boundedBeats && sourceOrigin >= margin &&
+                                phaseEnd <= std::numeric_limits<std::int64_t>::max()-margin &&
                                 warpClock.fixedBpmForInterval(sourceOrigin-margin,phaseEnd+margin) > 0) {
                                 localArrangementFramesPerTick = slope;
                                 if (!row.loopEnabled) exactArrangementOrigin = exactStart;
                             } else {
-                                exactSteppedLaps = row.loopEnabled;
+                                exactSteppedLaps = rePitch && row.loopEnabled;
                             }
                         }
                     }
