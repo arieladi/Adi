@@ -1306,14 +1306,29 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         if (const auto exact = projectFixedTempoFrame(tail,rate,warpClock.bpmAt(0)))
                             fixedTerminalFrame = exact->rounded;
                     }
-                    std::optional<std::int64_t> croppedArrangementEnd;
-                    // The saved crop cuts the Arrangement placement before the processor's natural tail.
+                    std::optional<std::int64_t> exactArrangementEnd;
                     if (arrangementStreaming && !row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
-                        end < tail && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-end)
-                        croppedArrangementEnd = warpClock.exactSampleAtTick(sourceOrigin+end);
+                        (end < tail || (a->reverse && !fixedTerminalFrame)) &&
+                        sourceOrigin <= std::numeric_limits<std::int64_t>::max()-end) {
+                        const auto exact = warpClock.exactSampleAtTick(sourceOrigin+end);
+                        if (end < tail) {
+                            exactArrangementEnd = exact;
+                        } else if (exact) {
+                            // Reflected Re-Pitch uses the forward processor, with its
+                            // dynamic clock measured from the rounded source origin.
+                            const auto originFrame = warpClock.frameAtTick(warpSourceOrigin);
+                            if (std::isfinite(originFrame) && originFrame >= 0 && originFrame < 0x1p50) {
+                                const auto processorOrigin = std::llround(originFrame);
+                                if (processorOrigin <= *exact) {
+                                    exactArrangementEnd = exact;
+                                    fixedTerminalFrame = *exact - processorOrigin;
+                                }
+                            }
+                        }
+                    }
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
-                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,croppedArrangementEnd);
+                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,exactArrangementEnd);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
