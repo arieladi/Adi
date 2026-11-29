@@ -468,7 +468,7 @@ bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t so
         plan.anchors.size() != 2 || plan.anchors.front() != WarpAnchor{0,0} ||
         plan.anchors.back() != WarpAnchor{plan.sourceFrames,plan.sourceFrames/4*5}) return false;
     const auto end = plan.anchors.back().outputFrame;
-    return end <= maxFrames && first < end && count > 0 && count <= 256 && count <= end-first && end-first <= 2048;
+    return end <= maxFrames && first < end && count > 0 && count <= end-first && end-first <= 2048;
 }
 
 bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,
