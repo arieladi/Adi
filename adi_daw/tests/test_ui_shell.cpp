@@ -32935,7 +32935,8 @@ int main(int argc, char **argv) {
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
                       C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
-                      C::CommandPalette == C::AudioEngine + 1 && C::LastId == C::CommandPalette,
+                      C::CommandPalette == C::AudioEngine + 1 && C::StopAgent == C::CommandPalette + 1 &&
+                      C::RearmAgent == C::StopAgent + 1 && C::LastId == C::RearmAgent,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -32944,7 +32945,7 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, Audio Engine, and Floating Search");
+                  "Open Backup, Consolidate, Audio Engine, Floating Search, Stop Agent, and Re-arm Agent");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
