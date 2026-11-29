@@ -64,6 +64,16 @@ bool waitForForeground(HWND expectedForeground) {
     return false;
 }
 
+void reportForeground() {
+    const HWND foreground = GetForegroundWindow();
+    const DWORD testingProcess = GetCurrentProcessId();
+    DWORD foregroundProcess = 0;
+    if (foreground != nullptr)
+        GetWindowThreadProcessId(foreground, &foregroundProcess);
+    const wchar_t *state = foreground == nullptr ? L"none" : foregroundProcess == testingProcess ? L"self" : L"other";
+    std::wprintf(L"SC-313 foreground=%ls foreground_pid=%lu test_pid=%lu\n", state, foregroundProcess, testingProcess);
+}
+
 int runCTest(const wchar_t *ctestPath, const wchar_t *buildDirectory, const wchar_t *outputPath,
              DWORD timeoutSeconds, std::wstring &desktopName) {
     SECURITY_ATTRIBUTES inherited{};
@@ -133,7 +143,7 @@ int runCTest(const wchar_t *ctestPath, const wchar_t *buildDirectory, const wcha
     return exitCode == 0 ? 0 : 1;
 }
 
-int runTrial(bool useCompanion, bool preflight, const wchar_t *const *arguments, DWORD timeoutSeconds,
+int runTrial(bool useCompanion, const wchar_t *const *arguments, DWORD timeoutSeconds,
              std::wstring &desktopName) {
     Window companion(nullptr, DestroyWindow);
     if (useCompanion) {
@@ -157,29 +167,27 @@ int runTrial(bool useCompanion, bool preflight, const wchar_t *const *arguments,
                   useCompanion ? L"other" : L"none", GetCurrentProcessId(),
                   useCompanion ? GetCurrentProcessId() : 0UL);
     std::fflush(stdout);
-    return preflight ? 0 : runCTest(arguments[2], arguments[3], arguments[4], timeoutSeconds, desktopName);
+    return runCTest(arguments[2], arguments[3], arguments[4], timeoutSeconds, desktopName);
 }
 } // namespace
 
 int wmain(int argumentCount, wchar_t **arguments) {
-    const bool preflight = argumentCount == 3 && std::wcscmp(arguments[2], L"--preflight") == 0;
-    const bool useCompanion = argumentCount >= 2 && std::wcscmp(arguments[1], L"other") == 0;
-    if ((!preflight && argumentCount != 6) ||
-        (!useCompanion && (argumentCount < 2 || std::wcscmp(arguments[1], L"none") != 0))) {
-        std::fwprintf(stderr, L"usage: sc313-windows-repeat none|other --preflight\n"
+    if (argumentCount == 2 && std::wcscmp(arguments[1], L"--report-foreground") == 0) {
+        reportForeground();
+        return 0;
+    }
+    const bool useCompanion = argumentCount == 6 && std::wcscmp(arguments[1], L"other") == 0;
+    if (argumentCount != 6 || (!useCompanion && std::wcscmp(arguments[1], L"none") != 0)) {
+        std::fwprintf(stderr, L"usage: sc313-windows-repeat --report-foreground\n"
                               L"       sc313-windows-repeat none|other CTestExe BuildDir TestLog TimeoutSeconds\n");
         return 1;
     }
-    DWORD timeoutSeconds = 0;
-    if (!preflight) {
-        wchar_t *end = nullptr;
-        errno = 0;
-        const unsigned long parsed = std::wcstoul(arguments[5], &end, 10);
-        if (end == arguments[5] || *end != L'\0' || errno != 0 || parsed < 10 || parsed > 3600) {
-            std::fwprintf(stderr, L"SC-313 harness: timeout must be between 10 and 3600 seconds\n");
-            return 1;
-        }
-        timeoutSeconds = parsed;
+    wchar_t *end = nullptr;
+    errno = 0;
+    const DWORD timeoutSeconds = std::wcstoul(arguments[5], &end, 10);
+    if (end == arguments[5] || *end != L'\0' || errno != 0 || timeoutSeconds < 10 || timeoutSeconds > 3600) {
+        std::fwprintf(stderr, L"SC-313 harness: timeout must be between 10 and 3600 seconds\n");
+        return 1;
     }
 
     const Desktop original(OpenInputDesktop(0, FALSE, DESKTOP_SWITCHDESKTOP), CloseDesktop);
@@ -212,7 +220,7 @@ int wmain(int argumentCount, wchar_t **arguments) {
             }
             switched = true;
             try {
-                status = runTrial(useCompanion, preflight, arguments, timeoutSeconds, desktopName);
+                status = runTrial(useCompanion, arguments, timeoutSeconds, desktopName);
             } catch (const std::exception &failure) {
                 std::fwprintf(stderr, L"SC-313 harness: trial failed: %hs\n", failure.what());
             }

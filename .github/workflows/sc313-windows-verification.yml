@@ -23,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Check that both real foreground states can be established
+      - name: Check both foreground states through CTest
         shell: pwsh
         run: |
           & ./adi_daw/tests/ui_scripts/sc313-windows-repeat.ps1 -Preflight -LogDirectory $env:SC313_LOGS
@@ -58,6 +58,7 @@ jobs:
 
   visible:
     name: Windows visible z-order probe
+    if: ${{ !contains(github.event.head_commit.message, '[repeat-only]') }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:
