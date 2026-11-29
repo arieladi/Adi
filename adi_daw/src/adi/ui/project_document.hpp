@@ -13,6 +13,7 @@
 #include "adi/mix_functions.hpp"
 #include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/media/collect_export.hpp"
+#include "adi/mix_presets.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/material_commands.hpp"
@@ -392,6 +393,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool moveDevice(const DevicePanelData &expected, std::int64_t track,
                     std::optional<std::int64_t> before);
     bool moveDevices(std::span<const DevicePanelData>, std::int64_t track, std::optional<std::int64_t> before);
+    bool saveFunctionPreset(const DevicePanelData&, const std::filesystem::path&, bool replace=false);
+    bool loadFunctionPreset(const DevicePanelData&, const std::filesystem::path&);
+    bool saveMixSetPreset(std::int64_t track, const std::filesystem::path&, bool replace=false);
+    bool loadMixSetPreset(std::int64_t track, const std::filesystem::path&);
     // A built-in device's sample slot (D5; N28, #414; ENGINE-SAMPLE-SLOTS.md): `file` imported by its
     // content and prepared for the engine's rate, then the slot replaced, in one undo step; Clear
     // empties it. The live device takes the new state at once (`ParamOps::appliedState`). The
@@ -545,6 +550,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     void updateDailyHistory(bool closing = false);
     bool followSaveAs(const StoreFileResult &, bool keptTake);
     struct SaveJob;
+    bool captureNativePresets(std::int64_t track, std::optional<std::int64_t> device,
+                              std::vector<mix::PresetBaseline>&, bool recall);
+    bool applyNativePreset(mix::PreparedPresetLoad);
     std::unique_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said

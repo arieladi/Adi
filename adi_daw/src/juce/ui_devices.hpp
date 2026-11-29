@@ -224,7 +224,7 @@ class DevicePanelView final : public juce::Component,
     RenameEditor rename;
     static constexpr int kTitleHeight = 17, kFoldedWidth = 22;
     std::int64_t id;
-    juce::TextButton title, configureButton{"Configure"};
+    juce::TextButton title, configureButton{"Configure"}, functionPresetButton{"Presets"};
     juce::TextButton parameterList{"Parameter List"};
     // Optional presenters for Configure's parameter list and its removal confirmation.
     std::function<void(juce::PopupMenu, std::function<void(int)>)> onParameterListMenu;
@@ -470,6 +470,11 @@ class DeviceChainStrip final : public juce::Component,
                        std::optional<std::int64_t> before)> moveFunction;
     std::function<bool(const DevicePanelData &, std::int64_t track,
                        std::optional<std::int64_t> before)> moveDevice;
+    // File selection is app-owned. An optional exact function means a function
+    // preset; null means the whole channel Mix Set. Merely opening it edits no DSP.
+    std::function<void(std::optional<DevicePanelData>, std::int64_t track, bool save, juce::Rectangle<int> anchor)> presetFile;
+    // Presentation label of the last preset saved or recalled for this exact function.
+    std::function<juce::String(const DevicePanelData &)> functionPresetName;
     // The app's clipboard: `copy` keeps a device's copy (and removes it, for Cut); `paste` puts the
     // kept copy on `track`, in front of `before` or at the chain's end; `duplicate` copies and
     // pastes at once, the clipboard untouched; `holdsCopy` says whether there is one to paste.

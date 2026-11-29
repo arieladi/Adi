@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/device_presets.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/mix_preset_file.hpp"
 #include "temp_directory.hpp"
 
 #include <nlohmann/json.hpp>
@@ -194,6 +195,60 @@ void defaultPreset() {
     check(preset::writeDefault(library, values) == defaultFile && preset::read(defaultFile).device == values.device,
           "SC-299 saving again repairs a misfiled default");
 }
+void scopedPresetsInUserLibrary() {
+    namespace mix = adi::mix;
+    const adi::test::TempDirectory temp("device_presets", "native");
+    const auto library = temp.path() / "User Library";
+    constexpr auto kind = mix::Function::Eq;
+    const auto key = preset::deviceKey({"internal", "org.adidaw.mix.eq", {}});
+    check(mix::presetDirectory({}, kind).empty() && mix::presetDirectory({}).empty() &&
+              refuses([&] { (void)mix::namedPresetFile({}, kind, "Curve"); }),
+          "An unset User Library never saves to the current working directory");
+    const auto eqFile = mix::namedPresetFile(library, kind, "Curve");
+    const auto setFile = mix::namedPresetFile(library, {}, "Vocal");
+    check(eqFile == library / "Presets" / key / "Curve.adifunction" &&
+              setFile == library / "Presets" / "Channel Mix Sets" / "Vocal.adimixset",
+          "Native presets share the device's Browser folder and Mix Sets have their own library folder");
+    const auto portable = mix::namedPresetFile(library, kind, "../outside");
+    check(portable.parent_path() == eqFile.parent_path() && portable.filename() != "outside.adifunction",
+          "User-entered preset names cannot select a parent folder");
+    const mix::FunctionPreset eq{kind, {{"0", 0.75}}, {{"state", {0, 128, 255}}}, false};
+    const mix::PresetDocument function{mix::PresetScope::Function, {{eq}}};
+    const mix::PresetDocument set{mix::PresetScope::MixSet, {}};
+    std::string error;
+    check(mix::writePreset(eqFile, function).ok && mix::writePreset(setFile, set).ok &&
+              mix::readPreset(eqFile, error) == function && mix::readPreset(setFile, error) == set,
+          "The scoped names write and read the existing v1 file format");
+    check(mix::isLibraryPresetFile(library, kind, eqFile) && mix::presetKindForLibraryFile(library, eqFile) == kind &&
+              mix::isLibraryPresetFile(library, {}, setFile) && !mix::isLibraryPresetFile(library, {}, eqFile) &&
+              !mix::isLibraryPresetFile(temp.path() / "New Library", kind, eqFile) &&
+              !mix::isLibraryPresetFile(library, mix::Function::Limiter, eqFile),
+          "Scoped lookups require the selected library, device or set folder, extension, and file");
+    std::ofstream(setFile.parent_path() / "wrong.adifunction") << "{}";
+    std::ofstream(eqFile.parent_path() / "wrong.adimixset") << "{}";
+    const auto upper = eqFile.parent_path() / "UPPER.ADIFUNCTION";
+    std::ofstream(upper) << "broken";
+    const auto entries = preset::list(library);
+    const auto listed = [&](const fs::path &file, const std::string &catalogueKey) {
+        return std::ranges::any_of(entries, [&](const auto &entry) {
+            return entry.path == file && entry.name == adi::media::pathUtf8(file.stem()) &&
+                   entry.deviceKey == catalogueKey;
+        });
+    };
+    check(entries.size() == 3 && listed(eqFile, key) && listed(setFile, mix::mixSetCatalogueKey) &&
+              listed(upper, key) && !mix::readPreset(upper, error),
+          "The Browser lists valid scoped filenames without opening payloads and skips wrong scope folders");
+    const auto linkPath = temp.path() / "Other Library";
+    fs::create_directory(linkPath);
+    std::error_code linkError;
+    fs::create_directory_symlink(library / "Presets", linkPath / "Presets", linkError);
+    if (!linkError) {
+        check(refuses([&] { (void)mix::namedPresetFile(linkPath, kind, "Escaped"); }) &&
+                  preset::list(linkPath).empty() &&
+                  !mix::isLibraryPresetFile(linkPath, kind, linkPath / "Presets" / key / eqFile.filename()),
+              "Managed scoped presets refuse linked library subdirectories for writing, browsing and loading");
+    }
+}
 } // namespace
 
 int main() {
@@ -201,6 +256,7 @@ int main() {
         portablePreset();
         externalPreset();
         defaultPreset();
+        scopedPresetsInUserLibrary();
     } catch (const std::exception &error) {
         check(false, error.what());
     }

@@ -392,6 +392,13 @@ public:
     }
     std::vector<std::string> stateRoles() const override {return {"state"};}
     std::vector<std::uint8_t> saveState(const std::string& role) const override {
+        return encodeState(role, true);
+    }
+    std::vector<std::uint8_t> savePresetState(const std::string& role) const override {
+        return encodeState(role, false);
+    }
+private:
+    std::vector<std::uint8_t> encodeState(const std::string& role, bool keepContinuation) const {
         if(role!="state")return {};
         if(!loaded())return unavailableState_;
         auto state=extra_;state["version"]=2;state["uid"]=identity_.uid;
@@ -401,9 +408,12 @@ public:
         // though those UI-only controls are not part of this basic page tier.
         for(std::size_t i=0;i<Count;++i)if(full_||availableIndex(i))
             state["params"][std::to_string(i)]=normalized(i,values_[i].load(std::memory_order_acquire));
-        state["continuation"]=Payload::binary(backend_->saveContinuation());
+        state["continuation"] = Payload::binary(keepContinuation ? backend_->saveContinuation()
+                                                                 : std::vector<std::uint8_t>{});
         return Payload::to_cbor(state);
     }
+public:
+    bool stateRecallReady() const noexcept override { return !backend_->configurationBusy(); }
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes) override {
         if(role!="state"||bytes.size()>1024*1024)return false;
         try {

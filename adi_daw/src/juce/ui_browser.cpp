@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_browser.hpp"
+#include "adi/mix_preset_file.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
@@ -14,6 +15,11 @@ constexpr int kSearchClearSlot = 21;
 constexpr int kFolderIndent = 12, kFolderDisclosureWidth = 20;
 enum Glyph { None, Favorite, Sounds, Drums, Instruments, AudioFx, MidiFx, Pd, PlugIns, Clips,
              Samples, Grooves, Templates, Packs, User, Project, AddFolder, All };
+// The ordinary device carrier can share the device identity with a native function.
+bool nativePresetInScope(const preset::Entry &entry, const std::string &key) {
+    const auto scope = key == mix::mixSetCatalogueKey ? mix::PresetScope::MixSet : mix::PresetScope::Function;
+    return entry.deviceKey == key && mix::presetScopeForFile(entry.path) == scope;
+}
 constexpr auto kLastLabel = "browser.lastLabel";
 constexpr auto kAllLabel = "label:All";
 constexpr auto kFirstLabel = "label:Instruments";
@@ -530,6 +536,7 @@ void BrowserPanel::revealSample(std::filesystem::path path) {
     cancelHotSwap();
     if (!alive || hotSwap_ || path.empty())
         return;
+    presetLocation_.reset();
     const auto priorLabel = labelKey(selected_);
     revealedSample_ = LibraryFile{media::pathUtf8(path.filename()), std::move(path), {}};
     addFolderFocused_ = false;
@@ -575,9 +582,50 @@ void BrowserPanel::setDevicePresets(std::vector<preset::Entry> entries) {
     }
     refill();
 }
+std::span<const preset::Entry> BrowserPanel::presetsFor(const std::string &key) const {
+    const auto found = devicePresets_.find(key);
+    if (found == devicePresets_.end()) return {};
+    return found->second;
+}
+juce::PopupMenu BrowserPanel::devicePresetMenu(const std::string &key, juce::String label,
+                                             const PresetLoader &loadScoped, std::function<void()> save,
+                                             std::function<void()> reveal) const {
+    juce::PopupMenu menu;
+    menu.addSectionHeader(label);
+    const auto entries = presetsFor(key);
+    bool found = false;
+    for (const auto &entry : entries) {
+        if (!nativePresetInScope(entry, key)) continue;
+        found = true;
+        menu.addItem(juce::String::fromUTF8(entry.name.c_str()), [loadScoped, path = entry.path] {
+            loadScoped(path);
+        });
+    }
+    if (!found) menu.addItem(1, "No saved presets", false);
+    menu.addSeparator();
+    menu.addItem("Save Preset...", std::move(save));
+    menu.addItem("Show in Browser", std::move(reveal));
+    return menu;
+}
+void BrowserPanel::revealDevicePresets(std::string key, juce::String label, PresetLoader loadScoped) {
+    const SafePointer<BrowserPanel> alive(this);
+    cancelHotSwap();
+    if (!alive || hotSwap_) return;
+    const int sounds = findLabel("label:Sounds");
+    if (sounds < 0) return;
+    search.setText({}, false);
+    syncSearchClearButton();
+    choose(sounds);
+    if (!alive) return;
+    presetLocation_ = PresetLocation{std::move(key), std::move(label), std::move(loadScoped)};
+    refill();
+    if (const int first = firstItem(); first >= 0) list.selectRow(first);
+    focusIfShowing(list);
+}
 void BrowserPanel::setHotSwap(std::optional<HotSwapFilter> filter) {
     if (!hotSwap_ && !filter)
         return;
+    if (filter) presetLocation_.reset();
     if (!hotSwap_) {
         idleSearch_ = search.getText();
         search.setText(swapSearch_, false);
@@ -844,6 +892,14 @@ void BrowserPanel::refillRows() {
     using Role = ::adi::detail::DeviceRole;
     const auto swapRole = swappingDevices ? ::adi::detail::deviceRole(hotSwap_->subtype) : Role::AudioEffect;
     const LibraryQuery query{search.getText().toStdString()};
+    if (sounds && presetLocation_) {
+        rows_.clear();
+        rows_.push_back({nullptr, nullptr, presetLocation_->label});
+        for (const auto &entry : presetsFor(presetLocation_->key))
+            if (nativePresetInScope(entry, presetLocation_->key) && query.matches(entry.name))
+                rows_.push_back({nullptr, nullptr, {}, nullptr, 1, &entry});
+        return;
+    }
     if (favoritesShown()) {
         refillFavorites(query);
         return;
@@ -899,7 +955,8 @@ void BrowserPanel::refillRows() {
             const auto found = devicePresets_.find(preset::deviceKey({std::string(format), std::string(uid), shellId}));
             if (found != devicePresets_.end())
                 for (const auto &entry : found->second)
-                    if (entireDevice || (all ? unusedPresets.contains(&entry) : query.matches(entry.name)))
+                    if ((!swappingDevices || !mix::presetScopeForFile(entry.path)) &&
+                        (entireDevice || (all ? unusedPresets.contains(&entry) : query.matches(entry.name))))
                         out.push_back(&entry);
         }
         return out;
@@ -1054,6 +1111,8 @@ juce::String BrowserPanel::getNameForRow(int row) {
             return juce::String::fromUTF8(item.folder->name.c_str()) + (item.folderOpen ? ", expanded" : ", collapsed");
         if (item.file != nullptr)
             return juce::String::fromUTF8(item.file->name.c_str());
+        if (item.savedPreset)
+            return juce::String::fromUTF8(item.savedPreset->name.c_str());
     }
     return juce::ListBoxModel::getNameForRow(row);
 }
@@ -1296,12 +1355,13 @@ bool BrowserPanel::load(int row) {
     if (entry.folder != nullptr)
         return toggleFolder(row);
     if (const auto *saved = entry.savedPreset) {
-        if (!loadDevicePreset) {
+        auto loader = presetLocation_ ? presetLocation_->load : loadDevicePreset;
+        if (!loader) {
             root_.say("Loading a device preset needs the application.");
             return false;
         }
         const auto path = saved->path;
-        return loadDevicePreset(path);
+        return loader(path);
     }
     auto track = root_.arrangement.geometry.selection.track;
     if (entry.file) {
@@ -1757,6 +1817,7 @@ void BrowserPanel::choose(int i) {
             else root_.say("Choose a sample folder in the application.");
             return;
         }
+        presetLocation_.reset();
         if (revealedSample_) {
             const auto key = labelKey(i);
             clearRevealedSample();

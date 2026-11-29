@@ -161,6 +161,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // Activates the row (double-click or Enter).
     bool load(int row);
     void setDevicePresets(std::vector<preset::Entry>);
+    std::span<const preset::Entry> presetsFor(const std::string &key) const;
+    using PresetLoader = std::function<bool(const std::filesystem::path &)>;
+    juce::PopupMenu devicePresetMenu(const std::string &key, juce::String label, const PresetLoader &,
+                                     std::function<void()> save, std::function<void()> reveal) const;
+    void revealDevicePresets(std::string key, juce::String label, PresetLoader);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {
         std::string subtype, targetName;
@@ -275,6 +280,12 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
 
     std::optional<HotSwapFilter> hotSwap_;
     juce::String idleSearch_, swapSearch_;
+    struct PresetLocation {
+        std::string key;
+        juce::String label;
+        PresetLoader load;
+    };
+    std::optional<PresetLocation> presetLocation_;
     std::map<std::string, std::vector<preset::Entry>> devicePresets_;
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     std::shared_ptr<const BrowserLibrarySnapshot> projectLibrary_;

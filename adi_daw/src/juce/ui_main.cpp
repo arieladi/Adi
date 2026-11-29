@@ -28,6 +28,7 @@
 #include "adi/ui/plugin_state_quit.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
+#include "adi/mix_preset_file.hpp"
 #include "adi/ui/project_document.hpp"
 #include "adi/ui/project_library.hpp"
 #include "adi/ui/recording_edits.hpp"
@@ -2141,6 +2142,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                        document_->views(),
                                                        document_->sessionState(), "main");
         root_ = root.get();
+        mixPresetNames_.clear();
         root->sendComputerMidi = [this](const engine::Event &event) {
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
@@ -2247,6 +2249,15 @@ class AdiApplication final : public juce::JUCEApplication,
         });
         root->mixViewPanel.analysis.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analyzerDock.meters.setMainMeterSource(mainMeterSource_);
+        root->devices.presetFile = [this](std::optional<DevicePanelData> function,
+                                         std::int64_t track, bool save, juce::Rectangle<int> anchor) {
+            chooseMixPreset(std::move(function), track, save, anchor);
+        };
+        root->devices.functionPresetName = [this](const DevicePanelData &target) {
+            const auto found = mixPresetNames_.find(target.id);
+            return found != mixPresetNames_.end() && target.runtime.sameInstance(found->second.runtime)
+                       ? found->second.name : juce::String{};
+        };
         root->devices.functionAvailability = device::mixFunctionAvailability;
         root->devices.addFunction = [this](mix::Function kind, std::int64_t track) {
             const bool ok = document_->addMixFunction(kind, track);
@@ -3029,6 +3040,165 @@ class AdiApplication final : public juce::JUCEApplication,
             }),
             true);
     }
+    struct MixPresetTarget {
+        juce::Component::SafePointer<AdiRootComponent> owner;
+        std::weak_ptr<const void> lifetime;
+        std::filesystem::path library;
+        std::optional<std::int64_t> head;
+        std::optional<DevicePanelData> function;
+        std::int64_t track;
+        std::optional<mix::Function> kind;
+    };
+    using MixTarget = std::shared_ptr<MixPresetTarget>;
+    MixTarget captureMixPreset(std::optional<DevicePanelData> function, std::int64_t track) {
+        if (!root_ || !document_ || track <= 0) return {};
+        const juce::Component::SafePointer<AdiRootComponent> owner(root_);
+        const auto lifetime = document_->session().lifetimeToken();
+        root_->devices.cancelFunctionInteractions();
+        if (!owner || owner.getComponent() != root_ || lifetime.expired()) return {};
+        root_->mixViewPanel.stack.cancelInteractions();
+        if (!owner || owner.getComponent() != root_ || lifetime.expired()) return {};
+        std::optional<mix::Function> kind;
+        if (function) {
+            const auto *info = mix::functionForReference(function->format, function->uid);
+            if (!info || function->track != track ||
+                !document_->deviceTargetCurrent(function->id, function->runtime, function->instance))
+                return {};
+            kind = info->kind;
+        }
+        const auto library = userLibraryPath();
+        if (library.empty()) {
+            root_->say("Choose a User Library in Settings before using presets.");
+            return {};
+        }
+        return std::make_shared<MixPresetTarget>(MixPresetTarget{
+            owner, lifetime, library, OpJournal(document_->store()).headSeq(), std::move(function), track, kind});
+    }
+    bool currentMixTarget(const MixTarget &target) {
+        if (!target->owner || target->owner.getComponent() != root_ || !document_ || target->lifetime.expired())
+            return false;
+        if (target->library != userLibraryPath() || OpJournal(document_->store()).headSeq() != target->head ||
+            (target->function && !document_->deviceTargetCurrent(target->function->id, target->function->runtime,
+                                                                 target->function->instance))) {
+            root_->say("The project, function or User Library changed. Open the preset list again.");
+            return false;
+        }
+        return true;
+    }
+    bool useMixPreset(const MixTarget &target, const std::filesystem::path &path, bool save, bool replace = false) {
+        if (!currentMixTarget(target)) return false;
+        if (!save && !mix::isLibraryPresetFile(target->library, target->kind, path)) {
+            root_->say("This preset is outside the selected library folder.");
+            return false;
+        }
+        const auto &function = target->function;
+        const bool ok = function
+            ? (save ? document_->saveFunctionPreset(*function, path, replace)
+                    : document_->loadFunctionPreset(*function, path))
+            : (save ? document_->saveMixSetPreset(target->track, path, replace)
+                    : document_->loadMixSetPreset(target->track, path));
+        if (!target->owner || target->lifetime.expired()) return ok;
+        if (!ok) {
+            root_->say(document_->error());
+            return false;
+        }
+        target->head = OpJournal(document_->store()).headSeq();
+        if (function) {
+            const auto name = juce::String::fromUTF8(media::pathUtf8(path.stem()).c_str());
+            mixPresetNames_[function->id] = {target->track, document_->session().deviceRuntimeToken(function->id), name};
+        } else if (!save) {
+            std::erase_if(mixPresetNames_, [&](const auto &entry) { return entry.second.track == target->track; });
+        }
+        if (save) refreshDevicePresets();
+        root_->say(document_->error().empty() ? (save ? "Preset saved." : "Preset loaded.") : document_->error());
+        return true;
+    }
+    void nameMixPreset(const MixTarget &target) {
+        if (!currentMixTarget(target)) return;
+        if (presetPrompt_) {
+            presetPrompt_->toFront(true);
+            return;
+        }
+        const auto title = target->function ? "Save Function Preset" : "Save Channel Mix Set";
+        auto *prompt = new juce::AlertWindow(title, "Name this User Library preset.", juce::MessageBoxIconType::NoIcon);
+        prompt->addTextEditor("name", {}, "Name");
+        prompt->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
+        prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        presetPrompt_ = prompt;
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, target, prompt](int answer) {
+            if (answer != 1 || !target->owner || !currentMixTarget(target)) return;
+            try {
+                const auto path = mix::namedPresetFile(target->library, target->kind,
+                                                       prompt->getTextEditorContents("name").trim().toStdString());
+                if (!std::filesystem::exists(path)) {
+                    useMixPreset(target, path, true);
+                    return;
+                }
+                const auto options = juce::MessageBoxOptions()
+                    .withIconType(juce::MessageBoxIconType::QuestionIcon).withTitle("Replace Preset?")
+                    .withMessage("Replace " + juce::String::fromUTF8(media::pathUtf8(path.filename()).c_str()) + "?")
+                    .withButton("Replace").withButton("Cancel");
+                juce::AlertWindow::showAsync(options, [this, target, path](int choice) {
+                    if (choice == 1 && target->owner) useMixPreset(target, path, true, true);
+                });
+            } catch (const std::exception &error) {
+                if (target->owner) target->owner->say(error.what());
+            }
+        }), true);
+    }
+    void chooseMixPreset(std::optional<DevicePanelData> function, std::int64_t track, bool save,
+                         juce::Rectangle<int> anchor) {
+        const auto target = captureMixPreset(std::move(function), track);
+        if (!target) return;
+        if (save) {
+            nameMixPreset(target);
+            return;
+        }
+        refreshDevicePresets();
+        if (!target->owner) return;
+        const auto &device = target->function;
+        const auto key = device ? preset::deviceKey({"internal", device->uid, {}}) : std::string(mix::mixSetCatalogueKey);
+        const auto label = device ? juce::String(device->name) + " presets" : juce::String("Channel Mix Sets");
+        auto load = [this, target](const std::filesystem::path &path) {
+            return target->owner && useMixPreset(target, path, false);
+        };
+        auto reveal = [this, target, key, label, load] {
+            if (!target->owner || !currentMixTarget(target)) return;
+            if (root_->state().mixView && !root_->state().mixViewDetached && !root_->setMixView(false, false)) return;
+            if (root_->state().panels.find(Panel::Browser)->collapsed && !root_->command(AppCommands::ToggleBrowser))
+                return;
+            if (target->owner) target->owner->browser.revealDevicePresets(key, label, load);
+        };
+        auto menu = root_->browser.devicePresetMenu(key, label, load, [this, target] {
+            if (target->owner) nameMixPreset(target);
+        }, std::move(reveal));
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(anchor)
+                               .withDeletionCheck(*target->owner.getComponent()));
+    }
+    bool loadMixPresetFromBrowser(const std::filesystem::path &path, mix::PresetScope scope, std::int64_t track) {
+        std::optional<DevicePanelData> expected;
+        if (scope == mix::PresetScope::Function) {
+            const auto kind = mix::presetKindForLibraryFile(userLibraryPath(), path);
+            if (!kind) {
+                root_->say("This function preset is outside the selected library folder.");
+                return false;
+            }
+            const auto feed = document_->parameterFeed().current();
+            if (feed) for (const auto &row : *feed) {
+                const auto *info = mix::functionForReference(row.format, row.uid);
+                if (row.track == track && info && info->kind == *kind) {
+                    expected = row;
+                    break;
+                }
+            }
+            if (!expected) {
+                root_->say("Select a channel that has this function before loading its preset.");
+                return false;
+            }
+        }
+        const auto target = captureMixPreset(std::move(expected), track);
+        return target && useMixPreset(target, path, false);
+    }
     void promptDevicePreset(const DevicePanelData &target) {
         if (!root_ || !document_)
             return;
@@ -3192,6 +3362,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return false;
         }
         try {
+            if (const auto scope = mix::presetScopeForFile(path))
+                return loadMixPresetFromBrowser(path, *scope, track);
             auto values = readBrowserPreset(path);
             const auto installed = installedPresetDevice(values.device, row->kind == "midi" || row->kind == "instrument");
             const auto id = document_->loadDevicePreset(std::move(values), track, root_->devices.insertPoint(), installed);
@@ -4684,6 +4856,12 @@ class AdiApplication final : public juce::JUCEApplication,
     };
     std::optional<SwapTarget> hotSwap_;
     juce::Component::SafePointer<juce::AlertWindow> snapshotPrompt_;
+    struct DisplayedMixPreset {
+        std::int64_t track;
+        engine::DeviceRuntimeToken runtime;
+        juce::String name;
+    };
+    std::map<std::int64_t, DisplayedMixPreset> mixPresetNames_;
     juce::Component::SafePointer<juce::AlertWindow> presetPrompt_;
     std::unique_ptr<SettingsWindow> settingsWindow_;
     // The Export page (EX-11) and its render: the worker, its stop, and the job counter the renderer

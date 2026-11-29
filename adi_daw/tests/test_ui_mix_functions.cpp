@@ -2273,6 +2273,74 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
     if(recovery.size()==1 && recovery[0].action)recovery[0].action();
     check(recovery.size()==1 && recovery[0].name=="None" && actions==3 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
 }
+void presetMenus(AppCommands& commands,const std::filesystem::path& directory) {
+    std::string error;
+    auto document=ProjectDocument::open(directory/"preset-menu.adi",true,{},error);
+    check(document!=nullptr,"preset component document opens without a host");if(!document)return;
+    AdiRootComponent root(document->view(),document->ops(),document->mailbox(),commands,
+                          document->views(),document->sessionState(),"preset-menu");root.setSize(960,620);
+    const auto native=makePanel(44,false,"EQ");
+    auto publication=std::make_shared<ParameterPublication>();publication->push_back(native);
+    auto& strip=root.devices;strip.setVisible(true);strip.publication=[&]{return publication;};
+    strip.targetCurrent=[&](std::int64_t id,const engine::DeviceRuntimeToken&,std::uint64_t stamp){
+        return publication->front().id==id && publication->front().instance==stamp;};
+    int actions=0;bool saved=false;std::int64_t target=0;std::optional<DevicePanelData> function;
+    strip.presetFile=[&](std::optional<DevicePanelData> f,std::int64_t track,bool save,juce::Rectangle<int>){
+        ++actions;function=std::move(f);target=track;saved=save;};
+    strip.functionPresetName=[](const DevicePanelData&){return juce::String("Vocal punch");};
+    strip.frame(2);
+    check(strip.panels.front()->functionPresetButton.isVisible() &&
+              strip.panels.front()->functionPresetButton.getButtonText()=="Vocal punch",
+          "the native device card displays the chosen preset");
+    const auto invoke=[](const juce::PopupMenu& menu,const char* name){
+        for(const auto& item:menuItems(menu))if(item.name==name && item.enabled && item.action) {
+            item.action();return true;
+        }
+        return false;
+    };
+    check(invoke(strip.panels.front()->commands(),"Save Function Preset...") && actions==1 &&
+          function && function->id==44 && target==2 && saved,"function preset menu retains exact presented target");
+    check(invoke(strip.panels.front()->commands(),"Load Function Preset...") && actions==2 && !saved,
+          "function load uses app-owned file action without opening a native chooser in tests");
+    bool current=true;
+    auto channel=strip.functionMenuFor(3,[&]{return current;});
+    check(invoke(channel,"Load Channel Mix Set...") && actions==3 && !function && target==3 && !saved,
+          "channel set targets the menu channel independently of Device View selection");
+    current=false;invoke(channel,"Save Channel Mix Set...");
+    check(actions==3,"stale channel preset action refuses");
+    auto stale=strip.panels.front()->commands();publication->front().instance++;
+    invoke(stale,"Load Function Preset...");check(actions==3,"stale runtime cannot receive a function preset action");
+
+    const auto key = preset::deviceKey({"internal", "org.adidaw.mix.limiter", {}});
+    const auto file = directory / "Vocal punch.adifunction";
+    const auto ordinary = directory / "Legacy.adipreset";
+    const std::vector<preset::Entry> entries{{key, "Vocal punch", file}, {key, "Legacy", ordinary},
+        {"another-device", "Other", directory / "Other.adifunction"}};
+    auto &browser = root.browser;
+    browser.setDevicePresets(entries);
+    std::filesystem::path chosen;
+    const auto load = [&](const std::filesystem::path &path) { chosen = path; return true; };
+    const auto floating = browser.devicePresetMenu(key, "Limiter presets", load, [] {}, [&] {
+        browser.revealDevicePresets(key, "Limiter presets", load);
+    });
+    check(!invoke(floating, "Legacy") && !invoke(floating, "Other") && invoke(floating, "Vocal punch") && chosen == file,
+          "floating list includes only this native function's files");
+    check(invoke(floating, "Show in Browser"), "floating list has a direct Browser action");
+    chosen.clear();
+    browser.setDevicePresets(entries);
+    const auto &rows = browser.rows();
+    check(rows.size() == 2 && rows[1].savedPreset && rows[1].savedPreset->path == file &&
+          browser.load(1) && chosen == file, "Browser loads the same scoped entry after the catalogue is republished");
+    bool direct = false;
+    browser.loadDevicePreset = [&](const std::filesystem::path &path) { direct = path == file; return direct; };
+    browser.choose(browser.selected());
+    const auto &unscoped = browser.rows();
+    const auto found = std::find_if(unscoped.begin(), unscoped.end(), [&](const auto &row) {
+        return row.savedPreset && row.savedPreset->path == file;
+    });
+    check(found != unscoped.end() && browser.load(static_cast<int>(found - unscoped.begin())) && direct,
+          "browsing Sounds independently uses the current selection's loader");
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2291,6 +2359,7 @@ int main() {
     focusOneBarScope(commands, temporary.path());
     cleanCompressor(commands, temporary.path());
     keyMenus(commands, temporary.path());
+    presetMenus(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

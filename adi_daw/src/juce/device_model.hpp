@@ -464,6 +464,12 @@ public:
 
     // --- opaque state (ADR-0038) -------------------------------------------
 
+    /// Owner commands check readiness before committing a compound state recall.
+    [[nodiscard]] virtual bool stateRecallReady() const noexcept { return true; }
+    /// Presets capture authored settings. A project may also need a continuation hint.
+    [[nodiscard]] virtual std::vector<std::uint8_t> savePresetState(const std::string& role) const {
+        return saveState(role);
+    }
     /// The stream roles this device produces: 'component', 'controller', ...
     /// Empty for a device with no opaque state.
     [[nodiscard]] virtual std::vector<std::string> stateRoles() const { return {}; }

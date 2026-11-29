@@ -1093,6 +1093,14 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
     addAndMakeVisible(title);
     addAndMakeVisible(enabled);
     addAndMakeVisible(configureButton);
+    addChildComponent(functionPresetButton);
+    functionPresetButton.getProperties().set("live.small", true);
+    functionPresetButton.setTitle("Function presets");
+    functionPresetButton.setTooltip("Browse this function's presets in the User Library.");
+    functionPresetButton.onClick = [this] {
+        if (data && validTarget() && strip.presetFile)
+            strip.presetFile(*data, data->track, false, functionPresetButton.getScreenBounds());
+    };
     addChildComponent(wrench);
     wrench.setTitle("Plug-In Window");
     wrench.setTooltip("Opens or closes the plug-in's own window; Ctrl/Cmd keeps the other plug-in windows open.");
@@ -1612,6 +1620,12 @@ void DevicePanelView::present(const DevicePanelData &d) {
     if (title.getButtonText() != caption) {
         title.setButtonText(caption);
     }
+    if (nativeFunction() && strip.presetFile) {
+        const auto presetName = strip.functionPresetName ? strip.functionPresetName(d) : juce::String{};
+        const auto label = presetName.isEmpty() ? juce::String("Presets") : presetName;
+        if (functionPresetButton.getButtonText() != label)
+            functionPresetButton.setButtonText(label);
+    }
     enabled.setEnabled(!loadFailed);
     enabled.setToggleState(d.enabledNow() && !loadFailed, juce::dontSendNotification);
     wrench.setEnabled(!loadFailed);
@@ -1762,20 +1776,32 @@ void DevicePanelView::layoutTitle(bool isFolded) {
     configureButton.setVisible(!mixCard_ && !isFolded && allowsConfigure());
     wrench.setVisible(!isFolded && data != nullptr && data->plugin);
     hotSwapButton.setVisible(!isFolded && canHotSwap());
+    functionPresetButton.setVisible(!isFolded && nativeFunction() && strip.presetFile);
     // Live's order (manual 23.3's figure): the activator, the fold switch, the wrench, the name.
     const int nameLeft = wrench.isVisible() ? 50 : 32;
     wrench.setBounds(32, 1, 16, 15);
     const int titleRight = getWidth() - (configureButton.isVisible() ? 58 : 4);
     const int swapWidth = hotSwapButton.isVisible() ? 17 : 0;
     hotSwapButton.setBounds(titleRight - swapWidth, 1, swapWidth, 15);
-    title.setBounds(nameLeft, 1, std::max(0, titleRight - swapWidth - nameLeft - markSpace), 15);
+    const int available = std::max(0, titleRight - swapWidth - nameLeft - markSpace);
+    const int presetWidth = functionPresetButton.isVisible() ? available / 2 : 0;
+    title.setBounds(nameLeft, 1, available - presetWidth, 15);
+    if (functionPresetButton.isVisible() && !mixCard_)
+        functionPresetButton.setBounds(titleRight - swapWidth - presetWidth, 1, presetWidth, 15);
     configureButton.setBounds(getWidth() - 56, 2, 52, 13);
     if (mixCard_ && !isFolded) {
         const auto rail = look::fieldHeight;
         enabled.setBounds(0, 0, rail, rail);
-        title.setBounds(0, 0, std::max(0, getHeight() - rail - markSpace), rail);
-        title.setTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi)
-                               .translated(0.f, static_cast<float>(getHeight())));
+        const auto transform = juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi)
+                                   .translated(0.f, static_cast<float>(getHeight()));
+        const int railLength = std::max(0, getHeight() - rail - markSpace);
+        const int presetLength = functionPresetButton.isVisible() ? railLength / 2 : 0;
+        title.setBounds(presetLength, 0, railLength - presetLength, rail);
+        title.setTransform(transform);
+        if (functionPresetButton.isVisible()) {
+            functionPresetButton.setBounds(0, 0, presetLength, rail);
+            functionPresetButton.setTransform(transform);
+        }
     }
 }
 void DevicePanelView::resized() {
@@ -2407,6 +2433,18 @@ juce::PopupMenu DevicePanelView::commands() {
                 safe->configure();
         });
     }
+    if (nativeFunction() && data && strip.presetFile) {
+        m.addSeparator();
+        const auto expected = *data;
+        const auto preset = [safe, epoch, expected](bool save) {
+            if (!safe || safe->menuEpoch_ != epoch) return;
+            safe->endInteraction(Interaction::Menu);
+            if (safe && safe->validTarget() && safe->strip.validExpected(expected) && safe && safe->strip.presetFile)
+                safe->strip.presetFile(expected, expected.track, save, safe->getScreenBounds());
+        };
+        m.addItem("Save Function Preset...", [preset] { preset(true); });
+        m.addItem("Load Function Preset...", [preset] { preset(false); });
+    }
     return m;
 }
 void DevicePanelView::contextMenu(juce::Point<int> where) {
@@ -2936,6 +2974,17 @@ juce::PopupMenu DeviceChainStrip::functionMenuFor(std::int64_t track,
             };
         }
         menu.addItem(std::move(item));
+    }
+    if (presetFile && track > 0) {
+        menu.addSeparator();
+        const auto preset = [safe, track, ownerCurrent](bool save) {
+            if (safe && ownerCurrent && ownerCurrent() && safe && safe->presetFile) {
+                const auto at = juce::Desktop::getMousePosition();
+                safe->presetFile({}, track, save, {at.x, at.y, 1, 1});
+            }
+        };
+        menu.addItem("Save Channel Mix Set...", [preset] { preset(true); });
+        menu.addItem("Load Channel Mix Set...", [preset] { preset(false); });
     }
     return menu;
 }

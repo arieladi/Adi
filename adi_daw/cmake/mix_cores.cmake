@@ -19,6 +19,8 @@ add_subdirectory(src/adi/mix/deesser)
 target_sources(adi_core PRIVATE src/adi/mix/eq/Backend.cpp)
 target_link_libraries(adi_core PRIVATE adi_mix_eq adi_mix_eq_chain_backend)
 target_sources(adi_core PRIVATE src/adi/mix_functions.cpp src/adi/mix_function_edit.cpp
+    src/adi/mix_presets.cpp src/adi/mix_preset_file.cpp src/adi/mix_preset_runtime.cpp
+    src/adi/ui/mix_presets_document.cpp
     src/juce/mix_function_host.cpp src/juce/mix_eq_host.cpp src/juce/mix_compressor_host.cpp)
 # The EQ's normalized-to-physical law must land defaults on their exact values
 # (Gain Scale 100 %, which the neutral-EQ sleep proof compares): low+(high-low)*n
@@ -33,7 +35,7 @@ if(NOT MSVC)
         src/juce/mix_compressor_host.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 target_link_libraries(adi_core PRIVATE adi_mix_compressor)
-foreach(_adi_mix_suite functions limiter document render_intent pdc_pin eq eq_host eq_pipeline parameter_feed compressor_host eq_native_serial)
+foreach(_adi_mix_suite functions presets preset_document limiter document render_intent pdc_pin eq eq_host eq_pipeline parameter_feed compressor_host eq_native_serial)
     add_executable(adi_mix_${_adi_mix_suite}_tests tests/test_mix_${_adi_mix_suite}.cpp)
     target_link_libraries(adi_mix_${_adi_mix_suite}_tests PRIVATE adi_core adi_warnings)
     add_test(NAME adi_mix_${_adi_mix_suite}_tests COMMAND adi_mix_${_adi_mix_suite}_tests)

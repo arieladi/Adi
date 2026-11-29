@@ -4,6 +4,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/mix_preset_file.hpp"
 #include "adi/render/queue.hpp"
 
 #include <nlohmann/json.hpp>
@@ -270,12 +271,22 @@ std::vector<Entry> list(const fs::path &library) {
     const auto presets = library / "Presets";
     if (!fs::is_directory(fs::symlink_status(presets)))
         return entries;
+    const auto setDirectory = mix::presetDirectory(library);
+    std::set<fs::path> functionDirectories;
+    for (const auto &info : mix::functionCatalog())
+        functionDirectories.insert(mix::presetDirectory(library, info.kind));
     for (const auto &directory : fs::directory_iterator(presets)) {
         const auto key = media::pathUtf8(directory.path().filename());
-        if (!hashText(key) || !fs::is_directory(directory.symlink_status()))
+        const bool forSets = directory.path() == setDirectory;
+        if ((!forSets && !hashText(key)) || !fs::is_directory(directory.symlink_status()))
             continue;
+        const bool forFunctions = functionDirectories.contains(directory.path());
         for (const auto &file : fs::directory_iterator(directory.path())) {
-            if (hasExtension(file.path()) && fs::is_regular_file(file.symlink_status()))
+            const auto scoped = mix::presetScopeForFile(file.path());
+            const bool listed = scoped == mix::PresetScope::Function ? forFunctions
+                              : scoped == mix::PresetScope::MixSet   ? forSets
+                              : !forSets && hasExtension(file.path());
+            if (listed && fs::is_regular_file(file.symlink_status()))
                 entries.push_back({key, media::pathUtf8(file.path().stem()), file.path()});
         }
     }
