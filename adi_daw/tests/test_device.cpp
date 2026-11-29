@@ -842,6 +842,35 @@ void testStoppedRateDistinctGrants(Store& store) {
     }
 }
 
+void testStoppedRateCursorPrecision(Store& store) {
+    section("stopped Arrangement hardware grants round distant cursors exactly");
+    struct Transition {
+        double oldRate, newRate;
+        std::int64_t oldSample, newSample;
+    };
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    constexpr std::array transitions{
+        Transition{44100, 48000, 35184372087925, 38295915197741},
+        Transition{96000, 44100, 35184372087840, 16162820927852},
+        Transition{48000, 44100, last - 71, 8473973058860325207},
+        Transition{48000, 96000, last / 2, last - 1},
+        Transition{48000, 96000, last / 2 + 1, last},
+        Transition{96000, 48000, last, last / 2 + 1},
+    };
+    for (const auto& change : transitions) {
+        ArrangementRateFixture test(store, change.oldRate);
+        auto& transport = test.session.transport();
+        transport.locate(change.oldSample);
+        const auto revision = transport.revision();
+        const auto locate = transport.lastLocateRevision();
+        check(test.core.changeBlockSize(change.newRate, 512, 64).opened &&
+              test.session.deviceFormatReady(change.newRate, 64) && !transport.playing() &&
+              transport.position() == change.newSample && transport.revision() == revision + 1 &&
+              transport.lastLocateRevision() == locate,
+              "format acceptance projects the exact saturated frame without creating a new locate");
+    }
+}
+
 void testStoppedRateColdAdmission(Store& store) {
     section("cold changed-rate Arrangement waits before the first audible WAV block");
     ArrangementRateFixture test(store);
@@ -1039,6 +1068,7 @@ void testStoppedArrangementRate() {
     testArrangementRatePath(*third, ArrangementRatePath::SavedLoop);
     testStoppedRateDirections(*first);
     testStoppedRateDistinctGrants(*first);
+    testStoppedRateCursorPrecision(*first);
     testStoppedRateColdAdmission(*first);
     testStoppedArrangementRatePdc();
     testMixedProjectRateFence();
