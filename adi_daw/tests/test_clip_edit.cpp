@@ -65,7 +65,7 @@ void authoredClipVolumeEnvelope() {
     db.exec("INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
             "VALUES(70,'clip-volume-source','source.wav',48000,1,49000);"
             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000);"
-            "INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Unrelated');"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Unrelated'),(90,'master','Main');"
             "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(10,22,'audio',0,5765760);"
             "INSERT INTO extensions(id,ns,key) VALUES(40,'example.unrelated','data')");
     const auto markerCount = [&] {
