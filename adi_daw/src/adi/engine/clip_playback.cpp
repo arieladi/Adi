@@ -1253,9 +1253,17 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             }
                         }
                     }
+                    double localLoopFramesPerTick = 0;
+                    if (row.loopEnabled && !a->reverse && spec.mode == audio::WarpMode::RePitch &&
+                        row.timeBase == 0 && sourceOrigin == origin && loopStart == 0 &&
+                        warpClock.constantFramesPerTick() == 0 &&
+                        warpClock.fixedBpmForInterval(origin,endTicks) > 0 &&
+                        warpClock.exactSampleAtTick(origin) && warpClock.exactSampleAtTick(endTicks))
+                        localLoopFramesPerTick = warpClock.framesPerTickAt(warpSourceOrigin);
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
-                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,exactArrangementEnd);
+                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,
+                        exactArrangementEnd,localLoopFramesPerTick);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
