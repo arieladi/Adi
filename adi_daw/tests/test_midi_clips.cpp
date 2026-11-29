@@ -2238,6 +2238,107 @@ void sessionControllerRamps() {
     }
 }
 
+void sessionControllerIntegralStep() {
+    constexpr std::int64_t quarter = textproj::kPPQ, rate = 44100;
+    constexpr std::int64_t step = quarter/8, scale = rate*60;
+    struct Case { std::int64_t firstBpm, stepBpm, stepSample, tie, tiedSample, cadence; bool ramp; };
+    constexpr Case stepped{125,66,2646,1513512,8159,8128,false};
+    constexpr Case mixed{75,117,4410,3687684,16048,15936,true};
+    static_assert(step*scale == stepped.stepSample*quarter*stepped.firstBpm);
+    static_assert(step*scale == mixed.stepSample*quarter*mixed.firstBpm);
+    static_assert(2*(stepped.tie-step)*scale == (2*(stepped.tiedSample-stepped.stepSample)-1)*quarter*stepped.stepBpm);
+    static_assert(2*(mixed.tie-step)*scale == (2*(mixed.tiedSample-mixed.stepSample)-1)*quarter*mixed.stepBpm);
+    for (const auto test : {stepped,mixed,Case{75,117,4410,3687684,16048,15936,false}}) {
+        const auto [firstBpm,stepBpm,stepSample,tie,tiedSample,cadence,ramp] = test;
+        const auto divisor = quarter*stepBpm;
+        Fixture f(rate,257);
+        f.clip(1,tie,quarter/32,3*quarter);
+        {
+            auto& db = f.store->db();
+            db.exec("DELETE FROM tempo_map");
+            const auto tempo = [&](std::int64_t tick, std::int64_t bpm, int curve) {
+                SQLite::Statement row(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(?,?,?)");
+                row.bind(1,tick); row.bind(2,bpm); row.bind(3,curve); row.exec();
+            };
+            tempo(0,firstBpm,0);
+            tempo(step,stepBpm,0);
+            if (ramp) {
+                tempo(quarter,stepBpm,1);
+                tempo(2*quarter,180,0);
+            }
+        }
+        constexpr auto linear = static_cast<std::uint8_t>(CurveShape::Linear);
+        const auto write = [&](int cc, std::span<const controllers::Point> points, int clip = 1) {
+            const auto prepared = controllers::prepareWrite(*f.store,clip,3,cc,points);
+            if (!prepared.ok || !controllers::commitPrepared(*f.store,prepared).ok)
+                throw std::runtime_error("save the mixed-step controller lane");
+        };
+        for (int offset : {-1,0,1}) {
+            const std::array points{controllers::Point{0,step,.25,0,linear},
+                                    controllers::Point{0,tie+offset,.75}};
+            write(31+offset,points);
+        }
+        const auto rampMiddle = 3*quarter/2;
+        const std::array later{controllers::Point{0,step,.125},controllers::Point{0,rampMiddle,.875}};
+        write(33,later);
+        const auto absoluteStartNs = static_cast<std::int64_t>(std::llround((static_cast<double>(tiedSample)-.4)*1e9/rate));
+        {
+            SQLite::Statement clip(f.store->db(),"INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                                  "VALUES(2,1,'midi',1,?,50000000)");
+            clip.bind(1,absoluteStartNs);
+            clip.exec();
+        }
+        constexpr auto absoluteKnot = quarter/32;
+        const std::array absolute{controllers::Point{0,0,.125,0,linear},
+                                  controllers::Point{0,absoluteKnot,.875}};
+        write(34,absolute,2);
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(f.dir.path()/"session.adi",error);
+        if (!f.store) throw std::runtime_error(toString(error));
+        f.load();
+        const double elapsedBeforeRamp = static_cast<double>((quarter-step)*scale)/static_cast<double>(divisor);
+        const auto elapsedDuringRamp = ramp ? static_cast<double>(scale)/static_cast<double>(180-stepBpm) *
+            std::log1p(static_cast<double>(180-stepBpm)/static_cast<double>(2*stepBpm)) :
+            static_cast<double>((rampMiddle-quarter)*scale)/static_cast<double>(divisor);
+        const auto expectedLater = std::llround(static_cast<double>(stepSample)+elapsedBeforeRamp+elapsedDuringRamp);
+        while (f.clock <= expectedLater) f.render();
+        const auto heard = std::span(f.instrument->heard).first(f.instrument->count);
+        const auto find = [&](std::uint32_t cc, double value) {
+            return std::ranges::find_if(heard,[&](const Heard& item) {
+                return item.e.type == EventType::Controller && item.e.channel == 3 &&
+                       item.e.paramId == cc && item.e.value == value;
+            });
+        };
+        const auto clock = [&](auto item) {return item == heard.end() ? -1LL : static_cast<long long>(item->clock);};
+        const auto left = find(30,.75), center = find(31,.75), right = find(32,.75);
+        const auto note = std::ranges::find_if(heard,[](const Heard& item) {return item.e.type == EventType::NoteOn;});
+        std::printf("mixed-step CC %lld to %lld %s: adjacent %lld/%lld/%lld, note %lld, later CC %lld expected %lld\n",
+                    static_cast<long long>(firstBpm),static_cast<long long>(stepBpm),
+                    ramp ? "with later ramp" : "steps",clock(left),clock(center),clock(right),clock(note),
+                    clock(find(33,.875)),static_cast<long long>(expectedLater));
+        check(f.session.problems().empty() && clock(left)==tiedSample-1 && clock(center)==tiedSample &&
+              clock(right)==tiedSample,"persisted CCs occupy the three independently rounded mixed-step samples");
+        check(clock(center)==clock(note) && center < note,
+              "the mixed-step CC reaches the hosted instrument on the same sample before its note");
+        const auto checkValue = [&](std::uint32_t cc, std::int64_t frame, double value) {
+            return std::ranges::any_of(heard,[&](const Heard& item) {
+                return item.clock == frame && item.e.type == EventType::Controller && item.e.channel == 3 &&
+                       item.e.paramId == cc && std::abs(item.e.value-value)<1e-10;
+            });
+        };
+        const auto value = .25+.5*static_cast<double>(cadence-stepSample)/(static_cast<double>(tiedSample-stepSample)-.5);
+        check(checkValue(31,cadence,value),"scheduled CC interpolation retains its continuous held timing between exact knots");
+        const auto absoluteCadence = (tiedSample+63)/64*64;
+        const auto absoluteStart = static_cast<double>(absoluteStartNs)*1e-9*rate;
+        const auto absoluteDuration = static_cast<double>(absoluteKnot*scale)/static_cast<double>(divisor);
+        const auto absoluteValue = .125+.75*(static_cast<double>(absoluteCadence)-absoluteStart)/absoluteDuration;
+        check(checkValue(34,absoluteCadence,absoluteValue),"the linear-time controller retains its fractional origin after a tempo step");
+        check(clock(find(33,.875)) == expectedLater,
+              "the later controller knot keeps its independent step or active-ramp timing");
+    }
+}
+
 void sessionControllerHeldPrefix() {
     constexpr auto quarter = textproj::kPPQ;
     constexpr auto tie = std::int64_t{37180};
@@ -2882,6 +2983,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "controller-ramps") sessionControllerRamps(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-held-prefix") sessionControllerHeldPrefix(); }
+    catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all") sessionControllerIntegralStep(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-step-lead-in") sessionControllerStepLeadIn(); }
     catch (const std::exception& e) { check(false, e.what()); }
