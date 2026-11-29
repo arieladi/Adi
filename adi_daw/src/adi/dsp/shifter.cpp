@@ -23,6 +23,7 @@
 // modulation (2018-2023, GPL-3-or-later); scalar Hilbert header retains its
 // upstream notices. Pitch, modulation and Live-style controls are ADI code.
 #include "adi/dsp/shifter.hpp"
+#include "adi/dsp/two_head_reader.hpp"
 #include "adi/dsp/shifter_hilbert.hpp"
 #include <algorithm>
 #include <array>
@@ -60,20 +61,9 @@ struct Pitch {
     /// The two sin^2-weighted taps at `ph`. At ph 0 or 0.5 it is one clean
     /// copy, half the Window late.
     double taps(double ph,double window) const noexcept {
-        const auto size=line.size();
-        double out=0;
-        for(const double offset:{0.0,0.5}){
-            const double at=wrap(ph+offset);
-            const double gain=std::sin(pi*at);
-            double position=static_cast<double>(write)-at*window;
-            if(position<0)position+=static_cast<double>(size);
-            const double whole=std::floor(position);
-            const double fraction=position-whole;
-            const auto first=static_cast<std::size_t>(whole)%size;
-            const auto second=(first+1)%size;
-            out+=gain*gain*(line[first]*(1-fraction)+line[second]*fraction);
-        }
-        return out;
+        return pitch_heads::read(pitch_heads::SineSquared{ph, window}, [this](double age) {
+            return pitch_heads::linearRead(line.data(), line.size(), write, age);
+        });
     }
     /// `restStep` is 1 / (kRestSeconds * rate).
     float sample(float in,double ratio,double window,double restStep) noexcept {
@@ -93,7 +83,7 @@ struct Pitch {
             out=taps(phase,window);
         }
         write=(write+1)%line.size();
-        phase=wrap(phase+(1-ratio)/window);
+        phase=pitch_heads::SineSquared::advance(phase,ratio,window);
         return static_cast<float>(out);
     }
 };
