@@ -184,20 +184,22 @@ void rePitchClipAssignment() {
     clip.audio->warpMode = "re-pitch";
     const std::array markers{WarpMarker{0, 0}, WarpMarker{24000, 2 * quarter}};
     clip.audio->warpMarkers = audio::writeWarpMap(markers, 24000).bytes;
-    SQLite::Statement clipRow(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks) "
-                                  "VALUES(7,2,'audio',?,?,?)");
-    clipRow.bind(1, clip.posTicks);
-    clipRow.bind(2, clip.lengthTicks);
-    clipRow.bind(3, clip.contentOffsetTicks);
-    clipRow.exec();
-    SQLite::Statement audioRow(db, "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
-                                   "warp_enabled,warp_mode,warp_markers) VALUES(7,?,6000,24000,1,'re-pitch',?)");
-    audioRow.bind(1, initial.mediaId);
-    audioRow.bind(2, clip.audio->warpMarkers->data(), static_cast<int>(clip.audio->warpMarkers->size()));
-    audioRow.exec();
-    SQLite::Statement endMarker(db, "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
-    endMarker.bind(1, 3 * quarter / 2);
-    endMarker.exec();
+    {
+        SQLite::Statement clipRow(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks) "
+                                      "VALUES(7,2,'audio',?,?,?)");
+        clipRow.bind(1, clip.posTicks);
+        clipRow.bind(2, clip.lengthTicks);
+        clipRow.bind(3, clip.contentOffsetTicks);
+        clipRow.exec();
+        SQLite::Statement audioRow(db, "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
+                                       "warp_enabled,warp_mode,warp_markers) VALUES(7,?,6000,24000,1,'re-pitch',?)");
+        audioRow.bind(1, initial.mediaId);
+        audioRow.bind(2, clip.audio->warpMarkers->data(), static_cast<int>(clip.audio->warpMarkers->size()));
+        audioRow.exec();
+        SQLite::Statement endMarker(db, "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+        endMarker.bind(1, 3 * quarter / 2);
+        endMarker.exec();
+    }
 
     auto instrument = load("org.adidaw.builtin.oneshot");
     const auto prepared = prepareOneShotClip(*store, device, *instrument, clip, nullptr, 48000, 8);
@@ -209,7 +211,7 @@ void rePitchClipAssignment() {
               storedParam(*store, device, "2") == .25 && storedParam(*store, device, "3") == .5,
           "a two-beat source window maps to the whole-file four-beat fit and explicit End");
 
-    const auto renderAt = [&](double bpm, int key, double laterTempo = 0., bool beatSlice = false) {
+    const auto renderAt = [&](double bpm, int key, double laterTempo = 0., bool beatSlice = false, bool disableWarp = false) {
         auto player = load("org.adidaw.builtin.oneshot");
         player->prepare(48000, 64);
         SQLite::Statement state(store->db(), "SELECT stream_role,state_hash FROM plugin_state WHERE device_id=? ORDER BY stream_role");
@@ -244,6 +246,7 @@ void rePitchClipAssignment() {
         std::vector<float> rendered(24064);
         for (std::size_t at = 0; at < rendered.size(); at += left.size()) {
             if (at == 6400 && laterTempo > 0.) transport.bpm = laterTempo;
+            if (at == 6400 && disableWarp) player->setParam("81", ParamValue::fromNormalized(0.));
             countAllocations = true;
             player->process(io);
             countAllocations = false;
@@ -316,13 +319,17 @@ void rePitchClipAssignment() {
     check(switched[6399] == shaped[6399] && switched[6400] == shaped[6400] &&
               atFrame(switched[6500], 12975.) && switched[15199] > 0.f && switched[15200] == 0.f,
           "changing song tempo during the note keeps the current source position and changes its ensuing rate");
+    const auto switchedOff = renderAt(120., 60, 0., false, true);
+    check(switchedOff[6399] == shaped[6399] && atFrame(switchedOff[6400], 12900.) &&
+              atFrame(switchedOff[6500], 13000.),
+          "turning Warp off keeps an already sounding note at its current physical source frame");
     const auto beatSlice = renderAt(120., 37, 0., true);
     check(atFrame(beatSlice[400], 15250.) && beatSlice[12000] == 0.f,
           "Beat Slice starts at the interior marker's mapped half-quarter rather than a source-frame division");
     StoreError reopenedError{};
-    auto reopened = Store::open(directory.path() / "song.adi", reopenedError);
-    if (!reopened) throw std::runtime_error(toString(reopenedError));
-    store.swap(reopened);
+    store.reset();
+    store = Store::open(directory.path() / "song.adi", reopenedError);
+    if (!store) throw std::runtime_error(toString(reopenedError));
     check(renderAt(120., 60) == shaped && callbackAllocations == 0,
           "reopening restores the non-affine voice exactly and playback allocates nothing");
     looped.audio->warpMarkers = nonAffine.audio->warpMarkers;

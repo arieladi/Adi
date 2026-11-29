@@ -1824,6 +1824,53 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     recall->tick(3);
     check(markerUndo && recalledMarkers().frames == std::vector<std::size_t>{128},
           "SC-482: one Undo restores the previously authored preset marker role");
+    const std::array warpPoints{WarpMarker{}, WarpMarker{256, textproj::kPPQ / 2},
+                               WarpMarker{1024, textproj::kPPQ}};
+    const auto authoredWarp = audio::writeWarpMap(warpPoints, 1024);
+    device::OneShotWarp warpState{markerSourceHash, 0, 1024, {}};
+    for (const auto byte : authoredWarp.bytes) warpState.encoded.push_back(static_cast<std::uint8_t>(byte));
+    const auto warpPayload = device::writeOneShotWarp(warpState);
+    auto warped = values;
+    warped.name = "Warped Portable OneShot";
+    warped.state[device::kOneShotWarpRole] = encodePresetRole(warpPayload);
+    warped.parameters["81"] = 1.;
+    warped.parameters["82"] = 1. / 256.;
+    warped.parameters["83"] = .5;
+    const auto namedPath = preset::write(library, warped);
+    const auto namedWarp = preset::read(namedPath);
+    const auto warpBytes = Payload::to_cbor(warpPayload);
+    check(namedWarp.state.at(device::kOneShotWarpRole) == warped.state.at(device::kOneShotWarpRole) &&
+              recall->hotSwapPreset(expected, namedWarp) == device &&
+              originalRuntime->saveState(device::kOneShotWarpRole) == warpBytes,
+          "SC-482: a named OneShot preset recalls the original independent Warp bytes");
+    const auto warpedAudio = renderNote(*recall);
+    check(warpedAudio != expectedAudio, "SC-482: the recalled interior markers change the rendered note");
+    auto preWarp = values;
+    preWarp.state.erase(device::kOneShotWarpRole);
+    check(recall->hotSwapPreset(expected, preWarp) == device &&
+              device::readOneShotWarp(Payload::from_cbor(originalRuntime->saveState(device::kOneShotWarpRole))).encoded.empty() &&
+              renderNote(*recall) == expectedAudio,
+          "SC-482: recalling a prior same-source preset clears its previous independent Warp state");
+    const bool warpUndo = recall->ops().undo().ok && recall->synchronise();
+    recall->tick(4);
+    check(warpUndo && originalRuntime->saveState(device::kOneShotWarpRole) == warpBytes &&
+              renderNote(*recall) == warpedAudio,
+          "SC-482: Undo restores the Warp preset's map bytes and sound");
+
+    auto defaultWarp = ui::ProjectDocument::open(dir / "warp-default.adi", true, device::withBuiltinDevices(), error);
+    if (!defaultWarp || !prepareTrack(*defaultWarp)) {
+        check(false, "SC-482: create a fresh project for the default Warp preset");
+    } else {
+        (void)preset::writeDefault(library, warped);
+        defaultWarp->devicePresetLibrary = [library] { return library; };
+        const bool inserted = defaultWarp->insertBuiltin(oneShot, track, {});
+        const auto defaultId = defaultWarp->store().db().execAndGet("SELECT MAX(id) FROM devices").getInt64();
+        const auto *defaultRuntime = defaultWarp->session().instanceFor(defaultId);
+        check(inserted && defaultRuntime && defaultRuntime->saveState(device::kOneShotWarpRole) == warpBytes &&
+                  renderNote(*defaultWarp) == warpedAudio,
+              "SC-482: a new instrument from the default restores identical Warp bytes and sound");
+        defaultWarp->release();
+    }
     recall->release();
 }
 
