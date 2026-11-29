@@ -980,6 +980,10 @@ void ArrangementCanvas::announce(const juce::String &words) {
 }
 ArrangementView::ArrangementView(AdiRootComponent &r)
     : root(r), overview(*this), ruler(*this), scrub(*this), headers(*this), canvas(*this) {
+    setComponentID("arrangement");
+    canvas.setComponentID("arrangement.canvas");
+    headers.setComponentID("arrangement.headers");
+    ruler.setComponentID("arrangement.ruler");
     for (auto *c : std::array<juce::Component *, 6>{&overview, &ruler, &scrub, &headers, &canvas, &playhead})
         addAndMakeVisible(c);
     waveformZoom_.setComponentID("waveformVerticalZoom");

@@ -431,6 +431,12 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
         {&arrangementPage, "Arrangement", "Return to the Arrangement workspace (F4)."},
         {&mix, "Mix View", "Open the channel chains and analysers (F4)."}};
+    setComponentID("transport");
+    play.setComponentID("transport.play");
+    stop.setComponentID("transport.stop");
+    record.setComponentID("transport.record");
+    keyboard.setComponentID("transport.computer-keyboard");
+    loop.setComponentID("transport.loop");
     for (const auto &info : infos) {
         info.item->setTitle(info.title);
         info.item->setTooltip(juce::String(info.title) + ". " + info.tip);

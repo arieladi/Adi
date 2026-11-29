@@ -1722,6 +1722,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
       commands_(commands), persistence_(persistence), session_(session),
       window_(std::move(window)),
       state_(persistence.load(window_, defaults)), infoShown_(commands.infoView()) {
+    setComponentID("workspace");
     // Live's look for everything this window holds (ui_look.hpp).
     setLookAndFeel(&look::liveLook());
     browser.syncPreviewToggle();
