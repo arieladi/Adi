@@ -36,6 +36,7 @@
 #include "adi/take_lane_ops.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -436,9 +437,13 @@ void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
     // each edit and each history move. Reported once; the walk goes on.
     const bool cleanAtStart = checkProject(*song.store).clean();
     check(cleanAtStart, name + ": the walk's song passes the project check before the walk");
+    double checkSeconds = 0;
+    const auto walkStarted = std::chrono::steady_clock::now();
     const auto stillClean = [&](const std::string& what) {
         if (!cleanAtStart || unclean) return;
+        const auto checkStarted = std::chrono::steady_clock::now();
         const auto report = checkProject(*song.store);
+        checkSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - checkStarted).count();
         if (report.clean()) return;
         unclean = true;
         check(false, name + " step " + std::to_string(step) + ": the song passes the project check after " + what);
@@ -522,7 +527,7 @@ void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
             const auto before = digestProject(*song.store).text;
             const auto clips = rowIds(*song.store, "SELECT id FROM clips ORDER BY id");
             const std::int64_t track = dice.coin() ? 21 : 22;
-            const int which = dice.below(21);
+            const int which = dice.below(27);
             std::string what;
             CommitResult done;
             if (which == 0) {
@@ -630,15 +635,50 @@ void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
                                   request("clip.create", {{"id", clip}, {"track", 22}, {"kind", "midi"}, {"name", "Take"},
                                                           {"pos", position()}, {"length", kBar}}),
                                   request("clip.setLane", {{"id", clip}, {"lane", lane}})});
-            } else if (!clips.empty()) {
+            } else if (which == 20 && !clips.empty()) {
                 what = "Split";
                 const auto clip = pick(clips);
-                SQLite::Statement extent(song.store->db(), "SELECT pos_ticks,length_ticks FROM clips WHERE id=?");
-                extent.bind(1, clip);
                 std::int64_t cut = 0;
-                if (extent.executeStep()) cut = extent.getColumn(0).getInt64() + extent.getColumn(1).getInt64() / 2;
-                extent.reset();
+                {
+                    SQLite::Statement extent(song.store->db(), "SELECT pos_ticks,length_ticks FROM clips WHERE id=?");
+                    extent.bind(1, clip);
+                    if (extent.executeStep()) cut = extent.getColumn(0).getInt64() + extent.getColumn(1).getInt64() / 2;
+                }
                 done = prepared(clip_edit::prepareSplit(*song.store, clip, nextId++, clip_edit::TimePoint{0, cut}, 48000));
+            } else if (which == 21) {
+                what = "a new track";
+                done = commitOp("track.create", {{"id", nextId++}, {"kind", dice.coin() ? "audio" : "midi"}, {"name", "New"}});
+            } else if (which == 22) {
+                // Any track but the Main track: the walk's own two take the
+                // device, its lanes, the takes and the clips with them.
+                const auto tracks = rowIds(*song.store, "SELECT id FROM tracks WHERE kind<>'master' ORDER BY id");
+                if (tracks.empty()) {
+                    logStep("(no track to delete)");
+                    continue;
+                }
+                what = "Delete Track";
+                done = commitOp("track.delete", {{"id", pick(tracks)}});
+            } else if (which == 23 && !clips.empty()) {
+                what = "a clip move";
+                done = commitOp("clip.move", {{"id", pick(clips)}, {"to", position()}, {"track", track}});
+            } else if (which == 24 && !clips.empty()) {
+                what = "a clip resize";
+                const auto at = position();
+                done = commitOp("clip.resize", {{"id", pick(clips)}, {"pos", at},
+                                                {"length", static_cast<std::int64_t>(1 + dice.below(3)) * kBar / 2}});
+            } else if (which == 25) {
+                what = "Duplicate Time";
+                const auto start = position();
+                done = prepared(clip_edit::prepareDuplicateTime(*song.store, start, start + kBar, 48000));
+            } else if (which == 26) {
+                const auto audio = rowIds(*song.store, "SELECT id FROM clips WHERE kind='audio' ORDER BY id");
+                if (audio.empty()) {
+                    logStep("(no audio clip to reverse)");
+                    continue;
+                }
+                what = "Reverse";
+                const std::vector<std::int64_t> picked{pick(audio)};
+                done = prepared(clip_edit::prepareReverse(*song.store, picked, std::nullopt, 48000));
             } else {
                 logStep("(no clip to edit)");
                 continue;
@@ -756,8 +796,11 @@ void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
             settled("a reopen");
         }
     }
-    std::printf("  %s: %d steps, %d edits, %d refused, %d history moves, %d reopens (%d after Save As)\n",
-                name.c_str(), step, edits, refused, moves, reopens, saves);
+    stillClean("the walk's last step");
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - walkStarted).count();
+    std::printf("  %s: %d steps, %d edits, %d refused, %d history moves, %d reopens (%d after Save As); "
+                "%.1f s, %.1f s of it the project check\n",
+                name.c_str(), step, edits, refused, moves, reopens, saves, seconds, checkSeconds);
 }
 
 }  // namespace
