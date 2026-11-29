@@ -1965,6 +1965,13 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
     requireUnity(delay==4096 && silent(idle[0]) && transport.position()==resume && transport.looping()==songLoop &&
                  session.clips()->problems().empty(),"the granted graph adopts native same-track delay and the saved clock");
     auto* oldClips=session.clips();
+    // This fixture keeps the outgoing clock warm while the later candidate is
+    // cold. The local Play gate checks its first audible lap during lead-in.
+    auto outgoing = transport;
+    outgoing.play();
+    outgoing.advance(delay);
+    requireUnity(oldClips->primeAt(outgoing,std::chrono::seconds(5),false),
+                 "warm the outgoing reader at its first audible callback");
     requireUnity(mailbox.post(Command::Play),"post real Device mailbox Play");
     std::vector<StereoFrame> lead(static_cast<std::size_t>(delay));
     playback.render(std::span(lead).first(delayedFrames));
