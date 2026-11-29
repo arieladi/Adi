@@ -910,6 +910,7 @@ enum class NativeLegatoGesture {
     HeldSixGridOneShotEndResets, HeldSixGridOneShotRestartsAfterEnd, HeldSixGridOneShotInitialGap,
     HeldOneGridOneShotInitialGap, HeldSixGridOneShotInitialGapThenEndTies,
     HeldSixFadedGridOneShotInitialGapThenEndTies, HeldSixFadedGridOneShotInitialGapWithSpill,
+    HeldSixFadedGridOneShotRestartsAfterEnd, HeldSixFadedGridOneShotGapsWithOverlap, HeldSixFadedGridOneShotGapsWithSpill,
     HeldTwoGridOneShotInitialGap, HeldThreeGridOneShotInitialGap, HeldFourGridOneShotInitialGap,
     HeldOneGridOneShotRestartsAfterEnd, HeldTwoGridOneShotRestartsAfterEnd,
     HeldThreeGridOneShotRestartsAfterEnd, HeldFourGridOneShotRestartsAfterEnd,
@@ -973,13 +974,17 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto inheritedGridAtLoopEnd = gesture == NativeLegatoGesture::HeldSixGridResetsFromLoopEnd;
     const auto fadedGapSpill = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapWithSpill;
     const auto fadedInitialGap = fadedGapSpill || gesture == NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapThenEndTies;
-    const auto fadedGridAtOneShotEnd = gridFadeSpills || fadedInitialGap ||
+    const auto fadedBodyGapOverlap = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithOverlap;
+    const auto fadedBodyGapSpill = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithSpill;
+    const auto fadedBodyGaps = fadedBodyGapOverlap || fadedBodyGapSpill ||
+        gesture == NativeLegatoGesture::HeldSixFadedGridOneShotRestartsAfterEnd;
+    const auto fadedGridAtOneShotEnd = gridFadeSpills || fadedInitialGap || fadedBodyGaps ||
         gesture == NativeLegatoGesture::HeldSixFadedGridOneShotEndResets;
     const auto beatsScheduledFade = fadedGridAtOneShotEnd && mode == "beats";
     const auto textureScheduledFade = fadedGridAtOneShotEnd && mode == "texture";
     const auto shortSilentGapBurst = gesture >= NativeLegatoGesture::HeldOneGridOneShotRestartsAfterEnd &&
         gesture <= NativeLegatoGesture::HeldFourGridOneShotRestartsAfterEnd;
-    const auto gridAfterOneShotEnd = shortSilentGapBurst ||
+    const auto gridAfterOneShotEnd = shortSilentGapBurst || fadedBodyGaps ||
         gesture == NativeLegatoGesture::HeldSixGridOneShotRestartsAfterEnd;
     const auto singleGridGap = gesture == NativeLegatoGesture::HeldOneGridOneShotInitialGap;
     const auto shortGapEndTie = gesture >= NativeLegatoGesture::HeldOneGridOneShotInitialGapThenEndTies &&
@@ -1032,7 +1037,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred ||
         (expectedResets != 0 && !endDriven);
     constexpr std::int32_t maxFrames = 4096;
-    const auto framesPerBlock = gridFadeSpills || fadedGapSpill ? 3791 :
+    const auto framesPerBlock = gridFadeSpills || fadedGapSpill ? 3791 : fadedBodyGapSpill ? 4091 :
         beatsScheduledFade || textureScheduledFade ? 3792 : priorFade ? 3656 :
         crossTail ? 3736 : quantized || endDriven ? maxFrames : blockSize;
     constexpr std::uint32_t rate = 48'000;
@@ -1043,7 +1048,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         expectedResets == 4 ? 7200 : expectedResets == 3 ? 9000 : expectedResets == 2 ? 12000 : 24000;
     const auto endPeriod = singleGridGap ? 4000 : firstGapEndTie ? static_cast<std::int32_t>(framesPerBeat/8) :
         shortGapBurst ? static_cast<std::int32_t>(framesPerBeat/6) :
-        firstGapOnly ? 800 : shortSilentGapBurst ? 400 : gridAfterOneShotEnd ? 420 :
+        firstGapOnly ? 800 : fadedBodyGapOverlap ? 410 : fadedBodyGaps ? 300 :
+        shortSilentGapBurst ? 400 : gridAfterOneShotEnd ? 420 :
         gridAtLoopEnd || croppedGridOneShot ? 600 : inheritedGridAtLoopEnd ? 2995 :
         firstGridTiesAfterOneWrap ? 2420 :
         singleCarriedFade ? 3860 : priorFade ? 600 :
@@ -1871,14 +1877,15 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                                   : std::ranges::equal(actual,expected);
         };
         if (cancelInInitialGap) {
-            const std::int32_t shortFrames = singleGridGap ? 1000 : fadedInitialGap ? 400 : 200;
+            const std::int32_t shortFrames = singleGridGap ? 1000 : fadedBodyGaps ? 550 : fadedInitialGap ? 400 : 200;
             const auto shortSize = static_cast<std::size_t>(shortFrames);
             std::array<float,1000> expectedLeft{}, expectedRight{};
             float* channels[]{expectedLeft.data(),expectedRight.data()};
             const AudioIo oracle{channels,nullptr,2,0,shortFrames,0};
             const auto body = static_cast<std::int32_t>(inheritedFramesAtCut);
-            renderLaunchAudio(oracle,0,body,reference,0,1.0f,fadedInitialGap ? 0 : -1,cue);
-            if (fadedInitialGap) {
+            const auto withFade = fadedInitialGap || fadedBodyGaps;
+            renderLaunchAudio(oracle,0,body,reference,0,1.0f,withFade ? 0 : -1,cue);
+            if (withFade) {
                 auto tail = cue;
                 tail.frame += body;
                 mixLaunchAudioTail(oracle,body,shortFrames-body,*reference,0,1,0,body,tail);
@@ -2080,14 +2087,20 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     activeStart = edge.frame;
                 }
                 mixFadeIn(activeStart-due,framesPerBlock);
-                auto ended = cue;
-                if (fadedInitialGap) {
-                    mixEndpoint(cue,due+inheritedFramesAtCut,inheritedFramesAtCut);
-                    ended = wraps.front();
-                }
-                for (const auto edge : wraps.subspan(fadedInitialGap ? 1u : 0u)) {
-                    mixEndpoint(ended,edge.frame,edge.frame-due);
-                    ended = edge;
+                if (fadedBodyGaps) {
+                    mixEndpoint(cue,due+endPeriod,endPeriod);
+                    for (const auto saved : wraps)
+                        mixEndpoint(saved,saved.frame+endPeriod,saved.frame+endPeriod-due);
+                } else {
+                    auto ended = cue;
+                    if (fadedInitialGap) {
+                        mixEndpoint(cue,due+inheritedFramesAtCut,inheritedFramesAtCut);
+                        ended = wraps.front();
+                    }
+                    for (const auto edge : wraps.subspan(fadedInitialGap ? 1u : 0u)) {
+                        mixEndpoint(ended,edge.frame,edge.frame-due);
+                        ended = edge;
+                    }
                 }
             }
             require(matchesPcm(output.left,expectedLeft) && matchesPcm(output.right,expectedRight) &&
@@ -2240,7 +2253,26 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     return std::ranges::all_of(std::span(output.left).first(frames),silent) &&
                         std::ranges::all_of(std::span(output.right).first(frames),silent);
                 };
-                require(sample > last.frame+endPeriod && sample < nextReset &&
+                const auto lastFadeEnd = last.frame+endPeriod+(fadedBodyGaps ? fadeFrames : 0);
+                if (fadedBodyGapOverlap || fadedBodyGapSpill) {
+                    const auto gap = repeatPeriod-endPeriod;
+                    require(!output.leasedWarpCue && pages.player().sourceEndsAt(loopEnd) &&
+                            (fadedBodyGapOverlap ? gap == fadeFrames-2 : gap > fadeFrames && lastFadeEnd == sample+1) &&
+                            allocations == 0 && audio::callbackFileIo == 0,
+                            "overlapping natural Fades and an independent final spill are outside this cue");
+                    return false;
+                }
+                if (fadedBodyGaps) {
+                    const auto silenceFrom = static_cast<std::size_t>(endPeriod+fadeFrames);
+                    const auto silenceFrames = static_cast<std::size_t>(repeatPeriod)-silenceFrom;
+                    for (const auto saved : wraps) {
+                        const auto previousGrid = static_cast<std::size_t>(saved.frame-due-repeatPeriod);
+                        require(std::ranges::all_of(active(output.left).subspan(previousGrid+silenceFrom,silenceFrames),silent) &&
+                                std::ranges::all_of(active(output.right).subspan(previousGrid+silenceFrom,silenceFrames),silent),
+                                "each complete natural Fade leaves exact stereo silence before its next grid");
+                    }
+                }
+                require(sample > lastFadeEnd && sample < nextReset &&
                         driver.readStatus(rows,status) && rows[0].clip == 0 &&
                         !LaunchAudioCarryTestAccess::firstTrackLeasedWarpCue(runtime) &&
                         windowReady(cue,static_cast<std::int32_t>(endPeriod)),
@@ -2268,7 +2300,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                             "the next one-shot can acquire its worker body again");
                     std::ranges::fill(expectedLeft,0.0f);
                     std::ranges::fill(expectedRight,0.0f);
-                    renderLaunchAudio(oracle,0,static_cast<std::int32_t>(endPeriod),reference,0,1.0f,-1,nextCue);
+                    const auto body = static_cast<std::int32_t>(endPeriod);
+                    renderLaunchAudio(oracle,0,body,reference,0,1.0f,fadedBodyGaps ? 0 : -1,nextCue);
+                    if (fadedBodyGaps) {
+                        auto tail = nextCue;
+                        tail.frame += body;
+                        mixLaunchAudioTail(oracle,body,repeatPeriod-body,*reference,0,1,0,body,tail);
+                    }
                     render(static_cast<std::int32_t>(repeatPeriod));
                     const auto frames = static_cast<std::size_t>(repeatPeriod);
                     require(output.count == before+2 && output.edges[before].oldClip == 0 &&
@@ -2441,9 +2479,11 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         else std::puts("PASS -- a paired bank declines the scheduled one-shot carrier");
         return;
     }
-    if (fadedGapSpill) {
+    if (fadedGapSpill || fadedBodyGapOverlap || fadedBodyGapSpill) {
         run(Attempt::Warm);
-        std::puts("PASS -- an inherited Fade and gap decline the final one-sample carry");
+        std::puts(fadedGapSpill ? "PASS -- an inherited Fade and gap decline the final one-sample carry" :
+                  fadedBodyGapOverlap ? "PASS -- repeated one-shot Fades decline a two-sample overlap" :
+                                        "PASS -- repeated one-shot Fades decline the final one-sample spill");
         return;
     }
     const auto leasedWarmCue = run(Attempt::Warm);
@@ -2472,6 +2512,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 : "PASS -- exact native inherited suffix, initial silent gap and six saved subdivision Starts");
         }
         return;
+    }
+    if (fadedBodyGaps) {
+        run(Attempt::StopInInitialGap);
+        run(Attempt::ReleaseInInitialGap);
     }
     if (gridLoopAfterWrap && !gridAtLoopEnd) run(Attempt::ColdLoopBegin);
     if (fadedEndRepeat && !fadedGridAtOneShotEnd) run(Attempt::ColdFadedEndpoint);
@@ -2510,6 +2554,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         return;
     }
     std::printf("PASS -- %s native %.*s %s reused warm pages and a refused cue never replayed\n",
+                fadedBodyGaps ? "six subdivision restarts across complete one-shot Fades and silence" :
                 fadedGridAtOneShotEnd ? "six subdivision resets with complete Fades at the exact one-shot End" :
                 gridAfterOneShotEnd ? "six exact subdivision restarts after cropped one-shot silence" :
                 croppedGridOneShot ? "six subdivision resets tied to the exact cropped one-shot End" :
@@ -3231,6 +3276,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotRestartsAfterEnd);
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithOverlap);
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithSpill);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapThenEndTies);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapWithSpill);
         for (const auto testCase : {NativeFollowCase::StopTailAfterUnrelated,NativeFollowCase::StopTailCold})

@@ -398,7 +398,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     if (((!oneShotGap || slot.fade) && resets <= explicitLimit) ||
         resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
-    if (scheduledFadedEnd && !gridAtEnd) return wraps;
+    const auto repeatedFadedGaps = scheduledFadedEnd && oneShotGap && savedSpan < step;
+    if (scheduledFadedEnd && !gridAtEnd && !repeatedFadedGaps) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
     const auto savedMinimumFrames = period + (gridAtEnd ? 0 : 1);
     if ((gridAtEnd || firstGridAtEnd) && !pages.player().sourceEndAtLeast(sourceEnd)) return wraps;
@@ -487,9 +488,13 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             // samples are already in the admitted ranges.
             const auto fadeFrames = launchFadeFrames(rate);
             const auto lastReset = next-period;
-            const auto spills = end-lastReset < fadeFrames;
-            const auto fitsInheritedFade = oneShotGap ? first-inherited.endFrame > fadeFrames : inherited.endFrame == first;
-            if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || saved.endFrame != first+period ||
+            const auto lastFade = repeatedFadedGaps ? lastReset+(saved.endFrame-first) : lastReset;
+            const auto spills = end-lastFade < fadeFrames;
+            const auto fitsInheritedFade = oneShotGap
+                ? first-inherited.endFrame > fadeFrames : inherited.endFrame == first;
+            const auto fitsSavedFade = repeatedFadedGaps
+                ? first+period-saved.endFrame > fadeFrames : saved.endFrame == first+period;
+            if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || !fitsSavedFade ||
                 period < fadeFrames || (spills && (!allowCarriedFade || oneShotGap))) return wraps;
             if (spills) wraps.carryFadeAt = lastReset;
         } else if (!oneShotGap && (inherited.endFrame < inheritedEnd ||
