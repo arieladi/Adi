@@ -115,10 +115,11 @@ struct Clock {
     // Only musical placement schedules an integer edge. Linear clips
     // still need the continuous sample and its offset for interpolation.
     std::int64_t musicalSampleAt(std::int64_t tick) const {
-        if (arrangement) {
-            if (const auto exact = arrangement->exactSampleAtTick(tick)) return *exact;
-        }
-        return roundedSample(sampleAt(tick));
+        if (!arrangement) return roundedSample(sampleAt(tick));
+        if (tick < 0) throw std::runtime_error("negative controller placement");
+        const auto sample = arrangement->nearestSampleAtTick(tick,static_cast<std::int64_t>(sampleLimit));
+        if (!sample) throw std::runtime_error("controller time outside supported sample range");
+        return *sample;
     }
     long double rampTick(double sample) const noexcept {
         return arrangement->positionAtSeconds(static_cast<long double>(sample) / rate);
