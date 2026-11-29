@@ -158,6 +158,10 @@ class Sampler final : public DeviceInstance {
     /// envelope's 75 to 77, the filter envelope's 78 to 80, the Aux envelope's
     /// 81 to 83.
     static constexpr std::size_t kPitchLoop = 74, kFilterLoop = 77, kAuxLoop = 80;
+    /// SC-483, Live's Shaper (rows 87, 88): on (84), its curve (85: Soft,
+    /// Hard, Sine, 4-bit, OneShot::Shape), its amount (86, 0..100 %) and
+    /// after the filter (87; off: before it). Off by default.
+    static constexpr std::size_t kShaper = 83;
     /// Where one envelope's parameters are: its switch, its amount (none for
     /// the Aux envelope, whose amounts are its destinations'), the first of its
     /// seven times and levels, the first of its three slopes, the first of its
@@ -169,7 +173,7 @@ class Sampler final : public DeviceInstance {
     static constexpr EnvelopeParams kPitchEnvelope{33, 34, 35, kPitchSlopes, kPitchLoop},
         kFilterEnvelope{42, 43, 44, kFilterSlopes, kFilterLoop},
         kAuxEnvelope{kAuxOn, kNoParam, kAuxTimes, kAuxSlopes, kAuxLoop};
-    /// Room for every parameter the Sampler has (83) and will have; a block's
+    /// Room for every parameter the Sampler has (87) and will have; a block's
     /// values are an array of this size, on the stack.
     static constexpr std::size_t kParamCapacity = 128;
     using Values = std::array<double, kParamCapacity>;

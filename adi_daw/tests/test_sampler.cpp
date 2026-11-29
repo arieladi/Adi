@@ -1106,6 +1106,68 @@ void slotEnvelopeLoops() {
               "Trigger: a note-off in the decay changes nothing; without Trigger it starts the release");
     }
 }
+// SC-483 round 3, Live's Shaper (rows 87, 88): its four curves on a steady
+// level, and its place before or after the filter.
+void slotShaper() {
+    using S = device::Sampler;
+    const std::vector<float> level(32768, .1f);
+    const auto steady = device::OneShot::prepareSample(level, 1, 48000);
+    const auto held = std::array{on(0, 60)};
+    const auto render = [&](const device::OneShot::PreparedSample *sample, const std::function<void(S &)> &setUp) {
+        const auto d = plainSlots();
+        set(*d, "release", 60000);
+        setUp(*d);
+        return renderSlots(*d, 2048, held, [&](int, SlotArray &slots) { slots[2] = {sample, 1}; });
+    };
+    const auto curve = [&](double type, double amount) {
+        return render(steady.get(), [=](S &d) {
+            set(d, "shaper", 1);
+            set(d, "shaper_type", type);
+            set(d, "shaper_amount", amount);
+        })[1000];
+    };
+    const auto plain = render(steady.get(), [](S &) {});
+    const double x = static_cast<double>(.1f);
+    check(render(steady.get(), [](S &d) {
+              set(d, "shaper", 1);
+              set(d, "shaper_type", 1);
+          }) == plain,
+          "Shaper Hard at amount 0: a level below 1 passes unchanged, bit for bit");
+    check(std::abs(static_cast<double>(curve(1, 100)) - 1) < 1e-6, "Hard at 100 %: 16 times 0.1 is clipped to 1");
+    check(std::abs(static_cast<double>(curve(0, 100)) - std::tanh(16 * x)) < 1e-6, "Soft at 100 %: tanh of 16 times the level");
+    check(std::abs(static_cast<double>(curve(2, 100)) - std::sin(16 * x * 3.141592653589793 / 2)) < 1e-6,
+          "Sine at 100 %: the sine of it, folded back above 1");
+    check(std::abs(static_cast<double>(curve(3, 0)) - .125) < 1e-6, "4-bit at 0 %: 0.1 to the nearest eighth");
+    // A 4 kHz tone at 0.05 through a 12 dB low-pass resonant at 4 kHz (Q 10):
+    // the filter lifts it ten times. Hard at 20 % (drive 4) before the filter
+    // clips nothing and the filter lifts it to 2; after it, 2 is clipped to 1.
+    std::vector<float> sine(9600);
+    for (std::size_t i = 0; i < sine.size(); ++i) {
+        sine[i] = static_cast<float>(.05 * std::sin(2 * 3.141592653589793 * static_cast<double>(i) / 12));
+    }
+    const auto tone = device::OneShot::prepareSample(sine, 1, 48000);
+    const auto peak = [&](bool after) {
+        const auto out = render(tone.get(), [after](S &d) {
+            set(d, "filter_on", 1);
+            set(d, "filter_type", 0);
+            set(d, "slope", 0);
+            set(d, "cutoff", 4000);
+            set(d, "resonance", 125);
+            set(d, "shaper", 1);
+            set(d, "shaper_type", 1);
+            set(d, "shaper_amount", 20);
+            set(d, "shaper_post_filter", after ? 1 : 0);
+        });
+        double most = 0;
+        for (std::size_t k = 1024; k < out.size(); ++k) {
+            most = std::max(most, std::abs(static_cast<double>(out[k])));
+        }
+        return most;
+    };
+    const double before = peak(false), afterFilter = peak(true);
+    check(before > 1.5 && afterFilter <= 1 + 1e-6 && afterFilter > .9,
+          "the Shaper before the filter shapes the tone the filter then lifts; after it, it clips what the filter made");
+}
 // SC-483 round 3, Live's Aux envelope and its two destinations (rows 90, 91).
 void slotAuxEnvelope() {
     using S = device::Sampler;
@@ -1321,45 +1383,45 @@ void slotRoundRobin() {
 void declarations() {
     const auto parsed = device::parsePdDeclarations(device::samplerDeclarations);
     device::Sampler d(device::Sampler::slotBacked);
-    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 83 &&
+    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 87 &&
               static_cast<int>(parsed.params.size()) == d.paramCount(),
-          "the Sampler's declarations parse: 83 parameters");
+          "the Sampler's declarations parse: 87 parameters");
     // SC-483: ids are fixed. The 24 of 28 November keep their places; what was
     // added since follows them.
-    check(parsed.params.size() == 83 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
+    check(parsed.params.size() == 87 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
               parsed.params[24].name == "Reverse" && parsed.params[24].def == 0 && parsed.params[25].def == 1,
           "Volume is still 1 and Sample select 24; Reverse is 25, off; the loop fades' law 26, constant power");
-    check(parsed.params.size() == 83 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
+    check(parsed.params.size() == 87 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
               parsed.params[27].items == std::vector<std::string>{"Forward", "Backward", "Random", "Other"} &&
               parsed.params[27].def == 0,
           "Round Robin is 27, off; its mode 28: Forward, Backward, Random, Other");
-    check(parsed.params.size() == 83 && parsed.params[28].name == "Interpolation" &&
+    check(parsed.params.size() == 87 && parsed.params[28].name == "Interpolation" &&
               parsed.params[28].items == std::vector<std::string>{"None", "Normal", "Good"} && parsed.params[28].def == 1 &&
               parsed.params[29].name == "Snap" && parsed.params[29].def == 0,
           "Interpolation is 29, Normal; Snap 30, off");
-    check(parsed.params.size() == 83 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
+    check(parsed.params.size() == 87 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
               parsed.params[32].name == "Zone shift" && parsed.params[30].def == 0 && parsed.params[31].def == 0 &&
               parsed.params[32].def == 0,
           "Detune is 31, Spread 32, Zone shift 33, each at 0");
-    check(parsed.params.size() == 83 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
+    check(parsed.params.size() == 87 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
               parsed.params[34].name == "Pitch env amount" && parsed.params[41].name == "Pitch env end" &&
               parsed.params[42].name == "Filter env" && parsed.params[42].def == 0 &&
               parsed.params[43].max == 72 && parsed.params[50].name == "Filter env end",
           "the pitch envelope is 34 to 42, the filter envelope 43 to 51, both off");
-    check(parsed.params.size() == 83 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
+    check(parsed.params.size() == 87 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
           "the zone fades' law is 52, constant power, as every zone's was");
-    check(parsed.params.size() == 83 && parsed.params[52].name == "Round robin reset" && parsed.params[53].name == "Pitch env attack slope" &&
+    check(parsed.params.size() == 87 && parsed.params[52].name == "Round robin reset" && parsed.params[53].name == "Pitch env attack slope" &&
               parsed.params[55].name == "Pitch env release slope" && parsed.params[56].name == "Filter env attack slope" &&
               parsed.params[58].name == "Filter env release slope" && parsed.params[53].min == -100 && parsed.params[58].def == 0,
           "Round Robin reset is 53; the pitch envelope's slopes 54 to 56, the filter envelope's 57 to 59, each at 0");
-    check(parsed.params.size() == 83 && parsed.params[59].name == "Aux env" && parsed.params[59].def == 0 &&
+    check(parsed.params.size() == 87 && parsed.params[59].name == "Aux env" && parsed.params[59].def == 0 &&
               parsed.params[60].name == "Aux env attack" && parsed.params[66].name == "Aux env end" &&
               parsed.params[67].name == "Aux env attack slope" && parsed.params[69].name == "Aux env release slope" &&
               parsed.params[70].items == std::vector<std::string>{"Off", "Pitch", "Cutoff", "Volume", "Pan"} &&
               parsed.params[70].def == 0 && parsed.params[71].name == "Aux env amount A" && parsed.params[72].def == 0 &&
               parsed.params[73].name == "Aux env amount B",
           "the Aux envelope is 60 to 74, off: its times and levels, its slopes, then destination A, its amount, B, its amount");
-    bool loops = parsed.params.size() == 83;
+    bool loops = parsed.params.size() == 87;
     for (std::size_t first : {std::size_t{74}, std::size_t{77}, std::size_t{80}}) {
         loops = loops && parsed.params[first].items == std::vector<std::string>{"None", "Trigger", "Loop", "Beat", "Sync"} &&
                 parsed.params[first].def == 0 && parsed.params[first + 1].def == 100 &&
@@ -1370,6 +1432,11 @@ void declarations() {
               parsed.params[82].name == "Aux env repeat",
           "each envelope's Loop mode (None, in Live's order), loop time (100 ms) and Repeat (a quarter note), as OneShot's amp envelope has them: the pitch envelope's 75 to 77, "
           "the filter envelope's 78 to 80, the Aux envelope's 81 to 83");
+    check(parsed.params.size() == 87 && parsed.params[83].name == "Shaper" && parsed.params[83].def == 0 &&
+              parsed.params[84].items == std::vector<std::string>{"Soft", "Hard", "Sine", "4-bit"} &&
+              parsed.params[85].name == "Shaper amount" && parsed.params[85].def == 0 &&
+              parsed.params[86].name == "Shaper after filter" && parsed.params[86].def == 0,
+          "the Shaper is 84 to 87, off: its curve, its amount, after the filter");
     bool same = true;
     for (std::size_t i = 0; i < parsed.params.size(); ++i) {
         const auto &decl = parsed.params[i];
@@ -1410,6 +1477,7 @@ int main(int argc, char **argv) {
     slotEnvelopes();
     slotAuxEnvelope();
     slotEnvelopeLoops();
+    slotShaper();
     slotRoundRobin();
     midiControllers();
     declarations();

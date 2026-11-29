@@ -270,6 +270,12 @@ void Sampler::initialise() {
     looping("pitch_env", "Pitch env");
     looping("filter_env", "Filter env");
     looping("aux_env", "Aux env");
+    // SC-483: Live's Shaper (84 to 87): off; its curve, its amount, and
+    // whether it comes after the filter (Live's routing switch; off: before).
+    toggle("shaper", "Shaper", 0);
+    menu("shaper_type", "Shaper type", static_cast<int>(OneShot::Shape::Count) - 1, 0);
+    dial("shaper_amount", "Shaper amount", "%", 0, 100, 0, 0);
+    toggle("shaper_post_filter", "Shaper after filter", 0);
     for (std::size_t i = 0; i < params_.size(); ++i)
         values_[i].store(params_[i].defaultValue.normalized);
 }
@@ -749,6 +755,14 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
     const bool power = zonePower(initial, z);
     // SC-483, Scale: a fraction of a semitone per key (1, OneShot's own, exactly).
     travel.keyScale = z.scale / 100;
+    // SC-483: the Shaper (rows 87, 88): off, the voice as before.
+    if (realAt(initial, kShaper) >= .5) {
+        travel.shaper = static_cast<OneShot::Shape>(
+            1 + std::clamp(static_cast<int>(std::lround(realAt(initial, kShaper + 1))), 0,
+                           static_cast<int>(OneShot::Shape::Count) - 2));
+        travel.shaperDrive = 1 + (OneShot::kShaperDrive - 1) * realAt(initial, kShaper + 2) / 100;
+        travel.shaperAfterFilter = realAt(initial, kShaper + 3) >= .5;
+    }
     engine.setTravel(travel);
     engine.setRealAt(OneShot::Snap, initial[kSnap] + modulation_[kSnap] >= .5 ? 1 : 0);
     bool notes = false;  // a note-on this layer takes this block

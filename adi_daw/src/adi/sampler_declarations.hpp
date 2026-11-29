@@ -10,7 +10,7 @@ namespace adi::device {
 // is the matching line of pd/devices/OneShot.pd (test_sampler checks they
 // agree). Ids are fixed: a new parameter takes the next id, and its default is
 // the sound the Sampler had without it, because a project saved before it
-// existed opens with that default (SC-483: 25 to 83).
+// existed opens with that default (SC-483: 25 to 87).
 // Slot N is a zone over every key and velocity until its zone table says otherwise.
 inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0 600 900 12;
 #X obj 20 20 adi.param \$0 1 -36 36 -12 dB lin Volume;
@@ -96,6 +96,10 @@ inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0
 #X obj 20 1620 adi.param \$0 81 0 4 0 - menu Aux_env_loop None Trigger Loop Beat Sync;
 #X obj 20 1640 adi.param \$0 82 .1 20000 100 ms lin Aux_env_loop_time;
 #X obj 20 1660 adi.param \$0 83 .0625 16 1 quarter\ notes lin Aux_env_repeat;
+#X obj 20 1680 adi.param \$0 84 0 1 0 - int Shaper;
+#X obj 20 1700 adi.param \$0 85 0 3 0 - menu Shaper_type Soft Hard Sine 4-bit;
+#X obj 20 1720 adi.param \$0 86 0 100 0 % lin Shaper_amount;
+#X obj 20 1740 adi.param \$0 87 0 1 0 - int Shaper_after_filter;
 #X obj 300 20 adi.sample \$0 1 Sample_1;
 #X obj 300 40 adi.sample \$0 2 Sample_2;
 #X obj 300 60 adi.sample \$0 3 Sample_3;

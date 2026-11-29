@@ -134,6 +134,15 @@ class OneShot final : public DeviceInstance {
     /// their parameters per voice, and are not built.
     enum class AuxTo { Off, Pitch, Cutoff, Volume, Pan, Count };
     static constexpr double kAuxPitch = 48, kAuxOctaves = 6;
+    /// SC-483, Live's Sampler Shaper curves. ADI's laws on x times the drive
+    /// g: Soft tanh(g x); Hard g x clipped to -1..1; Sine sin(g x pi/2), which
+    /// folds back above 1; FourBit g x clipped and rounded to the nearest 1/8
+    /// (17 levels, silence one of them). Live's curves are a reading owed.
+    enum class Shape { Off, Soft, Hard, Sine, FourBit, Count };
+    /// The drive at the Shaper's amount 100 % (amount a gives 1 + 15 a, up to
+    /// 24 dB). ADI's law.
+    static constexpr double kShaperDrive = 16;
+    [[nodiscard]] static double shaped(Shape, double x, double drive) noexcept;
     /// SC-483, for the Sampler's layers: how a voice travels its sample beyond
     /// OneShot's own controls. Positions are fractions of the whole sample. A
     /// fresh Travel is OneShot's own behaviour, bit for bit.
@@ -165,6 +174,12 @@ class OneShot final : public DeviceInstance {
         Envelope aux{};
         std::array<int, 2> auxTo{};
         std::array<double, 2> auxBy{};
+        /// Live's Sampler Shaper (Filter/Global): its curve (Shape: Off, the
+        /// voice as before), its drive (the factor the signal is multiplied by
+        /// before the curve, 1 and up) and whether it comes after the filter.
+        Shape shaper = Shape::Off;
+        double shaperDrive = 1;
+        bool shaperAfterFilter = false;
         [[nodiscard]] bool auxReaches(AuxTo to) const noexcept {
             if (!aux.on)
                 return false;

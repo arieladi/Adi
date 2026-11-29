@@ -324,6 +324,21 @@ double OneShot::sloped(double t, double slope) noexcept {
     const double k = kSlopeCurve * slope;
     return std::expm1(-k * t) / std::expm1(-k);
 }
+double OneShot::shaped(Shape shape, double x, double drive) noexcept {
+    const double y = drive * x;
+    switch (shape) {
+    case Shape::Soft:
+        return std::tanh(y);
+    case Shape::Hard:
+        return std::clamp(y, -1., 1.);
+    case Shape::Sine:
+        return std::sin(y * pi * .5);
+    case Shape::FourBit:
+        return std::round(std::clamp(y, -1., 1.) * 8) / 8;
+    default:
+        return x;
+    }
+}
 double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double rate,
                                        double quarterStep) noexcept {
     // SC-483, Live's Loop modes (EnvelopeLoop). With None every line below
@@ -912,11 +927,16 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                                     ? x * (1 - t) + other * t
                                     : x * std::cos(t * pi * .5) + other * std::sin(t * pi * .5);
                         }
+                        // SC-483: the Sampler's Shaper, before or after the filter.
+                        if (travel.shaper != Shape::Off && !travel.shaperAfterFilter)
+                            x = shaped(travel.shaper, x, travel.shaperDrive);
                         if (p[FilterOn] > 0) {
                             x = v.filters[c][0].run(x, g, r, d, static_cast<int>(p[FilterType]));
                             if (p[Slope] > 0)
                                 x = v.filters[c][1].run(x, g, r, d, static_cast<int>(p[FilterType]));
                         }
+                        if (travel.shaper != Shape::Off && travel.shaperAfterFilter)
+                            x = shaped(travel.shaper, x, travel.shaperDrive);
                         const double pan = lfo * p[LfoPan] * midi.modulation / 100. + v.pan + auxPan;
                         // sqrt(1) is exactly 1: no pan, no square root.
                         acc[c][k] += x * amplitude *
