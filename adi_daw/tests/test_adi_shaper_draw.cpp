@@ -569,6 +569,52 @@ void restartByNote() {
     check(same(block(*hz, 64), block(*hzFresh, 64), 0.f), "a free-running band restarts from the cycle's start");
 }
 
+// The note's grid holds through what a song does: a loop jump back past the
+// note or far ahead, a stopped transport that starts again, and a note that
+// lands inside a host block (the host splits the block there).
+void noteGridHolds() {
+    constexpr double perFrame = 120. / (60. * 48000.); // quarter notes in one frame
+    auto noted = widthRack(false), fresh = widthRack(false);
+    noted->useNotes(Stage::Width, Band::Mid, true);
+    noted->sync(1., true);
+    noted->noteOn(60, 100);
+    (void)block(*noted, 64);
+    bool jumps = true;
+    for (const double to : {.25, 0., 37., 2.5}) {
+        // From the note at 1.0 the song is `to - 1` quarter notes on, the same
+        // expression a fresh rack reads.
+        noted->sync(to, true);
+        fresh->sync(to - 1., true);
+        jumps = jumps && same(block(*noted, 64), block(*fresh, 64), 0.f);
+    }
+    check(jumps, "a loop jump, back past the note or far ahead, keeps the note's grid");
+
+    auto stopped = widthRack(false), still = widthRack(false);
+    stopped->useNotes(Stage::Width, Band::Mid, true);
+    stopped->sync(5., false);
+    still->sync(0., false);
+    stopped->noteOn(60, 100);
+    bool idle = true;
+    for (int k = 0; k < 3; ++k) idle = idle && same(block(*stopped, 64), block(*still, 64), 0.f);
+    stopped->sync(5.5, true);
+    still->sync(.5, true);
+    check(idle && same(block(*stopped, 256), block(*still, 256), 0.f),
+          "a note while the song is stopped restarts the contour, and its grid holds when the song starts");
+
+    auto split = widthRack(false), plain = widthRack(false), restarted = widthRack(false);
+    split->useNotes(Stage::Width, Band::Mid, true);
+    split->sync(2., true);
+    plain->sync(2., true);
+    const bool before = same(block(*split, 100), block(*plain, 100), 0.f);
+    split->noteOn(60, 100); // at frame 100 of a 256-frame host block
+    restarted->sync(0., true);
+    const bool from = same(block(*split, 156), block(*restarted, 156), 1e-6f);
+    split->sync(2. + 256. * perFrame, true);
+    restarted->sync(156. * perFrame, true);
+    check(before && from && same(block(*split, 256), block(*restarted, 256), 1e-5f),
+          "a note inside a host block restarts at its own frame and the next block keeps it");
+}
+
 void syncIsBlockSizeFree() {
     // One long call and 64-frame calls, each told the exact song position.
     constexpr double perBlock = 64. * 120. / (60. * 48000.);
@@ -611,6 +657,7 @@ int main() {
     emptyPoolChangesNothing();
     heldShapesSwitchByNote();
     restartByNote();
+    noteGridHolds();
     syncIsBlockSizeFree();
     if (failures) std::fprintf(stderr, "%d failed\n", failures);
     return failures ? 1 : 0;
