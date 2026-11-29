@@ -86,9 +86,15 @@ struct Render {
 };
 
 void roundedSceneOwnerLead() {
-    struct Probe { int rate, bpm; std::int64_t cut; };
-    constexpr std::array probes{Probe{44100,127,83339}, Probe{48000,127,90709},
-                                Probe{96000,129,178605}, Probe{48000,129,89302}};
+    struct Probe { int rate, bpm, curve; std::int64_t cut, next; };
+    // The ramp cases independently integrate the first quarter, then add
+    // three or seven quarters at the final held tempo before rounding.
+    constexpr std::array probes{
+        Probe{44100,127,0,83339,166677}, Probe{48000,127,0,90709,181417},
+        Probe{96000,129,0,178605,357209}, Probe{48000,129,0,89302,178605},
+        Probe{44100,130,1,87524,168939}, Probe{48000,130,1,95264,183879}, Probe{96000,130,1,190528,367759},
+        Probe{44100,123,2,93551,179600}, Probe{48000,123,2,101824,195482}, Probe{96000,123,2,203648,390965}
+    };
     for (const auto& probe : probes) for (const int offset : {-1,0,1}) {
         test::TempDirectory folder{"scene_clock","rounded_owner"};
         const auto project = folder.path()/"clock.adi";
@@ -101,7 +107,15 @@ void roundedSceneOwnerLead() {
             "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Clock probe',0),(9,'master','Main',1);"
             "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
             "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(10,0,143,1);");
-        store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,"+std::to_string(probe.bpm)+")");
+        if (probe.curve == 0) {
+            store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,"+std::to_string(probe.bpm)+")");
+        } else {
+            SQLite::Statement ramp(store->db(),"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,75,?,0.375),(?,?,0,0)");
+            ramp.bind(1,probe.curve);
+            ramp.bind(2,quarter);
+            ramp.bind(3,probe.bpm);
+            ramp.exec();
+        }
         store.reset();
         store = Store::open(project,error);
         require(static_cast<bool>(store),"reopen the rounded lead scene project");
@@ -113,7 +127,7 @@ void roundedSceneOwnerLead() {
         session.graph().setFadeFrames(0);
         if (!session.load(*store,{}, {2,static_cast<double>(probe.rate),blockSize}))
             throw std::runtime_error(session.error());
-        const auto expected = offset<=0 ? probe.cut : (480LL*probe.rate+probe.bpm/2)/probe.bpm;
+        const auto expected = offset<=0 ? probe.cut : probe.next;
         const auto expectedTick = offset<=0 ? 4*quarter : 8*quarter;
         require(session.beginRender().sampleAtTick(4*quarter)==probe.cut,
                 "the saved Global bar agrees with the independent rounded sample");
@@ -129,15 +143,17 @@ void roundedSceneOwnerLead() {
         request.incarnation=session.launchIncarnation();
         require(session.submitLaunchGesture(std::array{request}),"submit the persisted tempo Scene through its normal owner entry");
         render.runThrough(expected);
-        std::printf("Owner scene at %d Hz, %d BPM, lead delta %d: receipt %lld expected %lld\n",
-                    probe.rate,probe.bpm,offset,
+        std::printf("Owner scene at %d Hz, %d BPM, authored curve %d, lead delta %d: receipt %lld expected %lld\n",
+                    probe.rate,probe.bpm,probe.curve,offset,
                     static_cast<long long>(render.count ? render.scenes[0].sample : -1),static_cast<long long>(expected));
         require(render.count==1 && render.scenes[0].scene==10 && render.scenes[0].sample==expected &&
                 render.scenes[0].tick==expectedTick && render.scenes[0].preparedToken!=0,
                 "the owner keeps the first Global grid sample with enough lead");
         require(device.count==2 && device.changes[0].bpm==probe.bpm && device.changes[1].bpm==143 &&
                 device.changes[1].sample==expected &&
-                store->db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getInt()==probe.bpm &&
+                store->db().execAndGet("SELECT bpm FROM tempo_map ORDER BY pos_ticks DESC LIMIT 1").getInt()==probe.bpm &&
+                store->db().execAndGet("SELECT curve FROM tempo_map WHERE pos_ticks=0").getInt()==probe.curve &&
+                store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt()==(probe.curve==0 ? 1 : 2) &&
                 allocations==0 && audio::callbackFileIo==0,
                 "the same performed sample reaches the hosted device without changing the authored tempo or using callback I/O");
     }
