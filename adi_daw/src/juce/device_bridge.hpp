@@ -25,6 +25,7 @@
 #include "adi/engine/process.hpp"
 #include "juce/device_core.hpp"
 #include "juce/device_host.hpp"
+#include "juce/wasapi_input_loss.hpp"
 
 #include <juce_audio_devices/juce_audio_devices.h>
 
@@ -94,6 +95,13 @@ public:
         last_ = core_.isOpen() ? core_.changeBlockSize(rate, requested_, granted)
                                : core_.open(*proc_, rate, requested_, granted);
         if (last_.opened) {
+#if JUCE_WINDOWS
+            const auto type = device->getTypeName();
+            // The WASAPI counter belongs to physical input packets. Other
+            // backends can report output underruns in the same counter.
+            inputXrunDevice_ = type == "Windows Audio" || type == "Windows Audio (Low Latency Mode)" ||
+                               type == "Windows Audio (Exclusive Mode)" ? device : nullptr;
+#endif
             // Publish one complete, prepared mask. A running input-only device
             // has an empty mask, which is distinct from a stopped device.
             outputMask_.store(outputMask, std::memory_order_release);
@@ -107,13 +115,23 @@ public:
     void audioDeviceIOCallbackWithContext(const float* const* in, int numIn,
                                           float* const* out, int numOut,
                                           int numSamples,
-                                          const juce::AudioIODeviceCallbackContext&) override {
+                                          const juce::AudioIODeviceCallbackContext& context) override {
         const engine::OutputChannelMap outputs{outputMask_.load(std::memory_order_acquire)};
-        core_.process(out, numOut, in, numIn, numSamples, outputs);
+        CallbackTiming timing;
+        if (context.hostTimeNs != nullptr)
+            timing.hostTimeNs = *context.hostTimeNs;
+        timing.skippedFrames = wasapiSkippedFrames();
+        if (numIn > 0) {
+            timing.inputLoss = wasapiInputLoss();
+            if (timing.inputLoss.empty() && inputXrunDevice_ != nullptr)
+                timing.xrunCount = inputXrunDevice_->getXRunCount();
+        }
+        core_.process(out, numOut, in, numIn, numSamples, outputs, timing);
     }
 
     void audioDeviceStopped() override {
         hasOutputGrant_.store(false, std::memory_order_release);
+        inputXrunDevice_ = nullptr;
         if (core_.isOpen() && !stoppedDevice_)
             stoppedDevice_ = currentDevice_;
         core_.close();
@@ -159,6 +177,7 @@ public:
     [[nodiscard]] const OpenResult& lastOpen() const { return last_; }
 
 private:
+    juce::AudioIODevice* inputXrunDevice_ = nullptr;
     struct DeviceName {
         juce::String type, name;
         bool operator==(const DeviceName&) const = default;

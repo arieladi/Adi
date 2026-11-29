@@ -191,6 +191,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::optional<std::string> takeFormatProblem();
     void release() override;
     void process(const engine::AudioIo &) noexcept override;
+    void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override;
     Store &store() noexcept { return *store_; }
     engine::ProjectView &view() noexcept { return view_; }
     OpSubmitter &ops() noexcept { return ops_; }
