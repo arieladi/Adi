@@ -113,10 +113,17 @@ class SampleTile final : public juce::Component,
                          public juce::DragAndDropTarget {
   public:
     struct DeclaredSlot { std::int32_t id; juce::String name; };
+    struct CardPlayback {
+        double start = 0., end = 1., length = 1., loopLength = 1.;
+        bool loop = false;
+        bool operator==(const CardPlayback &) const = default;
+    };
     SampleTile(DeviceChainStrip &, std::int64_t device, std::vector<DeclaredSlot>);
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
     bool isInterestedInFileDrag(const juce::StringArray &files) override { return !files.isEmpty(); }
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragExit(const juce::StringArray &) override;
@@ -127,6 +134,7 @@ class SampleTile final : public juce::Component,
     void itemDropped(const SourceDetails &) override;
     // Refresh the selected slot from the project snapshot.
     void refresh();
+    void setCardPresentation(bool compact, std::optional<CardPlayback> playback = {});
     // A file dropped: assigns the slot (one undo step), or says why not.
     bool drop(const juce::String &path);
     enum class State { Empty, Loaded, Missing };
@@ -139,6 +147,7 @@ class SampleTile final : public juce::Component,
     HotSwapButton hotSwapButton;
     RevealSampleButton reveal;
     std::function<bool()> targetValid;
+    std::function<bool(const std::string &, engine::ParamEventKind, double)> cardTrimGesture;
     const std::int64_t device;
     std::int32_t slot;
     juce::String slotName;
@@ -146,10 +155,16 @@ class SampleTile final : public juce::Component,
   private:
     void choose(const DeclaredSlot &);
     void setDropPreview(bool);
+    void paintCardPlayback(juce::Graphics &) const;
+    int cardSideWidth() const noexcept;
     DeviceChainStrip &strip_;
     std::vector<DeclaredSlot> slots_;
     State state_ = State::Empty;
     bool dropPreview_ = false;
+    bool cardCompact_ = false;
+    std::optional<CardPlayback> cardPlayback_;
+    struct TrimDrag { std::string parameter; double initial; int origin; };
+    std::optional<TrimDrag> trimDrag_;
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
     WaveformCache *waveformsSeen_ = nullptr;

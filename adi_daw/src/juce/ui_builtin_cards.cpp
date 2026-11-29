@@ -15,6 +15,7 @@
 #include "builtin_cards/resonators.hpp"
 #include "builtin_cards/vocoder.hpp"
 #include "builtin_cards/shaper.hpp"
+#include "builtin_cards/oneshot.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -51,7 +52,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper};
+        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
@@ -308,6 +309,8 @@ struct DevicePanelView::BuiltinCard {
 void DevicePanelView::presentBuiltinCard() {
     const auto *design = data && !mixCard_ && data->format == "internal" && !data->plugin
         ? builtin_card::profileFor(data->uid) : nullptr;
+    if (design && data->uid == "org.adidaw.builtin.oneshot" && builtin_card::value(*data, "1") > .75)
+        design = nullptr; // Slice uses the current editor until its sheet is agreed.
     if (design && !data->parameters().empty() &&
         std::none_of(design->face.controls.begin(), design->face.controls.end(), [&](const auto &control) {
             const auto paramId = design->resolve ? design->resolve(control.id, *data, design->initial) : control.id;
@@ -394,6 +397,7 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     card.expand.setBounds(getWidth() - (hotSwapButton.isVisible() ? 37 : 20), 1, 16, 15);
     if (card.expand.isVisible()) title.setBounds(title.getBounds().withTrimmedRight(17));
     if (!view || folded || !data) {
+        if (sample) sample->setCardPresentation(false);
         for (auto &list : card.selectors)
             for (auto &button : list) button->setVisible(false);
         for (auto &control : controls) control->setCardControl(nullptr);
@@ -404,8 +408,22 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
     card.graph = place(body, view->graph);
     card.decoration = place(body, view->decoration);
     card.meter = place(body, view->meter);
-    if (sample && view->sample.w > 0 && view->sample.h > 0)
-        sample->setBounds(place(body, view->sample));
+    if (sample && view->sample.w > 0 && view->sample.h > 0) {
+        const auto sampleBounds = place(body, view->sample);
+        sample->setBounds(sampleBounds);
+        if (data->uid == "org.adidaw.builtin.oneshot") {
+            const bool classic = builtin_card::value(*data, "1") < .25;
+            sample->cardTrimGesture = [this](const std::string &parameter, engine::ParamEventKind kind, double normalized) {
+                return editFunctionParameter(parameter, kind, normalized);
+            };
+            sample->setCardPresentation(sampleBounds.getHeight() < 80, SampleTile::CardPlayback{
+                builtin_card::value(*data, "2"), builtin_card::value(*data, "3", 1.),
+                classic ? .0001 + .9999 * builtin_card::value(*data, "4", 1.) : 1.,
+                .0001 + .9999 * builtin_card::value(*data, "6", 1.), classic && builtin_card::value(*data, "5") >= .5});
+        } else {
+            sample->setCardPresentation(false);
+        }
+    }
     for (std::size_t selectorIndex = 0; selectorIndex < card.selectors.size(); ++selectorIndex) {
         auto &buttons = card.selectors[selectorIndex];
         const auto spec = std::find_if(view->selectors.begin(), view->selectors.end(), [selectorIndex](const auto &item) {

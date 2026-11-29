@@ -6276,19 +6276,18 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     }
     auto &tile = *panels[0]->sample;
-    int controlsRight = 0;
-    for (const auto &control : panels[0]->controls)
-        if (control->isVisible())
-            controlsRight = std::max(controlsRight, control->getRight());
+    const auto overlapsControl = std::ranges::any_of(panels[0]->controls, [&](const auto &control) {
+        return control->isVisible() && control->getBounds().intersects(tile.getBounds());
+    });
     check(tile.isVisible() && tile.slot == 1 && tile.slotName == "Sample" && tile.state() == SampleTile::State::Empty &&
-              tile.getX() >= controlsRight && tile.getRight() <= panels[0]->getWidth() && tile.getHeight() >= 40,
-          "the tile is OneShot's declared slot 1, \"Sample\", empty, beside the controls and inside the panel");
+              !overlapsControl && panels[0]->getLocalBounds().contains(tile.getBounds()) && tile.getHeight() >= 40,
+          "OneShot's declared Sample tile is empty and fits inside the card without covering controls");
     check(!tile.slotChooser.isVisible() && tile.hotSwapButton.isVisible(), "a single slot offers Hot-Swap without a chooser");
     tile.hotSwapButton.onClick();
     check(swappingDevice == dev && swappingSlot == 1, "the sample tile opens the Browser for its exact slot");
     const auto wav = dir / "oneshot-sample.wav";
     {
-        std::array<float, 256> samples{};
+        std::array<float, 2048> samples{};
         for (std::size_t i = 0; i < samples.size() / 2; ++i)
             samples[i] = i % 2 == 0 ? .75f : -.75f;
         audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
@@ -6309,11 +6308,16 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
               document->ops().nextUndo()->label == "Assign device sample",
           "a file dropped from the desktop loads OneShot's slot 1, one undo step; the tile shows it loaded");
     const auto wave = tile.waveformBounds();
-    check(tile.getWidth() == 90 && tile.getHeight() == 84 && tile.fileName() == "oneshot-sample.wav" &&
-              tile.getTooltip() == tile.fileName() && tile.fileNameBounds() == juce::Rectangle<int>(6, 20, 78, 14) &&
-              wave == juce::Rectangle<int>(6, 35, 78, 29) && tile.reveal.getBounds() == juce::Rectangle<int>(26, 66, 17, 15) &&
-              tile.hotSwapButton.getBounds() == juce::Rectangle<int>(4, 66, 17, 15) &&
-              tile.clear.getBounds() == juce::Rectangle<int>(50, 67, 36, 13) && tile.reveal.isVisible() && tile.reveal.isEnabled(),
+    const std::array regions{wave, tile.fileNameBounds(), tile.reveal.getBounds(),
+                             tile.hotSwapButton.getBounds(), tile.clear.getBounds()};
+    bool fits = true;
+    for (std::size_t region = 0; region < regions.size(); ++region) {
+        fits &= !regions[region].isEmpty() && tile.getLocalBounds().contains(regions[region]);
+        for (std::size_t other = 0; other < region; ++other)
+            fits &= !regions[region].intersects(regions[other]);
+    }
+    check(fits && tile.fileName() == "oneshot-sample.wav" && tile.getTooltip() == tile.fileName() &&
+              tile.reveal.isVisible() && tile.reveal.isEnabled(),
           "SC-291: the loaded tile fits the full filename tooltip, waveform and folder action beside Hot-Swap and Clear");
     tile.reveal.onClick();
     check(revealedSamples.size() == 1 && std::filesystem::equivalent(revealedSamples.front(), wav),
