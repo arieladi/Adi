@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Redux
+
+**PR requested** · `basics/device-panels-chain` · [`388dd0bddb`](https://github.com/arieladi/Adi/commit/388dd0bddb9a17283313193615498e583f4849dd)
+
+Rate and Bits share the main row. Jitter, Shape, Octave and Dry/Wet sit above the Pre, Post and DC Shift row.
+
+[Sheet 4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-4.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved redux](device-panels/redux-sheet.png) | ![Built redux](device-panels/redux.png) |
+
 ## Overdrive
 
 **PR requested** · `basics/device-panels-chain` · [`ab008e69f3`](https://github.com/arieladi/Adi/commit/ab008e69f3f0c34fe38340d66239b6aeeb47a811)
