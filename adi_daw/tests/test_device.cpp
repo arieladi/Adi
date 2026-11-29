@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -573,6 +574,13 @@ std::unique_ptr<Store> makeArrangementRateProject(const std::filesystem::path& d
 
 enum class ArrangementRatePath { Success, Reopen, Refused, RefusedLocate, RefusedLateLocate, RefusedLoop, RefusedPlayStop, LateLocate, SameSampleLocate, Fallback, SavedLoop };
 
+void warmArrangementRateCursor(ArrangementRateFixture& fixture) {
+    auto run = fixture.session.transport();
+    run.play();
+    if (!fixture.session.clips()->primeAt(run, std::chrono::seconds(3)))
+        throw std::runtime_error("warm the held Arrangement reference");
+}
+
 DeviceTransport checkArrangementRateFirstBlock(ArrangementRateFixture& test, Store& store,
                                                double rate, std::int64_t expected, bool checkLoop = false) {
     ArrangementRateFixture reference(store, rate);
@@ -580,10 +588,7 @@ DeviceTransport checkArrangementRateFirstBlock(ArrangementRateFixture& test, Sto
     reference.render();
     if (!reference.probe.clock) throw std::runtime_error("missing new-rate reference clock");
     const auto refClock = *reference.probe.clock;
-    auto referenceRun = reference.session.transport();
-    referenceRun.play();
-    const auto ready = reference.session.clips()->primeAt(referenceRun, std::chrono::seconds(3));
-    if (!ready) throw std::runtime_error("explicit independent reference warm");
+    warmArrangementRateCursor(reference);
     reference.render(true);
     check(reference.driver.readyOnPlay && reference.driver.rendered &&
           reference.pcm[0] != std::array<float, 32>{} &&
@@ -873,6 +878,88 @@ void testStoppedRateColdAdmission(Store& store) {
     checkArrangementRateFirstBlock(test, store, 96000, 254278);
 }
 
+void testStoppedArrangementRatePdc() {
+    section("stopped Arrangement rate change clears and reprimes real mixer compensation");
+    test::TempDirectory directory{"arrangement-rate", "compensated"};
+    auto store = makeArrangementRateProject(directory.path(), 1);
+    // ADR-0172. An early second strip reports positive latency at the
+    // mixer. Its silent path makes the dry WAV arrive through real main PDC.
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'audio','Silent early strip',1);"
+                     "INSERT INTO mixer_strip(track_id,delay_samples) VALUES(2,-17);");
+
+    constexpr auto oldDelay = 17;
+    constexpr auto newDelay = 34;
+    constexpr std::int64_t held = 127139, expected = 254278;
+    ArrangementRateFixture test(*store);
+    auto& transport = test.session.transport();
+    transport.locate(held - 32);
+    warmArrangementRateCursor(test);
+    test.render(true);
+    const auto hasOldAudio = std::ranges::any_of(test.pcm[0], [](float sample) { return sample != 0.f; });
+    check(test.driver.readyOnPlay && test.driver.rendered && hasOldAudio && transport.position() == held &&
+          test.session.graph().renderedLatency() == oldDelay &&
+          std::ranges::all_of(test.pcm[0] | std::views::take(oldDelay), [](float sample) { return sample == 0.f; }),
+          "the old 17-frame line renders part of the crop and still has queued WAV input");
+    transport.play(false); // Pause between callbacks without draining the old line.
+    const auto revision = transport.revision();
+    const auto locate = transport.lastLocateRevision();
+    const auto carried = test.session.graph().stats().historyCarried;
+    check(test.core.changeBlockSize(96000, 512, 64).opened && test.session.deviceFormatReady(96000, 64) &&
+          !transport.playing() && transport.position() == expected && transport.revision() == revision + 1 &&
+          transport.lastLocateRevision() == locate &&
+          test.session.graph().currentGraph()->latencySamples() == newDelay,
+          "the new hardware graph holds physical time and doubles actual mixer compensation");
+
+    ArrangementRateFixture reference(*store, 96000);
+    reference.session.transport().locate(expected);
+    warmArrangementRateCursor(reference);
+    ArrangementRateFixture dry(*store, 96000);
+    if (!dry.session.setDelayCompensation(false))
+        throw std::runtime_error("build independent uncompensated stereo reference");
+    dry.session.transport().locate(expected);
+    warmArrangementRateCursor(dry);
+
+    constexpr std::size_t cropFrames = 128;
+    const auto capture = [&](ArrangementRateFixture& fixture) {
+        std::array<std::array<float, cropFrames>, 2> output{};
+        std::optional<DeviceTransport> firstClock;
+        const auto blockFrames = fixture.pcm[0].size();
+        bool wrote = true;
+        for (std::size_t offset = 0; offset < cropFrames; offset += blockFrames) {
+            const auto previousBlocks = fixture.probe.blocks;
+            fixture.render(offset == 0);
+            if (offset == 0 && fixture.probe.blocks > previousBlocks) firstClock = fixture.probe.clock;
+            wrote = wrote && fixture.driver.rendered;
+            for (std::size_t channel = 0; channel < output.size(); ++channel)
+                std::copy(fixture.pcm[channel].begin(), fixture.pcm[channel].end(), output[channel].data() + offset);
+        }
+        check(fixture.driver.readyOnPlay && wrote && firstClock && firstClock->sample == expected &&
+              fixture.probe.rate == 96000 && fixture.session.transport().position() == expected + static_cast<std::int64_t>(cropFrames),
+              "the 96 kHz crop starts from the ready held clock and renders without a separate pre-roll callback");
+        return std::pair{output, firstClock};
+    };
+
+    const auto [actual, clock] = capture(test);
+    const auto [compensated, referenceClock] = capture(reference);
+    const auto [uncompensated, dryClock] = capture(dry);
+    check(test.session.graph().renderedLatency() == newDelay && reference.session.graph().renderedLatency() == newDelay &&
+          dry.session.graph().renderedLatency() == 0 && test.session.graph().stats().historyCarried == carried,
+          "the selected PDC line uses only newly prepared 96 kHz history");
+    check(clock && referenceClock && dryClock && clock->quarterNotes == referenceClock->quarterNotes &&
+          clock->quarterNotes == dryClock->quarterNotes && actual == compensated,
+          "all 128 stereo frames and initial hosted phase match a separately loaded exact-rate graph");
+
+    bool followsDry = true;
+    for (std::size_t channel = 0; channel < actual.size(); ++channel)
+        for (std::size_t i = 0; i < cropFrames; ++i) {
+            const auto expectedSample = i < newDelay ? 0.f : uncompensated[channel][i - newDelay];
+            followsDry = followsDry && actual[channel][i] == expectedSample;
+        }
+    check(followsDry && uncompensated[0][0] > 0.f && uncompensated[1][0] < 0.f &&
+          actual[0][newDelay] > 0.f && actual[1][newDelay] < 0.f,
+          "both channels stay silent for exactly 34 frames, then play the signed WAV from the held physical cursor");
+}
+
 void testStoppedArrangementRate() {
     test::TempDirectory linear{"arrangement-rate", "linear"};
     test::TempDirectory complex{"arrangement-rate", "complex"};
@@ -891,6 +978,7 @@ void testStoppedArrangementRate() {
     testStoppedRateDirections(*first);
     testStoppedRateDistinctGrants(*first);
     testStoppedRateColdAdmission(*first);
+    testStoppedArrangementRatePdc();
 }
 
 }  // namespace
