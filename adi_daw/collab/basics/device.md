@@ -202,3 +202,5 @@ to sheet 2. [Win’s first sheet at `f834e6d40`](https://github.com/arieladi/Adi
   DSP code; `session.cpp` changes only on a sample-rate change. Not proved against origin/main here (a
   full build of main is hours); CI's run of the suite is the one to read.
 - Not in this queue: SC-393.
+
+29 November · PR requested for `basics/device-chain` at `80be659692df79c47596d340594937f5eb5dfb4b`. Linux gates and native MSVC build passed. The inherited Windows SC-313 Shell failure is fixed in current main, which merges cleanly. [Integration log](https://github.com/arieladi/Adi/blob/basics/integrate-log/adi_daw/collab/basics/integrate.md)
