@@ -426,7 +426,7 @@ bool Launcher::preparedFollowersCanceled(const Track& track, std::uint64_t token
 }
 
 void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
-                         const LaunchView& view, std::int64_t now) noexcept {
+                         const LaunchView& view, std::int64_t now, std::uint64_t requestId) noexcept {
     // The owner has already published this scene's clock. Its performed
     // boundary must remain paired with that published timing generation.
     if (userScene_ && userScene_->preparedToken &&
@@ -448,6 +448,7 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
         const auto grid = !all || stopAllUsesGlobalLaunchQuantization ? block.global : LaunchQuantization::None;
         Pending stop{Action::Stop,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
         stop.explicitImmediateStopTrack = !all && grid == LaunchQuantization::None;
+        if (all && block.global == LaunchQuantization::None) stop.immediateStopAllRequest = requestId;
         const auto preparedThrough = std::max({request.preparedSceneToken,
             block.preparedScene ? block.preparedScene->token : 0, userScene_ ? userScene_->preparedToken : 0});
         if (all) {
@@ -736,12 +737,14 @@ bool Launcher::transition(Track& track, const LaunchBlock& block, const LaunchVi
     const auto sample = block.sample + offset;
     const auto oldFramesUntilEnd = previous.fade && projectedEnd >= 0 && projectedEnd != lastTick
         ? std::max(projectedEnd,sample) - sample : -1;
+    const auto stopAllRequest = pending.admission == admission_ ? pending.immediateStopAllRequest : 0;
     const LaunchTransition edge{track.id,previous.clip,track.run.clip,track.run.sourceTick,
         sample,tick,offset,track.run.arrangement,previous.serial,track.run.serial,followOrdinal,
         track.run.velocity,track.run.fade,oldLap.startFrame >= 0 ? oldLap.tickAt(0) : previous.pcmAnchorTick,elapsed,
         previous.frames,previous.velocity,previous.fade,previous.anchorTick,previous.anchorSourceTick,
         oldLap.startFrame >= 0 ? oldLap.originFrame() : previous.legacyRawAnchorFrame,oldFramesUntilEnd,
-        previous.legacyRawAnchorFrame >= 0 && previous.legacyRawFixedBpm == 0,pending.explicitImmediateStopTrack};
+        previous.legacyRawAnchorFrame >= 0 && previous.legacyRawFixedBpm == 0,pending.explicitImmediateStopTrack,
+        stopAllRequest};
     if (sink.transition) sink.transition(sink.context,edge);
     if (block.followActionsEnabled && sink.followOnLaunch && edge.newClip != 0) {
         const auto follow = sink.followOnLaunch(sink.context,edge);
@@ -1096,7 +1099,9 @@ void Launcher::drain(const LaunchBlock& block, const LaunchView& view, std::int6
             }
         } else if (std::all_of(gesture.begin(),gesture.end(),
                         [&](const auto& request) { return valid(request,block,view); })) {
-            for (const auto& request : gesture) applyUser(request,block,view,now);
+            // Reserve zero for the ordinary Stop route at sequence wrap.
+            for (std::size_t i=0; i<gesture.size(); ++i)
+                applyUser(gesture[i],block,view,now,result.firstSequence+i+1);
         }
         // A producer may refill the ring while it is drained. Bound the
         // callback's admission work even under continuous owner activity.

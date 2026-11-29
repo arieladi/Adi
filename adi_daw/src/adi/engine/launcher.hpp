@@ -111,6 +111,8 @@ struct LaunchTransition {
     std::int64_t oldFramesUntilMusicalEnd = -1;
     bool oldRawProjectAperture = false;
     bool explicitImmediateStopTrack = false;
+    // The winning Global None Stop All request from the current drain.
+    std::uint64_t immediateStopAllRequest = 0;
 };
 
 struct NativeLinkedFollowAuthority {
@@ -302,6 +304,7 @@ private:
         bool recheckNativeLoopCue = false;
         bool explicitImmediateStopTrack = false;
         NativeLinkedFollowAuthority nativeAuthority{};
+        std::uint64_t immediateStopAllRequest = 0;
     };
     [[nodiscard]] static bool supportsNativeLoopCue(const Pending&, const LaunchSlot*, LaunchSink) noexcept;
     struct Run {
@@ -361,7 +364,8 @@ private:
     void drainRegionEdits(const LaunchBlock&, const LaunchView&) noexcept;
     void queueStop(Track&, const Pending&, std::uint64_t preparedThrough) noexcept;
     [[nodiscard]] bool preparedFollowersCanceled(const Track&, std::uint64_t token) const noexcept;
-    void applyUser(const LaunchRequest&, const LaunchBlock&, const LaunchView&, std::int64_t) noexcept;
+    void applyUser(const LaunchRequest&, const LaunchBlock&, const LaunchView&, std::int64_t now,
+                   std::uint64_t requestId) noexcept;
     void armUserScene(ScenePending, float velocity, const LaunchBlock&, const LaunchView&,
                       std::int64_t now) noexcept;
     void applyFollow(const LaunchFollowRequest&, const LaunchBlock&, const LaunchView&,

@@ -82,6 +82,7 @@ public:
     struct PopResult {
         PopStatus status = PopStatus::Empty;
         std::size_t size = 0;
+        std::uint64_t firstSequence = 0; // logical position of the first request on Ready
     };
 
     [[nodiscard]] bool push(std::span<const LaunchRequest> gesture) noexcept {
@@ -116,7 +117,7 @@ public:
         for (std::size_t i = 0; i < size; ++i)
             output[i] = slots_[index(read + i)].request;
         read_.store(read + size, std::memory_order_release);
-        return {PopStatus::Ready, size};
+        return {PopStatus::Ready, size, read};
     }
 
 private:

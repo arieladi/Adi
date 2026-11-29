@@ -8,12 +8,14 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_capture.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/launch_warp_source.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/transport_settings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -4458,7 +4460,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 }
 
 enum class PairedCarryCase {
-    Exact, ExistingTail, ColdPeer, ImmediateStops, SplitImmediateStops, DifferentEnds, OneExplicitStop
+    Exact, ExistingTail, ColdPeer, ImmediateStops, SplitImmediateStops, DifferentEnds, OneExplicitStop,
+    StopAllNone, NaturalEnds, ToggleStop, GateRelease, AllThenTrack, TrackThenAll, StopAllQuarter,
+    TwoStopAll, SplitStopAll
 };
 
 void pairedCarriedRePitch(PairedCarryCase testCase) {
@@ -4467,7 +4471,18 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
     const auto splitImmediate = testCase == PairedCarryCase::SplitImmediateStops;
     const auto differentEnds = testCase == PairedCarryCase::DifferentEnds;
     const auto oneStop = testCase == PairedCarryCase::OneExplicitStop;
-    const auto immediate = testCase == PairedCarryCase::ImmediateStops || splitImmediate || differentEnds || oneStop;
+    const bool splitAll = testCase == PairedCarryCase::SplitStopAll;
+    const bool twoAll = testCase == PairedCarryCase::TwoStopAll;
+    const bool all = testCase == PairedCarryCase::StopAllNone || testCase == PairedCarryCase::StopAllQuarter ||
+        splitAll || twoAll;
+    const bool natural = testCase == PairedCarryCase::NaturalEnds;
+    const bool toggle = testCase == PairedCarryCase::ToggleStop;
+    const bool gateRelease = testCase == PairedCarryCase::GateRelease;
+    const bool allThenTrack = testCase == PairedCarryCase::AllThenTrack;
+    const bool trackThenAll = testCase == PairedCarryCase::TrackThenAll;
+    const bool quantizedAll = testCase == PairedCarryCase::StopAllQuarter;
+    const auto immediate = testCase == PairedCarryCase::ImmediateStops || splitImmediate || differentEnds || oneStop ||
+        all || natural || toggle || gateRelease || allThenTrack || trackThenAll;
     constexpr std::int64_t olderStarts = 2100, olderStops = 2336, queueAfterOlder = 2350;
     constexpr std::int64_t olderClip = 108, olderScene = 62;
     constexpr std::int64_t due = 2400, period = 600, nextCut = 6191, tiedStop = 6600;
@@ -4500,6 +4515,13 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
             "(106,1,0,3,14,1),(107,1,0,3,14,1)");
     if (immediate)
         db.exec("UPDATE clip_launch SET legato=0,launch_mode=0,launch_quant=1 WHERE clip_id IN (106,107)");
+    if (toggle) db.exec("UPDATE clip_launch SET launch_mode=2 WHERE clip_id IN (106,107)");
+    if (gateRelease) db.exec("UPDATE clip_launch SET launch_mode=1 WHERE clip_id IN (106,107)");
+    if (immediate) {
+        SQLite::Statement saved(db,"INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.launchQuantization',?)");
+        saved.bind(1,std::to_string(static_cast<int>(quantizedAll ? LaunchQuantization::Quarter : LaunchQuantization::None)));
+        saved.exec();
+    }
     if (older) {
         fixture.write("older-fade.wav",rate,24'000,.375f,-.3125f);
         db.exec("INSERT INTO scenes(id,ord,name) VALUES(62,11,'Older fade');"
@@ -4623,12 +4645,18 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
         std::array<std::array<LaunchTransition,16>,2> edges{};
         std::array<std::size_t,2> counts{};
     } ledger;
+    std::array<LaunchTransition,32> captureStorage{};
+    LaunchCaptureBuffer capture(captureStorage);
     LaunchAudioDriver driver(2);
     LaunchAudioRuntime runtime(bank,{1,2},dueFrames);
     Transport transport;
     if (!immediate) transport.locate(5);
     transport.play();
-    LaunchQuantization global = LaunchQuantization::None;
+    const auto savedGlobal = readTransportSettings(*fixture.store).launchQuantization;
+    if (immediate)
+        require(savedGlobal == (quantizedAll ? LaunchQuantization::Quarter : LaunchQuantization::None),
+                "load the actual saved transport launch setting");
+    auto global = savedGlobal.value_or(LaunchQuantization::None);
     unsigned admission = 0, captured = 0;
     bool olderTailAtDue = false;
     const auto render = [&](std::int32_t frames) {
@@ -4650,7 +4678,7 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
                     auto& out=*static_cast<Ledger*>(raw);
                     const auto track=edge.track==1 ? 0u : 1u;
                     if (out.counts[track] < out.edges[track].size()) out.edges[track][out.counts[track]++]=edge;
-                },nullptr,nullptr,nullptr,bpm);
+                },nullptr,nullptr,immediate ? &capture : nullptr,bpm);
             if (transport.position()==due) {
                 admission=LaunchAudioCarryTestAccess::pairedCarry(runtime,false);
                 olderTailAtDue=LaunchAudioCarryTestAccess::hasOlderPairTail(runtime);
@@ -4771,12 +4799,35 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
         for (std::size_t i=0;i<tracks.size();++i) prefetch(i,endWindow[i],1);
         require(wait([&] {return gate.held.load()>=0;}) && !reserve(0,endWindow[0],1) &&
                 !reserve(1,endWindow[1],1),"park the worker while both real End pages are still cold");
-        if (oneStop)
+        const LaunchRequest stopAll{LaunchRequestKind::StopAll,{},{},{},incarnation};
+        if (twoAll)
+            require(driver.post(std::array{stopAll,stopAll}),"one later Stop All must win on both tracks in a shared drain");
+        else if (all)
+            require(driver.post(std::array{stopAll}),"post the actual Stop All using the saved transport setting");
+        else if (toggle)
+            postPair(60,targetClips);
+        else if (gateRelease)
+            require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotRelease,1,60,targetClips[0],incarnation},
+                                           LaunchRequest{LaunchRequestKind::SlotRelease,2,60,targetClips[1],incarnation}}),
+                    "release both actual held Gate slots while the old runs are still live");
+        else if (allThenTrack)
+            require(driver.post(std::array{stopAll,stop(0)}),"explicit track Stop overwrites one broadcast recipient");
+        else if (trackThenAll)
+            require(driver.post(std::array{stop(0),stopAll}),"later Stop All overwrites the earlier track request");
+        else if (oneStop)
             require(driver.post(std::array{stop(0)}),"post only the first immediate Stop");
-        else
+        else if (!natural)
             require(driver.post(std::array{stop(0),stop(1)}),"post both immediate Stops as one actual driver batch");
 
-        const auto expected = !differentEnds && !oneStop ? 3u : 0u;
+        const auto expected = testCase == PairedCarryCase::ImmediateStops || splitImmediate ||
+            (all && !quantizedAll) || trackThenAll ? 3u : 0u;
+        const std::array expectedTrackStop{
+            !(all || natural || toggle || gateRelease || trackThenAll),
+            !(all || natural || toggle || gateRelease || allThenTrack || trackThenAll || oneStop)};
+        std::array<std::uint64_t,2> expectedBroadcast{};
+        if (twoAll || trackThenAll) expectedBroadcast = {4,4};
+        else if (all && !quantizedAll) expectedBroadcast = {3,3};
+        else if (allThenTrack) expectedBroadcast = {0,3};
         constexpr std::int32_t stopFrames = fadeFrames+23;
         const auto check = [&](std::int32_t count,std::int32_t elapsed) {
             for (std::size_t i=0;i<tracks.size();++i) {
@@ -4819,7 +4870,7 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
             }
             require(sameSum==(expected==3),"the two actual carriers produce their independent signed sum");
         };
-        if (splitImmediate) {
+        if (splitImmediate || splitAll) {
             check(1,0);
             check(73,1);
             check(stopFrames-74,74);
@@ -4828,13 +4879,28 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
             const auto& edge=ledger.edges[i][1];
             require(ledger.counts[i]==2 && edge.newClip==0 && edge.oldRun==run[i] &&
                     edge.sample==stopAt && edge.offset==0 && edge.oldFade &&
-                    edge.explicitImmediateStopTrack==(i==0 || !oneStop) &&
+                    edge.explicitImmediateStopTrack==expectedTrackStop[i] &&
+                    edge.immediateStopAllRequest==expectedBroadcast[i] &&
                     pages[i]->underrunSamples()==((expected&(1u<<i)) ? 0u : static_cast<unsigned>(fadeFrames)),
                     "ordinary Stop or natural End settles on the same physical deadline and original run");
+            const auto stored = capture.transitions();
+            const auto recorded = std::ranges::find_if(stored,[&](const auto& item) {
+                return item.track==edge.track && item.oldRun==edge.oldRun;
+            });
+            require(!capture.overflowed() && stored.size()==4 && recorded!=stored.end() &&
+                    recorded->sample==edge.sample && recorded->offset==edge.offset &&
+                    recorded->explicitImmediateStopTrack==edge.explicitImmediateStopTrack &&
+                    recorded->immediateStopAllRequest==expectedBroadcast[i],
+                    "the source-layout Capture buffer preserves the actual stop receipt");
         }
-        require(driver.readStatus(rows,status) && rows[0].clip==0 && rows[1].clip==0 &&
-                rows[0].queued.action==LaunchQueuedAction::None && rows[1].queued.action==LaunchQueuedAction::None,
-                "neither old run or queue survives the two Stop settlements");
+        require(driver.readStatus(rows,status) && rows[0].clip==0 && rows[1].clip==0,
+                "neither old run survives the two Stop settlements");
+        const auto queued = quantizedAll ? LaunchQueuedAction::Stop : LaunchQueuedAction::None;
+        require(rows[0].queued.action==queued && rows[1].queued.action==queued,
+                "only the independently later saved Quarter Stop All remains queued");
+        if (quantizedAll)
+            require(rows[0].queued.tick==textproj::kPPQ && rows[1].queued.tick==textproj::kPPQ,
+                    "the saved Quarter Stop All is scheduled beyond the musical Ends");
         oracle={};
         render(23);
         require(compare(23)==3 && captured==0 && ledger.counts==std::array<std::size_t,2>{2,2} &&
@@ -4848,6 +4914,18 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
         require(compare(stopFrames)==3 && ledger.counts==std::array<std::size_t,2>{2,2} &&
                 allocations==0 && audio::callbackFileIo==0,
                 "neither stopped run returns after refill and no callback allocation or file read occurs");
+        if (quantizedAll) {
+            constexpr std::int64_t quarter = 4800;
+            while (transport.position() < quarter+1) {
+                const auto count = static_cast<std::int32_t>(std::min<std::int64_t>(dueFrames,quarter+1-transport.position()));
+                render(count);
+                require(compare(count)==3 && allocations==0 && audio::callbackFileIo==0,
+                        "the stopped tracks stay silent as the transport crosses the later grid");
+            }
+            require(driver.readStatus(rows,status) && rows[0].queued.action==LaunchQueuedAction::None &&
+                    rows[1].queued.action==LaunchQueuedAction::None && ledger.counts==std::array<std::size_t,2>{2,2},
+                    "the later global request clears at Quarter without replaying or adding a false Stop edge");
+        }
         return;
     }
 
@@ -5075,6 +5153,14 @@ void exactImmediatePairStops() {
                            PairedCarryCase::DifferentEnds,PairedCarryCase::OneExplicitStop})
         pairedCarriedRePitch(test);
     std::puts("PASS -- immediate exact-End Stop pairs carry both independent Fades together");
+}
+
+void exactImmediatePairStopAll() {
+    for (const auto test : {PairedCarryCase::NaturalEnds,PairedCarryCase::StopAllNone,PairedCarryCase::StopAllQuarter,
+                           PairedCarryCase::ToggleStop,PairedCarryCase::GateRelease,PairedCarryCase::AllThenTrack,
+                           PairedCarryCase::TrackThenAll,PairedCarryCase::TwoStopAll,PairedCarryCase::SplitStopAll})
+        pairedCarriedRePitch(test);
+    std::puts("PASS -- one winning immediate Stop All carries both independent native End Fades");
 }
 
 void scheduledBeatsCarryRange() {
@@ -5498,6 +5584,7 @@ int main() {
         settledGainStoppedNativeEnd();
         exactEndStopTwoTrack();
         exactImmediatePairStops();
+        exactImmediatePairStopAll();
         pairedCarriedRePitch(PairedCarryCase::Exact);
         pairedCarriedRePitch(PairedCarryCase::ExistingTail);
         pairedCarriedRePitch(PairedCarryCase::ColdPeer);

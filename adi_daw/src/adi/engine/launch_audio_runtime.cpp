@@ -1727,7 +1727,11 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         };
         std::array<PairedCarry,2> paired{};
         bool pairStops = false;
-        std::array<bool,2> exactStops{};
+        struct ExactStop {
+            bool track = false;
+            std::uint64_t allRequest = 0;
+        };
+        std::array<ExactStop,2> exactStops{};
     };
     if (streamSample < 0 || streamSample > std::numeric_limits<std::int64_t>::max() - frames) {
         observer = nullptr;
@@ -1768,7 +1772,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         }
         const auto oldCount = call.driver.tailCount_;
         call.runtime.fadeOut(call.driver, *outgoing, edge, call.offset + edge.offset, call.frames);
-        if (call.pairStops && edge.explicitImmediateStopTrack && edge.newClip == 0 && edge.oldFade &&
+        if (call.pairStops && (edge.explicitImmediateStopTrack || edge.immediateStopAllRequest != 0) &&
+            edge.newClip == 0 && edge.oldFade &&
             edge.oldFramesUntilMusicalEnd == 0 && edge.offset == 0 && call.offset == 0) {
             const auto index = call.runtime.stopCaptureIndex(edge.track);
             const auto& observed = *call.runtime.observedStopEndpoint_[index];
@@ -1779,7 +1784,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 observed.end.anchorTick == edge.oldClockAnchorTick &&
                 observed.end.anchorSourceTick == edge.oldClockAnchorSourceTick &&
                 call.driver.gains_.hasSettledMultiplier(edge.track,edge.oldClip,edge.oldRun,observed.multiplier))
-                call.exactStops[index] = true;
+                call.exactStops[index] = {edge.explicitImmediateStopTrack,edge.immediateStopAllRequest};
         }
         if (carriedReset && call.driver.tailCount_ == oldCount + 1) {
             const auto& tail = call.driver.tails_.data()[oldCount];
@@ -2251,7 +2256,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     for (const auto& planned : context.paired)
         if (planned.reader && !planned.admitted) planned.reader->releaseCue();
     if (pairedStop) {
-        if (context.exactStops.front() && context.exactStops.back())
+        const auto& first = context.exactStops.front();
+        const auto& second = context.exactStops.back();
+        const bool sameBroadcast = first.allRequest != 0 && first.allRequest == second.allRequest;
+        if ((first.track && second.track) || sameBroadcast)
             attachPairedStopEndpoints(driver);
         if (driver.tailCount_ != 0 || ranges_.front().tailCount != 0 || ranges_.back().tailCount != 0)
             stopEndpointToObserve_.fill(std::nullopt);
