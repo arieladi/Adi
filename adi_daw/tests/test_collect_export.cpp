@@ -164,19 +164,39 @@ void collectionCancellation() {
     f.add("two.wav", "second sample", 2);
     const auto before = digestProject(*f.store).text;
     const auto output = f.temp.path() / "portable.zip";
+    const auto phaseName = [](ArchivePhase phase) {
+        switch (phase) {
+            case ArchivePhase::Snapshot: return "Snapshot";
+            case ArchivePhase::CollectMedia: return "CollectMedia";
+            case ArchivePhase::WriteArchive: return "WriteArchive";
+            case ArchivePhase::Publish: return "Publish";
+        }
+        return "Unknown";
+    };
     for (const auto phase : {ArchivePhase::Snapshot, ArchivePhase::CollectMedia,
                              ArchivePhase::WriteArchive, ArchivePhase::Publish}) {
         std::stop_source stop;
         bool sawBoundary = false;
+        std::optional<media::ArchiveProgress> lastProgress;
         const auto result = media::collectExport(f.store->path(), output, {stop.get_token(),
             [&](media::ArchiveProgress progress) {
+                lastProgress = progress;
                 if (progress.phase != phase ||
                     (phase == ArchivePhase::WriteArchive && progress.entriesWritten == 0)) return;
                 sawBoundary = true;
                 stop.request_stop();
             }});
-        check(sawBoundary && result.cancelled && !result.ok && !fs::exists(output),
-              "cancellation at a worker boundary publishes no archive");
+        const bool outputExists = fs::exists(output);
+        const bool cancelled = sawBoundary && result.cancelled && !result.ok && !outputExists;
+        if (!cancelled) {
+            std::printf("Archive cancellation requested at %s, last progress %s (%zu entries), "
+                        "reached=%d cancelled=%d ok=%d output=%d: %s\n",
+                        phaseName(phase),
+                        lastProgress ? phaseName(lastProgress->phase) : "(none)",
+                        lastProgress ? lastProgress->entriesWritten : 0,
+                        sawBoundary, result.cancelled, result.ok, outputExists, result.error.c_str());
+        }
+        check(cancelled, "cancellation at a worker boundary publishes no archive");
         bool stageRemains = false;
         for (const auto& entry : fs::directory_iterator(f.temp.path()))
             stageRemains = stageRemains || entry.path().filename().string().starts_with(".adi-media-");
