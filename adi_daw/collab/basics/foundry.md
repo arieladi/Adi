@@ -5,6 +5,7 @@
 | Item | Branch and head | What changed | How it was proved | State |
 |---|---|---|---|---|
 | D1.1 session | `basics/foundry-chain` `d440fe98e` | One start consent for a uniquely owned folder, a stopped-transport heavy job, background cancellation, time and disk limits, and whole-folder Trash. The Window seat’s existing backup Trash adapter supplies the recycle-only native operation. | The headless strict build passed consent, admission, Stop, limits and Trash tests. Removing the post-consent directory check reproduced the folder-replacement failure. | PR requested. Native MSVC verification is tracked below. |
+| D1.2 seeded walk | `basics/foundry-chain` `c1616c6eb` | Read OneShot’s declared writable controls and keep all 41 settings. The stable seeded rules vary selected pitch, envelope, gain and filter controls and carry the rest at their defaults. | The Werror native-runtime test passed. Ignoring the seed failed the distinct-patch assertion. The built-in Sampler inventory has 24 controls. | PR requested. |
 
 ## Reservations
 
@@ -17,3 +18,7 @@ A. The opening picture needs to show where the user starts a session and sees it
 B. The job picture needs to place stopped transport, progress, Cancel and a budget stop. I recommend the shared background-job surface wherever that picture places it.
 
 C. The Browser picture needs to place completed and partial sessions, playable sounds, each recipe, the kit, and Discard Session. I recommend a Foundry source with one group per session and a discard command on the group.
+
+## Verification
+
+Native MSVC `/WX` verification uses a separate [Windows-only job](https://github.com/arieladi/Adi/actions/runs/46264382536) so it does not queue other platforms.
