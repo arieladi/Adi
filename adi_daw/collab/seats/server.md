@@ -1,3 +1,5 @@
+Continued in [held/server-log](https://github.com/arieladi/Adi/blob/held/server-log/adi_daw/collab/held/server.md).
+
 ## Still unbuilt
 
 - Production app activation needs the AGT-02/03 changes to land, a host
