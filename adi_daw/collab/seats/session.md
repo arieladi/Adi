@@ -6,7 +6,7 @@ Session engine seat taken on 27 November 2026.
 - TM-SV-03 still needs durable PCM preparation from authored edits, prepared replacement for paged, Fade-enabled, mixed MIDI or tempo-bank sources, paged region changes outside fully retained source windows, and immediate Legato in cold ranges that exceed the cache. The explicit engine API has one same-shape resident source handoff. Main now carries the stretcher integration for continuous-tempo Warp, including retained No Stop and tempo-scene Legato cases. Installed Live timing cases remain open.
 - TM-SV-04 still needs conditional clock-bearing Follow Actions, extended history for paged banks, No Stop across incompatible source or gain changes, and tempo changes inside an active Arrangement loop. Resident history tracks multiple performed tempo steps within the PCM budget. Paged playback retains the latest pair of banks. Clock-bearing launches still require one whole buffer for owner preparation. Capture and Insert without selection appends the scene and retains unrelated queued actions, pending the Live reading.
 - Exact Arrangement capture still needs replay for outgoing Fade overlays, Warp beyond the verified authored fixed-tempo case, resampled or converted audio outside tested cases, clip envelopes, and gain or region edits outside the admitted native PCM cases. Fade-tail receipts now refuse unsupported takes before an edit. Moving, shared or order-dependent CC, pitch wheels that exit off-center, interpolated expression across loops, chase or reconstructed tempo, and rejected downstream events still need performed-event proofs.
-- Recording into a slot still needs the live driver and an owner start/stop API. The held model also needs scene-launch status and an owner capture snapshot.
+- Recording into a slot still needs the live driver and an owner start/stop API. The held model needs to adopt the published scene and capture APIs.
 - Durable audio slot recovery needs a journal that carries scene identity and the performed tempo. The existing Arrangement recovery record is refused before arming a slot take.
 
 ## For win
@@ -21,6 +21,16 @@ Session engine seat taken on 27 November 2026.
 - Clock-bearing scene Follow needs conditional publication of the prepared clock, meter, and source graph after the driver arbitrates manual launches and stops at the due sample. The current owner publication makes those clocks visible before that arbitration.
 
 - Main merged the stretcher companion and Session engine, including realtime Warp, retained No Stop playback and Legato. The exact Arrangement capture limits remain listed above. [Stretcher companion](https://github.com/arieladi/Adi/tree/seats/stretcher-session-integration)
+
+## Held Session window
+
+The engine handoff was checked against `held/session-window-chain` at `a3549f134` and its log at `652b39be9`.
+
+- Read `LaunchStatusHeader::pendingScene` with the same status frame as the rows. Zero means no scene is pending. A clip-only queue leaves it zero. With overlapping scene requests the next due scene is shown and the user scene wins a tie.
+- Call `Session::readSceneCaptureSnapshot` on the owner with scratch for all status rows, then prepare and commit Capture and Insert. A graph change can require waiting for a completed callback from the new generation. Use the same Store that published it. The setup helper for the staged 1.26 fixture can be removed when the held branch merges this schema.
+- The held branch returns `recordInto` on an armed empty-slot click. It still needs the audio callback start/stop handoff documented in the slot recording entry when that item lands.
+- The held command builder emits one batch for a group. Filter members by the engine's launch-enabled track rows before posting it. A frozen member or a track monitored In is unavailable and would otherwise make the whole mixed batch fail.
+- Scene colour still needs `scene.setColor`, requested for reservation in the held log. Edit Info Text depends on RE-03's `info.setText`. Scene clipboard copies also need a window policy for Jump destinations among copied scenes before remapping them to the copies' IDs.
 
 ## Queue
 
@@ -74,6 +84,7 @@ Session engine seat taken on 27 November 2026.
 | TM-SV-04 RAM mode with resident history | When a normal refresh creates paged audio, prepared the latest two clock banks first and trimmed the owner history after successful publication (`539b3c501`). | The native fixture journals RAM Off and On after three performed tempos and checks the saved setting, exact audio through seeks, and the original performed tempo map. | Pushed. Verified in the full run at `539b3c501`. |
 | 29 November baseline | Advanced the Session chain to `be815bcd4` after PR #849. Main already contains `wincheck/seats/session-chain` at `302bc8d76` and `libcxx/seats/session-chain` at `6ebcbd5ff`. | The Windows range-end shadow fix and stretcher integration are present in this tree. | Pushed. Full headless rerun pending. |
 | TM-SV-02 production format | `76baa905f` installs the scenes, slots, and launch settings in real 1.24 songs and upgrades 1.23 in place. `22000baab` adds the real-song Save As and Collect round trip. `503cac997` declares the native tables in text projection coverage and `72a630357` makes fixture includes explicit. | Validator checks 9 and 9b pass. The C++ fixtures cover migration, older-reader warnings, and Arrangement isolation. Save As reopens without the original media folder and exercises Undo and Redo. | Pushed. Full headless rerun pending. |
+| Held window engine handoff | `000219642` publishes the pending scene and exposes an owner read of the latest coherent Capture and Insert snapshot. `abb8deaf9` documents the scope of the native Session rows in the Arrangement text projection. | The launcher tests exercise clip-only queues, scene overlap and cancellation. The graph fixture uses an audited launch and an old callback completing after a new Store head is published. | Pushed. Full headless rerun pending. |
 
 ## Readings owed
 
