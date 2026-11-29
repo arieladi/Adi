@@ -31,6 +31,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <thread>
@@ -122,6 +123,9 @@ bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64
 }
 namespace {
 constexpr std::size_t slots = 8;
+constexpr std::size_t nativeLoopSlots = 10;
+constexpr std::size_t nativeLoopCacheBudget = 2*1024*1024;
+using RequestedPages = std::array<std::int64_t,nativeLoopSlots>;
 static_assert(std::atomic<std::int64_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 // Clip and sample arithmetic is checked off-thread; leave generous headroom
@@ -180,6 +184,16 @@ struct Page {
     std::atomic<int> state{0};
     std::atomic<std::int64_t> number{-1};
     std::unique_ptr<float[]> data;
+};
+template<std::size_t Capacity>
+struct PageCacheStorage {
+    std::array<Page,Capacity> pages;
+    std::array<Page*,Capacity> admitted{};
+    std::array<std::atomic<std::int64_t>,Capacity> requests;
+
+    PageCacheStorage() noexcept {
+        for (auto& request : requests) request.store(-1,std::memory_order_relaxed);
+    }
 };
 struct PrefixPending {};
 struct WavSource {
@@ -272,21 +286,42 @@ struct Clip {
     std::shared_ptr<WavSource> reader;
     Clip(const Clip&) = delete;
     Clip& operator=(const Clip&) = delete;
-    std::array<Page, slots> pages;
+    // Set once before publication. Ordinary clips own all eight slots
+    // inline. Eligible native loops can use a separate, larger cache.
+    PageCacheStorage<slots> ordinaryCache;
+    std::unique_ptr<PageCacheStorage<nativeLoopSlots>> nativeLoopCache;
+    std::span<Page> pages{ordinaryCache.pages};
     // Only the page writer allocates or releases storage while it owns a slot.
     std::size_t allocatedPages = 0;
     std::chrono::steady_clock::time_point releaseAfter{};
     // Single request producer/renderer only. Admission is a real lease: a
     // worker must not even temporarily claim a page until rendering releases
     // or supersedes it. No callback allocation or shared ownership operation.
-    std::array<Page*,slots> admitted{};
+    std::span<Page*> admitted{ordinaryCache.admitted};
     bool planSparseSegments = false; // audio consumer only
     // The cue lease spans all subreads of a single Session callback.
     bool cueAdmitted = false;
-    std::array<std::atomic<std::int64_t>, slots> requests;
+    std::span<std::atomic<std::int64_t>> requests{ordinaryCache.requests};
     std::atomic<std::uint32_t> requestSeq{0}, underruns{0}, errors{0};
     std::atomic<bool> invalidWarpRate{false};
-    Clip() { for (auto& r : requests) r.store(-1); }
+    Clip() = default;
+    [[nodiscard]] std::size_t pageCapacity() const noexcept { return pages.size(); }
+    void allocateNativeLoopCache(std::size_t& remainingBytes) noexcept {
+        const auto sourcePages=1+(sourceLength-1)/static_cast<std::uint64_t>(pageFrames);
+        if (sourcePages<=slots) return;
+        const auto capacity=static_cast<std::size_t>(std::min<std::uint64_t>(nativeLoopSlots,sourcePages));
+        const auto pageBytes=static_cast<std::size_t>(pageFrames)*channels*sizeof(float);
+        using Storage = PageCacheStorage<nativeLoopSlots>;
+        const auto extraBytes=(capacity-slots)*pageBytes+sizeof(Storage);
+        if (extraBytes>remainingBytes) return;
+        std::unique_ptr<Storage> cache(new (std::nothrow) Storage);
+        if (!cache) return;
+        pages=std::span{cache->pages}.first(capacity);
+        admitted=std::span{cache->admitted}.first(capacity);
+        requests=std::span{cache->requests}.first(capacity);
+        nativeLoopCache=std::move(cache);
+        remainingBytes-=extraBytes;
+    }
     bool warpPending() const noexcept {
         return (warp && warp->pending.load(std::memory_order_acquire)) ||
             (streamingWarp && !streamingWarp->ready());
@@ -334,26 +369,31 @@ struct Clip {
     }
     [[nodiscard]] bool sparseNativePagePlan() const noexcept {
         const auto lastSourceFrame = pageSourceEnd()-1;
-        return streamingWarp && lastSourceFrame/pageFrames >= static_cast<std::int64_t>(slots) &&
+        return streamingWarp && lastSourceFrame/pageFrames >= static_cast<std::int64_t>(pageCapacity()) &&
             streamingWarp->hasVariableForwardNativeLaps();
     }
-    std::array<std::int64_t,slots> wanted(const Transport& t, std::int32_t frames,bool lookAhead=true,
-                                         bool* completeWindow=nullptr) const noexcept {
-        std::array<std::int64_t,slots> out; out.fill(-1);
+    [[nodiscard]] bool needsCompleteNativeWindows() const noexcept {
+        return pageCapacity()>slots || sparseNativePagePlan();
+    }
+    RequestedPages wanted(const Transport& t, std::int32_t frames,bool lookAhead=true,
+                          bool* completeWindow=nullptr) const noexcept {
+        RequestedPages out; out.fill(-1);
         if (completeWindow) *completeWindow = true;
         if (monitorInputOnly || !t.playing()) return out;
         std::size_t used = 0;
         bool complete = true, mandatory = true;
         const auto sourceEnd = pageSourceEnd();
         const bool sparse = sparseNativePagePlan();
+        const auto capacity=pageCapacity();
+        auto pageLimit=capacity;
         auto sourceRange = [&](std::int64_t from, std::int64_t count) {
             // sourceAt never reads at or past the effective source End.
             if(!complete || from<0 || from>=sourceEnd || count<=0) return;
             const auto last=std::min(sourceEnd,from+count)-1;
             for(auto p=from/pageFrames;p<=last/pageFrames;++p) {
-                if (used==slots && (!mandatory || !sparse)) break;
-                if (std::find(out.begin(),out.end(),p)!=out.end()) continue;
-                if (used==slots) { complete=false; break; }
+                if (used==pageLimit && (!mandatory || !sparse)) break;
+                if (std::find(out.data(),out.data()+used,p)!=out.data()+used) continue;
+                if (used==pageLimit) { complete=false; break; }
                 out[used++]=p;
             }
         };
@@ -364,7 +404,7 @@ struct Clip {
             if(to<=from) return;
             if (r3Warp) { sourceRange(from,to-from); return; }
             if (streamingWarp) {
-                const bool fits = sourceEnd > 0 && (sourceEnd-1)/pageFrames < static_cast<std::int64_t>(slots);
+                const bool fits = sourceEnd > 0 && (sourceEnd-1)/pageFrames < static_cast<std::int64_t>(capacity);
                 const bool covered = streamingWarp->sourceRanges(from, to-1, [&](audio::WarpSourceRange range) {
                     sourceRange(range.first, range.last-range.first);
                 }, fits ? sourceEnd : 0,sparse);
@@ -406,6 +446,7 @@ struct Clip {
             return out;
         }
         mandatory = false;
+        pageLimit=std::max(used,slots);
         if (lookAhead) {
             timelineRange(warmStartFrame, warmStartFrames);
             horizon(ClipPlayback::readAheadFrames(rate));
@@ -420,21 +461,25 @@ struct Clip {
         }
         return out;
     }
-    void request(const std::array<std::int64_t,slots>& w) noexcept {
-        // The same horizon lasts across many callbacks. Keep an in-flight
-        // worker snapshot valid until the single producer changes its pages.
-        if(std::equal(w.begin(),w.end(),requests.begin(),[](auto page,const auto& requested) {
-            return page==requested.load(std::memory_order_relaxed);
-        }))return;
+    void request(std::span<const std::int64_t> wanted) noexcept {
+        // Keep an in-flight worker snapshot valid if the requested slots
+        // have not changed. Shorter private requests leave the rest empty.
+        const auto requestAt=[&](std::size_t i) { return i<wanted.size() ? wanted[i] : -1; };
+        std::size_t firstChanged=0;
+        while (firstChanged<requests.size() &&
+               requests[firstChanged].load(std::memory_order_relaxed)==requestAt(firstChanged))
+            ++firstChanged;
+        if (firstChanged==requests.size()) return;
         requestSeq.fetch_add(1,std::memory_order_seq_cst);
-        for(std::size_t i=0;i<slots;++i) requests[i].store(w[i],std::memory_order_seq_cst);
+        for (std::size_t i=0; i<requests.size(); ++i)
+            requests[i].store(requestAt(i),std::memory_order_seq_cst);
         requestSeq.fetch_add(1,std::memory_order_seq_cst);
     }
     void releaseAdmission() noexcept {
         if (cueAdmitted) return;
         for(auto& page:admitted)if(page){auto* held=page;page=nullptr;held->state.store(2,std::memory_order_release);}
     }
-    void trimAdmission(const std::array<std::int64_t,slots>& wantedPages) noexcept {
+    void trimAdmission(std::span<const std::int64_t> wantedPages) noexcept {
         if (cueAdmitted) return;
         for(auto& page:admitted)if(page && std::find(wantedPages.begin(),wantedPages.end(),page->number.load(std::memory_order_relaxed))==wantedPages.end()){
             auto* held=page;page=nullptr;held->state.store(2,std::memory_order_release);
@@ -718,10 +763,11 @@ struct Clip {
                 failed=true;errors.fetch_add(1,std::memory_order_relaxed);return false;
             }
         }
-        std::array<std::int64_t,slots> w;
+        RequestedPages requested;
+        const auto w=std::span{requested}.first(requests.size());
         const auto seq=requestSeq.load(std::memory_order_seq_cst);
         if ((seq&1u)!=0) return false;
-        for(std::size_t i=0;i<slots;++i) w[i]=requests[i].load(std::memory_order_seq_cst);
+        for(std::size_t i=0;i<w.size();++i) w[i]=requests[i].load(std::memory_order_seq_cst);
         if(requestSeq.load(std::memory_order_seq_cst)!=seq) return false;
         struct CompletedProbe {
             const ClipPlayback::RequestSnapshotProbeForTest* probe;
@@ -1075,6 +1121,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         }
         if (!known->second) impl_->unavailableMedia.insert(clipId);
     };
+    auto nativeLoopCacheRemaining=nativeLoopCacheBudget;
     for(const auto& row:timelineClips(project->rows)) {
         if(row.kind!="audio") continue;
         const auto a=std::find_if(project->rows.audioClips.begin(),project->rows.audioClips.end(),[&](const auto& x){return x.clipId==row.id;});
@@ -1110,6 +1157,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if (!source) throw MissingClipMedia("missing media");
             if (source->embedded) throw std::runtime_error("embedded media; extract first");
             auto clip=std::make_unique<Clip>();
+            bool nativeLoopCacheEligible=false;
             clip->clipId=row.id; clip->mediaId=source->id; clip->storedBlake3=source->hashBlake3;
             clip->reverse=a->reverse;
             clip->path = mediaPath(*source);
@@ -1519,6 +1567,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
                         static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,
                         exactArrangementEnd,localArrangementFramesPerTick,exactArrangementOrigin,exactSteppedLaps);
+                    nativeLoopCacheEligible=arrangementStreaming && forwardNativeLoop && row.timeBase==0 &&
+                        localArrangementFramesPerTick==0 && warpClock.constantFramesPerTick()==0 &&
+                        clip->reader && clip->channels<=2 && clip->rate==clip->sourceRate && clip->rate<=48000;
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
@@ -1527,6 +1578,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(track==impl_->tracks.end()) { impl_->tracks.push_back(std::make_unique<TrackSource>(transport,maxFrames,channels,row.trackId)); track=impl_->tracks.end()-1; }
             if (clip->r3Warp && warpPlayback == WarpPlayback::Streaming)
                 (*track)->playbackDelay=std::max((*track)->playbackDelay,clip->r3Warp->latencySamples());
+            if (nativeLoopCacheEligible) clip->allocateNativeLoopCache(nativeLoopCacheRemaining);
             (*track)->clips.push_back(clip.get()); impl_->clips.push_back(std::move(clip));
         } catch(const MissingClipMedia& e) {
             impl_->unavailableClips.insert(row.id);
@@ -1744,6 +1796,7 @@ public:
     }
 
 private:
+    // NativePages banks retain the ordinary eight-slot cache.
     using Pages = std::array<std::int64_t,slots>;
 
     static bool append(Pages& pages, std::int64_t page) noexcept {
@@ -2538,13 +2591,14 @@ void ClipPlayback::prefetchSource(Node& node, std::span<const Transport> candida
         auto& clip = *source->clips.data()[index];
         // Mandatory first-frame windows take priority over read-ahead. The
         // launch, loop head and far Legato cue share the existing page cap.
-        std::array<std::int64_t, slots> requested;
+        RequestedPages requested;
         requested.fill(-1);
         auto count = std::size_t{0};
         bool complete = true;
-        const bool sparse = clip.sparseNativePagePlan();
+        const bool exact = clip.needsCompleteNativeWindows();
         for (const auto lookahead : {false, true}) {
             if (!complete) break;
+            const auto capacity=lookahead ? std::max(count,slots) : clip.pageCapacity();
             for (const auto& candidate : candidates) {
                 bool covered;
                 const auto pages = clip.wanted(candidate,source->maxFrames,lookahead,&covered);
@@ -2555,8 +2609,8 @@ void ClipPlayback::prefetchSource(Node& node, std::span<const Transport> candida
                 for (const auto page : pages) {
                     if (page < 0 || std::find(requested.data(),requested.data()+count,page) != requested.data()+count)
                         continue;
-                    if (count == requested.size()) {
-                        if (sparse && !lookahead) complete = false;
+                    if (count == capacity) {
+                        if (exact && !lookahead) complete = false;
                         break;
                     }
                     requested.data()[count++] = page;
@@ -2578,10 +2632,10 @@ bool ClipPlayback::reserveSource(Node& node, const Transport& transport, std::in
     auto& clip = *source->clips.data()[0];
     if (clip.cueAdmitted) return false;
     bool complete;
-    const bool sparse = clip.sparseNativePagePlan();
+    const bool exact = clip.needsCompleteNativeWindows();
     auto required = clip.wanted(transport,frames,false,&complete);
     if (!complete) { clip.releaseAdmission(); return false; }
-    const auto end = required.data() + required.size();
+    const auto end = required.data() + clip.pageCapacity();
     for (const auto& alternate : alternates) {
         const auto extra = clip.wanted(alternate,alternateFrames == 0 ? frames : alternateFrames,false,&complete);
         if (!complete) { clip.releaseAdmission(); return false; }
@@ -2589,7 +2643,7 @@ bool ClipPlayback::reserveSource(Node& node, const Transport& transport, std::in
             if (page < 0 || std::find(required.data(),end,page) != end) continue;
             const auto empty = std::find(required.data(),end,-1);
             if (empty == end) {
-                if (sparse) clip.releaseAdmission();
+                if (exact) clip.releaseAdmission();
                 return false;
             }
             *empty = page;
@@ -2598,13 +2652,14 @@ bool ClipPlayback::reserveSource(Node& node, const Transport& transport, std::in
     clip.trimAdmission(required);
     if (requestAhead) {
         auto ahead = clip.wanted(transport,frames);
-        if (sparse) {
+        if (exact) {
             auto requested = required;
-            const auto limit = requested.data() + requested.size();
+            const auto used=static_cast<std::size_t>(std::find(required.data(),end,-1)-required.data());
+            const auto pageEnd=requested.data()+std::max(used,slots);
             for (const auto page : ahead) {
-                if (page < 0 || std::find(requested.data(),limit,page) != limit) continue;
-                const auto empty = std::find(requested.data(),limit,-1);
-                if (empty == limit) break;
+                if (page < 0 || std::find(requested.data(),pageEnd,page) != pageEnd) continue;
+                const auto empty = std::find(requested.data(),pageEnd,-1);
+                if (empty == pageEnd) break;
                 *empty = page;
             }
             ahead = requested;
@@ -2751,7 +2806,7 @@ std::uint32_t ClipPlayback::readErrors() const noexcept { std::uint32_t n=0;for(
 std::uint64_t ClipPlayback::pageBytesCeiling() const noexcept {
     std::uint64_t bytes = 0;
     for (const auto& clip : impl_->clips)
-        bytes += slots * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
+        bytes += clip->pageCapacity() * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
     return bytes;
 }
 namespace {
@@ -2968,8 +3023,8 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
     const Transport other=alternate?*alternate:Transport{};
     const bool synchronous=impl_->synchronousReads;
     const auto selected = [track](const Clip& clip) { return !track || clip.track == *track; };
-    auto wanted=[&](const Clip& clip,std::array<std::int64_t,slots>& pages) {
-        const bool lookAhead=!synchronous && (!alternate || !clip.sparseNativePagePlan());
+    auto wanted=[&](const Clip& clip,RequestedPages& pages) {
+        const bool lookAhead=!synchronous && (!alternate || !clip.needsCompleteNativeWindows());
         bool complete;
         pages=clip.wanted(target,windowFrames > 0 ? windowFrames : impl_->maxFrames,
                           windowFrames==0 && lookAhead,&complete);
@@ -2977,17 +3032,18 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
         if (alternate) {
             const auto additional=clip.wanted(other,impl_->maxFrames,lookAhead,&complete);
             if (!complete) return false;
+            const auto end=pages.data()+clip.pageCapacity();
             for (const auto number:additional) {
-                if(number<0 || std::find(pages.begin(),pages.end(),number)!=pages.end())continue;
-                const auto empty=std::find(pages.begin(),pages.end(),-1);
-                if(empty==pages.end())return false;
+                if(number<0 || std::find(pages.data(),end,number)!=end)continue;
+                const auto empty=std::find(pages.data(),end,-1);
+                if(empty==end)return false;
                 *empty=number;
             }
         }
         return true;
     };
     const auto started=std::chrono::steady_clock::now();
-    std::array<std::int64_t,slots> pages;
+    RequestedPages pages;
     // Refuse the complete preparation before posting any partial union.
     for(const auto& clip:impl_->clips)
         if (selected(*clip) && (alternate || clip->sparseNativePagePlan()) && !wanted(*clip,pages)) return false;
