@@ -248,6 +248,10 @@ public:
     /// chain but kept alive, because a graph the audio thread may still be
     /// rendering holds their nodes. Then rebuild.
     bool refresh(const Store& store);
+    // Owner-only temporary playback. A normal committed refresh retires it.
+    bool presentPendingArrangementClip(const Store&, std::shared_ptr<const PendingArrangementClip>);
+    bool clearPendingArrangementClip(const PendingArrangementClip&);
+    [[nodiscard]] bool ownsPendingArrangementClip(const PendingArrangementClip&) const noexcept;
     /// Owner-thread audition, exclusive per track. Zero restores the main lane.
     bool auditionTakeLane(const Store&, std::int64_t track, std::int64_t lane);
     /// Apply a single material edit admitted by the document's current view.
@@ -863,6 +867,7 @@ private:
     [[nodiscard]] bool recordingClickPending() const noexcept;
     void renderMetronome(const TimingView&, const AudioIo&, bool rollingClick) noexcept;
     std::shared_ptr<const ClipProject> clipProject_;
+    bool replacePendingClipProject(std::shared_ptr<const ClipProject>);
     // Published graphs retain their own old source generations until reclamation.
     std::shared_ptr<ClipPlayback> clips_;
     std::shared_ptr<MidiClipState> midiState_ = makeMidiClipState();

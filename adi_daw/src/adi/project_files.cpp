@@ -8,6 +8,7 @@
 #include "adi/ops.hpp"
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/media/history_owned_media.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
@@ -1483,6 +1484,39 @@ void Store::finishUntitledSave() noexcept {
 }
 
 namespace adi {
+fs::path media::findOwnedMediaInHistory(Store& store, std::string_view hash, std::stop_token stop) {
+    if (audio::onAudioThread || stop.stop_requested() || hash.empty()) return {};
+    const auto folder = projectFolder(store);
+    const auto physicalFolder = fs::canonical(folder);
+    std::set<fs::path> candidates;
+    try {
+        visitPaths(store.db(), [&](Payload& paths, const std::string&, const std::string& recordedHash) {
+            if (recordedHash != hash) return false;
+            if (const auto& value = paths.at("rel_path"); value.is_string()) {
+                const auto relative = pathFromUtf8(value.get<std::string>());
+                if (!relative.empty() && !relative.is_absolute()) candidates.insert(folder / relative);
+            }
+            if (const auto& value = paths.at("abs_path_hint"); value.is_string()) {
+                const auto hint = pathFromUtf8(value.get<std::string>());
+                if (hint.is_absolute()) candidates.insert(hint);
+            }
+            return false;
+        }, false, stop);
+    } catch (const SaveCancelled&) { return {}; }
+
+    for (const auto& candidate : candidates) {
+        if (stop.stop_requested()) return {};
+        std::error_code pathError;
+        const auto physical = fs::canonical(candidate, pathError);
+        if (pathError || !localPath(physical.lexically_relative(physicalFolder)) ||
+            !fs::is_regular_file(physical, pathError)) continue;
+        const auto digest = blake3FileWithRevision(physical, stop);
+        if (digest.hash && digest.hash.hex == hash &&
+            fs::canonical(physical, pathError) == physical && !pathError) return physical;
+    }
+    return {};
+}
+
 StoreFileResult Store::collectAllAndSave() {
     return collectAllAndSave({});
 }
@@ -1515,6 +1549,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             candidates[hash].push_back(std::move(row));return false;
         },false,control.stop);
         const auto folder=media::projectFolder(*this),audio=folder/"audio";
+        const auto physicalFolder=fs::canonical(folder);
         const auto originalFolder=fs::weakly_canonical(control.originalFolder.empty()?folder:control.originalFolder);
         std::map<std::string,bool> outsideFiles;
         const auto noteOutside=[&](const fs::path& path,bool unresolved) {
@@ -1532,6 +1567,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             std::string original;
         };
         std::vector<Source> sources;
+        std::map<std::string,fs::path> retained;
         std::string unresolved;
         // Resolve before publishing any new basename that a later source
         // might otherwise pick up through resolveMedia's audio/ fallback.
@@ -1539,17 +1575,50 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             std::string error;
             fs::path source;
             std::string original;
+            std::set<fs::path> namedPaths;
+            std::set<std::tuple<std::string,std::string,std::string>> checkedPaths;
             for (const auto& row : rows) {
-                if (original.empty()) original = row.at("orig_name").get<std::string>();
-                source = media::resolveMedia(folder, row, error, control.stop);
+                const auto pathText = [&](const char* key) {
+                    const auto& value = row.at(key);
+                    return value.is_null() ? std::string{} : value.get<std::string>();
+                };
+                const auto name = row.at("orig_name").get<std::string>();
+                if (original.empty()) original = name;
+                if (!checkedPaths.emplace(pathText("rel_path"), pathText("abs_path_hint"), name).second) continue;
+                auto resolved = media::resolveMedia(folder, row, error, control.stop);
                 checkSaveCancellation(control.stop);
-                if (!source.empty()) break;
+                if (resolved.empty()) continue;
+                namedPaths.insert(resolved);
+
+                std::error_code pathError;
+                const auto physical = fs::canonical(resolved, pathError);
+                if (pathError) {
+                    error = "cannot locate " + media::pathUtf8(resolved);
+                    continue;
+                }
+                // A private package copy still uses its own folder for
+                // retention. The original song is only the report boundary.
+                const auto relative = physical.lexically_relative(physicalFolder);
+                if (localPath(relative)) {
+                    // An earlier snapshot or op can still point to a verified
+                    // song copy after the current path was moved outside it.
+                    if (physical != resolved.lexically_normal()) {
+                        const auto digest = media::blake3File(physical, control.stop);
+                        checkSaveCancellation(control.stop);
+                        if (!digest || digest.hex != hash) {
+                            error = "hash mismatch or unreadable media: " + media::pathUtf8(resolved);
+                            continue;
+                        }
+                    }
+                    source = std::move(resolved);
+                    retained.emplace(hash, physical);
+                    break;
+                }
+                if (source.empty()) source = std::move(resolved);
             }
             // Report retained outside paths even if another location for the
             // same bytes supplies the package. Deduplicate captured paths
             // before examining their location. Only resolution hashes files.
-            std::set<fs::path> namedPaths;
-            if (!source.empty()) namedPaths.insert(source);
             for (const auto& row : rows) {
                 const auto& relative=row.at("rel_path");
                 if (relative.is_string()) {
@@ -1563,6 +1632,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
                 }
             }
             for (const auto& path : namedPaths) noteOutside(path,source.empty());
+            if (retained.contains(hash)) continue;
             if (source.empty()) {
                 if (unresolved.empty()) unresolved=error;
                 continue;
@@ -1596,6 +1666,26 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
                 const auto target = publishCollectedMedia(audio, stage.path, path, original, hash, names, files);
                 locations[hash] = media::pathUtf8(target.lexically_relative(folder));
             }
+        }
+        // Copies were verified during publication. Kept files must still
+        // resolve to the selected song-owned path after preflight and copying.
+        for (const auto& [hash, physical] : retained) {
+            checkSaveCancellation(control.stop);
+            const auto relative = physical.lexically_relative(physicalFolder);
+            const auto path = folder / relative;
+            const auto samePhysicalPath = [&] {
+                std::error_code pathError;
+                return fs::canonical(path, pathError) == physical && !pathError;
+            };
+            if (samePhysicalPath()) {
+                const auto digest = media::blake3FileWithRevision(path, control.stop);
+                checkSaveCancellation(control.stop);
+                if (digest.hash && digest.hash.hex == hash && samePhysicalPath()) {
+                    locations.emplace(hash, media::pathUtf8(relative));
+                    continue;
+                }
+            }
+            throw std::runtime_error("owned media changed during collection: " + media::pathUtf8(path));
         }
         visitPaths(*db_,[&](Payload& paths,const std::string&,const std::string& hash){
             const auto before=paths;

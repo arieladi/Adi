@@ -231,9 +231,10 @@ public:
     /// Owner finalization for Save As. Retains the completed copy and the
     /// current Store if the source changed since preflight.
     [[nodiscard]] StoreFileResult adoptFileSave(StoreFileSave&);
-    /// Copy current and undo/branch media into audio/, verify their hashes and
-    /// save the new locations atomically. Owner thread; no live SQL statements
-    /// or transaction. Refresh readers after success. No undo step is appended.
+    /// Verify current and undo/branch media, keep files already in the song,
+    /// and copy outside files into audio/. Save locations atomically on the
+    /// owner thread with no live SQL statements or transaction. Refresh
+    /// readers after success. No undo step is appended.
     /// The warning names any source files used in place outside the song folder.
     [[nodiscard]] StoreFileResult collectAllAndSave();
     /// The same collection on a copy, with the original folder as the move boundary.
