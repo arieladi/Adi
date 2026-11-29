@@ -11,14 +11,15 @@ namespace adi::engine {
 
 class Session;
 
-/// Owner-side snapshot. The publication sequence and head are those used to
-/// build the graph that supplied the driver's completed render status.
+/// Owner-side snapshot. The material edit sequence and head identify
+/// the Store image used by the graph that supplied the driver's status.
 struct SceneCaptureSnapshot {
     LaunchStatusHeader header;
     std::span<const LaunchTrackStatus> tracks;
     std::uint64_t currentIncarnation = 0;
     std::uint64_t publishedSequence = 0;
     std::optional<std::int64_t> publishedHead;
+    AppliedSource source;
 };
 
 struct CapturedSceneTransfer {

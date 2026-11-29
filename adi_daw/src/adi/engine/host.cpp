@@ -141,6 +141,11 @@ const GraphTransportState* GraphHost::currentTransportState() const noexcept {
     return published ? published->transportState() : nullptr;
 }
 
+std::uint64_t GraphHost::publishedGeneration() const noexcept {
+    const auto* published = pub_.peek();
+    return published ? published->seq : 0;
+}
+
 const GraphTransportState* GraphHost::adoptedTransportState() const noexcept {
     const auto* adopted = lastSnap_.load(std::memory_order_acquire);
     return adopted ? adopted->transportState() : nullptr;

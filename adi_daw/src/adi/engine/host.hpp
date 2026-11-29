@@ -165,6 +165,8 @@ public:
     [[nodiscard]] Graph* currentGraph() const noexcept;
     /// Owner-only borrowed clock from the latest publication, with currentGraph's lifetime.
     [[nodiscard]] const GraphTransportState* currentTransportState() const noexcept;
+    /// Owner only. Identity of the same latest publication as currentTransportState().
+    [[nodiscard]] std::uint64_t publishedGeneration() const noexcept;
     /// Owner-only borrowed clock from the last driver adoption. Valid until
     /// the owner collects retired graphs or destroys this host.
     [[nodiscard]] const GraphTransportState* adoptedTransportState() const noexcept;

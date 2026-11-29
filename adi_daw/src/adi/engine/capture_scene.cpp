@@ -135,10 +135,10 @@ CaptureInsertedScene prepareCaptureAndInsertScene(Store& store, const SceneCaptu
         if (sqlite3_get_autocommit(db.getHandle()) != 0)
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         result.source = appliedSource(store);
-        result.sourceSequence = result.source.sequence();
+        result.sourceSequence = result.source.editSequence();
         const auto head = OpJournal(store).headSeq();
-        if (!result.source.alive() || result.sourceSequence != snapshot.publishedSequence ||
-            head != snapshot.publishedHead)
+        if (!result.source.alive() || !result.source.sameConnection(snapshot.source) ||
+            result.sourceSequence != snapshot.publishedSequence || head != snapshot.publishedHead)
             throw std::runtime_error("Session graph and current project head differ");
         if (const auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
@@ -177,7 +177,7 @@ CommitResult commitCaptureAndInsertScene(Store& store, const CaptureInsertedScen
         return clip_edit::commitPrepared(store, prepared.edit, actor);
     const auto current = appliedSource(store);
     if (!current.alive() || !current.sameConnection(prepared.source) ||
-        current.sequence() != prepared.sourceSequence) {
+        current.editSequence() != prepared.sourceSequence) {
         CommitResult result;
         result.stale = true;
         result.error = "project changed after Session scene capture";
@@ -194,7 +194,7 @@ CaptureSceneCommitResult commitCaptureAndInsertScene(Store& store, Session& sess
         return result;
     }
     if (prepared.edit.ok && (session.launchIncarnation() != prepared.incarnation ||
-                            session.realisedAppliedSequence() != prepared.sourceSequence)) {
+                            !session.appliedNotifications().sameConnection(prepared.source))) {
         result.durable.stale = true;
         result.durable.error = "published Session changed after scene capture";
         return result;

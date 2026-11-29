@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/applied_batches_detail.hpp"
+#include "adi/engine/launch_ops.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -200,7 +201,7 @@ void PreparedAppliedDelivery::publish() noexcept {
     domain->sequence = data_->batch->sequence();
     if (data_->batch->kind() != AppliedBatchKind::Commit ||
         std::ranges::any_of(data_->batch->operations(), [](const auto& op) {
-            return !isEphemeralTransportNavigation(op.recordedType);
+            return !isEphemeralTransportNavigation(op.recordedType) && !engine::isSessionLaunchOperation(op.recordedType);
         }))
         domain->editSequence = domain->sequence;
     domain->dispatching = true;

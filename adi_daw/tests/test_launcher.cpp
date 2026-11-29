@@ -527,6 +527,58 @@ void cancelSceneAndStopAll() {
           "Stop All silences every track on the same bar without handing back Arrangement");
 }
 
+void pendingSceneStatus() {
+    constexpr int rate = 48000;
+    const std::array slots{slot(1,1,11),slot(1,2,12),slot(1,3,13),slot(2,1,21)};
+    const LaunchView view{tracks,slots,scenes};
+    Launcher launcher(2);
+    SceneOutput output;
+    std::array<LaunchTrackStatus, 2> trackStatus{};
+    LaunchStatusHeader header;
+    const auto readScene = [&](std::int64_t id) {
+        return launcher.readStatus(trackStatus,header) && header.pendingScene == id;
+    };
+    check(post(launcher,request(LaunchRequestKind::SlotPress,1,2,12)) &&
+          launcher.process(block(1,1,rate),view,output.sink()) && readScene(0) &&
+          trackStatus[0].queued.scene == 2, "a queued clip publishes its slot without a pending scene master");
+    check(post(launcher,request(LaunchRequestKind::ScenePress,0,3)) &&
+          launcher.process(block(2,1,rate),view,output.sink()) && readScene(3),
+          "an explicit scene is published until its grid boundary");
+    const std::array follow{LaunchFollowRequest{request(LaunchRequestKind::ScenePress,0,2),quarter}};
+    check(launcher.process(block(3,1,rate),view,output.sink(),follow) && readScene(2),
+          "the earlier Follow scene is the next pending master");
+    check(post(launcher,request(LaunchRequestKind::CancelScene,0,1)) &&
+          launcher.process(block(4,1,rate),view,output.sink()) && readScene(2),
+          "cancel by identity leaves an unrelated scene pending");
+    check(post(launcher,request(LaunchRequestKind::CancelScene,0,2)) &&
+          launcher.process(block(5,1,rate),view,output.sink()) && readScene(3),
+          "canceling the Follow scene exposes the still-pending explicit scene");
+    check(post(launcher,request(LaunchRequestKind::CancelScene,0,3)) &&
+          launcher.process(block(6,1,rate),view,output.sink()) && readScene(0),
+          "canceling the explicit scene clears its published identity");
+
+    auto pinned = block(7,1,rate);
+    pinned.preparedScene = PreparedSceneLaunch{3,2 * quarter,1.0f,1};
+    pinned.preparedScenePinned = true;
+    check(launcher.process(pinned,view,output.sink(),follow) && readScene(2),
+          "an earlier Follow scene remains visible while the prepared clock waits");
+    pinned.sample = 8;
+    check(post(launcher,request(LaunchRequestKind::CancelScene,0,2)) &&
+          launcher.process(pinned,view,output.sink()) && readScene(3) &&
+          trackStatus[0].queued.scene == 3,
+          "the prepared timing guard preserves its exact scene and permits unrelated cancellation");
+    pinned.sample = 9;
+    const std::array tiedFollow{LaunchFollowRequest{request(LaunchRequestKind::ScenePress,0,2),2 * quarter}};
+    check(launcher.process(pinned,view,output.sink(),tiedFollow) && readScene(3),
+          "the explicit scene wins when its Follow deadline ties");
+    pinned.sample = 10;
+    pinned.frames = 48000;
+    output.clipActions = false;
+    check(launcher.process(pinned,view,output.sink()) && readScene(0) &&
+          output.sceneCount == 1 && output.events[0].scene == 3 && output.events[0].sample == 48000,
+          "the canceled Follow is absent and the performed scene is removed from pending status");
+}
+
 void stopSupersedesQueuedPlayback() {
     constexpr int rate = 48000;
     auto repeating = slot(1,1,11,LaunchMode::Repeat);
@@ -1085,6 +1137,7 @@ int main() {
     followQuantizationAndStableTargets();
     roundedLoopAndWrap();
     cancelSceneAndStopAll();
+    pendingSceneStatus();
     stopSupersedesQueuedPlayback();
     queuedLegatoPredictsTakeoverPhase();
     statusTapAndStoppedAdmission();

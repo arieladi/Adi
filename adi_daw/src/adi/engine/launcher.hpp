@@ -68,6 +68,7 @@ struct LaunchBlock {
     bool preparedScenePinned = false; // an absent token then revokes the old published scene
     // Preserve the fractional position separately for note-relative AEXP.
     MidiNotePosition (*notePositionAtSample)(const void*, std::int64_t) noexcept = nullptr;
+    std::uint64_t graphGeneration = 0; // the Session render's pinned graph
 };
 
 struct LaunchSection {
@@ -156,6 +157,8 @@ struct LaunchStatusHeader {
     std::size_t trackCount = 0;
     bool transportPlaying = false, backToArrangement = false;
     std::uint64_t regionEditsRead = 0;
+    std::int64_t pendingScene = 0; // next scene master at the completed render boundary
+    std::uint64_t graphGeneration = 0;
 };
 
 struct LaunchSink {

@@ -171,20 +171,26 @@ void testCapture() {
         require(session.postLaunchGesture(start), "start the two stored slots");
         session.transport().play();
         check(render(session, 0), "source waveform plays before capture");
-        require(session.postLaunchGesture(std::array{slotRequest(incarnation, 1, 30, 33)}),
-            "queue a different slot for the next bar");
+        OpRequest queuedClip;
+        queuedClip.opType = "session.launchClip";
+        queuedClip.payload = {{"track",1},{"scene",30},{"clip",33},{"incarnation",incarnation}};
+        require(OpJournal(*project.store).commit(queuedClip).ok, "audit a different slot for the next bar");
         check(render(session, 64), "queued slot leaves the current waveform active");
         require(witness->count == 1 && witness->notes[0].type == EventType::NoteOn &&
                 witness->notes[0].frame == 36, "MIDI note is held across the capture boundary");
         const auto voice = witness->notes[0].noteId;
         std::array<LaunchTrackStatus, 16> rows{};
-        LaunchStatusHeader header;
-        require(session.readLaunchStatus(rows, header), "read coherent driver status");
-        require(header.trackCount == 2, "two launch-enabled tracks");
-        check(rows[0].clip == 11 && rows[0].queued.clip == 33 && rows[1].clip == 22,
-              "driver reports current active clips independently of the queued launch");
-        SceneCaptureSnapshot snapshot{header, rows, incarnation, session.realisedAppliedSequence(),
-            OpJournal(*project.store).headSeq()};
+        SceneCaptureSnapshot snapshot;
+        require(session.readSceneCaptureSnapshot(rows,snapshot), "snapshot the playing published Session after an audit");
+        const auto& header = snapshot.header;
+        require(header.trackCount == 2 && snapshot.tracks.size() == 2, "the owner snapshot borrows the exact row extent");
+        check(rows[0].clip == 11 && rows[0].queued.clip == 33 && rows[1].clip == 22 && header.pendingScene == 0,
+              "a queued clip retains its literal slot without a pending scene launch");
+        check(snapshot.source.sameConnection(appliedSource(*project.store)) &&
+              snapshot.publishedSequence == snapshot.source.editSequence() &&
+              snapshot.source.sequence() > snapshot.publishedSequence &&
+              snapshot.publishedHead == OpJournal(*project.store).headSeq(),
+              "snapshot identifies the published material and its head independently of playback audits");
 
         auto stale = snapshot;
         ++stale.currentIncarnation;
@@ -210,8 +216,8 @@ void testCapture() {
         check(!prepareCaptureAndInsertScene(*project.store, empty, 10).edit.ok,
               "driver identity that no longer owns its slot refuses");
         check(!prepareCaptureAndInsertScene(*project.store, snapshot, 1234).edit.ok, "missing selection refuses");
-        check(project.scalar("SELECT count(*) FROM ops") == 0 &&
-              project.scalar("SELECT count(*) FROM scenes") == 3, "preparation leaves project unchanged");
+        check(project.scalar("SELECT count(*) FROM ops") == 1 &&
+              project.scalar("SELECT count(*) FROM scenes") == 3, "preparation leaves project and its single launch audit unchanged");
 
         prepared = prepareCaptureAndInsertScene(*project.store, snapshot, 10, "Captured");
         require(prepared.edit.ok, prepared.edit.error);
@@ -315,6 +321,63 @@ OpRequest targetEdit(const char* type, Payload payload) {
     return result;
 }
 
+void testSceneSnapshotPublication() {
+    Project project;
+    Session session;
+    session.graph().setFadeFrames(0);
+    require(session.load(*project.store, {}, {2,sampleRate,framesPerBlock}), session.error());
+    std::array<LaunchTrackStatus, 2> snapshotRows{};
+    SceneCaptureSnapshot snapshot;
+    check(!session.readSceneCaptureSnapshot(snapshotRows,snapshot), "a graph with no driver status has no capture image");
+    const auto incarnation = session.launchIncarnation();
+    require(session.postLaunchGesture(std::array{slotRequest(incarnation,1,10,11)}), "start the capture source");
+    session.transport().play();
+    require(render(session,0), "render the capture source");
+    require(session.readSceneCaptureSnapshot(snapshotRows,snapshot), "read the first graph publication");
+    const auto priorGeneration = snapshot.header.graphGeneration;
+    {
+        Project other;
+        check(!prepareCaptureAndInsertScene(*other.store,snapshot,10).edit.ok,
+              "the same head, scene and slot IDs in another Store cannot consume this snapshot");
+    }
+    std::array<LaunchTrackStatus, 1> tooShort{};
+    SceneCaptureSnapshot incomplete;
+    check(!session.readSceneCaptureSnapshot(tooShort,incomplete) && incomplete.tracks.empty(),
+          "insufficient owner scratch leaves no usable capture image");
+
+    OpRequest rename;
+    rename.opType = "scene.rename";
+    rename.payload = {{"id",10},{"name","Current source"}};
+    const auto committed = OpJournal(*project.store).commit(rename);
+    require(committed.ok, committed.error);
+    check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete) &&
+          !prepareCaptureAndInsertScene(*project.store,snapshot,10).edit.ok,
+          "an unpublished material edit invalidates the previous graph and borrowed snapshot");
+    {
+        auto previousGraph = session.beginRender();
+        require(previousGraph.generation() == priorGeneration && session.refresh(*project.store), session.error());
+        check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete),
+              "the latest publication waits for its own completed driver status");
+        std::array<float, framesPerBlock> left{}, right{};
+        float* output[]{left.data(),right.data()};
+        AudioIo io;
+        io.frames = framesPerBlock;
+        io.numOut = 2;
+        io.out = output;
+        io.streamTimeSamples = framesPerBlock;
+        require(previousGraph.process(io), "finish the old pinned callback after publication");
+        check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete),
+              "a later completed callback for the old graph still cannot stamp the new head");
+    }
+    require(render(session,2 * framesPerBlock), "adopt the refreshed capture source");
+    require(session.readSceneCaptureSnapshot(snapshotRows,snapshot), "read the new graph's capture image");
+    check(snapshot.currentIncarnation == incarnation && snapshot.header.graphGeneration > priorGeneration &&
+          snapshot.publishedHead == OpJournal(*project.store).headSeq() &&
+          snapshot.publishedSequence == appliedSource(*project.store).editSequence() &&
+          prepareCaptureAndInsertScene(*project.store,snapshot,10).edit.ok,
+          "the renewed capture image carries the exact graph, material sequence and journal head");
+}
+
 void testQueuedTargets() {
     enum class Edit { ReorderScene, DeleteScene, MoveClip, DeleteClip };
     for (const auto edit : {Edit::ReorderScene, Edit::DeleteScene, Edit::MoveClip, Edit::DeleteClip}) {
@@ -416,6 +479,7 @@ void testQueuedTargets() {
 int main() {
     try {
         testCapture();
+        testSceneSnapshotPublication();
         testQueuedTargets();
     } catch (const std::exception& error) {
         std::printf("FAIL %s\n", error.what());

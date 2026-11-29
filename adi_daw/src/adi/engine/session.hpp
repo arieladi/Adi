@@ -99,6 +99,7 @@ struct LaunchClipSourceEdit;
 struct LaunchRequest;
 struct LaunchSceneTransition;
 struct LaunchStatusHeader;
+struct SceneCaptureSnapshot;
 struct LaunchTrackStatus;
 struct LaunchTempoBank;
 struct LaunchTransition;
@@ -590,6 +591,10 @@ public:
     /// An owner may stamp a launch op with this published project identity.
     [[nodiscard]] std::uint64_t launchIncarnation() const noexcept;
     [[nodiscard]] bool readLaunchStatus(std::span<LaunchTrackStatus>, LaunchStatusHeader&) const noexcept;
+    /// Owner only. Supply scratch for all launch tracks. On success the
+    /// snapshot borrows the completed rows from that scratch until its reuse.
+    [[nodiscard]] bool readSceneCaptureSnapshot(std::span<LaunchTrackStatus>,
+                                                SceneCaptureSnapshot&) const noexcept;
     /// Owner-thread recording control. Channels address the driver's current
     /// AudioIo inputs; per-device channel configuration remains the adapter's.
     // Owner only: copy a publishable Arrangement loop and its clock into the recorder request.
@@ -662,7 +667,13 @@ private:
     [[nodiscard]] bool sceneClockPending() const noexcept;
     bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
                                const std::function<bool()>& publishGuard);
-    bool readPlayback(const Store &);
+    struct SceneCapturePublication {
+        AppliedSource source;
+        std::optional<std::int64_t> head;
+        std::uint64_t sequence = 0;
+    };
+    bool readPlayback(const Store&, SceneCapturePublication&);
+    void rememberSceneCapturePublication(std::optional<std::int64_t> head) noexcept;
     // The tempo this Session plays a model at: performed history (with its
     // authored resume), else the external tempo, else the model's map.
     [[nodiscard]] std::vector<rows::TempoEvent> playbackTempo(const rows::Model&) const;
@@ -768,7 +779,7 @@ private:
         [[nodiscard]] DeviceTransport deviceAt(std::int64_t sample) const noexcept;
         [[nodiscard]] const TransportInfo* beginBlock()const noexcept override;
         [[nodiscard]] Node* inputMonitorSource(std::int64_t track) const noexcept;
-        [[nodiscard]] LaunchBlock launchBlock(std::int32_t frames) const noexcept;
+        [[nodiscard]] LaunchBlock launchBlock(std::int32_t frames, std::uint64_t generation) const noexcept;
     };
     void prepareSourceReadiness(TimingView&, const ClipPlayback&);
     void prepareMidiHardware(TimingView&, const rows::Model&, const TimingView* previous);
@@ -893,6 +904,7 @@ private:
     void refreshProblems();
     [[nodiscard]] std::vector<std::string> collectProblems(bool includeUnavailable);
     std::uint64_t appliedSequence_ = 0;
+    SceneCapturePublication sceneCapturePublication_;
     std::shared_ptr<const void> lifetime_ = std::make_shared<const int>(0);
     std::shared_ptr<SessionEndpoint> endpoint_;
     std::vector<std::shared_ptr<SessionRuntimeClient>> runtimeClients_;

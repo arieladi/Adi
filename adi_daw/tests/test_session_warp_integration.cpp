@@ -905,11 +905,10 @@ void pausedSupersessionAdoptsChangedClock(float originalGain, bool capture) {
     auto editedScene = std::int64_t{10};
     auto editedClip = std::int64_t{101};
     if (capture) {
-        std::array<LaunchTrackStatus,8> rows{};
-        LaunchStatusHeader header;
-        require(session.readLaunchStatus(rows,header),"snapshot the playing held source for Capture Scene");
-        const SceneCaptureSnapshot snapshot{header,rows,session.launchIncarnation(),session.realisedAppliedSequence(),
-                                            OpJournal(*store).headSeq()};
+        std::array<LaunchTrackStatus,8> captureRows{};
+        SceneCaptureSnapshot snapshot;
+        require(session.readSceneCaptureSnapshot(captureRows,snapshot),
+                "snapshot the playing published source for Capture Scene");
         const auto sceneCopy = prepareCaptureAndInsertScene(*store,snapshot,editedScene,"Captured while retained");
         require(sceneCopy.edit.ok && sceneCopy.transfers.size() == 1,
                 "prepare one authored copy from the saved Session source");

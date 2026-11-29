@@ -49,7 +49,7 @@ public:
     /// Monotonic successful publication sequence within this connection domain.
     /// Failed transactions and rollback previews do not advance it.
     [[nodiscard]] std::uint64_t sequence() const noexcept;
-    /// The last publication other than audit-only playback/seek operations.
+    /// The last publication other than transport navigation and Session launch audits.
     [[nodiscard]] std::uint64_t editSequence() const noexcept;
     [[nodiscard]] AppliedObserveResult observe(const std::shared_ptr<AppliedObserver>&) const;
 private:

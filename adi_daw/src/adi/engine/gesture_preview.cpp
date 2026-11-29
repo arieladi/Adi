@@ -754,7 +754,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             owner->model_=std::move(nextModel);owner->playbackModel_=std::move(nextPlayback);
             owner->overridden_=std::move(nextOverrides);
             owner->clipProject_=next->clips;owner->transportSettings_=next->transport;owner->cueSettings_=std::move(nextCue);
-            owner->appliedSequence_=base.sequence;viewCommitted(store,next);
+            owner->appliedSequence_=base.sequence;
+            owner->rememberSceneCapturePublication(base.head);viewCommitted(store,next);
             return {};
         } catch(const std::exception& error){return refused(error.what());}
     }
@@ -915,6 +916,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             committed=actual;owner->model_=std::move(nextModel);owner->playbackModel_=std::move(nextPlayback);
             owner->overridden_=std::move(nextOverrides);
             owner->clipProject_=actual->clips;owner->appliedSequence_=base.sequence;
+            owner->rememberSceneCapturePublication(base.head);
             // SQL's actual typed after-image matched the heard material. Keep
             // its resources; removing ownership does not replay the operation.
             active.erase(at);viewCommitted(store,actual);

@@ -405,7 +405,8 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     // The owner has already published this scene's clock. Its performed
     // boundary must remain paired with that published timing generation.
     if (userScene_ && userScene_->preparedToken &&
-        (request.kind == LaunchRequestKind::ScenePress || request.kind == LaunchRequestKind::CancelScene ||
+        (request.kind == LaunchRequestKind::ScenePress ||
+         (request.kind == LaunchRequestKind::CancelScene && request.scene == userScene_->scene) ||
          (request.kind == LaunchRequestKind::BackToArrangement && !request.track)))
         return;
     switch (request.kind) {
@@ -1359,8 +1360,19 @@ void Launcher::publishStatus(const LaunchBlock& block, const LaunchView& view, L
         if (prefetch) prefetchLinkedLegato(activeTracks_[row],view,block,sink,endSample);
     }
     if (frame) {
+        const auto validScene = [&](const std::optional<ScenePending>& pending) {
+            return pending && (!pending->preparedToken || pending->preparedToken > stoppedPreparedAllThrough_) &&
+                std::binary_search(view.scenes.begin(),view.scenes.end(),pending->scene);
+        };
+        const auto dueSample = [&](const ScenePending& pending) {
+            return std::max({endSample,pending.earliestSample,block.sampleAtTick(block.clock,pending.tick)});
+        };
+        const auto pendingUser = validScene(userScene_);
+        const auto pendingFollow = block.followActionsEnabled && validScene(followScene_);
+        const auto scene = pendingFollow && (!pendingUser || dueSample(*followScene_) < dueSample(*userScene_))
+            ? followScene_->scene : pendingUser ? userScene_->scene : 0;
         frame->header = {block.incarnation,0,endSample,endTick,trackCount_,playing,back,
-            regionRead_.load(std::memory_order_relaxed)};
+            regionRead_.load(std::memory_order_relaxed),scene,block.graphGeneration};
         finishStatusBuffer(index);
     }
 }

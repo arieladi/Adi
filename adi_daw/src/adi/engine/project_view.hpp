@@ -80,6 +80,7 @@ public:
 
 private:
     friend struct GestureRuntime;
+    friend class Session;
     void adoptCommitted(std::shared_ptr<const Snapshot>, const gesture::Base&, std::shared_ptr<const std::vector<std::uint8_t>> image);
     void showPreview(std::shared_ptr<const Snapshot>);
     void showCommitted() noexcept;

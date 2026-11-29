@@ -21,6 +21,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
+#include "adi/engine/capture_scene.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
@@ -352,6 +353,7 @@ struct Session::PendingLoad {
     std::thread::id owner;
     std::optional<gesture::detail::StoreWriteStamp> stamp;
     std::uint64_t sequence = 0;
+    SceneCapturePublication sceneCapture;
     std::vector<std::size_t> deviceRows;
     std::size_t next = 0;
     bool borrowedSnapshot = false;
@@ -2089,7 +2091,12 @@ std::vector<rows::TempoEvent> Session::playbackTempo(const rows::Model& model) c
 const std::vector<rows::TimeSignature>& Session::playbackSignatures(const rows::Model& model) const noexcept {
     return performedSignatures_.empty() ? model.signatures : performedSignatures_;
 }
-bool Session::readPlayback(const Store &store) {
+void Session::rememberSceneCapturePublication(std::optional<std::int64_t> head) noexcept {
+    if (storedLaunchIncarnation_ != 0)
+        sceneCapturePublication_ = {appliedSource_,head,appliedSource_.editSequence()};
+}
+
+bool Session::readPlayback(const Store& store, SceneCapturePublication& capturePublication) {
     try {
         auto& db = const_cast<SQLite::Database&>(store.db());
         std::optional<SQLite::Transaction> read;
@@ -2223,6 +2230,8 @@ bool Session::readPlayback(const Store &store) {
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
         clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
+        if (storedLaunchIncarnation_ != 0)
+            capturePublication = {appliedSource_,OpJournal(const_cast<Store&>(store)).headSeq(),appliedSource_.editSequence()};
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {
@@ -2399,6 +2408,7 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
     }
 
     appliedSequence_ = receipts->applied = batch.sequence();
+    rememberSceneCapturePublication(batch.afterHead());
     receipts->image = image;
     error_.clear();
     return true;
@@ -2477,7 +2487,8 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     graph_.setDelayCompensation(spec_.delayCompensation);
     stats_ = Stats{};
     recordingProject_ = recordingIdentity(store);
-    if (!readPlayback(store))
+    SceneCapturePublication capturePublication;
+    if (!readPlayback(store,capturePublication))
         return false;
     if (revision && (gesture::detail::storeWriteStamp(store) != revision || appliedSource_.sequence() != sequence)) {
         error_ = "the project changed while it was opening";
@@ -2488,6 +2499,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     pending->owner = std::this_thread::get_id();
     pending->stamp = revision;
     pending->sequence = sequence;
+    pending->sceneCapture = std::move(capturePublication);
     pending->borrowedSnapshot = borrowedSnapshot;
     pending->deviceRows.reserve(model_.devices.size());
     for (std::size_t index = 0; index < model_.devices.size(); ++index)
@@ -2572,6 +2584,7 @@ bool Session::finishLoad(const Store& store) {
             return false;
         }
         appliedSequence_ = pending.stamp ? pending.sequence : appliedSource_.sequence();
+        sceneCapturePublication_ = pending.sceneCapture;
         observeLaunchAudits(store.readOnly());
         pendingLoad_.reset();
         return true;
@@ -2652,6 +2665,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
         authored->name.swap(name);
         playback->name.swap(playbackName);
         appliedSequence_ = source.sequence();
+        rememberSceneCapturePublication(view.base_.head);
         error_.clear();
         return true;
     }
@@ -2722,6 +2736,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
         } else model_.notes.swap(authoredNotes);
         playbackModel_ = std::move(candidate);
         appliedSequence_ = source.sequence();
+        rememberSceneCapturePublication(view.base_.head);
         ++stats_.rebuilds;
         error_.clear();
     } catch (const std::exception&) { return {}; }
@@ -2761,7 +2776,8 @@ bool Session::refresh(const Store& store) {
     const std::map<std::pair<std::int64_t, std::string>, double> paramsBefore = paramValues(model_);
     std::map<std::int64_t, double> sendsBefore;
     for (const auto& route : model_.routing) if (route.kind == "send") sendsBefore[route.id] = route.gainDb;
-    if (!readPlayback(store))
+    SceneCapturePublication capturePublication;
+    if (!readPlayback(store,capturePublication))
         return false;
     // ADR-0162: an automated strip value that changed is overridden. Compared
     // BEFORE the rebuild, so the new graph already plays the manual value.
@@ -2811,6 +2827,7 @@ bool Session::refresh(const Store& store) {
     const bool rebuilt = rebuild();
     if (rebuilt) {
         appliedSequence_ = appliedSource_.sequence();
+        sceneCapturePublication_ = std::move(capturePublication);
         if (replaced)
             observeLaunchAudits(store.readOnly());
     }
@@ -3748,9 +3765,10 @@ std::int64_t Session::TimingView::sampleForTick(std::int64_t tick) const noexcep
     return static_cast<std::int64_t>(std::llround(sample));
 }
 
-LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept {
+LaunchBlock Session::TimingView::launchBlock(std::int32_t frames, std::uint64_t generation) const noexcept {
     LaunchBlock block;
     block.frames = frames;
+    block.graphGeneration = generation;
     block.global = settings.launchQuantization.value_or(launchAudio->globalQuantization());
     block.meters = signatures;
     block.followActionsEnabled = settings.followActionsEnabled;
@@ -4162,7 +4180,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
     auto* launchDriver = session_.launchAudioDriver_.get();
     if (launchAudio && launchDriver)
-        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
+        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames,graph_.generation()), session_.transport_);
     const auto remaining = session_.transport_.countInRemaining();
     auto prefix = io.frames;
     auto punch = RecordingPunch::Within;
@@ -4267,7 +4285,8 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         auto* runtime = call.timing ? call.timing->launchAudio.get() : nullptr;
         auto* launcher = liveSession.launchAudioDriver_.get();
         if (runtime && launcher) {
-            runtime->begin(*launcher, call.timing->launchBlock(call.block.frames), liveSession.transport_,
+            const auto launchBlock = call.timing->launchBlock(call.block.frames,call.driver.graph_.generation());
+            runtime->begin(*launcher, launchBlock, liveSession.transport_,
                            call.block.streamTimeSamples, call.driver.launchObserverContext_, call.driver.launchObserver_,
                            call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_);
         } else if (launcher) {
@@ -4443,6 +4462,25 @@ std::uint64_t Session::launchIncarnation() const noexcept {
 
 bool Session::readLaunchStatus(std::span<LaunchTrackStatus> tracks, LaunchStatusHeader& header) const noexcept {
     return launchAudioDriver_ && launchAudioDriver_->readStatus(tracks, header);
+}
+
+bool Session::readSceneCaptureSnapshot(std::span<LaunchTrackStatus> tracks,
+                                       SceneCaptureSnapshot& snapshot) const noexcept {
+    snapshot = {};
+    if (audio::onAudioThread || !loaded_ || gestureHoldsExternalTempo(gestureRuntime_))
+        return false;
+    const auto& publication = sceneCapturePublication_;
+    if (!publication.source.alive() || !publication.source.sameConnection(appliedSource_) ||
+        publication.sequence != appliedSource_.editSequence())
+        return false;
+    const auto incarnation = launchIncarnation();
+    LaunchStatusHeader status;
+    if (incarnation == 0 || !readLaunchStatus(tracks,status) || status.incarnation != incarnation ||
+        status.graphGeneration != graph_.publishedGeneration())
+        return false;
+    snapshot = {status,tracks.first(status.trackCount),incarnation,publication.sequence,
+        publication.head,publication.source};
+    return true;
 }
 
 bool Session::enqueueMidiInput(std::int64_t sample, const Event& event, std::int64_t inputSample,
