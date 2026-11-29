@@ -18,6 +18,15 @@ The Focus entry and unsolo rules are confirmed by ADR-0248. ADR-0247 keeps the f
 
 ## For win
 
+### 29 November — DF-M23 presets ready for review
+
+PR requested — `mixview/presets-chain` at `f73ddc8e15347ab26fcdcdd07926dfb5057a1407`. The chain merges recovered `69f03e2092e0` into main `ad3fcbebd28e`. Land presets first. Gate and De-esser admission follows DF-M11 and ADR-0255 d3 (h).
+
+- The card and Browser share the configured User Library and file list. A Function Preset recalls settings and its displayed name in one Undo. A Channel Mix Set replaces the native functions in one Undo and preserves the placement of surviving devices. The folder policy is in `mix::presetDirectory`.
+- Both generations of v1 files load. For the earlier files that omit the outer enabled field, an existing function keeps its enabled state and a newly inserted function starts enabled. An unsupported function or missing live state refuses the whole set before any project edit.
+- MSVC x64 Release with warnings as errors passed. All 372 headless suites passed together with FFmpeg available and two physical cores assigned. Two earlier unrestricted runs missed the background-render deadline after Stop. All 28 focused Mix View suites, seven JUCE-configuration suites, six validators and the binary layout check passed. The 18 archived files gave the expected loads and refusals in both configurations (78 headless checks and 1,800 full-provider checks).
+- Release `ADI.exe` SHA-256 `0656BA0EEC822BFC18E310B7A92575EABE4075CDFF39E03F08FB2C78901180BB`. Device-card and Browser checks used component tests. Live interaction remains with win.
+
 ### 29 November — preset proposal for DF-M23
 
 - Save one file in the configured User Library. Use `Presets/<deviceKey>/<name>.adifunction` for a native function and `Presets/Channel Mix Sets/<name>.adimixset` for a channel. The card shows the preset name and opens a floating list filtered to that device. One button opens the same place in the Browser. The channel offers the equivalent list for sets. Both read the same files.
