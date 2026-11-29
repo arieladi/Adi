@@ -436,11 +436,7 @@ void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std
     auto end = job.endSample;
     if (job.regionId) {
         if (!model) return; // The job runner checks again under its pinned SQLite read transaction.
-        engine::TempoMap tempo;
-        for (const auto& event : model->tempo)
-            tempo.events.push_back({event.posTicks, event.bpm, static_cast<int>(event.curve)});
-        if (tempo.events.empty() || tempo.events.front().posTicks != 0)
-            tempo.events.insert(tempo.events.begin(), {0, 120.0, 0});
+        const engine::WarpArrangementClock tempo(model->tempo,job.session.sampleRate);
         Job resolved = job;
         NameContext names;
         resolveRegion(resolved, *model, tempo, names);
