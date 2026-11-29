@@ -249,6 +249,11 @@ std::span<const TableCoverage> coverage() {
         {"macros", Coverage::Excluded, "step 6"},
         {"macro_mappings", Coverage::Excluded, "step 6"},
 
+        // --- native Session state is outside the Arrangement projection -------
+        {"scenes", Coverage::Excluded, "scene order, overrides and follow actions are native Session data"},
+        {"clip_slots", Coverage::Excluded, "the native Session matrix owns the clips it addresses"},
+        {"clip_launch", Coverage::Excluded, "native launch settings accompany the slotted clip"},
+
         // --- excluded pending their own ops ---------------------------------
         {"automation_lanes", Coverage::Excluded, "automation uses the dedicated snapshot; no lane text syntax"},
         {"automation_data", Coverage::Excluded, "automation uses the dedicated snapshot; no point text syntax"},
