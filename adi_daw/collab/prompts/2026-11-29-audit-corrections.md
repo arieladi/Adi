@@ -220,29 +220,35 @@ each push. From now on write held/server-log; add one line at the top of seats/s
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
 
-## 7. For "Complete ADI basics queue": the job of 29 November again, with a chain and a log
+## 7. For "Complete ADI basics queue": your three branches of 29 November have no log
 
 ```text
-On 29 November you were given "How ADI starts" and two flaky tests. That prompt named no chain and no
-log, and nothing of the job shows anywhere yet. Please work it on:
-- chain basics/start-chain, from origin/main;
-- log basics/start-log (file collab/basics/start.md), newest entry first, "PR requested" per item.
-If you already started it elsewhere, say where in the first line of that log and carry on there.
+On 29 November you were given "How ADI starts" and two flaky tests. You did the work, on three branches,
+but the prompt named no chain and no log, so nothing says what each branch does, how it was proved, or
+that it is ready. An audit the same day could not find the job at all. The branches:
+- basics/first-launch-policy (d21c780da, "Open the default song directly and defer microphone access
+  until Record");
+- basics/sc-313-deterministic-topmost (6071c9346, "Make SC-313 native window test independent of
+  activation");
+- control/agent-log-fair-lock (a7779d361, "Queue Windows agent log writers on the native file lock").
 
-The rulings (ADR-0273 d11, d12; on branch win/adr-0273 until it lands):
-1. No onboarding of any kind: no welcome screen, tour, first-session tips or tutorial text. Learning
-   material is for whoever looks for it. This answers register row SC-163 ("something on first launch
-   shows where to begin"): write in your log that SC-163 is closed by ADR-0273 d11 and builds nothing.
-2. ADI opens a new song from the user's default template; out of the box that is Live's layout.
-3. A fresh MIDI track is silent until it has an instrument (as ADR-0258 d17; already built, keep it).
-4. A first launch never waits on setup: an output is chosen at the device's own rate with a safe buffer,
-   the plug-in scan runs behind, the microphone is asked for at the first recording, and a failure is
-   said in plain words with one thing to do.
-Each with a headless test first.
-
-The two flaky tests: SC-313's window test, and adi_agent_log_tests' three checks of competing child
-writers, which fail under whole-machine load and pass alone. Make each deterministic (a fair lock or an
-explicit wait, not a longer timeout), and prove it by running the suite many times under load.
+Please:
+1. Write the log: branch basics/start-log, file adi_daw/collab/basics/start.md, newest entry first. For
+   each branch: what changed, which files and whose area they are, how it was proved (which suites, on
+   which system, how many runs for the two flaky tests), and "PR requested" with the head when it is
+   ready. Add a "For win" part for anything you need reserved, and a "For the director" part only for a
+   real choice of his, after you have looked for it in adi_daw/docs/DECIDED.md.
+2. Check the first-launch branch against the ruling it builds (ADR-0273 d11, d12, on branch
+   win/adr-0273 until it lands): no onboarding of any kind; a new song opens from the user's default
+   template, out of the box Live's layout; a fresh MIDI track is silent until it has an instrument; a
+   first launch never waits on setup (an output at the device's own rate with a safe buffer, the plug-in
+   scan behind, the microphone asked for at the first recording, a failure said in plain words with one
+   thing to do). Say in the log which of these the branch does and which are still to build. Register
+   row SC-163 ("something on first launch shows where to begin") is closed by ADR-0273 d11 and builds
+   nothing: say so.
+3. The two flaky tests must be deterministic, not slower: say in the log how many times each suite ran
+   under whole-machine load after your change, and the result.
+4. Merge origin/main into each branch before you say "PR requested" (never rebase).
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
