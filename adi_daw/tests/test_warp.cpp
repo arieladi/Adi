@@ -282,7 +282,6 @@ void reverseR3OutputPrefix() {
     plan.sourceStart = start;
     plan.sourceFrames = length;
     plan.outputRate = rate;
-    plan.mode = audio::WarpMode::Complex;
     plan.anchors = {{0,0},{length,length}};
 
     std::vector<float> samples(static_cast<std::size_t>(start+length+59)*channels,.875f);
@@ -291,8 +290,10 @@ void reverseR3OutputPrefix() {
         for (std::size_t channel=0;channel<channels;++channel) {
             const auto at = static_cast<std::size_t>(start+frame)*channels+channel;
             const auto noise = static_cast<float>(static_cast<int>(random() & 0xffffu)-32768)/65536.0f;
-            samples[at] = (frame/283u+channel)%7 == 0 ? 0.0f : noise;
+            const auto section = (frame/283u+channel)%7;
+            samples[at] = section == 0 ? 0.0f : section == 1 ? noise*1.0e-13f : noise;
             if (frame % 4096u == channel) samples[at] = channel == 0 ? -.75f : .75f;
+            if (frame+1 == length) samples[at] = channel == 0 ? .5f : -.375f;
         }
     }
     {
@@ -300,19 +301,16 @@ void reverseR3OutputPrefix() {
         wav.write(samples.data(),static_cast<std::uint32_t>(samples.size()/channels));
         wav.close();
     }
-    const auto prepared = audio::prepareWarp(plan);
-    if (!prepared) throw std::runtime_error(prepared.detail);
-    const auto reference = read(*prepared.prepared);
-    check(reference.size() == static_cast<std::size_t>(length)*channels,
-          "whole-file reference keeps the historical R3 duration");
-    if (reference.size() != static_cast<std::size_t>(length)*channels) return;
-
     audio::WavReader reopened(plan.source);
-    const audio::WarpPcmReader wav{&reopened,
+    struct WavCrop { audio::WavReader& source; std::uint64_t first = 0; std::uint32_t count = 0; };
+    WavCrop wavCrop{reopened};
+    const audio::WarpPcmReader wav{&wavCrop,
         [](void* context,std::uint64_t first,float* out,std::uint32_t count) {
-            auto& source = *static_cast<audio::WavReader*>(context);
-            source.seek(first);
-            if (source.read(out,count) != count) throw std::runtime_error("short reopened R3 crop");
+            auto& crop = *static_cast<WavCrop*>(context);
+            crop.first = first;
+            crop.count = count;
+            crop.source.seek(first);
+            if (crop.source.read(out,count) != count) throw std::runtime_error("short reopened R3 crop");
         }};
     const audio::WarpPcmReader resident{&samples,
         [](void* context,std::uint64_t first,float* out,std::uint32_t count) {
@@ -320,19 +318,34 @@ void reverseR3OutputPrefix() {
             std::copy_n(source.data()+first*channels,static_cast<std::size_t>(count)*channels,out);
         }};
     struct Crop { std::uint32_t first, count; };
-    const auto compare = [&](const audio::WarpPcmReader& source,Crop crop) {
-        std::vector<float> actual(static_cast<std::size_t>(crop.count)*channels,-2.0f), expected(actual.size());
-        audio::renderReversedUnityR3Page(source,start,length,rate,plan.mode,channels,crop.first,actual);
-        for (std::uint32_t frame=0;frame<crop.count;++frame)
-            std::copy_n(reference.data()+static_cast<std::size_t>(length-1-crop.first-frame)*channels,
-                        channels,expected.data()+static_cast<std::size_t>(frame)*channels);
-        return std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0;
-    };
-    constexpr Crop interior{page+page/2,page};
-    check(compare(wav,interior) && compare(resident,interior),
-          "seeded R3 interior output is byte-exact with reopened WAV and resident input");
-    check(compare(wav,{0,page}),"reversed R3 preserves the full final buffer at the true source End");
-    check(compare(resident,{4*page,37}),"reversed R3 preserves a short final page at the true source Start");
+    for (const auto mode : {audio::WarpMode::Complex,audio::WarpMode::ComplexPro}) {
+        plan.mode = mode;
+        const auto prepared = audio::prepareWarp(plan);
+        if (!prepared) throw std::runtime_error(prepared.detail);
+        const auto reference = read(*prepared.prepared);
+        check(reference.size() == static_cast<std::size_t>(length)*channels,
+              "whole-file reference keeps the historical R3 duration");
+        if (reference.size() != static_cast<std::size_t>(length)*channels) return;
+
+        const auto compare = [&](const audio::WarpPcmReader& source,Crop crop) {
+            std::vector<float> actual(static_cast<std::size_t>(crop.count)*channels,-2.0f), expected(actual.size());
+            audio::renderReversedUnityR3Page(source,start,length,rate,mode,channels,crop.first,actual);
+            for (std::uint32_t frame=0;frame<crop.count;++frame)
+                std::copy_n(reference.data()+static_cast<std::size_t>(length-1-crop.first-frame)*channels,
+                            channels,expected.data()+static_cast<std::size_t>(frame)*channels);
+            return std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0;
+        };
+        constexpr Crop remoteSeam{2*page-771,page};
+        const auto wavMatches = compare(wav,remoteSeam);
+        check(wavCrop.first == start+13056 && wavCrop.count == 24832,
+              "96 kHz R3 reads the bounded 256-aligned crop across a remote seam");
+        check(wavMatches && compare(resident,remoteSeam),
+              "seeded R3 remote seam is byte-exact with reopened WAV and resident input");
+        check(compare(wav,{0,page}) && wavCrop.first+wavCrop.count == start+length,
+              "reversed R3 preserves the full final buffer at the true source End");
+        check(compare(wav,{4*page,37}) && wavCrop.first == start,
+              "reversed R3 preserves a short final page at the true source Start");
+    }
 }
 
 void guardsAndLifetime() {
