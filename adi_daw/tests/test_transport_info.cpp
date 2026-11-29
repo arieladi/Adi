@@ -442,6 +442,60 @@ void hostedStronglyFallingRamp() {
     }
 }
 
+void hostedStronglyRisingLinearRamp() {
+    struct Point { std::int64_t sample; double quarters, bpm; };
+    struct Probe { double rate; std::array<Point,3> points; std::int64_t end; };
+    // Independent integration of dt = 60 d(quarter notes) / BPM and
+    // a log-domain inverse at each rounded physical sample.
+    constexpr std::array probes{
+        Probe{44100,{{{15697489,.125000524411159025,15.0000629293390830},
+                       {15728057,.500006844564780054,60.0008213477736064},
+                       {15740396,.874991020651817871,104.998922478218145}}},15743341},
+        Probe{48000,{{{17085702,.124998894596352593,14.9998673515623112},
+                       {17118973,.499994231172527233,59.9993077407032680},
+                       {17132404,.874997965052554757,104.999755806306571}}},17135609},
+        Probe{96000,{{{34171404,.124998894596352593,14.9998673515623112},
+                       {34237947,.500004647827516440,60.0005577393019728},
+                       {34264808,.874997965052554757,104.999755806306571}}},34271218}
+    };
+    for (const int curve : {1,2}) for (const auto& probe : probes) {
+        Fixture f;
+        {
+            auto& db = f.store->db();
+            db.exec("DELETE FROM tempo_map;");
+            SQLite::Statement start(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,1e-308,?)");
+            start.bind(1,curve); start.exec();
+            SQLite::Statement end(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,120)");
+            end.bind(1,ppq); end.exec();
+        }
+        StoreError error{};
+        f.store.reset();
+        f.store = Store::open(f.dir.path()/"transport.adi",error);
+        if (!f.store) throw std::runtime_error("reopen the strongly rising tempo ramp");
+        f.capture.wantsClock = true;
+        f.load(32,probe.rate);
+        {
+            const auto block = f.session.beginRender();
+            check(block.sampleAtTick(ppq/8)==probe.points[0].sample &&
+                  block.sampleAtTick(ppq/2)==probe.points[1].sample &&
+                  block.sampleAtTick(7*ppq/8)==probe.points[2].sample && block.sampleAtTick(ppq)==probe.end,
+                  "the rising ramp has finite exact rounded placements throughout and at End");
+        }
+        f.session.transport().play();
+        for (const auto& point : probe.points) {
+            f.session.transport().locate(point.sample);
+            f.render(1);
+            if (!f.capture.deviceClock) throw std::runtime_error("hosted strongly rising tempo clock is absent");
+            const auto& clock = *f.capture.deviceClock;
+            std::printf("Hosted rising %d %.0f Hz sample %lld: phase %.15g / %.15g BPM %.12g / %.12g\n",
+                        curve,probe.rate,static_cast<long long>(point.sample),clock.quarterNotes,point.quarters,clock.bpm,point.bpm);
+            check(clock.sample==point.sample && std::abs(clock.quarterNotes-point.quarters)<5e-12 &&
+                  std::abs(clock.bpm-point.bpm)<6e-10,
+                  "the hosted tempo and phase remain finite at each independently integrated sample");
+        }
+    }
+}
+
 void concurrentEdits() {
     Fixture f;
     f.store->db().exec("DELETE FROM tempo_map; DELETE FROM time_signature_map;"
@@ -477,7 +531,11 @@ void concurrentEdits() {
 
 int main(int argc,char** argv) {
     try {
-        if (argc==2 && std::string_view(argv[1])=="--strongly-falling-bpm") {
+        if (argc==2 && std::string_view(argv[1])=="--strongly-rising-bpm") {
+            hostedStronglyRisingLinearRamp();
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures == 0 ? 0 : 1;
+        } else if (argc==2 && std::string_view(argv[1])=="--strongly-falling-bpm") {
             hostedStronglyFallingRamp();
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures == 0 ? 0 : 1;
@@ -486,7 +544,8 @@ int main(int argc,char** argv) {
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures == 0 ? 0 : 1;
         }
-        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); fallingTempoRampEndpoint(); hostedStronglyFallingRamp(); concurrentEdits();
+        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); fallingTempoRampEndpoint(); hostedStronglyFallingRamp();
+        hostedStronglyRisingLinearRamp(); concurrentEdits();
         check(allocations.load() == 0, "zero allocations in Session::process including live edits");
         check(audio::callbackFileIo.load() == 0, "zero file I/O in Session::process");
     } catch (const std::exception& e) {
