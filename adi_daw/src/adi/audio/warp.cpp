@@ -488,7 +488,7 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
 namespace {
 constexpr std::uint64_t affineReverseSourceBudget = 8192;
 
-std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t outputFrames) noexcept {
+std::uint64_t affineReversePrefixLimit(WarpMode mode,std::uint64_t sourceFrames,std::uint64_t outputFrames) noexcept {
     if (sourceFrames%4 == 0 && outputFrames == sourceFrames/4*5)
         // The pinned R3 schedule emits 757 and 5,100 compensated
         // frames from the first two nonfinal 4,096-frame input blocks.
@@ -496,6 +496,7 @@ std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t 
     if (sourceFrames%5 == 0 && outputFrames == sourceFrames/5*7)
         // The widened 6:5 and 7:5 prefixes require the nearest R3 output hop.
         return std::fegetround() == FE_TONEAREST ? 6622 : 2048;
+    if (mode == WarpMode::ComplexPro) return 0;
     if (sourceFrames%5 == 0 && outputFrames == sourceFrames/5*6)
         // The two input blocks emit 512 and 4,864.
         return std::fegetround() == FE_TONEAREST ? 5376 : 2048;
@@ -509,7 +510,7 @@ std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t 
 bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t sourceRate,
                                      std::uint16_t channels,std::uint64_t first,std::uint64_t count) noexcept {
     if ((sourceRate != 44100 && sourceRate != 48000) || plan.outputRate != sourceRate ||
-        channels != 2 || plan.mode != WarpMode::Complex ||
+        channels != 2 || (plan.mode != WarpMode::Complex && plan.mode != WarpMode::ComplexPro) ||
         plan.transposeSemis != 0 || plan.formantScale != 1 || plan.sourceFrames <= affineReverseSourceBudget ||
         plan.sourceFrames > maxFrames ||
         plan.sourceStart > std::numeric_limits<std::uint64_t>::max()-plan.sourceFrames ||
@@ -517,7 +518,7 @@ bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t so
         plan.anchors.back().sourceFrame != plan.sourceFrames) return false;
     const auto end = plan.anchors.back().outputFrame;
     return end <= maxFrames && first < end && count > 0 && count <= end-first &&
-        end-first <= affineReversePrefixLimit(plan.sourceFrames,end);
+        end-first <= affineReversePrefixLimit(plan.mode,plan.sourceFrames,end);
 }
 
 bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,

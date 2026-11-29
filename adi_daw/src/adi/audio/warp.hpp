@@ -83,6 +83,7 @@ void renderReversedUnityR3Page(const WarpPcmReader&,std::uint64_t sourceStart,st
                                std::uint64_t first,std::span<float> output);
 
 // Exact endpoint-only reverse intervals through a bounded forward prefix.
+// Complex Pro supports 5:4 and 7:5 at the default transpose and formant settings.
 // 5:4 admits 5,857 frames and 4:5 admits 3,081. Round-to-nearest admits
 // 6,622 at 7:5 and 5,376 at 6:5. Other rounding modes use 2,048 for those ratios.
 bool canRenderReversedAffineR3Prefix(const WarpRenderPlan&, std::uint32_t sourceRate,
