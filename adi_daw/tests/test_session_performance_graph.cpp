@@ -6,6 +6,8 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/engine/clip_update_rate.hpp"
 #include "adi/engine/launch_capture.hpp"
 #include "adi/engine/launch_gain_edits.hpp"
@@ -220,12 +222,18 @@ void followThroughGraph() {
             "the pinned global switch suppresses both clip and scene follows");
 }
 
-void proof(bool captureClock) {
+void proof(bool captureClock, bool clipVolume = false) {
     Project project;
     if (captureClock) {
         project.store->db().exec("UPDATE scenes SET tempo_bpm=180,tempo_enabled=1,signature_numerator=7,"
             "signature_denominator=8,signature_enabled=1 WHERE id=21;"
             "UPDATE clips SET gain_db=6.020599913279624 WHERE id=11;");
+    }
+    const clip_volume::Envelope volume{{0, -12, .7}, {150, 4, -0.5}, {300, 12}};
+    if (clipVolume) {
+        project.store->db().exec(std::string(kClipVolumeSchemaSql));
+        require(OpJournal(*project.store).commit(clip_volume::set(11, volume)).ok,
+                "author an editable Session curve before capturing the performance");
     }
     const auto arrangementBefore = render(*project.store);
     std::string error;
@@ -239,8 +247,10 @@ void proof(bool captureClock) {
     const std::int64_t edge = captureClock ? 400 : 300;
     const float firstLevel = captureClock ? 0.5f : 0.25f;
     for (std::size_t frame = 0; frame < heard.size(); ++frame) {
-        const float expected = frame < 100 || frame >= 700 ? 0.125f
+        auto expected = frame < 100 || frame >= 700 ? 0.125f
             : frame < static_cast<std::size_t>(edge) ? firstLevel : frame < 500 ? -0.375f : 0.0f;
+        if (clipVolume && frame >= 100 && frame < static_cast<std::size_t>(edge))
+            expected *= static_cast<float>(clip_volume::gain(volume, static_cast<double>(frame - 100)));
         require(heard[frame] == expected, "heard the literal Session performance at its sample boundaries");
     }
     const auto plan = planLaunchCapture(buffer, {0, 0}, {frames, endTick}, {});
@@ -255,8 +265,20 @@ void proof(bool captureClock) {
     const auto prepared = prepareSessionPerformance(*project.store, *source, plan, sampleRate, clock,
         SessionPerformanceAudio{Precision::Float32, true});
     require(prepared.ok, prepared.error);
+    if (clipVolume) {
+        const auto wide = prepareSessionPerformance(*project.store, *source, plan, sampleRate, clock,
+            SessionPerformanceAudio{Precision::Float64, true});
+        require(!wide.ok && wide.error.find("clip volume") != std::string::npos,
+                "reject an exact Float64 Arrangement receipt for Float32 Session volume PCM");
+    }
     const auto committed = clip_edit::commitPrepared(*project.store, prepared);
     require(committed.ok, committed.error);
+    if (clipVolume) {
+        const auto retained = clip_volume::readProject(*project.store);
+        require(retained.size() == 2 && retained.at(11) == volume &&
+                    std::all_of(retained.begin(), retained.end(), [&](const auto& item) { return item.second == volume; }),
+                "performance capture gives its new Arrangement clip the same editable file-frame curve");
+    }
     require(render(*project.store) == heard, "Arrangement capture matches 1000 live frames bit-for-bit");
     const auto wroteClock = [&] {
         auto& db = project.store->db();
@@ -708,6 +730,7 @@ int main() {
     try {
         proof(false);
         proof(true);
+        proof(false, true);
         followThroughGraph();
         fractionalRawLoop();
         authoredWarpLoopWithPcmTape();

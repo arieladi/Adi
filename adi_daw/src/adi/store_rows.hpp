@@ -30,6 +30,7 @@
 #include "adi/track_recording.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/return_send_tap.hpp"
+#include "adi/engine/clip_fade.hpp"
 
 #include "adi/controller_data.hpp"
 #include "adi/midi_output_route.hpp"
@@ -183,6 +184,7 @@ struct Clip {
     std::optional<std::int64_t> signatureNumerator = {}, signatureDenominator = {};
     std::optional<std::int64_t> scaleRoot = {}, scaleMask = {};
     std::optional<std::string> scaleId = {};
+    std::optional<engine::FadeShapes> manualFadeShapes{};
     bool operator==(const Clip&) const = default;
 };
 
@@ -454,6 +456,8 @@ struct Model {
     std::vector<std::string> problems;
     // Populated only on the live Session's playback copy of this model.
     std::map<std::int64_t, std::int64_t> auditionedTakeLanes;
+    // The Session's verified stale freeze roots, used by offline admission.
+    std::vector<std::int64_t> staleFrozenTracks;
 };
 
 /// Read only one clip's note stream, with the same diagnostics as readModel.

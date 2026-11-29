@@ -14,6 +14,7 @@ struct MaterialEdit {
     PreparedEdit edit;
     std::vector<std::shared_ptr<MaterialFiles>> files;
     std::optional<std::size_t> refusedImport;
+    std::optional<std::int64_t> renderedMediaId{}; // actual pool identity, including reuse
 };
 struct ImportOptions {
     std::filesystem::path source;
@@ -59,6 +60,19 @@ struct BounceOptions {
 /// Captures a private SQLite backup (including WAL) before rendering; the live
 /// Session is never processed. The output becomes media+clip in one undo step.
 [[nodiscard]] MaterialEdit prepareBounce(Store&,const BounceOptions&,engine::DeviceLoader={},render::Control={});
+/// Write an independent, unwarped Arrangement clip's active fades into owned audio.
+/// Existing placement, trim, source transforms, channel settings and clip gain stay editable.
+[[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, std::int64_t clipId, std::int64_t mediaId,
+                                                      std::int64_t importedUtc, std::stop_token = {});
+struct WriteFadesOptions {
+    std::int64_t clipId = 0, mediaId = 0, importedUtc = 0;
+    /// Authorizes flattening active Warp, Loop or pitch edits when a source-domain copy cannot retain them.
+    std::optional<std::uint32_t> flattenAtSampleRate;
+    std::stop_token stop;
+    /// Publish only the faded audio. Keep the clip, its source and all its editable controls.
+    bool copyOnly = false;
+};
+[[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, const WriteFadesOptions&);
 /// Publication is no-clobber, immediately before SQL commit. Failure removes
 /// only files this attempt created; private originals survive for same-job
 /// retry after late SQL failure. Successful undo retains imported media.

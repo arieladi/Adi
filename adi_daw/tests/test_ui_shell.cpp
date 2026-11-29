@@ -20,6 +20,8 @@
 #include "adi/cue_settings.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/warp_commands.hpp"
@@ -19262,6 +19264,48 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     } else {
         check(false, "the chosen clip's fade-out square is shown");
     }
+    // ADR-0276 d2. The preference changes the Shift drag, independently of the menu.
+    using clip_edit::FadeRelation;
+    canvas.setShiftFadeRelation(FadeRelation::ToPointer);
+    const auto withShift = juce::ModifierKeys(juce::ModifierKeys::shiftModifier);
+    if (const auto handle = canvas.fadeHandlePoint(Handle{first, 4, false, false})) {
+        const auto target = juce::Point<float>(static_cast<float>(lanes.x(bar - bar / 8)), handle->y);
+        const auto head = OpJournal(document->store()).headSeq();
+        canvas.mouseDown(pressAt(canvas, *handle, withShift));
+        canvas.mouseDrag(dragAt(canvas, *handle, target, withShift));
+        check(root.error() == "2 clips will change" && canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                  !canvas.fadeDragging() && root.error().empty(),
+              "window previews the whole selection with a count, and Escape clears the preview");
+        canvas.mouseUp(dragAt(canvas, *handle, target, withShift));
+        root.frame();
+        check(OpJournal(document->store()).headSeq() == head && clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeOutTicks == 0,
+              "releasing a cancelled fade writes no operation");
+    }
+    canvas.setShiftFadeRelation(FadeRelation::Graded);
+    if (const auto handle = canvas.fadeHandlePoint(Handle{first, 4, false, false})) {
+        const auto target = juce::Point<float>(static_cast<float>(lanes.x(bar - bar / 4)), handle->y);
+        canvas.mouseDown(pressAt(canvas, *handle, withShift));
+        canvas.mouseDrag(dragAt(canvas, *handle, target, withShift));
+        canvas.mouseUp(dragAt(canvas, *handle, target, withShift));
+        root.frame();
+        check(clips()[0]->fadeOutTicks > clips()[1]->fadeOutTicks && clips()[1]->fadeOutTicks > 0,
+              "the factory Shift drag grades in the direction the handle traveled");
+        check(root.command(AppCommands::Undo), "undo both graded fades");
+        root.frame();
+    }
+    const auto namedMenuItem = [](const juce::PopupMenu &items, const char *text) -> const juce::PopupMenu::Item * {
+        juce::PopupMenu::MenuItemIterator entries(items);
+        while (entries.next())
+            if (entries.getItem().text == text) return &entries.getItem();
+        return nullptr;
+    };
+    const auto context = root.arrangement.contextMenuItems(false);
+    const auto *fades = namedMenuItem(context, "Fades");
+    const auto *settings = fades && fades->subMenu ? namedMenuItem(*fades->subMenu, "Set Fades") : nullptr;
+    check(settings && settings->subMenu && namedMenuItem(*settings->subMenu, "Same Length") &&
+              namedMenuItem(*settings->subMenu, "Graded by Time") && namedMenuItem(*settings->subMenu, "Same Share of Each Clip") &&
+              namedMenuItem(*settings->subMenu, "To the Pointer") && namedMenuItem(*settings->subMenu, "To the Next Clip"),
+          "every fade relation stays in the menu whatever Shift does");
     // A fade square clicked, then another clip chosen: Delete is the new selection's, not the old fade's.
     sel = {};
     sel.track = 4;
@@ -19288,22 +19332,19 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     sel.start = bar - bar / 4;
     sel.end = 3 * bar;
     check(!root.selectionCrossfades(), "a selection past the right clip's end is no crossfade");
-    // Create Crossfade over the two clips' boundary: both fades in one step.
+    // A shared boundary is a crossfade request, but these clips only touch.
     sel = {};
     sel.track = 4;
     sel.start = bar - bar / 4;
     sel.end = bar + bar / 4;
-    check(root.selectionCrossfades(), "the selection crosses the boundary: Create Crossfade");
-    check(root.keyPressed(juce::KeyPress('f', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)),
-          "Ctrl/Cmd+Alt+F over the boundary");
+    const auto beforeTouch = OpJournal(document->store()).headSeq();
+    check(root.selectionCrossfades() && !root.command(AppCommands::CreateFade) &&
+              root.error().find("only touch") != std::string::npos,
+          "a crossfade at a touching boundary is refused with an explanation");
     root.frame();
-    const auto step = document->ops().nextUndo();
-    check(clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4 && step &&
-              step->label == "Create Crossfade",
-          "the left clip fades out and the right one in, meeting at the boundary");
-    check(root.command(AppCommands::Undo), "one undo");
-    root.frame();
-    check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0, "takes both back: one step");
+    check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0 &&
+              OpJournal(document->store()).headSeq() == beforeTouch,
+          "the touching boundary gets neither ramp and no Undo step");
     // Create Fade In over the first clip's start.
     sel.start = 0;
     sel.end = bar / 2;
@@ -19317,22 +19358,35 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
                   document->ops().nextUndo() && document->ops().nextUndo()->txnId == stepBefore,
               "a fade already that long is no change: refused, and no empty undo step");
     }
-    // A crossfade whose left side is already that long is still a crossfade, so named.
+    // Genuine overlap gets two matching ramps in a single Undo step.
     {
         const auto keep = sel;
+        OpRequest move;
+        move.opType = "clip.move";
+        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}};
+        move.label = "Overlap audio clips";
+        check(document->ops().submit(std::move(move)).ok && document->synchronise(), "create an audio overlap");
+        root.frame();
         sel = {};
         sel.track = 4;
-        sel.start = bar - bar / 4;
+        sel.start = bar / 2;
         sel.end = bar + bar / 4;
-        check(root.command(AppCommands::CreateFade), "a crossfade over the boundary");
-        root.frame();
-        sel.end = bar + bar / 2;
-        check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "Create Crossfade again, longer");
+        const auto overlapRange = sel;
+        sel.clip = first;
+        sel.pickedClips = {second};
+        sel.start = sel.end = 0;
+        check(root.selectionCrossfades(), "overlapping picked clips ask for a crossfade without a time range");
+        sel = overlapRange;
+        check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "a crossfade over the overlap");
         root.frame();
         check(document->ops().nextUndo() && document->ops().nextUndo()->label == "Create Crossfade" &&
-                  clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 2,
-              "the left side already that long, the right one longer: still Create Crossfade");
-        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "two undos");
+                  clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4,
+              "both crossfade ramps are limited to the overlap");
+        check(root.command(AppCommands::Undo), "undo both crossfade ramps at once");
+        root.frame();
+        check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0,
+              "one Undo removes both ramps while the overlap remains");
+        check(root.command(AppCommands::Undo), "restore the adjacent clip positions");
         root.frame();
         sel = keep;
     }
@@ -19349,15 +19403,15 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     // For the picture beside Live 12's: a curved fade in, a crossfade at the boundary, a fade out,
     // the handles shown by F, the waveforms drawn.
     if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
-        std::vector<OpRequest> fades;
+        std::vector<OpRequest> parityFades;
         for (const auto &[id, in, out, tension] :
              {std::tuple{first, bar / 3, bar / 4, 0.6}, std::tuple{second, bar / 4, bar / 2, 0.0}}) {
             OpRequest r;
             r.opType = "clip.setFades";
             r.payload = {{"id", id}, {"in", {{"ticks", in}, {"tension", tension}, {"curve", kBentFadeCurve}}}, {"out", {{"ticks", out}}}};
-            fades.push_back(std::move(r));
+            parityFades.push_back(std::move(r));
         }
-        document->ops().submit(std::move(fades));
+        document->ops().submit(std::move(parityFades));
         document->synchronise();
         sel = {};
         sel.track = 2;
@@ -20290,6 +20344,113 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         root.frame();
         check(!warped(), "Undo restores the prior Warp state");
     }
+    commands.detach(root);
+}
+
+void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "volume-curve.adi", true, {}, error);
+    check(document != nullptr, "a project for the Arrangement clip volume curve");
+    if (!document)
+        return;
+    auto &store = document->store();
+    if (store.db().execAndGet("SELECT count(*) FROM sqlite_master WHERE name='clip_volume_envelopes'").getInt() == 0)
+        store.db().exec(std::string(kClipVolumeSchemaSql));
+    const auto wav = dir / "curve-source.wav";
+    {
+        std::vector<float> samples(48000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 48000);
+    }
+    AudioImport imported;
+    const bool importedSource = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(importedSource, "read a source for the curve display fixture");
+    if (!importedSource)
+        return;
+    auto edit = dropAudio(*document->view().current(), 4, 0, "Curve source", imported);
+    const bool placed = edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    check(placed, "place the audio clip in the Arrangement");
+    if (!placed)
+        return;
+    const auto *track = document->view().current()->findTrack(4);
+    check(track && track->clips.size() == 1 && track->clips.front()->audio, "the fixture has one audio clip");
+    if (!track || track->clips.size() != 1 || !track->clips.front()->audio)
+        return;
+    const auto clip = track->clips.front()->id;
+    const auto duration = track->clips.front()->lengthTicks;
+    const clip_volume::Envelope curve{{0, -24}, {47999, 12}};
+    const bool saved = document->ops().submit(clip_volume::set(clip, curve)).ok && document->synchronise();
+    check(saved, "save the authored curve before opening its display");
+    if (!saved)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "volume curve");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &document->waveforms();
+    root.setSize(1440, 900);
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 70;
+    lanes.left = 0;
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    commands.activate(root);
+    const auto current = [&] { return root.reader().findTrack(4)->clips.front(); };
+    const auto journalHead = OpJournal(store).headSeq();
+    const auto points = current()->volumeCurve;
+    check(points && *points == curve && !canvas.clipVolumeCurveVisible(clip) &&
+              canvas.describe(4, clip).contains("edited volume curve"),
+          "the publication and badge distinguish an authored curve while the line is hidden");
+    check(!root.command(AppCommands::ToggleClipVolumeCurve), "the curve command requires a selected audio clip");
+    const auto paint = [&] {
+        juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        juce::Graphics g(image);
+        canvas.paintEntireComponent(g, true);
+        return image;
+    };
+    paint();
+    auto &waveforms = document->waveforms();
+    for (int i = 0; i < 2000 && !(waveforms.idle() && waveforms.builds() > 0); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    root.frame();
+    const auto hidden = paint();
+    const auto right = static_cast<int>(lanes.x(duration));
+    const int row = laneTop(root, 4);
+    const int bodyTop = row + 1 + ArrangementCanvas::kClipBarHeight;
+    const int bodyBottom = row + lanes.heightFor(4) - 4;
+    const float matte = hidden.getPixelAt(5, bodyTop + 1).getBrightness();
+    const auto shaded = [&](int firstX, int lastX) {
+        int total = 0;
+        for (int x = firstX; x < lastX; ++x)
+            for (int y = bodyTop + 1; y < bodyBottom; ++y)
+                if (hidden.getPixelAt(x, y).getBrightness() < matte - .2f)
+                    ++total;
+        return total;
+    };
+    check(waveforms.builds() > 0 && shaded(right - 40, right - 20) > shaded(20, 40) + 40 && current()->gainDb == 0.f,
+          "the hidden volume curve scales the waveform peaks while leaving Clip Gain at unity");
+    const juce::Point<float> button{static_cast<float>(right - 11), static_cast<float>(row + 6)};
+    canvas.mouseDown(pressAt(canvas, button, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseUp(dragAt(canvas, button, button));
+    check(canvas.clipVolumeCurveVisible(clip) && OpJournal(store).headSeq() == journalHead,
+          "the on-clip button shows the curve without a history step");
+    const auto shown = paint();
+    int changed = 0;
+    for (int y = bodyTop; y < bodyBottom; ++y)
+        for (int x = 3; x < right - 3; ++x)
+            if (shown.getPixelAt(x, y) != hidden.getPixelAt(x, y))
+                ++changed;
+    check(changed > 20, "the curve button paints the source-mapped line on the clip body");
+    root.arrangement.selectClip(4, clip);
+    juce::ApplicationCommandInfo info(AppCommands::ToggleClipVolumeCurve);
+    commands.getCommandInfo(AppCommands::ToggleClipVolumeCurve, info);
+    const auto visibilityKey = juce::KeyPress('v', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    check(AppCommands::commandFor("arrangement.clip-volume-curve") == AppCommands::ToggleClipVolumeCurve &&
+              info.defaultKeypresses.contains(visibilityKey) && root.keyPressed(visibilityKey) &&
+              !canvas.clipVolumeCurveVisible(clip) && OpJournal(store).headSeq() == journalHead &&
+              current()->volumeCurve == points && canvas.describe(4, clip).contains("edited volume curve"),
+          "the shortcut hides the line and keeps the authored points and edited badge");
     commands.detach(root);
 }
 
@@ -33992,8 +34153,8 @@ int main(int argc, char **argv) {
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
                       C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
-
-                      C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::LastId == C::BrowserForward,
+                      C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::ToggleClipVolumeCurve == C::BrowserForward + 1 &&
+                      C::LastId == C::ToggleClipVolumeCurve,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -34002,7 +34163,7 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, Audio Engine, and Browser Back and Forward");
+                  "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, and Clip Volume Curve visibility");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -36841,6 +37002,7 @@ int main(int argc, char **argv) {
     trace("panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
+    trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
     trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
     trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/engine/warp_clip_player.hpp"
+#include "adi/clip_volume.hpp"
 
 namespace adi::engine {
 
@@ -14,6 +15,8 @@ public:
     [[nodiscard]] virtual std::uint16_t channels() const noexcept = 0;
     [[nodiscard]] virtual int channelMode() const noexcept = 0;
     [[nodiscard]] virtual float gain() const noexcept = 0;
+    [[nodiscard]] virtual std::span<const clip_volume::Point> volumeEnvelope() const noexcept = 0;
+    [[nodiscard]] virtual double volumeSourceStart() const noexcept = 0;
     [[nodiscard]] virtual std::uint32_t underrunSamples() const noexcept = 0;
     [[nodiscard]] virtual std::uint32_t readErrors() const noexcept = 0;
     [[nodiscard]] virtual bool allPhasesPrimed() const noexcept = 0;

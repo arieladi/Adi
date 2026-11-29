@@ -218,7 +218,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         AudioEngine, // SC-385: Live's audio engine off and on, Ctrl+Alt+Shift+E: frees the interface
         BrowserBack,    // SC-139: Live's Browser history, Ctrl+[ and Ctrl+]
         BrowserForward,
-        LastId = BrowserForward
+        ToggleClipVolumeCurve,
+        LastId = ToggleClipVolumeCurve
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

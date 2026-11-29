@@ -146,17 +146,33 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
 
 std::int32_t WarpR3Pages::latencySamples() const noexcept { return latency_; }
 
+std::int64_t WarpR3Pages::steadyLocalFrameAt(std::int64_t arrangementFrame) const noexcept {
+    const auto local = arrangementFrame - firstOutputFrame_;
+    if (steadyLoopLength_ > 0 && local >= steadyLoopStart_)
+        return steadyLoopStart_ + (local - steadyLoopStart_) % steadyLoopLength_;
+    return local;
+}
+
+double WarpR3Pages::sourceFrameAt(std::int64_t arrangementFrame) const noexcept {
+    if (steadyFramesPerTick_ != 0)
+        return sourceAtTick(static_cast<double>(steadyLocalFrameAt(arrangementFrame)) / steadyFramesPerTick_);
+    const auto tick = relativeTickAt(arrangementFrame);
+    return sourceAtTick(tick - loopLapAt(tick) * loopLengthTicks_);
+}
+
 void WarpR3Pages::releaseIdle() noexcept {
     for (auto& tile : renderTiles_) tile = {};
     for (auto& page : inputPages_) page = {};
 }
 
 double WarpR3Pages::sourceAtTick(double tick) const noexcept {
-    const auto next = std::upper_bound(markers_.begin(), markers_.end(), tick,
+    const auto* first = markers_.data();
+    const auto* endMarkers = first + markers_.size();
+    const auto* next = std::upper_bound(first + 1, endMarkers, tick,
         [](double value, const WarpMarker& marker) { return value < static_cast<double>(marker.tick); });
-    const auto last = std::clamp(next, markers_.begin()+1, markers_.end()-1);
-    const auto& left = *(last-1);
-    const auto& right = *last;
+    const auto* rightMarker = std::min(next, endMarkers - 1);
+    const auto& left = rightMarker[-1];
+    const auto& right = *rightMarker;
     return static_cast<double>(left.sourceFrame) + (tick-static_cast<double>(left.tick)) *
         static_cast<double>(right.sourceFrame-left.sourceFrame) / static_cast<double>(right.tick-left.tick);
 }
@@ -328,9 +344,7 @@ bool WarpR3Pages::renderTiled(std::int64_t first, std::int64_t begin, std::int64
                              float* output, const WarpR3Source& reader) {
     const auto framesInTile = tileFrames();
     for (auto frame = begin; frame < end; ++frame) {
-        auto local = frame - firstOutputFrame_;
-        if (steadyLoopLength_ > 0 && local >= steadyLoopStart_)
-            local = steadyLoopStart_ + (local - steadyLoopStart_) % steadyLoopLength_;
+        const auto local = steadyLocalFrameAt(frame);
         const auto tileOffset = local % framesInTile;
         const auto tileFirst = local - tileOffset;
         auto* tile = renderTile(tileFirst, reader);

@@ -6,6 +6,8 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/engine/capture_scene.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
@@ -256,6 +258,68 @@ std::vector<float> exercise(bool paged = false, double storedTranspose = 0) {
 void enableTempoScene(Store& store) {
     store.db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
         "UPDATE scenes SET tempo_bpm=140,tempo_enabled=1 WHERE id=20");
+}
+
+void sessionClipVolumeEnvelope() {
+    constexpr auto slotId = 101;
+    constexpr auto launchSample = 2 * rate;
+    constexpr auto referenceBeat = rate / 2;
+    constexpr auto sourceBeat = rate / 3;
+    constexpr auto sourcePulse = sourceBeat / 4;
+    constexpr auto outputPulse = referenceBeat / 4;
+    constexpr auto renderedLength = launchSample + 3 * referenceBeat + outputPulse + blockFrames;
+    for (const bool nativeWarp : {false, true}) {
+        for (const bool resident : {false, true}) {
+            test::TempDirectory folder{"session_clip_volume", resident ? "resident" : "paged"};
+            auto store = sceneProject(folder.path());
+            store->db().exec(std::string(kClipVolumeSchemaSql));
+            if (nativeWarp) enableTempoScene(*store);
+            addClip(*store, folder.path(), slotId, 10, 3, false, sourcePulse, 1, sourceBeat);
+            if (!resident) store->db().exec("UPDATE clip_launch SET ram_mode=0");
+
+            const auto render = [&](Session& session) {
+                session.transport().play();
+                std::vector<float> pcm(static_cast<std::size_t>(renderedLength));
+                Playback driver{session, pcm};
+                driver.paged = !resident;
+                driver.through(blockFrames);
+                scene(*store, session, 10);
+                driver.through(renderedLength);
+                require(driver.count == 1 && driver.edges[0].newClip == slotId &&
+                            driver.edges[0].sample == launchSample && session.problems().empty(),
+                        "launch the persisted Session volume fixture");
+                return pcm;
+            };
+            const auto dry = [&] {
+                Session baseline;
+                baseline.graph().setFadeFrames(0);
+                require(baseline.load(*store, {}, {2,rate,blockFrames}), "load the original Session bank");
+                return render(baseline);
+            }();
+            Session session;
+            session.graph().setFadeFrames(0);
+            require(session.load(*store, {}, {2,rate,blockFrames}), "load the Session bank before its volume edit");
+            const auto before = readClipProject(*store, rows::readModel(*store), true);
+            const clip_volume::Envelope points{{sourcePulse, -6}, {sourceBeat + sourcePulse, 0},
+                                                {2 * sourceBeat + sourcePulse, 12}};
+            const auto committed = OpJournal(*store).commit(clip_volume::set(slotId, points));
+            require(committed.ok, "persist volume on the Session audio clip");
+            const auto after = readClipProject(*store, rows::readModel(*store), true);
+            require(!sameLaunchSource(*before, *after) && !sameStoredLaunchSources(*before, *after) &&
+                        !sameStoredWarpSource(*before, *after, slotId) && session.refresh(*store),
+                    "an envelope edit invalidates warmed banks and refreshes the stored Session source");
+            const auto shaped = render(session);
+            for (const auto beat : {0U, 1U, 2U, 3U}) {
+                const auto frame = static_cast<std::size_t>(launchSample + outputPulse) +
+                    static_cast<std::size_t>(referenceBeat) * beat;
+                const auto expected = static_cast<double>(dry[frame]) * clip_volume::gain(points, points[beat % 3].sourceFrame);
+                require(dry[frame] > 0.25f && std::abs(shaped[frame] - expected) < 3e-5,
+                        "Session clip volume follows the non-identity Warp phase and repeats with the slot loop");
+            }
+        }
+    }
+    require(callbackAllocations == 0 && audio::callbackFileIo == 0,
+            "prepared and native volume playback perform no callback allocation or file I/O");
 }
 
 void checkTempoScene(Store& store, Session& session, const Playback& playback) {
@@ -2688,8 +2752,13 @@ void linkedLongPagedLegato(bool ramp, LinkedPagedLegato action) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "volume-envelope") {
+            sessionClipVolumeEnvelope();
+            return 0;
+        }
+        sessionClipVolumeEnvelope();
         const auto resident = exercise();
         require(exercise(false, 7) == resident,
             "resident Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");

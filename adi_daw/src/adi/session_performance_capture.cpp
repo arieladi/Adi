@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/session_performance_capture.hpp"
+#include "adi/clip_fade_shapes.hpp"
 
 #include "adi/applied_batches.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/edit_time.hpp"
@@ -557,6 +559,9 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
         if (!std::isfinite(gainDb) || std::abs(gainDb) > 120 ||
             (gainDb != 0 && (!audioCapture || audioCapture->precision != engine::Precision::Float32)))
             throw std::runtime_error("authored Session audio gain needs an exact Float32 render receipt");
+        if (firstChild(image, clip_volume::kTable) &&
+            (!audioCapture || audioCapture->precision != engine::Precision::Float32))
+            throw std::runtime_error("authored Session clip volume needs an exact Float32 render receipt");
     }
     if (!midi && !muted && std::any_of(authored.events.begin(), authored.events.end(), [&](const auto& point) {
             return point.posTicks > span.begin.tick && point.posTicks < span.end.tick && point.bpm != fixed.bpmAt(0);
@@ -597,6 +602,7 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
     row["fade_in_ticks"] = 0;
     row["fade_out_ticks"] = 0;
     children["clip_warp_fade_domains"] = Payload::array();
+    children.erase(clip_fade_shapes::kTable);
     auto& details = children["clip_playback_details"];
     if (!midi && !warped && details.empty())
         details.push_back(edit::defaultRow(store.db(), "clip_playback_details", {{"clip_id", target}}));
@@ -712,6 +718,11 @@ void arrangeRawPcm(Store& store, const Payload& image, const engine::LaunchCaptu
     }
     if (covered != span.end.sample)
         throw std::runtime_error("performed Session PCM ranges do not cover the entire run");
+    if (firstChild(image, clip_volume::kTable) && std::any_of(ranges.begin(), ranges.end(),
+            [](const auto& range) { return range.playbackGain != 1.0f; }))
+        // The launch multiplier was applied after the authored curve's
+        // rounded PCM. Folding it into clip gain changes that rounding.
+        throw std::runtime_error("live Session gain with an authored clip volume curve cannot be captured exactly");
 
     auto placed = arrangeRun(store, image, span, authored, fixed, rate, audioCapture, ids, true, true);
     const auto authoredGain = image.at("row").at("gain_db").get<double>();

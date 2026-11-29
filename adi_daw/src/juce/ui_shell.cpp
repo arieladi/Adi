@@ -17,6 +17,7 @@
 #include "adi/ui/clip_edits.hpp"
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/fade_edits.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/ui/meter_edits.hpp"
 #include "adi/ui/meters.hpp"
 #include "adi/ui/midi_tracks.hpp"
@@ -420,6 +421,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.audio-engine", "Options"}, // AudioEngine
         {"browser.back", "Browser"}, // BrowserBack
         {"browser.forward", "Browser"}, // BrowserForward
+        {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -670,7 +672,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Orange Collection", "Toggle Yellow Collection", "Toggle Green Collection",
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
-                                  "Browser Back", "Browser Forward"};
+                                  "Browser Back", "Browser Forward",
+                                  "Show or Hide Clip Volume Curve"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -755,6 +758,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         // SC-385: Live's Ctrl+Alt+Shift+E (Cmd+Alt+Shift+E): the audio engine off, freeing the interface for
         // another program or stopping a howl, and on again.
         info.addDefaultKeypress('e', cmd | alt | shift);
+        break;
+    case ToggleClipVolumeCurve:
+        info.addDefaultKeypress('v', alt | shift);
+        info.setActive(active_ != nullptr && active_->arrangement.isVisible() &&
+                       active_->arrangement.canvas.canToggleSelectedClipVolumeCurve());
         break;
     case SwitchDetailView:
         info.addDefaultKeypress(juce::KeyPress::tabKey, shift);
@@ -3666,7 +3674,10 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
 }
 namespace {
 FadeEdit createFadesFor(const engine::Snapshot &current, const Selection &sel, const std::vector<std::int64_t> &tracks) {
-    return createFades(current.tracks, tracks, sel.start, sel.end);
+    auto picked = sel.pickedClips;
+    if (!picked.empty() && sel.clip != 0)
+        picked.push_back(sel.clip);
+    return createFades(current.tracks, tracks, sel.start, sel.end, picked);
 }
 } // namespace
 bool AdiRootComponent::selectionCrossfades() const {
@@ -3684,9 +3695,14 @@ bool AdiRootComponent::createFades() {
     auto edit = createFadesFor(*current, sel, arrangement.geometry.selectedTracks(reader()));
     if (!edit.refusal.empty())
         return fail(edit.refusal);
-    if (!submitEdits(std::move(edit.ops)))
+    const bool committed = edit.crossfade
+        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips))
+        : submitEdits(std::move(edit.ops));
+    if (!committed)
         return false;
     arrangement.changed();
+    if (edit.crossfade && edit.touchingJoin)
+        say("Crossfaded overlaps. Skipped clips that only touch.");
     return true;
 }
 bool AdiRootComponent::deleteFades() {
@@ -7243,6 +7259,8 @@ bool AdiRootComponent::command(int id) {
         return splitAtMarker();
     case AppCommands::ReverseAudio:
         return reverseAudio();
+    case AppCommands::ToggleClipVolumeCurve:
+        return arrangement.isVisible() && arrangement.canvas.toggleSelectedClipVolumeCurve();
     case AppCommands::CutTime:
     case AppCommands::CopyTime:
     case AppCommands::PasteTime:

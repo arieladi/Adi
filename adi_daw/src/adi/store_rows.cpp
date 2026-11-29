@@ -2,6 +2,7 @@
 
 #include "adi/store_rows.hpp"
 #include "adi/builtin_catalog.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/ops.hpp"
 #include "adi/controller_lanes.hpp"
 
@@ -348,6 +349,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               if(const auto it=fadeClipOf.find(st.getColumn(0).getInt64());it!=fadeClipOf.end())
                   for(std::size_t side=0;side<4;++side)it->second->fadeClockTicks[side]=optInt(st,1+static_cast<int>(side));
           });
+    for (auto& [clipId, shapes] : clip_fade_shapes::readProject(db))
+        if (const auto target = fadeClipOf.find(clipId); target != fadeClipOf.end())
+            target->second->manualFadeShapes.emplace(std::move(shapes));
 
     // N33 is an independent additive schema branch. Honor a present End
     // marker when a combined file is read; no properties row means legacy.

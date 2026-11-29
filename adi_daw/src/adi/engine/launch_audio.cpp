@@ -35,16 +35,24 @@ LaunchAudioClip::LaunchAudioClip(std::int64_t clip, std::int64_t firstTick, std:
 
 struct LaunchAudioClip::Warp {
     explicit Warp(LaunchWarpMedia&& media)
-        : clock(std::move(media.clock)),
+        : volumeSourceStart(static_cast<double>(media.plan.sourceStart)), clock(std::move(media.clock)),
           player(*clock, std::move(media.plan), std::move(media.markers), media.sourceRate,
                  media.sourceChannels, 0, static_cast<double>(media.endTick), 0, 0),
-          channels(media.sourceChannels), channelMode(media.channelMode), gain(media.gain) {}
+          channels(media.sourceChannels), channelMode(media.channelMode), gain(media.gain),
+          volumeEnvelope(std::move(media.volumeEnvelope)) {
+        if (volumeEnvelope.size() == 1) {
+            gain *= static_cast<float>(clip_volume::gain(volumeEnvelope, volumeEnvelope.front().sourceFrame));
+            volumeEnvelope.clear();
+        }
+    }
 
+    double volumeSourceStart;
     std::shared_ptr<const WarpArrangementClock> clock;
     WarpClipPlayer player;
     std::uint16_t channels;
     int channelMode;
     float gain;
+    clip_volume::Envelope volumeEnvelope;
 };
 
 LaunchAudioClip LaunchAudioClip::fromWarp(std::int64_t clip, std::uint16_t channels,
@@ -194,6 +202,8 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
     const auto sourceChannels = pages ? pages->channels() : warp_->channels;
     const auto channelMode = pages ? pages->channelMode() : warp_->channelMode;
     const auto sourceGain = pages ? pages->gain() : warp_->gain;
+    const auto volume = pages ? pages->volumeEnvelope() : std::span<const clip_volume::Point>(warp_->volumeEnvelope);
+    const auto volumeSourceStart = pages ? pages->volumeSourceStart() : warp_->volumeSourceStart;
     const auto placement = player.launchAt(static_cast<double>(position.anchorTick),
                                            static_cast<double>(position.anchorSourceTick));
     struct Input { const float* data; std::uint64_t frames; std::uint16_t channels; } input{
@@ -215,11 +225,15 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
     for (std::int32_t frame = 0; frame < count; ++frame) {
         const auto at = position.frame + std::min<std::int64_t>(frame,
             std::numeric_limits<std::int64_t>::max() - std::max<std::int64_t>(0, position.frame));
+        auto clipGain = sourceGain;
         if (placement) {
             const auto selected = tail ? std::min(at, placement.endFrame-1) : at;
             if (pages) pages->renderFrame(placement,selected,window);
             else if (!player.renderFrame(placement,selected,reader,window))
                 std::fill_n(window.data(),window.size(),0.0f);
+            if (!volume.empty() && selected >= placement.firstFrame && selected < placement.endFrame)
+                clipGain *= static_cast<float>(clip_volume::gain(
+                    volume, volumeSourceStart + player.sourceFrameAt(placement, selected)));
         }
         double frameGain = gain;
         if (fadeFrames > 0 && fadeElapsed < fadeFrames && frame < fadeFrames-fadeElapsed) {
@@ -237,7 +251,7 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
             else if (channelMode == 1 || sourceChannels == 1) sample = source[0];
             else if (channelMode == 2) sample = source[1];
             else if (ch < sourceChannels) sample = source[static_cast<std::size_t>(ch)];
-            const auto value = sample*sourceGain;
+            const auto value = sample*clipGain;
             if (io.out && io.out[ch]) {
                 auto& dest = io.out[ch][offset+frame];
                 const auto mixed = value*static_cast<float>(frameGain);

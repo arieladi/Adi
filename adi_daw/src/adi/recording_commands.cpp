@@ -23,6 +23,8 @@
 #include "adi/edit_time.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/note_stream_detail.hpp"
+#include "adi/row_capture.hpp"
+#include "adi/smooth_comp_edges.hpp"
 #include "adi/take_lane_ops.hpp"
 #include <algorithm>
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -1241,6 +1243,151 @@ Payload RecordingEdit::slotMidiImage(Store& store, const MidiLinearTake& take, c
     return recordedMidiImage(store, take, allocated);
 }
 
+namespace {
+struct PunchEdge {
+    std::int64_t track, take, boundary, inside;
+    bool entering;
+};
+
+const Payload* firstChild(const Payload& image, const char* table) {
+    const auto& children = image.at("children");
+    const auto child = children.find(table);
+    return child == children.end() || child->empty() ? nullptr : &child->front();
+}
+
+bool preservesOldFade(const Payload& image, const edit_plan::MaterialState& original,
+                      const edit::TimeMap& time, const PunchEdge& edge) {
+    const auto& clip = image.at("row");
+    const auto* audio = firstChild(image, "audio_clips");
+    if (audio == nullptr) return false;
+    const auto origin = original.span.begin;
+    if (audio->at("warp_enabled") != 0) {
+        const auto* clock = firstChild(image, "clip_warp_fade_domains");
+        const auto* field = edge.entering ? "out_begin_ticks" : "in_end_ticks";
+        if (clock == nullptr || clock->at(field).is_null()) return true;
+        const auto offset = adi::detail::signedInteger(clip.at("content_offset_ticks"));
+        const auto bound = edit::addTime(origin, adi::detail::signedInteger(clock->at(field)) - offset);
+        return edge.entering ? bound >= edge.boundary : bound <= edge.boundary;
+    }
+    const auto* clock = firstChild(image, "clip_playback_details");
+    const auto* field = edge.entering ? "out_begin_ns" : "in_end_ns";
+    if (clock == nullptr || clock->at(field).is_null()) return true;
+    const auto offset = adi::detail::signedInteger(clock->at("content_offset_ns"));
+    const auto bound = edit::addTime(original.physicalSpan.begin, adi::detail::signedInteger(clock->at(field)) - offset);
+    const auto edgeNanos = time.nanos(edge.boundary);
+    return edge.entering ? bound >= edgeNanos : bound <= edgeNanos;
+}
+
+struct PunchBlend {
+    std::int64_t neighbor, take, ticks;
+    bool entering;
+    Payload image;
+};
+
+std::optional<PunchBlend> capturePunchBlend(Store& store, const rows::Model& model, const edit::TimeMap& time,
+    const edit_plan::Description& description, const PunchEdge& edge, double rate) {
+    const auto seam = time.nanos(edge.boundary);
+    const auto inner = time.nanos(edge.inside);
+    const edit_plan::MaterialState* original = nullptr;
+    const edit_plan::MaterialState* survivor = nullptr;
+    std::int64_t otherSide = 0;
+    for (const auto& effect : description.effects) {
+        if (!effect.before || effect.before->lane.track != edge.track || effect.before->lane.lane ||
+            effect.before->physicalSpan.begin >= seam || effect.before->physicalSpan.end <= seam)
+            continue;
+        const auto audible = clip_edit::detail::playableCompSpan(store, model, effect.before->id, time);
+        if (!audible || audible->first >= seam || audible->second <= seam) continue;
+        const auto retained = std::ranges::find_if(effect.after, [&](const auto& piece) {
+            return (edge.entering ? piece.physicalSpan.end : piece.physicalSpan.begin) == seam;
+        });
+        if (retained == effect.after.end() || survivor != nullptr) return {};
+        original = &*effect.before;
+        survivor = &*retained;
+        otherSide = edge.entering ? std::min(inner, audible->second) : std::max(inner, audible->first);
+    }
+    if (original == nullptr || survivor == nullptr) return {};
+
+    // Choose a musical inner edge that stays inside both audible spans and the
+    // captured take. Warp uses these same ticks for its source-domain fade.
+    auto otherTick = time.ticks(otherSide);
+    if (!edge.entering && time.nanos(otherTick) < otherSide)
+        otherTick = edit::addTime(otherTick, 1);
+    const auto width = edge.entering ? otherTick - edge.boundary : edge.boundary - otherTick;
+    if (width <= 0) return {};
+    try {
+        OpContext context{store, store.db()};
+        auto image = clip_edit::captureImage(context, original->id);
+        edit_plan::detail::freezeImage(store, image, time, rate);
+        if (!preservesOldFade(image, *original, time, edge)) return {};
+        const auto native = survivor->nativeClock == edit_plan::PlacementClock::Ticks ? otherTick : time.nanos(otherTick);
+        const auto nativeBegin = edge.entering ? survivor->nativeSpan.begin : native;
+        const auto nativeEnd = edge.entering ? native : survivor->nativeSpan.end;
+        edit_plan::detail::trimFrozenImage(image, nativeBegin, nativeEnd, time, rate);
+        return PunchBlend{survivor->id, edge.take, width, edge.entering, std::move(image)};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+void keepPunchOverlap(Store& store, Payload& changes, const PunchBlend& blend) {
+    const auto delta = [&](const char* table) -> Payload* {
+        for (auto& entry : changes) {
+            if (entry.at("table") == table && entry.at("id") == blend.neighbor) return &entry;
+        }
+        return nullptr;
+    };
+    auto* retained = delta("clips");
+    if (retained == nullptr || retained->at("after").is_null())
+        throw std::runtime_error("the punch neighbor lost its captured placement");
+    auto& row = retained->at("after");
+    for (const char* key : {"pos_ticks", "length_ticks", "pos_ns", "length_ns", "content_offset_ticks"})
+        row[key] = blend.image.at("row").at(key);
+
+    if (const auto* captured = firstChild(blend.image, "clip_playback_details")) {
+        if (auto* change = delta("clip_playback_details")) {
+            change->at("after")["content_offset_ns"] = captured->at("content_offset_ns");
+        } else {
+            const auto saved = edit::row(store.db(), "clip_playback_details", blend.neighbor);
+            auto clock = saved ? *saved : *captured;
+            clock["clip_id"] = blend.neighbor;
+            clock["content_offset_ns"] = captured->at("content_offset_ns");
+            if (!saved || clock != *saved)
+                changes.push_back({{"table", "clip_playback_details"}, {"id", blend.neighbor},
+                                   {"before", saved.value_or(Payload{})}, {"after", std::move(clock)}});
+        }
+    }
+}
+
+void addPunchOverlaps(Store& store, clip_edit::PreparedEdit& placement, const edit_plan::Description& description,
+                      std::span<const PunchEdge> edges, double rate, const char* label) {
+    if (edges.empty()) return;
+    const auto model = rows::readModel(store);
+    const edit::TimeMap time(store.db());
+    if (placement.requests.size() != 1 || placement.requests.front().opType != "arranger.splice")
+        throw std::runtime_error("unexpected recording placement for a punch transition");
+    auto& changes = placement.requests.front().payload.at("changes");
+    std::vector<OpRequest> fades;
+    for (const auto& edge : edges) {
+        const auto blend = capturePunchBlend(store, model, time, description, edge, rate);
+        if (!blend) continue;
+        keepPunchOverlap(store, changes, *blend);
+        const auto addFade = [&](std::int64_t id, bool incoming) {
+            OpRequest request;
+            request.opType = "clip.setFades";
+            request.payload = {{"id", id}, {incoming ? "in" : "out",
+                {{"ticks", blend->ticks}, {"curve", 3}, {"tension", nullptr}, {"shape", Payload::array()}}}};
+            request.label = label;
+            request.targetKind = "clip";
+            request.targetId = id;
+            fades.push_back(std::move(request));
+        };
+        addFade(blend->neighbor, !blend->entering);
+        addFade(blend->take, blend->entering);
+    }
+    for (auto& fade : fades) placement.requests.push_back(std::move(fade));
+}
+} // namespace
+
 RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioRecordingResult* audioTake,
                                            std::span<const ClipIds> ids, std::span<const MidiLinearTake> midi,
                                            double sampleRate, std::int64_t placementOffsetSamples, const StagedTake* staged) {
@@ -1256,6 +1403,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
         const char* label = midi.empty() ? "Record Audio" : audioTake ? "Record" : "Record MIDI";
         clip_edit::CopyIds allocated(store.db());
         std::vector<std::int64_t> trackIds;
+        std::vector<PunchEdge> punchEdges;
         edit_plan::detail::PlacementBatch batch;
         auto first = std::numeric_limits<std::int64_t>::max();
         std::int64_t last = 0;
@@ -1329,6 +1477,14 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                     std::pair{beginTick, endTick}};
                 place(recordedImage(store, tempo, take, target.trackId, source.mediaId, recorded.sampleRate),
                       target.trackId, beginTick, endTick);
+                const auto width = std::min<std::int64_t>((recorded.sampleRate + 50) / 100,
+                    (range.timelineEndSample - range.timelineStartSample) / 2);
+                if (width > 0 && punch.in && range.timelineStartSample == punch.in->sample)
+                    punchEdges.push_back({target.trackId, wanted.clip, beginTick,
+                        tickAt(tempo, range.timelineStartSample + width, recorded.sampleRate), true});
+                if (width > 0 && punch.out && range.timelineEndSample == punch.out->sample)
+                    punchEdges.push_back({target.trackId, wanted.clip, endTick,
+                        tickAt(tempo, range.timelineEndSample - width, recorded.sampleRate), false});
                 result.placedAudioClips.push_back(wanted.clip);
             }
         } else {
@@ -1366,6 +1522,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
         const auto changes = edit_plan::describe(prepared);
         if (!changes.ok)
             throw std::runtime_error(changes.error);
+        addPunchOverlaps(store, prepared, changes, punchEdges, sampleRate, label);
         for (auto& request : prepared.requests)
             result.requests.push_back(std::move(request));
 

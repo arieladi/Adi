@@ -33,6 +33,8 @@ public:
                 std::optional<std::int64_t> placementEndFrame = std::nullopt);
 
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
+    /// Nominal physical phase for a clip envelope outside the Warp DSP.
+    [[nodiscard]] double sourceFrameAt(std::int64_t arrangementFrame) const noexcept;
 
     /// Each tile primes from bounded source history before its fixed origin.
     /// Source errors propagate to the worker.
@@ -53,6 +55,7 @@ private:
     };
 
     [[nodiscard]] double sourceAtTick(double tick) const noexcept;
+    [[nodiscard]] std::int64_t steadyLocalFrameAt(std::int64_t arrangementFrame) const noexcept;
     [[nodiscard]] double ticksPerSourceFrameAt(double localTick) const noexcept;
     [[nodiscard]] double relativeTickAt(std::int64_t arrangementFrame) const noexcept;
     [[nodiscard]] double loopLapAt(double relativeTick) const noexcept;

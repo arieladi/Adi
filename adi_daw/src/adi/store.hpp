@@ -39,7 +39,12 @@ namespace plugin_editor_save { struct Image; }
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
-namespace freeze {bool validated(Store&) noexcept;void remember(Store&) noexcept;}
+namespace freeze {
+bool validated(Store&) noexcept;
+void remember(Store&) noexcept;
+void validate(Store&, bool source);
+std::vector<std::int64_t> staleVolumeTracks(Store&);
+}
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
 
@@ -50,6 +55,7 @@ inline constexpr int kSchemaMajor = 1;
 inline constexpr int kSchemaMinor = 23;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1026; // TM-SV-02, reserved until 1.24 and 1.25 land
+inline constexpr int kFadeSchemaUserVersion = 1029; // ADR-0272, pending the intervening format releases
 
 enum class StoreError {
     Ok,
@@ -332,8 +338,11 @@ private:
     std::shared_ptr<detail::AppliedDomain> appliedDomain_;
     friend bool freeze::validated(Store&) noexcept;
     friend void freeze::remember(Store&) noexcept;
+    friend void freeze::validate(Store&, bool source);
+    friend std::vector<std::int64_t> freeze::staleVolumeTracks(Store&);
     std::int64_t frozenValidationChanges_=-1,frozenValidationDataVersion_=-1;
     std::int64_t frozenValidationSchema_=-1,frozenValidationTempSchema_=-1;
+    std::vector<std::int64_t> frozenVolumeStaleTracks_;
 
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
