@@ -468,6 +468,9 @@ std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t 
         // The pinned R3 schedule emits 757 and 5,100 compensated
         // frames from the first two nonfinal 4,096-frame input blocks.
         return 5857;
+    if (sourceFrames%5 == 0 && outputFrames == sourceFrames/5*7)
+        // At 7:5 the same two input blocks emit 1,012 and 5,610.
+        return 6622;
     if (sourceFrames%5 == 0 && (outputFrames == sourceFrames/5*6 || outputFrames == sourceFrames/5*4))
         return 2048;
     return 0;

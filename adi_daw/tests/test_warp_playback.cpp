@@ -170,7 +170,7 @@ constexpr std::int64_t reverseOutputFrames = 40960, reverseOrigin = 1379, revers
 constexpr std::int32_t reverseBlockFrames = 257;
 
 struct ReverseRatio { std::uint32_t output, source; };
-constexpr ReverseRatio reverseFiveToFour{5,4}, reverseSixToFive{6,5}, reverseFourToFive{4,5};
+constexpr ReverseRatio reverseFiveToFour{5,4}, reverseSixToFive{6,5}, reverseFourToFive{4,5}, reverseSevenToFive{7,5};
 
 struct SavedReverseAudition {
     test::TempDirectory files{"warp_playback","saved_reverse"};
@@ -361,15 +361,16 @@ std::vector<ReverseStereo> renderReverseAudition(Session& session, std::int32_t 
 }
 
 void savedReverseAffineAudition() {
-    for (const auto rate : {44100u,48000u}) for (const auto ratio : {reverseSixToFive,reverseFourToFive}) {
+    for (const auto rate : {44100u,48000u}) for (const auto ratio : {reverseSixToFive,reverseFourToFive,reverseSevenToFive}) {
         audio::WarpRenderPlan plan;
         plan.outputRate = rate;
         plan.sourceFrames = 8195;
         plan.mode = audio::WarpMode::Complex;
         const auto end = plan.sourceFrames/ratio.source*ratio.output;
         plan.anchors = {{0,0},{plan.sourceFrames,end}};
+        const auto prefix = ratio.output == 7 ? std::uint64_t{6622} : std::uint64_t{2048};
         const auto accepts = [&](std::uint32_t sourceRate) {
-            return audio::canRenderReversedAffineR3Prefix(plan,sourceRate,2,plan.anchors.back().outputFrame-2048,2048);
+            return audio::canRenderReversedAffineR3Prefix(plan,sourceRate,2,plan.anchors.back().outputFrame-prefix,prefix);
         };
         check(accepts(rate) && !accepts(rate==44100 ? 48000u : 44100u),
               "the smallest exact source is admissible only at matching input and output rates");
@@ -397,7 +398,11 @@ void savedReverseAffineAudition() {
                         Case{38908,2048,true,34130,48000,reverseSixToFive},
                         Case{38752,2048,true,51000,44100,reverseFourToFive},
                         Case{38752,2048,true,51000,48000,reverseFourToFive},
-                        Case{35951,2049,false,47500,44100,reverseFourToFive}}) {
+                        Case{35951,2049,false,47500,44100,reverseFourToFive},
+                        Case{31010,6622,true,26880,44100,reverseSevenToFive},
+                        Case{34335,6622,true,29255,48000,reverseSevenToFive},
+                        Case{31142,6623,false,26975,44100,reverseSevenToFive},
+                        Case{34467,6623,false,29350,48000,reverseSevenToFive}}) {
         SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate,c.ratio);
         const auto pageFrames = fixture.pageFrames();
         const auto first = fixture.begin-8;
@@ -520,7 +525,9 @@ void savedReverseAffineSeam() {
                           Case{35950,2048,31665,0,44100,reverseSixToFive},
                           Case{39232,2048,34400,0,48000,reverseSixToFive},
                           Case{35952,2048,47500,0,44100,reverseFourToFive},
-                          Case{39152,2048,51500,0,48000,reverseFourToFive}}) {
+                          Case{39152,2048,51500,0,48000,reverseFourToFive},
+                          Case{31143,6622,26975,0,44100,reverseSevenToFive},
+                          Case{34468,6622,29350,0,48000,reverseSevenToFive}}) {
         SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate,c.ratio);
         const auto seam = reverseOrigin+fixture.pageFrames()*5;
         Session reference;
@@ -584,8 +591,20 @@ void savedReverseAffineSeam() {
         const auto seekFrames = static_cast<std::int32_t>(pcm.size()-seamIndex);
         waitForReverseSources(seek,seam,std::min(seekFrames,reverseBlockFrames));
         seek.transport().play();
-        check(same(renderReverseAudition(seek,seekFrames),pcm.subspan(seamIndex)) && seekPages.pages.load()==secondPage,
-              "a cold seek exactly at the seam needs only the second page and plays through physical End");
+        check(same(renderReverseAudition(seek,1),pcm.subspan(seamIndex,1)) && seekPages.pages.load()==secondPage,
+              "a cold seek exactly at the seam needs only the second page");
+        const auto stoppedAt = seek.transport().position();
+        ui::TransportMailbox reseek;
+        check(reseek.post(ui::TransportMailbox::Command::Stop) &&
+                  std::ranges::all_of(renderReverseMailbox(seek,reseek,3),silent) &&
+                  !seek.transport().playing() && seek.transport().position()==stoppedAt,
+              "Stop silences the audible audition without moving its playhead");
+        check(reseek.post(ui::TransportMailbox::Command::Locate,seam) &&
+                  reseek.post(ui::TransportMailbox::Command::Play) &&
+                  same(renderReverseMailbox(seek,reseek,1),pcm.subspan(seamIndex,1)) &&
+                  same(renderReverseAudition(seek,seekFrames-1),pcm.subspan(seamIndex+1)) &&
+                  seekPages.pages.load()==secondPage,
+              "relocating and replaying the second page matches prepared PCM through exact End");
         seek.transport().play(false);
         seek.transport().locate(seam+5);
         seek.transport().loop(seam-3,seam+6);
