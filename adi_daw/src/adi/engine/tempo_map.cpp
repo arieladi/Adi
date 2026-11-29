@@ -763,17 +763,37 @@ std::optional<std::int64_t> WarpArrangementClock::exactSampleDistance(std::int64
 std::optional<std::int64_t> WarpArrangementClock::nearestRampSampleDistance(std::int64_t first,
                                                                              std::int64_t last) const noexcept {
     if (first < 0 || last < first) return std::nullopt;
-    const auto& segment = segmentAtExactTick(first);
-    if (last > segment.right.posTicks || !isRamp(segment.left,segment.right)) return std::nullopt;
-    const auto span = spanFor(segment.left,segment.right);
-    if (span.firstTick < 0 || first < span.firstTick || last > span.lastTick) return std::nullopt;
+    const auto& leading = segmentAtExactTick(first);
+    const auto leadingEnd = std::min(last,leading.right.posTicks);
+    const auto* tail = last > leadingEnd ? &leading+1 : nullptr;
+    const auto* end = segments_.data()+segments_.size();
+    // The final held segment has no outgoing tempo event.
+    if (tail && (tail == end || (tail+1 != end && last > tail->right.posTicks))) return std::nullopt;
+    const bool leadingRamp = isRamp(leading.left,leading.right);
+    const bool tailRamp = tail && isRamp(tail->left,tail->right);
+    if (!leadingRamp && !tailRamp) return std::nullopt;
 
-    // Preserve the authored curve but remove the song's elapsed prefix before
-    // projecting either end of this window into floating point.
-    auto left = segment.left;
-    left.posTicks = first-span.firstTick;
-    left.rampSpan = TempoRampSpan{0,span.lastTick-span.firstTick,span.firstBpm,span.lastBpm};
-    const auto frames = rampSeconds(left,segment.right,static_cast<long double>(last-span.firstTick))*sampleRate_;
+    const auto localSeconds = [](const Segment& segment, std::int64_t begin, std::int64_t finish,
+                                 bool ramp) -> std::optional<long double> {
+        if (!ramp) return static_cast<long double>(finish-begin) * 60 / ticksPerQuarter / segment.left.bpm;
+        const auto span = spanFor(segment.left,segment.right);
+        if (span.firstTick < 0 || begin < span.firstTick || finish > span.lastTick) return std::nullopt;
+
+        // Preserve the authored curve while removing the elapsed song prefix.
+        auto left = segment.left;
+        left.posTicks = begin-span.firstTick;
+        left.rampSpan = TempoRampSpan{0,span.lastTick-span.firstTick,span.firstBpm,span.lastBpm};
+        return rampSeconds(left,segment.right,static_cast<long double>(finish-span.firstTick));
+    };
+
+    auto seconds = localSeconds(leading,first,leadingEnd,leadingRamp);
+    if (!seconds) return std::nullopt;
+    if (tail) {
+        const auto remainder = localSeconds(*tail,leadingEnd,last,tailRamp);
+        if (!remainder) return std::nullopt;
+        *seconds += *remainder;
+    }
+    const auto frames = *seconds * sampleRate_;
     if (!(frames >= 0 && frames <= fixedSampleLimit)) return std::nullopt;
     return static_cast<std::int64_t>(std::llround(frames));
 }

@@ -1333,12 +1333,21 @@ void zeroOriginBezierEndpoint() {
     }
 }
 
-void relativeWarpAfterLongLead() {
+void relativeWarpAfterLongLead(bool crossesBoundary=false) {
     constexpr auto leadSeconds=std::int64_t{65536};
-    constexpr auto rampStart=q*leadSeconds;
+    constexpr auto leadTick=q*leadSeconds;
     constexpr auto width=q/256;
+    constexpr auto heldWidth=q/1024;
     constexpr auto sourceFrames=128u;
-    struct Reading { std::uint32_t rate; int curve; double bpm; std::int64_t skip, onset, end; };
+    enum class Boundary { WithinRamp, IntoRamp, OutOfRamp };
+    struct Reading {
+        std::uint32_t rate;
+        int curve;
+        double bpm;
+        std::int64_t skip, onset, end;
+        Boundary boundary=Boundary::WithinRamp;
+        std::int64_t seam=0;
+    };
     // Elapsed frames are (60*rate*width)/(PPQ*bpm) times
     // log(1+x) for linear or (2*atan(s)-log(1+s*s)) for Bézier,
     // subtracting the independent parameter value at skip/width.
@@ -1351,12 +1360,33 @@ void relativeWarpAfterLongLead() {
         Reading{48000,2,0x1.2045c3ab6ffbdp+7,0,0,68},
         Reading{96000,2,0x1.215415f750bf6p+7,0,0,136},
         Reading{48000,1,0x1.4fb8dc46f6783p+7,5630,15,31},
-        Reading{48000,2,0x1.4563632bdf555p+7,5630,17,43}};
+        Reading{48000,2,0x1.4563632bdf555p+7,5630,17,43},
+        // Across a seam, add the independent integral and held duration
+        // before rounding. For the 48 kHz Linear IntoRamp control, the
+        // two pieces are 46.86979686979687 and 44.63020311020313 frames.
+        Reading{44100,1,0x1.59c646b8f0fa5p+7,0,0,84,Boundary::IntoRamp,43},
+        Reading{48000,1,0x1.5d6ffe24cf485p+7,0,0,91,Boundary::IntoRamp,47},
+        Reading{96000,1,0x1.5b7db03ceaacap+7,0,0,183,Boundary::IntoRamp,94},
+        Reading{44100,2,0x1.4d431d902acf8p+7,0,0,97,Boundary::IntoRamp,43},
+        Reading{48000,2,0x1.5cb1ea0d0b7a7p+7,0,0,103,Boundary::IntoRamp,47},
+        Reading{96000,2,0x1.5b29928eef6ddp+7,0,0,207,Boundary::IntoRamp,94},
+        Reading{44100,1,0x1.9048e660a8aa9p+6,0,0,84,Boundary::OutOfRamp,72},
+        Reading{48000,1,0x1.96cc88f2e8d6fp+6,0,0,90,Boundary::OutOfRamp,77},
+        Reading{96000,1,0x1.95ada57bb64d8p+6,0,0,181,Boundary::OutOfRamp,154},
+        Reading{44100,2,0x1.ea8e13ae53285p+6,0,0,84,Boundary::OutOfRamp,74},
+        Reading{48000,2,0x1.e7c24fe89c26bp+6,0,0,92,Boundary::OutOfRamp,81},
+        Reading{96000,2,0x1.f12a33d3872c1p+6,0,0,181,Boundary::OutOfRamp,159}};
     for(const auto& reading : readings) {
-        const auto origin=rampStart+reading.skip;
-        const auto duration=width-reading.skip;
+        if(crossesBoundary!=(reading.boundary!=Boundary::WithinRamp))continue;
+        const bool intoRamp=reading.boundary==Boundary::IntoRamp;
+        const auto rampStart=leadTick+(intoRamp ? heldWidth : 0);
+        const auto origin=leadTick+reading.skip;
+        const auto duration=width-reading.skip+(crossesBoundary ? heldWidth : 0);
         const auto start=leadSeconds*reading.rate+reading.onset;
-        const std::array markers{WarpMarker{0,0},WarpMarker{sourceFrames,duration}};
+        const auto seamTick=intoRamp ? heldWidth : width;
+        std::vector<WarpMarker> markers{{0,0}};
+        if(crossesBoundary)markers.push_back({sourceFrames/2,seamTick});
+        markers.push_back({sourceFrames,duration});
         Fixture f(reading.rate);
         std::vector<float> input(sourceFrames*2);
         for(std::size_t i=0;i<sourceFrames;++i) {
@@ -1404,6 +1434,11 @@ void relativeWarpAfterLongLead() {
         const WarpArrangementClock clock(tempo,reading.rate);
         const auto raw=projectWarpAnchors(markers,tempo,origin,reading.rate);
         auto indexed=projectWarpAnchors(markers,tempo,clock,origin,reading.rate);
+        if(crossesBoundary) {
+            check(std::ranges::find(indexed,audio::WarpAnchor{sourceFrames/2,static_cast<std::uint64_t>(reading.seam)})
+                      !=indexed.end() && warpSourceSamples(clock,origin,seamTick,reading.rate)==reading.seam,
+                  "the authored seam keeps its own independently integrated anchor");
+        }
         const auto anchor=indexed.back().outputFrame;
         const auto end=warpSourceSamples(clock,origin,duration,reading.rate);
         check(raw==indexed && anchor==static_cast<std::uint64_t>(reading.end) && end==reading.end &&
@@ -1433,8 +1468,9 @@ void relativeWarpAfterLongLead() {
         f.session.transport().locate(start+reading.end-4);
         f.session.transport().play();
         const auto heard=f.render(8,Precision::Float32);
-        std::printf("Relative Warp %u Hz curve %d, skipped %lld: anchor %llu duration %lld expected %lld; exclusive %+.7f/%+.7f\n",
-                    static_cast<unsigned>(reading.rate),reading.curve,static_cast<long long>(reading.skip),
+        std::printf("Relative Warp %u Hz curve %d, boundary %d, skipped %lld: anchor %llu duration %lld expected %lld; exclusive %+.7f/%+.7f\n",
+                    static_cast<unsigned>(reading.rate),reading.curve,static_cast<int>(reading.boundary),
+                    static_cast<long long>(reading.skip),
                     static_cast<unsigned long long>(anchor),static_cast<long long>(end),static_cast<long long>(reading.end),
                     heard[8],heard[9]);
         check(f.session.beginRender().sampleAtTick(origin)==start && expected[6]>.1f && expected[7]<-.1f &&
@@ -4260,6 +4296,7 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--zero-origin-bezier-only")zeroOriginBezierEndpoint();
         else if(argc==2 && std::string_view(argv[1])=="--ramp-relative-origin-only")relativeWarpAfterLongLead();
+        else if(argc==2 && std::string_view(argv[1])=="--ramp-relative-boundary-only")relativeWarpAfterLongLead(true);
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
         else if(argc==2 && std::string_view(argv[1])=="--source-revision-only")sameMtimeSourceInvalidatesRetainedWarp();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
@@ -4334,7 +4371,7 @@ int main(int argc,char** argv) {
         else {
             modesAndLoops();longWarpResponse();longWarpResponse(true);
             sharedBeatsOnsets();sourceRatesAndTempoBoundary();
-            redundantTempoWarpBoundary();sourceRelativeHalfFrame();zeroOriginBezierEndpoint();relativeWarpAfterLongLead();nativeEndAtHeldHalfFrame();
+            redundantTempoWarpBoundary();sourceRelativeHalfFrame();zeroOriginBezierEndpoint();relativeWarpAfterLongLead();relativeWarpAfterLongLead(true);nativeEndAtHeldHalfFrame();
             nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);
             for (const auto precision : {Precision::Float32,Precision::Float64}) {
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,precision);
