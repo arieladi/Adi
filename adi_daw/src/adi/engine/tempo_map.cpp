@@ -702,7 +702,9 @@ TempoTickPosition WarpArrangementClock::positionAtFrameExact(std::int64_t frame)
     } else {
         const auto scale = 60.0L * static_cast<long double>(spanLength) / ticksPerQuarter;
         const auto integralAt = [&](long double candidate) noexcept {
-            return integral(startBpm,change,tension,normalized(candidate));
+            const auto remaining = (static_cast<long double>(span.lastTick - left.posTicks) - candidate) /
+                static_cast<long double>(spanLength);
+            return integral(startBpm,span.lastBpm,change,tension,normalized(candidate),remaining);
         };
         const auto begin = integralAt(0);
         const auto duration = scale * (integralAt(static_cast<long double>(length)) - begin);
