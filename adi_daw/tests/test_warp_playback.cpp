@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
+#include "adi/audio/transients.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -1695,6 +1696,179 @@ void steppedHeldNativeLoops(int control = 0, bool trimmed = false) {
     }
 }
 
+void savedNativeLoopCrossesStep(int stepLap) {
+    constexpr std::uint32_t rate=44100, sourceFrames=49152;
+    constexpr std::int64_t step=137280, stepFrame=525, tie=6292, denominator=q*55;
+    constexpr std::int64_t pageFrames=(8192*std::int64_t{rate}+47999)/48000;
+    static_assert(step*60*rate==stepFrame*q*120 && tie*60*rate*2==105*denominator);
+    constexpr std::int64_t sourceTail=150*q/100;
+    TempoMap map;
+    map.events={{0,120,0},{step,55,0}};
+    const WarpArrangementClock clock(map,rate);
+    struct ScalarClock {
+        const WarpArrangementClock& clock;
+        double originTick, originFrame;
+        audio::WarpStreamClock view() const noexcept {
+            return {this,[](const void* context,double frame) noexcept {
+                const auto& self=*static_cast<const ScalarClock*>(context);
+                return self.clock.tickAtFrame(frame+self.originFrame)-self.originTick;
+            },[](const void* context,double tick) noexcept {
+                const auto& self=*static_cast<const ScalarClock*>(context);
+                return self.clock.frameAtTick(tick+self.originTick)-self.originFrame;
+            },clock.maxTicksPerFrame()};
+        }
+    };
+    struct LoggedSource {
+        const std::vector<float>& pcm;
+        std::uint64_t pages=0;
+        audio::WarpStreamInput view() noexcept {
+            return {this,[](void* context,std::int64_t frame,std::uint16_t channel) noexcept {
+                auto& self=*static_cast<LoggedSource*>(context);
+                if (frame<0 || frame>=sourceFrames) return 0.0f;
+                self.pages|=std::uint64_t{1}<<(frame/pageFrames);
+                return self.pcm[static_cast<std::size_t>(frame)*2+channel];
+            }};
+        }
+    };
+    for (const auto mode : {audio::WarpMode::Beats,audio::WarpMode::Texture})
+        for (const auto width : {Precision::Float32,Precision::Float64})
+            for (const int delta : {-1,0,1}) {
+                const auto lapTicks=(step+tie)/stepLap+delta;
+                const auto wrap=[&](std::int64_t lap) {
+                    const auto tick=lap*lapTicks;
+                    return tick<=step ? (tick*60*rate+q*120/2)/(q*120) :
+                        stepFrame+((tick-step)*60*rate+denominator/2)/denominator;
+                };
+                const auto end=wrap(3);
+                const auto firstWrap=wrap(1), secondWrap=wrap(2), crossing=wrap(stepLap);
+                const auto beforeStep=step-(stepLap-1)*lapTicks-917;
+                const std::array markers{WarpMarker{0,0},WarpMarker{pageFrames+17,beforeStep},
+                    WarpMarker{2*pageFrames+5,lapTicks},WarpMarker{sourceFrames,sourceTail}};
+                ReversePageAudit rollingPages;
+                Fixture f(rate);
+                std::vector<float> stereo(sourceFrames*2);
+                for (std::uint32_t i=0;i<sourceFrames;++i) {
+                    const auto side=i<static_cast<std::uint32_t>(pageFrames) ? 1.0f : -1.0f;
+                    stereo[i*2]=side*(.38f + static_cast<float>((i*11)%71)/1024);
+                    stereo[i*2+1]=-side*(.25f + static_cast<float>((i*13)%53)/1024);
+                }
+                {
+                    audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                    writer.write(stereo.data(),sourceFrames);writer.close();
+                }
+                {
+                    auto& db=f.store->db();
+                    db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                    SQLite::Statement row(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
+                    row.bind(1,3*lapTicks);row.bind(2,lapTicks);row.exec();
+                    const auto blob=audio::writeWarpMap(markers,sourceFrames);
+                    if (!blob) throw std::runtime_error("write the forward crossing loop map");
+                    SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode=?,warp_markers=? WHERE clip_id=7");
+                    media.bind(1,sourceFrames);media.bind(2,audio::warpModeName(mode));
+                    media.bind(3,blob.bytes.data(),static_cast<int>(blob.bytes.size()));media.exec();
+                }
+                OpRequest edit;
+                edit.opType="project.insertTempoEvent";
+                edit.payload={{"pos",step},{"bpm",55},{"curve",0}};
+                if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("author the real tempo step");
+                const auto saved=f.temporary.path()/"saved.adi";
+                if (!f.store->saveAs(saved).ok) throw std::runtime_error("save the forward crossing loop");
+                f.store.reset();
+                StoreError error{};
+                f.store=Store::open(saved,error);
+                if (!f.store) throw std::runtime_error(toString(error));
+                const auto load=[&](Session& session) {
+                    SessionSpec spec{2,rate,1024};spec.precision=width;
+                    session.graph().setFadeFrames(0);
+                    if (!session.load(*f.store,{},spec)) throw std::runtime_error(session.error());
+                };
+                audio::WarpRenderPlan plan;
+                plan.source=f.temporary.path()/"source.wav";plan.sourceFrames=sourceFrames;plan.outputRate=rate;plan.mode=mode;
+                if (mode==audio::WarpMode::Beats) {
+                    audio::WavReader reader(plan.source);
+                    const auto onsets=audio::detectTransients(reader,0,sourceFrames,50);
+                    if (!onsets) throw std::runtime_error("read the independent Beats onsets");
+                    plan.transients=onsets.frames;
+                }
+                const audio::StreamingWarp scalar(plan,markers,rate,2);
+                const auto expected=[&](std::int64_t first,std::size_t count,LoggedSource& source) {
+                    std::vector<double> output(count*2);
+                    for (auto at=first;at<end && at<first+static_cast<std::int64_t>(count);++at) {
+                        if (at<0) continue;
+                        const auto lap=at<firstWrap ? 0 : at<secondWrap ? 1 : 2;
+                        const ScalarClock view{clock,static_cast<double>(lap*lapTicks),static_cast<double>(wrap(lap))};
+                        std::array<float,2> sample{};
+                        if (!scalar.renderFrame(at-wrap(lap),source.view(),view.view(),sample))
+                            throw std::runtime_error("stage the independent scalar waveform");
+                        const auto i=static_cast<std::size_t>(at-first)*2;
+                        output[i]=sample[0];output[i+1]=sample[1];
+                    }
+                    return output;
+                };
+                load(f.session);
+                f.session.clips()->setRequestSnapshotProbeForTest(&rollingPages.probe);
+                {
+                    auto block=f.session.beginRender();
+                    check(block.sampleAtTick(step)==stepFrame && block.bpmAtTick(step-1)==120 &&
+                              block.bpmAtTick(step)==55 && block.sampleAtTick(lapTicks)==firstWrap &&
+                              block.sampleAtTick(2*lapTicks)==secondWrap && block.sampleAtTick(3*lapTicks)==end &&
+                              wrap(stepLap-1)<stepFrame && stepFrame<crossing,
+                          "the reopened clock changes BPM within a lap before its exact wrap");
+                }
+                f.session.transport().play();
+                const auto pcm=f.render(static_cast<std::size_t>(end+12),width);
+                LoggedSource rollingInput{stereo};
+                const auto truth=expected(0,pcm.size()/2,rollingInput);
+                const auto first=std::mismatch(pcm.begin(),pcm.end(),truth.begin());
+                const auto difference=static_cast<std::size_t>(first.first-pcm.begin());
+                const auto before=static_cast<std::size_t>(crossing-1)*2, after=before+2;
+                if (first.first!=pcm.end()) std::printf("cross %s width %d step lap %d delta %+d wrap %lld end %lld mismatch %lld.%zu "
+                    "wrap before %.9f/%.9f expected %.9f/%.9f after %.9f/%.9f expected %.9f/%.9f raw %#llx claimed %#llx\n",
+                    audio::warpModeName(mode),static_cast<int>(width),stepLap,delta,static_cast<long long>(crossing),
+                    static_cast<long long>(end),first.first==pcm.end() ? -1 : static_cast<long long>(difference/2),difference%2,
+                    pcm[before],pcm[before+1],truth[before],truth[before+1],pcm[after],pcm[after+1],truth[after],truth[after+1],
+                    static_cast<unsigned long long>(rollingInput.pages),static_cast<unsigned long long>(rollingPages.pages.load()));
+                check(pcm==truth,"rolling signed stereo matches scalar DSP with independently rounded exact lap boundaries");
+                check((rollingInput.pages&rollingPages.pages.load())==rollingInput.pages &&
+                          std::popcount(rollingInput.pages)>=2 && !(rollingPages.pages.load()&(std::uint64_t{1}<<(sourceFrames/pageFrames))),
+                      "the real worker claims all raw pages read by the scalar DSP and no distant last page");
+                check(!f.session.graph().renderedLatency() && f.session.problems().empty() &&
+                          !f.session.clips()->readErrors() && !f.session.clips()->underrunSamples(),
+                      "native rolling across the tempo step requires zero latency with no source faults");
+                for (const auto seek : {stepFrame-3,firstWrap-3,secondWrap-3,end-3}) {
+                    ReversePageAudit coldPages;
+                    Session cold;
+                    load(cold);
+                    cold.transport().locate(seek);
+                    cold.clips()->setRequestSnapshotProbeForTest(&coldPages.probe);
+                    constexpr std::int32_t count=12;
+                    waitForReverseSources(cold,seek,count);
+                    cold.transport().play();
+                    std::array<float,count> left{},right{};
+                    std::array<double,count> left64{},right64{};
+                    float* out[]{left.data(),right.data()};
+                    double* out64[]{left64.data(),right64.data()};
+                    AudioIo io;io.frames=count;io.numOut=2;
+                    if (width==Precision::Float32) io.out=out; else io.out64=out64;
+                    {audio::CallbackScope scope;cold.process(io);}
+                    LoggedSource coldInput{stereo};
+                    const auto sought=expected(seek,count,coldInput);
+                    bool equal=true;
+                    for (std::size_t i=0;i<count;++i)
+                        equal=equal && (width==Precision::Float32 ? left[i] : left64[i])==sought[i*2] &&
+                            (width==Precision::Float32 ? right[i] : right64[i])==sought[i*2+1];
+                    if (!equal || (coldInput.pages&coldPages.pages.load())!=coldInput.pages)
+                        std::printf("Cold %s width %d step lap %d delta %+d at %lld: PCM %d, raw %#llx, claimed %#llx\n",
+                            audio::warpModeName(mode),static_cast<int>(width),stepLap,delta,static_cast<long long>(seek),equal,
+                            static_cast<unsigned long long>(coldInput.pages),static_cast<unsigned long long>(coldPages.pages.load()));
+                    check(equal,"the cold signed window agrees across the real step, each wrap and exclusive End");
+                    check((coldInput.pages&coldPages.pages.load())==coldInput.pages &&
+                              !cold.clips()->readErrors() && !cold.clips()->underrunSamples(),
+                          "stopped readiness supplies every raw page actually read by the subsequent callback");
+                }
+            }
+}
+
 void reverseNativeEndAtHeldHalfFrame() {
     constexpr std::uint32_t rate = 44100;
     constexpr std::int64_t bpm = 55, tie = 6292;
@@ -2692,6 +2866,10 @@ int main(int argc,char** argv) {
             steppedNativeBeatsAndTexture(false,true);
             steppedNativeBeatsAndTexture(true,true);
         }
+        else if(argc==2 && std::string_view(argv[1])=="--saved-native-loop-real-step") {
+            savedNativeLoopCrossesStep(1);
+            savedNativeLoopCrossesStep(2);
+        }
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-trimmed-native-loop")steppedHeldNativeLoops(0,true);
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-trimmed-loop-guards") {
@@ -2739,6 +2917,8 @@ int main(int argc,char** argv) {
             steppedHeldNativeLoops(1,true);
             steppedHeldNativeLoops(2,true);
             steppedHeldNativeLoops(3,true);
+            savedNativeLoopCrossesStep(1);
+            savedNativeLoopCrossesStep(2);
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);
