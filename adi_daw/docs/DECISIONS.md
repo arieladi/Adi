@@ -21992,3 +21992,50 @@ recorded here unless he changes one.
 | `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 and DF-M81 closed |
 | `collab/README.md` | ADR 0275 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0276 |
+
+## ADR-0276 — Two of his answers changed after he heard what they mean: a consolidated clip keeps what its pieces were, and a setting chooses what Shift does on fades; the repositories are rebuilt later, on his word — `DECIDED` (2026-11-29) — **DIRECTOR'S WORD ("A c, B b"); REPLACES ADR-0275 d1 AND d2; AMENDS ADR-0273 d2; ADDS TO DF-R1**
+
+**What this records.** ADR-0275 d15 told the director where two of his fourteen letters left him real
+room, and offered him another choice for each. He took both: "A c, B b". In the same message he said
+what he intends for the repositories.
+
+### Decisions
+
+1. **A consolidated clip keeps what its pieces were (his "A c"; replaces ADR-0275 d1; closes PLAN Q-H
+   this way).** Pieces that were warped give a warped clip, which follows a later tempo change as Live's
+   does. Pieces that were not warped give a clip with Warp off, which is exactly the samples that were
+   heard. It is the choice that fits his own rulings: Warp off by default (ADR-0273 d13) and renders that
+   match their source. Every other render still has Warp off. Win's reading for the mixed case, his to
+   strike: if any piece was warped the new clip is warped. Where this differs from Live (unwarped pieces),
+   it differs only where his Warp-off rule already does.
+2. **A setting chooses what Shift does while fades are dragged on several clips (his "B b"; replaces
+   ADR-0275 d2; amends ADR-0273 d2).** Out of the box Shift means graded by the clips' place in time, as
+   ADR-0273 d2 describes. The setting can give Shift one of the other relations instead (the same share
+   of each clip, to the pointer, to the next clip). All relations stay in the menu whatever the setting
+   says. He had asked for this setting twice before ADR-0273.
+3. **The repositories are rebuilt later, when he asks, not now.** His words: "when it will be the time
+   for it i will make a complete backup of everything and then delete all my repos and build one by one
+   in a more sane way , structured folders and correct names and all.. and of curse sanitization of what
+   i don't want public , but adi plugins will eventually be public.. and after the new build of the repos
+   i don't see why not keep them public from the beginning... but again that's just for later when i want
+   and ask it not now." So DF-R1 stands and waits for his word; the plug-ins' repository of ADR-0275 d14
+   is private until then and is meant to be public after it. Nobody raises it before he does.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | PLAN Q-H (answered), TM-FC-02, ED-06 |
+| d2 | PLAN ED-11; the settings catalogue's row, written with it; the tracks seat's chain |
+| d3 | DF-R1 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0275 d1 | replaced: the consolidated clip keeps what its pieces were (d1) |
+| ADR-0275 d2; ADR-0273 d2 | Shift's meaning is a setting, graded by time out of the box (d2) |
+| ADR-0275 d14 | the plug-ins' repository is meant to be public after the rebuild (d3) |
+| `docs/DEFERRED.md` DF-R1 | his words on the rebuild (d3) |
+| `collab/README.md` | ADR 0276 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0277 |
