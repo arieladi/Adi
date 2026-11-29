@@ -2284,7 +2284,8 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         if (stopCaptureBpm_ && offset+frames == stopCaptureFrames_ && !exact && pcm && section.run &&
             fadeElapsed >= 0 && velocity == 1.0f && pcm->stereoOutput() && pcm->latencySamples() == 0) {
             if (const auto* reader = pcm->warpPageReader(); reader &&
-                reader->player().sourceEndsAt(section.endSourceTick) && reader->player().isRePitch() &&
+                reader->player().sourceEndsAt(section.endSourceTick) &&
+                (reader->player().isRePitch() || reader->player().isBeats() || reader->player().isTexture()) &&
                 fadeElapsed >= launchFadeFrames(pcm->rate())-(frames-1) &&
                 reader->player().matchesUnrolledClock(stopCaptureBpm_,pcm->rate()) &&
                 nativeCueClockStable(block,media.followPlayer(),driver.performedSceneToken(),pcm->clip())) {
