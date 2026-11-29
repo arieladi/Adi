@@ -60,8 +60,9 @@ struct PcmOpenResult {
 // length mismatches are terminal. Unknown totals are counted as they stream;
 // EOF integrity then has the native decoder's own limits.
 [[nodiscard]] PcmOpenResult openPcmStream(const std::filesystem::path&,std::stop_token={});
-// Own the exact source for FLAC, AIFF/AIFC, MP3 and Ogg. PCM reads check
-// the captured revision and use neither a digest nor the verified cache.
+// Own the exact source for FLAC, AIFF/AIFC, MP3 and Ogg. AAC stages
+// and decodes only a bounded prefix, whose length is returned in info().
+// PCM reads check the captured revision and bypass the verified cache.
 [[nodiscard]] PcmOpenResult openCapturedPcmStream(
     const std::filesystem::path& absolutePath, const media::FileRevision&, std::stop_token = {});
 } // namespace adi::audio

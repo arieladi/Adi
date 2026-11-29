@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Pending AAC native verification
+on:
+  push:
+    branches: [verify/audio-files-pending-aac-native]
+permissions:
+  contents: read
+concurrency:
+  group: audio-files-pending-aac-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TEST_TARGETS: >-
+    adi_pending_arrangement_tests adi_pending_waveform_tests adi_aac_import_tests
+    adi_mp4_aac_tests adi_pcm_stream_tests adi_progressive_decode_tests
+  TEST_FILTER: '^adi_(pending_(arrangement|waveform)|aac_import|mp4_aac|pcm_stream|progressive_decode)_tests$'
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Show test filesystem
+        shell: pwsh
+        run: Get-Volume -DriveLetter C | Select-Object DriveLetter,FileSystemType,DriveType | Format-List
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh --build-only
+      - name: Build strict pending and AAC tests
+        run: |
+          set -euo pipefail
+          test "$(git -C s rev-parse HEAD)" = "$GITHUB_SHA"
+          build="C:/b/aac-${GITHUB_RUN_ID}"
+          read -r -a targets <<< "$TEST_TARGETS"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target "${targets[@]}"
+      - name: Run pending and native gapless fixtures
+        run: |
+          set -euo pipefail
+          build="C:/b/aac-${GITHUB_RUN_ID}"
+          test_temp="C:/b/aac-temp-${GITHUB_RUN_ID}"
+          mkdir -p "$test_temp"
+          TEMP="$test_temp" TMP="$test_temp" ctest --test-dir "$build" --verbose --no-tests=error --timeout 300 -R "$TEST_FILTER" | tee "$build/native-tests.log"
+          if grep -Eq 'AAC pending fixtures skipped:|native AAC unavailable' "$build/native-tests.log"; then
+            echo "::notice::Media Foundation AAC fixture skipped because the decoder was unavailable"
+          fi
+  macos-clang:
+    runs-on: macos-latest
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned dependencies
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build strict pending and AAC tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          build="$RUNNER_TEMP/adi-aac"
+          read -r -a targets <<< "$TEST_TARGETS"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target "${targets[@]}"
+      - name: Run pending and native gapless fixtures
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-aac"
+          test_temp="$RUNNER_TEMP/adi-aac-temp"
+          mkdir -p "$test_temp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --verbose --no-tests=error --timeout 300 -R "$TEST_FILTER" | tee "$build/native-tests.log"
+          if grep -Eq 'AAC pending fixtures skipped:|native AAC unavailable' "$build/native-tests.log"; then
+            echo "::notice::CoreAudio AAC fixture skipped because the decoder was unavailable"
+          fi

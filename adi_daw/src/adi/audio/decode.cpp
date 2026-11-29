@@ -421,6 +421,70 @@ std::string uniqueSuffix() {
     return std::string(hex.data(), 16);
 }
 
+class CapturedAacDecoder final : public Decoder {
+public:
+    CapturedAacDecoder(const fs::path& path, const media::FileRevision& revision,
+                       SourceFormat format, std::istream& source, std::stop_token stop) {
+        const auto checkpoint = [&] {
+            cancelled(stop);
+            std::error_code error;
+            if (media::readFileRevision(path, error) != revision)
+                throw DecodeError(DecodeProblem::Unreadable, "captured AAC source changed");
+        };
+        checkpoint();
+        if (!aacCodecAvailable())
+            throw DecodeError(DecodeProblem::CodecUnavailable, aacUnavailableReason());
+        const auto prefix = detail::readAacPrefix(source, revision.size, format == SourceFormat::Adts, checkpoint);
+        const auto folder = fs::temp_directory_path() / ("adi-aac-" + uniqueSuffix());
+        if (!fs::create_directory(folder)) throw DecodeError(DecodeProblem::CacheWrite, "cannot reserve AAC preview");
+        struct Cleanup {
+            const fs::path& path;
+            ~Cleanup() {
+                std::error_code error;
+                fs::remove_all(path, error);
+            }
+        } cleanup{folder};
+#if !defined(_WIN32)
+        fs::permissions(folder, fs::perms::owner_all);
+#endif
+        const auto staged = folder / "input.m4a";
+        detail::writeAacPrefixMovie(staged, prefix, source, checkpoint);
+        std::error_code error;
+        const auto stageRevision = media::readFileRevision(staged, error);
+        if (!stageRevision) throw DecodeError(DecodeProblem::CacheWrite, "cannot read staged AAC preview");
+        const auto stagedTrack = readAacAudioMovie(staged).tracks.front();
+        if (stagedTrack.frames != prefix.frames || stagedTrack.priming != prefix.priming ||
+            stagedTrack.config != prefix.config || stagedTrack.packets.size() != prefix.packets.size())
+            throw DecodeError(DecodeProblem::Corrupt, "AAC preview rewrap changed timing");
+        channels = aacConfig(prefix.config).channels;
+        rate = prefix.sampleRate;
+        frames = prefix.frames;
+        const auto total = static_cast<std::size_t>(frames) * channels;
+        samples_.reserve(total);
+        decodeAacPcm(stagedTrack, folder / "native", [&](std::span<const float> block) {
+            checkpoint();
+            if (block.empty() || block.size() % channels || block.size() > total - samples_.size())
+                throw DecodeError(DecodeProblem::Corrupt, "AAC preview exceeded its PCM extent");
+            samples_.insert(samples_.end(), block.begin(), block.end());
+        }, checkpoint);
+        checkpoint();
+        if (samples_.size() != total || media::readFileRevision(staged, error) != stageRevision)
+            throw DecodeError(DecodeProblem::Corrupt, "staged AAC preview changed or ended early");
+    }
+
+    std::uint64_t read(float* output, std::uint64_t requested) override {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
+            requested, (samples_.size() - cursor_) / channels)) * channels;
+        std::copy_n(samples_.data() + cursor_, count, output);
+        cursor_ += count;
+        return count / channels;
+    }
+
+private:
+    std::vector<float> samples_;
+    std::size_t cursor_ = 0;
+};
+
 }  // namespace
 
 struct PcmStream::Impl {
@@ -539,6 +603,10 @@ PcmOpenResult openCapturedPcmStream(const fs::path& path, const media::FileRevis
                 decoder=std::make_unique<VorbisDecoder>(path,std::move(file),revision.size);
             }
             break;
+        case SourceFormat::Mp4:
+        case SourceFormat::Adts:
+            decoder=std::make_unique<CapturedAacDecoder>(path,revision,format,*input,stop);
+            break;
         default: throw DecodeError(DecodeProblem::UnknownFormat,"captured source does not have a supported native reader");
         }
         if (!decoder->channels || decoder->channels>kMaxDecodeChannels || !decoder->rate || decoder->rate>kMaxDecodeRate)
@@ -552,7 +620,14 @@ PcmOpenResult openCapturedPcmStream(const fs::path& path, const media::FileRevis
         impl->decoder=std::move(decoder);
         result.stream=std::unique_ptr<PcmStream>(new PcmStream(std::move(impl)));
         result.status=PcmOpenStatus::Ready;
-    } catch (const DecodeError& failure) {result.problem=failure.problem();result.error=failure.what();}
+    } catch (const DecodeError& failure) {
+        if (failure.problem() == DecodeProblem::Cancelled) result.status = PcmOpenStatus::Cancelled;
+        result.problem=failure.problem();result.error=failure.what();
+    } catch (const AacTransportError& failure) {
+        result.problem=failure.problem()==AacTransportProblem::Unsupported ? DecodeProblem::Unsupported :
+            (failure.problem()==AacTransportProblem::NoAudio ? DecodeProblem::NoAudio : DecodeProblem::Corrupt);
+        result.error=failure.what();
+    }
     catch (const std::bad_alloc&) {result.error="out of memory";}
     catch (const std::exception& failure) {result.problem=DecodeProblem::Unreadable;result.error=failure.what();}
     return result;
