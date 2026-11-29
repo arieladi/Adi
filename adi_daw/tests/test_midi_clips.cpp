@@ -1494,9 +1494,26 @@ void indexedSessionTransport() {
                     snapped = std::max(snapped,row.posTicks);
                     quarters = std::max(quarters,static_cast<double>(row.posTicks)/ppq);
                 }
+                const double continuousTick = quartersAt(sample)*ppq;
+                const auto after = std::upper_bound(tempo.events.begin(),tempo.events.end(),snapped,
+                    [](auto position,const auto& row) { return position < row.posTicks; });
+                double bpm = tempo.bpmAt(snapped);
+                if (after != tempo.events.begin() && after != tempo.events.end()) {
+                    const auto& row = *(after-1);
+                    const auto start = static_cast<double>(row.posTicks);
+                    if (continuousTick >= start && (row.curve == 1 || row.curve == 2)) {
+                        const double x = (continuousTick-start)/static_cast<double>(after->posTicks-row.posTicks);
+                        bpm = curveValue(row.bpm,after->bpm,x,static_cast<std::uint8_t>(CurveShape::Bezier),
+                                         row.curve == 2 ? row.tension : 0.0);
+                    }
+                }
+                constexpr double bpmTolerance = 2e-7;
+                const bool bpmMatches = std::abs(clock.bpm-bpm) < bpmTolerance;
+                if (!bpmMatches)
+                    std::printf("Hosted BPM at %lld: %.12f, integrated expectation %.12f\n",
+                        static_cast<long long>(sample),clock.bpm,bpm);
                 return clock.playing && clock.sample == sample && std::abs(clock.quarterNotes - quarters) < quarterTolerance &&
-                    clock.bpm == tempo.bpmAt(snapped) && clock.nextChange == next &&
-                    clock.bar == snapped/(4*quarter);
+                    bpmMatches && clock.nextChange == next && clock.bar == snapped/(4*quarter);
             };
             const bool splits = beat != lead+2 && beat != lead+7;
             f.instrument->positionCount = 0;
@@ -1540,7 +1557,7 @@ void indexedSessionTransport() {
         std::printf("Mixed Session clock %.0f Hz: transport %d, device PPQ %d, monitored Play-Q %d\n",
                     rate,queries,devices,queued);
         check(queries && devices && queued && f.session.problems().empty(),
-              "one saved mixed clock keeps exact transport samples, device PPQ and monitored MIDI grid edges");
+              "one saved mixed clock keeps exact transport samples, hosted phase and BPM, and monitored MIDI grid edges");
     }
 }
 
