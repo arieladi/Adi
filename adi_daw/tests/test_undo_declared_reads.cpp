@@ -21,7 +21,9 @@
 //      those session keys (the inventory's item 6, its work W4).
 //   4. A captured edit cannot guard a row in a note stream, a take lane, a
 //      locator, a media row or an audio attachment: the guard table list leaves
-//      them out (the inventory's item 7, its work W3).
+//      them out (the inventory's item 7, its work W3). Fixed on the review
+//      chain (op_transaction_resources.cpp); its checks pass now and stay as
+//      the proof.
 //
 // Fixing 1 needs a schema minor and an op change (Reserve, in the review log);
 // fixing 2 waits on the director's choice A of the inventory and on SC-280;

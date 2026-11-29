@@ -76,6 +76,20 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
   blank song (the time edits would refuse there for the known cause, the loop read outside the journal,
   so it waits on d9); Delete Time over the whole loop (left out until U3).
 
+### Round 3: unfinished, and where to go on
+
+- U1 to U4 are still open ("For the director" of rounds 1 and 2); nothing in round 3 needs a new choice.
+  When U3 is answered: change `prepareDeleteTime`'s loop handling (`clip_commands.cpp`, "Until measured
+  against Live") and remove the walk's one skip (`seededWalk`, the Delete Time branch).
+- `adi_library_tests` times out at 120 s in every full check tonight and passed only on quieter turns
+  (round 2); it is the library index at background priority (`CMakeLists.txt` says so). Not this chain's.
+- The walk could still take: a hosted plug-in (the window's `ProjectDocument`, as
+  `hostedStateStepBeforeRemoveAndCopy` does), groups and Freeze (Freeze waits on W12), the session view's
+  clip slots, Cut/Paste Time, and a replay of its line onto a blank song once d9 is built.
+- W3 is fixed here, in engine code (`op_transaction_resources.cpp`); the engine seat should read it.
+  W2 is done for the transport; `cue.controls` and the reported latency are not varied yet.
+- The failing suite still waits on W6 (d9), W12 and W4; its W3 lines pass now.
+
 ## Round 2 (29 Nov, from 02:45)
 
 **The branch.** `local/review-undo` is checked out in round 1's worktree, and a worktree may not take a
