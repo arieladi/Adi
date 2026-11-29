@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 namespace adi::engine {
@@ -43,28 +44,31 @@ struct Clock {
     };
     std::vector<Step> steps;
     double rate;
-    std::optional<WarpArrangementClock> ramp;
+    std::optional<WarpArrangementClock> arrangement;
+    bool hasRamp = false;
     Clock(const rows::Model &model, double sampleRate) : rate(sampleRate) {
         if (!std::isfinite(rate) || rate < 44100 || rate > 768000)
             throw std::runtime_error("controller rate outside 44.1-768 kHz");
-        const bool hasRamp = std::adjacent_find(model.tempo.begin(), model.tempo.end(),
+        hasRamp = std::adjacent_find(model.tempo.begin(), model.tempo.end(),
             [](const auto &left, const auto &right) {
                 if (left.curve != 1 && left.curve != 2)
                     return false;
                 return left.rampSpan ? left.rampSpan->firstBpm != left.rampSpan->lastBpm
                                      : left.bpm != right.bpm;
             }) != model.tempo.end();
-        // Keep the existing step clock and its sample-rounding behavior for
+        // Keep the existing step interpolation and fallback for
         // projects without an active ramp segment.
         if (!hasRamp) {
             const double leadInBpm = model.tempo.empty() ? 120.0 : model.tempo.front().bpm;
             steps.push_back({0, 0, leadInBpm * ppq / (60.0 * rate)});
         }
         std::int64_t previous = -1;
+        std::size_t validatedRows = 0;
         for (const auto &row : model.tempo) {
             if (row.posTicks < 0 || row.posTicks <= previous || !std::isfinite(row.bpm) || row.bpm <= 0)
                 throw std::runtime_error("invalid controller tempo map");
             previous = row.posTicks;
+            ++validatedRows;
             if (hasRamp)
                 continue;
             const auto &before = steps.back();
@@ -79,8 +83,8 @@ struct Clock {
             else
                 steps.push_back({row.posTicks, sample, speed});
         }
-        if (hasRamp)
-            ramp.emplace(model.tempo, rate);
+        if (hasRamp || !model.controllers.empty())
+            arrangement.emplace(std::span(model.tempo).first(validatedRows),rate);
     }
     const Step &atSample(double sample) const noexcept {
         const auto *first = steps.data();
@@ -92,11 +96,11 @@ struct Clock {
         if (tick < 0)
             throw std::runtime_error("negative controller placement");
         const auto sample = [&] {
-            if (ramp) {
-                const auto heldBpm = ramp->fixedBpmForInterval(0,tick);
+            if (hasRamp) {
+                const auto heldBpm = arrangement->fixedBpmForInterval(0,tick);
                 if (const auto held = projectFixedTempoFrame(tick,rate,heldBpm))
                     return held->unrounded;
-                return ramp->ticksToSeconds(tick) * rate;
+                return arrangement->ticksToSeconds(tick) * rate;
             }
             const auto found = std::upper_bound(steps.begin(), steps.end(), tick,
                 [](std::int64_t value, const Step &step) { return value < step.tick; });
@@ -107,11 +111,19 @@ struct Clock {
             throw std::runtime_error("controller placement exceeds supported range");
         return sample;
     }
+    // Only musical placement schedules an integer edge. Linear clips
+    // still need the continuous sample and its offset for interpolation.
+    std::int64_t musicalSampleAt(std::int64_t tick) const {
+        if (arrangement) {
+            if (const auto exact = arrangement->exactSampleAtTick(tick)) return *exact;
+        }
+        return roundedSample(sampleAt(tick));
+    }
     long double rampTick(double sample) const noexcept {
-        return ramp->positionAtSeconds(static_cast<long double>(sample) / rate);
+        return arrangement->positionAtSeconds(static_cast<long double>(sample) / rate);
     }
     double elapsedTicks(double sample, std::int64_t origin) const noexcept {
-        if (ramp)
+        if (hasRamp)
             return static_cast<double>(rampTick(sample) - static_cast<long double>(origin));
         const auto &step = atSample(sample);
         return difference(step.tick, origin) + (sample - step.sample) * step.speed;
@@ -119,7 +131,7 @@ struct Clock {
     std::int64_t wholeTick(double sample, bool roundUp = false) const {
         if (!std::isfinite(sample) || sample < 0 || sample > sampleLimit)
             throw std::runtime_error("invalid controller source clock");
-        if (ramp) {
+        if (hasRamp) {
             const auto position = rampTick(sample);
             const auto integral = roundUp ? std::ceil(position) : std::floor(position);
             if (!std::isfinite(integral) || integral < 0 || integral > tickLimit)
@@ -322,19 +334,22 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
             std::stable_sort(raw.begin(), raw.end(), [](const auto &left, const auto &right) {
                 return left.timeTicks < right.timeTicks;
             });
-            double realStart = 0, offset = 0;
+            double offset = 0;
+            const auto sampleAt = [&](std::int64_t tick) {
+                return clip.timeBase == 0 ? clock->musicalSampleAt(tick) :
+                    roundedSample(clock->sampleAt(tick) + offset);
+            };
             std::int64_t origin = 0, length = 0, first = 0, last = 0;
             if (clip.timeBase == 0 && clip.posTicks && clip.lengthTicks) {
                 origin = *clip.posTicks;
                 length = *clip.lengthTicks;
                 if (origin < 0 || origin > tickLimit || length <= 0 || length > tickLimit)
                     throw std::runtime_error("invalid musical controller clip time");
-                realStart = clock->sampleAt(origin);
-                first = roundedSample(realStart);
-                last = roundedSample(clock->sampleAt(origin + length));
+                first = sampleAt(origin);
+                last = sampleAt(origin + length);
             } else if (clip.timeBase == 1 && clip.posNs && clip.lengthNs && *clip.posNs >= 0 &&
                        *clip.lengthNs > 0 && *clip.posNs <= INT64_MAX - *clip.lengthNs) {
-                realStart = static_cast<double>(*clip.posNs) * 1e-9 * rate;
+                const double realStart = static_cast<double>(*clip.posNs) * 1e-9 * rate;
                 first = roundedSample(realStart);
                 const auto realEnd = static_cast<double>(*clip.posNs + *clip.lengthNs) * 1e-9 * rate;
                 last = roundedSample(realEnd);
@@ -371,11 +386,11 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
                 Span span;
                 span.first = elapsed == 0
                                  ? first
-                                 : std::max(first, roundedSample(clock->sampleAt(origin + elapsed) + offset));
+                                 : std::max(first, sampleAt(origin + elapsed));
                 span.last =
                     elapsed + count == length
                         ? last
-                        : std::min(last, roundedSample(clock->sampleAt(origin + elapsed + count) + offset));
+                        : std::min(last, sampleAt(origin + elapsed + count));
                 span.clipStart = first;
                 span.clipId = clip.id;
                 span.songBase = origin + elapsed;
@@ -400,8 +415,7 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
                         auto sample = point->timeTicks < source ? std::int64_t(0)
                                                                 : std::numeric_limits<std::int64_t>::max();
                         if (point->timeTicks >= source && point->timeTicks < source + count)
-                            sample = roundedSample(
-                                clock->sampleAt(origin + elapsed + point->timeTicks - source) + offset);
+                            sample = sampleAt(origin + elapsed + point->timeTicks - source);
                         span.points.push_back(
                             {sample, point->timeTicks, point->value, point->tension, point->curve});
                     }
