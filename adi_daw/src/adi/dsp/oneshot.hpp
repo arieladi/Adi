@@ -96,17 +96,17 @@ class OneShot final : public DeviceInstance {
     /// Live's A, D and R Slope) bends it: 0 is the straight line, bit for bit;
     /// above 0 it moves fast first and slow at its end, below 0 the other way
     /// (kSlopeCurve says how far).
-    /// SC-483, Live's envelope Loop modes, as Live's manual describes them.
-    /// None: as above. Loop: at the end of the decay, while the note is held,
+    /// SC-483, Live's envelope Loop modes, in Live's order and with the laws
+    /// OneShot's amp envelope has (SC-482), so the Sampler's and OneShot's
+    /// choosers do the same. None: as above. Trigger: note-off is ignored, the
+    /// release follows the decay. Loop: at the end of the decay of a held note,
     /// back to `initial` over `loopTime` ms (a straight segment), then the
-    /// attack again. Beat: while held, the attack starts again every `repeat`
-    /// quarter notes from the note-on. Sync: as Beat, but its first repeat
-    /// falls on the song's nearest sixteenth note, so every repeat is in time
-    /// with the song (Beat while the song is stopped). Trigger: note-off is
-    /// ignored, the release follows the decay. A Beat or Sync repeat starts
-    /// the envelope again from `initial`, as a note-on does (Live's manual does
-    /// not say; a reading owed).
-    enum class EnvelopeLoop { None, Loop, Beat, Sync, Trigger, Count };
+    /// attack again. Beat: a held note does the same at every `repeat` quarter
+    /// notes counted from its note-on, wherever the envelope is. Sync: as Beat,
+    /// on the song's grid of `repeat` (Beat while the song is stopped). Live's
+    /// manual puts Sync's first repeat on the nearest sixteenth note instead:
+    /// a reading owed, for both devices.
+    enum class EnvelopeLoop { None, Trigger, Loop, Beat, Sync, Count };
     struct Envelope {
         bool on = false;
         double amount = 0, attack = 0, decay = 600, sustain = 0, release = 50, initial = 0, peak = 1, end = 0;
@@ -244,20 +244,23 @@ class OneShot final : public DeviceInstance {
     /// SC-483: where a voice's Envelope is: its stage (0 attack, 1 decay,
     /// 2 sustain, 3 release, 4 at its end, 5 Loop's way back to the initial
     /// level), how far through it, and the level the stage started from.
-    /// `countdown`: frames to the next repeat in Beat and Sync (at 0 the first
-    /// sample takes Beat's, `repeat` from the note-on).
+    /// Beat and Sync: `beat`, this sample's place in quarter notes (from the
+    /// note-on, or in the song), and `next`, the repeat it waits for (NaN until
+    /// its first sample).
     struct EnvelopeState {
         int stage = 0;
-        double phase = 0, from = 0, level = 0, countdown = 0;
+        double phase = 0, from = 0, level = 0;
+        double beat = 0, next = std::numeric_limits<double>::quiet_NaN();
         /// This sample's level, then a step on; `released` starts the release.
-        double advance(const Envelope &, bool released, double rate, double framesPerQuarter) noexcept;
+        /// `quarterStep`: the quarter notes a sample lasts.
+        double advance(const Envelope &, bool released, double rate, double quarterStep) noexcept;
     };
     /// Audio thread: an envelope's state at a note-on `frame` of this block.
     void startEnvelope(EnvelopeState &, const Envelope &, int frame) const noexcept;
-    /// Audio thread, this block's (processSample sets them): frames a quarter
-    /// note lasts, and, while the song plays, how far into its quarter note
-    /// the block starts (below 0 stopped).
-    double framesPerQuarter_ = 24000, blockQuarter_ = -1;
+    /// Audio thread, this block's (processSample sets them): the quarter notes
+    /// a sample lasts, and the song's place at the block's start in quarter
+    /// notes (NaN while it is stopped).
+    double quarterStep_ = 2. / 48000, songQuarters_ = std::numeric_limits<double>::quiet_NaN();
     struct Voice {
         bool active = false, held = false, sustained = false;
         std::uint64_t id = 0, age = 0;

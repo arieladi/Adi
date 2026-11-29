@@ -1026,7 +1026,7 @@ void slotEnvelopeLoops() {
         const auto looped = render(
             [&](S &d) {
                 shape(d);
-                set(d, "pitch_env_loop", 1);
+                set(d, "pitch_env_loop", 2);  // None, Trigger, Loop, Beat, Sync
                 set(d, "pitch_env_loop_time", 10);
             },
             held);
@@ -1038,56 +1038,38 @@ void slotEnvelopeLoops() {
               "Loop: then the attack again, while the note is held");
     }
     {
-        // Beat at 1/4 with the song at 256 frames a quarter: the envelope
-        // starts again every 256 frames from the note-on.
+        // Beat, Repeat a quarter note, with the song at 256 frames a quarter:
+        // at every quarter from the note-on the envelope goes back to its
+        // initial level over the loop time (2 ms, 96 frames), then attacks again.
         const auto shape = [](S &d) {
             set(d, "pitch_env_attack", 10);
             set(d, "pitch_env_sustain", 100);
-            set(d, "pitch_env_repeat", 2);
+            set(d, "pitch_env_repeat", 1);
+            set(d, "pitch_env_loop_time", 2);
+        };
+        const auto mode = [&](double loop) {
+            return [&shape, loop](S &d) {
+                shape(d);
+                set(d, "pitch_env_loop", loop);
+            };
         };
         const auto none = render(shape, held, 256);
-        const auto beat = render(
-            [&](S &d) {
-                shape(d);
-                set(d, "pitch_env_loop", 2);
-            },
-            held, 256);
-        check(about(speed(beat, 250), 250. / 480) && about(speed(beat, 260), 4. / 480) &&
-                  about(speed(beat, 522), 10. / 480) && about(speed(none, 260), 260. / 480),
-              "Beat 1/4: the envelope starts again from its initial level a quarter note after the note-on, and again a quarter later");
-        // A note at frame 100, a quarter and 36 frames in (0.39 of a quarter):
-        // Beat repeats at 356; Sync's first repeat is the sixteenth nearest a
-        // quarter after the note-on, 0.75 of a quarter, frame 192.
+        const auto beat = render(mode(3), held, 256);
+        check(about(speed(beat, 250), 250. / 480) && about(speed(none, 304), 304. / 480),
+              "Beat: the attack as without it until the first quarter note");
+        check(about(speed(beat, 304), 127.5 / 480) && about(speed(beat, 400), 48. / 480) &&
+                  about(speed(beat, 560), 159. / 480 * .5),
+              "Beat: at frame 256 halfway back down over the loop time, the attack again from frame 352, the next repeat at 512");
+        // A note at frame 100, 0.39 of a quarter into the song: Beat counts
+        // its quarter from the note (frame 356), Sync from the song (frame 256).
         const auto late = std::array{on(100, 60)};
-        const auto beatLate = render(
-            [&](S &d) {
-                shape(d);
-                set(d, "pitch_env_loop", 2);
-            },
-            late, 256);
-        const auto sync = render(
-            [&](S &d) {
-                shape(d);
-                set(d, "pitch_env_loop", 3);
-            },
-            late, 256);
-        check(about(speed(sync, 190), 90. / 480) && about(speed(sync, 200), 8. / 480) &&
-                  about(speed(sync, 450), 2. / 480) && about(speed(beatLate, 200), 100. / 480) &&
-                  about(speed(beatLate, 360), 4. / 480),
-              "Sync: the first repeat on the song's sixteenth note (frame 192), then every quarter (448); Beat counts from the note");
-        const auto stoppedSync = render(
-            [&](S &d) {
-                shape(d);
-                set(d, "pitch_env_loop", 3);
-            },
-            late);
-        const auto stoppedBeat = render(
-            [&](S &d) {
-                shape(d);
-                set(d, "pitch_env_loop", 2);
-            },
-            late);
-        check(stoppedSync == stoppedBeat, "with the song stopped, Sync is Beat");
+        const auto beatLate = render(mode(3), late, 256), sync = render(mode(4), late, 256);
+        check(about(speed(sync, 250), 150. / 480) && about(speed(sync, 304), 155. / 480 * .5) &&
+                  about(speed(sync, 400), 48. / 480),
+              "Sync: the repeat on the song's quarter note, frame 256");
+        check(about(speed(beatLate, 350), 250. / 480) && about(speed(beatLate, 404), 127.5 / 480),
+              "Beat: the repeat a quarter after the note-on, frame 356");
+        check(render(mode(4), late) == render(mode(3), late), "with the song stopped, Sync is Beat");
         // The Aux envelope has the same modes: to Pitch at 25 % (12 semitones),
         // its Beat is the pitch envelope's, bit for bit.
         const auto aux = [](S &d) {
@@ -1095,8 +1077,9 @@ void slotEnvelopeLoops() {
             set(d, "aux_env", 1);
             set(d, "aux_env_attack", 10);
             set(d, "aux_env_sustain", 100);
-            set(d, "aux_env_repeat", 2);
-            set(d, "aux_env_loop", 2);
+            set(d, "aux_env_repeat", 1);
+            set(d, "aux_env_loop_time", 2);
+            set(d, "aux_env_loop", 3);
             set(d, "aux_env_destination_a", 1);
             set(d, "aux_env_amount_a", 25);
         };
@@ -1113,7 +1096,7 @@ void slotEnvelopeLoops() {
         };
         const auto trigger = [&](S &d) {
             shape(d);
-            set(d, "pitch_env_loop", 4);
+            set(d, "pitch_env_loop", 1);
         };
         const auto none = render(shape, held), triggered = render(trigger, held);
         check(about(speed(triggered, 721), .25) && about(speed(triggered, 1200), 0) && about(speed(none, 1200), .5),
@@ -1378,15 +1361,14 @@ void declarations() {
           "the Aux envelope is 60 to 74, off: its times and levels, its slopes, then destination A, its amount, B, its amount");
     bool loops = parsed.params.size() == 83;
     for (std::size_t first : {std::size_t{74}, std::size_t{77}, std::size_t{80}}) {
-        loops = loops && parsed.params[first].items == std::vector<std::string>{"None", "Loop", "Beat", "Sync", "Trigger"} &&
+        loops = loops && parsed.params[first].items == std::vector<std::string>{"None", "Trigger", "Loop", "Beat", "Sync"} &&
                 parsed.params[first].def == 0 && parsed.params[first + 1].def == 100 &&
-                parsed.params[first + 2].items ==
-                    std::vector<std::string>{"1/16", "1/8", "1/4", "1/2", "1/1", "2/1", "4/1"} &&
-                parsed.params[first + 2].def == 2;
+                parsed.params[first + 2].min == .0625 && parsed.params[first + 2].max == 16 &&
+                parsed.params[first + 2].def == 1;
     }
     check(loops && parsed.params[74].name == "Pitch env loop" && parsed.params[78].name == "Filter env loop time" &&
               parsed.params[82].name == "Aux env repeat",
-          "each envelope's Loop mode (None), loop time (100 ms) and Repeat (1/4): the pitch envelope's 75 to 77, "
+          "each envelope's Loop mode (None, in Live's order), loop time (100 ms) and Repeat (a quarter note), as OneShot's amp envelope has them: the pitch envelope's 75 to 77, "
           "the filter envelope's 78 to 80, the Aux envelope's 81 to 83");
     bool same = true;
     for (std::size_t i = 0; i < parsed.params.size(); ++i) {

@@ -152,14 +152,12 @@ class Sampler final : public DeviceInstance {
     /// and destination B and its amount (73, 74). Off by default.
     static constexpr std::size_t kAuxOn = 59, kAuxTimes = 60, kAuxSlopes = 67, kAuxRoutes = 70;
     /// SC-483, Live's envelope Loop modes (OneShot::EnvelopeLoop): three
-    /// parameters each, the mode (None by default, the envelope as before), the
-    /// Loop mode's time back to the initial level (ms) and the Beat and Sync
-    /// modes' Repeat (an item of kRepeatQuarters): the pitch envelope's 75 to 77,
-    /// the filter envelope's 78 to 80, the Aux envelope's 81 to 83.
+    /// parameters each, as OneShot's amp envelope has them (SC-482): the mode
+    /// (None by default, the envelope as before), the time back to the initial
+    /// level (ms) and the Beat and Sync modes' Repeat (quarter notes): the pitch
+    /// envelope's 75 to 77, the filter envelope's 78 to 80, the Aux envelope's
+    /// 81 to 83.
     static constexpr std::size_t kPitchLoop = 74, kFilterLoop = 77, kAuxLoop = 80;
-    /// The Repeat items, in quarter notes: 1/16, 1/8, 1/4, 1/2, a whole note,
-    /// two and four. ADI's list; Live's is a reading owed.
-    static constexpr std::array<double, 7> kRepeatQuarters{.25, .5, 1, 2, 4, 8, 16};
     /// Where one envelope's parameters are: its switch, its amount (none for
     /// the Aux envelope, whose amounts are its destinations'), the first of its
     /// seven times and levels, the first of its three slopes, the first of its

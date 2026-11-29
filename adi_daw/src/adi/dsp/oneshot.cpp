@@ -325,7 +325,7 @@ double OneShot::sloped(double t, double slope) noexcept {
     return std::expm1(-k * t) / std::expm1(-k);
 }
 double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double rate,
-                                       double framesPerQuarter) noexcept {
+                                       double quarterStep) noexcept {
     // SC-483, Live's Loop modes (EnvelopeLoop). With None every line below
     // is the envelope as it was before them.
     const bool trigger = e.loop == EnvelopeLoop::Trigger;
@@ -335,14 +335,18 @@ double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double 
         from = level;
         phase = 0;
     } else if (held && (e.loop == EnvelopeLoop::Beat || e.loop == EnvelopeLoop::Sync)) {
-        if (countdown <= 0) {
-            // A repeat starts the envelope again, as a note-on does.
-            stage = 0;
-            from = level = e.initial;
-            phase = 0;
-            countdown += std::max(1., e.repeat * framesPerQuarter);
+        const double repeat = std::max(1e-3, e.repeat);
+        if (std::isnan(next)) {
+            next = (std::floor(beat / repeat) + 1) * repeat;
         }
-        countdown -= 1;
+        if (beat >= next) {
+            // A repeat: back to the initial level over the loop time, then the attack.
+            next = (std::floor(beat / repeat) + 1) * repeat;
+            stage = 5;
+            from = level;
+            phase = 0;
+        }
+        beat += quarterStep;
     }
     if (stage == 2) {
         if (!trigger && e.loop != EnvelopeLoop::Loop) {
@@ -371,16 +375,12 @@ double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double 
 void OneShot::startEnvelope(EnvelopeState &state, const Envelope &e, int frame) const noexcept {
     state = {};
     state.level = state.from = e.initial;
-    if (e.loop != EnvelopeLoop::Sync || blockQuarter_ < 0) {
-        return;  // Beat's countdown starts at the first sample
+    // Sync counts in the song's quarter notes from this note's frame (the
+    // transport is the block's start, and an event's frame counts from it:
+    // NodeIo); Beat, and Sync while the song is stopped, from the note-on.
+    if (e.loop == EnvelopeLoop::Sync && !std::isnan(songQuarters_)) {
+        state.beat = songQuarters_ + static_cast<double>(frame) * quarterStep_;
     }
-    // Sync: the first repeat on the sixteenth note nearest to `repeat` after
-    // the note-on, in song time; the ones after it every `repeat` from there.
-    // The transport is the block's start (every segment's), and an event's
-    // frame counts from the block's start too (NodeIo).
-    const double at = blockQuarter_ + static_cast<double>(frame) / framesPerQuarter_;
-    const double into = std::fmod(at, .25);
-    state.countdown = (std::round((into + e.repeat) / .25) * .25 - into) * framesPerQuarter_;
 }
 double OneShot::cubic(const Sample &s, std::size_t a, std::size_t ch, double t) noexcept {
     // Catmull-Rom through the frames a - 1 .. a + 2, the edges repeated: it
@@ -642,11 +642,21 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         sampleSeq_ = generation;
         borrowed_ = borrowed;
     }
-    // SC-483: the song's time for the envelopes' Beat and Sync modes.
-    framesPerQuarter_ = rate_ * 60. / std::max(1., io.transport ? io.transport->bpm : 120.);
-    blockQuarter_ = io.transport && io.transport->playing
-                        ? static_cast<double>(io.transport->ticksInQuarter) / 5765760.  // ADI_PPQ, SPEC 4.2
-                        : -1.;
+    // SC-483: the song's time for the envelopes' Beat and Sync modes, as
+    // OneShot's amp envelope reads it (SC-482): the block's first sample's
+    // transport, a constant meter assumed.
+    {
+        const auto *t = io.transport;
+        const double bpm = t ? t->bpm : 120.;
+        quarterStep_ = std::isfinite(bpm) && bpm > 0 ? bpm / 60. / rate_ : 2. / rate_;
+        songQuarters_ = std::numeric_limits<double>::quiet_NaN();
+        if (t && t->playing) {
+            const double beatQuarters = 4. / std::max(1, t->timeSigDenominator);
+            songQuarters_ = static_cast<double>(t->bar - 1) * t->timeSigNumerator * beatQuarters +
+                            static_cast<double>(t->beat - 1) * beatQuarters +
+                            static_cast<double>(t->ticksInQuarter) / 5765760.;  // ADI_PPQ, SPEC 4.2
+        }
+    }
     std::array<double, Count> p{};
     for (int i = 0; i < Count; ++i)
         p[static_cast<std::size_t>(i)] =
@@ -831,17 +841,17 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     const bool released = v.stage == 3;
                     const double pitchEnvelope =
                         travel.pitch.heard()
-                            ? travel.pitch.amount * v.pitchEnvelope.advance(travel.pitch, released, rate_, framesPerQuarter_)
+                            ? travel.pitch.amount * v.pitchEnvelope.advance(travel.pitch, released, rate_, quarterStep_)
                             : 0.;
                     const double filterEnvelope =
                         travel.filter.heard()
-                            ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_, framesPerQuarter_)
+                            ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_, quarterStep_)
                             : 0.;
                     // SC-483: the Aux envelope's two destinations (nothing
                     // moves while it is unheard: + 0 and * 1 are exact).
                     double auxPitch = 0, auxOctaves = 0, auxGain = 1, auxPan = 0;
                     if (travel.aux.heard()) {
-                        const double auxLevel = v.auxEnvelope.advance(travel.aux, released, rate_, framesPerQuarter_);
+                        const double auxLevel = v.auxEnvelope.advance(travel.aux, released, rate_, quarterStep_);
                         for (std::size_t route = 0; route < 2; ++route) {
                             const double by = travel.auxBy[route];
                             switch (static_cast<AuxTo>(travel.auxTo[route])) {
