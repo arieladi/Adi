@@ -331,7 +331,9 @@ void capturedPluginState(const std::filesystem::path &dir) {
     using Phase = ui::ProjectDocument::SaveProgress::Phase;
     const auto asyncSave = dir / "silent-stale-async.adi";
     check(document->startSave(asyncSave, ui::ProjectDocument::SaveKind::as), "SC-430: begin staged Save As");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // A hang guard, not a speed claim: 30 s, as saveWhileTheWindowIsUsed. The 5 s it had ran out with the
+    // save still running on a build PC shared by eight checks (the test was wrong to time it).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     auto progress = document->saveProgress();
     while (progress && progress->phase != Phase::succeeded && progress->phase != Phase::failed &&
            std::chrono::steady_clock::now() < deadline) {
@@ -5775,6 +5777,10 @@ void cancelledRepeatOfAFirstSave(const std::filesystem::path &dir) {
                                     problem).empty();
     };
 
+    // About 400 pages, so the repeat takes several of SQLite's backup steps (128 pages each), each of which
+    // looks for the cancellation.
+    doc->store().db().exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) "
+                           "INSERT INTO session_state(key,value) SELECT 'test.ballast.'||i,hex(randomblob(1024)) FROM n");
     // The first copy is pinned by startSave; the click after it makes the owner refuse to adopt that copy.
     const auto named = song / "Song.adi";
     const bool started = doc->startSave(named, SaveKind::firstSave);
@@ -5782,12 +5788,21 @@ void cancelledRepeatOfAFirstSave(const std::filesystem::path &dir) {
     selection.track = selection.track == 3 ? 2 : 3;
     std::string why;
     const bool selected = doc->sessionState().select(selection, why);
-    // Wait until the first copy is published and its worker has returned, then let the owner find it stale
-    // and start the repeat, and cancel at once.
+    // Wait until the first copy is published and its worker has returned (its stage folder is removed as it
+    // returns), then let the owner find it stale and start the repeat, and cancel at once. On a loaded PC
+    // the repeat may finish first, or the owner may not yet see the first copy: the checks below hold on
+    // every timing, and the line printed says which one ran.
     const auto deadline = std::chrono::steady_clock::now() + 30s;
-    while (!fs::exists(named) && std::chrono::steady_clock::now() < deadline)
+    const auto staged = [&] {
+        std::error_code listed;
+        for (fs::directory_iterator entry(song, listed), end; !listed && entry != end; entry.increment(listed))
+            if (entry->path().filename().string().starts_with(".adi-save-"))
+                return true;
+        return false;
+    };
+    while ((!fs::exists(named) || staged()) && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(1ms);
-    std::this_thread::sleep_for(50ms);
+    std::this_thread::sleep_for(20ms);
     doc->advanceSave();
     doc->cancelSave();
     std::optional<Phase> phase;
