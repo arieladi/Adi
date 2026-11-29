@@ -25493,7 +25493,12 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<float> freeBegin{barX + 7, midY}, freeEnd{twoBars - 7, upper};
     const auto rawBegin = root.arrangement.geometry.tick(freeBegin.x);
     const auto rawEnd = root.arrangement.geometry.tick(freeEnd.x);
+    // The stroke's grid key is Alt, and Cmd on the Mac, where Option is the curve key (SC-347).
+#if JUCE_MAC
+    const juce::ModifierKeys fineFreehand(juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier);
+#else
     const juce::ModifierKeys fineFreehand(juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier);
+#endif
     canvas.mouseDown(pressAt(canvas, freeBegin, fineFreehand));
     canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, fineFreehand));
     canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, fineFreehand));
