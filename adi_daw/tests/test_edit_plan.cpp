@@ -13,7 +13,6 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -656,8 +655,8 @@ void takeCompEdits() {
           initial.unchanged(store) && commit(store,choose),"whole-take choice stages and commits one captured splice");
     check(db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id WHERE c.lane_id IS NULL "
                        "AND c.name='Take 1' AND c.pos_ticks=5765760 AND c.length_ticks=23063040 "
-                       "AND c.fade_in_ticks>0 AND c.fade_out_ticks>0 AND a.media_id=41 AND a.src_start_frames=12000").getInt()==1 &&
-          unaffected(),"whole-pass choice copies exact span, source and name to a faded independent comp clip");
+                       "AND c.fade_in_ticks=0 AND c.fade_out_ticks=0 AND a.media_id=41 AND a.src_start_frames=12000").getInt()==1 &&
+          unaffected(),"whole-pass choice copies exact span, source and name without adding automatic fades");
     const auto chosen=typedRows(store);
     check(stale.ok && !clip_edit::commitPrepared(store,stale).ok && typedRows(store)==chosen,
           "a prepared choice cannot commit against a newer journal head");
@@ -666,7 +665,7 @@ void takeCompEdits() {
     const auto dragged=typedRows(store);
     check(db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id JOIN clip_playback_details p ON p.clip_id=c.id "
                        "WHERE c.lane_id IS NULL AND c.name='Take 2' AND c.pos_ticks=11531520 AND c.length_ticks=5765760 "
-                       "AND c.fade_in_ticks>0 AND c.fade_out_ticks>0 AND a.media_id=42 AND a.src_start_frames=29000 "
+                       "AND c.fade_in_ticks=0 AND c.fade_out_ticks=0 AND a.media_id=42 AND a.src_start_frames=29000 "
                        "AND p.content_offset_ns=500000000").getInt()==1 && unaffected(),
           "drag uses the corresponding recorded source offset, leaving take rows and track automation unchanged");
     const auto swipe=clip_edit::prepareTakeToMain(store,21,302,{0,4*q},{0,3*q},48000);
@@ -674,14 +673,14 @@ void takeCompEdits() {
           "a reverse swipe normalizes its endpoints and commits one comp splice");
     const auto swiped=typedRows(store);
     check(db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name='Take 2' AND pos_ticks=17297280 "
-                       "AND length_ticks=5765760 AND fade_in_ticks>0 AND fade_out_ticks>0").getInt()==1,
-          "the reverse swipe places the next aligned range with both fades");
+                       "AND length_ticks=5765760 AND fade_in_ticks=0 AND fade_out_ticks=0").getInt()==1,
+          "the reverse swipe places the next aligned range without automatic fades");
     check(History(store).undo().ok && typedRows(store)==dragged && History(store).undo().ok && typedRows(store)==chosen,
           "one Undo each restores the exact prior drag and whole-take states");
     check(History(store).undo().ok && typedRows(store)==initial.rows,
           "one Undo restores the project before the whole-take choice");
     check(History(store).redo().ok && History(store).redo().ok && History(store).redo().ok && typedRows(store)==swiped,
-          "one Redo each reapplies the captured comp, including its fades");
+          "one Redo each reapplies the captured comp rows");
     project.reopen();
     check(typedRows(*project.store)==swiped,"reopening the project restores the chosen comp from its saved rows");
 }
@@ -751,24 +750,16 @@ void compTakeAudio() {
           db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name IN ('Take one','Take two')").getInt() == 2,
           "main copies keep take names and leave source takes and automation intact");
 
-    std::vector<float> reference(frames * 2);
-    const auto overlay = [&](std::size_t lane, std::size_t from, std::size_t to, std::size_t in, std::size_t out) {
-        for (auto frame = from; frame < to; ++frame) {
-            float gain = 1.0f;
-            if (in != 0) gain = std::min(gain, static_cast<float>(frame - from) / static_cast<float>(in));
-            if (out != 0) gain = std::min(gain, static_cast<float>(to - 1 - frame) / static_cast<float>(out));
-            for (std::size_t channel = 0; channel < 2; ++channel)
-                reference[frame * 2 + channel] = pcm[lane][frame * 2 + channel] * gain;
-        }
+    auto reference = pcm[0];
+    const auto overlay = [&](std::size_t lane, std::size_t from, std::size_t to) {
+        std::copy(pcm[lane].begin() + static_cast<std::ptrdiff_t>(2 * from),
+                  pcm[lane].begin() + static_cast<std::ptrdiff_t>(2 * to),
+                  reference.begin() + static_cast<std::ptrdiff_t>(2 * from));
     };
-    overlay(0, 0, 96, 0, 48);
-    overlay(1, 96, 288, 96, 96);
-    overlay(2, 288, 432, 72, 72);
-    overlay(0, 432, frames, 72, 0);
-    const auto comp = hear("faded-comp");
-    check(comp.size() == reference.size() && std::equal(comp.begin(), comp.end(), reference.begin(),
-          [](float a, float b) { return std::abs(a - b) < 1e-7f; }),
-          "offline comp plays the exact source windows with fades halved for short clips");
+    overlay(1, 96, 288);
+    overlay(2, 288, 432);
+    const auto comp = hear("unfaded-comp");
+    check(comp == reference,"offline comp plays the exact source windows without modifying the samples at the edges");
     const auto both = typedRows(store);
     check(History(store).undo().ok && typedRows(store) == afterFirst, "one Undo removes only the second comp");
     check(History(store).undo().ok && typedRows(store) == initial, "one Undo restores the pre-comp main clip");
@@ -806,8 +797,8 @@ void compRetainsSplitFade() {
           "choosing against the split boundary leaves its authored fade and source clock byte-for-byte intact");
     check(db.execAndGet("SELECT count(*) FROM clips c JOIN clip_playback_details p ON p.clip_id=c.id "
                        "WHERE c.lane_id IS NULL AND c.pos_ticks=0 AND c.fade_in_ticks=2882880 AND c.fade_in_curve=4 "
-                       "AND p.in_begin_ns=0 AND p.in_end_ns=250000000 AND c.fade_out_ticks>0").getInt()==1,
-          "the chosen clip keeps the authored uncut fade-in and gets a default fade-out");
+                       "AND p.in_begin_ns=0 AND p.in_end_ns=250000000 AND c.fade_out_ticks=0").getInt()==1,
+          "the chosen clip keeps the authored uncut fade-in while the new edge stays unfaded");
 }
 void compLegacyTempoPrelude() {
     for(const bool whole:{false,true}) {

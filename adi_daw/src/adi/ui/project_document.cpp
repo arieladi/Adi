@@ -4243,12 +4243,10 @@ void ProjectDocument::landTake() {
             loopIds.reserve(audio->tracks.size());
             lastPassClips.reserve(audio->tracks.size());
             for (const auto &track : audio->tracks) {
-                auto name = shownTrackName(current, track.trackId);
-                const auto clipName = name.empty() ? std::string("Take") : name;
-                recording::LoopTrackIds target{rows.next("media_files"), {}, std::move(name)};
+                recording::LoopTrackIds target{rows.next("media_files"), {}, shownTrackName(current, track.trackId)};
                 target.passes.reserve(audio->passes().size());
                 for (std::size_t pass = 0; pass < audio->passes().size(); ++pass)
-                    target.passes.push_back({rows.next("lanes"), rows.next("clips"), clipName});
+                    target.passes.push_back({rows.next("lanes"), rows.next("clips"), {}});
                 if (!target.passes.empty())
                     lastPassClips.push_back(target.passes.back().clip);
                 loopIds.push_back(std::move(target));

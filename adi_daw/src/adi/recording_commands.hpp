@@ -203,8 +203,9 @@ private:
 /// Unknown extents refuse reuse, not the recording. New fallback lanes form a
 /// chronological group above existing lanes, whose relative order is retained. The
 /// last partial pass replaces only its captured interval; earlier audible
-/// material outside that interval survives. The main comp uses default fades
-/// at its new edges. Raw take lanes keep their original playback. One source is imported per unique
+/// material outside that interval survives. Capture names each new lane and
+/// each unnamed pass by its ordinal. Comp edges stay unfaded by default.
+/// Raw take lanes keep their original playback. One source is imported per unique
 /// captured content, and all passes commit atomically with one Undo per pass.
 /// Does not write project rows during preparation. Existing lane identities,
 /// properties and clips are retained; only the new take is added to a reused lane.

@@ -251,24 +251,7 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
         for(const auto& original:resolved.originals) {
             if(original.relocated)continue;
             auto image=images.at(original.id);
-            if(original.survivors.size()==1 && original.survivors.front()==original.original) {
-                if(batch.compEdgeFades && image.at("row").at("kind")=="audio") {
-                    // A splice can meet an existing edge without cutting that
-                    // clip. Add only its missing fade on the side of the seam.
-                    bool in=false,out=false;
-                    for(const auto& mask:resolved.cleared)if(mask.lane==original.lane) {
-                        in=in || mask.span.end==original.original.begin;
-                        out=out || mask.span.begin==original.original.end;
-                    }
-                    in=in && !detail::hasCompEdgeFade(image,time,true);
-                    out=out && !detail::hasCompEdgeFade(image,time,false);
-                    if(in || out) {
-                        detail::applyCompEdgeFades(image,time,in,out);
-                        retain(rows,image);
-                    }
-                }
-                continue;
-            }
+            if(original.survivors.size()==1 && original.survivors.front()==original.original)continue;
             Effect effect;effect.before=state(image,base,time);
             if(original.survivors.empty()) {
                 // An alias scheduled for removal needs no detach update, even
@@ -295,7 +278,6 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     auto survivor=index==0?image:clip_edit::cloneImage(image,ids.next("clips"),ids,
                         clip_edit::ClonePurpose::SplitPiece);
                     detail::trimFrozenImage(survivor,begin,end,time,options.referenceRate);
-                    if(batch.compEdgeFades)detail::applyCompEdgeFades(survivor,time,begin!=native.begin,end!=native.end);
                     const auto actual=interval(survivor,1,time);
                     // Checked native-clock conversion may leave a harmless gap.
                     // It must never put material back inside a cleared mask.
@@ -309,8 +291,6 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
         }
         for(const auto& placed:resolved.incoming) {
             auto& image=incoming.at(placed.id);Effect effect;effect.kind=batch.incomingKind;
-            if(batch.compEdgeFades)detail::applyCompEdgeFades(image,time,
-                !detail::hasCompEdgeFade(image,time,true),!detail::hasCompEdgeFade(image,time,false));
             const bool moved=std::find(batch.relocated.begin(),batch.relocated.end(),placed.id)!=batch.relocated.end();
             if(moved) {
                 effect.before=state(images.at(placed.id),base,time);
@@ -528,8 +508,7 @@ clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
             std::find(scope.targets.begin(), scope.targets.end(), main) == scope.targets.end())
             throw std::runtime_error("comp requires the owning take and main lane of one track");
         const auto& row = image.at("row");
-        const bool audio = row.at("kind") == "audio";
-        if ((!audio && row.at("kind") != "midi") || !row.at("alias_of").is_null())
+        if ((row.at("kind") != "audio" && row.at("kind") != "midi") || !row.at("alias_of").is_null())
             throw std::runtime_error("comp requires an ordinary audio or MIDI take");
         const PlacementSpan selection{convert(scope.bounds.begin, base, 1, time),
                                       convert(scope.bounds.end, base, 1, time)};
@@ -544,7 +523,6 @@ clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
             directedTick(selection.end, native, false, time);
         detail::freezeImage(store, image, time, options.referenceRate);
         detail::trimFrozenImage(image, begin, end, time, options.referenceRate);
-        if(audio)detail::applyCompEdgeFades(image,time,begin!=native.begin,end!=native.end);
         if (interval(image, 1, time) != selection)
             throw std::runtime_error("comp range must align to the take's native clock");
 
@@ -552,7 +530,6 @@ clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
         auto copy = clip_edit::cloneImage(image, ids.next("clips"), ids);
         copy["row"]["lane_id"] = nullptr;
         detail::PlacementBatch batch;
-        batch.compEdgeFades = audio;
         batch.incoming.push_back(std::move(copy));
         return detail::prepareCaptured(store, scope, std::move(batch), compOptions, ids, "Comp Take",&time);
     } catch (const std::exception& error) {

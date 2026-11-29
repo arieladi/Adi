@@ -1353,8 +1353,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         for(std::size_t pass=0;pass<passes.size();++pass) {
             const auto groupStart=pass==0?std::size_t{0}:result.requests.size();
             const auto& captured=passes[pass];earliest=std::min(earliest,captured.timelineStartSample);latest=std::max(latest,captured.timelineEndSample);
+            const auto passName="Take "+std::to_string(pass+1);
             edit_plan::detail::PlacementBatch batch;
-            batch.compEdgeFades = true;
             const auto first=tickAt(tempo,earliest,recorded.sampleRate),last=tickAt(tempo,latest,recorded.sampleRate);
             auto scope=edit_plan::materialScope(trackIds,edit_plan::PlacementClock::Ticks,{first,last});
             scope.domains=edit_plan::Domains::Clips;
@@ -1362,11 +1362,11 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             const auto startNanos=captureStartNanos(captured.timelineStartSample,recorded.sampleRate);
             for(std::size_t track=0;track<ids.size();++track) {
                 const auto& wanted=ids[track].passes[pass];const auto trackId=recorded.tracks[track].trackId;
-                const auto name=wanted.name.empty()?(pass==0?std::string("Audio"):"Audio "+std::to_string(pass+1)):wanted.name;
+                const auto& name=wanted.name.empty()?passName:wanted.name;
                 const auto reused=takeReusableLane(reusable[track],startTick,startNanos);
                 const auto laneId=reused.value_or(wanted.lane);
                 if(!reused) {
-                    result.requests.push_back(createTakeLane(store,laneId,trackId));
+                    result.requests.push_back(createTakeLane(store,laneId,trackId,passName));
                     auto& lanesInOrder=laneOrders[track];auto& created=newLaneCounts[track];
                     lanesInOrder.insert(lanesInOrder.begin()+static_cast<std::ptrdiff_t>(created),laneId);
                     if(created!=0) {
