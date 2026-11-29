@@ -1140,11 +1140,16 @@ enum class RangeCapture { Clipboard, Move };
 
 RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope,
                         std::optional<std::int64_t> lane={},std::span<const std::int64_t> selectedClips={},
-                        bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard) {
+                        bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard,
+                        const edit::TimeMap* compClock=nullptr) {
     RangeCopy result;result.selection=selection;result.clearsRange=selectedClips.empty();
     try {
         validRange(selection);validRate(referenceRate);Read read(store.db());
-        result.sourceFile=filename(store);edit::TimeMap time(store.db());CopyIds ids(store.db());OpContext context{store,store.db()};
+        result.sourceFile=filename(store);
+        std::optional<edit::TimeMap> storedClock;
+        if(!compClock)storedClock.emplace(store.db());
+        const auto& time=compClock?*compClock:*storedClock;
+        CopyIds ids(store.db());OpContext context{store,store.db()};
         for(std::size_t track=0;track<selection.tracks.size();++track) {
             SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,selection.tracks[track]);
             if (lane)
@@ -1171,8 +1176,10 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 }
                 captureMediaKeys(store,image);
                 freezeAudio(store,image,time,referenceRate);
-                if(result.clearsRange && first<begin)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
-                if(result.clearsRange && last>end)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                const bool cutIn=result.clearsRange && first<begin;
+                const bool cutOut=result.clearsRange && last>end;
+                if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
+                if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
@@ -1512,14 +1519,18 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
 }
 namespace {
 PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
-                                   TimePoint at,const edit_plan::Options& options,bool move) {
+                                   TimePoint at,const edit_plan::Options& options,bool move,
+                                   const char* placementLabel=nullptr,const edit::TimeMap* compClock=nullptr) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
         validRange(copy.selection);validRate(options.referenceRate);Read read(store.db());
         if(copy.sourceFile!=filename(store))throw std::runtime_error("range clipboard belongs to a different project");
         if(tracks.size()!=copy.selection.tracks.size())throw std::runtime_error("paste needs one destination for each copied track");
-        edit::TimeMap time(store.db());CopyIds ids(store.db());
+        std::optional<edit::TimeMap> storedClock;
+        if(!compClock)storedClock.emplace(store.db());
+        const auto& time=compClock?*compClock:*storedClock;
+        CopyIds ids(store.db());
         const auto base=copy.selection.begin.base;
         const auto begin=coordinate(at,base,time),end=edit::addTime(begin,copy.selection.end.value-copy.selection.begin.value);
         RangeSelection destination{tracks,{base,begin},{base,end}};validRange(destination);
@@ -1576,7 +1587,8 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
             if(detail::captureRow(store.db(),"tracks","id",track))scopeTracks.insert(track);
         const std::vector<std::int64_t> literals(scopeTracks.begin(),scopeTracks.end());
         const auto scope=edit_plan::materialScope(literals,edit_plan::PlacementClock::Nanoseconds,{scopeBegin,scopeEnd});
-        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,move?"Move Material":"Paste Material");
+        const char* label=placementLabel?placementLabel:(move?"Move Material":"Paste Material");
+        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,label,compClock);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1604,28 +1616,49 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
-PreparedEdit prepareTakeToMain(Store& store, std::int64_t track, std::int64_t lane,
-                                   TimePoint begin, TimePoint end, double referenceRate) {
+PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane,TimePoint begin,TimePoint end,
+                               double referenceRate) {
     try {
         Read read(store.db());
         const auto row = edit::row(store.db(), "lanes", lane);
         if (!row || row->at("kind") != "take" || row->at("track_id") != track)
             throw std::runtime_error("the take lane is no longer on this track");
+        if(begin.base==end.base && begin.value>end.value)std::swap(begin,end);
         const RangeSelection selection{{track}, begin, end};
-        const auto copy = copyRangeImpl(store, selection, referenceRate, ClipLaneScope::OneTake, lane);
+        const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
+        const auto copy = copyRangeImpl(store,selection,referenceRate,ClipLaneScope::OneTake,lane,{},false,
+                                       RangeCapture::Clipboard,&clock);
         if (!copy.ok)
             throw std::runtime_error(copy.error);
         if (copy.images.empty())
             throw std::runtime_error("the selected take range has no clips");
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
-        auto prepared = preparePasteRange(store, copy, selection.tracks, begin, options);
-        for (auto& request : prepared.requests)
-            request.label = "Copy Take to Main Lane";
-        return prepared;
+        return prepareRangePlacement(store,copy,selection.tracks,begin,options,false,
+                                     "Copy Take to Main Lane",&clock);
     } catch (const std::exception& error) {
         PreparedEdit refused;
         refused.error = error.what();
+        return refused;
+    }
+}
+PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate) {
+    try {
+        Read read(store.db());
+        const auto row=edit::row(store.db(),"clips",takeClip);
+        if(!row || row->at("lane_id").is_null() || row->at("kind")!="audio")
+            throw std::runtime_error("choose an audio clip on a take lane");
+        const int base=static_cast<int>(detail::signedInteger(row->at("time_base")));
+        const auto begin=detail::signedInteger(row->at(base==0?"pos_ticks":"pos_ns"));
+        const auto end=edit::addTime(begin,detail::signedInteger(row->at(base==0?"length_ticks":"length_ns")));
+        const auto track=detail::signedInteger(row->at("track_id"));
+        const auto lane=detail::signedInteger(row->at("lane_id"));
+        const edit_plan::EditScope scope{base==0?edit_plan::PlacementClock::Ticks:edit_plan::PlacementClock::Nanoseconds,
+            {{track,std::nullopt},{track,lane}},{begin,end},edit_plan::Domains::Clips};
+        return edit_plan::prepareCompTake(store,scope,takeClip,{referenceRate,{}});
+    } catch(const std::exception& error) {
+        PreparedEdit refused;
+        refused.error=error.what();
         return refused;
     }
 }
