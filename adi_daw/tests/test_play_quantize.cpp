@@ -4,6 +4,7 @@
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -54,6 +55,73 @@ void effectiveRamp() {
         valid &= playQuantizeReleaseOnClock(frame,clock,1920,2).has_value();
     counting.store(false);
     check(valid && allocations.load()==0,"indexed ramp release allocates nothing");
+}
+void fractionalProjectTickRamp() {
+    struct Probe { int curve; double tension; std::uint32_t rate; std::int64_t eighth, quarter, half, whole; };
+    // Independent integration of the positive, saved one-tick ramp.
+    constexpr std::array probes{
+        Probe{1,0,44100,121,151,182,214}, Probe{1,0,48000,131,164,198,233}, Probe{1,0,96000,262,328,396,465},
+        Probe{2,.4,44100,195,254,310,352}, Probe{2,.4,48000,213,277,337,383}, Probe{2,.4,96000,425,553,674,766}
+    };
+    constexpr auto projectTick = static_cast<double>(playQuantizePpq)/adi::textproj::kPPQ;
+    for (const auto& probe : probes) {
+        const TempoMap tempo{{{0,.0001,probe.curve,probe.tension},{1,.01,0,0}}};
+        const WarpArrangementClock indexed(tempo,probe.rate);
+        struct Check { std::int64_t input, due; double grid; };
+        const std::array cases{
+            Check{1,probe.eighth,projectTick/8}, Check{probe.eighth-1,probe.eighth,projectTick/8},
+            Check{probe.eighth,probe.eighth,projectTick/8}, Check{probe.eighth+1,probe.quarter,projectTick/8},
+            Check{1,probe.half,projectTick/2}, Check{probe.half-1,probe.half,projectTick/2},
+            Check{probe.half,probe.half,projectTick/2}, Check{probe.half+1,probe.whole,projectTick/2}
+        };
+        bool raw = true, index = true;
+        allocations.store(0);
+        counting.store(true);
+        for (const auto& item : cases) {
+            raw &= playQuantizeReleaseOnTempoMap(item.input,tempo,probe.rate,item.grid)==item.due;
+            index &= playQuantizeReleaseOnClock(item.input,indexed,item.grid)==item.due;
+        }
+        counting.store(false);
+        std::printf("Fractional projected grid curve %d rate %u: raw first %lld, prepared first %lld, exact %lld\n",
+                    probe.curve,probe.rate,
+                    static_cast<long long>(playQuantizeReleaseOnTempoMap(1,tempo,probe.rate,projectTick/8).value_or(-1)),
+                    static_cast<long long>(playQuantizeReleaseOnClock(1,indexed,projectTick/8).value_or(-1)),
+                    static_cast<long long>(probe.eighth));
+        check(index,"the prepared clock follows all independently integrated fractional grids and adjacent samples");
+        check(raw && allocations.load()==0,"the raw tempo clock follows the same fractional grid without allocations");
+        check(tempo.positionAtSeconds(tempo.ticksToSeconds(1))==1,
+              "the integrated inverse still returns a saved authored endpoint exactly");
+    }
+}
+void rawClockFractionalBounds() {
+    const TempoMap shortRamp{{{0,.0001,1},{31,.01,0}}};
+    for (const long double tick : {15.L,31.L}) {
+        const auto at = shortRamp.secondsAtPosition(tick);
+        check(shortRamp.secondsAtPosition(std::nextafter(tick,0.L))<=at &&
+              at<=shortRamp.secondsAtPosition(std::nextafter(tick,32.L)),
+              "fractional ramp time is monotone on both sides of a rounded integer position");
+    }
+    const TempoMap steadyClock{{{0,120,0}}};
+    const auto last = static_cast<long double>(std::numeric_limits<std::int64_t>::max());
+    check(steadyClock.secondsAtPosition(std::nextafter(last,0.L))<=steadyClock.secondsAtPosition(last),
+          "a fractional steady position cannot exceed the saturated final integer anchor");
+    const TempoMap longRamp{{{0,120,2,.375},{std::int64_t{1}<<62,210,0}}};
+    const auto expected = static_cast<long double>(adi::textproj::kPPQ) * 2 / 48000;
+    // The first sample traverses too little of this authored span to alter
+    // the initial 120 BPM by even one ULP. The first tick is exact at this scale.
+    check(std::abs(longRamp.positionAtSeconds(1.L/48000)-expected)<1e-6L,
+          "a single elapsed sample in a very wide Bézier ramp inverts to its local tick");
+    constexpr auto smallest = std::numeric_limits<double>::denorm_min();
+    const TempoMap slowLinear{{{0,smallest,1},{std::int64_t{1}<<62,2*smallest,0}}};
+    const WarpArrangementClock slowIndexed(slowLinear,48000);
+    const auto raw = slowLinear.positionAtSeconds(1.L/48000);
+    const auto indexed = slowIndexed.tickAtFrame(1);
+    check(std::isfinite(raw) && raw>=0 && raw<1 && std::isfinite(indexed) && indexed>=0 && indexed<1,
+          "a subnormal linear slope takes the finite starting BPM tangent in both clocks");
+    const TempoMap wideRising{{{0,1e-18,2,1.},{std::int64_t{1}<<62,120,0}}};
+    constexpr double subTickGrid = 3e-18 * playQuantizePpq / adi::textproj::kPPQ;
+    check(playQuantizeReleaseOnTempoMap(1,wideRising,48000,subTickGrid)==2,
+          "a long rising Bézier ramp keeps the grid local to its extremely slow start");
 }
 void basic() {
     check(playQuantizeRelease(0,steady,48000,240)==0,"origin is a grid line");
@@ -116,4 +184,4 @@ void invalid() {
     check(!playQuantizeRelease(1,steady,48000,1e300),"unrepresentable release rejected");
 }
 }
-int main() {basic();effectiveRamp();blocksAndAllocations();invalid();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
+int main() {basic();effectiveRamp();fractionalProjectTickRamp();rawClockFractionalBounds();blocksAndAllocations();invalid();std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
