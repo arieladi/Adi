@@ -257,8 +257,8 @@ void anchors() {
           "ordinary work commits and reports the soft step overage");
     check(tree.switchToBranch(old, prepared).ok && fork.name() == "6" && tree.canUndo(),
           "the old branch opens with its full edits after current-line compaction");
-    for (int named = 5; named >= 1; --named)
-        check(tree.undo().ok && fork.name() == std::to_string(named), "the old branch still undoes one edit at a time");
+    for (int step = 5; step >= 1; --step)
+        check(tree.undo().ok && fork.name() == std::to_string(step), "the old branch still undoes one edit at a time");
     check(tree.undo().ok && !tree.canUndo() && checkProject(*fork.store).clean(),
           "the saved branch's original project remains its Undo boundary");
 }
