@@ -188,5 +188,6 @@ private:
 /// defaultDecodeCache().playable(source), except that a WAV the reader plays
 /// is returned without constructing the cache: the clip worker's one call.
 [[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source);
+[[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source,std::stop_token);
 
 }  // namespace adi::audio
