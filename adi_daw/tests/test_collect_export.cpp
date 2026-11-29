@@ -32,7 +32,10 @@ struct Fixture {
         store->db().exec("INSERT INTO project(id,name) VALUES(1,'Export')");
     }
     void add(const std::string& file, const std::string& data, std::int64_t id) {
-        const auto path = temp.path() / media::pathFromUtf8(file); fs::create_directories(path.parent_path()); write(path, data);
+        addAt(temp.path() / media::pathFromUtf8(file), data, id);
+    }
+    void addAt(const fs::path& path, const std::string& data, std::int64_t id) {
+        fs::create_directories(path.parent_path()); write(path, data);
         if (!media::importMedia(*store, path, id, 123).ok) throw std::runtime_error("fixture import");
     }
 };
@@ -341,13 +344,68 @@ std::string identities(Store& store) {
     while(rows.executeStep())for(int col=0;col<4;++col)result+=rows.getColumn(col).getString()+"|";
     return result;
 }
+void collectKeepsOwnedMedia() {
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "dedup_library"};
+    const auto owned = f.temp.path() / "Samples/Recorded/take.bin";
+    const auto outside = library.path() / "sample.bin";
+    f.addAt(owned, "project recording", 1);
+    f.addAt(outside, "external sample", 2);
+    for (const auto id : {3, 4}) {
+        const auto imported = media::importMedia(*f.store, outside, id, 123);
+        check(imported.ok && imported.existing && imported.mediaId == 2, "repeat import reuses the per-song hash identity");
+    }
+    const auto history = identities(*f.store);
+    const auto result = f.store->collectAllAndSave();
+    check(result.ok && media::mediaRow(f.store->db(), 1).at("rel_path") == "Samples/Recorded/take.bin" &&
+          read(owned) == "project recording", "collection keeps a verified recording at its existing song path");
+    const auto collected = f.temp.path() / "audio";
+    check(fs::is_directory(collected) &&
+          std::distance(fs::directory_iterator(collected), fs::directory_iterator{}) == 1 &&
+          read(collected / "sample.bin") == "external sample", "collection copies the external content once with no recording duplicate");
+    check(identities(*f.store) == history, "keeping or copying verified content appends no history step");
+    fs::remove(outside);
+    const auto before = digestProject(*f.store).text;
+    check(f.store->collectAllAndSave().ok && digestProject(*f.store).text == before &&
+          resolves(*f.store, 1) && resolves(*f.store, 2), "collecting again preserves both verified sources and their captured paths");
+
+    const auto zip = f.temp.path() / "owned.zip";
+    check(f.store->collectAndExport(zip).ok, "export still collects the owned recording into its private stage");
+    fs::remove(owned);
+    fs::remove_all(collected);
+    ZipReader archive(zip);
+    const auto unpacked = f.temp.path() / "owned-unpacked";
+    check(archive.extract(unpacked) && mz_zip_reader_get_num_files(&archive.zip) == 3,
+          "the portable archive stores exactly two audio files and the song");
+    StoreError error{};
+    auto copy = Store::open(unpacked / "song.adi", error, true);
+    check(copy && checkProject(*copy, true).clean(), "the portable copy verifies without the source song folder");
+}
+void collectReusesOwnedHistoryLocation() {
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "dedup_history"};
+    const auto owned = f.temp.path() / "Samples/Recorded/take.bin";
+    const auto outside = library.path() / "alias.bin";
+    f.addAt(owned, "one hash", 1);
+    write(outside, "one hash");
+    check(media::relinkMedia(*f.store, 1, outside).ok, "the current location is external and Undo remembers the song file");
+    check(f.store->collectAllAndSave().ok &&
+          media::mediaRow(f.store->db(), 1).at("rel_path") == "Samples/Recorded/take.bin" &&
+          !fs::exists(f.temp.path() / "audio"), "collection reuses the song-owned copy already captured for this hash");
+    fs::remove(outside);
+    History history(*f.store);
+    check(history.undo().ok && resolves(*f.store, 1) && history.redo().ok && resolves(*f.store, 1),
+          "both sides of relink retain the verified song location");
+}
 void collectActiveAndHistory() {
-    Fixture f;f.add("external/current.bin","current data",1);
-    f.add("external/undo.bin","undo data",2);
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "branch_library"};
+    f.addAt(library.path()/"current.bin","current data",1);
+    f.addAt(library.path()/"undo.bin","undo data",2);
     OpRequest unlink;unlink.opType="media.unlink";unlink.payload={{"id",2}};
     check(OpJournal(*f.store).commit(unlink).ok,"unlink fixture keeps its inverse's media row");
     History history(*f.store);
-    f.add("external/branch.bin","inactive branch data",3);
+    f.addAt(library.path()/"branch.bin","inactive branch data",3);
     check(history.undo().ok,"leave one imported asset only on an inactive history branch");
     OpRequest rename;rename.opType="project.setName";rename.payload={{"name","Fork"}};
     check(OpJournal(*f.store).commit(rename).ok,"fork from the current pool without branch media");
@@ -361,7 +419,7 @@ void collectActiveAndHistory() {
     check(std::distance(fs::directory_iterator(f.temp.path()/"audio"),fs::directory_iterator{})==3,"one verified audio file is collected per distinct history hash");
     const auto before=digestProject(*f.store).text;
     check(f.store->collectAllAndSave().ok && digestProject(*f.store).text==before,"collection is idempotent");
-    fs::remove_all(f.temp.path()/"external");
+    fs::remove_all(library.path());
     check(resolves(*f.store,1),"current audio resolves after original media is removed");
     check(history.switchToBranch(firstBranch).ok && resolves(*f.store,3),"inactive branch imports resolve after original media is removed");
     check(history.undo().ok && history.undo().ok && resolves(*f.store,2),"undo unlink restores a collected media path");
@@ -376,11 +434,13 @@ void collectActiveAndHistory() {
     check(f.store && resolves(*f.store,1) && resolves(*f.store,2),"moving just the project and audio directory preserves playback sources");
 }
 void collectionRefusals() {
-    Fixture f;f.add("a.bin","first",1);f.add("b.bin","second",2);
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "refusal_library"};
+    f.addAt(library.path()/"a.bin","first",1);f.addAt(library.path()/"b.bin","second",2);
     const auto before=digestProject(*f.store).text;
     const auto a=media::mediaRow(f.store->db(),1),b=media::mediaRow(f.store->db(),2);
     const bool missingB=a.at("hash_blake3").get<std::string>()<b.at("hash_blake3").get<std::string>();
-    const auto missing=f.temp.path()/(missingB?"b.bin":"a.bin");
+    const auto missing=library.path()/(missingB?"b.bin":"a.bin");
     fs::remove(missing);
     const auto missingResult=f.store->collectAllAndSave();
     check(!missingResult.ok,"a missing asset aborts collection");
@@ -389,10 +449,11 @@ void collectionRefusals() {
     write(missing,missingB?"second":"first");
     f.store->db().exec("CREATE TRIGGER refuse_collection BEFORE UPDATE OF rel_path ON media_files BEGIN SELECT RAISE(ABORT,'injected update failure'); END");
     const auto sqlResult=f.store->collectAllAndSave();
+    const bool reportsRetained = sqlResult.warning.find("rollback retained or changed public media") != std::string::npos;
 #if defined(_WIN32)
-    check(!sqlResult.ok && sqlResult.warning.empty() && fs::is_empty(f.temp.path()/"audio"),"SQL failure after copying removes all files published by collection");
+    check(!sqlResult.ok && !reportsRetained && fs::is_empty(f.temp.path()/"audio"),"SQL failure after copying removes all files published by collection");
 #else
-    check(!sqlResult.ok && !sqlResult.warning.empty() && !fs::is_empty(f.temp.path()/"audio"),"SQL failure retains and reports public media without pathname unlink");
+    check(!sqlResult.ok && reportsRetained && !fs::is_empty(f.temp.path()/"audio"),"SQL failure retains and reports public media without pathname unlink");
     fs::remove_all(f.temp.path()/"audio");fs::create_directory(f.temp.path()/"audio");
 #endif
     check(digestProject(*f.store).text==before,"SQL failure restores pool and captured path bytes");
@@ -427,11 +488,15 @@ void collectionRefusals() {
     check(!f.store->collectAllAndSave().ok && !f.store->collectAndExport(f.temp.path()/"closed.zip").ok,"closed Store collection calls fail cleanly");
 }
 void collectRelink() {
-    Fixture f;f.add("original.bin","relinked bytes",8);
-    write(f.temp.path()/"moved.bin","relinked bytes");
-    check(media::relinkMedia(*f.store,8,"moved.bin").ok,"collection relink fixture");
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "relink_library"};
+    const auto original=library.path()/"original.bin";
+    const auto moved=library.path()/"moved.bin";
+    f.addAt(original,"relinked bytes",8);
+    write(moved,"relinked bytes");
+    check(media::relinkMedia(*f.store,8,moved).ok,"collection relink fixture");
     check(f.store->collectAllAndSave().ok,"collection rewrites both captured relink paths");
-    fs::remove(f.temp.path()/"original.bin");fs::remove(f.temp.path()/"moved.bin");
+    fs::remove(original);fs::remove(moved);
     History history(*f.store);
     check(history.undo().ok && resolves(*f.store,8),"collected relink inverse resolves without its original source");
     check(history.redo().ok && resolves(*f.store,8),"collected relink forward path stays portable");
@@ -589,7 +654,8 @@ struct ReplacementAbort {
 void replacementDuringRollback() {
     for(const bool extracting:{false,true}) {
         Fixture f;
-        if(extracting)legacy(f,true);else f.add("source.bin","original owned bytes",10);
+        adi::test::TempDirectory library{"collect_export", "rollback_library"};
+        if(extracting)legacy(f,true);else f.addAt(library.path()/"source.bin","original source bytes",10);
         const auto before=digestProject(*f.store).text;
         ReplacementAbort abort;abort.folder=f.temp.path();
         const auto installed=sqlite3_create_function_v2(f.store->db().getHandle(),"replace_and_abort",1,SQLITE_UTF8,
@@ -604,7 +670,8 @@ void replacementDuringRollback() {
             "actual publication is replaced before a forced SQL failure");
         check(digestProject(*f.store).text==before,"replacement-triggered failure rolls back every SQL change");
         check(read(abort.target)=="later writer's replacement","rollback preserves a later writer's replacement at the published pathname");
-        check(!warning.empty(),"rollback explicitly reports retained or changed public media");
+        check(warning.find("rollback retained or changed public media") != std::string::npos,
+              "rollback explicitly reports retained or changed public media");
         check(fs::exists(abort.saved),"rollback does not chase the original file to a different pathname");
         f.store->db().exec("DROP TRIGGER replace_before_rollback");
         check(sqlite3_create_function_v2(f.store->db().getHandle(),"replace_and_abort",1,SQLITE_UTF8,nullptr,nullptr,nullptr,nullptr,nullptr)==SQLITE_OK,
@@ -667,7 +734,9 @@ void ownedPublicationRemoval() {
     }
 }
 void documentRollbackWarning() {
-    Fixture f;f.add("source.bin","document-owned bytes",10);
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "document_library"};
+    f.addAt(library.path()/"source.bin","document source bytes",10);
     f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main')");
     const auto before=digestProject(*f.store).text;
     check(f.store->close(),"close collection document fixture");f.store.reset();
@@ -680,7 +749,8 @@ void documentRollbackWarning() {
     db.exec("CREATE TEMP TRIGGER replace_before_rollback BEFORE UPDATE OF rel_path ON media_files "
         "WHEN NEW.id=10 BEGIN SELECT replace_and_abort(NEW.rel_path); END");
     check(!document->collectAllAndSave() && abort.replaced,"document reports real failed collection");
-    check(!document->warning().empty() && document->error().find(document->warning())!=std::string::npos,
+    check(document->warning().find("rollback retained or changed public media") != std::string::npos &&
+          document->error().find(document->warning())!=std::string::npos,
           "document failure text exposes the retained-media warning consumed by the window");
     check(read(abort.target)=="later writer's replacement" && digestProject(document->store()).text==before,
           "document failure preserves replacement and project rows");
@@ -691,7 +761,13 @@ void documentRollbackWarning() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation(); moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); }
+    try {
+        publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation();
+        moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory();
+        collectKeepsOwnedMedia(); collectReusesOwnedHistoryLocation(); collectionRefusals(); collectRelink();
+        exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli();
+        replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
+    }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

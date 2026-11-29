@@ -7,6 +7,7 @@
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/pending_arrangement.hpp"
 #include "adi/library/index.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
@@ -2365,6 +2366,54 @@ void mixSurfacePublication(const std::filesystem::path &file) {
     document->release();
 }
 } // namespace
+void pendingImportBindsPublishedAudio(const std::filesystem::path &dir) {
+    const auto song = dir / "pending-import-song";
+    std::filesystem::create_directories(song);
+    std::string error;
+    auto document = ui::ProjectDocument::open(song / "pending.adi", true, {}, error);
+    check(document != nullptr, "open a song for pending native import");
+    if (!document) return;
+    const auto source = dir / "pending-native.wav";
+    const auto writeSource = [&](float amplitude) {
+        std::array<float, 256> samples{};
+        samples.fill(amplitude);
+        audio::WavWriter writer(source, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    };
+    writeSource(0.2f);
+    const auto view = document->view().current();
+    const auto track = std::ranges::find_if(view->tracks, [](const auto &candidate) {
+        return candidate && candidate->kind == "audio";
+    });
+    if (track == view->tracks.end()) throw std::runtime_error("no audio track in the pending import fixture");
+    const std::vector<std::pair<std::string, std::string>> sources{{media::pathUtf8(source), "Pending"}};
+    const ui::ImportChoices choices{.copyIn = true};
+    document->prepare(48000, 64);
+    auto job = document->materialBatchJob(sources, (*track)->id, 0, false, choices, {}, 1);
+    const auto pending = ui::ProjectDocument::capturePendingMaterial(job);
+    check(pending && document->presentPendingMaterial(job, pending) &&
+              document->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0,
+          "pending playback opens before a hash or a stored project media row exists");
+    if (!pending) return;
+    auto prepared = ui::ProjectDocument::prepareMaterialBatch(job, {}, pending);
+    check(prepared.edit.ok && document->commitMaterialBatch(prepared, job) && document->synchronise(),
+          "the verifier hands the pending bytes to the usual import transaction");
+    document->clearPendingMaterial(pending);
+    const auto digest = media::blake3File(source);
+    check(digest && document->store().db().execAndGet("SELECT hash_blake3 FROM media_files").getString() == digest.hex,
+          "the attached file has the verified BLAKE3 of the pending waveform");
+
+    job = document->materialBatchJob(sources, (*track)->id, textproj::kWhole, false, choices, {}, 2);
+    const auto stale = ui::ProjectDocument::capturePendingMaterial(job);
+    writeSource(0.3f);
+    prepared = ui::ProjectDocument::prepareMaterialBatch(job, {}, stale);
+    check(stale && !prepared.edit.ok && prepared.edit.error.find("pending verification") != std::string::npos &&
+              document->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 1,
+          "a replacement between header capture and hashing cannot be committed as the previewed media");
+    document->release();
+}
+
 // E5: ADI's import with choices (Live 12 manual 9.2; ADR-0132 d6): prepared on a connection of its
 // own, as the app's worker does, and committed through the document as one undo step.
 void importWithChoices(const std::filesystem::path &dir) {
@@ -7830,6 +7879,7 @@ int main(int argc, char **argv) {
     heldOffAfterACrash(temp.path());
     rememberedRouteStartsANewInstance(temp.path());
     importWithChoices(temp.path());
+    pendingImportBindsPublishedAudio(temp.path());
     pluginTouchPublication(temp.path() / "plugin-touch.adi");
     moveOrdinaryDevice(temp.path() / "move-device.adi");
     deviceRangeEdits(temp.path() / "device-range.adi");

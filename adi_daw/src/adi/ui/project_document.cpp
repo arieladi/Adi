@@ -5,6 +5,7 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/controller_data.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/engine/pending_arrangement.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
@@ -1570,6 +1571,8 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
+    if (pendingMaterialClear_ && (!session_.ownsPendingArrangementClip(*pendingMaterialClear_) ||
+        session_.clearPendingArrangementClip(*pendingMaterialClear_))) pendingMaterialClear_.reset();
     advanceAutomationWrites();
     if (synced && (!saveJob_ || saveJob_->terminal()))
         store_->finishUntitledSave();
@@ -3081,7 +3084,49 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     }
     return job;
 }
-clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob job, std::stop_token stop) {
+std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePendingMaterial(
+    const MaterialBatchJob &job, std::stop_token stop) {
+    if (audio::onAudioThread || stop.stop_requested() || job.batch.imports.size() != 1 ||
+        !job.batch.createTracks.empty()) return {};
+    const auto &options = job.batch.imports.front();
+    if (options.warp || options.edgeFades) return {};
+    try {
+        StoreError openError{};
+        auto project = Store::open(job.project, openError, true);
+        if (!project) return {};
+        SQLite::Transaction read(project->db(), SQLite::TransactionBehavior::DEFERRED);
+        if (OpJournal(*project).headSeq() != job.batch.expectedHead) return {};
+        const auto source = options.source.is_absolute() ? options.source :
+            media::projectFolder(*project) / options.source;
+        std::error_code headerError;
+        auto waveform = media::capturePendingWaveform(source, headerError, stop);
+        if (!waveform || stop.stop_requested()) return {};
+        const auto startNs = options.at.base == 0 ? edit::TimeMap(project->db()).nanos(options.at.value) : options.at.value;
+        return std::make_shared<const engine::PendingArrangementClip>(engine::PendingArrangementClip{
+            options.track, options.clipId, options.mediaId, startNs, std::move(*waveform)});
+    } catch (const std::exception &) {
+        // Sources without a verified native revision use the normal import worker.
+        return {};
+    }
+}
+bool ProjectDocument::presentPendingMaterial(const MaterialBatchJob &job,
+        std::shared_ptr<const engine::PendingArrangementClip> pending) {
+    if (!pending || audio::onAudioThread || job.project != store_->path() || job.batch.imports.size() != 1 ||
+        OpJournal(*store_).headSeq() != job.batch.expectedHead) return false;
+    const auto &options = job.batch.imports.front();
+    if (options.track != pending->trackId || options.clipId != pending->clipId || options.mediaId != pending->mediaId)
+        return false;
+    const auto source = options.source.is_absolute() ? options.source : media::projectFolder(*store_) / options.source;
+    std::error_code pathError;
+    if (std::filesystem::canonical(source, pathError) != pending->waveform.path || pathError) return false;
+    return session_.presentPendingArrangementClip(*store_, std::move(pending));
+}
+void ProjectDocument::clearPendingMaterial(std::shared_ptr<const engine::PendingArrangementClip> pending) {
+    if (pending && session_.ownsPendingArrangementClip(*pending) && !session_.clearPendingArrangementClip(*pending))
+        pendingMaterialClear_ = std::move(pending);
+}
+clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob job, std::stop_token stop,
+        const std::shared_ptr<const engine::PendingArrangementClip> &pending) {
     StoreError error{};
     auto store = Store::open(job.project, error, false);
     if (!store) {
@@ -3091,6 +3136,17 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob j
     }
     for (auto &options : job.batch.imports) options.stop = stop;
     try {
+        if (pending) {
+            const auto verified = media::verifyPendingWaveform(pending->waveform, stop);
+            if (!verified.hash || job.batch.imports.size() != 1) {
+                clip_edit::MaterialEdit refused;
+                refused.refusedImport = 0;
+                refused.edit.error = stop.stop_requested() ? "import cancelled" :
+                    "source changed while its audio was pending verification";
+                return refused;
+            }
+            job.batch.imports.front().verifiedPendingHash = verified.hash.hex;
+        }
         auto index = openSampleDefaults(job.defaultsIndex);
         return clip_edit::prepareImportAudioBatch(*store, job.batch, job.rate, index.get());
     } catch (const std::exception &failure) {

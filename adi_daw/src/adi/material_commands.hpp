@@ -26,6 +26,8 @@ struct ImportOptions {
     std::optional<edit_plan::EditPolicy> arrangementPlacement; // the Arrangement drop owns overlap policy
     std::optional<audio::ShortSampleWarpInput> shortSample = {};
     std::optional<library::SampleWarpPolicy> shortSamplePolicy = {};
+    // When a pending source was already presented, commit those same bytes.
+    std::string verifiedPendingHash{};
 };
 /// Off-callback, on this connection's owner. Does not change project rows.
 /// Keep the document generation with the job. Hosts keep their thread contract.

@@ -11,6 +11,7 @@
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/launch_store.hpp"
 #include "adi/engine/launch_warp_source.hpp"
+#include "adi/engine/pending_arrangement.hpp"
 #include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/engine/warp_r3_pages.hpp"
@@ -61,6 +62,8 @@ struct ClipProject {
     std::optional<launch::LaunchData> session;
     std::optional<std::map<std::int64_t,std::optional<media::FileRevision>>> launchFiles;
     clip_edit::ProjectPitchEditsRead pitchEdits;
+    std::shared_ptr<const ClipProject> pendingBase;
+    std::shared_ptr<const PendingArrangementClip> pending;
 };
 
 namespace {
@@ -133,11 +136,84 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     p->pitchEdits=clip_edit::readProjectPitchEdits(store);
     return p;
 }
+std::shared_ptr<const ClipProject> withPendingArrangement(std::shared_ptr<const ClipProject> base,
+    std::shared_ptr<const PendingArrangementClip> pending, std::string& error) {
+    if (!base || !pending || base->pending) {
+        error = "a pending Arrangement placement needs an unoccupied preview slot";
+        return {};
+    }
+    const auto track = std::ranges::find(base->rows.tracks, pending->trackId, &rows::Track::id);
+    if (track == base->rows.tracks.end() || track->kind != "audio" || track->frozen || track->locked ||
+        base->rows.auditionedTakeLanes.contains(pending->trackId)) {
+        error = "the pending clip needs an editable Arrangement audio track";
+        return {};
+    }
+    const auto& source = pending->waveform;
+    if (pending->clipId <= 0 || pending->mediaId <= 0 || pending->startNs < 0 || !source.frames ||
+        source.frames > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        !source.sampleRate ||
+        std::ranges::any_of(base->rows.clips, [&](const auto& row) { return row.id == pending->clipId; }) ||
+        std::ranges::any_of(base->rows.slotClips, [&](const auto& row) { return row.id == pending->clipId; }) ||
+        std::ranges::any_of(base->rows.media, [&](const auto& row) { return row.id == pending->mediaId; })) {
+        error = "the pending clip's reserved placement is invalid or already in use";
+        return {};
+    }
+    const auto duration = edit::nanosFromSeconds(static_cast<double>(source.frames) / source.sampleRate);
+    const auto end = edit::addTime(pending->startNs, duration);
+    const auto tempo = TempoMap::fromRows(base->rows.tempo);
+    for (const auto& row : timelineClips(base->rows)) {
+        if (row.trackId != pending->trackId) continue;
+        const auto begin = row.timeBase == 1 ? row.posNs.value_or(0)
+            : edit::nanosFromSeconds(tempo.ticksToSeconds(row.posTicks.value_or(0)));
+        const auto finish = row.timeBase == 1 ? edit::addTime(begin, row.lengthNs.value_or(0))
+            : edit::nanosFromSeconds(tempo.ticksToSeconds(edit::addTime(row.posTicks.value_or(0),
+                                                                      row.lengthTicks.value_or(0))));
+        if (begin < end && finish > pending->startNs) {
+            error = "the pending clip needs an unoccupied Arrangement span";
+            return {};
+        }
+    }
+
+    auto projected = std::make_shared<ClipProject>(*base);
+    projected->pendingBase = std::move(base);
+    projected->pending = std::move(pending);
+    auto& clip = projected->rows.clips.emplace_back();
+    clip.id = projected->pending->clipId;
+    clip.trackId = projected->pending->trackId;
+    clip.kind = "audio";
+    clip.timeBase = 1;
+    clip.posNs = projected->pending->startNs;
+    clip.lengthNs = duration;
+    auto& audioRow = projected->rows.audioClips.emplace_back();
+    audioRow.clipId = clip.id;
+    audioRow.mediaId = projected->pending->mediaId;
+    audioRow.srcLenFrames = static_cast<std::int64_t>(source.frames);
+    auto& mediaRow = projected->rows.media.emplace_back();
+    mediaRow.id = audioRow.mediaId;
+    mediaRow.origName = media::pathUtf8(source.path.filename());
+    mediaRow.frames = audioRow.srcLenFrames;
+    mediaRow.sampleRate = source.sampleRate;
+    mediaRow.channels = source.channels;
+    error.clear();
+    return projected;
+}
+
+const PendingArrangementClip* pendingArrangement(const ClipProject& project) noexcept {
+    return project.pending.get();
+}
+
+std::shared_ptr<const ClipProject> withoutPendingArrangement(const ClipProject& project,
+    const PendingArrangementClip& pending) noexcept {
+    return project.pending.get() == &pending ? project.pendingBase : nullptr;
+}
+
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
     return project.noteExpressions;
 }
 
 bool sameStoredLaunchSources(const ClipProject& a, const ClipProject& b) {
+    if (a.pendingBase || b.pendingBase)
+        return sameStoredLaunchSources(a.pendingBase ? *a.pendingBase : a, b.pendingBase ? *b.pendingBase : b);
     return a.session && b.session && a.folder == b.folder && a.hints == b.hints &&
         a.rows.slotClips == b.rows.slotClips && a.rows.audioClips == b.rows.audioClips &&
         a.rows.media == b.rows.media &&
@@ -171,6 +247,8 @@ bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64
 }
 
 bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
+    if (a.pendingBase || b.pendingBase)
+        return sameLaunchSource(a.pendingBase ? *a.pendingBase : a, b.pendingBase ? *b.pendingBase : b);
     if (!a.launchFiles || !b.launchFiles || a.launchFiles != b.launchFiles) return false;
     if (&a == &b) return true;
     if (!a.session || !b.session || a.folder != b.folder || a.hints != b.hints ||
@@ -268,16 +346,19 @@ struct WavSource {
     // Destroy the stream before releasing the decode cache pin. Windows
     // cannot evict the file while the stream is open.
     File file;
-    audio::WavReader wav;
+    std::unique_ptr<audio::WavReader> wav;
     std::mutex mutex;
 
-    explicit WavSource(const fs::path& path, bool decode = false) : file(path, decode), wav(file.path) {}
+    explicit WavSource(const fs::path& path, bool decode = false)
+        : file(path, decode), wav(std::make_unique<audio::WavReader>(file.path)) {}
+    WavSource(const fs::path& path, std::unique_ptr<audio::WavReader> checked)
+        : file(path, false), wav(std::move(checked)) {}
     void read(std::uint64_t first, float* out, std::uint32_t count) {
         // Page workers can read different offsets from this file. Seek and
         // read share a cursor and must run together, off the audio thread.
         const std::lock_guard lock(mutex);
-        wav.seek(first);
-        if (wav.read(out, count) != count) throw std::runtime_error("short WAV source read");
+        wav->seek(first);
+        if (wav->read(out, count) != count) throw std::runtime_error("short WAV source read");
     }
 };
 struct SourceReaders {
@@ -726,7 +807,7 @@ struct Clip {
             try {
                 reader = prepared->open();
                 if(!reader)return false;
-                const auto& wav = reader->wav;
+                const auto& wav = *reader->wav;
                 if(wav.channels()!=channels || wav.sampleRate()!=preparedRate || wav.frames()!=sourceLength)
                     throw std::runtime_error("prepared clip source dimensions changed");
             } catch(...) {
@@ -1167,52 +1248,62 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             auto clip=std::make_unique<Clip>();
             clip->clipId=row.id; clip->mediaId=source->id; clip->storedBlake3=source->hashBlake3;
             clip->reverse=a->reverse;
-            clip->path = mediaPath(*source);
-            // Reuse the open stream for each source within this generation.
-            // Plain compressed clips consume progressive prefixes. For Warp,
-            // gather only dimensions here and let its worker decode/render.
-            auto& opened = readers[clip->path];
             std::optional<std::uint64_t> sourceFrames;
-            clip->reader = opened.native.lock();
-            if (!clip->reader && !opened.refusedNative) {
-                try {
-                    clip->reader = std::make_shared<WavSource>(clip->path);
-                    opened.native = clip->reader;
-                } catch (const std::exception&) { opened.refusedNative = true; }
-            }
-            if (!clip->reader) {
-                std::error_code inspectError;
-                if (!fs::exists(clip->path, inspectError) && !inspectError)
-                    throw MissingClipMedia("missing audio file");
-                if(!opened.compressedInfo) opened.compressedInfo=audio::inspectPcm(clip->path);
-                const auto& info=*opened.compressedInfo;
-                if(a->warpEnabled || pitch) {
-                    if(info.channels<1 || info.channels>64)
-                        throw std::runtime_error("source channel count outside supported bounds");
-                    clip->channels=static_cast<std::uint16_t>(info.channels);
-                    clip->sourceRate=info.sampleRate;
-                    sourceFrames=info.frames;
-                    if (!pitch && (nativeWarp || r3Mode) && info.frames && *info.frames) {
+            if (project->pending && source->id == project->pending->mediaId) {
+                if (a->warpEnabled || pitch) throw std::runtime_error("pending audio must use native playback");
+                const auto& pending = project->pending->waveform;
+                std::error_code failure;
+                auto checked = media::openPendingWaveform(pending, failure);
+                if (!checked) throw MissingClipMedia("pending source changed or cannot be reopened");
+                clip->path = pending.path;
+                clip->reader = std::make_shared<WavSource>(pending.path, std::move(checked));
+            } else {
+                clip->path = mediaPath(*source);
+                // Reuse the open stream for each source within this generation.
+                // Plain compressed clips consume progressive prefixes. For Warp,
+                // gather only dimensions here and let its worker decode/render.
+                auto& opened = readers[clip->path];
+                clip->reader = opened.native.lock();
+                if (!clip->reader && !opened.refusedNative) {
+                    try {
+                        clip->reader = std::make_shared<WavSource>(clip->path);
+                        opened.native = clip->reader;
+                    } catch (const std::exception&) { opened.refusedNative = true; }
+                }
+                if (!clip->reader) {
+                    std::error_code inspectError;
+                    if (!fs::exists(clip->path, inspectError) && !inspectError)
+                        throw MissingClipMedia("missing audio file");
+                    if(!opened.compressedInfo) opened.compressedInfo=audio::inspectPcm(clip->path);
+                    const auto& info=*opened.compressedInfo;
+                    if(a->warpEnabled || pitch) {
+                        if(info.channels<1 || info.channels>64)
+                            throw std::runtime_error("source channel count outside supported bounds");
+                        clip->channels=static_cast<std::uint16_t>(info.channels);
+                        clip->sourceRate=info.sampleRate;
+                        sourceFrames=info.frames;
+                        if (!pitch && (nativeWarp || r3Mode) && info.frames && *info.frames) {
+                            auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
+                            clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
+                        }
+                    } else if(info.frames && *info.frames) {
                         auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
                         clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
+                        clip->channels=static_cast<std::uint16_t>(clip->progressive->info().channels);
+                        clip->sourceRate=clip->progressive->info().sampleRate;
+                        sourceFrames=*clip->progressive->info().frames;
                     }
-                } else if(info.frames && *info.frames) {
-                    auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
-                    clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
-                    clip->channels=static_cast<std::uint16_t>(clip->progressive->info().channels);
-                    clip->sourceRate=clip->progressive->info().sampleRate;
-                    sourceFrames=*clip->progressive->info().frames;
                 }
-            }
-            if(!clip->reader && !clip->progressive && !a->warpEnabled && !pitch) {
-                clip->reader = opened.decoded.lock();
-                if (!clip->reader) {
-                    clip->reader = std::make_shared<WavSource>(clip->path, true);
-                    opened.decoded = clip->reader;
+                if(!clip->reader && !clip->progressive && !a->warpEnabled && !pitch) {
+                    clip->reader = opened.decoded.lock();
+                    if (!clip->reader) {
+                        clip->reader = std::make_shared<WavSource>(clip->path, true);
+                        opened.decoded = clip->reader;
+                    }
                 }
             }
             if(clip->reader) {
-                const auto& wav = clip->reader->wav;
+                const auto& wav = *clip->reader->wav;
                 clip->channels=wav.channels();clip->sourceRate=wav.sampleRate();sourceFrames=wav.frames();
             }
             clip->rate=static_cast<std::uint32_t>(rate);
@@ -1483,7 +1574,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         if (clip->prepared && (!clip->pitchComparisonPlan || clip->pitchComparisonPlan->warp))
             impl_->problems.push_back("clips#"+std::to_string(clip->clipId)+
                                       ": tempo changes need a new prepared Warp render");
-        impl_->externalSources.push_back({clip->clipId,clip->mediaId,fs::absolute(clip->path),std::move(clip->storedBlake3)});
+        if (!project->pending || clip->mediaId != project->pending->mediaId)
+            impl_->externalSources.push_back({clip->clipId,clip->mediaId,fs::absolute(clip->path),std::move(clip->storedBlake3)});
     }
     for(auto& t:impl_->tracks) {
         t->owner=impl_;
@@ -1746,8 +1838,8 @@ static LaunchAudioClip prepareStreamingLaunchClip(const ClipProject& project, co
     WavSource input(source,true);
     const auto count=static_cast<std::uint64_t>(audioRow.srcLenFrames);
     const auto start=static_cast<std::uint64_t>(audioRow.srcStartFrames);
-    const auto nativeChannels=input.wav.channels();
-    if (!nativeChannels || nativeChannels > 64 || start > input.wav.frames() || count > input.wav.frames()-start)
+    const auto nativeChannels=input.wav->channels();
+    if (!nativeChannels || nativeChannels > 64 || start > input.wav->frames() || count > input.wav->frames()-start)
         throw std::runtime_error("Session Warp window is outside its source");
     if (count > byteBudget / sizeof(float) / nativeChannels)
         throw std::length_error("Session Warp source exceeds its resident PCM budget");
@@ -1769,7 +1861,7 @@ static LaunchAudioClip prepareStreamingLaunchClip(const ClipProject& project, co
     plan.sourceStart=start;plan.sourceFrames=count;plan.outputRate=rate;
     plan.mode=mode;
     plan.transposeSemis=mode==audio::WarpMode::RePitch?0.0:audioRow.transposeSemis;
-    LaunchWarpMedia prepared{clock,std::move(plan),std::move(markers.markers),input.wav.sampleRate(),
+    LaunchWarpMedia prepared{clock,std::move(plan),std::move(markers.markers),input.wav->sampleRate(),
         nativeChannels,static_cast<int>(audioRow.channelMode),static_cast<float>(std::pow(10.0,clip.gainDb/20.0)),endTick};
     return LaunchAudioClip::fromWarp(clip.id,channels,static_cast<std::uint64_t>(referenceFrames),
                                      std::move(prepared),std::move(pcm));

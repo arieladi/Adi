@@ -1515,6 +1515,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             candidates[hash].push_back(std::move(row));return false;
         },false,control.stop);
         const auto folder=media::projectFolder(*this),audio=folder/"audio";
+        const auto physicalFolder=fs::canonical(folder);
         const auto originalFolder=fs::weakly_canonical(control.originalFolder.empty()?folder:control.originalFolder);
         std::map<std::string,bool> outsideFiles;
         const auto noteOutside=[&](const fs::path& path,bool unresolved) {
@@ -1532,6 +1533,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             std::string original;
         };
         std::vector<Source> sources;
+        std::map<std::string,std::string> locations;
         std::string unresolved;
         // Resolve before publishing any new basename that a later source
         // might otherwise pick up through resolveMedia's audio/ fallback.
@@ -1539,17 +1541,50 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             std::string error;
             fs::path source;
             std::string original;
+            std::set<fs::path> namedPaths;
+            std::set<std::tuple<std::string,std::string,std::string>> checkedPaths;
             for (const auto& row : rows) {
-                if (original.empty()) original = row.at("orig_name").get<std::string>();
-                source = media::resolveMedia(folder, row, error, control.stop);
+                const auto pathText = [&](const char* key) {
+                    const auto& value = row.at(key);
+                    return value.is_null() ? std::string{} : value.get<std::string>();
+                };
+                const auto name = row.at("orig_name").get<std::string>();
+                if (original.empty()) original = name;
+                if (!checkedPaths.emplace(pathText("rel_path"), pathText("abs_path_hint"), name).second) continue;
+                auto resolved = media::resolveMedia(folder, row, error, control.stop);
                 checkSaveCancellation(control.stop);
-                if (!source.empty()) break;
+                if (resolved.empty()) continue;
+                namedPaths.insert(resolved);
+
+                std::error_code pathError;
+                const auto physical = fs::canonical(resolved, pathError);
+                if (pathError) {
+                    error = "cannot locate " + media::pathUtf8(resolved);
+                    continue;
+                }
+                // A private package copy still uses its own folder for
+                // retention. The original song is only the report boundary.
+                const auto relative = physical.lexically_relative(physicalFolder);
+                if (localPath(relative)) {
+                    // An earlier snapshot or op can still point to a verified
+                    // song copy after the current path was moved outside it.
+                    if (physical != resolved.lexically_normal()) {
+                        const auto digest = media::blake3File(physical, control.stop);
+                        checkSaveCancellation(control.stop);
+                        if (!digest || digest.hex != hash) {
+                            error = "hash mismatch or unreadable media: " + media::pathUtf8(resolved);
+                            continue;
+                        }
+                    }
+                    source = std::move(resolved);
+                    locations.emplace(hash, media::pathUtf8(relative));
+                    break;
+                }
+                if (source.empty()) source = std::move(resolved);
             }
             // Report retained outside paths even if another location for the
             // same bytes supplies the package. Deduplicate captured paths
             // before examining their location. Only resolution hashes files.
-            std::set<fs::path> namedPaths;
-            if (!source.empty()) namedPaths.insert(source);
             for (const auto& row : rows) {
                 const auto& relative=row.at("rel_path");
                 if (relative.is_string()) {
@@ -1563,6 +1598,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
                 }
             }
             for (const auto& path : namedPaths) noteOutside(path,source.empty());
+            if (locations.contains(hash)) continue;
             if (source.empty()) {
                 if (unresolved.empty()) unresolved=error;
                 continue;
@@ -1581,7 +1617,6 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
         if (control.preflight) control.preflight(warning);
         checkSaveCancellation(control.stop);
         if (!unresolved.empty()) throw std::runtime_error(unresolved);
-        std::map<std::string,std::string> locations;
         if(!sources.empty()) {
             if(fs::is_symlink(fs::symlink_status(audio)))throw std::runtime_error("audio/ must not be a symlink");
             fs::create_directories(audio);
