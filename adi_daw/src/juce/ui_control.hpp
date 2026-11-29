@@ -22,10 +22,11 @@ class UiControl {
     };
     using Windows = std::function<std::vector<Window>()>;
     using Frame = std::function<void()>;
+    using Hold = std::function<void(int milliseconds)>;
     using Reply = std::function<void(nlohmann::json, juce::Image)>;
     using Wanted = std::function<bool()>;
 
-    explicit UiControl(Windows, Frame = {});
+    explicit UiControl(Windows, Frame = {}, Hold = {});
     ~UiControl();
     UiControl(const UiControl &) = delete;
     UiControl &operator=(const UiControl &) = delete;

@@ -216,9 +216,27 @@ Json windowState(AdiRootComponent *root) {
         return Json::object();
     Json data{{"playing", root->playing()}, {"undo", root->undoTitle(false)}, {"redo", root->undoTitle(true)},
               {"tick", root->timelineTick()}, {"clipView", root->state().clipView},
-              {"mixerView", root->state().mixerView}, {"tracks", Json::array()}};
+              {"mixerView", root->state().mixerView}, {"automationMode", root->automationMode()},
+              {"status", root->error()}, {"tracks", Json::array()}};
     if (auto snapshot = root->current()) {
         data["generation"] = snapshot->seq;
+        data["bpm"] = snapshot->tempo ? snapshot->tempo->bpmAt(0) : 0.;
+        if (!snapshot->meters.empty())
+            data["meter"] = {snapshot->meters.front().numerator, snapshot->meters.front().denominator};
+        data["loop"] = snapshot->transport.loopEnabled;
+        data["automationOverridden"] = snapshot->automationOverridden;
+        data["automation"] = Json::array();
+        for (const auto &lane : snapshot->automationLanes) {
+            std::size_t points = 0;
+            for (const auto &envelope : lane->envelopes)
+                points += envelope->points.size();
+            data["automation"].push_back({{"owner", lane->ownerId}, {"parameter", lane->paramRef},
+                                           {"points", points}, {"overridden", lane->overridden}});
+        }
+        data["sends"] = Json::array();
+        for (const auto &send : snapshot->sends)
+            data["sends"].push_back({{"from", send->sourceId}, {"to", send->destinationId},
+                                      {"volumeDb", send->gainDb}, {"enabled", send->enabled}});
         for (const auto &track : snapshot->tracks) {
             Json row{{"id", track->id}, {"kind", track->kind}, {"parent", track->parent},
                      {"name", shownName(root->arrangement.geometry, root->reader(), track->id)},
@@ -251,7 +269,9 @@ Point pointFrom(const UiControl::Window &window, const Json &point) {
                                           point.value("y", box.getHeight() / 2)});
         return boundedPoint(box.getPosition() + offset);
     }
-    return boundedPoint({point.at("x").get<int>(), point.at("y").get<int>()});
+    const auto at = boundedPoint({point.at("x").get<int>(), point.at("y").get<int>()});
+    const auto offset = boundedPoint({point.value("offsetX", 0), point.value("offsetY", 0)});
+    return boundedPoint(at + offset);
 }
 
 int modifiers(const Json &params) {
@@ -316,13 +336,38 @@ Json arrangement(const UiControl::Window &window, const std::string &method, con
         const auto pixel = geometry.x(tick);
         if (pixel < 0 || pixel >= view.canvas.getWidth())
             throw std::runtime_error("Tick is outside the visible arrangement");
+        const auto area = params.value("area", std::string("clips"));
         const auto offset = params.value("yOffset", geometry.heightFor(track) / 2);
         if (offset < 0 || offset >= geometry.heightFor(track))
             throw std::runtime_error("Track offset is outside the clip row");
-        const Point local{static_cast<int>(std::lround(pixel)), geometry.rowTop(reader, track) + offset};
+        Point local{static_cast<int>(std::lround(pixel)), geometry.rowTop(reader, track) + offset};
         if (!view.canvas.getLocalBounds().contains(local) || geometry.trackAt(reader, local.y) != reader.findTrack(track))
             throw std::runtime_error("Track is outside the visible arrangement");
-        const auto point = window.component->getLocalPoint(&view.canvas, local);
+        const juce::Component *component = &view.canvas;
+        if (area == "header") {
+            component = &view.headers;
+            local.x = view.headers.getWidth() / 2;
+        } else if (area == "automation") {
+            bool found = false;
+            for (const auto &body : view.canvas.laneBodies()) {
+                if (body.track->id != track)
+                    continue;
+                for (int y = static_cast<int>(std::ceil(body.top)); y < static_cast<int>(body.bottom); ++y)
+                    if (auto line = view.canvas.automationLineAt({static_cast<float>(local.x), static_cast<float>(y)});
+                        line && line->track->id == track) {
+                        local.y = y;
+                        found = true;
+                        break;
+                    }
+                if (found)
+                    break;
+            }
+            if (!found)
+                throw std::runtime_error("No visible automation line at the point");
+        } else if (area != "clips") {
+            throw std::runtime_error("Unknown arrangement area");
+        }
+        const auto point = window.component->getLocalPoint(component, local);
         return {{"x", point.x}, {"y", point.y}};
     }
     const auto local = view.canvas.getLocalPoint(window.component, pointFrom(window, params));
@@ -335,6 +380,91 @@ Json arrangement(const UiControl::Window &window, const std::string &method, con
             {"clip", clip ? Json(clip->id) : Json(nullptr)}};
 }
 
+Json centre(Box box) {
+    auto data = rect(box);
+    data["x"] = box.getCentreX();
+    data["y"] = box.getCentreY();
+    return data;
+}
+
+Json locate(const UiControl::Window &window, const std::string &method, const Json &params) {
+    if (!window.root)
+        throw std::runtime_error("Location requires the main workspace");
+    auto &root = *window.root;
+    if (method == "ui.browser.locate") {
+        auto &browser = root.browser;
+        if (!browser.isShowing())
+            throw std::runtime_error("Browser is hidden");
+        const auto title = params.at("name").get<std::string>();
+        const auto &sidebar = browser.sidebar();
+        if (params.value("sidebar", false)) {
+            for (std::size_t index = 0; index < sidebar.size(); ++index)
+                if (sidebar[index].name == juce::String(title)) {
+                    const auto box = browser.sidebarRowBounds(static_cast<int>(index)).getIntersection(browser.sidebarArea());
+                    if (!box.isEmpty())
+                        return centre(window.component->getLocalArea(&browser, box));
+                    break;
+                }
+        } else {
+            const auto &rows = browser.rows();
+            for (std::size_t index = 0; index < rows.size(); ++index)
+                if (rows[index].device && rows[index].device->name == title) {
+                    const auto box = browser.list.getRowPosition(static_cast<int>(index), true)
+                                                  .getIntersection(browser.list.getLocalBounds());
+                    if (!box.isEmpty())
+                        return centre(window.component->getLocalArea(&browser.list, box));
+                    break;
+                }
+        }
+        throw std::runtime_error("Browser row outside view: " + title);
+    }
+    if (method == "ui.mixer.locate") {
+        const auto track = params.at("track").get<std::int64_t>();
+        const auto control = params.at("control").get<std::string>();
+        auto &mixer = params.value("vertical", false) ? root.mixerView : root.mixer;
+        for (auto *child : mixer.getChildren()) {
+            auto *strip = dynamic_cast<MixerStrip *>(child);
+            if (!strip || !strip->isShowing() || strip->track() != track)
+                continue;
+            const juce::Component *target = nullptr;
+            if (control == "arm") target = &strip->arm;
+            else if (control == "volume") target = &strip->volume;
+            else if (control == "send" && !strip->sendKnobs().empty()) target = strip->sendKnobs().front().get();
+            else if (control == "title" && mixer.vertical())
+                return centre(window.component->getLocalArea(strip, strip->getLocalBounds().withHeight(MixerStrip::kTitleHeight)));
+            if (target && target->isShowing())
+                return centre(bounds(window, *target));
+        }
+        throw std::runtime_error("Mixer control is outside the visible area");
+    }
+    auto &editor = root.clipView.notes;
+    if (!editor.isShowing())
+        throw std::runtime_error("Note editor is hidden");
+    const auto tick = params.at("tick").get<std::int64_t>();
+    const auto lane = params.contains("velocity") ? editor.velocityArea() : editor.notesArea();
+    const auto pixel = editor.time.x(tick);
+    if (pixel < 0 || pixel >= lane.getWidth())
+        throw std::runtime_error("Tick is outside the note editor");
+    int y = 0;
+    if (params.contains("velocity")) {
+        const auto velocity = params.at("velocity").get<int>();
+        if (velocity < 1 || velocity > 127)
+            throw std::runtime_error("Invalid velocity");
+        y = static_cast<int>(std::lround(velocityY(velocity, lane.getY() + 6, lane.getHeight() - 11)));
+    } else {
+        const auto key = params.at("key").get<int>();
+        const auto keyTop = editor.keys.y(key);
+        if (!keyTop)
+            throw std::runtime_error("Key is outside the note editor");
+        y = lane.getY() + *keyTop + editor.keys.keyHeight / 2;
+    }
+    const Point local{lane.getX() + static_cast<int>(std::lround(pixel)), y};
+    if (!lane.contains(local))
+        throw std::runtime_error("Location is outside the note editor");
+    const auto point = window.component->getLocalPoint(&editor, local);
+    return {{"x", point.x}, {"y", point.y}};
+}
+
 struct Result {
     Json data = Json::object();
     juce::Image image;
@@ -344,6 +474,7 @@ struct Result {
 struct UiControl::State {
     Windows windows;
     Frame frame;
+    Hold hold;
     bool pending = false;
     std::uint64_t frameNumber = 0;
     juce::int64 mouseTime = juce::Time::currentTimeMillis();
@@ -459,8 +590,8 @@ struct UiControl::State {
                 throw std::runtime_error("No drop target accepted the input");
         } else if (method == "ui.key") {
             const auto code = keyCode(params);
-            const auto hold = params.value("holdMs", 0);
-            if (hold < 0 || hold > 5000)
+            const auto holdMs = params.value("holdMs", 0);
+            if (holdMs < 0 || holdMs > 5000)
                 throw std::runtime_error("Key hold cap exceeded");
             auto *root = window.root;
             const auto saved = root ? root->input : InputClock{};
@@ -477,8 +608,10 @@ struct UiControl::State {
             const auto textCharacter = code >= 32 && code < 127 ? static_cast<juce::juce_wchar>(code) : 0;
             const auto usedPress = safeWindow && safeWindow->getPeer() == peer &&
                                    peer->handleKeyPress(juce::KeyPress(code, Mods(flags), textCharacter));
+            if (hold && holdMs > 0)
+                hold(holdMs);
             down = false;
-            releaseTime += hold;
+            releaseTime += holdMs;
             const auto usedUp = safeWindow && safeWindow->getPeer() == peer && peer->handleKeyUpOrDown(false);
             if (safeRoot)
                 safeRoot->input = saved;
@@ -513,7 +646,8 @@ struct UiControl::State {
     void apply(const std::string &method, const Json &params, Json &data) {
         if (method == "ui.windows" || method == "ui.elements" || method == "ui.inspect" ||
             method == "ui.lint" || method == "ui.screenshot" || method == "ui.frames" ||
-            method == "ui.arrangement.hit" || method == "ui.arrangement.locate")
+            method == "ui.arrangement.hit" || method == "ui.arrangement.locate" ||
+            method == "ui.browser.locate" || method == "ui.mixer.locate" || method == "ui.notes.locate")
             return;
 
         const auto window = select(windows(), params);
@@ -560,7 +694,8 @@ struct UiControl::State {
                 result.data["windows"].push_back({{"id", window.id}, {"title", titleOf(*window.component)},
                     {"bounds", rect(window.component->getBounds())}, {"visible", window.component->isShowing()}});
         } else if (method == "ui.elements" || method == "ui.inspect" || method == "ui.lint" ||
-                   method == "ui.screenshot" || method == "ui.arrangement.hit" || method == "ui.arrangement.locate") {
+                   method == "ui.screenshot" || method == "ui.arrangement.hit" || method == "ui.arrangement.locate" ||
+                   method == "ui.browser.locate" || method == "ui.mixer.locate" || method == "ui.notes.locate") {
             const auto window = select(windows(), params);
             if (method == "ui.inspect") {
                 if (params.contains("target") || params.contains("title")) {
@@ -591,17 +726,20 @@ struct UiControl::State {
                     if (auto *peer = element.component->getPeer();
                         peer && peer != window.component->getPeer() && peer->getNativeHandle())
                         result.data["uncaptured"].push_back(element.id);
-            } else {
+            } else if (method.starts_with("ui.arrangement.")) {
                 result.data = arrangement(window, method, params);
+            } else {
+                result.data = locate(window, method, params);
             }
         }
         result.data["frame"] = frameNumber;
     }
 };
 
-UiControl::UiControl(Windows windows, Frame frame) : state_(std::make_shared<State>()) {
+UiControl::UiControl(Windows windows, Frame frame, Hold hold) : state_(std::make_shared<State>()) {
     state_->windows = std::move(windows);
     state_->frame = std::move(frame);
+    state_->hold = std::move(hold);
 }
 
 UiControl::~UiControl() = default;

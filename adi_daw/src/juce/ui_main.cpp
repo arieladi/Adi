@@ -4,6 +4,7 @@
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/sample_preview.hpp"
 #include "adi/history.hpp"
+#include "adi/digest.hpp"
 #include "adi/interchange/midi_clip_file.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/audio/decode.hpp"
@@ -45,12 +46,15 @@
 #include "ui_project_media.hpp"
 #include "ui_settings.hpp"
 #include "ui_shell.hpp"
+#include "ui_headless_peer.hpp"
+#include "ui_script.hpp"
 #include "adi/edit_plan.hpp"
 #include "window_release.hpp"
 #include "mix_function_host.hpp"
 #include "adi_app_resources.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <optional>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
@@ -401,6 +405,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 smokeSettings_ = true; // the smoke renders the Settings window's Audio page
             else if (a == "--control-test")
                 controlTest_ = true; // WTS-01: a test drives this instance (its API is WTS-05's)
+            else if (a == "--ui-script" && i + 1 < args.size())
+                scriptFile_ = juce::File(args[++i]);
+            else if (a == "--script-output" && i + 1 < args.size())
+                scriptOutput_ = juce::File(args[++i]);
             else if (a == "--quit-export-probe" && i + 1 < args.size())
                 quitExportProbe_ = std::make_shared<QuitExportProbe>(juce::File(args[++i].unquoted()));
             else if (a == "--export-drop-probe" && i + 1 < args.size())
@@ -418,7 +426,8 @@ class AdiApplication final : public juce::JUCEApplication,
             quit();
             return;
         }
-        if (headlessProbe() && (!controlTest_ || !noAudio_ || project == juce::File{} || smokeOutput_ != juce::File{})) {
+        if (headlessProbe() && (!controlTest_ || !noAudio_ || smokeOutput_ != juce::File{} ||
+                               (!scriptMode() && project == juce::File{}))) {
             std::fprintf(stderr, "ADI: a headless probe needs --control-test, --no-audio and a project file\n");
             setApplicationReturnValue(2);
             quit();
@@ -437,6 +446,22 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             if (smokeOutput_ != juce::File{})
                 std::fprintf(stderr, "ADI: a smoke run without ADI_HOME keeps its settings beside its project\n");
+        }
+        if (scriptMode()) {
+            try {
+                if (!scriptFile_.existsAsFile() || !scriptOutput_.isDirectory() ||
+                    juce::File(home) != scriptOutput_.getChildFile("home") || quitExportProbe_ ||
+                    exportDropProbe_ != juce::File{})
+                    throw std::runtime_error("A script needs its own ADI_HOME under the output directory");
+                if (project != juce::File{})
+                    project = scriptProjectCopy(project);
+                makeScriptSample();
+            } catch (const std::exception &failure) {
+                std::fprintf(stderr, "UI script setup: %s\n", failure.what());
+                setApplicationReturnValue(2);
+                quit();
+                return;
+            }
         }
         if (smokeOutput_ != juce::File{})
             settings_ = std::make_unique<settings::AppSettings>(
@@ -824,7 +849,11 @@ class AdiApplication final : public juce::JUCEApplication,
             if (exportPage_ && exportPage_->onCancel)
                 exportPage_->onCancel();
         };
+        if (scriptMode())
+            attachScriptPeer(scriptExportPeer_, *exportWindow_);
         exportWindow_->setVisible(true);
+        if (scriptMode())
+            exportPage_->grabKeyboardFocus();
     }
     void closeExport() {
         exportReplacementPrompt_.reset();
@@ -845,6 +874,12 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto destination = juce::File(juce::String::fromUTF8(media::pathUtf8(folder).c_str()));
         const bool batch = c.tracks != ExportTracks::One;
         const auto* suffix = render::pcmSuffix(exportContainer(c));
+        if (scriptMode()) {
+            if (const auto file = takeScriptChoice("export"); file != juce::File{})
+                acceptExportDestination(c, withExtension(file, suffix + 1), batch,
+                                        {installGeneration_, document_->store().path(), exportPage_});
+            return;
+        }
         chooser_ = std::make_unique<juce::FileChooser>(batch ? "Name the Exported Tracks" : "Export Audio",
                                                        destination.getChildFile(project.getFileNameWithoutExtension() + suffix),
                                                        juce::String("*") + suffix);
@@ -1772,6 +1807,9 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void shutdown() override {
         stopTimer();
+        script_.reset();
+        scriptControl_.reset();
+        scriptMixer_.reset();
         appControl_.reset();
         clearProjectOpen();
         stopProjectSave();
@@ -2042,6 +2080,7 @@ class AdiApplication final : public juce::JUCEApplication,
             standingAt = standing(*window_, fullScreen);
         }
         // The timer and posted callbacks read root_; the window's teardown can run them (walk-A A27).
+        scriptMixer_.reset();
         releaseWindow(window_, root_);
         if (!afterHistoryReload)
             closeProject(takeSettled);
@@ -2470,15 +2509,16 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->startRecording = [this](std::int64_t insertTick, bool playing, bool overdub) {
             auto *audioDevice = manager_.getCurrentAudioDevice();
-            if (audioDevice == nullptr) {
+            if (audioDevice == nullptr && !scriptMode()) {
                 root_->say("Recording needs an audio device. Choose one in the Settings' Audio page.");
                 return false;
             }
-            applyInputChannels();
-            const int inputs = audioDevice->getActiveInputChannels().countNumberOfSetBits();
-            const auto correction = engine::recordingLatencyCorrection(
+            if (audioDevice)
+                applyInputChannels();
+            const int inputs = audioDevice ? audioDevice->getActiveInputChannels().countNumberOfSetBits() : 2;
+            const auto correction = audioDevice ? engine::recordingLatencyCorrection(
                 device::reportedRoundTripLatency(*audioDevice), audioDevice->getCurrentSampleRate(),
-                settings_->get("audio.driverErrorCompensationMs").get<double>());
+                settings_->get("audio.driverErrorCompensationMs").get<double>()) : 0;
             const auto recordFolder = settings_->get("files.recordFolder").get<std::string>();
             const auto format = recordingWavFormat(settings_->get("record.bitDepth").get<int>());
             if (!document_->startRecording(insertTick, inputs, playing, correction, recordFolder, format, overdub)) {
@@ -2739,7 +2779,7 @@ class AdiApplication final : public juce::JUCEApplication,
         // Where it was when the application last stood (window.places, WIN-02), at first run centred; full
         // screen again once it shows, so JUCE keeps the rectangle it goes back to.
         if (headlessProbe())
-            window_->setSize(1200, 720);
+            window_->setSize(scriptMode() ? 1440 : 1200, scriptMode() ? 1000 : 720);
         else if (standingAt)
             window_->setBounds(fromPlace(*standingAt));
         else
@@ -2798,7 +2838,11 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto icon = juce::ImageCache::getFromMemory(AdiAppResources::program_png,
                                                          AdiAppResources::program_pngSize);
         window_->setIcon(icon);
+        if (scriptMode())
+            attachScriptPeer(scriptMainPeer_, *window_);
         window_->setVisible(true);
+        if (scriptMode())
+            root_->grabKeyboardFocus();
 #if JUCE_LINUX
         if (auto *peer = window_->getPeer())
             peer->setIcon(icon);
@@ -2807,6 +2851,8 @@ class AdiApplication final : public juce::JUCEApplication,
             window_->setFullScreen(true);
         // A Mix View kept open in its own window opens there again.
         syncMixView(*floating_, *root_, true);
+        if (scriptMode())
+            attachScriptAudio();
         if (!noAudio_ && !audioEngineOff_) // SC-385: an engine switched off stays off for the next project
             attachAudio();
         auto openNotice = document_->warning();
@@ -2929,6 +2975,23 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     // Take Snapshot: the name prompt is pre-filled with the project's name and
     // the time (ADR-0203 d13); the snapshot is history metadata, not an edit.
+    void takeNamedSnapshot(const std::string &name, std::int64_t micros, int offset) {
+        if (!document_)
+            return;
+        const auto taken = document_->takeSnapshot(name, micros, offset);
+        if (taken.ok) {
+            const auto snapshots = History(document_->store()).listSnapshots();
+            if (std::count_if(snapshots.begin(), snapshots.end(),
+                              [](const auto &point) { return !point.automatic; }) >= 2)
+                requestProjectBackup();
+            // History metadata does not advance the project generation.
+            if (root_ && root_->undoHistory.isShowing())
+                root_->undoHistory.refresh();
+        }
+        if (root_)
+            root_->say(taken.ok ? withWarning("Snapshot taken: " + taken.name, document_->pluginStateWarning())
+                                : taken.error);
+    }
     void promptSnapshot() {
         if (snapshotPrompt_ != nullptr) {
             snapshotPrompt_->toFront(true);
@@ -2937,8 +3000,14 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto now = juce::Time::getCurrentTime();
         const auto micros = now.toMilliseconds() * 1000;
         const int offset = now.getUTCOffsetSeconds() / 60;
+        if (scriptMode()) {
+            if (auto name = std::exchange(scriptSnapshotName_, {}); !name.empty())
+                takeNamedSnapshot(name, micros, offset);
+            return;
+        }
         auto *prompt = new juce::AlertWindow("Take Snapshot", "Name this point in the history.",
                                              juce::MessageBoxIconType::NoIcon);
+
         prompt->addTextEditor("name", juce::String(document_->snapshotName(micros, offset)));
         prompt->addButton("Take Snapshot", 1, juce::KeyPress(juce::KeyPress::returnKey));
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
@@ -2946,22 +3015,8 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->enterModalState(
             true, juce::ModalCallbackFunction::create([this, prompt, micros, offset](int chosen) {
                 const auto name = prompt->getTextEditorContents("name").toStdString();
-                if (chosen == 1 && document_) {
-                    const auto taken = document_->takeSnapshot(name, micros, offset);
-                    if (taken.ok) {
-                        const auto snapshots = History(document_->store()).listSnapshots();
-                        if (std::count_if(snapshots.begin(), snapshots.end(), [](const auto &point) { return !point.automatic; }) >= 2)
-                            requestProjectBackup();
-                        // A snapshot is history metadata, not an edit: the project's generation does not
-                        // move, so the frame that refreshes an open Undo History never runs for it.
-                        if (root_ && root_->undoHistory.isShowing())
-                            root_->undoHistory.refresh();
-                    }
-                    if (root_)
-                        root_->say(taken.ok
-                            ? withWarning("Snapshot taken: " + taken.name, document_->pluginStateWarning())
-                            : taken.error);
-                }
+                if (chosen == 1)
+                    takeNamedSnapshot(name, micros, offset);
             }),
             true);
     }
@@ -3726,6 +3781,11 @@ class AdiApplication final : public juce::JUCEApplication,
                 suggested = containingFolder.getSiblingFile(current.getFileName());
             const auto generation = installGeneration_;
             // The app confirms the resolved destination after the file chooser closes.
+            if (scriptMode()) {
+                if (const auto file = takeScriptChoice("save"); file != juce::File{})
+                    requestSaveAs(withAdiExtension(file));
+                return true;
+            }
             chooser_ = std::make_unique<juce::FileChooser>(firstSave ? "Save ADI project" : "Save ADI project as",
                                                            suggested, "*.adi", false);
             chooser_->launchAsync(juce::FileBrowserComponent::saveMode |
@@ -3894,7 +3954,15 @@ class AdiApplication final : public juce::JUCEApplication,
         if (chooser_ || projectOpen_ || projectSave_ || installingDocument_)
             return false;
         if (id == AppCommands::NewProject) {
-            openProject({}, true);
+            if (scriptMode())
+                juce::MessageManager::callAsync([this] { openProject({}, true); });
+            else
+                openProject({}, true);
+            return true;
+        }
+        if (scriptMode()) {
+            if (const auto file = takeScriptChoice("open"); file != juce::File{})
+                openProject(file, false);
             return true;
         }
         chooser_ = std::make_unique<juce::FileChooser>("Open ADI project", projectsFolder(*settings_), "*.adi");
@@ -4012,6 +4080,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                                document_->landingTake());
     }
     void syncControlHost() {
+        if (scriptMode())
+            return;
         if (testLaunch()) return;
         const auto enabled = settings_->get("control.enabled");
         const auto port = settings_->get("control.port");
@@ -4218,6 +4288,8 @@ class AdiApplication final : public juce::JUCEApplication,
         pollCollectAndExport();
         if (quitExportProbe_)
             advanceQuitExportProbe();
+        if (scriptMode() && !script_)
+            startScript();
         if (exportDropProbe_ != juce::File{}) {
             runExportDropProbe();
             return;
@@ -4249,10 +4321,218 @@ class AdiApplication final : public juce::JUCEApplication,
             quit();
         }
     }
+    juce::File scriptProjectCopy(const juce::File &source) {
+        StoreError error;
+        auto input = Store::open(pathFromUtf8(source.getFullPathName().toStdString()), error, true);
+        if (!input || error != StoreError::Ok)
+            throw std::runtime_error("Cannot read the source project");
+        auto folder = scriptOutput_.getChildFile("project");
+        if (folder.createDirectory().failed())
+            throw std::runtime_error("Cannot create the project copy directory");
+        auto copy = folder.getChildFile(source.getFileName());
+        const auto result = input->saveCopy(pathFromUtf8(copy.getFullPathName().toStdString()),
+                                            StoreFileCollision::Fail, StoreCopyPolicy::preserve);
+        if (!result.ok)
+            throw std::runtime_error(result.error);
+        return copy;
+    }
+
+    static void attachScriptPeer(std::unique_ptr<UiHeadlessRoot> &surface, juce::Component &child) {
+        surface.reset();
+        surface = std::make_unique<UiHeadlessRoot>();
+        surface->setSize(child.getWidth(), child.getHeight());
+        surface->setVisible(true);
+        surface->addToDesktop(0);
+        surface->addChildComponent(child);
+        child.setTopLeftPosition(0, 0);
+    }
+
+    void makeScriptSample() {
+        const auto file = scriptOutput_.getChildFile("fixture.wav");
+        if (file.exists() || file.isSymbolicLink())
+            throw std::runtime_error("The script fixture already exists");
+        auto path = pathFromUtf8(file.getFullPathName().toStdString());
+        audio::WavWriter writer(path, 48000, 1, audio::WavFormat::Pcm16);
+        std::vector<float> wave(48000);
+        for (std::size_t sample = 0; sample < wave.size(); ++sample)
+            wave[sample] = .3f * static_cast<float>(std::sin(2. * juce::MathConstants<double>::pi *
+                                                            static_cast<double>(sample % 120) / 120.));
+        writer.write(wave.data(), static_cast<std::uint32_t>(wave.size()));
+        writer.close();
+    }
+
+    void attachScriptAudio() {
+        scriptSamples_ = 0;
+        scriptPeak_ = 0.f;
+        scriptMixer_ = std::make_unique<LiveMidiProcessor>(document_.get(), midiFeed_, samplePreview_, 0.f, nullptr);
+        document_->setExternalAudioInputs({{"ext:stereo:1", "Script Input", {0, 1}}});
+        scriptMixer_->prepare(48000, 256);
+        root_->mixer.resolveMeters();
+        root_->mixerView.resolveMeters();
+    }
+
+    void scriptAudio(int blocks) {
+        if (!scriptMixer_ || !document_)
+            return;
+        constexpr std::int32_t blockSize = 256;
+        std::array<float, blockSize> inlet{}, outLeft{}, outRight{};
+        const std::array<const float *, 2> ins{inlet.data(), inlet.data()};
+        const std::array<float *, 2> outs{outLeft.data(), outRight.data()};
+        for (int block = 0; block < blocks; ++block) {
+            if (scriptInput_)
+                for (std::size_t sample = 0; sample < inlet.size(); ++sample) {
+                    const auto phase = static_cast<double>((scriptSamples_ + static_cast<std::int64_t>(sample)) % 120);
+                    inlet[sample] = .25f * static_cast<float>(std::sin(2. * juce::MathConstants<double>::pi * phase / 120.));
+                }
+            if (auto *playback = document_->session().clips())
+                (void)playback->prime();
+            engine::AudioIo io;
+            io.in = ins.data();
+            io.numIn = 2;
+            io.out = outs.data();
+            io.numOut = 2;
+            io.frames = blockSize;
+            io.streamTimeSamples = scriptSamples_;
+            scriptMixer_->process(io);
+            scriptSamples_ += blockSize;
+            for (std::size_t sample = 0; sample < outLeft.size(); ++sample)
+                scriptPeak_ = std::max({scriptPeak_, std::abs(outLeft[sample]), std::abs(outRight[sample])});
+        }
+    }
+
+    juce::File takeScriptChoice(const std::string &kind) {
+        const auto choice = scriptChoices_.extract(kind);
+        if (choice.empty()) {
+            if (root_)
+                root_->say("No scripted file was chosen for " + kind + ".");
+            return {};
+        }
+        return choice.mapped();
+    }
+
+    nlohmann::json scriptRequest(const std::string &method, const nlohmann::json &params) {
+        using Json = nlohmann::json;
+        if (method == "app.choose") {
+            const auto kind = params.at("kind").get<std::string>();
+            if (kind == "snapshot") {
+                scriptSnapshotName_ = params.at("name").get<std::string>();
+            } else {
+                if (kind != "open" && kind != "save" && kind != "export")
+                    throw std::runtime_error("Unknown scripted chooser");
+                auto file = scriptOutput_.getChildFile(juce::String(params.at("file").get<std::string>()));
+                const auto output = std::filesystem::canonical(pathFromUtf8(scriptOutput_.getFullPathName().toStdString()));
+                const auto path = std::filesystem::weakly_canonical(pathFromUtf8(file.getFullPathName().toStdString()));
+                const auto relative = path.lexically_relative(output);
+                if (relative.empty() || relative.has_root_path() || *relative.begin() == ".." ||
+                    relative == "." || file.isSymbolicLink() ||
+                    (kind == "open" ? !file.existsAsFile() : file.exists()))
+                    throw std::runtime_error("Scripted choices need an appropriate file under the output directory");
+                scriptChoices_.insert_or_assign(kind, file);
+            }
+            return {{"choice", kind}};
+        }
+        if (method == "app.input") {
+            scriptInput_ = params.at("enabled").get<bool>();
+            return {{"input", scriptInput_}};
+        }
+        if (method == "app.peak")
+            return {{"peak", std::exchange(scriptPeak_, 0.f)}};
+        if (method == "app.wav") {
+            const auto file = scriptOutput_.getChildFile(juce::String(params.at("file").get<std::string>()));
+            if (!file.isAChildOf(scriptOutput_) || file.isSymbolicLink() || !file.existsAsFile())
+                return {{"exists", false}};
+            audio::WavReader wav(pathFromUtf8(file.getFullPathName().toStdString()));
+            std::vector<float> samples(static_cast<std::size_t>(wav.channels()) * 1024);
+            float peak = 0.f;
+            std::uint32_t read = 0;
+            while ((read = wav.read(samples.data(), 1024)) != 0)
+                for (std::size_t sample = 0; sample < static_cast<std::size_t>(read) * wav.channels(); ++sample)
+                    peak = std::max(peak, std::abs(samples[sample]));
+            return {{"exists", true}, {"channels", wav.channels()}, {"frames", wav.frames()},
+                    {"sampleRate", wav.sampleRate()}, {"peak", peak}};
+        }
+        if (method != "app.inspect")
+            throw std::runtime_error("Unknown script host request: " + method);
+        Json data{{"open", !!document_}, {"busy", !!projectOpen_ || !!projectSave_ || !!audioExport_},
+                  {"window", installGeneration_}, {"status", root_ ? root_->error() : std::string{}}};
+        if (document_) {
+            data["project"] = media::pathUtf8(document_->store().path());
+            data["digest"] = digestProject(document_->store()).fingerprint;
+            const auto head = OpJournal(document_->store()).headSeq();
+            data["head"] = head ? Json(*head) : Json(nullptr);
+            data["recording"] = document_->recording();
+            data["landing"] = document_->landingTake();
+            data["devices"] = Json::array();
+            for (const auto &device : document_->session().model().devices)
+                data["devices"].push_back(device.name);
+            data["snapshots"] = Json::array();
+            for (const auto &snapshot : History(document_->store()).listSnapshots())
+                if (!snapshot.automatic)
+                    data["snapshots"].push_back(snapshot.name);
+            data["notes"] = Json::array();
+            for (const auto &note : document_->session().model().notes)
+                data["notes"].push_back({{"clip", note.clipId}, {"key", note.key},
+                                         {"start", note.startTicks}, {"duration", note.durTicks},
+                                         {"velocity", note.velOn}});
+        }
+        if (exportPage_ && exportPage_->isShowing())
+            data["export"] = {{"track", exportPage_->choices().track}};
+        return data;
+    }
+
+    void startScript() {
+        try {
+            scriptControl_ = std::make_unique<UiControl>([this] {
+                std::vector<UiControl::Window> windows;
+                if (window_)
+                    windows.push_back({"main", window_.get(), root_});
+                if (exportWindow_ && exportWindow_->isShowing())
+                    windows.push_back({"export", exportWindow_.get(), nullptr});
+                return windows;
+            }, [this] {
+                scriptAudio(4);
+                timerCallback();
+                if (root_)
+                    root_->frame();
+            }, [this](int milliseconds) {
+                scriptAudio((milliseconds * 48 + 255) / 256);
+            });
+            script_ = std::make_shared<UiScript>(*scriptControl_, scriptFile_, scriptOutput_,
+                [this](const std::string &method, const nlohmann::json &params) { return scriptRequest(method, params); },
+                [this](int result) {
+                    setApplicationReturnValue(result);
+                    stopTimer();
+                    quit();
+                });
+            const auto weak = std::weak_ptr<UiScript>(script_);
+            if (!juce::MessageManager::callAsync([weak] {
+                    if (auto script = weak.lock())
+                        script->next();
+                }))
+                throw std::runtime_error("Cannot start the script on the message thread");
+        } catch (const std::exception &problem) {
+            std::fprintf(stderr, "UI script: %s\n", problem.what());
+            setApplicationReturnValue(1);
+            stopTimer();
+            quit();
+        }
+    }
+
     bool noAudio_ = false, smokeSettings_ = false;
     juce::File smokeOutput_, exportDropProbe_;
     std::shared_ptr<QuitExportProbe> quitExportProbe_;
-    bool headlessProbe() const { return quitExportProbe_ || exportDropProbe_ != juce::File{}; }
+    bool scriptMode() const { return scriptFile_ != juce::File{}; }
+    bool headlessProbe() const { return scriptMode() || quitExportProbe_ || exportDropProbe_ != juce::File{}; }
+    juce::File scriptFile_, scriptOutput_;
+    std::map<std::string, juce::File> scriptChoices_;
+    std::string scriptSnapshotName_;
+    std::unique_ptr<UiHeadlessRoot> scriptMainPeer_, scriptExportPeer_;
+    std::unique_ptr<UiControl> scriptControl_;
+    std::shared_ptr<UiScript> script_;
+    std::unique_ptr<LiveMidiProcessor> scriptMixer_;
+    std::int64_t scriptSamples_ = 0;
+    float scriptPeak_ = 0.f;
+    bool scriptInput_ = false;
     bool controlTest_ = false;
     bool testLaunch() const { return smokeOutput_ != juce::File{} || controlTest_; }
     std::unique_ptr<settings::AppSettings> settings_;

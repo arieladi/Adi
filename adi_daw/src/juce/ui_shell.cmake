@@ -203,6 +203,22 @@ if(ADI_WITH_JUCE)
     list(FILTER adi_ui_host_defs EXCLUDE REGEX "^(_CONSOLE|ADI_TEST_VST3)")
     target_compile_definitions(adi_app PRIVATE ${adi_ui_host_defs})
     target_link_libraries(adi_app PRIVATE adi_app_resources adi_ui_shell adi_mix_pipeline_host juce::juce_audio_processors juce::juce_audio_utils juce::juce_audio_devices)
+    target_sources(adi_app PRIVATE src/juce/ui_script.cpp)
+    set_source_files_properties(src/juce/ui_script.cpp src/juce/ui_script_main.cpp PROPERTIES
+        COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
+    add_executable(adi_ui_script src/juce/ui_script_main.cpp)
+    target_link_libraries(adi_ui_script PRIVATE juce::juce_core)
+    target_compile_definitions(adi_ui_script PRIVATE JUCE_USE_CURL=0 ADI_UI_SCRIPT_APP="$<TARGET_FILE:adi_app>")
+    add_dependencies(adi_ui_script adi_app)
+    # The three existing window CI legs build and select adi_ui_shell_tests.
+    # CTest includes its fixtures even when that test is selected with -R.
+    add_dependencies(adi_ui_shell_tests adi_ui_control_tests adi_ui_script)
+    set_tests_properties(adi_ui_control_tests PROPERTIES FIXTURES_SETUP ui_control)
+    add_test(NAME adi_ui_script_runner_tests
+        COMMAND "${CMAKE_COMMAND}" "-DRUNNER=$<TARGET_FILE:adi_ui_script>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_ui_script.cmake")
+    set_tests_properties(adi_ui_script_runner_tests PROPERTIES FIXTURES_SETUP ui_script TIMEOUT 60)
+    set_tests_properties(adi_ui_shell_tests PROPERTIES FIXTURES_REQUIRED "ui_control;ui_script")
     if(WIN32)
         target_link_libraries(adi_app PRIVATE ole32 shell32)
     endif()
