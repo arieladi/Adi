@@ -1107,7 +1107,10 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 } else if (literalStart && tick == origin) {
                     return *literalStart;
                 }
-                const auto seconds = startSeconds + tempo.ticksToSeconds(tick) - tempoAtOrigin;
+                const auto tickSeconds = tempo.ticksToSeconds(tick);
+                // Musical notes use the absolute tempo clock directly.
+                // Adding and subtracting Start can move a near-half-frame note.
+                const auto seconds = clip.timeBase == 0 ? tickSeconds : startSeconds + tickSeconds - tempoAtOrigin;
                 return checkedSample(clampNegative ? std::max(0.0,seconds) : seconds,rate);
             };
             const auto at = [&](std::int64_t local) { return sampleAt(origin+local,false); };

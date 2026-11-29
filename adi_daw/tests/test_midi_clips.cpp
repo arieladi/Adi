@@ -2464,6 +2464,81 @@ void sessionControllerRamps() {
     }
 }
 
+void sessionControllerAndNoteNearRampHalfFrame() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr auto onset = quarter / 4;
+    constexpr double bpm = 0x1.278bcbffa3a8bp+6;
+    // Independent linear integral at the absolute midpoint:
+    // 48000 * 60 * log(3/2) / bpm = 15804.49999999999365887971876341524...
+    constexpr std::int64_t expected = 15804;
+    for (const bool hardware : {false, true}) {
+        Fixture f(48000, 257);
+        f.clip(1, onset, quarter / 8, quarter / 2);
+        auto& db = f.store->db();
+        {
+            SQLite::Statement placement(db, "UPDATE clips SET pos_ticks=? WHERE id=1");
+            placement.bind(1, onset);
+            placement.exec();
+        }
+        {
+            db.exec("DELETE FROM tempo_map");
+            SQLite::Statement tempo(db, "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,?,1),(?,?,0)");
+            tempo.bind(1, bpm);
+            tempo.bind(2, quarter);
+            tempo.bind(3, 2 * bpm);
+            tempo.exec();
+        }
+        const std::array points{controllers::Point{0, 0, .25}, controllers::Point{0, onset, .75}};
+        const auto controller = controllers::prepareWrite(*f.store, 1, 3, 7, points);
+        if (!controller.ok || !controllers::commitPrepared(*f.store, controller).ok)
+            throw std::runtime_error("save the ramp midpoint controller");
+        if (hardware) connectMidiHardware(*f.store);
+        const auto path = f.store->path();
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(path, error);
+        if (!f.store) throw std::runtime_error("reopen the ramp midpoint Arrangement");
+        if (!hardware) {
+            const WarpArrangementClock clock(rows::readModel(*f.store).tempo, f.rate);
+            check(!clock.exactSampleAtTick(2 * onset) &&
+                      std::llround(clock.ticksToSeconds(2 * onset) * f.rate) == expected,
+                  "the indexed linear ramp places the independent near-half-frame midpoint");
+        }
+        f.load();
+        HardwareTrace trace;
+        f.clock = expected - 128;
+        f.session.transport().locate(f.clock);
+        f.render(257, {}, hardware ? &trace.sink : nullptr);
+        if (hardware) {
+            const auto written = std::span(trace.words).first(trace.size);
+            const auto cc = std::ranges::find(written, 0x20b6075fu, &HardwareTrace::Word::value);
+            const auto note = std::ranges::find(written, 0x20963c5du, &HardwareTrace::Word::value);
+            check(cc != written.end() && cc->sample == expected,
+                  "the saved native hardware CC arrives at the ramp midpoint");
+            check(note != written.end() && note->sample == expected && cc < note,
+                  "the saved native hardware note shares the ramp midpoint with its CC");
+            std::printf("ramp midpoint hardware CC %lld, Note On %lld\n",
+                        static_cast<long long>(cc == written.end() ? -1 : cc->sample),
+                        static_cast<long long>(note == written.end() ? -1 : note->sample));
+        } else {
+            const auto heard = std::span(f.instrument->heard).first(f.instrument->count);
+            const auto cc = std::ranges::find_if(heard, [](const Heard& item) {
+                return item.e.type == EventType::Controller && item.e.paramId == 7 && item.e.value == .75;
+            });
+            const auto note = std::ranges::find_if(heard, [](const Heard& item) {
+                return item.e.type == EventType::NoteOn && item.e.dim == 60;
+            });
+            check(cc != heard.end() && cc->clock == expected,
+                  "the saved hosted CC arrives at the ramp midpoint");
+            check(note != heard.end() && note->clock == expected && cc < note,
+                  "the saved hosted note shares the ramp midpoint with its CC");
+            std::printf("ramp midpoint hosted CC %lld, Note On %lld\n",
+                        static_cast<long long>(cc == heard.end() ? -1 : cc->clock),
+                        static_cast<long long>(note == heard.end() ? -1 : note->clock));
+        }
+    }
+}
+
 void sessionControllerFractionalRamp() {
     constexpr double rate = 48000, tickFrames = 8.5;
     constexpr std::int64_t grid = 64, rampTick = 7, left = rampTick-1, right = rampTick+1;
@@ -3641,6 +3716,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "controller-ramps") sessionControllerRamps(); }
     catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "controller-ramp-midpoint-half-frame") sessionControllerAndNoteNearRampHalfFrame(); }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-fractional-ramp") sessionControllerFractionalRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-held-prefix") sessionControllerHeldPrefix(); }
