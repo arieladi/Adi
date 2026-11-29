@@ -2830,8 +2830,15 @@ bool Session::sceneClockPending() const noexcept {
 bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int64_t lane) {
     if (audio::onAudioThread)
         return false;
-    if (!loaded_ || gestureHoldsExternalTempo(gestureRuntime_)) {
-        error_ = "take audition needs an open session with no active gesture";
+    if (!loaded_ || !spec_.performanceState || spec_.exporting ||
+        !appliedSource_.sameConnection(adi::appliedSource(store)) || gestureHoldsExternalTempo(gestureRuntime_)) {
+        error_ = "take audition needs the current live project with no active edit gesture";
+        return false;
+    }
+    const auto trackRow = std::ranges::find(model_.tracks, track, &rows::Track::id);
+    if (trackRow == model_.tracks.end() ||
+        (trackRow->kind != "audio" && trackRow->kind != "midi" && trackRow->kind != "instrument")) {
+        error_ = "that track has no take lanes";
         return false;
     }
     if (lane != 0 && (frozenSources_.contains(track) || frozenGroupChildren_.contains(track) ||
@@ -2841,22 +2848,46 @@ bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int6
         error_ = "that take lane cannot be auditioned";
         return false;
     }
-    const auto previous = auditionedTakeLanes_.find(track);
-    const auto prior = previous != auditionedTakeLanes_.end() ? previous->second : 0;
+    const auto prior = auditionedTakeLane(track).value_or(0);
+    error_.clear();
     if (prior == lane)
         return true;
+    auto previousAuditions = auditionedTakeLanes_;
+    auto previousProject = clipProject_;
+    auto previousClips = clips_;
+    auto previousMidi = midi_;
+    auto previousStripAutomation = stripAutomation_;
+    auto previousDeviceAutomation = deviceAutomation_;
+    auto previousBindings = devices_.rebuildSpec();
     if (lane != 0)
         auditionedTakeLanes_[track] = lane;
     else
         auditionedTakeLanes_.erase(track);
-    if (refresh(store))
-        return true;
-    if (prior != 0)
-        auditionedTakeLanes_[track] = prior;
-    else
-        auditionedTakeLanes_.erase(track);
-    playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+    auto previousPlayback = std::move(playbackModel_);
+    try {
+        if (refresh(store)) return true;
+    } catch (const std::exception& failure) {
+        error_ = failure.what();
+    } catch (...) {
+        error_ = "take audition preparation failed";
+    }
+    // A refused rebuild leaves the former graph published. Keep its source
+    // image on the owner too so a subsequent rebuild uses the same selection.
+    auditionedTakeLanes_ = std::move(previousAuditions);
+    playbackModel_ = std::move(previousPlayback);
+    clipProject_ = std::move(previousProject);
+    clips_ = std::move(previousClips);
+    midi_ = std::move(previousMidi);
+    stripAutomation_ = std::move(previousStripAutomation);
+    deviceAutomation_ = std::move(previousDeviceAutomation);
+    devices_.attachHost(graph_, std::move(previousBindings));
     return false;
+}
+
+std::optional<std::int64_t> Session::auditionedTakeLane(std::int64_t track) const noexcept {
+    const auto audition = auditionedTakeLanes_.find(track);
+    if (audition == auditionedTakeLanes_.end()) return std::nullopt;
+    return audition->second;
 }
 
 bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
