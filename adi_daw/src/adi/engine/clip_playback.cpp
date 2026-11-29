@@ -1389,7 +1389,8 @@ public:
         cue_.fill(-1);
     }
 
-    void prefetch(Window cue, std::span<const Window> wraps, std::int32_t demandFrames) noexcept override {
+    void prefetch(Window cue, std::span<const Window> wraps, std::int32_t demandFrames,
+                  const ReadAhead* priority) noexcept override {
         if (clip_.cueAdmitted || demandFrames < 0 || demandFrames > maxFrames_) return;
         Pages pages;
         pages.fill(-1);
@@ -1398,6 +1399,24 @@ public:
         for (const auto page : warmed_)
             if (page >= 0) (void)append(pages,page);
         (void)addRange(pages,cue.placement,cue.first,lookAhead_);
+        if (priority) {
+            Pages continuation;
+            continuation.fill(-1);
+            const auto requested = [&](std::int64_t page) {
+                return page < 0 || std::ranges::find(pages,page) != pages.end();
+            };
+            if (addRange(continuation,priority->window.placement,priority->window.first,priority->frames) &&
+                std::ranges::all_of(continuation,requested)) {
+                // The whole tail is already in the request. Keep the due
+                // body first and retain every other requested page.
+                auto ordered = forecast_;
+                for (const auto page : continuation)
+                    if (page >= 0) (void)append(ordered,page);
+                for (const auto page : pages)
+                    if (page >= 0) (void)append(ordered,page);
+                pages = ordered;
+            }
+        }
         clip_.request(pages);
     }
 

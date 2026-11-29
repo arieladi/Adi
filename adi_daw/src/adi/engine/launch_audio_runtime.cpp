@@ -78,6 +78,7 @@ struct NativeCueWraps {
     bool endAtFirstWrap = false;
     std::int32_t demandFrames = 0;
     std::int64_t carryFadeAt = -1;
+    std::optional<LaunchWarpPosition> stopTailReadAhead;
 
     [[nodiscard]] std::span<const LaunchWarpPosition> span() const noexcept {
         return {positions.data(),count};
@@ -206,6 +207,12 @@ NativeCueWraps nativeCueWrapsWithConstantLap(const LaunchBlock& block, const Lau
             const auto tick = first.anchorTick+(slot.loopEndTick-slot.loopStartTick);
             if (block.sampleAtTick(block.clock,tick) != second) return wraps;
             wraps.positions.data()[1] = {second,tick,slot.loopStartTick};
+            if (admission == LaunchCueAdmission::Scheduled &&
+                launchFadeFrames(rate) <= frames-(second-cue.frame)) {
+                // A Stop from any phase of this lap can need the unrolled
+                // continuation after Loop End while its fade completes.
+                wraps.stopTailReadAhead = LaunchWarpPosition{second,first.anchorTick,first.anchorSourceTick};
+            }
         } else if (loop->thirdSampleLap) {
             const auto& player = pages.player();
             const auto place = [&player](const LaunchWarpPosition& wrap) noexcept {
@@ -1612,7 +1619,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                     if (planned.demandFrames > 0) wraps = planned;
                 }
             }
-            clip->prefetchWarp(cue,wraps.bounded ? wraps.span() : std::span<const LaunchWarpPosition>{},wraps.demandFrames);
+            clip->prefetchWarp(cue,wraps.bounded ? wraps.span() : std::span<const LaunchWarpPosition>{},wraps.demandFrames,
+                wraps.stopTailReadAhead ? &*wraps.stopTailReadAhead : nullptr);
         } else if (clip && clip->pageReader()) {
             const auto* rendered = call.runtime.trackRanges(track.track);
             if (rendered && rendered->holdsPagedCue(clip->pageReader(),clip->clip())) return;

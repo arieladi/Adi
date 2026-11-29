@@ -192,6 +192,11 @@ LaunchWarpSource::Window warpWindow(const WarpClipPlayer& player, LaunchWarpPosi
 
 void LaunchAudioClip::prefetchWarp(LaunchWarpPosition position, std::span<const LaunchWarpPosition> wraps,
                                    std::int32_t demandFrames) const noexcept {
+    prefetchWarp(position,wraps,demandFrames,nullptr);
+}
+
+void LaunchAudioClip::prefetchWarp(LaunchWarpPosition position, std::span<const LaunchWarpPosition> wraps,
+                                   std::int32_t demandFrames, const LaunchWarpPosition* stopTail) const noexcept {
     auto* pages = pagedWarp_.get();
     if (!pages || wraps.size() > kMaximumLaunchWarpCueWraps) return;
     const auto& player = pages->player();
@@ -199,7 +204,12 @@ void LaunchAudioClip::prefetchWarp(LaunchWarpPosition position, std::span<const 
     std::array<LaunchWarpSource::Window,kMaximumLaunchWarpCueWraps> windows;
     for (std::size_t index = 0; index < wraps.size(); ++index)
         windows[index] = warpWindow(player,wraps[index]);
-    if (cue.placement) pages->prefetch(cue,{windows.data(),wraps.size()},demandFrames);
+    if (cue.placement) {
+        const LaunchWarpSource::ReadAhead priority = stopTail
+            ? LaunchWarpSource::ReadAhead{warpWindow(player,*stopTail),static_cast<std::int32_t>(launchFadeFrames(rate_))}
+            : LaunchWarpSource::ReadAhead{};
+        pages->prefetch(cue,{windows.data(),wraps.size()},demandFrames,stopTail ? &priority : nullptr);
+    }
 }
 
 bool LaunchAudioClip::reserveWarpCue(LaunchWarpPosition position, std::int32_t frames,

@@ -2521,7 +2521,9 @@ void ramModes(Fixture& fixture) {
         static_cast<unsigned long long>(resident->bytes()),
         static_cast<unsigned long long>(paged->pageReader()->pageBytesCeiling()));
 }
-enum class NativeFollowCase { Warm, Cold, Manual, Stop, ProjectionChanged, ForecastOrder };
+enum class NativeFollowCase {
+    Warm, Cold, Manual, Stop, ProjectionChanged, ForecastOrder, StopTailAfterUnrelated, StopTailCold
+};
 enum class NativeFollowSource { Physical, Native, AlignedR3 };
 enum class NativeLegatoTrigger { Linked, Press, ScheduledPress };
 enum class NativeLapClock { Existing, RoundedThirds, NonIntegralHead, ShortFirstPlacement };
@@ -2548,7 +2550,10 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto firstEnd = loopEnd-rawStart, period = loopEnd-loopHead;
     const std::int64_t seam = fractionalThirdLap ? 147175 : 18*8192-280;
     constexpr std::int64_t denseFrame = 60110;
-    const auto forecastOrder = testCase == NativeFollowCase::ForecastOrder;
+    const auto holdUnrelated = testCase == NativeFollowCase::StopTailAfterUnrelated;
+    const auto coldStopTail = testCase == NativeFollowCase::StopTailCold;
+    const auto separateStop = holdUnrelated || coldStopTail;
+    const auto forecastOrder = testCase == NativeFollowCase::ForecastOrder || separateStop;
     const auto firstMultiHead = 48*8192+(forecastOrder ? 2600 : 1800);
     const auto denseStride = forecastOrder ? 20 : 32;
     const auto looping = wrapCount >= 0;
@@ -2732,7 +2737,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     };
     struct PageGate {
         std::int64_t page;
-        std::atomic<bool> blocked{false}, resume{false}, evicting{false}, evicted{false};
+        bool holdUnrelated = false;
+        std::atomic<bool> armed{true};
+        std::atomic<bool> blocked{false}, resume{false}, evicting{false}, evicted{false}, attempted{false};
         ClipPlayback::RequestSnapshotProbeForTest probe() noexcept {
             return {.context=this,
                 .afterService=[](void* raw) noexcept {
@@ -2742,7 +2749,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                 },
                 .beforePageClaim=[](void* raw,std::int64_t,std::int64_t number) noexcept {
                     auto& gate = *static_cast<PageGate*>(raw);
-                    if (number != gate.page) return;
+                    if (number != gate.page || !gate.armed.load(std::memory_order_acquire)) return;
+                    gate.attempted.store(true,std::memory_order_release);
+                    if (gate.holdUnrelated) return;
                     gate.blocked.store(true,std::memory_order_release);
                     while (!gate.resume.load(std::memory_order_acquire)) std::this_thread::yield();
                 },
@@ -2750,9 +2759,15 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                     auto& gate = *static_cast<PageGate*>(raw);
                     if (claimed && previous == gate.page && requested != previous)
                         gate.evicting.store(true,std::memory_order_release);
+                    if (claimed && requested == 2 && gate.holdUnrelated && gate.armed.load(std::memory_order_acquire)) {
+                        gate.blocked.store(true,std::memory_order_release);
+                        while (!gate.resume.load(std::memory_order_acquire)) std::this_thread::yield();
+                    }
                 }};
         }
-    } nativeGate{cold ? nativeColdPage : forecastOrder ? firstMultiHead/8192+1 : manyWraps ? 41 : -1}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
+    } nativeGate{cold ? nativeColdPage : forecastOrder ? firstMultiHead/8192+1 : manyWraps ? 41 : -1,
+                 holdUnrelated,!separateStop}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
+    const auto heldPage = holdUnrelated ? std::int64_t{2} : nativeGate.page;
     const auto nativeProbe = nativeGate.probe(), manualProbe = manualGate.probe();
     const auto resident = warm || outgoingFade ? prepare(true) : nullptr;
     const auto bank = prepare(false);
@@ -2816,11 +2831,13 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         bool leasedWarpCue = false;
         std::array<float,blockSize> left{}, right{};
     } output;
+    bool immediateStop = false;
     const auto through = [&](std::int64_t end) {
         while (transport.position() < end) {
             LaunchBlock block;
             block.frames = static_cast<std::int32_t>(std::min<std::int64_t>(blockSize,end-transport.position()));
-            block.global = stop ? (noGrid ? LaunchQuantization::None : LaunchQuantization::Quarter) : LaunchQuantization::Bar;
+            block.global = immediateStop ? LaunchQuantization::None :
+                stop ? (noGrid ? LaunchQuantization::None : LaunchQuantization::Quarter) : LaunchQuantization::Bar;
             block.clock = driverClock;
             block.tickAtSample = [](const void* state,std::int64_t sample) noexcept {
                 return static_cast<const TempoMap*>(state)->secondsToTicks(static_cast<double>(sample)/rate);
@@ -2843,7 +2860,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                         auto& report = *static_cast<Output*>(state);
                         if (report.count < report.edges.size()) report.edges[report.count++] = edge;
                     },nullptr,nullptr,nullptr,fractionalThirdLap ? 120u : manyWraps ? 125u : 0u);
-                if (refusesCompactLap && transport.position() == due)
+                if ((refusesCompactLap || separateStop) && transport.position() == due-prefix)
                     output.leasedWarpCue = LaunchAudioCarryTestAccess::firstTrackLeasedWarpCue(*runtime);
                 if (compensatedSource) compensatedSource->process(io);
                 else runtime->overlay(1,io);
@@ -2925,6 +2942,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto oldRun = rows[0].run;
     if (scheduledPress) {
         through(due-blockSize);
+        if (separateStop) nativeGate.armed.store(true,std::memory_order_release);
         require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,20,102,incarnation}}),
                 "post the ordinary quantized Legato press");
         through(due-17);
@@ -2950,7 +2968,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
             const bool ready = nativeReady();
             if (targetFade)
                 std::printf("Faded compact forecast held unused page %lld, blocked %d, exact windows ready %d\n",
-                            static_cast<long long>(nativeGate.page),blocked,ready);
+                            static_cast<long long>(heldPage),blocked,ready);
             require(blocked && ready,"the Quarter forecast warms the representative lap before the held unused unrolled page");
         } else require(wait([&] { return nativeReady(); }),"the inherited native cue window is warm before launch");
     }
@@ -2993,7 +3011,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         std::printf("Faded direct %s case %d wraps %d, target clip %lld, edges %zu, offset %d, "
                     "required/unused gate page %lld, underruns %u\n",scheduledPress ? "Quarter" : "None",
                     static_cast<int>(testCase),wrapCount,static_cast<long long>(rows[0].clip),output.count,
-                    output.count > 1 ? output.edges[1].offset : -1,static_cast<long long>(nativeGate.page),pages.underrunSamples());
+                    output.count > 1 ? output.edges[1].offset : -1,static_cast<long long>(heldPage),pages.underrunSamples());
     if (warm) {
         require(!refusesCompactLap || !output.leasedWarpCue,
                 "a different processor start or short first aperture cannot reserve the representative lap");
@@ -3061,6 +3079,73 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                     : directPress ? "a cold ReadyOnly press keeps every sample of the outgoing run"
                                   : "a cold Follow or tied cold manual keeps every sample of the outgoing run");
     }
+    if (separateStop) {
+        require(output.leasedWarpCue && pages.underrunSamples() == 0,
+                "the independently arriving Stop leaves the committed exact body lease unchanged");
+        const auto begin = transport.position();
+        const auto deadline = begin+blockSize;
+        through(deadline);
+        std::array<float,blockSize> left{}, right{};
+        float* channels[]{left.data(),right.data()};
+        const AudioIo oracle{channels,nullptr,2,0,blockSize,begin};
+        for (auto frame=begin; frame<deadline;) {
+            const auto lap = (frame-wraps.front().frame)/lapFrames;
+            const auto end = std::min(deadline,wraps.front().frame+(lap+1)*lapFrames);
+            const LaunchWarpPosition body{frame,wraps.front().anchorTick+lap*nativeLoopLength,nativeLoopBegin};
+            renderLaunchAudio(oracle,static_cast<std::int32_t>(frame-begin),static_cast<std::int32_t>(end-frame),
+                              resident->clip(102),0,1,frame-due,body);
+            frame = end;
+        }
+        require(output.count == 2 && output.left == left && output.right == right &&
+                pages.underrunSamples() == 0,"an ordinary live callback retains both exact body channels before Stop");
+        const auto lap = (deadline-1-wraps.front().frame)/lapFrames;
+        const LaunchWarpPosition tail{deadline,wraps.front().anchorTick+lap*nativeLoopLength,nativeLoopBegin};
+        const auto fade = static_cast<std::int32_t>(launchFadeFrames(rate));
+        constexpr std::int64_t pageFrames = 8192;
+        const auto& player = pages.player();
+        const auto tailPlacement = player.launchAt(static_cast<double>(tail.anchorTick),static_cast<double>(tail.anchorSourceTick));
+        bool needsExtra = false, needsUnrelated = false;
+        player.sourceRanges(tailPlacement,tail.frame,tail.frame+fade-1,[&](audio::WarpSourceRange range) {
+            const auto first = range.first/pageFrames;
+            const auto last = (range.last-1)/pageFrames;
+            needsExtra |= first <= nativeGate.page && nativeGate.page <= last;
+            needsUnrelated |= first <= 2 && 2 <= last;
+        });
+        require(needsExtra && !needsUnrelated,"the exact Stop tail needs page 49 independently of unrelated page 2");
+        const auto tailReady = readyAt(tail,fade);
+        const auto tailWasRequested = nativeGate.attempted.load(std::memory_order_acquire);
+        immediateStop = true;
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::StopTrack,1,{},{},incarnation}}),
+                "post the separate immediate Stop on its actual callback");
+        through(deadline+blockSize);
+        std::ranges::fill(left,0);
+        std::ranges::fill(right,0);
+        const AudioIo tailOracle{channels,nullptr,2,0,blockSize,deadline};
+        mixLaunchAudioTail(tailOracle,0,blockSize,*resident->clip(102),0,1,0,deadline-due,tail);
+        std::size_t missing = 0;
+        for (std::size_t index=0; index<left.size(); ++index)
+            missing += output.left[index] != left[index] || output.right[index] != right[index];
+        std::printf("Separate Stop at %lld, held raw page %lld, tail requested %d, ready %d, differing frames %zu\n",
+                    static_cast<long long>(deadline),static_cast<long long>(heldPage),
+                    tailWasRequested,tailReady,missing);
+        require(output.count == 3 && output.edges[2].sample == deadline && output.edges[2].offset == 0 &&
+                output.edges[2].oldRun == output.edges[1].newRun && output.edges[2].newClip == 0 &&
+                driver.readStatus(rows,status) && rows[0].clip == 0 && rows[0].queued.action == LaunchQueuedAction::None,
+                "the separate Stop has the exact deadline and ends its run even with a cold tail");
+        require(coldStopTail ? tailWasRequested && !tailReady && missing > 0 && pages.underrunSamples() == missing
+                             : tailWasRequested && tailReady && missing == 0 && pages.underrunSamples() == 0,
+                "optional lookahead avoids the unrelated worker hold without making the real tail mandatory");
+        nativeGate.resume.store(true,std::memory_order_release);
+        const LaunchWarpPosition saved{sampleAt(sourceStart),sourceStart,sourceStart};
+        require(wait([&] { return readyAt(saved,1); }),
+                "the saved Start stays in the ordinary worker request after the optional tail");
+        through(deadline+3*blockSize);
+        const auto silent = [](float value) { return value == 0.0f; };
+        require(output.count == 3 && std::ranges::all_of(output.left,silent) &&
+                std::ranges::all_of(output.right,silent) && allocations == 0 && audio::callbackFileIo == 0,
+                "the stopped run stays silent after the worker fills the remaining pages");
+        return;
+    }
     nativeGate.resume.store(true,std::memory_order_release);
     manualGate.resume.store(true,std::memory_order_release);
     if (cold) require(wait([&]{ return nativeReady(); }),"the missed cue warms without replaying");
@@ -3078,6 +3163,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        for (const auto testCase : {NativeFollowCase::StopTailAfterUnrelated,NativeFollowCase::StopTailCold})
+            nativeLegatoHandoff(false,testCase,6,blockSize,NativeFollowSource::Physical,
+                                NativeLegatoTrigger::ScheduledPress,true);
         for (const auto mode : {"beats","texture"}) {
             nativeManualLegato(mode,NativeLegatoGesture::HeldSixFadedGridOneShotEndResets);
             nativeManualLegato(mode,NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut);

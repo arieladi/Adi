@@ -110,6 +110,8 @@ public:
     [[nodiscard]] const WarpClipPlayer* warpPlayer() const noexcept;
     void prefetchWarp(LaunchWarpPosition, std::span<const LaunchWarpPosition> wraps = {},
                       std::int32_t demandFrames = 0) const noexcept;
+    void prefetchWarp(LaunchWarpPosition, std::span<const LaunchWarpPosition> wraps,
+                      std::int32_t demandFrames, const LaunchWarpPosition* stopTail) const noexcept;
     [[nodiscard]] bool reserveWarpCue(LaunchWarpPosition, std::int32_t frames,
                                       std::span<const LaunchWarpPosition> wraps = {},
                                       bool endAtFirstWrap = false) const noexcept;
