@@ -16,7 +16,7 @@ jobs:
     env:
       SC313_SUBJECT: d6dfa7486fcb5f7a897e4e94e96e3dc7979ec835
       SC313_BUILD: C:/b/sc313-repeat-${{ github.run_id }}
-      SC313_LOGS: ${{ runner.temp }}/sc313-repeat
+      SC313_LOGS: C:/b/sc313-repeat-logs-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
