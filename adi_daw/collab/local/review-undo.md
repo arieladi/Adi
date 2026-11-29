@@ -83,6 +83,22 @@ when their causes are fixed.
   `adi_acceptance_wts01` (2a: "the input came faster than it could be written", a recording writer
   falling behind under load, and 6a, which measures that short take). UI: build OK, 3 of 4 passed,
   `adi_ui_document_tests` with the same lines.
+- **Filtered core at `2846a212f`** (the fix and the corrected proof), slot 1, 29 Nov 01:23 to 01:38: build
+  OK; **8 of 10 passed**: `adi_clip_edit_tests` (with `clipOwnedLaneDeletion`: **the fault fixed**),
+  `adi_undo_sequence_tests`, `adi_ui_document_tests` (the state-step proof, and the timing line passed this
+  time), `adi_acceptance_wts01` (passed alone, so 2a was load), `adi_link_playback_tests`,
+  `adi_material_commands_tests`, the take-lane and track-delete suites. Failed: `adi_undo_declared_reads_tests`
+  as intended (twelve lines, the clip-lane line gone) and `adi_agent_log_tests` (as above).
+- **Full check (mode all) at `2dd9bfe8e`** (the code of `2846a212f` and this log), slot 1, 29 Nov 01:42
+  to 02:30. Core: build OK with warnings as errors, **286 of 293 passed**. Failed:
+  `adi_undo_declared_reads_tests` as intended (the twelve lines above); `adi_agent_log_tests` (as above);
+  `adi_ui_document_tests` (only the old timing line, "opening yields to the owner between slow plug-in
+  loads"; the state-step proof passed); `adi_link_playback_tests` (Link tempo lines, as before);
+  `adi_acceptance_wts01` (2a and 6a again: "the input came faster than it could be written");
+  `adi_library_tests` (timeout at 120 s); `adi_clip_playback_tests` (one line, "two-point baseline is
+  audible on both sides of both cuts", 348 s). UI: build OK, 3 of 4 passed, `adi_ui_document_tests` with
+  the timing line only.
+- **The last three alone** at the next commit: below.
 
 ## Found and fixed this round: Delete Clip left the clip's own lane behind
 
