@@ -36,6 +36,7 @@
 #include "adi/take_lane_ops.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -47,6 +48,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -316,6 +318,52 @@ void sessionLayerStaysOutside() {
     guarded("Split", [&] { return split.ok && clip_edit::commitPrepared(*song.store, split).ok; });
     check(net.touched().empty(), "no undoable edit but the time edits reads or writes the session layer");
     for (const auto& who : net.touched()) std::printf("        touched: %s\n", who.c_str());
+}
+
+// --- does the net see a cascade? ------------------------------------------------
+//
+// The declared-reads inventory's open question 2: does SQLite call the
+// authorizer for the child rows a foreign-key cascade deletes? Its W7 (the
+// authorizer net in the journal) relies on it for track.delete and clip.delete,
+// whose children go by ON DELETE CASCADE. Settled here on a bare database, so
+// that the answer does not depend on ADI's schema.
+void cascadeSeenByTheAuthorizer() {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        check(false, "an in-memory database opens");
+        sqlite3_close(db);
+        return;
+    }
+    const auto run = [&](const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
+    check(run("PRAGMA foreign_keys=ON;"
+              "CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+              "CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id) ON DELETE CASCADE);"
+              "INSERT INTO parent VALUES(1); INSERT INTO child VALUES(7,1);"),
+          "the cascade fixture is built");
+    std::set<std::string> seen;
+    sqlite3_set_authorizer(
+        db,
+        [](void* out, int action, const char* first, const char*, const char*, const char*) {
+            if (first && (action == SQLITE_DELETE || action == SQLITE_READ))
+                static_cast<std::set<std::string>*>(out)->insert(std::string(action == SQLITE_DELETE ? "delete " : "read ") + first);
+            return SQLITE_OK;
+        },
+        &seen);
+    check(run("DELETE FROM parent WHERE id=1"), "the parent row is deleted");
+    sqlite3_set_authorizer(db, nullptr, nullptr);
+    sqlite3_stmt* count = nullptr;
+    int children = -1;
+    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM child", -1, &count, nullptr) == SQLITE_OK &&
+        sqlite3_step(count) == SQLITE_ROW)
+        children = sqlite3_column_int(count, 0);
+    sqlite3_finalize(count);
+    sqlite3_close(db);
+    check(children == 0, "the cascade removed the child row");
+    check(seen.count("delete parent") == 1, "the authorizer sees the statement's own table");
+    check(seen.count("delete child") == 1,
+          "the authorizer sees the table a foreign-key cascade deletes from (W7 may rely on it)");
+    if (seen.count("delete child") == 0)
+        for (const auto& touch : seen) std::printf("        the authorizer saw: %s\n", touch.c_str());
 }
 
 // --- a seeded walk (the declared-reads inventory's W9) ---------------------------
@@ -822,6 +870,7 @@ int main(int argc, char** argv) {
         if (all || part == "sequences") {
             for (const int reopenAt : {-1, 0, 3, 7, 12, 20}) mixedSequence(reopenAt);
             sessionLayerStaysOutside();
+            cascadeSeenByTheAuthorizer();
             for (std::uint64_t seed = 1; seed <= 4; ++seed) seededWalk(seed, 150, 0);
         }
         if (all || part == "walks")
