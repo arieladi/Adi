@@ -2415,9 +2415,12 @@ bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
     const auto found = std::ranges::find_if(impl_->clips, [&](const auto& clip) { return clip->clipId == clipId; });
     if (found == impl_->clips.end()) return false;
     const auto& clip = **found;
-    const auto native = clip.pendingPcm || (clip.reader && !clip.reader->file.pinned);
-    return native && !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive &&
-           clip.sourceRate == clip.rate;
+    return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive &&
+           clip.sourceRate == clip.rate && clip.reader && !clip.reader->file.pinned;
+}
+bool ClipPlayback::readsPendingPcm(const PendingArrangementClip& pending) const noexcept {
+    if (audio::onAudioThread) return false;
+    return std::ranges::any_of(impl_->clips, [&](const auto& clip) { return clip->pendingPcm.get() == &pending; });
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {

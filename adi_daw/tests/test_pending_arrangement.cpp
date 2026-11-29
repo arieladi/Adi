@@ -281,7 +281,7 @@ bool audibleAt(engine::Session& session, std::int64_t position) {
     return before == audio::callbackFileIo.load() && hasSignal(left) && hasSignal(right);
 }
 
-void compressedDropPreview(const fs::path& folder, const fs::path& fixture) {
+void compressedDropPreview(const fs::path& folder, const fs::path& fixture, std::uint32_t sourceRate = 48000) {
     fs::create_directory(folder);
     const auto project = folder / "Original.adi";
     StoreError storeError{};
@@ -307,6 +307,7 @@ void compressedDropPreview(const fs::path& folder, const fs::path& fixture) {
     if (!pending) std::printf("pending compressed fixture: %s\n", source.c_str());
     check(bool(pending), "capture a bounded exact native prefix before any import hashing");
     if (!pending) return;
+    check(pending->waveform.sampleRate == sourceRate, "preview receipt retains the native source rate");
     const auto& cache = audio::defaultDecodeCache();
     const auto cacheBefore = cache.stats();
     const auto presented = document->presentPendingMaterial(job, pending);
@@ -371,6 +372,22 @@ void compressedDropPreview(const fs::path& folder, const fs::path& fixture) {
     }
     check(!document->presentPendingMaterial(job, pending),
           "the stale compressed receipt cannot fall through to ordinary decode or cached PCM");
+    if (sourceRate != 48000) {
+        fs::copy_file(fixture, path, fs::copy_options::overwrite_existing);
+        const auto fresh = ui::ProjectDocument::capturePendingMaterial(job);
+        ui::AudioImport exact;
+        std::string why;
+        bool committed = false;
+        if (fresh && ui::ProjectDocument::captureImport(project, source, 1, exact, why, {}, {}, fresh)) {
+            auto edit = ui::dropAudio(*document->view().current(), 1, 0, "Incoming", std::move(exact));
+            committed = document->ops().commitPrepared(edit.ops, [&](Store& target, Actor) {
+                return OpJournal(target).commit(edit.ops, edit.commitOptions);
+            }).ok;
+        }
+        check(committed && document->store().db().execAndGet("SELECT sample_rate FROM media_files").getInt() ==
+                               static_cast<int>(sourceRate),
+              "verified cross-rate import commits original-rate media metadata");
+    }
     document->release();
 }
 } // namespace
@@ -388,6 +405,7 @@ int main() {
         compressedDropPreview(temp.path() / "aifc", fixtures / "decode/tone.aifc");
         compressedDropPreview(temp.path() / "mp3", fixtures / "decode/tone.mp3");
         compressedDropPreview(temp.path() / "mp3-no-xing", fixtures / "pcm_stream/no-xing.mp3");
+        compressedDropPreview(temp.path() / "flac-44100", fixtures / "decode/tone24.flac", 44100);
     } catch (const std::exception& error) {
         std::printf("FAIL %s\n", error.what());
         ++failures;
