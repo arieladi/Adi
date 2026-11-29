@@ -17,6 +17,7 @@
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/ui/window_state.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -34,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 #if defined(ADI_TEST_WARP_WRAP_CALLBACK)
@@ -1535,6 +1537,118 @@ void reversedUnityOneFrameKeepsPrepared() {
     std::printf("reversed Complex with one nonunity interior frame: exact prepared fallback\n");
 }
 
+void reversedTonesKeepsColdSuccessorReady() {
+    SavedWindow source(96000,audio::WarpMode::Tones);
+    constexpr std::int32_t callbackFrames = 257, preceding = 3*callbackFrames;
+    constexpr std::size_t finalFrames = 37, silenceFrames = 16;
+    const auto lastPage = static_cast<std::int64_t>((source.windowFrames-1)/source.pageFrames);
+    const auto seam = placementFrame+static_cast<std::uint32_t>(lastPage)*source.pageFrames;
+    const auto resume = seam-static_cast<std::uint32_t>(preceding);
+    const auto firstBit = std::uint64_t{1}<<(lastPage-1);
+    const auto lastBit = std::uint64_t{1}<<lastPage;
+    const auto silent = [](const StereoFrame& sample) { return sample==StereoFrame{}; };
+    Session reference;
+    source.load(reference,true,resume);
+    const auto expected = compensatedPlayback(reference,preceding+finalFrames+silenceFrames,callbackFrames);
+    const auto pcm = std::span<const StereoFrame>(expected);
+    requireUnity(!reference.clips()->underrunSamples() && !reference.clips()->readErrors() &&
+                 std::ranges::any_of(pcm.subspan(preceding,finalFrames),[&](const auto& frame){return !silent(frame);}) &&
+                 std::ranges::all_of(pcm.last(silenceFrames),silent),
+                 "independently prepared stereo reaches the naturally short final slot and its exclusive End");
+
+    struct PageHold {
+        const std::int64_t successor;
+        std::atomic<bool> attached{false}, held{true}, waiting{false};
+        std::atomic<std::uint64_t> claims{0};
+        ClipPlayback::RequestSnapshotProbeForTest probe{this,
+            [](void* context,std::int64_t) noexcept { static_cast<PageHold*>(context)->attached.store(true); },nullptr,
+            [](void* context,std::int64_t,std::int64_t page) noexcept {
+                auto& test = *static_cast<PageHold*>(context);
+                if (page != test.successor || !test.held.load()) return;
+                test.waiting.store(true);
+                test.held.wait(true);
+            },
+            [](void* context,std::int64_t,std::int64_t page,bool claimed) noexcept {
+                if (claimed && page >= 0 && page < 64)
+                    static_cast<PageHold*>(context)->claims.fetch_or(std::uint64_t{1}<<page);
+            }};
+        void unblock() noexcept { held.store(false); held.notify_all(); }
+    };
+    const auto wait = [](const auto& ready) {
+        const auto end = std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (!ready()) {
+            if (std::chrono::steady_clock::now()>=end) throw std::runtime_error("reverse Tones worker rendezvous");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto ready = [](Session& session) {
+        auto block = session.beginRender();
+        return block.sourcesReadyAt(session.transport().position(),callbackFrames,false);
+    };
+    const auto callback = [](Session& session,ui::TransportMailbox& mailbox,std::span<StereoFrame> output) {
+        std::array<float,callbackFrames> left{},right{};
+        float* channels[]{left.data(),right.data()};
+        const auto frames = static_cast<std::int32_t>(output.size());
+        {
+            auto block = session.beginRender();
+            mailbox.drain(session.transport(),[](std::int64_t) noexcept {},[&](std::int64_t from) noexcept {
+                return block.sourcesReadyAt(from,frames,true);
+            });
+            (void)block.process(AudioIo{channels,nullptr,2,0,frames,0});
+        }
+        for (std::size_t i=0;i<output.size();++i) output[i]={left[i],right[i]};
+    };
+
+    PageHold hold{lastPage};
+    Session playback;
+    struct ReleaseWorker { PageHold& hold; ~ReleaseWorker(){ hold.unblock(); } } release{hold};
+    source.load(playback,false,resume);
+    playback.transport().play(false);
+    playback.clips()->setRequestSnapshotProbeForTest(&hold.probe);
+    wait([&] { return hold.attached.load(); });
+    ui::TransportMailbox mailbox;
+    requireUnity(mailbox.post(ui::TransportMailbox::Command::Play),"post cold Arrangement Play before the last seam");
+    std::array<StereoFrame,callbackFrames> shortBlock{};
+    callback(playback,mailbox,shortBlock);
+    wait([&] { return hold.waiting.load(); });
+    requireUnity(hold.claims.load()==firstBit && !ready(playback),
+                 "short cold Play requires the actual successor while its page claim is held");
+    playback.transport().loop(resume-1,static_cast<std::int64_t>(seam)+static_cast<std::int64_t>(finalFrames));
+    requireUnity(ready(playback),"a transport loop retains its ordinary current-page admission");
+    playback.transport().loop(0,0,false);
+    callback(playback,mailbox,shortBlock);
+    requireUnity(!playback.transport().playing() && playback.transport().position()==resume &&
+                 std::ranges::all_of(shortBlock,silent) && !playback.clips()->underrunSamples(),
+                 "blocked successor holds Play silently at the exact resume sample");
+    hold.unblock();
+    wait([&] { return ready(playback); });
+    std::vector<StereoFrame> heard(expected.size());
+    auto actual = std::span(heard);
+    while (!actual.empty()) {
+        const auto count = std::min(actual.size(),static_cast<std::size_t>(callbackFrames));
+        callback(playback,mailbox,actual.first(count));
+        actual = actual.subspan(count);
+    }
+    requireUnity(bitEqual(heard,pcm) && hold.claims.load()==(firstBit|lastBit) &&
+                 playback.clips()->problems().empty() && !playback.clips()->readErrors() &&
+                 !playback.clips()->underrunSamples(),
+                 "ungated rolling callbacks use the two leased pages and match prepared stereo through exclusive End");
+
+    PageHold terminal{-1};
+    Session tail;
+    source.load(tail,false,seam);
+    tail.transport().play(false);
+    tail.clips()->setRequestSnapshotProbeForTest(&terminal.probe);
+    wait([&] { return terminal.attached.load() && ready(tail); });
+    ui::TransportMailbox tailMailbox;
+    requireUnity(tailMailbox.post(ui::TransportMailbox::Command::Play),"post cold Play directly on the final physical slot");
+    std::array<StereoFrame,finalFrames+silenceFrames> tailPcm{};
+    callback(tail,tailMailbox,tailPcm);
+    requireUnity(bitEqual(tailPcm,pcm.subspan(preceding)) && terminal.claims.load()==lastBit &&
+                 !tail.clips()->readErrors() && !tail.clips()->underrunSamples(),
+                 "cold natural End requests only its real 37-frame terminal page");
+}
+
 void reversedComplexModesKeepPreparedAt96k() {
     audio::WarpRenderPlan plan;
     plan.outputRate = 96000;
@@ -1583,6 +1697,7 @@ int main() {
         reversedUnityPreparedParity(48000,audio::WarpMode::Complex,UnityMarkerShape::IdentityInterior);
         reversedUnityOneFrameKeepsPrepared();
         reversedUnityPreparedParity(96000,audio::WarpMode::Tones);
+        reversedTonesKeepsColdSuccessorReady();
         reversedComplexModesKeepPreparedAt96k();
         steadyTempo("texture", 120.0);
         // Real-time and offline R3 use different spectral histories around
