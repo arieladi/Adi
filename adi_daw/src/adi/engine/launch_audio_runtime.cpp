@@ -651,7 +651,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                                void (*observer)(void*, const LaunchTransition&, std::int64_t) noexcept,
                                void* sceneObserverContext,
                                void (*sceneObserver)(void*, const LaunchSceneTransition&, std::int64_t) noexcept,
-                               LaunchCaptureBuffer* capture) noexcept {
+                               LaunchCaptureBuffer* capture, RecordingStopObserver slotStop) noexcept {
     if (active_) finish();
     for (std::size_t index = 0; index < ranges_.size(); ++index) {
         auto& ranges = ranges_.data()[index];
@@ -707,15 +707,17 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         void* sceneObserverContext;
         void (*sceneObserver)(void*, const LaunchSceneTransition&, std::int64_t) noexcept;
         LaunchCaptureBuffer* capture;
+        RecordingStopObserver slotStop;
         std::int32_t offset = 0;
     };
     if (streamSample < 0 || streamSample > std::numeric_limits<std::int64_t>::max() - frames) {
         observer = nullptr;
         sceneObserver = nullptr;
+        slotStop.performed = nullptr;
     }
     Context context{*this, driver, project_.get(), nullptr, {}, block, follow, block.incarnation,
         followPassSeed(project_->followSeed(), driver.pass_), streamSample, frames, observerContext, observer,
-        sceneObserverContext, sceneObserver, capture};
+        sceneObserverContext, sceneObserver, capture, slotStop};
     LaunchSink sink{&context, [](void* state, const LaunchSection& section) noexcept {
         auto& call = *static_cast<Context*>(state);
         call.runtime.add(call.driver, *call.media, section, call.block, call.offset, call.capture);
@@ -788,6 +790,11 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     sink.sceneFollowEnabled = [](void* state, std::int64_t scene) noexcept {
         const auto* player = static_cast<const Context*>(state)->follow;
         return player && player->sceneFollowEnabled(scene);
+    };
+    sink.slotRecordingStopped = [](void* state, std::uint64_t token, std::int32_t offset) noexcept {
+        const auto& call = *static_cast<const Context*>(state);
+        if (call.slotStop.performed)
+            call.slotStop.performed(call.slotStop.context,token,call.streamSample + call.offset + offset);
     };
     sink.admitLegatoCue = [](void* state, const LaunchSlot& target, const LaunchSourceCue& cue,
            std::int32_t offset, bool quantizedHandoff) noexcept {

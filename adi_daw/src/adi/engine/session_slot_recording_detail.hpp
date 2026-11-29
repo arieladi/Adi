@@ -21,6 +21,7 @@ struct Session::SlotRecorder {
             return false;
         }
         expectedIncarnation = incarnation;
+        ++takeToken;
         autoStart = startWhileStopped;
         stoppedDevice = false;
         interruptedAtBoundary = false;
@@ -33,6 +34,11 @@ struct Session::SlotRecorder {
         stopRequested.store(false, std::memory_order_relaxed);
         cancelRequested.store(false, std::memory_order_relaxed);
         return input.start(std::move(format), targets, error);
+    }
+
+    [[nodiscard]] std::uint64_t stopToken() const noexcept {
+        const auto state = input.state();
+        return state == State::Armed || state == State::Recording ? takeToken : 0;
     }
 
     void maybeStart(Transport& transport, std::uint64_t incarnation) noexcept {
@@ -63,6 +69,9 @@ struct Session::SlotRecorder {
 
     const LiveMidiInput::CaptureTap* prepareTap(const AudioIo& io, const Transport& transport,
                                                const TimingView& timing) noexcept {
+        sliceToken = 0;
+        performedStop.reset();
+        midiEpoch.reset();
         const auto state = input.state();
         if (state == State::Idle) return nullptr;
         if (state != State::Armed && state != State::Recording) {
@@ -109,7 +118,10 @@ struct Session::SlotRecorder {
                 input.interrupt();
                 return nullptr;
             }
-            if (due - clock.sample >= io.frames) return nullptr;
+            if (due - clock.sample >= io.frames) {
+                sliceToken = takeToken; // Stop All can cancel a take before its first sample.
+                return nullptr;
+            }
             beginStream = io.streamTimeSamples + (due - clock.sample);
             firstBpm = timing.tempo.bpmAt(*pendingTick);
             int openingCurve = timing.tempo.events.empty() ? 0 : timing.tempo.events.front().curve;
@@ -138,15 +150,31 @@ struct Session::SlotRecorder {
             }
             endStream = io.streamTimeSamples + (due - clock.sample);
         }
-        const bool tempoEndsFirst = tempoEndStream && (!endStream || *tempoEndStream < *endStream);
-        const auto finishAt = tempoEndsFirst ? tempoEndStream : endStream;
-        if (tempoEndsFirst && *tempoEndStream <= io.streamTimeSamples + io.frames)
-            interruptedAtBoundary = true;
-        window = {*beginStream, finishAt};
-        slice = &io;
+        sliceToken = takeToken;
         eventCount = 0;
         tap.context = this;
         return &tap;
+    }
+
+    void performStop(std::uint64_t token, std::int64_t streamSample) noexcept {
+        if (token == sliceToken)
+            performedStop = streamSample;
+    }
+
+    void finishTap(const AudioIo& io) noexcept {
+        if (performedStop && (!beginStream || *performedStop <= *beginStream)) {
+            input.cancel();
+            input.process({}, std::nullopt);
+            return;
+        }
+        if (!midiEpoch) return;
+        if (performedStop && (!endStream || *performedStop < *endStream))
+            endStream = performedStop;
+        const bool tempoEndsFirst = tempoEndStream && (!endStream || *tempoEndStream < *endStream);
+        if (tempoEndsFirst && *tempoEndStream <= io.streamTimeSamples + io.frames)
+            interruptedAtBoundary = true;
+        input.process(io, launch::SlotRecordingWindow{*beginStream, tempoEndsFirst ? tempoEndStream : endStream},
+                      std::span(events.data(), eventCount), *midiEpoch);
     }
 
     launch::SlotInputRecorder input;
@@ -155,12 +183,13 @@ struct Session::SlotRecorder {
 private:
     static constexpr auto limit = std::numeric_limits<std::int64_t>::max();
     std::uint64_t expectedIncarnation = 0, capturedTransportRevision = 0, capturedTempoRevision = 0;
+    std::uint64_t takeToken = 0, sliceToken = 0;
     bool autoStart = false, stoppedDevice = false, interruptedAtBoundary = false;
     std::optional<std::int64_t> pendingTick, beginStream, endStream, tempoEndStream;
     std::int64_t pendingSample = 0;
     double firstBpm = 0;
-    const AudioIo* slice = nullptr;
-    launch::SlotRecordingWindow window{};
+    std::optional<std::int64_t> performedStop;
+    std::optional<std::uint64_t> midiEpoch;
     std::array<launch::SlotMidiInput, LiveMidiInput::maximumSliceEvents> events{};
     std::size_t eventCount = 0;
     // LiveMidiInput takes one FIFO snapshot, bounded by maximumSliceEvents.
@@ -171,9 +200,7 @@ private:
             self.events.data()[self.eventCount++] = {scheduled, received, event, port};
         },
         [](void* opaque, std::uint64_t epoch) noexcept {
-            auto& self = *static_cast<SlotRecorder*>(opaque);
-            self.input.process(*self.slice, self.window, std::span(self.events.data(), self.eventCount), epoch);
-            self.slice = nullptr;
+            static_cast<SlotRecorder*>(opaque)->midiEpoch = epoch;
         }};
 };
 

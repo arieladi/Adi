@@ -238,6 +238,10 @@ struct LaunchTempoBank {
 /// slice before rendering, then each track source reads its own ranges.
 class LaunchAudioRuntime {
 public:
+    struct RecordingStopObserver {
+        void* context;
+        void (*performed)(void*, std::uint64_t token, std::int64_t streamSample) noexcept;
+    };
     LaunchAudioRuntime(std::shared_ptr<const LaunchAudioProject>, std::vector<std::int64_t> tracks,
                        std::int32_t maxFrames,
                        std::shared_ptr<const LaunchAudioProject> beforeClock = {},
@@ -256,7 +260,8 @@ public:
                void (*observer)(void*, const LaunchTransition&, std::int64_t) noexcept,
                void* sceneObserverContext = nullptr,
                void (*sceneObserver)(void*, const LaunchSceneTransition&, std::int64_t) noexcept = nullptr,
-               LaunchCaptureBuffer* capture = nullptr) noexcept;
+               LaunchCaptureBuffer* capture = nullptr,
+               RecordingStopObserver slotStop = {nullptr,nullptr}) noexcept;
     void finish() noexcept;
     void finish(LaunchAudioDriver& driver) noexcept { finish(); driver.finishRanges(); }
     void overlay(std::int64_t track, const NodeIo&, std::span<std::uint8_t> replaces = {}) const noexcept;

@@ -336,6 +336,7 @@ void Launcher::adopt(const LaunchBlock& block, const LaunchView& view, LaunchSin
         incarnation_ = block.incarnation;
         userScene_.reset();
         followScene_.reset();
+        slotRecordingStop_.reset();
         sceneOrdinal_ = 0;
         lastPreparedScene_ = 0;
         stoppedPreparedAllThrough_ = 0;
@@ -432,6 +433,8 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
         const auto preparedThrough = std::max({request.preparedSceneToken,
             block.preparedScene ? block.preparedScene->token : 0, userScene_ ? userScene_->preparedToken : 0});
         if (all) {
+            // A recorder may own an empty slot or a track with no playback lane.
+            if (request.slotRecordingToken) slotRecordingStop_ = {request.slotRecordingToken,stop.tick};
             // A published clock still settles when the owner cannot withdraw it.
             // Its followers and scene Follow Action are canceled independently.
             if (userScene_ && !userScene_->preparedToken) userScene_.reset();
@@ -1063,6 +1066,7 @@ bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& vie
             return fresh(track.user) && (track.user->action == Action::Start ||
                 (emptySceneStartsStoppedTransport && track.user->sceneGesture));
         })) return true;
+    slotRecordingStop_.reset();
     if (userScene_ && userScene_->admission == admission_) {
         const auto scene = *userScene_;
         userScene_.reset();
@@ -1110,6 +1114,7 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
         cancelSceneFollow();
     }
     if (nextSample_ >= 0 && block.sample != nextSample_) {
+        slotRecordingStop_.reset(); // slot takes require a continuous, unlooped clock
         // A natural loop must still reach a grid deadline even if the loop is
         // shorter than its grid. An explicit locate resolves its new grid.
         for (auto& track : active) {
@@ -1191,6 +1196,14 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
         const auto pending = *next;
         next.reset();
         settleScene(pending,fromFollow,true,block,view,sink,cursor);
+    }
+    if (slotRecordingStop_) {
+        const auto offset = offsetAt(block,slotRecordingStop_->tick);
+        if (offset < block.frames) {
+            if (sink.slotRecordingStopped)
+                sink.slotRecordingStopped(sink.context,slotRecordingStop_->token,offset);
+            slotRecordingStop_.reset();
+        }
     }
     nextSample_ = block.sample + block.frames;
     nextTick_ = atSample(block,nextSample_);

@@ -186,6 +186,7 @@ struct LaunchSink {
     // Validate the performed source against the current prepared settings.
     bool (*clipFollowEnabled)(void*, std::int64_t clip) noexcept = nullptr;
     bool (*sceneFollowEnabled)(void*, std::int64_t scene) noexcept = nullptr;
+    void (*slotRecordingStopped)(void*, std::uint64_t token, std::int32_t offset) noexcept = nullptr;
 };
 
 /// One owner posts gestures and one driver renders. Capacity and all scratch
@@ -343,6 +344,11 @@ private:
     std::size_t trackCount_ = 0;
     std::uint64_t incarnation_ = 0, runSerial_ = 0, followPass_ = 0, admission_ = 0;
     std::optional<ScenePending> userScene_, followScene_;
+    struct SlotRecordingStop {
+        std::uint64_t token;
+        std::int64_t tick;
+    };
+    std::optional<SlotRecordingStop> slotRecordingStop_;
     std::uint64_t sceneOrdinal_ = 0;
     std::uint64_t lastPreparedScene_ = 0, stoppedPreparedAllThrough_ = 0;
     bool stopAllSuppressesSceneFollow_ = false;

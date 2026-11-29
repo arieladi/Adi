@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/controller_data.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/engine/launcher.hpp"
 #include "adi/engine/slot_recording.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/launch_quantization.hpp"
@@ -367,7 +368,7 @@ void routedMidiSlots() {
             "one Undo and Redo cover all routed slots and leave Arrangement alone");
 }
 
-void liveSlotDriver() {
+void liveSlotDriver(bool stopAll = false) {
     Project project;
     project.db().exec("INSERT INTO tracks(id,kind,name) VALUES(99,'master','Main');"
         "UPDATE tracks SET record_armed=1 WHERE id IN(21,22);"
@@ -390,6 +391,27 @@ void liveSlotDriver() {
     Session session;
     session.graph().setFadeFrames(0);
     require(session.load(*project.store, {}, {1, 48000, 64}), "load the real slot recording graph");
+    const auto stopSlots = [&](auto incarnation) {
+        OpRequest stop;
+        stop.opType = "session.stopAll";
+        stop.payload = {{"incarnation", incarnation}};
+        require(OpJournal(*project.store).commit(stop).ok, "audit the held Stop All control");
+    };
+    if (stopAll) {
+        stopSlots(session.launchIncarnation());
+        float sample = 0.0f;
+        float* output[]{&sample};
+        AudioIo io;
+        io.out = output;
+        io.numOut = 1;
+        io.frames = 1;
+        session.process(io);
+        std::array<LaunchTrackStatus, 2> tracks;
+        LaunchStatusHeader header;
+        require(session.readLaunchStatus(tracks, header) && header.trackCount == tracks.size() &&
+                std::ranges::all_of(tracks, [](const auto& track) { return track.source == LaunchTrackSource::Silence; }),
+                "prepare silent playback lanes before recording the slots");
+    }
     session.transport().locate(5970);
     session.transport().play();
     const std::array<std::int64_t, 1> arrangementMidi{22};
@@ -438,11 +460,14 @@ void liveSlotDriver() {
     };
     block(0);
     require(session.slotRecordingState() == SlotRecordingState::Recording, "Global start falls 30 frames inside first callback");
-    session.stopSlotRecording();
+    if (stopAll) stopSlots(session.launchIncarnation());
+    else session.stopSlotRecording();
     for (std::int64_t frame = 64; frame < 6144; frame += 64) {
         block(frame);
         if (frame < 6016) require(!session.pollSlotRecording(), "drain while waiting for the Global stop");
     }
+    require(session.slotRecordingState() == SlotRecordingState::Complete,
+            "the performed Stop All closes the mixed slot take on its quantized sample");
     std::optional<SlotRecordingResult> take;
     for (int attempt = 0; !take && attempt < 5000; ++attempt) {
         take = session.pollSlotRecording();
@@ -483,6 +508,76 @@ void liveSlotDriver() {
     require(History(*project.store).undo().ok && project.scalar("SELECT count(*) FROM clip_slots") == 0 &&
             project.scalar("SELECT count(*) FROM clips WHERE id IN(31,32)") == 2,
             "one Undo removes both live slots and retains both Arrangement clips");
+}
+
+void liveSlotStopAllOwnership() {
+    Project project;
+    project.db().exec("INSERT INTO tracks(id,kind,name) VALUES(99,'master','Main');"
+        "UPDATE tracks SET record_armed=1 WHERE id=22;"
+        "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120) ON CONFLICT(pos_ticks) DO UPDATE SET bpm=120");
+    OpRequest grid;
+    grid.opType = "transport.setLaunchQuantization";
+    grid.payload = {{"code", static_cast<std::int64_t>(LaunchQuantization::Sixteenth)}};
+    require(OpJournal(*project.store).commit(grid).ok, "save the sixteenth Session launch grid");
+    Session session;
+    require(session.load(*project.store, {}, {1, 48000, 64}), "load the slot stop ownership graph");
+    session.transport().locate(5970);
+    session.transport().play();
+    AudioRecordingSpec format;
+    format.sampleRate = 48000;
+    format.maxFrames = 64;
+    format.workFolder = project.dir.path();
+    std::string error;
+    const std::array targets{SlotRecordingTarget{{22, 11}, {}}};
+    require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
+
+    std::int64_t stream = 700;
+    const auto block = [&] {
+        std::array<float, 64> samples{};
+        float* output[]{samples.data()};
+        AudioIo io;
+        io.out = output;
+        io.numOut = 1;
+        io.frames = static_cast<std::int32_t>(samples.size());
+        io.streamTimeSamples = stream;
+        auto render = session.beginRender();
+        require(render.process(io, false), "render the slot stop graph with Arrangement recording off");
+        stream += io.frames;
+    };
+    block();
+    const LaunchRequest stop{LaunchRequestKind::StopAll, {}, {}, {}, session.launchIncarnation()};
+    require(session.postLaunchGesture(std::span(&stop, 1)), "post Stop All for the first take");
+    block(); // admit the first stop at timeline sample 12000
+    session.cancelSlotRecording();
+    block();
+    const auto first = session.pollSlotRecording();
+    require(first && first->state == SlotRecordingState::Cancelled, "drain the old take before its queued stop");
+    require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
+    while (stream <= 700 + 6030) block();
+    require(session.slotRecordingState() == SlotRecordingState::Recording,
+            "old Stop All at the new take's start cannot stop its newer owner");
+
+    auto stale = stop;
+    ++stale.incarnation;
+    const std::array invalidGesture{stop,
+        LaunchRequest{LaunchRequestKind::StopTrack, 999, {}, {}, session.launchIncarnation()}};
+    require(session.postLaunchGesture(std::span(&stale, 1)) && session.postLaunchGesture(invalidGesture),
+            "queue a stale-incarnation stop and a wholly invalid batch");
+    while (stream <= 700 + 12030) block();
+    require(session.slotRecordingState() == SlotRecordingState::Recording,
+            "stale incarnation and an invalid atomic batch leave the current take recording");
+    require(session.postLaunchGesture(std::span(&stop, 1)), "post Stop All for the current take");
+    while (stream <= 700 + 18030) block();
+    const auto second = session.pollSlotRecording();
+    require(second && second->state == SlotRecordingState::Complete && second->frames == 12000,
+            "a Stop All for the current take finishes at its own performed grid");
+
+    require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
+    require(session.postLaunchGesture(std::span(&stop, 1)), "post Stop All while the next take is still armed");
+    while (stream <= 700 + 24030) block();
+    const auto third = session.pollSlotRecording();
+    require(third && third->state == SlotRecordingState::Cancelled && third->frames == 0,
+            "a Stop All at its own take's starting sample cancels without recording a frame");
 }
 
 void liveSlotQueuedGrid() {
@@ -613,6 +708,8 @@ int main() {
         midiOnly();
         routedMidiSlots();
         liveSlotDriver();
+        liveSlotDriver(true);
+        liveSlotStopAllOwnership();
         liveSlotQueuedGrid();
         liveSlotDriverInterruptions();
         std::printf("Session slot recording preserves literal PCM and routed MIDI with one Undo.\n");

@@ -4320,8 +4320,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
             ? session_.midiInputCapture_.get() : nullptr;
         const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
         const auto* slotTap = slotRecorder ? slotRecorder->prepareTap(io, transport, *timing) : nullptr;
-        // The input ring invokes the slot recorder before the graph can write
-        // back into physically aliased output buffers.
+        // Keep raw MIDI until the driver has resolved any Stop All at this slice.
         session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
                                     {{}, 0, playClock}, capture, punch, punchWindow, slotTap);
         session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
@@ -4340,8 +4339,9 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         const TimingView* timing;
         InputMonitors* monitors;
         const MidiHardwareSink* midi;
+        SlotRecorder* slotRecorder;
     };
-    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr, midiSink};
+    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr, midiSink, slotRecorder};
     const auto render = [](void* raw, std::span<const std::int64_t> tracks,
                            std::span<const std::int64_t> resampling, const AudioIo* mainOutput) noexcept {
         const auto& call = *static_cast<RenderContext*>(raw);
@@ -4359,10 +4359,16 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
             const auto launchBlock = call.timing->launchBlock(call.block.frames,call.driver.graph_.generation());
             runtime->begin(*launcher, launchBlock, liveSession.transport_,
                            call.block.streamTimeSamples, call.driver.launchObserverContext_, call.driver.launchObserver_,
-                           call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_);
+                           call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_,
+                           {call.slotRecorder, [](void* rawRecorder, std::uint64_t token, std::int64_t sample) noexcept {
+                               if (auto* recorder = static_cast<SlotRecorder*>(rawRecorder))
+                                   recorder->performStop(token,sample);
+                           }});
         } else if (launcher) {
             launcher->suspend();
         }
+        // Capture physical input before graph nodes can overwrite aliased buffers.
+        if (call.slotRecorder) call.slotRecorder->finishTap(call.block);
         const bool rendered = call.driver.graph_.process(call.block, resampling);
         if (runtime && launcher) runtime->finish(*launcher);
         liveSession.midiHardwareSink_ = nullptr;
@@ -4432,14 +4438,19 @@ bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcep
     const auto stops = [](const LaunchRequest& request) {
         return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll;
     };
-    if (timing->preparedScene && timing->preparedScene->token > launchAudioDriver_->performedSceneToken() &&
-        std::ranges::any_of(requests, stops)) {
+    const auto stopAll = [](const LaunchRequest& request) { return request.kind == LaunchRequestKind::StopAll; };
+    const auto preparedToken = timing->preparedScene &&
+        timing->preparedScene->token > launchAudioDriver_->performedSceneToken() ? timing->preparedScene->token : 0;
+    if (std::ranges::any_of(requests, stopAll) || (preparedToken && std::ranges::any_of(requests, stops))) {
         std::array<LaunchRequest, LaunchGestureQueue::capacity> stamped;
         if (requests.size() > stamped.size()) return false;
         const auto gesture = std::span(stamped).first(requests.size());
         std::ranges::copy(requests, gesture.begin());
-        for (auto& request : gesture)
-            if (stops(request)) request.preparedSceneToken = timing->preparedScene->token;
+        const auto recordingToken = slotRecorder_ ? slotRecorder_->stopToken() : 0;
+        for (auto& request : gesture) {
+            if (preparedToken && stops(request)) request.preparedSceneToken = preparedToken;
+            if (stopAll(request)) request.slotRecordingToken = recordingToken;
+        }
         return launchAudioDriver_->post(gesture);
     }
     return launchAudioDriver_->post(requests);

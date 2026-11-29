@@ -63,6 +63,8 @@ struct LaunchRequest {
     // Stop may reach a callback still rendering the graph before a timed
     // scene. Its owner stamps the pending clock so that scene cannot restart it.
     std::uint64_t preparedSceneToken = 0;
+    // The Session owner binds Stop All to the slot take alive when it posts.
+    std::uint64_t slotRecordingToken = 0;
     bool operator==(const LaunchRequest &) const = default;
 };
 
