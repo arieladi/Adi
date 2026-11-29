@@ -21158,6 +21158,17 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "a click opens the editor at the plug-in's own size, never scaled, on top, the wrench lit [P:7.5-floating#1]");
 #if JUCE_WINDOWS
     {
+        if (GetEnvironmentVariableW(L"ADI_TEST_SC313_FOREGROUND", nullptr, 0) != 0) {
+            const auto foregroundHandle = GetForegroundWindow();
+            const auto testingProcess = GetCurrentProcessId();
+            DWORD foregroundProcess = 0;
+            if (foregroundHandle != nullptr)
+                GetWindowThreadProcessId(foregroundHandle, &foregroundProcess);
+            const char *observed = foregroundHandle == nullptr ? "none"
+                                  : foregroundProcess == testingProcess ? "self" : "other";
+            std::printf("SC-313 foreground=%s foreground_pid=%lu test_pid=%lu\n",
+                        observed, foregroundProcess, testingProcess);
+        }
         class NativeStyleWindow final : public juce::Component {
             class NativeStylePeer final : public UiFakePeer {
               public:
