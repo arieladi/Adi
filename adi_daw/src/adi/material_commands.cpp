@@ -52,6 +52,18 @@ void copyImport(const fs::path& source,const fs::path& target,std::stop_token st
     output.close();
     if(!output || total!=expected)throw std::runtime_error("import copy close/size check failed");
 }
+
+bool materialTargetInSong(const fs::path& folder, const fs::path& target) {
+    const auto relative = target.lexically_relative(folder);
+    if (relative.empty() || relative.has_root_path() || *relative.begin() == ".." || relative == ".")
+        return false;
+    const auto parent = target.parent_path();
+    std::error_code error;
+    if (!fs::is_directory(fs::symlink_status(parent, error)) || error)
+        return false;
+    const auto physical = fs::relative(parent, folder, error);
+    return !error && physical == relative.parent_path();
+}
 }
 struct MaterialFiles {
     struct RetainedCopy {
@@ -63,10 +75,29 @@ struct MaterialFiles {
     std::optional<RetainedCopy> retained;
     bool published=false,committed=false;
     std::stop_token stop;
+    fs::path keptRenderFolder;
+    std::optional<media::FileIdentity> deliveredIdentity;
+
+    std::error_code rollback() noexcept {
+        if (!published || committed) return {};
+        published = false;
+        try {
+            if (!keptRenderFolder.empty()) {
+                if (!deliveredIdentity || !materialTargetInSong(keptRenderFolder, target))
+                    return std::make_error_code(std::errc::state_not_recoverable);
+                return media::removePublishedFile(target, *deliveredIdentity);
+            }
+            std::error_code error;
+            fs::remove(target, error);
+            return error;
+        } catch (...) {
+            return std::make_error_code(std::errc::io_error);
+        }
+    }
     ~MaterialFiles() {
-        std::error_code ec;
-        if(published && !committed)fs::remove(target,ec);
-        fs::remove_all(directory,ec);
+        (void)rollback();
+        std::error_code cleanup;
+        fs::remove_all(directory, cleanup);
     }
 };
 namespace {
@@ -523,6 +554,7 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
         if(!result.edit.ok)return result;
         result.edit.options.expectHead.emplace(expected);
         result.files.front()->stop=control.stop;
+        result.files.front()->keptRenderFolder=media::projectFolder(store);
         if(options.replace) {
             edit_plan::Options placement{job.session.sampleRate,{}};
             placement.policy.automationFollowsClips=false; // Replace material while leaving its mixer controls live.
@@ -560,7 +592,18 @@ bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string
     fs::copy_file(files.staged, publication, fs::copy_options::none);
     const auto copied = media::blake3File(publication, files.stop);
     if (!copied || copied.hex != files.hash) { error = "material changed while staging publication"; return false; }
+    const auto folder = media::projectFolder(db);
+    const auto relative = files.target.lexically_relative(folder);
+    const auto targetStillInSong = [&] { return materialTargetInSong(folder, files.target); };
+    if (!targetStillInSong()) {
+        error = "song audio directory changed before material publication";
+        return false;
+    }
     const auto published = media::publishFile(publication, files.target, {}, media::PublishPolicy::AtomicOnly);
+    if (!targetStillInSong()) {
+        error = "song audio directory changed during material publication";
+        return false;
+    }
     if (published.status == media::PublishStatus::exists) {
         // Undo retains owned media for redo. Reuse an identical regular file;
         // this commit must never remove pre-existing bytes on failure.
@@ -568,7 +611,7 @@ bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string
         const auto status = fs::symlink_status(files.target, statusError);
         if (!statusError && fs::is_regular_file(status)) {
             const auto existing = media::blake3File(files.target, files.stop);
-            if (existing && existing.hex == files.hash) return true;
+            if (existing && existing.hex == files.hash && targetStillInSong()) return true;
         }
     }
     if (published.status != media::PublishStatus::published) {
@@ -577,12 +620,18 @@ bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string
         return false;
     }
     files.published = true;
+    files.deliveredIdentity = published.identity;
     if (observePublication && published.durabilityConfirmed && published.identity) {
         const auto verified = media::blake3FileWithRevision(files.target, files.stop);
-        const auto relative = files.target.lexically_relative(media::projectFolder(db));
+        if (!targetStillInSong()) {
+            // This pathname may now refer to another project's files. Leave
+            // cleanup to the owner of the changed directory instead of unlinking.
+            files.published = false;
+            error = "song audio directory changed during material verification";
+            return false;
+        }
         if (verified.hash && verified.hash.hex == files.hash && verified.revision &&
-            verified.revision->identity == *published.identity && !relative.empty() &&
-            !relative.has_root_path() && *relative.begin() != ".." && relative != ".")
+            verified.revision->identity == *published.identity)
             observePublication(db, {relative, files.hash, *verified.revision, published});
     }
     return true;
@@ -613,10 +662,10 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor,
     auto result = commitPrepared(store, prepared, actor);
     for (const auto& files : material.files) {
         if (result.ok) files->committed = true;
-        else if (files->published && !files->committed) {
-            std::error_code error;
-            fs::remove(files->target, error);
-            if (!error) files->published = false;
+        else if (const auto error = files->rollback(); error) {
+            if (!result.error.empty()) result.error += "; ";
+            result.error += "rollback retained or changed public media: " + media::pathUtf8(files->target) +
+                " (" + error.message() + ")";
         }
     }
     return result;

@@ -39,6 +39,7 @@
 #include <span>
 #include <utility>
 namespace adi::recording { struct RecordingEdit; }
+namespace adi::render { class FreezeRecipeMemo; }
 namespace adi::engine { struct PendingArrangementClip; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
 namespace adi::media { class MediaRetirementLedger; }
@@ -333,6 +334,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     // One track render at a time. The window thread owns plug-in life cycles
     // and the final edit, while the worker reads and renders its own snapshot.
     void configureFreezeTail(double seconds) noexcept;
+    // Owner-only. Disable to bypass recipe reuse. A worker retains its capture option.
+    void configureFreezeRecipeReuse(bool enabled);
+    // The caller supplies song ownership policy. A new job retains the current ledger.
+    void configureTrackRenderRetirement(std::shared_ptr<const media::MediaRetirementLedger>);
     void configureTrackRenderDispatch(std::function<void(std::function<void()>)> post);
     bool freezeTrack(std::int64_t track);
     bool unfreezeTrack(std::int64_t track);
@@ -591,6 +596,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::unique_ptr<TrackRenderWork> trackRender_;
     std::optional<std::string> trackRenderStatus_;
     std::function<void(std::function<void()>)> postTrackRenderHost_;
+    std::shared_ptr<render::FreezeRecipeMemo> freezeRecipeMemo_;
+    std::shared_ptr<const media::MediaRetirementLedger> trackRenderRetirement_;
     double freezeTailSeconds_ = 4.0;
     SongTrashFactory songTrashFactory_;
     engine::ParamOps parameterOps_; // destroyed before Session and its instances
