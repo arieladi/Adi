@@ -102,6 +102,50 @@ bool post(Launcher& launcher, const LaunchRequest& value) {
     return launcher.post(std::span(&value,1));
 }
 
+void idleClockFenceKeepsNewIngressForTheNextBlock() {
+    const std::array slots{slot(1,1,11)};
+    const LaunchView view{tracks, slots, scenes};
+    const int rate = 48000;
+    const auto start = request(LaunchRequestKind::SlotPress,1,1,11);
+    const auto initial = block(0,64,rate,LaunchQuantization::None);
+    const auto cut = block(64,64,rate,LaunchQuantization::None);
+    const auto following = block(128,64,rate,LaunchQuantization::None);
+    {
+        Launcher launcher(2);
+        Output output;
+        check(launcher.process(initial,view,output.sink()), "establish the real idle scheduler prefix");
+        const auto previousAllocations = allocations;
+        countAllocations = true;
+        const bool frozen = launcher.freezeIdleClock(cut);
+        const bool posted = post(launcher,start);
+        const bool rendered = launcher.process(cut,view,output.sink());
+        countAllocations = false;
+        check(frozen && posted && rendered && output.edgeCount==0 && allocations==previousAllocations,
+              "a press after the idle fence is retained without a transition or allocation");
+        check(launcher.process(following,view,output.sink()) && output.edgeCount==1 &&
+              output.edges.front().sample==128 && output.edges.front().newClip==11 &&
+              !launcher.freezeIdleClock(block(192,64,rate,LaunchQuantization::None)),
+              "the next block consumes that press once and the resulting run prevents a new idle fence");
+    }
+    {
+        Launcher launcher(2);
+        Output output;
+        check(launcher.process(initial,view,output.sink()) && post(launcher,start) &&
+              !launcher.freezeIdleClock(cut) && launcher.process(cut,view,output.sink()) &&
+              output.edgeCount==1 && output.edges.front().sample==64,
+              "a press already visible at the cut keeps the ordinary clock and due callback");
+    }
+    {
+        Launcher launcher(2);
+        Output output;
+        check(launcher.process(initial,view,output.sink()) && launcher.freezeIdleClock(cut) && post(launcher,start),
+              "a private cut can still be withdrawn after its fence sees a later press");
+        launcher.releaseIdleClock();
+        check(launcher.process(cut,view,output.sink()) && output.edgeCount==1 && output.edges.front().sample==64,
+              "releasing the idle fence restores the old callback's ordinary ingress");
+    }
+}
+
 void scenesAtSampleBoundaries() {
     const std::array slots{slot(1,1,11), slot(1,2,12), slot(2,1,21)};
     const LaunchView view{tracks, slots, scenes};
@@ -1146,6 +1190,7 @@ void captureRetargetWaitsForTheRenderedView() {
 }
 
 int main() {
+    idleClockFenceKeepsNewIngressForTheNextBlock();
     scenesAtSampleBoundaries();
     pressesAdjacentToGrid();
     modesAndHandover();

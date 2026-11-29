@@ -1389,6 +1389,48 @@ void LaunchAudioRuntime::attachPairedStopEndpoints(LaunchAudioDriver& driver) no
     }
 }
 
+bool LaunchAudioRuntime::hasIndependentIdleClockBank() const noexcept {
+    if (!project_->stored() || beforeClock_ || !timedRawPlan_.empty()) return false;
+    const auto view = project_->view();
+    if (view.slots.size() != 1 || view.scenes.size() != 1 || tracks_.empty()) return false;
+    const auto& slot = view.slots.front();
+    const auto* clock = project_->sceneClock(view.scenes.front());
+    const auto* follow = project_->followPlayer();
+    const auto* clip = project_->clip(slot.clip);
+    return clip && (!clock || (!clock->bpm && !clock->signature)) &&
+        (!follow || !follow->hasClipOrSceneActions(slot.clip)) && slot.mode == LaunchMode::Trigger &&
+        !slot.legato && !slot.fade && slot.loopEndTick <= slot.loopStartTick && slot.physicalStartFrame >= 0 &&
+        slot.physicalFrames > 0 && !project_->isMidiTrack(slot.track) && hasTrack(slot.track) &&
+        !clip->usesPages() && !clip->followsTempo() && !clip->legacyAperture() && clip->latencySamples() == 0;
+}
+
+std::shared_ptr<LaunchAudioRuntime> LaunchAudioRuntime::cloneIdleClockBank() const {
+    auto clone = std::make_shared<LaunchAudioRuntime>(project_, tracks_, maxFrames_, nullptr, 0, gainRevision());
+    clone->pinned_ = pinned_;
+    return clone;
+}
+
+bool LaunchAudioRuntime::freezeIdleClock(LaunchAudioDriver& driver, const LaunchAudioRuntime& previous,
+                                         LaunchBlock installed, const Transport& transport) const noexcept {
+    if (active_ || previous.active_ || beforeClock_ || previous.beforeClock_ || !project_->stored() ||
+        project_ != previous.project_ || gainRevision() != previous.gainRevision() ||
+        maxFrames_ != previous.maxFrames_ || tracks_.empty() || tracks_.size() != previous.tracks_.size() ||
+        !std::equal(tracks_.data(), tracks_.data()+tracks_.size(), previous.tracks_.data()) ||
+        !transport.playing() || transport.looping() || !driver.wasPlaying_ ||
+        transport.revision() != driver.transportRevision_ || transport.position() != driver.nextTimelineSample_ ||
+        driver.tailCount_ || driver.retainedCount_ || driver.retiringCount_ || driver.nativeReblockResume_ ||
+        !driver.gains_.idleOnDriver())
+        return false;
+    installed.sample = transport.position();
+    installed.incarnation = incarnation();
+    installed.followPass = driver.pass_;
+    return driver.launcher_.freezeIdleClock(installed);
+}
+
+void LaunchAudioRuntime::releaseIdleClock(LaunchAudioDriver& driver) const noexcept {
+    driver.launcher_.releaseIdleClock();
+}
+
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,
         LaunchBlock previous, LaunchBlock candidate, const Transport& transport, const TimedSceneLatency& latency) noexcept {
     if (active_ || outgoing.active_ || !beforeClock_ || !project_->stored() ||
@@ -2303,11 +2345,12 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         context.media = mediaAt(block.sample).get();
         context.view = context.media->view();
         context.view.tracks = tracks_;
-        driver.gains_.begin(block, tracks_, gainRevision(), &driver,
-            [](const void* raw, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept {
-                const auto* retained = static_cast<const LaunchAudioDriver*>(raw)->retainedFor(track,clip,run);
-                return retained ? retained->gainRevision : std::uint64_t{0};
-            });
+        if (!driver.launcher_.idleClockFrozen(block))
+            driver.gains_.begin(block, tracks_, gainRevision(), &driver,
+                [](const void* raw, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept {
+                    const auto* retained = static_cast<const LaunchAudioDriver*>(raw)->retainedFor(track,clip,run);
+                    return retained ? retained->gainRevision : std::uint64_t{0};
+                });
         if (!driver.launcher_.process(block, context.view, sink))
             break;
         context.offset += block.frames;

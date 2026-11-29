@@ -39,6 +39,7 @@ public:
     explicit LaunchClipGainEdits(std::size_t maximumTracks);
 
     [[nodiscard]] bool post(const LaunchClipGainEdit&, std::uint64_t pcmRevision) noexcept;
+    [[nodiscard]] bool idleOnDriver() const noexcept;
     // Returns the actual PCM revision for an independently retained run.
     using RetainedRevision = std::uint64_t (*)(const void*,std::int64_t,std::int64_t,std::uint64_t) noexcept;
     void begin(const LaunchBlock&, std::span<const std::int64_t> tracks, std::uint64_t pcmRevision,

@@ -31,6 +31,13 @@ LaunchClipGainEdits::Track* LaunchClipGainEdits::findTrack(std::int64_t id) noex
     return track == active.end() || track->id != id ? nullptr : &*track;
 }
 
+bool LaunchClipGainEdits::idleOnDriver() const noexcept {
+    if (read_.load(std::memory_order_relaxed) != written_.load(std::memory_order_acquire)) return false;
+    for (std::size_t i = 0; i < count_; ++i)
+        if (active_[i].pending) return false;
+    return true;
+}
+
 void LaunchClipGainEdits::begin(const LaunchBlock& block, std::span<const std::int64_t> ids,
                                std::uint64_t pcmRevision, const void* retainedContext,
                                RetainedRevision retainedRevision) noexcept {

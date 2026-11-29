@@ -3153,7 +3153,8 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
                    current->source.sameConnection(expected.source) && appliedSource_.sameConnection(expected.source) &&
                    current->stamp == expected.stamp;
         };
-        if ((receipt && (launchAudioDriver_ || (previous && previous->timedCutSample>=0))) ||
+        if ((receipt && previous && (previous->timedCutSample>=0 ||
+                (launchAudioDriver_ && !canStageIdleLinkBank(*previous)))) ||
             !frozenSources_.empty() || !frozenGroupChildren_.empty() || gestureClips(gestureRuntime_) ||
             !samePreimage()) {
             error_ = "external tempo requires the current authored Arrangement generation";
@@ -3210,7 +3211,16 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             const auto key = linkSourceRetryKey(store);
             return key && retry.key && key->matches(*retry.key) && clips->currentRetryBacking();
         };
-        if (timing->linkFirstSlice) timing->deferredLinkClips = clips;
+        if (timing->linkFirstSlice) {
+            timing->deferredLinkClips = clips;
+            if (previous->launchAudio) {
+                timing->launchSource = previous->launchSource;
+                timing->launchAudio = previous->launchAudio->cloneIdleClockBank();
+                const auto& bank = *storedLaunchProject_;
+                for (const auto track : timing->launchAudio->routedTracks())
+                    clips->attachLaunchAudio(track, timing->launchAudio, !bank.isMidiTrack(track), clips_.get());
+            }
+        }
         clips->setRequestSnapshotProbeForTest(probeForTest);
         prepareInputMonitors(*timing, model_, *clips);
         timing->midiHardware = previous->midiHardware;
@@ -3423,11 +3433,20 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     return setExternalTempoAt(store, bpm, tick, publishGuard, nullptr, nullptr);
 }
 
+bool Session::canStageIdleLinkBank(const TimingView& timing) const noexcept {
+    return launchAudioDriver_ && storedLaunchProject_ && timing.launchAudio && !timing.preparedScene &&
+        !preparedScene_ && timing.timedCutSample < 0 && timing.launchAudio->hasIndependentIdleClockBank() &&
+        timing.launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_;
+}
+
 std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const Store& store) const {
     if (spec_.offline || spec_.exporting || spec_.synchronousClipReads || !live_ ||
-        launchAudioDriver_ || selectionArmedTrack_ || !monitorInputs_.empty() ||
-        sqlite3_get_autocommit(store.db().getHandle()) == 0)
+        selectionArmedTrack_ || !monitorInputs_.empty() || sqlite3_get_autocommit(store.db().getHandle()) == 0)
         return std::nullopt;
+    if (launchAudioDriver_) {
+        const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+        if (!timing || !canStageIdleLinkBank(*timing)) return std::nullopt;
+    }
     DriverClock clock;
     if (!readDriverClock(clock) || !clock.playing || clock.loopEnd != 0) return std::nullopt;
     const auto preimage = authoredPreimage(store);
@@ -3501,7 +3520,8 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
             !gestureClips(gestureRuntime_) && !selected->settings.loopEnabled;
         const bool retained = retry->clips && retry->key && key->matches(*retry->key) &&
             retry->clips->currentRetryBacking();
-        const bool fresh = !retry->clips && receipt && selected && !selected->launchAudio && selected->timedCutSample < 0 &&
+        const bool fresh = !retry->clips && receipt && selected && selected->timedCutSample < 0 &&
+            (!selected->launchAudio || canStageIdleLinkBank(*selected)) &&
             graph_.isAnnouncedCurrent(*selected, receipt->request.generation) &&
             !selected->settings.hasLoop && !selected->settings.punchIn && !selected->settings.punchOut &&
             !recording_->pending() && !recordingForDevices_.load(std::memory_order_acquire) &&
@@ -4760,8 +4780,10 @@ bool Session::TimingView::admitLink(const void* context, const PublishedGraph& o
     if (!next || !next->linkFirstSlice || !next->deferredLinkClips) return false;
     const auto* current = dynamic_cast<const TimingView*>(oldGraph.transportState());
     if (!current || current->session != next->session || !next->session ||
-        next->session->launchAudioDriver_ || current->launchAudio || next->launchAudio ||
         current->timedCutSample>=0 || next->timedCutSample>=0) return false;
+    auto* launcher = next->session->launchAudioDriver_.get();
+    if (static_cast<bool>(current->launchAudio) != static_cast<bool>(next->launchAudio) ||
+        static_cast<bool>(next->launchAudio) != (launcher != nullptr)) return false;
     auto& receipt = *next->linkFirstSlice;
     const auto& offer = *static_cast<const LinkDriverOffer*>(context);
     const auto state = receipt.state();
@@ -4788,7 +4810,14 @@ bool Session::TimingView::admitLink(const void* context, const PublishedGraph& o
         !GraphHost::matchingPhysicalCompensation(oldGraph, newGraph, physicalBlock))
         return false;
     if (!next->sourceReadiness(transport, io.frames)) return false;
+    if (launcher && !next->launchAudio->freezeIdleClock(*launcher, *current->launchAudio,
+                                                      current->launchBlock(io.frames), transport)) {
+        next->deferredLinkClips->releaseReadiness();
+        if (receipt.reject()) offer.noteRejection(receipt.request);
+        return false;
+    }
     if (receipt.claim()) return true;
+    if (launcher) next->launchAudio->releaseIdleClock(*launcher);
     next->deferredLinkClips->releaseReadiness();
     offer.noteRejection(receipt.request);
     return false;
@@ -5340,6 +5369,8 @@ void Session::process(const AudioIo& io) noexcept {
 
 const Session::TimingView* Session::launchTimingForOwner() const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (timing && timing->linkFirstSlice && timing->linkFirstSlice->state() != LinkFirstSlice::State::Rendered)
+        return dynamic_cast<const TimingView*>(devices_.rebuildSpec().transportState.get());
     if (timing && timing->timedCutSample >= 0 && graph_.rejectedTimedCutGeneration(*timing))
         return dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
     return timing;

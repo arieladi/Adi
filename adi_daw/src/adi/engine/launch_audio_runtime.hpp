@@ -213,6 +213,13 @@ public:
                void (*sceneObserver)(void*, const LaunchSceneTransition&, std::int64_t) noexcept = nullptr,
                LaunchCaptureBuffer* capture = nullptr,
                std::uint32_t fixedTempoBpm = 0) noexcept;
+    // Owner only. Reserve sharing for one saved physical RAM Trigger.
+    [[nodiscard]] bool hasIndependentIdleClockBank() const noexcept;
+    [[nodiscard]] std::shared_ptr<LaunchAudioRuntime> cloneIdleClockBank() const;
+    [[nodiscard]] std::span<const std::int64_t> routedTracks() const noexcept { return tracks_; }
+    [[nodiscard]] bool freezeIdleClock(LaunchAudioDriver&, const LaunchAudioRuntime& previous,
+                                       LaunchBlock installed, const Transport&) const noexcept;
+    void releaseIdleClock(LaunchAudioDriver&) const noexcept;
     [[nodiscard]] bool reserveTimedRawScene(LaunchAudioDriver&, const LaunchAudioRuntime& outgoing,
         LaunchBlock previous, LaunchBlock candidate, const Transport&, const TimedSceneLatency&) noexcept;
     void finish() noexcept;

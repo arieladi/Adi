@@ -1170,6 +1170,26 @@ bool Launcher::freezeTimedScenePrefix(const LaunchBlock& block, std::uint64_t to
     return true;
 }
 
+bool Launcher::freezeIdleClock(const LaunchBlock& block) noexcept {
+    for (std::size_t i = 0; i < trackCount_; ++i) {
+        const auto& track = activeTracks_[i];
+        if (!track.run.arrangement || track.run.clip || track.user || track.back || track.gateStop ||
+            track.follow || track.repeat || track.sceneFollow || track.dueScene || track.regionEdit)
+            return false;
+    }
+    return freezeTimedScenePrefix(block, 0);
+}
+
+bool Launcher::idleClockFrozen(const LaunchBlock& block) const noexcept {
+    return timedPrefix_ && timedPrefix_->token == 0 && !block.arrangementWrap &&
+        timedPrefix_->sample == block.sample && timedPrefix_->incarnation == block.incarnation &&
+        timedPrefix_->followPass == block.followPass && !block.preparedScene;
+}
+
+void Launcher::releaseIdleClock() noexcept {
+    if (timedPrefix_ && timedPrefix_->token == 0) timedPrefix_.reset();
+}
+
 void Launcher::abandonSelectedScene(std::uint64_t token) noexcept {
     timedPrefix_.reset();
     if (userScene_ && userScene_->preparedToken == token) {

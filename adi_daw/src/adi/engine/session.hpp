@@ -695,6 +695,7 @@ private:
     struct ExternalTempoDraft;
     bool settleDeferredLinkDraft(bool revokeWaiting,const Store* = nullptr);
     void installExternalTempoDraft(ExternalTempoDraft&,const Store*);
+    [[nodiscard]] bool canStageIdleLinkBank(const TimingView&) const noexcept;
     [[nodiscard]] std::optional<LinkSourceRetry::Key> linkSourceRetryKey(const Store&) const;
     bool stageExternalTempo(const Store&, std::optional<double>, std::vector<rows::TempoEvent>&,
                             std::optional<std::int64_t> authoredResume, std::int64_t primeTick, bool followDriver,
