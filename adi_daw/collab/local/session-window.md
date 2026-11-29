@@ -53,7 +53,8 @@ repository).
 | r2: shell | `a8e4aadf4` | Round 2. The Session View in the shell: Tab, F3, the two-button switch on both views, the model rebuilt after each change and the status read each frame, edits through the OpSubmitter, launches through the application's launcher; the shell checks (`session_view_shell_fixture.hpp`). | slot 7, ui; validators passed | ui built (MSVC, JUCE, warnings as errors); 2 of 4 window suites passed. `adi_ui_shell_tests`: every Session check passed, but "generation-change frame allocates zero" (and its groups twin) FAILED: the frame read the store (`tableExists`) after each change. Real, mine; fixed in the next commit. `adi_ui_document_tests`: first save names the active project, slow plug-in loads (the load, as in round 1). |
 | r2: mixer | `95e4e86bb`, `1dc0587bf` | `MixerPanel::placement`: the Mixer View's strips under the Session View's columns; the store read once, on the first frame; a check that says where the strips stand when it fails. | slot 7, ui (at `b18f527f9`, the log after them); validators passed | 3 of 4 passed; both allocation checks pass again. `adi_ui_shell_tests`: one FAIL, "the mixer strips stand under the Session View's columns, Main's under the scenes": the two track strips stood under their columns, Main had none. `adi_ui_document_tests` passed this time (its round 1 failures were the load). |
 | r2: Main | `3cef02cda` | The placed strips come from the project's tracks, Main among them (I took the missing strip for the lanes' rows leaving Main out). | slot 7, all; validators passed | core built; 307 of 314 passed. Failed, none touching this round (round 2 changes nothing in `adi_core`): `adi_agent_log_tests` (the three writer checks, main's, see "main alone"), `adi_link_playback_tests` (tempo checks, main's), `adi_scan_cache_tests` and `adi_ui_document_tests` (the load, as in round 1), and three new to this log: `adi_recording_commands_tests` ("prime recorded clip"), `adi_project_files_tests` ("a busy external writer refuses promptly"), `adi_app_control_tests` ("receive its WebSocket reply"); rerun alone below. ui built; 2 of 4: `adi_ui_document_tests` (slow plug-in loads, the load) and `adi_ui_shell_tests` with the same one FAIL: still no Main strip. The cause was the check, not the code: the check's song (`Store::create` in this suite) has no Main track at all. |
-| r2: test's Main | `see below` | The check's song gets its Main track (as a new song has one), so Main's strip under the scenes is really checked; a title drag in the Session mixer part moves nothing until the drop reads the placed boxes (Unfinished 3). | slot 7, all, core filter of the five suites above that are not main's | see "State of the full check" |
+| r2: test's Main | `16022c5a9` | The check's song gets its Main track (as a new song has one), so Main's strip under the scenes is really checked; a title drag in the Session mixer part moves nothing until the drop reads the placed boxes (Unfinished 3). | slot 7, all, core filter of the five suites above that are not main's, and `adi_session_view_tests` | core built; 5 of 6 passed: alone, `adi_recording_commands_tests`, `adi_project_files_tests`, `adi_app_control_tests` and `adi_scan_cache_tests` pass (their failures above were the load), and `adi_session_view_tests`. `adi_ui_document_tests` failed on one check, "opening yields to the owner between slow plug-in loads" (452 s; a timing check, failing in every run tonight under eight sessions, passing alone in round 1). ui built; 3 of 4 passed: **`adi_ui_shell_tests` passed whole, every Session View check with it**; `adi_ui_document_tests` the same one timing check. |
+
 
 ## What was built
 
@@ -183,7 +184,20 @@ selection in view.
 
 ## State of the full check
 
-Clean but for three suites that fail on `origin/main` alone at `411b3a5ca` the same way (`adi_agent_log_tests`, `adi_link_playback_tests`, `adi_library_tests`; see Steps). Every suite this chain touches passed: `adi_session_view_tests` and the four window suites. Linux and macOS not run (no CI tonight).
+Round 2, at `16022c5a9` (the log's commit after it changes no code): the last "all" ran at `3cef02cda`
+(307 of 314 core, 2 of 4 ui), and the code change after it (`16022c5a9`: the shell check's Main track and
+the title-drag guard, both in the ui leg only) ran in "all" with a core filter: the ui leg whole (3 of 4)
+and every core suite that had failed for other reasons than main's own. What remains, and why:
+
+- `adi_agent_log_tests`, `adi_link_playback_tests`: fail on `origin/main` alone at `411b3a5ca` the same way
+  (round 1, "main alone"); the agent log's fix is `ab0196602` on `origin/win/adr-0269`.
+- `adi_ui_document_tests`, one check, "opening yields to the owner between slow plug-in loads": a timing
+  check that failed in every run tonight under eight sessions' load and passed alone in round 1. Round 2
+  touches nothing it runs (the root's Session side is in `adi_ui_shell` only, and this suite builds no
+  root).
+
+Every suite this chain touches passed: `adi_session_view_tests` and `adi_ui_shell_tests` (the panel and
+the shell checks). Linux and macOS not run (no CI tonight).
 
 ## Unfinished
 
@@ -207,6 +221,13 @@ Clean but for three suites that fail on `origin/main` alone at `411b3a5ca` the s
    should become the same Global Quantization chooser as the strip's once a saved song can hold a Session.
 8. Linux and macOS have not built round 2 (no CI tonight): it was written for `-Wconversion`, `-Wshadow`
    and `-Wsign-conversion` (no local named after a member function, casts spelled), unproved there.
+
+## Next round
+
+Start with: an unfiltered "all" on the head (slot 7); then Unfinished 3 (the title drop from the placed
+strips, with a check in `session_view_shell_fixture.hpp`) and 1 (Capture and Insert Scene: the
+application hands the launcher's publication sequence and head beside `sessionLauncher`); then merge
+`origin/main` again if it moved.
 
 ## Reserve
 
