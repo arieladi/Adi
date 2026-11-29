@@ -280,6 +280,7 @@ struct Clip {
     // worker must not even temporarily claim a page until rendering releases
     // or supersedes it. No callback allocation or shared ownership operation.
     std::array<Page*,slots> admitted{};
+    bool planSparseSegments = false; // audio consumer only
     // The cue lease spans all subreads of a single Session callback.
     bool cueAdmitted = false;
     std::array<std::atomic<std::int64_t>, slots> requests;
@@ -331,17 +332,30 @@ struct Clip {
         if(c<channels) return sample[c];
         return V{0};
     }
-    std::array<std::int64_t,slots> wanted(const Transport& t, std::int32_t frames,bool lookAhead=true) const noexcept {
+    [[nodiscard]] bool sparseNativePagePlan() const noexcept {
+        const auto lastSourceFrame = pageSourceEnd()-1;
+        return streamingWarp && lastSourceFrame/pageFrames >= static_cast<std::int64_t>(slots) &&
+            streamingWarp->hasVariableForwardNativeLaps();
+    }
+    std::array<std::int64_t,slots> wanted(const Transport& t, std::int32_t frames,bool lookAhead=true,
+                                         bool* completeWindow=nullptr) const noexcept {
         std::array<std::int64_t,slots> out; out.fill(-1);
+        if (completeWindow) *completeWindow = true;
         if (monitorInputOnly || !t.playing()) return out;
         std::size_t used = 0;
+        bool complete = true, mandatory = true;
         const auto sourceEnd = pageSourceEnd();
+        const bool sparse = sparseNativePagePlan();
         auto sourceRange = [&](std::int64_t from, std::int64_t count) {
             // sourceAt never reads at or past the effective source End.
-            if(from<0 || from>=sourceEnd || count<=0) return;
+            if(!complete || from<0 || from>=sourceEnd || count<=0) return;
             const auto last=std::min(sourceEnd,from+count)-1;
-            for(auto p=from/pageFrames;p<=last/pageFrames && used<slots;++p)
-                if(std::find(out.begin(),out.end(),p)==out.end()) out[used++]=p;
+            for(auto p=from/pageFrames;p<=last/pageFrames;++p) {
+                if (used==slots && (!mandatory || !sparse)) break;
+                if (std::find(out.begin(),out.end(),p)!=out.end()) continue;
+                if (used==slots) { complete=false; break; }
+                out[used++]=p;
+            }
         };
         auto timelineRange = [&](std::int64_t from, std::int64_t count) {
             if(from>=end || count<=0) return;
@@ -351,9 +365,10 @@ struct Clip {
             if (r3Warp) { sourceRange(from,to-from); return; }
             if (streamingWarp) {
                 const bool fits = sourceEnd > 0 && (sourceEnd-1)/pageFrames < static_cast<std::int64_t>(slots);
-                streamingWarp->sourceRanges(from, to-1, [&](audio::WarpSourceRange range) {
+                const bool covered = streamingWarp->sourceRanges(from, to-1, [&](audio::WarpSourceRange range) {
                     sourceRange(range.first, range.last-range.first);
-                }, fits ? sourceEnd : 0);
+                }, fits ? sourceEnd : 0,sparse);
+                if (mandatory && !covered) complete = false;
                 return;
             }
             auto n=from-start+offset;
@@ -385,6 +400,12 @@ struct Clip {
         // can restart at Start inside a callback, including after a long
         // run whose ordinary read-ahead no longer covers those pages.
         horizon(frames);
+        if (!complete) {
+            if (completeWindow) *completeWindow = false;
+            out.fill(-1);
+            return out;
+        }
+        mandatory = false;
         if (lookAhead) {
             timelineRange(warmStartFrame, warmStartFrames);
             horizon(ClipPlayback::readAheadFrames(rate));
@@ -851,7 +872,9 @@ public:
                 for(std::size_t clipIndex=0;clipIndex<clips.size();++clipIndex) {
                     auto* clip=clips[clipIndex];
                     clip->releaseAdmission();
-                    clip->request(clip->wanted(nextPlay,maxFrames));
+                    bool complete;
+                    const auto pages=clip->wanted(nextPlay,maxFrames,true,&complete);
+                    if (complete) clip->request(pages);
                 }
             }
             return;
@@ -891,10 +914,32 @@ public:
         for(std::size_t clipIndex=0;clipIndex<clips.size();++clipIndex) {
             auto* clip=clips[clipIndex];
             if(io.blockOffset==0){
-                const auto required=clip->wanted(transport,maxFrames,false);
-                clip->trimAdmission(required);
-                clip->request(clip->wanted(transport,maxFrames));
-                for(const auto number:required)if(number>=0)(void)clip->reserve(number);
+                bool complete;
+                const auto required=clip->wanted(transport,maxFrames,false,&complete);
+                clip->planSparseSegments = !complete;
+                if (complete) {
+                    clip->trimAdmission(required);
+                    clip->request(clip->wanted(transport,maxFrames));
+                    for(const auto number:required)if(number>=0)(void)clip->reserve(number);
+                }
+            }
+            if (clip->planSparseSegments) {
+                // A larger configured grant can fail while this physical segment fits.
+                // Keep the explicitly admitted block leases across its segments.
+                auto segment=transport;
+                segment.advance(io.blockOffset);
+                bool complete;
+                const auto required=clip->wanted(segment,io.frames,false,&complete);
+                if (!complete) continue;
+                if (!clip->cueAdmitted) {
+                    bool resident=true;
+                    for (const auto number:required) if (number>=0 && !clip->reserve(number)) resident=false;
+                    if (!resident) {
+                        clip->trimAdmission(required);
+                        clip->request(clip->wanted(segment,io.frames));
+                        for (const auto number:required) if (number>=0) (void)clip->reserve(number);
+                    }
+                }
             }
             if(clip->warpPending() ||
                (!intersects(*clip, firstSample, firstFrames) && !intersects(*clip, wrappedSample, wrappedFrames)))
@@ -2496,18 +2541,32 @@ void ClipPlayback::prefetchSource(Node& node, std::span<const Transport> candida
         std::array<std::int64_t, slots> requested;
         requested.fill(-1);
         auto count = std::size_t{0};
+        bool complete = true;
+        const bool sparse = clip.sparseNativePagePlan();
         for (const auto lookahead : {false, true}) {
+            if (!complete) break;
             for (const auto& candidate : candidates) {
-                for (const auto page : clip.wanted(candidate, source->maxFrames, lookahead)) {
-                    if (page < 0 || count == requested.size() ||
-                        std::find(requested.data(), requested.data() + count, page) != requested.data() + count)
+                bool covered;
+                const auto pages = clip.wanted(candidate,source->maxFrames,lookahead,&covered);
+                if (!covered) {
+                    if (!lookahead) complete = false;
+                    continue;
+                }
+                for (const auto page : pages) {
+                    if (page < 0 || std::find(requested.data(),requested.data()+count,page) != requested.data()+count)
                         continue;
+                    if (count == requested.size()) {
+                        if (sparse && !lookahead) complete = false;
+                        break;
+                    }
                     requested.data()[count++] = page;
                 }
             }
         }
-        clip.trimAdmission(requested);
-        clip.request(requested);
+        if (complete) {
+            clip.trimAdmission(requested);
+            clip.request(requested);
+        }
     }
 }
 bool ClipPlayback::reserveSource(Node& node, const Transport& transport, std::int32_t frames,
@@ -2518,19 +2577,40 @@ bool ClipPlayback::reserveSource(Node& node, const Transport& transport, std::in
         alternateFrames < 0 || alternateFrames > source->maxFrames) return false;
     auto& clip = *source->clips.data()[0];
     if (clip.cueAdmitted) return false;
-    auto required = clip.wanted(transport,frames,false);
+    bool complete;
+    const bool sparse = clip.sparseNativePagePlan();
+    auto required = clip.wanted(transport,frames,false,&complete);
+    if (!complete) { clip.releaseAdmission(); return false; }
     const auto end = required.data() + required.size();
     for (const auto& alternate : alternates) {
-        const auto extra = clip.wanted(alternate,alternateFrames == 0 ? frames : alternateFrames,false);
+        const auto extra = clip.wanted(alternate,alternateFrames == 0 ? frames : alternateFrames,false,&complete);
+        if (!complete) { clip.releaseAdmission(); return false; }
         for (const auto page : extra) {
             if (page < 0 || std::find(required.data(),end,page) != end) continue;
             const auto empty = std::find(required.data(),end,-1);
-            if (empty == end) return false;
+            if (empty == end) {
+                if (sparse) clip.releaseAdmission();
+                return false;
+            }
             *empty = page;
         }
     }
     clip.trimAdmission(required);
-    if (requestAhead) clip.request(clip.wanted(transport,frames));
+    if (requestAhead) {
+        auto ahead = clip.wanted(transport,frames);
+        if (sparse) {
+            auto requested = required;
+            const auto limit = requested.data() + requested.size();
+            for (const auto page : ahead) {
+                if (page < 0 || std::find(requested.data(),limit,page) != limit) continue;
+                const auto empty = std::find(requested.data(),limit,-1);
+                if (empty == limit) break;
+                *empty = page;
+            }
+            ahead = requested;
+        }
+        clip.request(ahead);
+    }
     if (required.front() < 0 || clip.errors.load(std::memory_order_relaxed)) {
         clip.releaseAdmission();
         return false;
@@ -2771,8 +2851,19 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
         };
         releaseAll();
         for(std::size_t i=0;i<held->clips.size();++i) {
+            const auto& clip=held->clips[i];
+            if (!included(*clip) || !clip->sparseNativePagePlan()) continue;
+            bool complete;
+            (void)clip->wanted(target,frames,false,&complete);
+            if (!complete) return false;
+        }
+        for(std::size_t i=0;i<held->clips.size();++i) {
             auto& clip=held->clips[i];
-            if(included(*clip))clip->request(clip->wanted(target,frames));
+            if (!included(*clip)) continue;
+            bool complete;
+            const auto pages=clip->wanted(target,frames,true,&complete);
+            if (!complete) return false;
+            clip->request(pages);
         }
         for(std::size_t i=0;i<held->clips.size();++i) {
             auto& clip=held->clips[i];
@@ -2786,7 +2877,9 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                 if (allowFailedSources) continue;
                 if (clip->streamingWarp) { releaseAll(); return false; }
             }
-            auto required=clip->wanted(target,frames,false);
+            bool complete;
+            auto required=clip->wanted(target,frames,false,&complete);
+            if (!complete) { releaseAll(); return false; }
             // A cold 96 kHz reverse Tones start can reach another slot
             // before its worker finishes. At an exact block-end wrap, use
             // the actual loop head instead of its physical neighbor.
@@ -2844,25 +2937,33 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
     const bool synchronous=impl_->synchronousReads;
     const auto selected = [track](const Clip& clip) { return !track || clip.track == *track; };
     auto wanted=[&](const Clip& clip,std::array<std::int64_t,slots>& pages) {
-        pages=windowFrames > 0 ? clip.wanted(target,windowFrames,false)
-                               : clip.wanted(target,impl_->maxFrames,!synchronous);
-        if(alternate)for(const auto number:clip.wanted(other,impl_->maxFrames,!synchronous)) {
-            if(number<0 || std::find(pages.begin(),pages.end(),number)!=pages.end())continue;
-            const auto empty=std::find(pages.begin(),pages.end(),-1);
-            if(empty==pages.end())return false;
-            *empty=number;
+        const bool lookAhead=!synchronous && (!alternate || !clip.sparseNativePagePlan());
+        bool complete;
+        pages=clip.wanted(target,windowFrames > 0 ? windowFrames : impl_->maxFrames,
+                          windowFrames==0 && lookAhead,&complete);
+        if (!complete) return false;
+        if (alternate) {
+            const auto additional=clip.wanted(other,impl_->maxFrames,lookAhead,&complete);
+            if (!complete) return false;
+            for (const auto number:additional) {
+                if(number<0 || std::find(pages.begin(),pages.end(),number)!=pages.end())continue;
+                const auto empty=std::find(pages.begin(),pages.end(),-1);
+                if(empty==pages.end())return false;
+                *empty=number;
+            }
         }
         return true;
     };
     const auto started=std::chrono::steady_clock::now();
     std::array<std::int64_t,slots> pages;
     // Refuse the complete preparation before posting any partial union.
-    if(alternate)for(const auto& clip:impl_->clips)if(selected(*clip) && !wanted(*clip,pages))return false;
+    for(const auto& clip:impl_->clips)
+        if (selected(*clip) && (alternate || clip->sparseNativePagePlan()) && !wanted(*clip,pages)) return false;
     const auto releaseAll=[&]()noexcept{for(auto& clip:impl_->clips)if(selected(*clip))clip->releaseAdmission();};
     if(!synchronous)releaseAll();
     for(auto& clip:impl_->clips) {
         if(!selected(*clip))continue;
-        (void)wanted(*clip,pages);
+        if (!wanted(*clip,pages)) { releaseAll(); return false; }
         if(synchronous)clip->trimAdmission(pages);
         clip->request(pages);
         // A queued export has no page workers and advances block by block.
