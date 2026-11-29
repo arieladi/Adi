@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Held agent full core verification
+on:
+  push:
+    branches: [verify/held-agent-core]
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+          ref: 0f43ff03ffa51f91687359dbb1cdeef8bb20b75a
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Fetch pinned dependencies and build the Node helper
+        run: |
+          test "$(git -C s rev-parse HEAD)" = "0f43ff03ffa51f91687359dbb1cdeef8bb20b75a"
+          bash s/adi_daw/tools/fetch_external.sh --build-only
+          npm --prefix s/adi_daw/agent ci
+          npm --prefix s/adi_daw/agent run build
+      - name: Build Debug core with warnings as errors
+        run: |
+          cmake -S s/adi_daw -B "$RUNNER_TEMP/held-core" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON -DADI_AGENT_HELPER_TESTS=ON
+          cmake --build "$RUNNER_TEMP/held-core" --parallel 4
+      - name: Run the entire headless set
+        run: env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY ctest --test-dir "$RUNNER_TEMP/held-core" --parallel 2 --timeout 600 --output-on-failure --no-tests=error
