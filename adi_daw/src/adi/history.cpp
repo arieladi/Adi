@@ -6,6 +6,7 @@
 #include "adi/history.hpp"
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/plugin_editor_save.hpp"
 
 #include "adi/store.hpp"
 
@@ -805,7 +806,8 @@ std::string History::defaultSnapshotName(const std::string& projectName,
 
 History::SnapshotResult History::takeSnapshot(const std::string &name, std::int64_t createdUtc,
                                               int utcOffsetMinutes, bool automatic,
-                                              const HistorySnapshotPolicy &policy) {
+                                              const HistorySnapshotPolicy &policy,
+                                              const plugin_editor_save::Image* openEditors) {
     SnapshotResult r;
     if (!mutationAllowed(store_, r.error)) return r;
     if (store_.readOnly()) { r.error = "project is open read-only"; return r; }
@@ -832,6 +834,7 @@ History::SnapshotResult History::takeSnapshot(const std::string &name, std::int6
         st.bind(5, automatic ? 1 : 0);
         st.exec();
         r.id = db.getLastInsertRowid();
+        if (openEditors && !automatic) plugin_editor_save::bookmark(db, r.id, *openEditors);
         transaction.commit();
         r.ok = true;
     } catch (const std::exception& e) {
@@ -857,6 +860,7 @@ History::Result History::removeSnapshot(std::int64_t id) {
             return result;
         }
         history_detail::clearDailyReference(db, id);
+        plugin_editor_save::discardSnapshot(db, id);
         transaction.commit();
         result.ok = true;
     } catch (const std::exception &error) {
@@ -987,13 +991,22 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         if (!look.getColumn(1).isNull()) target = look.getColumn(1).getInt64();
 
         const auto here = head();
-        const bool reset = requiresReloadBetween(db, here, target);
+        const bool hasEditorState = plugin_editor_save::hasSnapshot(db, snapshotId);
+        const bool reset = hasEditorState || requiresReloadBetween(db, here, target);
         r.sessionReloadRequired = reset;
         if (reset && access != StoredRestore::SessionReloadPrepared) {
             r.error = "stored history point requires a prepared document reload";
             return r;
         }
-        if (here == target) { r.ok = true; return r; }   // already there
+        if (here == target) {
+            if (hasEditorState) {
+                SQLite::Transaction transaction(db);
+                plugin_editor_save::activateSnapshot(db, snapshotId);
+                transaction.commit();
+            }
+            r.ok = true;
+            return r;
+        }
 
         OpContext ctx{store_, db};
         SQLite::Transaction txn(db);
@@ -1025,6 +1038,7 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
             r.opsApplied = 0;
             return r;
         }
+        if (hasEditorState) plugin_editor_save::activateSnapshot(db, snapshotId);
         if (target && target == targetTip)
             history_detail::finishPendingRedoTip(db, *target);
         freeze::validate(store_);

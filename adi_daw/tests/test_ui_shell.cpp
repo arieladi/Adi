@@ -20982,8 +20982,10 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         root.frame();
     };
     refresh();
-    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
-    int opened = 0;
+    bool deviceAlive = true;
+    FloatingHost host(root, commands, document->views(), document->view(),
+                      [&](std::int64_t) { return deviceAlive; }, false);
+    int opened = 0, completedClosures = 0, abandonedClosures = 0;
     std::string refuse, editorError;
     bool editorGone = false;
     // SC-321: an editor whose teardown pumps messages, so the window's frame clock can fire inside it.
@@ -21021,6 +21023,12 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         };
         view.resizable = editorResizable;
         view.gone = [&] { return editorGone; };
+        view.onClose = [&](bool installed) {
+            if (installed)
+                ++completedClosures;
+            else
+                ++abandonedClosures;
+        };
         return view;
     };
     root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
@@ -21111,13 +21119,20 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     }
     // SC-321: the frame clock firing while the editor is destroyed (a plug-in pumping messages as its
     // editor closes) never reaches the freed editor.
-    editorClosing = [&] { host.frame(key3); };
+    const auto beforeReentrantClose = completedClosures;
+    editorClosing = [&] {
+        host.frame(key3);
+        host.close(key3);
+        host.collect();
+    };
     panels[0]->wrench.onClick();
     root.frame();
     editorClosing = nullptr;
     check(!host.contains(key3) && !panels[0]->wrench.getToggleState(), "a second click closes it");
     check(editorDestroyed && framesAfterDestroy == 0,
           "a frame that fires while the editor is destroyed never calls into it (SC-321)");
+    check(completedClosures == beforeReentrantClose + 1,
+          "ADR-0269 d8: reentrant native teardown completes the window's state exactly once");
     // SC-328: a plug-in that can be resized has a window resized from its edges, the plug-in following.
     editorResizable = true;
     check(root.togglePluginWindow(3, false) && host.contains(key3), "a resizable plug-in's window opens");
@@ -21156,6 +21171,7 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     commands.getCommandInfo(AppCommands::TogglePluginWindows, info);
     check(info.shortName == "Hide Plug-In Windows" && info.defaultKeypresses.contains(hideAll),
           "View > Hide Plug-In Windows on Ctrl/Cmd+Alt+P while they show");
+    const auto beforeHide = completedClosures;
     check(root.keyPressed(hideAll) && !root.pluginWindowsShown() && !host.shown(key3) && !host.shown(key5) &&
               host.contains(key3),
           "Ctrl/Cmd+Alt+P hides every plug-in window, open still [P:7.5-floating#2]");
@@ -21164,6 +21180,8 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     check(info.shortName == "Show Plug-In Windows" && !host.shown(key3), "then the menu offers to show them");
     check(root.keyPressed(hideAll) && root.pluginWindowsShown() && host.shown(key3) && host.shown(key5),
           "and again shows them where they stood");
+    check(completedClosures == beforeHide,
+          "ADR-0269 d8: hiding and showing hosted editors keeps their original opening state");
     // Auto-Hide Plug-In Windows (on by default): only the selected track's show.
     root.arrangement.geometry.selection.track = 3;
     root.frame();
@@ -21241,6 +21259,10 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     check(!root.togglePluginWindow(3, false) && root.error() == refuse && !host.contains(key3),
           "an opener's refusal reaches the Status Bar, and no window opens");
     refuse.clear();
+    deviceAlive = false;
+    check(!root.openPluginWindow(3) && !host.contains(key3) && editorDestroyed && abandonedClosures == 1,
+          "ADR-0269 d8: a device retired during opening releases its opening state exactly once");
+    deviceAlive = true;
     check(root.openPluginWindow(3), "ADR-0269 d8: open a hosted editor for keyboard isolation");
     OpRequest rename;
     rename.opType = "project.setName";
@@ -21255,11 +21277,17 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     const auto afterEditorKey = document->ops().nextUndo();
     check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
           "ADR-0269 d8: the hosted editor's unhandled Ctrl/Cmd+Z never undoes the project's edit");
-    if (undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId) {
-        const auto afterProjectKey = [&] {
-            check(root.keyPressed(undo), "ADR-0269 d8: Ctrl/Cmd+Z in the project still invokes Undo");
-            return document->ops().nextRedo();
-        }();
+    if (editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId) {
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier, 0);
+        mappings->addKeyPress(AppCommands::Undo, remapped);
+        const bool editorConsumedRemapping = editorKeys->keyPressed(remapped, editorWindow);
+        mappings->removeKeyPress(remapped);
+        const auto afterRemappedKey = document->ops().nextUndo();
+        check(editorConsumedRemapping && afterRemappedKey && undoStep->txnId == afterRemappedKey->txnId,
+              "ADR-0269 d8: remapping project Undo still keeps its shortcut out of the hosted editor");
+        check(root.keyPressed(undo), "ADR-0269 d8: Ctrl/Cmd+Z in the project still invokes Undo");
+        const auto afterProjectKey = document->ops().nextRedo();
         check(afterProjectKey && undoStep->txnId == afterProjectKey->txnId,
               "ADR-0269 d8: the same shortcut from the project undoes its edit");
     }

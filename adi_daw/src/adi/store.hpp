@@ -35,6 +35,7 @@ class Database;
 
 namespace adi {
 namespace media { struct FileIdentity; class ProjectFileLease; }
+namespace plugin_editor_save { struct Image; }
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
@@ -227,7 +228,8 @@ public:
     [[nodiscard]] StoreFileResult prepareFileSave(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
                                                   StoreFileCollision = StoreFileCollision::Fail,
                                                   const media::FileIdentity* expectedTarget = nullptr,
-                                                  StoreCopyPolicy = StoreCopyPolicy::share);
+                                                  StoreCopyPolicy = StoreCopyPolicy::share,
+                                                  std::shared_ptr<const plugin_editor_save::Image> openEditors = {});
     /// Owner finalization for Save As. Retains the completed copy and the
     /// current Store if the source changed since preflight.
     [[nodiscard]] StoreFileResult adoptFileSave(StoreFileSave&);

@@ -1903,16 +1903,37 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
         pluginHost->close(key);
         return true;
     }
+    if (openingPluginWindow_)
+        return false;
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
+    auto *host = pluginHost;
+    openingPluginWindow_ = true;
+    const juce::ScopeGuard opening{[safe] {
+        if (safe)
+            safe->openingPluginWindow_ = false;
+    }};
     // The editor first: a plug-in that has none refuses before any other window closes.
     std::string why;
     auto editor = pluginEditor(device, why);
+    const juce::ScopeGuard abandon{[&editor] {
+        if (editor.onClose) {
+            editor.view.reset();
+            editor.onClose(false);
+        }
+    }};
+    if (!safe || pluginHost != host)
+        return false;
     if (!editor.view)
         return fail(why.empty() ? "This device has no plug-in window." : why);
     // One plug-in window at a time unless Multiple Plug-In Windows is on, or Ctrl/Cmd is held
     // (manual 23.3.1.1).
-    if (!several && !commands_.multiplePluginWindows())
-        for (const auto &other : pluginHost->keys("plugin:"))
-            pluginHost->close(other);
+    if (!several && !commands_.multiplePluginWindows()) {
+        for (const auto &other : host->keys("plugin:")) {
+            host->close(other);
+            if (!safe || pluginHost != host)
+                return false;
+        }
+    }
     // Titled as Live titles it: the track, then the device.
     std::string title;
     if (const auto feed = devices.publication ? devices.publication() : nullptr)
@@ -1924,7 +1945,6 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     auto frameEditor = std::move(editor.frame);
     auto gone = std::move(editor.gone);
     const bool resizable = editor.resizable;
-    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
     // The window's own clock runs the editor's; an error it reports goes to the Status Bar once;
     // an editor the plug-in has dropped takes its window with it, at the next collect.
     auto onFrame = [safe, key, frameEditor, gone, said = std::make_shared<std::string>()](const SnapshotReader &) {
@@ -1942,14 +1962,16 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
             safe->pluginHost->requestClose(key);
         }
     };
-    if (!pluginHost->openView(key, device, std::move(editor.view), std::move(onFrame), false, title, resizable))
+    const bool opened = host->openView(key, device, std::move(editor.view), std::move(onFrame), false, title,
+                                       resizable, std::exchange(editor.onClose, {}));
+    if (!safe || pluginHost != host)
+        return false;
+    if (!opened)
         return fail("The plug-in window could not open.");
     pluginHost->setAlwaysOnTop(key, commands_.pluginWindowsOnTop());
     // A window opened on purpose shows, and with it the others Show/Hide had hidden.
-    if (!pluginWindowsShown_) {
-        pluginWindowsShown_ = true;
-        commands_.manager.commandStatusChanged();
-    }
+    pluginWindowsShown_ = true;
+    commands_.manager.commandStatusChanged();
     followPluginWindows();
     devices.repaint();
     return true;

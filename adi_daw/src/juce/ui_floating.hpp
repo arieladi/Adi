@@ -64,7 +64,8 @@ class FloatingHost {
     // destroys a CLAP editor's native view with it (SC-322).
     bool openView(const std::string &key, std::int64_t device, std::unique_ptr<juce::Component>,
                   std::function<void(const SnapshotReader &)> frame = {}, bool scaled = true,
-                  std::string title = {}, bool userResizable = false);
+                  std::string title = {}, bool userResizable = false,
+                  std::function<void(bool opened)> onClose = {});
     // Closed at the next collect(), hidden at once: safe from inside the window's own frame.
     void requestClose(const std::string &key);
     bool contains(const std::string &key) const { return entries_.contains(key); }
@@ -113,6 +114,7 @@ class FloatingHost {
   private:
     struct Entry;
     bool install(std::unique_ptr<Entry>);
+    void closeEntry(const std::string &key, bool remember);
     void save(Entry &, bool open);
     AdiRootComponent &root_;
     AppCommands &commands_;

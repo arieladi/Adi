@@ -963,7 +963,8 @@ failure §7.1 exists to prevent.
 Orphaned blobs — referenced by no `plugin_state` row and no live op — MAY be
 collected during op-log compaction (§8.3) or an explicit vacuum. They MUST NOT
 be collected at any other time, because an op that is only reachable through an
-undo branch is still live.
+undo branch is still live. The optional `device.loadState` payload hash
+`undoLiveHash` and the inverse hash `liveHash` also keep their blob reachable.
 
 ### 7.3 What undo covers, and what it cannot
 

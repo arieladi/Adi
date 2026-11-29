@@ -1719,6 +1719,14 @@ parameter projection for state-touched devices belong to that exact receipt,
 so delayed replay does not read a newer transaction's rows. See
 [Live parameter replay](ENGINE-PARAM-REPLAY.md) for ownership and admission.
 
+`device.loadState` may carry `undoLiveHash` for the live plug-in state captured
+at window opening. The value is a 64-character lowercase BLAKE3 string. Its
+bytes must already exist in `state_blobs` or be admitted with the request in
+the same transaction. Undo records that hash as `liveHash` in the inverse,
+alongside the previous stored `hash` and `hint`. A null stored `hash` clears
+the stored row and still allows delivery of `liveHash` to the live instance.
+Redo uses the forward `hash`. Existing packets can omit the optional field.
+
 Device clipboard (N18): readDeviceCopy(Store&,id), in device_copy.hpp,
 returns the device's stored root as a device.insert payload, plus the referenced
 plug-in metadata. The clipboard excludes the removal's identity-bound contents.

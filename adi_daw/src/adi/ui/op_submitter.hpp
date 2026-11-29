@@ -170,6 +170,8 @@ public:
     /// business and ignoring it is always correct.
     History::Result undo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareUndo_ && !prepareUndo_(refused.error)) return refused;
         if (atRoot()) {
             History::Result none;
             none.error = "Nothing to undo";
@@ -179,6 +181,8 @@ public:
         if (r.ok) view_.refresh(store_, overrides());
         return r;
     }
+
+    void prepareProjectUndo(std::function<bool(std::string&)> prepare) { prepareUndo_ = std::move(prepare); }
 
     History::Result redo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
@@ -464,6 +468,7 @@ private:
     Actor actor_;
     std::string actorDetail_;
     std::string root_;
+    std::function<bool(std::string&)> prepareUndo_;
     const std::set<std::int64_t>* overridden_ = nullptr;
 };
 

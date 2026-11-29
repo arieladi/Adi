@@ -8,6 +8,7 @@
 #include "adi/ops.hpp"
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/plugin_editor_save.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
@@ -316,6 +317,7 @@ Payload prepareSharedCopy(SQLite::Database& db, StoreCopyPolicy policy, std::sto
             "UPDATE remote_hosts SET enabled=0 WHERE enabled<>0;");
     Payload reportedLatency;
     if (policy == StoreCopyPolicy::share) {
+        plugin_editor_save::materializeShared(db);
         // A measurement tied to the exact captured state still describes the
         // shared project. The fresh Undo baseline gives that state a new head.
         {
@@ -551,6 +553,7 @@ struct StoreFileSave::Data {
     std::unique_ptr<SQLite::Database> reader;
     std::optional<BackupImageStamp> backup;
     std::optional<Store::CopyState> copy;
+    std::shared_ptr<const plugin_editor_save::Image> openEditors;
     bool recoveringBackup = false;
     std::unique_ptr<Store> retired;
     bool cancelled = false;
@@ -563,7 +566,8 @@ StoreFileSave& StoreFileSave::operator=(StoreFileSave&&) noexcept = default;
 
 StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kind, StoreFileSave& job,
                                        StoreFileCollision collision, const media::FileIdentity* expectedTarget,
-                                       StoreCopyPolicy copyPolicy) {
+                                       StoreCopyPolicy copyPolicy,
+                                       std::shared_ptr<const plugin_editor_save::Image> openEditors) {
     if (audio::onAudioThread) return {false, {}, {}};
     if (job.data_) return {false, "save job was already prepared", {}};
     if (closed_ || !db_) return {false, "project is closed", {}};
@@ -592,6 +596,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         state->kind = kind;
         state->collision = collision;
         state->copyPolicy = kind == StoreSaveKind::copy ? copyPolicy : StoreCopyPolicy::preserve;
+        state->openEditors = std::move(openEditors);
         state->target = saveDestination(output, fileLease_, collision);
         if (collision == StoreFileCollision::ReplaceConfirmed) {
             if (fs::is_regular_file(fs::symlink_status(state->target))) {
@@ -1152,6 +1157,11 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
             auto& destination = *database;
             snapshot(destination);
+            if (pending && pending->data_->openEditors) {
+                SQLite::Transaction transaction(destination);
+                plugin_editor_save::write(destination, *pending->data_->openEditors);
+                transaction.commit();
+            }
             if (kind == StoreSaveKind::sessionCopy) renewProjectUuid(destination);
             checkSaveCancellation(stop);
             if (progress) progress({StoreSavePhase::relocating});

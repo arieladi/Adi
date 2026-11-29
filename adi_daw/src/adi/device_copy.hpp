@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
-#include "adi/ops.hpp"
+#include "adi/op_transaction_resources.hpp"
 #include "adi/store_rows.hpp"
 #include <span>
 namespace adi {
@@ -16,6 +16,8 @@ struct DeviceCopy {
     std::optional<rows::PluginRef> reference;
     std::optional<DeviceRemoteReference> remoteHost;
     bool hasNestedChains=false;
+    /// Owned live role bytes that may have no corresponding row in the source.
+    std::vector<OpStateBlob> stateBlobs;
 };
 /// Stored state on this connection's owner, off the callback. Uses the same
 /// registered capture as device.remove; does not read a live plug-in or write.

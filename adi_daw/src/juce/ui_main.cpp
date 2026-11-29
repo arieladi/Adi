@@ -2689,6 +2689,7 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         // Undo and Redo commit the knob edits still held first (DF-W29).
         root->editsHeld = [this] { return !document_->pendingParameterGestures().empty(); };
+        root->pluginEditorStateHeld = [this] { return document_->hasPluginEditorState(); };
         root->beforeDeleteTrack = [this](std::string &reason) {
             if (document_->requirePluginState())
                 return true;
@@ -2775,10 +2776,41 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root_->pluginEditor = [this](std::int64_t id, std::string &why) {
             AdiRootComponent::PluginEditorView out;
-            auto *instance = document_->session().instanceFor(id);
+            auto *owner = document_.get();
+            const auto generation = installGeneration_;
+            auto *instance = owner->session().instanceFor(id);
             if (instance == nullptr || !instance->loaded()) {
                 why = "The plug-in is not loaded, so it has no window.";
                 return out;
+            }
+            if (!owner->store().readOnly()) {
+                const auto openingInstance = owner->session().deviceRuntimeToken(id);
+                const bool alreadyTracked = owner->hasPluginEditorState(id);
+                if (!owner->beginPluginEditorState(id)) {
+                    why = owner->error();
+                    return out;
+                }
+                if (document_.get() != owner || generation != installGeneration_)
+                    return out;
+                if (!openingInstance.sameInstance(owner->session().deviceRuntimeToken(id))) {
+                    if (!alreadyTracked)
+                        owner->abandonPluginEditorState(id);
+                    why = "The plug-in changed before its window could open.";
+                    return out;
+                }
+                out.onClose = [this, owner, generation, id, openingInstance, alreadyTracked](bool opened) {
+                    if (document_.get() != owner)
+                        return;
+                    const auto current = owner->session().deviceRuntimeToken(id);
+                    if (generation != installGeneration_ || !openingInstance.sameInstance(current) ||
+                        (!opened && !alreadyTracked)) {
+                        owner->abandonPluginEditorState(id);
+                    } else if (opened && !owner->endPluginEditorState(id) && root_) {
+                        root_->say(owner->error());
+                    }
+                    if (commands_)
+                        commands_->manager.commandStatusChanged();
+                };
             }
             auto editor = device::createEditorComponent(*instance, why);
             if (!editor)

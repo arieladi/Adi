@@ -1703,10 +1703,18 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
         const auto *state = live(doc, id);
         return state ? static_cast<int>(state->patch) : -1;
     };
-    const auto begin = test::beginPluginEditorUndoFixture<ui::ProjectDocument>;
-    const auto end = test::endPluginEditorUndoFixture<ui::ProjectDocument>;
-    const auto undo = [](ui::ProjectDocument &doc) { return doc.ops().undo().ok && doc.synchronise(); };
-    const auto redo = [](ui::ProjectDocument &doc) { return doc.ops().redo().ok && doc.synchronise(); };
+    const auto begin = [](ui::ProjectDocument &doc, std::int64_t id) { return doc.beginPluginEditorState(id); };
+    const auto end = [](ui::ProjectDocument &doc, std::int64_t id) { return doc.endPluginEditorState(id); };
+    const auto undo = [](ui::ProjectDocument &doc) {
+        const bool ok = doc.ops().undo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
+    const auto redo = [](ui::ProjectDocument &doc) {
+        const bool ok = doc.ops().redo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
 
     if (auto doc = start("unchanged.adi")) {
         const auto id = fixtureId(*doc);
@@ -1792,6 +1800,39 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                   "HI-07: the open editor keeps its original Undo baseline across Save As adoption");
         } else {
             check(false, "HI-07: open an editor before adopting a new project file");
+        }
+    }
+    if (auto doc = start("snapshot-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto* plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 14;
+            const auto first = doc->takeSnapshot("First open patch", 100, 0);
+            plugin->patch = 25;
+            const auto second = doc->takeSnapshot("Second open patch", 200, 0);
+            check(first.ok && second.ok && first.id != second.id && History(doc->store()).head() == before,
+                  "HI-07: two named saves with an open editor leave its Undo step pending");
+            const auto path = doc->store().path();
+            doc.reset(); // Simulate leaving the process before the editor can seal its window step.
+            std::string error;
+            auto reopened = ui::ProjectDocument::open(path, false, loader, error);
+            check(reopened && patch(*reopened, id) == 25 && History(reopened->store()).head() != before &&
+                      undo(*reopened) && patch(*reopened, id) == 1 && History(reopened->store()).head() == before,
+                  "HI-07: reopening recovers the latest saved editor and its opening state in one Undo step");
+            if (reopened && first.ok && second.ok) {
+                auto firstReload = reopened->reopenAtStoredHistory(ui::HistorySnapshotTarget{first.id}, 300);
+                check(firstReload.document && patch(*firstReload.document, id) == 14,
+                      "HI-07: restoring a named save at the current head loads its own open editor chunk");
+                if (firstReload.document) {
+                    reopened.reset();
+                    auto secondReload = firstReload.document->reopenAtStoredHistory(ui::HistorySnapshotTarget{second.id}, 400);
+                    check(secondReload.document && patch(*secondReload.document, id) == 25,
+                          "HI-07: a second named save at the same head restores its distinct editor chunk");
+                }
+            }
+        } else {
+            check(false, "HI-07: open an editor before taking named saves");
         }
     }
     if (auto doc = start("undo-open.adi")) {

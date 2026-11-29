@@ -1049,10 +1049,18 @@ void fixtureWindowStateUndo(adi::device::Vst3Host& host) {
                     return plugin->getParam(parameter->id).normalized;
         return -1.0;
     };
-    const auto begin = adi::test::beginPluginEditorUndoFixture<adi::ui::ProjectDocument>;
-    const auto end = adi::test::endPluginEditorUndoFixture<adi::ui::ProjectDocument>;
-    const auto undo = [](adi::ui::ProjectDocument& doc) { return doc.ops().undo().ok && doc.synchronise(); };
-    const auto redo = [](adi::ui::ProjectDocument& doc) { return doc.ops().redo().ok && doc.synchronise(); };
+    const auto begin = [](adi::ui::ProjectDocument& doc, std::int64_t id) { return doc.beginPluginEditorState(id); };
+    const auto end = [](adi::ui::ProjectDocument& doc, std::int64_t id) { return doc.endPluginEditorState(id); };
+    const auto undo = [](adi::ui::ProjectDocument& doc) {
+        const bool ok = doc.ops().undo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
+    const auto redo = [](adi::ui::ProjectDocument& doc) {
+        const bool ok = doc.ops().redo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
     constexpr Steinberg::Vst::ParamID silentPatch = 4008, nativeGesture = 4001, browserPreset = 4003;
 
     if (auto doc = start("close.adi")) {
@@ -1087,8 +1095,11 @@ void fixtureWindowStateUndo(adi::device::Vst3Host& host) {
               "Save while open reopens with the present native plug-in chunk");
         check(adi::History(doc->store()).head() == before,
               "Save while open keeps the native editor step pending");
-        check(send(*doc, id, silentPatch, .52) && end(*doc, id) && undo(*doc) &&
-              adi::History(doc->store()).head() == before && chunk(*doc, id) == opening,
+        const bool editedAgain = send(*doc, id, silentPatch, .52);
+        const auto closing = chunk(*doc, id);
+        check(editedAgain && closing != changed && end(*doc, id) && undo(*doc) &&
+              adi::History(doc->store()).head() == before && chunk(*doc, id) == opening &&
+              redo(*doc) && chunk(*doc, id) == closing,
               "the open-window Save does not move the original native editor Undo baseline");
     }
     if (auto doc = start("undo-open.adi")) {

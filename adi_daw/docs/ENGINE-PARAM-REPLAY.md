@@ -4,7 +4,7 @@ Successful `device.setParam` and `device.loadState` edits now reach existing
 plug-in instances through the Store's applied-batch feed. This joins the
 historical inverse contract of ADR-0124 d4 to the live parameter owner. It uses
 the existing `Session::load` / `refresh`, `ParamOps::attachSession`, and owner
-drain calls. It adds no opcode, saved field, schema version or window undo path.
+drain calls. HI-07 extends the existing opaque-state packet for window Undo.
 
 ## The committed batch
 
@@ -23,12 +23,18 @@ replay publish nothing. A same-head branch metadata switch can publish an empty
 batch. Replay-base replacement is a distinct reset notice, with no invented
 operation sequence.
 
-Each notice owns every state blob referenced by an actual non-clearing
-`device.loadState` packet. It also owns complete typed final parameter rows for
-each state-touched device, including an explicit empty set. Device definitions
-and final presence are captured for every parameter/state target. Unknown SQL
-columns retain their storage classes and values. No notice borrows a statement,
-SQLite BLOB or decoder buffer.
+Each notice owns the state blobs identified by any non-null `hash` dispatched
+by `device.loadState` and any `liveHash` carried by its inverse. It also owns
+complete typed final parameter rows for each state-touched device, including
+an explicit empty set. Device definitions and final presence are captured for
+every parameter/state target. Unknown SQL columns retain their storage classes
+and values. No notice borrows a statement, SQLite BLOB or decoder buffer.
+
+When a plug-in window opens with a live chunk that differs from its stored
+state, the closing request records the opening chunk's `undoLiveHash`. The
+inverse carries it as `liveHash` and preserves the exact stored before-image.
+Undo delivers the opening chunk to the live plug-in and restores the stored
+state or its absence in the database. Redo delivers the closing chunk.
 
 ## Ordered delivery and reconciliation
 
