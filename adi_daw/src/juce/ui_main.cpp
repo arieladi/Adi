@@ -2785,14 +2785,12 @@ class AdiApplication final : public juce::JUCEApplication,
             importStop_ = std::stop_source{};
             const auto installed = installGeneration_;
             const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
-            auto captureJob = ProjectDocument::PlainImportJob{document_->projectPath()};
+            ProjectDocument::PlainImportJob captureJob;
             std::string captureFailure;
-            if (paths.size() == 1) {
-                try {
-                    captureJob = document_->plainImportJob();
-                } catch (const std::exception& error) {
-                    captureFailure = error.what();
-                }
+            try {
+                captureJob = document_->plainImportJob(paths.size());
+            } catch (const std::exception& error) {
+                captureFailure = error.what();
             }
             const auto defaultsIndex = appdata::libraryIndexFile();
             const auto now = juce::Time::currentTimeMillis() * 1000;
@@ -2820,6 +2818,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     });
                 }
                 std::vector<AdiRootComponent::CapturedFile> captured;
+                std::shared_ptr<media::ProjectJobAdmission> batchAdmission;
                 std::string why = captureFailure;
                 std::int64_t nextId = 0;
                 for (std::size_t i = 0; i < paths.size() && why.empty(); ++i) {
@@ -2847,6 +2846,11 @@ class AdiApplication final : public juce::JUCEApplication,
                     }
                     if (!one.media.opType.empty())
                         nextId = std::max(nextId, one.mediaId + 1);
+                    if (one.capturedProject) {
+                        // Every successful read verified the same native capture job.
+                        if (batchAdmission) one.capturedProject->admission = batchAdmission;
+                        else batchAdmission = one.capturedProject->admission;
+                    }
                     captured.push_back({std::move(one), {}});
                 }
                 running->store(false);

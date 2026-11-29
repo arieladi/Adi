@@ -6,6 +6,7 @@
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <stdexcept>
@@ -43,9 +44,9 @@ std::unique_ptr<ProjectDocument> open(const fs::path& path, bool configured, boo
     return document;
 }
 
-void writeSource(const fs::path& path) {
+void writeSource(const fs::path& path, float value = 0.2f) {
     std::array<float, 4096> pcm{};
-    pcm.fill(0.2f);
+    pcm.fill(value);
     audio::WavWriter wav(path, 44100, 1, audio::WavFormat::Float32);
     wav.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
     wav.close();
@@ -276,6 +277,77 @@ void plainPathReplacement(bool configured) {
           "refusing a stale capture writes no rows or history");
 }
 
+void plainMultiAdmission(bool configured) {
+    test::TempDirectory temp{"plain_multi_admission", configured ? "configured" : "legacy"};
+    const auto paths = std::array{temp.path() / "First.wav", temp.path() / "Missing.wav", temp.path() / "Second.wav"};
+    writeSource(paths.front());
+    writeSource(paths.back(), 0.35f);
+    auto document = open(temp.path() / "Song.adi", configured);
+    const auto head = OpJournal(document->store()).headSeq();
+    const auto job = document->plainImportJob(paths.size());
+    const auto read = [&] {
+        std::vector<ui::DroppedAudio> files;
+        std::jthread worker([&] {
+            std::int64_t nextId = 0;
+            for (const auto& path : paths) {
+                ui::AudioImport captured;
+                captured.firstFreeId = nextId;
+                std::string error;
+                if (!ProjectDocument::captureImport(job, media::pathUtf8(path), 1, captured, error))
+                    continue;
+                if (!captured.media.opType.empty())
+                    nextId = (std::max)(nextId, captured.mediaId + 1);
+                files.push_back({media::pathUtf8(path.stem()), std::move(captured)});
+            }
+        });
+        worker.join();
+        return files;
+    };
+
+    auto held = exclude(document->store());
+    const auto blocked = read();
+    check(blocked.size() == (configured ? 0u : 2u),
+          "exclusive retirement prevents all configured multi-drop source reads");
+    held.reset();
+
+    auto admitted = read();
+    require(admitted.size() == 2 && admitted.front().import.mediaId != admitted.back().import.mediaId,
+            "both readable sources retain distinct ids after skipping the missing source");
+    const auto& store = document->store();
+    const auto& lease = *store.boundFileLease();
+    std::error_code admissionError;
+    const auto canExclude = [&] {
+        return bool(media::ProjectJobAdmission::acquire(lease.path(), lease.identity(), domain,
+            media::ProjectJobAdmissionMode::exclusive, admissionError));
+    };
+    check(canExclude() != configured, "configured multi-drop captures protect their sources until owner apply");
+    const auto plan = [&](ProjectDocument& owner, std::vector<ui::DroppedAudio> files) {
+        const auto track = owner.store().db().execAndGet(
+            "SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64();
+        return ui::dropAudio(*owner.view().current(), track, 0, std::move(files), false, nullptr, &owner.store());
+    };
+
+    const auto duplicate = temp.path() / "Copy.adi";
+    require(document->saveCopy(duplicate, true), document->error());
+    auto replacement = open(duplicate, configured, false);
+    require(replacement->store().boundFileLease()->identity() != lease.identity() &&
+            OpJournal(replacement->store()).headSeq() == head, "the other song has the same head and different native identity");
+    const auto other = plan(*replacement, admitted);
+    check(configured ? !other.refusal.empty() && other.ops.empty() : other.refusal.empty(),
+          "an equal-head replacement cannot apply a configured multi-drop capture");
+
+    auto edit = plan(*document, std::move(admitted));
+    require(edit.refusal.empty(), edit.refusal);
+    check(canExclude() != configured, "the ordinary owner keeps multi-drop admission through submission");
+    require(OpJournal(document->store()).headSeq() == head, "a multi-drop read and plan do not write history");
+    const auto committed = OpJournal(document->store()).commit(edit.ops, edit.commitOptions);
+    check(committed.ok && document->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
+          document->store().db().execAndGet("SELECT count(*) FROM audio_clips").getInt() == 2,
+          "the readable sources land as one ordinary multi-drop edit");
+    edit = {};
+    check(canExclude(), "finishing a multi-drop releases all configured reader permits");
+}
+
 #if defined(ADI_WITH_PD)
 std::int64_t insertColorCab(ProjectDocument& document) {
     const auto track = document.store().db().execAndGet(
@@ -368,6 +440,8 @@ int main() {
         plainAdmission(false);
         plainPathReplacement(true);
         plainPathReplacement(false);
+        plainMultiAdmission(true);
+        plainMultiAdmission(false);
 #if defined(ADI_WITH_PD)
         sampleAdmission(true);
         sampleAdmission(false);

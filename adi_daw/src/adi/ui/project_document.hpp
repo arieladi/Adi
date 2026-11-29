@@ -469,6 +469,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::optional<BoundMediaSource> boundSource{};
     };
     [[nodiscard]] PlainImportJob plainImportJob() const;
+    [[nodiscard]] PlainImportJob plainImportJob(std::size_t sourceCount) const;
     static bool captureImport(const PlainImportJob&, const std::string &utf8Path, std::int64_t nowUtc,
                               AudioImport &out, std::string &why, std::stop_token stop = {},
                               const std::filesystem::path &defaultsIndex = {},

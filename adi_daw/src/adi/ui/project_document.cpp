@@ -3255,6 +3255,11 @@ ProjectDocument::PlainImportJob ProjectDocument::plainImportJob() const {
     return {store_->path(), captureBoundMediaSource(*store_, "The song could not be bound for the import.")};
 }
 
+ProjectDocument::PlainImportJob ProjectDocument::plainImportJob(std::size_t sourceCount) const {
+    if (sourceCount == 0) return {store_->path()};
+    return plainImportJob();
+}
+
 bool ProjectDocument::captureImport(const PlainImportJob& job, const std::string &utf8Path, std::int64_t nowUtc,
                                     AudioImport &out, std::string &why, std::stop_token stop,
                                     const std::filesystem::path &defaultsIndex,
