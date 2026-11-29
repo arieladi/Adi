@@ -34,6 +34,16 @@ Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/worksp
 
 ## Results
 
+### 29 November 2026, 10:03 IST — main `2c25924b57a9ab15e84c50d5407c1f3c577080e0`
+
+Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 365 registered non-performance CTest suites passed with `ctest -LE performance`.
+
+JUCE Debug also built and linked libc++ and libc++abi. The three offscreen window suites passed.
+
+Strict Apple Silicon macOS 14 syntax checks with macOS 26.1 SDK headers passed for six production files selected for their platform paths: `aac_apple.cpp`, `audiogridder_transport.cpp`, `publish_file.cpp`, `native_plugin_transport.cpp`, `net_plugin_server.cpp` and `clip_pitch_render.cpp`. Those probes used a Darwin CMake configuration. The exact `ui_browser.cpp`, `ui_main.cpp`, `ui_settings.cpp` and `test_ui_shell.cpp` also passed Apple Silicon syntax checks with the pinned JUCE headers.
+
+The macOS 14 SDK probe rejects the two floating-point `std::from_chars` calls in `adi_daw/src/adi/engine/scala_import.cpp:89` and `:170`. The probed Stretcher copy is byte-identical to this main source. Retain integral `from_chars` for counts and ratios, and parse cents and reference hertz with a classic-locale stream that consumes the full token. Keep the single leading plus sign allowed by the callers.
+
 ### 29 November 2026, 10:04 IST — seats/stretcher-chain `13b1af0eda22c0ec2406288835568a9b9bbfb228`
 
 Strict Apple Silicon macOS 14 syntax under the macOS 26.1 SDK rejected `adi_daw/src/adi/audio/warp.cpp:883` and `:892`. The shared `WarpRenderCache` header lacked the constructor taking `media::AnalysisCache&` and the request overload taking `WarpTimingSettings`. The resulting calls failed at `:904` and `:917`. Forward-declaring `media::AnalysisCache` and adding both declarations in `adi_daw/src/adi/audio/warp_render_cache.hpp` cleared all diagnostics in an isolated SDK check. Fifteen other priority Link, Session and Warp translation units passed.
