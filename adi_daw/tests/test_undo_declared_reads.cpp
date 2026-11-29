@@ -16,12 +16,20 @@
 //      d13 takes arm out of Undo; then "Freeze, Undo, Arm, Redo" refuses for
 //      good, as F1 did. The arm change here is written straight to the row,
 //      standing for an Arm click that makes no Undo step.
+//   3. A drag's edit (any gesture commit) is refused when the Loop switch, the
+//      metronome or punch was clicked during the drag: its guard image holds
+//      those session keys (the inventory's item 6, its work W4).
 //
 // Fixing 1 needs a schema minor and an op change (Reserve, in the review log);
-// fixing 2 waits on the director's choice A of the inventory and on SC-280.
+// fixing 2 waits on the director's choice A of the inventory and on SC-280;
+// fixing 3 is W4: compare the guard without the session keys, keep them in the
+// image the preview shows.
 
+#include "adi/applied_batches.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/engine/gesture_preview.hpp"
+#include "adi/op_transaction_resources.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
@@ -199,6 +207,49 @@ void groupFreezeHistoryAfterArm() {
     expect(redone.ok && digestProject(*p.store).text == frozen, "and freezes the group exactly as before");
 }
 
+// 3. A Loop, metronome or punch click during a drag (the inventory's item 6,
+// its work W4). A gesture's commit is guarded by the image of what its preview
+// showed (validateOpPresentationImage), and that image holds the session
+// layer's loop, metronome and cue keys and the transport's punch. Each of these
+// switches makes no Undo step, yet a click on one between the start of a drag
+// and its release refuses the drag's edit ("stale presentation material or
+// schema"). ADR-0269 d10 keeps undoable edits apart from the session layer: the
+// edit must go through. The source and the head are taken again after the
+// click, so only the image can refuse. The first case (no click) passes today
+// and shows the setup is sound.
+void dragCommitAfterAStepFreeClick() {
+    struct Click { const char* name; const char* op; Payload payload; };
+    const std::array<Click, 4> clicks{{
+        {"no click", "", Payload::object()},
+        {"the Loop switch", "transport.setLoop", Payload{{"on", false}}},
+        {"the metronome", "transport.setMetronome", Payload{{"on", true}}},
+        {"punch in", "transport.setPunch", Payload{{"in", true}, {"out", false}}},
+    }};
+    for (const auto& click : clicks) {
+        TimeSong song(loopValue(true, 2 * kBar, 3 * kBar).c_str());
+        auto& store = *song.store;
+        OpTransactionInputs inputs;
+        inputs.presentationImage = OpPresentationImageGuard{engine::capturePresentationImage(store)};
+        if (click.op[0] != '\0') {
+            OpRequest request;
+            request.opType = click.op;
+            request.payload = click.payload;
+            const auto clicked = OpJournal(store).commit(request);
+            expect(clicked.ok, std::string("a click on ") + click.name + ": " + clicked.error);
+        }
+        CommitOptions options;
+        options.expectHead.emplace(OpJournal(store).headSeq());
+        OpRequest mute;
+        mute.opType = "track.setMute";
+        mute.payload = {{"id", 21}, {"muted", true}};
+        const std::vector<OpRequest> edits{mute};
+        const auto committed = OpJournal(store).commitCaptured(edits, appliedSource(store), options, inputs);
+        // The FAILING check, for every click but the first.
+        expect(committed.ok, std::string("ADR-0269 d10: a drag's edit commits after ") + click.name +
+                                 " during the drag: " + committed.error);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -209,6 +260,7 @@ int main() {
         timeEditReplaysUnderAnotherLoop();
         freezeHistoryAfterArm();
         groupFreezeHistoryAfterArm();
+        dragCommitAfterAStepFreeClick();
     } catch (const std::exception& e) {
         check(false, e.what());
     }
