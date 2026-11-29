@@ -596,17 +596,17 @@ WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop) {
 }
 
 namespace {
-struct WarpSourceStamp {
-    media::FileIdentity identity;
-    std::uintmax_t bytes;
-    fs::file_time_type modified;
-    bool operator==(const WarpSourceStamp&) const = default;
-};
-WarpSourceStamp warpSourceStamp(const fs::path& source) {
+media::FileRevision warpSourceRevision(const fs::path& source) {
     std::error_code error;
-    const auto identity = media::readFileIdentity(source, error);
-    if (!identity) throw std::runtime_error("cannot identify the Warp source");
-    return {*identity, fs::file_size(source), fs::last_write_time(source)};
+    auto revision = media::readFileRevision(source,error);
+    if (!revision) {
+        // Warp also accepts symlinked media. The native revision query
+        // deliberately refuses a final symlink.
+        const auto resolved = fs::canonical(source,error);
+        if (!error) revision = media::readFileRevision(resolved,error);
+    }
+    if (!revision) throw std::runtime_error("cannot identify the current Warp source revision");
+    return *revision;
 }
 std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan,std::optional<WarpInputChannel> selectedChannel) {
     nlohmann::json anchors = nlohmann::json::array();
@@ -630,7 +630,7 @@ public:
 
     std::shared_ptr<const WarpTask> request(WarpRenderPlan plan,std::optional<WarpInputChannel> selectedChannel) {
         auto recipe = warpRecipe(plan,selectedChannel);
-        const auto stamp = warpSourceStamp(plan.source);
+        const auto revision = warpSourceRevision(plan.source);
         const auto recipeHash = media::blake3Bytes(std::as_bytes(std::span(recipe)));
         if (!recipeHash) throw std::runtime_error("cannot hash the Warp recipe");
         const auto key = std::pair{plan.source, recipeHash.hex};
@@ -641,7 +641,7 @@ public:
             std::erase_if(recent_, [](const auto& entry) { return entry.second.task.expired(); });
         }
         auto& recent = recent_[key];
-        if (recent.stamp == stamp) {
+        if (recent.revision == revision) {
             if (const auto task = recent.task.lock()) {
                 const auto result = task->result();
                 if (!result || *result) return task;
@@ -649,21 +649,21 @@ public:
         }
         std::erase_if(queue_, [](const Queued& entry) { return entry.task.use_count() == 1; });
         auto task = std::make_shared<WarpTask>();
-        queue_.push_back({std::move(plan), std::move(recipe), stamp, selectedChannel, task});
-        recent = {stamp, task};
+        queue_.push_back({std::move(plan), std::move(recipe), revision, selectedChannel, task});
+        recent = {revision, task};
         wake_.notify_one();
         return task;
     }
 
 private:
     struct Recent {
-        std::optional<WarpSourceStamp> stamp;
+        std::optional<media::FileRevision> revision;
         std::weak_ptr<WarpTask> task;
     };
     struct Queued {
         WarpRenderPlan plan;
         std::vector<std::uint8_t> recipe;
-        WarpSourceStamp stamp;
+        media::FileRevision revision;
         std::optional<WarpInputChannel> selectedChannel;
         std::shared_ptr<WarpTask> task;
     };
@@ -693,10 +693,10 @@ private:
     WarpResult render(Queued& job, std::stop_token stop) {
         auto& plan = job.plan;
         cancelled(stop);
-        if (warpSourceStamp(plan.source) != job.stamp) throw std::runtime_error("Warp source changed before rendering");
+        if (warpSourceRevision(plan.source) != job.revision) throw std::runtime_error("Warp source changed before rendering");
         const auto hash = media::blake3File(plan.source, stop);
         cancelled(stop);
-        if (!hash || warpSourceStamp(plan.source) != job.stamp) throw std::runtime_error("cannot hash the current Warp source");
+        if (!hash || warpSourceRevision(plan.source) != job.revision) throw std::runtime_error("cannot hash the current Warp source");
         job.recipe.insert(job.recipe.end(), hash.hex.begin(), hash.hex.end());
         const auto key = media::blake3Bytes(std::as_bytes(std::span(job.recipe)));
         if (!key) throw std::runtime_error("cannot hash the current Warp render key");
@@ -714,7 +714,7 @@ private:
         if (!result) return result;
         const auto after = media::blake3File(plan.source, stop);
         cancelled(stop);
-        if (!after || after.hex != hash.hex || warpSourceStamp(plan.source) != job.stamp)
+        if (!after || after.hex != hash.hex || warpSourceRevision(plan.source) != job.revision)
             throw std::runtime_error("Warp source changed during rendering");
         try {
             std::shared_ptr<const PreparedWarp> complete;
