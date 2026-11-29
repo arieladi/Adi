@@ -31,7 +31,7 @@ if ($DesktopHelper) {
     $helper = Join-Path $runDirectory 'sc313-windows-repeat.exe'
     $objectFile = Join-Path $runDirectory 'sc313-windows-repeat.obj'
     $source = Join-Path $PSScriptRoot 'sc313-windows-repeat.cpp'
-    $compiler = (Get-Command cl.exe -CommandType Application).Source
+    $compiler = (Get-Command cl.exe -CommandType Application -TotalCount 1).Source
     & $compiler /nologo /std:c++20 /EHsc /W4 /WX "/Fo$objectFile" "/Fe$helper" $source User32.lib 2>&1 |
         Tee-Object -FilePath (Join-Path $runDirectory 'compile.log')
     if ($LASTEXITCODE -ne 0) {
@@ -39,8 +39,13 @@ if ($DesktopHelper) {
     }
 }
 
-if (-not $Preflight) {
-    $ctest = (Get-Command ctest.exe -CommandType Application).Source
+$ctest = (Get-Command ctest.exe -CommandType Application -TotalCount 1).Source
+if ($Preflight) {
+    # Exercise the regular CTest process and desktop handoff before the long ADI build.
+    $buildPath = $runDirectory
+    $probe = $helper.Replace('\', '/')
+    Set-Content -LiteralPath (Join-Path $buildPath 'CTestTestfile.cmake') -Value "add_test(adi_ui_shell_tests [=[$probe]=] --report-foreground)"
+} else {
     $buildPath = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
     if (-not (Test-Path -LiteralPath (Join-Path $buildPath 'CTestTestfile.cmake') -PathType Leaf)) {
         throw "No CTest configuration found in $buildPath"
@@ -69,17 +74,13 @@ try {
         $trialName = '{0:D2}-{1}' -f $trialIndex, $mode
         $helperLog = Join-Path $runDirectory "$trialName-harness.log"
         $testLog = Join-Path $runDirectory "$trialName-ctest.log"
-        $helperArguments = if ($Preflight) {
-            @($mode, '--preflight')
-        } else {
-            @($mode, $ctest, $buildPath, $testLog, "$TestTimeoutSeconds")
-        }
+        $helperArguments = @($mode, $ctest, $buildPath, $testLog, "$TestTimeoutSeconds")
 
         Write-Host "SC-313 $phase $trialIndex/$total ($mode)"
         $helperLines = @(& $helper @helperArguments 2>&1 | Tee-Object -FilePath $helperLog)
         $helperExit = $LASTEXITCODE
         $holder = Find-SingleMatch $helperLines $holderPattern
-        $observed = if (-not $Preflight -and (Test-Path -LiteralPath $testLog -PathType Leaf)) {
+        $observed = if (Test-Path -LiteralPath $testLog -PathType Leaf) {
             Find-SingleMatch (Get-Content -LiteralPath $testLog) $testPattern
         } else {
             $null
@@ -90,10 +91,8 @@ try {
         $testProcess = if ($observed) { [uint32]$observed.Groups[3].Value } else { 0 }
         $validHolder = $holder -and $holder.Groups[1].Value -eq $mode -and $holderProcess -gt 0 -and
             [uint32]$holder.Groups[3].Value -eq $expectedProcess
-        $validTest = $Preflight -or (
-            $observed -and $observed.Groups[1].Value -eq $mode -and $testProcess -gt 0 -and
+        $validTest = $observed -and $observed.Groups[1].Value -eq $mode -and $testProcess -gt 0 -and
             $testProcess -ne $holderProcess -and [uint32]$observed.Groups[2].Value -eq $expectedProcess
-        )
         $valid = $helperExit -eq 0 -and $validHolder -and $validTest
         [pscustomobject]@{
             trial = $trialIndex
@@ -105,14 +104,18 @@ try {
             test_pid = $testProcess
             verified = $valid
             harness_log = $helperLog
-            ctest_log = if ($Preflight) { '' } else { $testLog }
+            ctest_log = $testLog
         } | Export-Csv -LiteralPath $summaryFile -NoTypeInformation -Append
 
         if (-not $valid) {
             $helperLines | ForEach-Object { Write-Host $_ }
             if (Test-Path -LiteralPath $testLog -PathType Leaf) {
-                Select-String -LiteralPath $testLog -Pattern 'SC-313|FAIL |tests failed' |
-                    Select-Object -Last 25 | ForEach-Object { Write-Host $_.Line }
+                $testDiagnostics = Select-String -LiteralPath $testLog -Pattern 'SC-313|FAIL |tests failed|not be run'
+                if ($testDiagnostics) {
+                    $testDiagnostics | Select-Object -Last 25 | ForEach-Object { Write-Host $_.Line }
+                } else {
+                    Get-Content -LiteralPath $testLog -Tail 25 | ForEach-Object { Write-Host $_ }
+                }
             }
             throw "SC-313 $phase trial $trialIndex ($mode) failed or had invalid foreground evidence. See $summaryFile"
         }
