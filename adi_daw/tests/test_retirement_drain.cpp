@@ -192,11 +192,22 @@ void interruptAfterRename() {
         check(state.pending.size() == 1 && state.owned.size() == 1, "interrupted intent is persisted for the next dispatcher");
     }
     f.db.exec("DROP TRIGGER fail_ack");
-    const ReferencedFilesResult restored{{{"audio/./source.wav", {}, {}, f.owned.source.blake3}}, {}};
+#if defined(_WIN32)
+    constexpr auto restoredPath = "AuDio/./SOURCE.wav";
+#else
+    constexpr auto restoredPath = "audio/./source.wav";
+#endif
+    const ReferencedFilesResult restored{{{restoredPath, {}, {}, f.owned.source.blake3}}, {}};
     const auto held = f.drain(clear, restored);
+    if (held.pending != 1 || held.reconciled != 0 || !held.errors.empty()) {
+        std::printf("restored path drain pending %zu, reconciled %zu\n", held.pending, held.reconciled);
+        for (const auto& message : held.errors) std::printf("restored path drain error: %s\n", message.c_str());
+    }
     check(held.pending == 1 && held.reconciled == 0 && held.errors.empty(),
           "an original path still reachable in a restored state defers even absent-source reconciliation");
     const auto recovered = f.drain();
+    if (recovered.pending != 0 || recovered.reconciled != 1 || !recovered.errors.empty())
+        for (const auto& message : recovered.errors) std::printf("retry drain error: %s\n", message.c_str());
     check(recovered.moved == 0 && recovered.reconciled == 1 && recovered.pending == 0 && recovered.errors.empty(),
           "a retry verifies the vault receipt and acknowledges the previously completed rename");
     const auto idempotent = f.drain();

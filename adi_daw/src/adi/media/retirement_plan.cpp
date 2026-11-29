@@ -58,10 +58,16 @@ bool refersTo(const MediaReferenceRoot& root, const fs::path& source,
             if (missing(error)) {
                 // A restored reference can name the original pathname while its
                 // bytes are already in trash. Resolve the existing prefix too.
-                const auto intended = fs::weakly_canonical(alias, error);
+                auto intended = fs::weakly_canonical(alias, error);
                 if (error) throw fs::filesystem_error("inspect retained media alias", alias, error);
 #if defined(_WIN32)
-                const auto spelling = CompareStringOrdinal(intended.c_str(), -1, source.c_str(), -1, TRUE);
+                auto preferredSource = source;
+                // A ledger path is encoded with portable '/' separators. The
+                // canonical prefix on Windows uses '\\'. CompareStringOrdinal
+                // folds case but treats those separators as different text.
+                preferredSource.make_preferred();
+                intended.make_preferred();
+                const auto spelling = CompareStringOrdinal(intended.c_str(), -1, preferredSource.c_str(), -1, TRUE);
                 if (spelling == CSTR_EQUAL) return true;
                 if (spelling == 0) throw std::runtime_error("could not compare retained media path");
 #else
