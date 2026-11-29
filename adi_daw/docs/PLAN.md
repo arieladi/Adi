@@ -178,7 +178,7 @@ feature.
 | The Scope comparing any two tracks; strip scopes and spectra | ADR-0167, ADR-0175, ADR-0203 d14 |
 | The Loudness Drive; Main's loudness meter; export LUFS targeting | ADR-0203 d14 |
 | Native analog summing on groups and Main | ADR-0173, ADR-0174 |
-| Hybrid tracks *[pending the director's answer, asked on 29 November 2026: kept as a later addition at P2, tracks behaving as Live's until then, or dropped]*; sends into any track and a pan on a send | ADR-0045, ADR-0203 d3 |
+| Hybrid tracks *[a later addition at P2; until it is built a track behaves as Live's, and Paste refuses across kinds (ADR-0275 d6; ADR-0255 d7 (c)); ADR-0045 d1 stands as the rule of the stored format]*; sends into any track and a pan on a send | ADR-0045, ADR-0203 d3 |
 | 64-bit summing at every mix point, a 32/64 precision switch | ADR-0205 d6, ADR-0207 d2 |
 | The Export page with Cubase's and REAPER's abilities; NI Stems | ADR-0205 d5, d8, d9 |
 | Relink by content hash; the analysed folder; files that play before decoding ends | SPEC §10, ADR-0203 d18 |
@@ -264,7 +264,7 @@ and that ADI not grow several competing runtimes. The plan keeps three levels, o
   subprojects and keep-partial, Pro Tools session import, a relay service, Re-scan Faulty, key
   macros, directory templates in export names, an ACID chunk by default. (Reading Live Sets,
   `.als`, is not struck here: it is his choice, Q-P in §6.3.)
-- Notation (excluded); audio pitch editing is P1 by ADR-0241 ~~and has no row yet~~ *[its row is TM-PE-01]*; video sync (P3) *[video clips and the Video Window, as Live, stand at P2 (ADR-0207 d3, which ADR-0234 did not cancel); whether they stay P2 or return to P3 now that the bridge is cancelled was put to the director on 29 November 2026; P2 until he answers]*; hardware CV/Gate (ADI 2).
+- Notation (excluded); audio pitch editing is P1 by ADR-0241 ~~and has no row yet~~ *[its row is TM-PE-01]*; video sync (P3) *[video clips and the Video Window, as Live, stay at P2 (ADR-0275 d7: ADR-0207 d3 stands though the bridge is cancelled)]*; hardware CV/Gate (ADI 2).
 - ADiJ, the DJ application, is roadmap step 13, held in FEATURES §10.6 (ADR-0105, ADR-0191, ADR-0235); ADI Mobile is step 15, designed now and built last (ADR-0200).
 - From the intake of 25 November (ADR-0254 d22): a wrapper on every insert, a strip-level shaper,
   level and EQ per stem inside one clip, a transient unlimiter, a model inside the DAW, and a
@@ -523,9 +523,9 @@ those two days). The load lines assume a **net 10 engine PRs a working day** and
 - **The chains that wait.** ADR-0258 d20: the seats' branches marked "after 3 December" land from now
   in win's stacks, a `basics/*` branch ahead of them. Seven gathered chains of 28 November still wait:
   the engine seat's, the Mix View seat's and the window lane's gathered work; the Session View window;
-  the agent's cards; the plug-in server; the suite's second wave. Whether all seven land now or only
-  the three gathered ones is pending the director's answer, asked on 29 November 2026: all seven
-  behind the basics, one at a time, or only the three gathered ones, the four of new work parked.
+  the agent's cards; the plug-in server; the suite's second wave. All seven land, behind the basics,
+  one at a time, each after a full check; the agent's chain and the server's chain go back to their
+  seats (ADR-0275 d13).
 
 ### R. Racks, macros and modulation, right after 3 December (ADR-0249)
 
@@ -893,8 +893,9 @@ step comes; until then this table is its place in the plan.
 | The overview's edge handles, after the parity rows pass | after parity | ADR-0129 d2 |
 | A view of which devices are suspended, with the always-process flag | not given | ADR-0043 d4 |
 | ADI Mobile, step 15, with what the desktop must not foreclose now | step 15 | ADR-0200 d5 |
-| Video clips and the Video Window, as Live (the Live 12 manual, ch. 27) | P2, the standing ruling; whether it stays P2 or returns to P3 now that the bridge is cancelled was put to the director on 29 November 2026; P2 until he answers | ADR-0207 d3 ("Live's video clips and Video Window stay at P2"), which ADR-0234 did not cancel; ADR-0203 d7 |
-| Hybrid tracks (one track holding audio and MIDI clips) | pending the director's answer, asked on 29 November 2026: a later addition at P2, tracks as Live's until then, or dropped | ADR-0045 |
+| Video clips and the Video Window, as Live (the Live 12 manual, ch. 27) | P2 | ADR-0275 d7; ADR-0207 d3 ("Live's video clips and Video Window stay at P2"), which ADR-0234 did not cancel |
+| Hybrid tracks (one track holding audio and MIDI clips); until built, a track behaves as Live's and Paste refuses across kinds | P2, a later addition | ADR-0275 d6; ADR-0045 d1; ADR-0255 d7 (c) |
+| An album made of several songs, each its own project, on one album timeline | P2, a later addition, a sheet first | ADR-0275 d10 |
 
 ### The lanes, milestone by milestone
 
@@ -1162,7 +1163,7 @@ choices.
 | PD-16 | **Trashed files leave only when the user empties the trash** · 0271 d1, d8 | none in the bundle | Files a song no longer refers to go to a trash folder inside the song, their size shown, and are removed only when the user empties it. A purge by age exists as a setting, off by default. | none | none | doc | nothing is deleted from a song's folder without the user emptying its trash. | engine, window | M3 |
 | PD-17 | **Imports copied into the song by default** · 0271 d2; 0272 d2 | none in the bundle | An imported file is copied into the song's folder by default, with an explicit "use in place" for large libraries; a file used in place is named in every check before a song is moved. Recordings and renders always go into the song's folder. The setting `files.copyImportedMedia` keeps "never" as a choice; its default changes. | none | none | doc | a dropped file is copied into the song; with "use in place" the move check names it. | engine, window | M3 |
 | PD-18 | **One copy for each song, by hash** · 0271 d3, d11 | none in the bundle | Inside a song a file used many times is stored once, by its hash. A store shared between songs may come later as an option behind the same interface; one song is one folder. A hash is pending or verified; finding a moved file uses verified hashes only. | none | none | doc | the same file imported three times is stored once. | engine | M3 |
-| EX-13 | **The Export page's advanced side** · 0273 d10, d21; 0070; 0071 | none in the bundle | Agreed from sheets export-1 to export-3: many sources, parts and formats in one run, a naming pattern, presets, and a line where a command typed by the user or an agent only fills the page. With it: a queue of several setups; what is written into each file (title, artist, ISRC and the like); an album cut, so that its tracks play on without a gap. One button after an export: whether it shows the file in ADI's Browser or opens the system's folder is pending the director's answer, asked on 29 November 2026. An album of several separate songs on one timeline is pending his answer too (DF-W68). | none | a command line that presses Export | doc | an album cut of four tracks plays gapless in a player that honours gapless; each file carries its title and ISRC. | engine, window | M5 |
+| EX-13 | **The Export page's advanced side** · 0273 d10, d21; 0070; 0071 | none in the bundle | Agreed from sheets export-1 to export-3: many sources, parts and formats in one run, a naming pattern, presets, and a line where a command typed by the user or an agent only fills the page. With it: a queue of several setups; what is written into each file (title, artist, ISRC and the like); an album cut, so that its tracks play on without a gap. One button after an export: whether it shows the file in ADI's Browser or opens the system's folder is pending the director's answer, asked on 29 November 2026. An album of several separate songs on one timeline is a later addition at P2, a sheet first (ADR-0275 d10; §2's table of P2 and P3 rulings). | none | a command line that presses Export | doc | an album cut of four tracks plays gapless in a player that honours gapless; each file carries its title and ISRC. | engine, window | M5 |
 | EX-14 | **An export is written under a temporary name** · 0271 d12 | none in the bundle | An export is written under a temporary name and takes its real name only when it is whole. | none | none | doc | an export killed half-way leaves no file under the real name. | engine | M5 |
 | REL-01 | **The first Windows release, its tiered installer and the trademark check** · 0204 d2; 0191 d1 | none in the bundle | One installer with tiers: the base DAW; with tools; with ADI's plug-ins; with local AI features; with the AI features on another PC or server. The installer work starts with the Windows release. Before the first public release, a trademark search on "ADI" for audio software; a conflict renames the product then. | none | none | doc | each tier installs and uninstalls cleanly on a fresh Windows machine; the trademark search is recorded before the release. | win, engine | release |
 | REL-02 | **Mac and Linux right after Windows** · 0203 d23; 0204 d2 | none in the bundle | The Mac and Linux versions are built immediately after the Windows version works, and alongside it wherever that is easier; the installer is built for all three together where that is easier. macOS stays covered by CI builds meanwhile. | none | none | doc | the release gate of REL-01 passed on macOS and on Linux. | win, engine | release |
@@ -5726,7 +5727,7 @@ Live reading named in a card is NOT RUN.
 *decided* · size L · evidence documented · lane engine, window · milestone M5 · after: EX-11
 
 - **Need:** REAPER's and Cubase's export depth on Live's page.
-- **Decision now:** ADR-0273 d10, d21, d22; ADR-0070; ADR-0071 (the queue fills the form and never presses the button).
+- **Decision now:** ADR-0275 d3, d10; ADR-0273 d10, d21, d22; ADR-0070; ADR-0071 (the queue fills the form and never presses the button).
 - **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
 - **Proposed contract:** as the row in §3.
 - **Reuse:** none.
