@@ -1803,7 +1803,7 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
         // Keep the same bounded first-audible window for that device grant.
         const auto runway=held->maxFrames;
         const bool localRunway=intent==ReadinessIntent::LocalPlay && !delayedOnly &&
-            target.playing() && target.streamedFrames()==0 && runway<=4096 && !target.looping();
+            target.playing() && target.streamedFrames()==0 && runway<=4096;
         // No checked vector iterators on the callback (MSVC Debug can lock
         // their shared proxy). Source generations have a fixed clip count.
         const auto included = [delayedOnly](const Clip& clip) { return !delayedOnly || clip.playbackDelay > 0; };
@@ -1898,21 +1898,33 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                 }
             }
             if (localRunway && clip->rate==96000 && clip->reversedUnityR3==audio::WarpMode::Tones &&
-                clip->loopLength>0 && required.front()<0 && clip->playbackDelay>=runway &&
-                clip->playbackDelay<32768-runway &&
-                clip->sourceAt(target.sampleAt(0))>=0 &&
-                clip->sourceAt(target.sampleAt(runway-1))==clip->loopBegin+clip->loopLength-1 &&
-                clip->sourceAt(target.sampleAt(runway))==clip->loopBegin) {
-                // Keep the silent track delay in the render. Lease only the
-                // single first-audible page and the real next authored head.
-                const auto audible=clip->wanted(target,clip->playbackDelay+runway+1,false,&complete);
-                const auto tail=(clip->loopBegin+clip->loopLength-1)/clip->pageFrames;
-                const auto head=clip->loopBegin/clip->pageFrames;
-                if (complete && audible[0]==tail && audible[1]==head && audible[2]<0) {
-                    const auto requested=clip->wanted(target,frames);
-                    if (std::find(requested.begin(),requested.end(),tail)!=requested.end() &&
-                        std::find(requested.begin(),requested.end(),head)!=requested.end())
-                        required=audible;
+                (target.looping() || clip->loopLength>0) && required.front()<0 &&
+                clip->playbackDelay>=runway && clip->playbackDelay<32768-runway) {
+                const auto delay=clip->playbackDelay;
+                const auto firstTime=playbackSample(target,delay,delay);
+                const auto lastTime=playbackSample(target,delay+runway-1,delay);
+                const auto nextTime=playbackSample(target,delay+runway,delay);
+                const auto firstSource=clip->sourceAt(firstTime);
+                const auto lastSource=clip->sourceAt(lastTime);
+                const auto nextSource=clip->sourceAt(nextTime);
+                const bool authoredTail=clip->loopLength>0 && lastSource==clip->loopBegin+clip->loopLength-1;
+                const bool visible=firstSource>=0 && lastSource>=0 && nextSource>=0;
+                const bool wraps=visible && (target.looping()
+                    ? firstTime==target.loopEnd()-runway && nextTime==target.loopBegin() &&
+                        lastSource-firstSource==runway-1 && (clip->loopLength==0 || authoredTail)
+                    : authoredTail && nextSource==clip->loopBegin);
+                if (wraps) {
+                    // A coincident wrap uses the actual song head. Keep the
+                    // delay silent and lease only pages in ordinary read-ahead.
+                    const auto audible=clip->wanted(target,delay+runway+1,false,&complete);
+                    const auto tail=lastSource/clip->pageFrames;
+                    const auto head=nextSource/clip->pageFrames;
+                    if (complete && audible[0]==tail && audible[1]==head && audible[2]<0) {
+                        const auto requested=clip->wanted(target,frames);
+                        if (std::find(requested.begin(),requested.end(),tail)!=requested.end() &&
+                            std::find(requested.begin(),requested.end(),head)!=requested.end())
+                            required=audible;
+                    }
                 }
             }
             for(const auto number:required) {
