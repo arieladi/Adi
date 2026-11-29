@@ -26,6 +26,11 @@ constexpr bool stopAllCancelsSceneFollow = true;
 constexpr auto bufferWriting = std::numeric_limits<std::uint32_t>::max();
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 
+bool canProcessBlockRange(const LaunchBlock& block) noexcept {
+    return block.tickAtSample && block.sampleAtTick && block.frames > 0 && block.sample >= 0 &&
+        block.sample <= lastTick - block.frames;
+}
+
 std::int64_t add(std::int64_t lhs, std::int64_t rhs) noexcept {
     return rhs > lastTick - lhs ? lastTick : lhs + rhs;
 }
@@ -1222,6 +1227,7 @@ bool Launcher::freezeTimedScenePrefix(const LaunchBlock& block, std::uint64_t to
 }
 
 bool Launcher::freezeIdleClock(const LaunchBlock& block, const LaunchSlot* physicalRaw) noexcept {
+    if (!canProcessBlockRange(block)) return false;
     for (std::size_t i = 0; i < trackCount_; ++i) {
         const auto& track = activeTracks_[i];
         if (track.user || track.back || track.gateStop || track.follow || track.repeat ||
@@ -1352,8 +1358,7 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
                        std::span<const LaunchFollowRequest> follow) noexcept {
     const auto prefix = timedPrefix_;
     timedPrefix_.reset();
-    if (!block.tickAtSample || !block.sampleAtTick || block.frames <= 0 || block.sample < 0 ||
-        block.sample > lastTick - block.frames || view.tracks.size() > tracks_.size()) return false;
+    if (!canProcessBlockRange(block) || view.tracks.size() > tracks_.size()) return false;
     adopt(block,view,sink);
     discardUnpublishedScene(block);
     const auto now = atSample(block,block.sample);

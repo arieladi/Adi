@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <span>
 #include <thread>
@@ -143,6 +144,23 @@ void idleClockFenceKeepsNewIngressForTheNextBlock() {
         launcher.releaseIdleClock();
         check(launcher.process(cut,view,output.sink()) && output.edgeCount==1 && output.edges.front().sample==64,
               "releasing the idle fence restores the old callback's ordinary ingress");
+    }
+    {
+        constexpr auto last = std::numeric_limits<std::int64_t>::max();
+        auto approach = block(last-96,64,rate,LaunchQuantization::None);
+        approach.tickAtSample = [](const void*, std::int64_t frame) noexcept { return frame; };
+        approach.sampleAtTick = approach.tickAtSample;
+        auto boundary = approach;
+        boundary.sample = last-32;
+        Launcher launcher(2);
+        Output output;
+        check(launcher.process(approach,view,output.sink()),"establish the idle prefix near the last timeline sample");
+        const bool overflow = launcher.freezeIdleClock(boundary);
+        if (overflow) launcher.releaseIdleClock();
+        check(!overflow,"refuse a clock cut whose complete launcher range overflows");
+        boundary.frames = 32;
+        check(launcher.freezeIdleClock(boundary) && launcher.process(boundary,view,output.sink()),
+              "the exact remaining range still freezes and renders without an edge");
     }
 }
 
