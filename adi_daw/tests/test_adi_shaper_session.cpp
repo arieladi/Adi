@@ -256,7 +256,7 @@ std::array<std::vector<float>, 2> captureProject(Store& store, int frames, int b
 
 void clipGateAndOrder(const std::filesystem::path& file) {
     StoreError error{};
-    auto store = Store::createEmpty(file, error);
+    auto store = Store::create(file, error);
     if (!store) throw std::runtime_error(toString(error));
     auto& db = store->db();
     db.exec("UPDATE project SET sample_rate=48000;"
@@ -380,7 +380,7 @@ private:
 
 void routedStereoKey(const std::filesystem::path& file) {
     StoreError error{};
-    auto store = Store::createEmpty(file, error);
+    auto store = Store::create(file, error);
     if (!store) throw std::runtime_error(toString(error));
     auto& db = store->db();
     db.exec("UPDATE project SET sample_rate=48000;"
