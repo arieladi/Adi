@@ -296,6 +296,25 @@ private:
     // Sized once from the rendered track catalog on the owner. Ordinary
     // generations do not need a timed plan buffer.
     std::vector<TimedSceneAction> timedRawPlan_;
+    // Retain only a genuinely rendered, settled stereo endpoint from
+    // the immediately preceding physical callback of this runtime.
+    struct StopEndpoint {
+        const LaunchAudioDriver* driver;
+        const LaunchAudioClip* clip;
+        const LaunchWarpSource* reader;
+        std::uint64_t run;
+        LaunchWarpPosition end;
+        std::uint64_t bpm;
+        std::uint64_t transportRevision;
+        std::int64_t streamEnd;
+        std::array<float,2> value{};
+    };
+    std::optional<StopEndpoint> stopEndpointToObserve_;
+    mutable std::optional<StopEndpoint> observedStopEndpoint_;
+    std::uint32_t stopCaptureBpm_ = 0;
+    std::int32_t stopCaptureFrames_ = 0;
+    std::uint64_t stopCaptureRevision_ = 0;
+    std::int64_t stopCaptureStreamEnd_ = -1;
 };
 
 } // namespace adi::engine

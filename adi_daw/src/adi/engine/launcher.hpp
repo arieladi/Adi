@@ -110,6 +110,7 @@ struct LaunchTransition {
     std::int64_t oldPhysicalSourceAnchorFrame = -1;
     std::int64_t oldFramesUntilMusicalEnd = -1;
     bool oldRawProjectAperture = false;
+    bool explicitImmediateStopTrack = false;
 };
 
 struct LaunchFollowRequest {
@@ -290,6 +291,7 @@ private:
         LaunchCueAdmission linkedAdmission = LaunchCueAdmission::None;
         std::int64_t physicalLaps = 0, minimumMusicalLapTicks = 0;
         bool recheckNativeLoopCue = false;
+        bool explicitImmediateStopTrack = false;
     };
     [[nodiscard]] static bool supportsNativeLoopCue(const Pending&, const LaunchSlot*, LaunchSink) noexcept;
     struct Run {

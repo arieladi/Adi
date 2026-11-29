@@ -446,7 +446,8 @@ void Launcher::applyUser(const LaunchRequest& request, const LaunchBlock& block,
     case LaunchRequestKind::StopAll: {
         const bool all = request.kind == LaunchRequestKind::StopAll;
         const auto grid = !all || stopAllUsesGlobalLaunchQuantization ? block.global : LaunchQuantization::None;
-        const Pending stop{Action::Stop,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
+        Pending stop{Action::Stop,gridForPress(block,grid,now),0,0,1.0f,grid,false,0,false,admission_};
+        stop.explicitImmediateStopTrack = !all && grid == LaunchQuantization::None;
         const auto preparedThrough = std::max({request.preparedSceneToken,
             block.preparedScene ? block.preparedScene->token : 0, userScene_ ? userScene_->preparedToken : 0});
         if (all) {
@@ -739,7 +740,7 @@ bool Launcher::transition(Track& track, const LaunchBlock& block, const LaunchVi
         track.run.velocity,track.run.fade,oldLap.startFrame >= 0 ? oldLap.tickAt(0) : previous.pcmAnchorTick,elapsed,
         previous.frames,previous.velocity,previous.fade,previous.anchorTick,previous.anchorSourceTick,
         oldLap.startFrame >= 0 ? oldLap.originFrame() : previous.legacyRawAnchorFrame,oldFramesUntilEnd,
-        previous.legacyRawAnchorFrame >= 0 && previous.legacyRawFixedBpm == 0};
+        previous.legacyRawAnchorFrame >= 0 && previous.legacyRawFixedBpm == 0,pending.explicitImmediateStopTrack};
     if (sink.transition) sink.transition(sink.context,edge);
     if (block.followActionsEnabled && sink.followOnLaunch && edge.newClip != 0) {
         const auto follow = sink.followOnLaunch(sink.context,edge);

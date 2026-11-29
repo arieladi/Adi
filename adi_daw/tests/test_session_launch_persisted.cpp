@@ -965,9 +965,14 @@ void injectedBankCarryCapacity() {
     std::puts("PASS -- two-track carried Fade requires a stored bank");
 }
 
+enum class ExplicitEndStop {
+    None, AfterWarmBody, WideOnlyBody, SplitStop, BeforeEnd, ColdLastRead, NonUnitGain, StopAll, StreamGap
+};
+
 struct NativeContinuation {
     std::span<const std::int32_t> blocks{};
     bool coldSavedBody = false;
+    ExplicitEndStop explicitEndStop = ExplicitEndStop::None;
 };
 
 void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = NativeLegatoGesture::Immediate,
@@ -986,6 +991,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto nativeEndpointMode = mode == "beats" || mode == "texture";
     const auto nativeLongCarry = nativeEndpointMode && nativeSpillFrames > 1 && nativeSpillFrames < 192;
     const auto coldSavedBody = nativeContinuation.coldSavedBody;
+    const auto endStop = nativeContinuation.explicitEndStop;
     const auto nativeEndpointCarry = nativeEndpointMode && gridCarriesFade && peer == CarriedFadePeer::None &&
         (nativeSpillFrames == 1 || nativeLongCarry);
     const auto beatsCarried = mode == "beats" && nativeEndpointCarry;
@@ -1711,6 +1717,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             bool leasedWarpCue = false, peerLeasedWarpCue = false;
         } output;
         auto global = LaunchQuantization::None;
+        std::int64_t streamBias = 0;
+        bool wideOnlyBody = false;
         const auto render = [&](std::int32_t frames) {
             LaunchBlock block;
             block.frames = frames;
@@ -1725,14 +1733,14 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             float* channels[]{output.left.data(),output.right.data()};
             double* channels64[]{output.left64.data(),output.right64.data()};
             NodeIo io;
-            io.out = channels;
+            io.out = wideOnlyBody ? nullptr : channels;
             io.out64 = crossTail ? channels64 : nullptr;
             io.channels = 2;
             io.frames = frames;
             io.sampleRate = rate;
             {
                 const audio::CallbackScope scope;
-                rendering->begin(driver,block,transport,transport.position(),&output,
+                rendering->begin(driver,block,transport,transport.position()+streamBias,&output,
                     [](void* data,const LaunchTransition& edge,std::int64_t) noexcept {
                         auto& current = *static_cast<Output*>(data);
                         if (edge.track == 1) {
@@ -2494,6 +2502,175 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 }
                 state.resume.store(true,std::memory_order_release);
                 require(wait([&] { return windowReady(endpoint,1); }),"rewarm the old endpoint independently before the Stop control");
+                if (endStop != ExplicitEndStop::None) {
+                    const auto realEnd = activeStart.frame + repeatPeriod;
+                    require(realEnd == 6600 && transport.position() == 6192 && mode == "re-pitch" && !twoTracks,
+                            "the saved one-shot reaches the exact End with all previous Fades finished");
+                    auto terminal = activeStart;
+                    terminal.frame = realEnd-1;
+                    const auto rawFootprint = [&](LaunchWarpPosition window) {
+                        struct RawFootprint {
+                            std::int64_t first = std::numeric_limits<std::int64_t>::max(), last = -1;
+                            bool page21 = false;
+                            bool operator==(const RawFootprint&) const = default;
+                        } footprint;
+                        const auto placed = pages.player().launchAt(static_cast<double>(window.anchorTick),
+                                                                    static_cast<double>(window.anchorSourceTick));
+                        const audio::WarpStreamInput input{&footprint,[](void* data,std::int64_t frame,std::uint16_t) noexcept {
+                            auto& seen = *static_cast<RawFootprint*>(data);
+                            seen.first=std::min(seen.first,frame);
+                            seen.last=std::max(seen.last,frame);
+                            seen.page21 = seen.page21 || (frame>=0 && frame/8192==21);
+                            return .5f;
+                        }};
+                        std::array<float,2> sampledStereo{};
+                        require(pages.player().renderFrame(placed,window.frame,input,sampledStereo),
+                                "trace the ordinary native interpolation inputs");
+                        return footprint;
+                    };
+                    require(rawFootprint(terminal).page21 && state.heldPage == 21,
+                            "the real End-1 of this active reader uses page 21");
+                    const auto release = LaunchRequest{LaunchRequestKind::SlotRelease,1,targetScene,targetId,incarnation};
+                    require(driver.post(std::array{release}),"release Repeat independently before the Stop arrives");
+                    const auto beforeStop = output.count;
+                    const auto runAtEnd = output.edges[beforeStop-1].newRun;
+                    const auto clearOracle = [&] {
+                        std::ranges::fill(expectedLeft,0.f);
+                        std::ranges::fill(expectedRight,0.f);
+                        std::ranges::fill(expectedLeft64,0.);
+                        std::ranges::fill(expectedRight64,0.);
+                    };
+                    const auto exactOutput = [&](std::int32_t length) {
+                        const auto need = static_cast<std::size_t>(length);
+                        return std::memcmp(output.left.data(),expectedLeft.data(),need*sizeof(float)) == 0 &&
+                            std::memcmp(output.right.data(),expectedRight.data(),need*sizeof(float)) == 0 &&
+                            std::memcmp(output.left64.data(),expectedLeft64.data(),need*sizeof(double)) == 0 &&
+                            std::memcmp(output.right64.data(),expectedRight64.data(),need*sizeof(double)) == 0;
+                    };
+                    const auto makeEndpointCold = [&] {
+                        require(windowReady(terminal,1),"the actual page is ready before independent eviction");
+                        state.armed.store(false,std::memory_order_release);
+                        state.held.store(false,std::memory_order_relaxed);
+                        state.evicted.store(false,std::memory_order_relaxed);
+                        {
+                            const audio::CallbackScope scope;
+                            target->prefetchWarp({denseFrame,denseTick,denseTick},{},500);
+                        }
+                        require(wait([&] {return state.evicted.load(std::memory_order_acquire);}) &&
+                                !windowReady(terminal,1),"real worker traffic displaces the actual old endpoint page");
+                        state.resume.store(false,std::memory_order_relaxed);
+                        state.armed.store(true,std::memory_order_release);
+                        {
+                            const audio::CallbackScope scope;
+                            target->prefetchWarp(terminal,{},1);
+                        }
+                        require(wait([&] {return state.held.load(std::memory_order_acquire);}) &&
+                                !windowReady(terminal,1),"the worker parks before restoring the old raw page");
+                    };
+
+                    const auto deadline = endStop == ExplicitEndStop::BeforeEnd ? realEnd-10 : realEnd;
+                    const auto coldLast = endStop == ExplicitEndStop::ColdLastRead;
+                    const auto playbackEnd = coldLast ? realEnd-1 : deadline;
+                    auto livePlacement = activeStart;
+                    livePlacement.frame = transport.position();
+                    const auto played = static_cast<std::int32_t>(playbackEnd-livePlacement.frame);
+                    require(windowReady(livePlacement,played),"the ordinary outgoing body is readable before eviction");
+                    const auto liveGain = endStop == ExplicitEndStop::NonUnitGain ? .5f : 1.f;
+                    if (liveGain != 1.f)
+                        require(runtime.postGainEdit(driver,{1,targetId,incarnation,runAtEnd,liveGain,ClipUpdateRate::None}),
+                                "apply a real non-unit live gain to the terminal ordinary range");
+                    clearOracle();
+                    renderLaunchAudio(oracle,0,played,reference,0,liveGain,-1,livePlacement);
+                    wideOnlyBody = endStop == ExplicitEndStop::WideOnlyBody;
+                    render(played);
+                    const auto playedBytes64 = static_cast<std::size_t>(played)*sizeof(double);
+                    const auto exactBody = wideOnlyBody ?
+                        std::memcmp(output.left64.data(),expectedLeft64.data(),playedBytes64) == 0 &&
+                        std::memcmp(output.right64.data(),expectedRight64.data(),playedBytes64) == 0
+                        : exactOutput(played);
+                    wideOnlyBody = false;
+                    require(exactBody && output.count == beforeStop && pages.underrunSamples() == 0 &&
+                            driver.readStatus(rows,status) && rows[0].run == runAtEnd,
+                            "the actual signed ordinary playback reaches its cut without changing the run");
+                    if (deadline < realEnd) {
+                        auto firstUnrolled = terminal;
+                        firstUnrolled.frame = deadline;
+                        require(rawFootprint(firstUnrolled) != rawFootprint(terminal),
+                                "the earlier Stop's first tail frame would advance to different raw coordinates");
+                    }
+
+                    makeEndpointCold();
+                    if (coldLast) {
+                        const auto lastBodyMisses = pages.underrunSamples();
+                        render(1);
+                        require(pages.underrunSamples() == lastBodyMisses+1 && output.left[0] == 0 && output.right[0] == 0,
+                                "the last ordinary sample was genuinely unavailable");
+                    }
+                    require(transport.position() == deadline && !windowReady(terminal,1),
+                            "the endpoint is already cold when the independent Stop is posted");
+                    const auto kind = endStop == ExplicitEndStop::StopAll
+                        ? LaunchRequestKind::StopAll : LaunchRequestKind::StopTrack;
+                    const auto request = kind == LaunchRequestKind::StopAll
+                        ? LaunchRequest{kind,{},{},{},incarnation} : LaunchRequest{kind,1,{},{},incarnation};
+                    global = LaunchQuantization::None;
+                    if (endStop == ExplicitEndStop::StreamGap) streamBias = 1;
+                    require(driver.post(std::array{request}),"post the real Stop after the raw page is cold");
+
+                    auto tailPlacement = activeStart;
+                    tailPlacement.frame = deadline;
+                    constexpr auto stopFrames = fadeFrames+23;
+                    const auto missesBefore = pages.underrunSamples();
+                    if (endStop == ExplicitEndStop::SplitStop) {
+                        std::array<float,stopFrames> left{},right{};
+                        std::array<double,stopFrames> left64{},right64{};
+                        std::ptrdiff_t written = 0;
+                        for (const auto frames : {1,73,stopFrames-74}) {
+                            render(frames);
+                            std::copy_n(output.left.begin(),frames,left.begin()+written);
+                            std::copy_n(output.right.begin(),frames,right.begin()+written);
+                            std::copy_n(output.left64.begin(),frames,left64.begin()+written);
+                            std::copy_n(output.right64.begin(),frames,right64.begin()+written);
+                            written += frames;
+                        }
+                        std::copy_n(left.begin(),stopFrames,output.left.begin());
+                        std::copy_n(right.begin(),stopFrames,output.right.begin());
+                        std::copy_n(left64.begin(),stopFrames,output.left64.begin());
+                        std::copy_n(right64.begin(),stopFrames,output.right64.begin());
+                    } else render(stopFrames);
+                    const auto stopTailMisses = pages.underrunSamples()-missesBefore;
+                    clearOracle();
+                    mixLaunchAudioTail(oracle,0,stopFrames,*reference,0,liveGain,0,deadline-activeStart.frame,tailPlacement);
+                    const auto exactStopPcm = exactOutput(stopFrames);
+                    const auto& stopEdge = output.edges[beforeStop];
+                    require(output.count == beforeStop+1 && stopEdge.sample == deadline && stopEdge.offset == 0 &&
+                            stopEdge.oldClip == targetId && stopEdge.oldRun == runAtEnd && stopEdge.newClip == 0 &&
+                            driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::None &&
+                            rows[0].clip == 0 && !windowReady(terminal,1),
+                            "the user Stop owns its exact deadline independently of endpoint availability");
+                    const auto silenceAfterFade = [&](const auto& channel) {
+                        return std::ranges::all_of(std::span(channel).subspan(fadeFrames,stopFrames-fadeFrames),
+                                                   [](auto value){return value==0;});
+                    };
+                    require(silenceAfterFade(output.left) && silenceAfterFade(output.right) &&
+                            silenceAfterFade(output.left64) && silenceAfterFade(output.right64),
+                            "both render widths are silent after the configured Fade while the worker is still parked");
+                    const auto exactExpected = endStop == ExplicitEndStop::AfterWarmBody ||
+                        endStop == ExplicitEndStop::WideOnlyBody || endStop == ExplicitEndStop::SplitStop;
+                    require(exactExpected ? exactStopPcm && stopTailMisses==0 :
+                            !exactStopPcm && stopTailMisses==static_cast<std::uint32_t>(fadeFrames),
+                            "only the actual already-rendered exact End makes this cold Stop Fade exact");
+                    state.resume.store(true,std::memory_order_release);
+                    require(wait([&] {return windowReady(terminal,1);}),"restore the real endpoint independently");
+                    render(stopFrames);
+                    require(output.count == beforeStop+1 &&
+                            std::ranges::all_of(std::span(output.left).first(stopFrames),[](auto value){return value==0;}) &&
+                            std::ranges::all_of(std::span(output.right).first(stopFrames),[](auto value){return value==0;}) &&
+                            std::ranges::all_of(std::span(output.left64).first(stopFrames),[](auto value){return value==0;}) &&
+                            std::ranges::all_of(std::span(output.right64).first(stopFrames),[](auto value){return value==0;}) &&
+                            allocations==0 && audio::callbackFileIo==0,
+                            "refill does not replay the stopped run and the entire callback remains real-time clean");
+                    return true;
+                }
             }
             if (firstGapOnly) {
                 if (fadedInitialGap) {
@@ -2750,7 +2927,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     }
     if (crossTail) {
         run(Attempt::Warm);
-        if (coldSavedBody) return;
+        if (coldSavedBody || endStop != ExplicitEndStop::None) return;
         if (twoTracks && !peerStop) {
             std::printf("PASS -- two-track carried Fade refuses the %s control\n",
                         peer == CarriedFadePeer::SavedFade ? "saved Fade" :
@@ -4075,10 +4252,20 @@ void scheduledTextureCarryRange() {
     nativeManualLegato("texture",endTie,false,CarriedFadePeer::Stop,191);
 }
 
+void explicitStoppedNativeEnd() {
+    constexpr auto endTie = NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut;
+    for (const auto control : {ExplicitEndStop::AfterWarmBody,ExplicitEndStop::WideOnlyBody,
+                               ExplicitEndStop::SplitStop,ExplicitEndStop::BeforeEnd,ExplicitEndStop::ColdLastRead,
+                               ExplicitEndStop::NonUnitGain,ExplicitEndStop::StopAll,ExplicitEndStop::StreamGap})
+        nativeManualLegato("re-pitch",endTie,false,CarriedFadePeer::None,1,{.explicitEndStop=control});
+    std::puts("PASS -- explicit native End Stop uses only an observed warm endpoint");
+}
+
 } // namespace
 
 int main() {
     try {
+        explicitStoppedNativeEnd();
         pairedCarriedRePitch(PairedCarryCase::Exact);
         pairedCarriedRePitch(PairedCarryCase::ExistingTail);
         pairedCarriedRePitch(PairedCarryCase::ColdPeer);
