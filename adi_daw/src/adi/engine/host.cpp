@@ -89,9 +89,9 @@ GraphHost::PrepareResult GraphHost::prepareCandidate(const rows::Model& model, c
 }
 
 bool GraphHost::publish(PreparedGraph& ready) {
-    std::string error;
-    if (publishCandidate(ready, {}, error)) return true;
-    error_ = std::move(error);
+    // Reuse the existing diagnostic so MSVC Debug cannot allocate a new
+    // string iterator proxy before the candidate's allocation guard.
+    if (publishCandidate(ready, {}, error_)) return true;
     stats_.refused.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
