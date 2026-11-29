@@ -339,7 +339,7 @@ void renderR3(const WarpRenderPlan& plan,WavReader& reader,WavWriter& writer,std
 
 namespace {
 struct UnityR3PageShape {
-    std::uint32_t pageFrames, historyFrames, maxReadFrames;
+    std::uint32_t pageFrames, historyFrames, cropAlignment, sourceLengthFloor;
 };
 
 std::optional<UnityR3PageShape> unityR3PageShape(std::uint32_t rate,WarpMode mode) noexcept {
@@ -354,15 +354,21 @@ std::optional<UnityR3PageShape> unityR3PageShape(std::uint32_t rate,WarpMode mod
     const auto sourceWindow = mode == WarpMode::Tones ? classification + classification/4 : 2*classification;
     const auto historyFrames = 2*sourceWindow;
     const auto pageFrames = (8192u*rate+47999u)/48000u;
-    // Allow almost one feed block of outward alignment at each edge.
-    // Before clipping to the true source window the span is block-aligned.
-    const auto maxReadFrames = (pageFrames+2*historyFrames+2*(blockFrames-1))/blockFrames*blockFrames;
-    return UnityR3PageShape{pageFrames,historyFrames,maxReadFrames};
+    // Keep the source-length floor based on the original block-aligned crop.
+    const auto sourceLengthFloor = (pageFrames+2*historyFrames+2*(blockFrames-1))/blockFrames*blockFrames;
+    if (rate == 96000 && mode != WarpMode::Tones) {
+        // At offline unity the pinned R3 input hop is 256 samples, and
+        // only the 4096-point classification transform contributes audio.
+        // Phase resets on every hop, with a 2048-point synthesis window.
+        // One classification window of source halo covers both supports.
+        return UnityR3PageShape{pageFrames,classification,256,sourceLengthFloor};
+    }
+    return UnityR3PageShape{pageFrames,historyFrames,blockFrames,sourceLengthFloor};
 }
 
 bool validUnityR3Source(std::uint64_t start,std::uint64_t frames,std::uint16_t channels,
                          const UnityR3PageShape& shape) noexcept {
-    return channels >= 1 && channels <= 2 && frames > shape.maxReadFrames && frames <= maxFrames &&
+    return channels >= 1 && channels <= 2 && frames > shape.sourceLengthFloor && frames <= maxFrames &&
         start <= std::numeric_limits<std::uint64_t>::max()-frames;
 }
 }
@@ -400,6 +406,7 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
         first > sourceFrames || output.size() / channels > sourceFrames-first)
         throw std::invalid_argument("invalid reversed R3 page");
     const std::uint64_t historyFrames = shape->historyFrames;
+    const std::uint64_t cropAlignment = shape->cropAlignment;
     const auto count = static_cast<std::uint64_t>(output.size() / channels);
     const auto forwardBegin = sourceFrames-first-count;
     const auto forwardEnd = forwardBegin+count;
@@ -407,8 +414,9 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
     // on the original input grid and retaining both analysis/synthesis
     // halos reproduces the original PCM, including its true window edges.
     const auto cropBegin = (forwardBegin > historyFrames ? forwardBegin-historyFrames : 0) /
-                           blockFrames * blockFrames;
-    const auto cropEnd = std::min(sourceFrames,(forwardEnd+historyFrames+blockFrames-1)/blockFrames*blockFrames);
+                           cropAlignment * cropAlignment;
+    const auto cropEnd = std::min(sourceFrames,
+        (forwardEnd+historyFrames+cropAlignment-1)/cropAlignment*cropAlignment);
     WarpRenderPlan plan;
     plan.mode = mode;
     plan.outputRate = rate;
