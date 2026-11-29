@@ -215,17 +215,19 @@ void validateShape(std::optional<std::int64_t> curve, std::optional<double> tens
         throw std::runtime_error("Choose a valid fade curve and a finite tension in -1..1.");
 }
 
-void appendFade(PreparedEdit &result, const edit::TimeMap &time, const Clip &clip, const Changes &change, const char *label) {
+void appendFade(PreparedEdit &result, const edit::TimeMap &time, const Clip &clip, const Changes &change,
+                const char *label, std::array<bool, 2> removeHidden = {}) {
     Payload payload{{"id", clip.id}};
     for (std::size_t side : {fadeIn, fadeOut}) {
         if (!change[side]) continue;
         const auto &next = *change[side];
         const auto &old = clip.fades[side];
-        if (next == old.fade) continue;
+        const bool clear = removeHidden[side] && (old.ticks != 0 || old.source.has_value());
+        if (next == old.fade && !clear) continue;
         const auto [zero, peak] = next.handles;
         auto source = old.source;
         auto ticks = old.ticks;
-        if (next.handles != old.fade.handles) {
+        if (next.handles != old.fade.handles || clear) {
             ticks = convertLength(clip, time, side, clip.sourceBase, musical, peak);
             source.reset();
             if (peak > zero) {
@@ -360,6 +362,7 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
             const bool targetsPoint = relation == FadeRelation::ToPointer || relation == FadeRelation::ToNextClip;
             Changes sides;
             std::array<bool, 2> moving{};
+            std::array<bool, 2> setPeak{};
             for (std::size_t side : {fadeIn, fadeOut}) {
                 if (!*edits[side]) continue;
                 const auto &edit = **edits[side];
@@ -367,10 +370,16 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
                 if (relation == FadeRelation::ToNextClip && !next) continue;
                 const auto &old = clip.fades[side].fade;
                 auto fade = old;
-                if (edit.length || (targetsPoint && !edit.start))
+                setPeak[side] = edit.length.has_value() || (targetsPoint && !edit.start);
+                if (setPeak[side])
                     fade.handles.peak = sharedLength(clip, time, side, edit.length.value_or(TimePoint{}), sharing);
-                if (edit.start) fade.handles.zero = sharedLength(clip, time, side, *edit.start, sharing);
-                if (edit.curve || edit.tension || (old.handles.peak == 0 && fade.handles.peak > 0)) {
+                if (edit.start) {
+                    const auto base = clock(*edit.start);
+                    fade.handles.zero = targetsPoint && setPeak[side] ?
+                        convertLength(clip, time, side, base, clip.sourceBase, edit.start->value) :
+                        sharedLength(clip, time, side, *edit.start, sharing);
+                }
+                if (edit.curve || edit.tension) {
                     fade.curve = edit.curve.value_or(edit.tension ? bentCurve : smoothCurve);
                     fade.tension = edit.tension;
                 }
@@ -378,7 +387,19 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
                 sides[side] = fade;
             }
             fitFades(clip, sides, moving);
-            appendFade(result, time, clip, sides, label);
+            std::array<bool, 2> removeHidden{};
+            for (std::size_t side : {fadeIn, fadeOut}) {
+                if (!sides[side]) continue;
+                auto &fade = *sides[side];
+                const auto &edit = **edits[side];
+                const auto &old = clip.fades[side].fade;
+                if (!edit.curve && !edit.tension && old.handles.peak == 0 && fade.handles.peak > 0) {
+                    fade.curve = smoothCurve;
+                    fade.tension.reset();
+                }
+                removeHidden[side] = setPeak[side] && fade.handles.peak == 0;
+            }
+            appendFade(result, time, clip, sides, label, removeHidden);
         }
     });
 }

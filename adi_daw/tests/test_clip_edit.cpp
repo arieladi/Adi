@@ -256,9 +256,13 @@ void manualFadeCommands() {
     const std::array<std::int64_t, 2> tied{41, 42};
     change.relation = FadeRelation::ToPointer;
     change.pointer = TimePoint{0, 5 * q};
+    change.in->start = TimePoint{0, 0};
     check(command(prepareSetFades(store, tied, change)) && fade(41, true) == q && fade(42, true) == q &&
-              fade(40, true) == 0, "fades to the pointer align on one absolute time and leave an unselected clip alone");
+              fade(40, true) == 0 &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 0,
+          "fades to the pointer align their peak and retain each explicit zero handle");
     check(history.undo().ok, "undo the pointer fade");
+    change.in->start.reset();
 
     const std::array<std::int64_t, 1> first{40}, last{43};
     change.out = std::exchange(change.in, std::nullopt);
