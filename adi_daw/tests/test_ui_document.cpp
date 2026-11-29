@@ -5576,7 +5576,10 @@ void firstSaveMovesTheTake(const std::filesystem::path &dir, bool replace = fals
         using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
         using namespace std::chrono_literals;
         if (doc->startSave(named, SaveKind::firstSave)) {
-            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            // A guard against a hang, not a claim about speed: 30 s as in saveWhileTheWindowIsUsed. The 5 s it
+            // had ran out on a build PC shared by eight checks while the save was still running, with no
+            // failure reported (the test was wrong to time it; the save itself never failed).
+            const auto deadline = std::chrono::steady_clock::now() + 30s;
             do {
                 doc->advanceSave();
                 const auto progress = doc->saveProgress();
