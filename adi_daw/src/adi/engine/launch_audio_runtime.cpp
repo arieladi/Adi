@@ -199,6 +199,61 @@ std::optional<ConstantCueLoop> constantCueLoop(
     return ConstantCueLoop{first-cue.frame,lapFrames,integralSourceHead,thirdSampleLap};
 }
 
+std::optional<NativeCueWraps> halfSampleLinkedCue(
+    const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition cue, std::int32_t frames,
+    const WarpClipPlayer& player, std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
+    if (fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate || frames <= 0 ||
+        cue.frame < 0 || cue.frame > exactCueFrameLimit-frames || cue.anchorTick < 0 ||
+        cue.anchorTick >= exactCueTickLimit || cue.anchorSourceTick < 0 || cue.anchorSourceTick >= slot.loopEndTick ||
+        slot.loopStartTick < 0 || slot.loopStartTick >= slot.loopEndTick ||
+        !player.sourceEndAtLeast(slot.loopEndTick)) return {};
+    const auto untilWrap = slot.loopEndTick-cue.anchorSourceTick;
+    if (untilWrap > exactCueTickLimit-cue.anchorTick) return {};
+    auto tick = cue.anchorTick+untilWrap;
+    const auto lap = slot.loopEndTick-slot.loopStartTick;
+    const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
+    if (tickUnits % 2 != 0 || lap % tickUnits == 0 || slot.loopStartTick % tickUnits != 0) return {};
+    const auto halfTicks = tickUnits/2;
+    if (tick % halfTicks != 0 || lap % halfTicks != 0 ||
+        tick/halfTicks > 2*exactCueFrameLimit/frameUnits ||
+        lap/halfTicks > 2*static_cast<std::int64_t>(frames)/frameUnits) return {};
+    auto scaled = tick/halfTicks*frameUnits;
+    const auto lapScaled = lap/halfTicks*frameUnits;
+    const auto end = cue.frame+frames;
+    if (lapScaled <= 1 || (scaled+1)/2 <= cue.frame) return {};
+
+    // Half ties can shift the actual processor start by a frame. Retain both
+    // real placements and the next reanchor. Check every lap in this small
+    // callback horizon before those three boundaries can stand in for it.
+    NativeCueWraps result{};
+    std::array<double,2> phases{};
+    std::array<std::int64_t,2> lengths{};
+    for (std::size_t index = 0; index <= 2*kMaximumLaunchWarpCueWraps; ++index) {
+        const auto frame = (scaled+1)/2;
+        if (frame > exactCueFrameLimit || block.sampleAtTick(block.clock,tick) != frame) return {};
+        if (frame >= end) {
+            if (index <= kMaximumLaunchWarpCueWraps) return {};
+            result.count = 3;
+            result.demandFrames = static_cast<std::int32_t>(result.positions[2].frame-cue.frame+1);
+            return result;
+        }
+        if (index == 2*kMaximumLaunchWarpCueWraps || lap > exactCueTickLimit-tick) return {};
+        const auto next = (scaled+lapScaled+1)/2;
+        const auto placed = player.launchAt(static_cast<double>(tick),static_cast<double>(slot.loopStartTick));
+        const auto phase = player.sourcePhaseAt(placed,frame);
+        if (!phase || placed.firstFrame != frame || placed.endFrame < std::min(next,end)) return {};
+        const auto swap = index%phases.size();
+        if (index < phases.size()) {
+            phases[swap] = *phase;
+            lengths[swap] = next-frame;
+        } else if (*phase != phases[swap] || next-frame != lengths[swap]) return {};
+        if (index < 3) result.positions[index] = {frame,tick,slot.loopStartTick};
+        scaled += lapScaled;
+        tick += lap;
+    }
+    return {};
+}
+
 NativeCueWraps nativeCueWrapsWithConstantLap(const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition cue,
                                  std::int32_t frames, const LaunchWarpSource& pages,
                                  std::uint32_t fixedTempoBpm, std::uint32_t rate,
@@ -210,8 +265,12 @@ NativeCueWraps nativeCueWrapsWithConstantLap(const LaunchBlock& block, const Lau
     if ((!direct && admission != LaunchCueAdmission::Linked) || wraps.bounded ||
         (wraps.count != wraps.positions.size() && !fadedDirect) || !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
         return wraps;
-    const auto loop = constantCueLoop(block,slot,cue,frames,fixedTempoBpm,rate,
-        admission == LaunchCueAdmission::Linked && !slot.fade && pages.player().isRePitch());
+    const auto fractionalLinked = admission == LaunchCueAdmission::Linked && !slot.fade && pages.player().isRePitch();
+    if (fractionalLinked) {
+        if (const auto halves = halfSampleLinkedCue(block,slot,cue,frames,pages.player(),fixedTempoBpm,rate))
+            return *halves;
+    }
+    const auto loop = constantCueLoop(block,slot,cue,frames,fixedTempoBpm,rate,fractionalLinked);
     if (loop && loop->integralSourceHead && wraps.positions.data()[0].frame-cue.frame == loop->firstWrap) {
         const auto& first = wraps.positions.data()[0];
         const auto second = first.frame+loop->lapFrames;
