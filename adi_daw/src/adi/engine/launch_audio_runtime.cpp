@@ -1638,7 +1638,7 @@ bool LaunchAudioRuntime::hasIndependentIdleClockBank() const noexcept {
             clip->followsTempo() || clip->legacyAperture() || clip->latencySamples() != 0) return false;
         if (!clip->usesPages()) return true;
         const auto* reader = clip->pageReader();
-        // One dormant raw source retains every physical frame, independent of the clock.
+        // One raw source retains every physical frame, independent of the clock.
         return view.slots.size()==1 && reader && slot.nativePcmClock && slot.physicalStartFrame==0 &&
             slot.physicalLoopBeginFrame==0 && slot.physicalLoopEndFrame==0 &&
             clip->frames()==static_cast<std::uint64_t>(slot.physicalFrames) &&
@@ -1670,18 +1670,25 @@ bool LaunchAudioRuntime::freezeIdleClock(LaunchAudioDriver& driver, const Launch
     installed.incarnation = incarnation();
     installed.followPass = driver.pass_;
     const auto slots = project_->view().slots;
-    const LaunchSlot* residentRaw = nullptr;
+    const LaunchSlot* physicalRaw = nullptr;
     if (slots.size() == 1 && transport.streamedFrames() > 0) {
         const auto& slot = *slots.data();
         const auto* pcm = project_->clip(slot.clip);
-        if (pcm && pcm->hasDirectPcm() && !pcm->usesPages() && pcm->rate() == installed.sampleRate &&
+        const auto* reader = pcm ? pcm->pageReader() : nullptr;
+        const bool resident = pcm && pcm->hasDirectPcm() && !pcm->usesPages();
+        // The owner qualified this exact bank and checked the opened WAV.
+        // Its full retained window cannot be evicted during the clock cut.
+        const bool retained = reader && slot.physicalStartFrame == 0 &&
+            reader->hasPreparedNativeRawRevision(slot.clip) && reader->allPhysicalPhasesPrimed(slot.clip) &&
+            reader->retainsRange(slot.clip,0,slot.physicalFrames);
+        if ((resident || retained) && pcm->rate() == installed.sampleRate &&
             slot.nativePcmClock && !slot.physicalLoopBeginFrame && !slot.physicalLoopEndFrame &&
             slot.physicalStartFrame >= 0 && slot.physicalFrames > 0 &&
             slot.physicalStartFrame <= std::numeric_limits<std::int64_t>::max() - slot.physicalFrames &&
             static_cast<std::uint64_t>(slot.physicalStartFrame + slot.physicalFrames) <= pcm->frames())
-            residentRaw = &slot;
+            physicalRaw = &slot;
     }
-    return driver.launcher_.freezeIdleClock(installed,residentRaw);
+    return driver.launcher_.freezeIdleClock(installed,physicalRaw);
 }
 
 void LaunchAudioRuntime::releaseIdleClock(LaunchAudioDriver& driver) const noexcept {

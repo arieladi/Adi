@@ -1221,23 +1221,23 @@ bool Launcher::freezeTimedScenePrefix(const LaunchBlock& block, std::uint64_t to
     return true;
 }
 
-bool Launcher::freezeIdleClock(const LaunchBlock& block, const LaunchSlot* residentRaw) noexcept {
+bool Launcher::freezeIdleClock(const LaunchBlock& block, const LaunchSlot* physicalRaw) noexcept {
     for (std::size_t i = 0; i < trackCount_; ++i) {
         const auto& track = activeTracks_[i];
         if (track.user || track.back || track.gateStop || track.follow || track.repeat ||
             track.sceneFollow || track.dueScene || track.regionEdit) return false;
         const auto& run = track.run;
         if (run.arrangement && !run.clip) continue;
-        if (!residentRaw || residentRaw->track != track.id || !run.serial ||
-            run.clip != residentRaw->clip || run.scene != residentRaw->scene || run.arrangement || run.fade ||
+        if (!physicalRaw || physicalRaw->track != track.id || !run.serial ||
+            run.clip != physicalRaw->clip || run.scene != physicalRaw->scene || run.arrangement || run.fade ||
             run.region || run.physicalRegion || run.nativePlacement || run.physicalCueFrame >= 0 ||
             run.legacyRawAnchorFrame >= 0 || run.carryPhysicalFollowAt >= 0 ||
-            run.completedLoops || run.pcmAnchorFrame != 0 || run.pcmAnchorTick != residentRaw->startTick ||
-            run.frames <= 0 || block.frames <= 0 || run.frames >= residentRaw->physicalFrames - block.frames)
+            run.completedLoops || run.pcmAnchorFrame != 0 || run.pcmAnchorTick != physicalRaw->startTick ||
+            run.frames <= 0 || block.frames <= 0 || run.frames >= physicalRaw->physicalFrames - block.frames)
             return false;
         // The saved physical lap supplies both PCM origin and source tick.
         // With no edge in this slice, the new timeline tick cannot move either.
-        if (run.sourceTick != physicalExtent(*residentRaw).tickAt(run.frames)) return false;
+        if (run.sourceTick != physicalExtent(*physicalRaw).tickAt(run.frames)) return false;
     }
     return freezeTimedScenePrefix(block, 0);
 }
