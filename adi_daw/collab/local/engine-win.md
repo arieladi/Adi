@@ -76,6 +76,7 @@
 | `39d7234a` | all | core build OK, 297/301 (agent_log, warp_playback, ui_document, library timeout; loudness_ffmpeg skipped); ui build OK, 2/4 (ui_document, ui_shell) |
 | `d43d03ce` | ui | build OK, 4/4 passed |
 | `69f8be74` | core, filter: agent_log, warp_playback, ui_document, library | 2/4 passed; agent_log failed (main's), library timed out (120 s) |
+| `c2cbf510` | all | core build OK, 296/301 (agent_log, app_control, link_playback, library timeout; loudness_ffmpeg skipped); ui build OK, 3/4 (ui_document timing) |
 
 Taken together, every core test except agent_log and library has passed on this chain at or after `39d7234a`
 (the four fixes after it touch tests and one refusal text only): the full core run on `39d7234a` (297 passed)
@@ -84,8 +85,13 @@ owed.
 
 ### Unfinished
 
-- At the end of round 1 a mode-all run was started on slot 8 on the commit that adds this line. Next session:
-  `bash /d/adibuild-tools/slot.sh wait 8` and read it before starting another.
+- Closing mode-all run on `c2cbf510` (reported 04:3x): core and ui **build OK**. Core: 296 passed, failed
+  agent_log (main's), `adi_app_control_tests` "receive its WebSocket reply" (first failure in four full runs;
+  the chain touches no control source or that test), link_playback (11 checks, as in the first run; passed in
+  the run between), library (timeout); loudness_ffmpeg skipped. UI: 3 of 4, ui_document "opening yields to the
+  owner between slow plug-in loads" (it has failed in four of six runs, always in a full run, and passed in
+  both runs where it ran with few others; the chain does not touch the opening phases; **watch it on the quiet
+  run**: if it fails there, compare with origin/main on the same slot before suspecting the chain).
 - One clean mode-all run with the PC quiet (tonight's load made five timing tests fail at least once each).
 - `adi_agent_log_tests` "separate processes share one ordered timeline": fails on main's Windows CI too; whose
   it is and its fix belong to whoever owns the agent log (not this chain).
