@@ -497,12 +497,22 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto lastReset = next-period;
             const auto lastFade = repeatedFadedGaps ? lastReset+(saved.endFrame-first) : lastReset;
             const auto spills = end-lastFade < fadeFrames;
+            // Admit a one-frame Beats spill only when both placements
+            // are the same integral body on this fixed reader clock.
+            const auto exactBeatsSpill = !spills || !scheduled || !pages.player().isBeats() ||
+                (gridAtEnd && !oneShotGap && !looping &&
+                end-lastFade == fadeFrames-1 && position.anchorSourceTick == restart.sourceTick &&
+                position.anchorTick % tickUnits == 0 &&
+                position.anchorTick/tickUnits <= exactCueFrameLimit/frameUnits &&
+                position.frame == position.anchorTick/tickUnits*frameUnits &&
+                inherited.firstFrame == position.frame && saved.firstFrame == first);
             const auto fitsInheritedFade = oneShotGap ? first-inherited.endFrame > fadeFrames :
                 fadesBeforeSavedEnd ? inherited.endFrame == first+fadeFrames : inherited.endFrame == first;
             const auto fitsSavedFade = repeatedFadedGaps ? first+period-saved.endFrame > fadeFrames :
                 fadesBeforeSavedEnd ? saved.endFrame >= first+period+fadeFrames : saved.endFrame == first+period;
             if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || !fitsSavedFade ||
-                period < fadeFrames || (spills && (!allowCarriedFade || oneShotGap || fadesBeforeSavedEnd))) return wraps;
+                period < fadeFrames || !exactBeatsSpill ||
+                (spills && (!allowCarriedFade || oneShotGap || fadesBeforeSavedEnd))) return wraps;
             if (fadesBeforeSavedEnd) {
                 // Both regions are cropped. Inherited PCM can extend through
                 // the first Fade, and later resets reuse one saved placement.
@@ -1823,8 +1833,11 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
             const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop;
             const auto fixedScheduled = scheduled && stableClock;
+            const auto scheduledBeatsEndpoint = call.runtime.tracks_.size() == 1 &&
+                pcm->latencySamples() == 0 && nativePages->player().isBeats();
             const auto scheduledOneShotFade = target.fade && nativeRepeat && fixedScheduled &&
-                target.loopEndTick <= target.loopStartTick && call.media->stored() && nativePages->player().isRePitch();
+                target.loopEndTick <= target.loopStartTick && call.media->stored() &&
+                (nativePages->player().isRePitch() || scheduledBeatsEndpoint);
             const auto canCarryFade = target.fade && (cueAdmission == LaunchCueAdmission::HeldRepeat || scheduledOneShotFade) &&
                 pcm->stereoOutput() && stableClock && call.offset == 0 && call.block.frames == call.frames &&
                 call.runtime.hasCarriedFadeCapacity(call.driver,*rendered);
@@ -2157,6 +2170,8 @@ void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioPro
             const auto placement = pages->player().launchAt(static_cast<double>(tail.warp.anchorTick),
                                                            static_cast<double>(tail.warp.anchorSourceTick));
             if (placement && placement.endFrame == edge.sample) {
+                // Hold the rendered stereo after the Warp envelope, channel
+                // selection and source gain. The tail applies its usual Fade.
                 std::array<float,2> endpoint{};
                 float* channels[]{endpoint.data(),endpoint.data()+1};
                 const AudioIo output{channels,nullptr,2,0,1,0};
