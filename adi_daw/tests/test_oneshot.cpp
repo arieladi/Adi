@@ -617,6 +617,79 @@ void spreadVoices() {
     check(std::abs(halfL[200] - want) < 1e-6 && std::abs(halfR[200] - want) < 1e-6,
           "Spread pans its two voices by its amount");
 }
+// The trial merge of the Sampler chain (SC-483) onto OneShot's (SC-482): the
+// two things neither chain had alone. Spread's second read position (OneShot)
+// in a reversed voice and through a forward-and-back loop (the Sampler's
+// Travel). Each half is read on its own: without the mirror the lower voice
+// would climb the ramp, and without its own way back it would leave the loop.
+void spreadThroughTravel() {
+    std::vector<float> ramp(8192);
+    for (std::size_t i = 0; i < ramp.size(); ++i)
+        ramp[i] = static_cast<float>(i) / 8192.f;
+    const double up = std::exp2(.25 / 12), down = std::exp2(-.25 / 12), side = .5 * std::sqrt(2.);
+    std::array<float, 64> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    const auto both = [&](OneShot &d, int count, bool reverse) {
+        std::vector<float> left(static_cast<std::size_t>(count)), right(left.size());
+        d.release();
+        d.prepare(48000, 64);
+        for (int at = 0; at < count; at += 64) {
+            const engine::Event e{0, engine::EventType::NoteOn, 0, 60, 1, 0, 1};
+            if (at == 0)
+                d.queueNoteGain(1, reverse);
+            engine::NodeIo io{};
+            io.out = out;
+            io.channels = 2;
+            io.frames = 64;
+            io.events = {&e, at == 0 ? 1 : 0};
+            allocations = 0;
+            audit = true;
+            d.process(io);
+            audit = false;
+            check(allocations == 0, "Spread through a Travel allocates nothing on the audio thread");
+            std::copy_n(l.begin(), 64, left.begin() + at);
+            std::copy_n(r.begin(), 64, right.begin() + at);
+        }
+        return std::pair{left, right};
+    };
+    {
+        OneShot d;
+        configure(d);
+        set(d, OneShot::Mode, 1);
+        set(d, OneShot::Spread, 100);
+        check(d.publishSample(ramp, 1, 48000), "reversed spread ramp publishes");
+        const auto [left, right] = both(d, 2048, true);
+        // Position p of each half reads frame 8191 - p: both fall from the top.
+        const double wantL = side * (8191 - 1000 * up) / 8192, wantR = side * (8191 - 1000 * down) / 8192;
+        std::printf("METRIC reversed Spread at 1000: left %.6f (want %.6f), right %.6f (want %.6f)\n",
+                    static_cast<double>(left[1000]), wantL, static_cast<double>(right[1000]), wantR);
+        check(std::abs(left[1000] - wantL) < 1e-4 && std::abs(right[1000] - wantR) < 1e-4 &&
+                  right[1500] < right[1000],
+              "a reversed note's two Spread voices both read the sample backwards");
+    }
+    {
+        OneShot d;
+        configure(d);
+        set(d, OneShot::LoopOn, 1);
+        set(d, OneShot::LoopLength, 100);
+        set(d, OneShot::Sustain, 0);
+        set(d, OneShot::Spread, 100);
+        OneShot::Travel travel;
+        travel.pingPong = true;
+        d.setTravel(travel);
+        check(d.publishSample(ramp, 1, 48000), "ping-pong spread ramp publishes");
+        const auto [left, right] = both(d, 9600, false);
+        // The upper voice turns at the end after 8,075 samples, the lower
+        // after 8,310; at 9,000 each is as far back from the end as it ran past.
+        const double wantL = side * (2 * 8192 - 9000 * up) / 8192,
+                     wantR = side * (2 * 8192 - 9000 * down) / 8192;
+        std::printf("METRIC ping-pong Spread at 9000: left %.6f (want %.6f), right %.6f (want %.6f)\n",
+                    static_cast<double>(left[9000]), wantL, static_cast<double>(right[9000]), wantR);
+        check(std::abs(left[9000] - wantL) < 1e-4 && std::abs(right[9000] - wantR) < 1e-4 &&
+                  right[9500] < right[9000] && d.sounding(),
+              "each Spread voice turns at the loop's end on its own and the held note goes on");
+    }
+}
 // DF-E46: in Slice mode a key with no slice plays nothing and steals nothing;
 // a Transient or Manual slice is refused past End and cut at End.
 void sliceKeys() {
@@ -1790,6 +1863,7 @@ int main() {
     glideModes();
     panControls();
     spreadVoices();
+    spreadThroughTravel();
     parameterModulation();
     midiControllers();
     preparedSamples();
