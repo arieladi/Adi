@@ -415,12 +415,14 @@ bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     const auto shape = unityR3PageShape(96000,span.mode);
     // The pinned 96 kHz R3 schedule emits no PCM from the first input
     // block. The second nonfinal block emits 1,259 (5:4), 1,769 (7:5),
-    // or 1,024 (6:5) compensated frames.
+    // or 1,024 (6:5) compensated frames. At 4:5 neither of the first
+    // two blocks emits PCM. A third nonfinal block emits 2,560 frames.
     const bool unity=span.outputFrames==span.sourceFrames;
     const bool affine=span.sourceFrames<=maxFrames && std::fegetround()==FE_TONEAREST &&
         ((span.sourceFrames%4==0 && span.outputFrames==span.sourceFrames/4*5 && span.frames<=1259) ||
          (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*7 && span.frames<=1769) ||
-         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*6 && span.frames<=1024));
+         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*6 && span.frames<=1024) ||
+         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*4 && span.frames<=2560));
     const bool terminal = (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
         span.pageFrames == shape->pageFrames && validUnityR3Source(span.sourceStart,span.sourceFrames,2,*shape) &&
         (unity || affine) && span.outputFrames<=maxFrames && span.first<span.outputFrames &&
@@ -501,6 +503,7 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
 
 namespace {
 constexpr std::uint64_t affineReverseSourceBudget = 8192;
+constexpr std::uint64_t reverseTerminalFourFiveSourceBudget = 12288;
 
 std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t outputFrames) noexcept {
     if (sourceFrames%4 == 0 && outputFrames == sourceFrames/4*5)
@@ -537,7 +540,8 @@ bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t so
 namespace {
 bool renderReversedAffinePrefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,
                                 std::uint32_t sourceRate,std::uint16_t channels,
-                                std::uint64_t first,std::span<float> output) {
+                                std::uint64_t first,std::span<float> output,
+                                std::uint64_t sourceBudget) {
     const auto count = output.size()/channels;
     const auto forwardEnd = plan.anchors.back().outputFrame-first;
     const auto forwardBegin = forwardEnd-count;
@@ -546,7 +550,7 @@ bool renderReversedAffinePrefix(const WarpRenderPlan& plan,const WarpPcmReader& 
     try {
         renderR3(plan,sourceRate,channels,[&](std::uint64_t address,float* pcm,std::uint32_t frames) {
             const auto local = address-plan.sourceStart;
-            if (local > affineReverseSourceBudget || frames > affineReverseSourceBudget-local)
+            if (local > sourceBudget || frames > sourceBudget-local)
                 throw Failure{WarpError::Process,"the reverse prefix exceeded its source budget"};
             reader.read(reader.context,address,pcm,frames);
         },[&](std::uint64_t firstFrame,const float* pcm,std::uint32_t frames) {
@@ -572,7 +576,7 @@ bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader
                                   std::uint64_t first,std::span<float> output) {
     return !onAudioThread && reader.read && channels==2 && output.size()%channels==0 &&
         canRenderReversedAffineR3Prefix(plan,sourceRate,channels,first,output.size()/channels) &&
-        renderReversedAffinePrefix(plan,reader,sourceRate,channels,first,output);
+        renderReversedAffinePrefix(plan,reader,sourceRate,channels,first,output,affineReverseSourceBudget);
 }
 
 const char* warpModeName(WarpMode mode)noexcept {
@@ -1007,7 +1011,9 @@ private:
             plan.outputRate=96000;
             plan.mode=span.mode;
             plan.anchors={{0,0},{span.sourceFrames,span.outputFrames}};
-            if (!renderReversedAffinePrefix(plan,source,96000,2,span.first,output)) return {};
+            const auto budget=span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*4
+                ? reverseTerminalFourFiveSourceBudget : affineReverseSourceBudget;
+            if (!renderReversedAffinePrefix(plan,source,96000,2,span.first,output,budget)) return {};
         }
         std::error_code error;
         if (state.stop.stop_requested() || reader.revision(error) != input.revision ||
