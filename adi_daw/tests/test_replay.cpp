@@ -30,12 +30,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <string>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -337,24 +339,49 @@ bool applyCorpus(Store& s) {
 
 /// Ambient state that MUST NOT reach an op. Set differently in each project.
 void setAmbience(Store& s, int variant) {
-    auto& db = s.db();
-    SQLite::Statement st(db, "INSERT INTO session_state(key, value) VALUES (?,?)");
-    const auto put = [&](const char* k, const std::string& v) {
-        st.reset();
-        st.bind(1, k);
-        st.bind(2, v);
-        st.exec();
-    };
-    if (variant == 0) {
-        put("selection", "clip:1,clip:2,track:10");
-        put("playhead_ticks", "0");
-        put("grid_ticks", "1441440");
-        put("zoom_x", "1.0");
-    } else {
-        put("selection", "track:7");
-        put("playhead_ticks", "99532800");
-        put("grid_ticks", "720720");
-        put("zoom_x", "4.75");
+    {
+        auto& db = s.db();
+        SQLite::Statement st(db, "INSERT INTO session_state(key, value) VALUES (?,?)");
+        const auto put = [&](const char* k, const std::string& v) {
+            st.reset();
+            st.bind(1, k);
+            st.bind(2, v);
+            st.exec();
+        };
+        if (variant == 0) {
+            put("selection", "clip:1,clip:2,track:10");
+            put("playhead_ticks", "0");
+            put("grid_ticks", "1441440");
+            put("zoom_x", "1.0");
+        } else {
+            put("selection", "track:7");
+            put("playhead_ticks", "99532800");
+            put("grid_ticks", "720720");
+            put("zoom_x", "4.75");
+        }
+    }
+    // The transport's step-free controls too (the declared-reads inventory's
+    // W2): the loop, the metronome and its options, count-in, punch and the
+    // song start, each set by its own operation and different in each project.
+    // No undoable operation may read them (ADR-0269 d10). The corpus has no time
+    // edit; a time edit under another loop is test_undo_declared_reads.cpp's,
+    // which fails until the loop's positions are journaled (d9).
+    const bool on = variant != 0;
+    const std::int64_t bar = 5765760;
+    const std::array<std::pair<const char*, Payload>, 6> controls{{
+        {"transport.setLoop", Payload{{"on", on}, {"start", on ? 4 * bar : bar}, {"end", on ? 6 * bar : 2 * bar}}},
+        {"transport.setMetronome", Payload{{"on", on}}},
+        {"transport.setMetronomeOptions", Payload{{"eighthNotes", on}}},
+        {"transport.setCountIn", Payload{{"bars", on ? 2 : 1}}},
+        {"transport.setPunch", Payload{{"in", on}, {"out", !on}}},
+        {"transport.setSongStart", Payload{{"on", on}, {"start", on ? 3 * bar : 0}}},
+    }};
+    for (const auto& [type, payload] : controls) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = payload;
+        const auto res = OpJournal(s).commit(r);
+        if (!res.ok) throw std::runtime_error(std::string("ambient ") + type + ": " + res.error);
     }
 }
 
