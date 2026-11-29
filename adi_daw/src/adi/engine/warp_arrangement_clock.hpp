@@ -52,7 +52,7 @@ public:
     /// Used during owner-side source preparation.
     [[nodiscard]] std::pair<double, double> framesPerTickRange(double firstTick, double endTick) const noexcept;
     [[nodiscard]] double constantFramesPerTick() const noexcept;
-    /// BPM when the whole interval lies in one step, or zero otherwise.
+    /// BPM when the whole interval lies in one held tempo, or zero otherwise.
     [[nodiscard]] double fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept;
     [[nodiscard]] double maxTicksPerFrame() const noexcept;
 
