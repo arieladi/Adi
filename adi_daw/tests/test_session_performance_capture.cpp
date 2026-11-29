@@ -442,17 +442,20 @@ void prepareMidiProbe(Project& project, float tuningCents) {
             "store a native note crossing the capture exit");
 }
 
-enum class PrefixRows { Original, ExplicitZero, Late, Redundant };
+enum class PrefixRows { Original, ExplicitZero, Late, Redundant, MixedStep };
 
 void roundedPrefixSceneCapture(PrefixRows rows) {
     Project project;
     prepareMidiProbe(project,0.0f);
     constexpr std::uint32_t rate = 44'100;
-    const bool original = rows == PrefixRows::Original;
+    const bool mixed = rows == PrefixRows::MixedStep;
+    const bool original = rows == PrefixRows::Original || mixed;
     const auto boundary = (original ? 5 : 3)*textproj::kPPQ/4;
-    const auto cut = original ? 59'063 : 35'438;
-    constexpr std::int64_t savedStep = 2*textproj::kPPQ, savedFrame = 94'500;
-    constexpr std::int64_t endTick = 3*textproj::kPPQ, endFrame = 118'125;
+    const auto cut = mixed ? 25'358 : original ? 59'063 : 35'438;
+    const std::int64_t savedStep = (mixed ? 1 : 2)*textproj::kPPQ;
+    const std::int64_t savedFrame = mixed ? 22'050 : 94'500;
+    constexpr std::int64_t endTick = 3*textproj::kPPQ;
+    const std::int64_t endFrame = mixed ? 48'510 : 118'125;
     project.db().exec(
         "UPDATE project SET sample_rate=44100;"
         "UPDATE tempo_map SET bpm=56 WHERE id=1;"
@@ -460,15 +463,19 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
         "DELETE FROM time_signature_map;"
         "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,5,16);"
         "UPDATE scenes SET signature_enabled=1,signature_numerator=7,signature_denominator=8 WHERE id=1;");
+    if (mixed) project.db().exec("UPDATE tempo_map SET bpm=120 WHERE id=1;"
+        "UPDATE tempo_map SET pos_ticks=5765760,bpm=200 WHERE id=2");
     if (!original) project.db().exec("UPDATE time_signature_map SET numerator=3 WHERE id=1");
     if (rows == PrefixRows::Late)
         project.db().exec("UPDATE tempo_map SET pos_ticks=90090,tension=0.125 WHERE id=1");
     if (rows == PrefixRows::Redundant)
         project.db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,tension) VALUES(3,90090,56,0.125)");
 
+    const bool hasAudio = rows != PrefixRows::Original;
     constexpr std::int32_t pcmFrames = 2100;
+    static_assert(pcmFrames*textproj::kPPQ == 915200LL*13'230);
     std::array<float,2*pcmFrames> signal{};
-    if (!original) {
+    if (hasAudio) {
         for (std::size_t frame = 0; frame < pcmFrames; ++frame) {
             signal[2*frame] = 0.125f + static_cast<float>(frame)/8192.0f;
             signal[2*frame+1] = -0.25f + static_cast<float>(frame)/16384.0f;
@@ -488,6 +495,7 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(52,88,0,2100);"
             "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(23,1,52);"
             "INSERT INTO clip_launch(clip_id,launch_quant,ram_mode) VALUES(52,1,1);");
+        if (mixed) project.db().exec("UPDATE clips SET length_ticks=915200 WHERE id=52");
     }
 
     OpRequest grid;
@@ -532,7 +540,7 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
         require(probe && session.problems().empty(),"load the real MIDI Session or reopened Arrangement");
         session.transport().play();
         Performance result;
-        for (auto& channel : result.pcm) channel.resize(endFrame);
+        for (auto& channel : result.pcm) channel.resize(static_cast<std::size_t>(endFrame));
         for (std::int64_t at = 0; at < endFrame; at += width) {
             if (tape && at == width && !session.prepareSceneLaunch(*project.store,1,boundary,1.0f))
                 throw std::runtime_error(session.error());
@@ -555,10 +563,11 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
             }
             if (at == 0 || at+io.frames == endFrame) {
                 require(block.sampleAtTick(boundary-1) == cut-1 && block.sampleAtTick(boundary) == cut &&
-                        block.sampleAtTick(boundary+1) == cut && block.sampleAtTick(boundary+123) == cut+1,
+                        block.sampleAtTick(boundary+1) == cut && block.sampleAtTick(boundary+(mixed ? 440 : 123)) == cut+1,
                         "the driver owns the exact half-frame and both surrounding samples");
                 require(block.sampleAtTick(savedStep) == savedFrame && block.sampleAtTick(endTick) == endFrame &&
-                        block.bpmAtTick(savedStep-1) == 56 && block.bpmAtTick(savedStep) == 112,
+                        block.bpmAtTick(savedStep-1) == (mixed ? 120 : 56) &&
+                        block.bpmAtTick(savedStep) == (mixed ? 200 : 112),
                         "the following authored step positions the later capture end");
             }
             require(block.process(io),"render the native Scene capture through the later saved clock");
@@ -576,10 +585,11 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
             receipt.edge.sample == cut && receipt.edge.tempoBpm == 0 &&
             receipt.edge.signatureNumerator == 7 && receipt.edge.signatureDenominator == 8,
             "observe a real prepared meter receipt at the exact rounded cut");
-    require(heard.notes.size() == 2 && heard.notes[0].sample == cut+525 && heard.notes[0].type == EventType::NoteOn &&
-            heard.notes[1].sample == cut+1050 && heard.notes[1].type == EventType::NoteOff,
+    const auto noteFrames = mixed ? 147 : 525;
+    require(heard.notes.size() == 2 && heard.notes[0].sample == cut+noteFrames && heard.notes[0].type == EventType::NoteOn &&
+            heard.notes[1].sample == cut+2*noteFrames && heard.notes[1].type == EventType::NoteOff,
             "the performed note starts and ends at the advertised sample offsets");
-    if (!original) {
+    if (hasAudio) {
         for (std::size_t channel = 0; channel < heard.pcm.size(); ++channel) {
             for (std::int64_t frame = 0; frame < endFrame; ++frame) {
                 const auto phase = frame-cut;
@@ -595,7 +605,10 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
     require(plan.error == LaunchCaptureError::None && performed != plan.spans.end() &&
             performed->begin.sample == cut && performed->begin.tick == boundary,
             "the real clip launch enters its captured span at the rounded Scene cut");
-    const SessionPerformanceClock clock{{0,0},{endFrame,endTick},56,std::span(&receipt.edge,1)};
+    if (mixed) std::printf("Public 5/16 Scene receipt at tick %lld sample %lld with MIDI [%lld,%lld] after authored 120-to-200 at sample %lld\n",
+        static_cast<long long>(receipt.edge.tick),static_cast<long long>(receipt.edge.sample),
+        static_cast<long long>(heard.notes[0].sample),static_cast<long long>(heard.notes[1].sample),static_cast<long long>(savedFrame));
+    const SessionPerformanceClock clock{{0,0},{endFrame,endTick},mixed ? 120.0 : 56.0,std::span(&receipt.edge,1)};
     const auto prepared = prepareSessionPerformance(*project.store,source,plan,rate,clock);
     if (!prepared.ok) throw std::runtime_error(prepared.error);
     auto neighbor = receipt.edge;
@@ -616,7 +629,8 @@ void roundedPrefixSceneCapture(PrefixRows rows) {
         return savedMeter.executeStep() && savedMeter.getColumn(0).getInt() == 1;
     }();
     require(capturedMeter &&
-            project.count("SELECT count(*) FROM tempo_map WHERE id=2 AND pos_ticks=11531520 AND bpm=112") == 1 &&
+            project.count(mixed ? "SELECT count(*) FROM tempo_map WHERE id=2 AND pos_ticks=5765760 AND bpm=200"
+                                : "SELECT count(*) FROM tempo_map WHERE id=2 AND pos_ticks=11531520 AND bpm=112") == 1 &&
             project.count("SELECT count(*) FROM tempo_map") == (rows == PrefixRows::Redundant ? 3 : 2),
             "commit the actual meter cut and preserve the following authored BPM");
     if (rows == PrefixRows::Late || rows == PrefixRows::Redundant)
@@ -832,7 +846,7 @@ void multipleHeldControllersCapture() {
 int main() {
     try {
         heldPrefixStopsAtRealClockChange();
-        for (const auto rows : {PrefixRows::Original,PrefixRows::ExplicitZero,PrefixRows::Late,PrefixRows::Redundant})
+        for (const auto rows : {PrefixRows::Original,PrefixRows::ExplicitZero,PrefixRows::Late,PrefixRows::Redundant,PrefixRows::MixedStep})
             roundedPrefixSceneCapture(rows);
         captureAndReopen();
         refusals();

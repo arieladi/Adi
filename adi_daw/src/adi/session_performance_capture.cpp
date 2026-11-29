@@ -47,11 +47,18 @@ using ControllerOwners = std::map<std::int64_t, std::vector<ControllerOwner>>;
 
 struct CaptureClock {
     engine::TempoMap tempo;
-    std::int64_t heldPrefixEnd = 0;
+    std::shared_ptr<const engine::WarpArrangementClock> index;
 
-    CaptureClock() = default;
-    explicit CaptureClock(engine::TempoMap map)
-        : tempo(std::move(map)), heldPrefixEnd(engine::heldTempoPrefixEnd(tempo)) {}
+    CaptureClock(engine::TempoMap map, std::uint32_t rate)
+        : tempo(std::move(map)), index(std::make_shared<const engine::WarpArrangementClock>(tempo,rate)) {}
+    explicit CaptureClock(double bpm) : tempo{{{0,bpm,0}}} {}
+
+    [[nodiscard]] std::optional<std::int64_t> exactSample(std::int64_t tick, std::uint32_t rate) const noexcept {
+        if (index) return index->exactSampleAtTick(tick);
+        if (const auto fixed = engine::projectFixedTempoFrame(tick,rate,tempo.events.front().bpm))
+            return fixed->rounded;
+        return std::nullopt;
+    }
 };
 }
 
@@ -62,7 +69,7 @@ struct SessionPerformanceSource::Data {
     };
     AppliedSource source;
     std::optional<std::int64_t> head;
-    CaptureClock clock;
+    engine::TempoMap clock;
     MeterMap meters;
     ControllerOwners controllerOwners;
     std::map<std::int64_t, Payload> clips;
@@ -141,12 +148,11 @@ bool validMeter(Meter meter, std::int64_t maxNumerator, std::int64_t maxDenomina
 std::int64_t sampleAt(const CaptureClock& clock, std::int64_t tick, std::uint32_t rate) {
     if (tick < 0 || tick > clockLimit)
         throw std::runtime_error("Session capture exceeds musical clock precision");
-    const auto held = !clock.tempo.events.empty() && tick <= clock.heldPrefixEnd
-        ? engine::projectFixedTempoFrame(tick,rate,clock.tempo.events.front().bpm) : std::nullopt;
-    const auto sample = held ? held->unrounded : clock.tempo.ticksToSeconds(tick) * rate;
+    if (const auto exact = clock.exactSample(tick,rate)) return *exact;
+    const auto sample = clock.tempo.ticksToSeconds(tick) * rate;
     if (!std::isfinite(sample) || sample < 0 || sample > static_cast<double>(clockLimit))
         throw std::runtime_error("Session capture exceeds sample clock precision");
-    return held ? held->rounded : std::llround(sample);
+    return std::llround(sample);
 }
 
 struct ClockPlan {
@@ -243,7 +249,7 @@ ClockPlan planClock(Store& store, const CaptureClock& authored, const MeterMap& 
         engine::TempoMap tempo;
         tempo.events.reserve(prospective.size());
         for (const auto& [tick, bpm] : prospective) tempo.events.push_back({tick, bpm, 0});
-        result.projection = CaptureClock(std::move(tempo));
+        result.projection = CaptureClock(std::move(tempo),rate);
 
         // Once a performed point becomes the first saved row, playback would
         // otherwise hold its new tempo from tick zero on reopen.
@@ -805,7 +811,7 @@ std::optional<SessionPerformanceSource> captureSessionPerformanceSource(Store& s
         auto source = std::make_shared<SessionPerformanceSource::Data>();
         source->source = appliedSource(store);
         source->head = OpJournal(store).headSeq();
-        source->clock = CaptureClock(captureClock(store.db()));
+        source->clock = captureClock(store.db());
         source->meters = captureMeters(store.db());
         source->controllerOwners = readControllerOwners(store.db());
         const auto folder = media::projectFolder(store);
@@ -866,12 +872,13 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             throw std::runtime_error("Session performance trace is invalid at this rate");
         Read read(store.db());
         const auto& frozen = *source.data_;
-        if (OpJournal(store).headSeq() != frozen.head || captureClock(store.db()).events != frozen.clock.tempo.events ||
+        if (OpJournal(store).headSeq() != frozen.head || captureClock(store.db()).events != frozen.clock.events ||
             captureMeters(store.db()) != frozen.meters)
             throw std::runtime_error("project material or clock changed during Session capture");
         clip_edit::CopyIds ids(store.db());
-        auto clock = planClock(store, frozen.clock, frozen.meters, performed, rate, ids);
-        const bool authoredClock = clock.projection.tempo.events == frozen.clock.tempo.events;
+        const CaptureClock authored(frozen.clock,rate);
+        auto clock = planClock(store, authored, frozen.meters, performed, rate, ids);
+        const bool authoredClock = clock.projection.tempo.events == frozen.clock.events;
         if (capture.spans.empty() && clock.changes.empty())
             throw std::runtime_error("no Session material or scene clock was performed in this capture");
         edit_plan::detail::PlacementBatch placement;
@@ -909,7 +916,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             const auto image = frozen.clips.find(span.clip);
             if (image == frozen.clips.end() || image->second.at("row").at("track_id") != span.track)
                 throw std::runtime_error("performed clip is absent from the frozen Session source");
-            const CaptureClock fixed(engine::TempoMap{{{0, clock.projection.tempo.bpmAt(span.begin.tick), 0}}});
+            const CaptureClock fixed(clock.projection.tempo.bpmAt(span.begin.tick));
             const auto& row = image->second.at("row");
             const auto pcm = pcmByRun.find({span.track, span.run});
             if (pcm != pcmByRun.end() && std::any_of(pcm->second.begin(), pcm->second.end(),
