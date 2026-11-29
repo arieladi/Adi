@@ -783,6 +783,48 @@ void regionOnHeldHalfFrame() {
               "held half-frame region starts on the actual signed stereo clip onset");
     }
 }
+void regionAfterIntegralTempoStep() {
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr std::int64_t after=70'928, stepFrame=22'050, exact=22'593;
+    constexpr std::uint32_t rate=44'100;
+    static_assert(after*rate*2==(2*(exact-stepFrame)-1)*quarter);
+    constexpr auto end=2*exact-stepFrame-1;
+    for (const int delta : {-1,0,1}) {
+        Fixture f(rate);
+        const auto beginTick=quarter+after+delta;
+        const auto beginSample=stepFrame+((beginTick-quarter)*rate+quarter/2)/quarter;
+        {
+            auto& db=f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(5765760,60)");
+            SQLite::Statement marker(db,"INSERT INTO markers(id,time_base,pos_ticks,length_ticks,name,kind)"
+                                        " VALUES(1,0,?,?,'Step tie','cycle')");
+            marker.bind(1,beginTick);
+            marker.bind(2,quarter+2*after-beginTick);
+            marker.exec();
+            // The independently placed linear clip starts at the required physical sample.
+            SQLite::Statement clip(db,"UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,"
+                                      "pos_ns=?,length_ns=100000000 WHERE id=1");
+            clip.bind(1,(beginSample*1'000'000'000+rate/2)/rate);
+            clip.exec();
+        }
+        const auto digest=digestProject(*f.store).text;
+        auto job=f.job("{region}-{bpm}");
+        job.source.trackId=1;
+        job.session.sampleRate=rate;
+        job.regionId=1;
+        const auto result=renderWav(job,{});
+        const auto pcm=read(result,result.framesWritten,rate);
+        std::printf("Mixed step queue delta %d: %lld–%lld, exact %lld–%lld\n",delta,
+                    static_cast<long long>(result.snapshot?result.snapshot->beginSample:-1),
+                    static_cast<long long>(result.snapshot?result.snapshot->endSample:-1),
+                    static_cast<long long>(beginSample),static_cast<long long>(end));
+        check(result.snapshot && result.snapshot->beginSample==beginSample && result.snapshot->endSample==end &&
+                  result.framesWritten==static_cast<std::uint64_t>(end-beginSample) && matches(pcm,0),
+              "the saved mixed-step render region starts with the first signed stereo source frame");
+        check(result.snapshot && result.snapshot->names.bpm=="60.0" && digestProject(*f.store).text==digest,
+              "the queued mixed-step render reads the effective project clock without writing project rows");
+    }
+}
 void namesScheduledTempoAtRangeStart() {
     struct Reading { int start; int bpm; bool region; };
     for (const auto arm : {Reading{261,120,false},Reading{262,143,false},
@@ -1918,7 +1960,8 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
-        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); namesScheduledTempoAtRangeStart(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        else if (argc == 2 && std::string_view(argv[1]) == "--mixed-step-region-only") regionAfterIntegralTempoStep();
+        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); regionAfterIntegralTempoStep(); namesScheduledTempoAtRangeStart(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
