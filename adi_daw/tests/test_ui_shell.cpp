@@ -21094,22 +21094,54 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "a click opens the editor at the plug-in's own size, never scaled, on top, the wrench lit [P:7.5-floating#1]");
 #if JUCE_WINDOWS
     {
-        // SC-313: native ownership and the topmost style can be inspected on hidden HWNDs.
-        juce::DocumentWindow sc313Owner("ADI main", juce::Colours::black, 0, true);
-        juce::DocumentWindow sc313Editor("plug-in", juce::Colours::black, 0, true);
+        class NativeStyleWindow final : public juce::Component {
+            class NativeStylePeer final : public UiFakePeer {
+              public:
+                NativeStylePeer(juce::Component &target, DWORD initialStyle)
+                    : UiFakePeer(target), handle_(CreateWindowExW(WS_EX_NOACTIVATE | initialStyle, L"STATIC", L"",
+                                                                  WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+                                                                  GetModuleHandleW(nullptr), nullptr)) {
+                    if (handle_ == nullptr)
+                        std::fprintf(stderr, "SC-313: CreateWindowExW failed with Win32 code %lu\n", GetLastError());
+                }
+                ~NativeStylePeer() override {
+                    if (handle_ != nullptr)
+                        DestroyWindow(handle_);
+                }
+                void *getNativeHandle() const override { return handle_; }
+
+              private:
+                const HWND handle_;
+            };
+
+          public:
+            explicit NativeStyleWindow(DWORD initialStyle) : initialStyle_(initialStyle) { addToDesktop(0); }
+
+          private:
+#if JUCE_VERSION >= 0x090005
+            juce::ComponentPeer *createNewPeer(const juce::DesktopWindowOptions &) override {
+#else
+            juce::ComponentPeer *createNewPeer(int, void *) override {
+#endif
+                return new NativeStylePeer(*this, initialStyle_);
+            }
+            const DWORD initialStyle_;
+        };
+
+        // JUCE maps always-on-top to HWND_TOPMOST. Create that native starting state directly so
+        // the fixture never requests promotion on the runner's desktop. The app still demotes a real HWND.
+        NativeStyleWindow sc313Owner(0);
+        NativeStyleWindow sc313Editor(WS_EX_TOPMOST);
         const auto *ownerPeer = sc313Owner.getPeer();
-        auto *editorPeer = sc313Editor.getPeer();
+        const auto *editorPeer = sc313Editor.getPeer();
         const auto ownerHandle = ownerPeer ? static_cast<HWND>(ownerPeer->getNativeHandle()) : nullptr;
         const auto editorHandle = editorPeer ? static_cast<HWND>(editorPeer->getNativeHandle()) : nullptr;
         const bool hiddenPeers = ownerHandle != nullptr && editorHandle != nullptr &&
                                  !IsWindowVisible(ownerHandle) && !IsWindowVisible(editorHandle);
         check(hiddenPeers, "SC-313: both windows have hidden native peers");
         if (hiddenPeers) {
-            // The peer updates the native style without the extra toFront(false) in Component::setAlwaysOnTop.
-            const bool seeded = editorPeer->setAlwaysOnTop(true);
-            check(seeded && GetWindow(editorHandle, GW_OWNER) == nullptr &&
-                      FloatingHost::nativelyTopmost(sc313Editor),
-                  "SC-313: the hidden editor starts unowned and desktop-wide topmost");
+            check(GetWindow(editorHandle, GW_OWNER) == nullptr, "SC-313: the hidden editor starts unowned");
+            check(FloatingHost::nativelyTopmost(sc313Editor), "SC-313: the hidden editor starts desktop-wide topmost");
             juce::Component peerlessOwner;
             check(!FloatingHost::floatAboveOwner(sc313Editor, &peerlessOwner, true) &&
                       GetWindow(editorHandle, GW_OWNER) == nullptr && FloatingHost::nativelyTopmost(sc313Editor),
