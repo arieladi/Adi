@@ -6,6 +6,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/stem_publication_detail.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <utf8proc.h>
@@ -191,7 +192,8 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
                 const auto row=mediaRow(store.db(),imported.mediaId);
                 require(row.at("sample_rate")==rate && row.at("frames")==result.frames && row.at("channels")==imported.audio->channels,"existing stem media has inconsistent audio metadata");
             }
-            Payload paths={{"rel_path",pathUtf8(fs::relative(asset.target,projectFolder(store)))},{"abs_path_hint",nullptr},{"missing",0}};
+            Payload paths={{"rel_path",pathUtf8(asset.target.lexically_relative(projectFolder(store)))},
+                           {"abs_path_hint",nullptr},{"missing",0}};
             if(op.opType=="media.import") {
                 op.payload["row"].update(paths);op.payload["row"]["orig_name"]=result.stems[i].file;
             } else {op.opType="media.relink";op.payload={{"id",imported.mediaId},{"hash",asset.hash},{"paths",paths}};}
@@ -213,6 +215,10 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
     return prepared;
 }
 CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std::uint64_t generation,Actor actor,const CommitOptions& extra) {
+    return commitSeparatedStems(store,prepared,generation,actor,extra,nullptr);
+}
+CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std::uint64_t generation,Actor actor,
+                                  const CommitOptions& extra,const MediaRetirementLedger* ledger) {
     // The callback refusal is a prvalue built in the caller's slot. A named result
     // is moved out, not elided (other returns name `result`), which on MSVC Debug
     // allocates a second set of container proxies on the audio thread.
@@ -225,7 +231,7 @@ CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std:
         require(!store.readOnly(),"stem result project is read-only");
         require(!extra.expectHead || *extra.expectHead==data->head,"caller head policy differs from captured stem result");
         tick(data->options);CommitOptions options;options.expectHead.emplace(data->head);
-        options.beforeCommit=[data,extra](SQLite::Database& db,std::int64_t txn,std::string& error) {
+        options.beforeCommit=[data,extra,ledger](SQLite::Database& db,std::int64_t txn,std::string& error) {
             try {
                 const auto folder=data->folder.parent_path()/"audio";
                 require(!fs::is_symlink(fs::symlink_status(folder)),"stem audio folder must not be a symlink");fs::create_directories(folder);
@@ -242,7 +248,10 @@ CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std:
                     if(published.status==PublishStatus::exists && fs::is_regular_file(fs::symlink_status(asset.target))) {
                         const auto existing=blake3File(asset.target,data->options.stop);
                         require(existing && existing.hex==asset.hash,"owned stem target contains different audio");
-                    } else require(published.status==PublishStatus::published,"cannot publish owned stem audio");
+                    } else {
+                        require(published.status==PublishStatus::published,"cannot publish owned stem audio");
+                        detail::enrollStemPublication(db,asset.target,asset.hash,published,data->options.stop,ledger);
+                    }
                 }
                 tick(data->options);
                 SQLite::Statement audit(db,"INSERT INTO agent_requests(txn_id,request,actor_detail,created_utc) VALUES(?,?,?,?)");

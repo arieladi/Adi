@@ -7,6 +7,7 @@
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cstdio>
@@ -104,6 +105,99 @@ void copyInNameCollision() {
     check(committed.ok && media::mediaRow(project.store->db(), 8).at("rel_path") == "audio/source (2).wav" &&
           media::blake3File(collision).hex == original,
           "a different file of the same portable name survives and the sample receives a clash suffix");
+}
+void nativePublicationLedger() {
+    namespace fs = std::filesystem;
+    const media::MediaRetirementLedger ledger{"test.fixture.material-retirement"};
+    Project copied;
+    auto& db = copied.store->db();
+    SQLite::Database* expectedDb = &db;
+    unsigned observed = 0;
+    bool visibleInTransaction = false;
+    const auto enroll = [&](SQLite::Database& connection, const clip_edit::MaterialPublication& proof) {
+        ++observed;
+        if (&connection != expectedDb) throw std::runtime_error("wrong publication owner");
+        const media::OwnedMediaRevision claim{{proof.relativePath, proof.blake3}, proof.revision};
+        if (!ledger.recordPublication(connection, claim, proof.delivery))
+            throw std::runtime_error("invalid receipt from native Material publication");
+        visibleInTransaction = ledger.load(connection).owned.size() == 1;
+    };
+    const auto source = copied.options().source;
+    const auto sourceDigest = media::blake3File(source).hex;
+    auto prepared = clip_edit::prepareImportAudio(*copied.store, copied.options(), 48000);
+    check(prepared.edit.ok && ledger.load(db).owned.empty(), "prepare creates no durable publication claim");
+    if (!prepared.edit.ok) return;
+
+    // The deferred constraint fires at the outer SQL COMMIT, after receipt enrollment.
+    db.exec("CREATE TABLE material_receipt_veto(id INTEGER PRIMARY KEY,parent INTEGER "
+            "REFERENCES tracks(id) DEFERRABLE INITIALLY DEFERRED) STRICT;"
+            "CREATE TRIGGER material_receipt_veto_insert AFTER INSERT ON clips "
+            "BEGIN INSERT INTO material_receipt_veto VALUES(new.id,999);END;");
+    const auto veto = clip_edit::commitMaterial(*copied.store, prepared, Actor::User, enroll);
+    check(!veto.ok && observed == 1 && visibleInTransaction,
+          "a new publication reaches the owner transaction before deferred SQL veto");
+    check(ledger.load(db).owned.empty() && ledger.load(db).pending.empty() &&
+              db.execAndGet("SELECT count(*) FROM media_files").getInt() == 0 &&
+              fs::is_empty(media::projectFolder(*copied.store) / "audio") &&
+              media::blake3File(source).hex == sourceDigest,
+          "SQL veto rolls back the claim and project rows and retains the original source");
+    db.exec("DROP TRIGGER material_receipt_veto_insert; DROP TABLE material_receipt_veto");
+
+    const auto retry = clip_edit::commitMaterial(*copied.store, prepared, Actor::User, enroll);
+    const auto enrolled = ledger.load(db);
+    check(retry.ok && observed == 2 && enrolled.owned.size() == 1 && enrolled.pending.empty(),
+          "the same capture publishes and enrolls successfully after deferred SQL veto");
+    if (enrolled.owned.size() == 1) {
+        const auto& claim = enrolled.owned.front();
+        const auto native = media::blake3FileWithRevision(
+            media::projectFolder(*copied.store) / claim.source.relativePath, {});
+        check(native.hash && native.hash.hex == sourceDigest && claim.source.blake3 == sourceDigest &&
+                  native.revision == claim.revision && claim.source.relativePath == media::pathFromUtf8(
+                      media::mediaRow(db, 8).at("rel_path").get<std::string>()),
+              "the committed receipt names and identifies the actual verified final copy");
+    }
+    auto repeat = copied.options();
+    repeat.clipId = 9;
+    repeat.mediaId = 10;
+    repeat.at = {1, 100000000};
+    auto reused = clip_edit::prepareImportAudio(*copied.store, repeat, 48000);
+    const auto beforeReused = observed;
+    check(clip_edit::commitMaterial(*copied.store, reused, Actor::User, enroll).ok && observed == beforeReused,
+          "sound reused from the committed media pool emits no publisher receipt");
+    {
+        StoreError error{};
+        const auto reopened = Store::open(copied.store->path(), error, true);
+        check(reopened && ledger.load(reopened->db()).owned.size() == 1,
+              "a new read connection observes the same committed ownership");
+    }
+
+    Project inPlace;
+    expectedDb = &inPlace.store->db();
+    auto local = inPlace.options();
+    local.copyIn = false;
+    auto reference = clip_edit::prepareImportAudio(*inPlace.store, local, 48000);
+    const auto beforeInPlace = observed;
+    check(clip_edit::commitMaterial(*inPlace.store, reference, Actor::User, enroll).ok && observed == beforeInPlace &&
+              ledger.load(inPlace.store->db()).owned.empty(),
+          "an explicitly in-place file inside the song emits no receipt");
+
+    Project existing;
+    expectedDb = &existing.store->db();
+    auto intended = clip_edit::prepareImportAudio(*existing.store, existing.options(), 48000);
+    fs::path target;
+    for (const auto& request : intended.edit.requests)
+        if (request.opType == "media.import")
+            target = media::projectFolder(*existing.store) /
+                media::pathFromUtf8(request.payload.at("row").at("rel_path").get<std::string>());
+    if (target.empty()) throw std::runtime_error("missing capture target for collision fixture");
+    fs::copy_file(existing.options().source, target);
+    std::error_code identityError;
+    const auto preexisting = media::readFileRevision(target, identityError);
+    const auto beforeCollision = observed;
+    check(clip_edit::commitMaterial(*existing.store, intended, Actor::User, enroll).ok && observed == beforeCollision &&
+              ledger.load(existing.store->db()).owned.empty() && preexisting &&
+              media::readFileRevision(target, identityError) == preexisting,
+          "an identical no-clobber collision leaves the pre-existing file unchanged and unclaimed");
 }
 void externalCopyOwnership() {
     Project p;auto options=p.options();options.copyIn=false;
@@ -499,4 +593,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();copyInNameCollision();externalCopyOwnership();retainedCopyOwnership();reuseHistoryOnlyMedia();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{imports();refusalAndRollback();copyInNameCollision();nativePublicationLedger();externalCopyOwnership();retainedCopyOwnership();reuseHistoryOnlyMedia();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

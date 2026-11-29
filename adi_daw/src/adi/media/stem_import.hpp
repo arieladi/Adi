@@ -7,6 +7,7 @@
 #include <memory>
 #include <stop_token>
 namespace adi::media {
+class MediaRetirementLedger;
 struct StemImportTrack {
     std::int64_t track = 0, clip = 0, media = 0;
     std::optional<int> paletteIndex; // caller maps NI RGB to Live's 0..69 palette
@@ -46,6 +47,8 @@ class StemImport {
     std::int64_t containerMedia_ = 0;
     friend StemImport prepareStemImport(Store &, const std::filesystem::path &, const StemImportOptions &);
     friend CommitResult commitStemImport(Store &, StemImport &, std::uint64_t, Actor, const CommitOptions &);
+    friend CommitResult commitStemImport(Store &, StemImport &, std::uint64_t, Actor, const CommitOptions &,
+                                         const MediaRetirementLedger *);
 };
 // Worker/document-owner thread only, never the callback. A complete immutable
 // private copy is decoded before native requests are captured. Commit checks
@@ -57,4 +60,8 @@ class StemImport {
 // Extra beforeCommit runs after publication, within the same SQL transaction.
 [[nodiscard]] CommitResult commitStemImport(Store &, StemImport &, std::uint64_t documentGeneration,
                                             Actor = Actor::Import, const CommitOptions &extra = {});
+// A caller-supplied ledger records verified fresh durable copies in this SQL
+// transaction. The original container and identical existing targets stay unclaimed.
+[[nodiscard]] CommitResult commitStemImport(Store &, StemImport &, std::uint64_t documentGeneration,
+                                            Actor, const CommitOptions &, const MediaRetirementLedger *);
 } // namespace adi::media

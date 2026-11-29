@@ -177,6 +177,10 @@ public:
     /// table on this connection, so every reader sees "no rows".
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
+    // A queued file job must reopen the same native project before reading or
+    // changing its database. Refuses replacement even if the pathname is unchanged.
+    static std::unique_ptr<Store> openBound(const std::filesystem::path&, const media::FileIdentity&,
+                                            StoreError&, bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
     static std::unique_ptr<Store> openForHeadlessApply(const std::filesystem::path&, StoreError&);
 
@@ -251,6 +255,8 @@ public:
     [[nodiscard]] std::string projectUuid() const;
     [[nodiscard]] bool synchronizedLocation() const noexcept { return synchronizedLocation_; }
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+    /// The native binding of the open Store, borrowed on its owner thread.
+    [[nodiscard]] const media::ProjectFileLease* boundFileLease() const noexcept { return fileLease_.get(); }
     [[nodiscard]] int schemaMajor() const { return major_; }
     [[nodiscard]] int schemaMinor() const { return minor_; }
     /// The minor the file had before this open upgraded it; nullopt when no
@@ -337,7 +343,8 @@ private:
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
     static std::unique_ptr<Store> openWithLease(const std::filesystem::path&, StoreError&,
-                                               bool readOnly, bool exclusive);
+                                               bool readOnly, bool exclusive,
+                                               const media::FileIdentity* expected = nullptr);
     struct CopyState;
     static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
                                                       const std::shared_ptr<media::ProjectFileLease>&);

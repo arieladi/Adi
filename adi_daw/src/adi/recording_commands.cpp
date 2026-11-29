@@ -55,6 +55,29 @@ fs::path recordingFolder(const fs::path& projectFolder) {
     return projectFolder / "Samples" / "Recorded";
 }
 
+std::optional<RecordingPublication> verifiedRecordingPublication(
+    const fs::path& project, const fs::path& target, const std::string& hash,
+    const media::PublishResult& delivery, std::stop_token stop = {}) {
+    if (delivery.status != media::PublishStatus::published || !delivery.durabilityConfirmed || !delivery.identity)
+        return std::nullopt;
+    const auto relative = target.lexically_relative(project);
+    const auto expectedDirectory = recordingFolder(fs::path{});
+    if (relative.parent_path() != expectedDirectory || relative.filename().empty()) return std::nullopt;
+    std::error_code error;
+    const auto canonicalProject = fs::canonical(project, error);
+    if (error) return std::nullopt;
+    const auto canonicalTarget = fs::canonical(target, error);
+    if (error) return std::nullopt;
+    if (canonicalTarget.lexically_relative(canonicalProject).parent_path() != expectedDirectory)
+        return std::nullopt;
+    const auto verified = media::blake3FileWithRevision(target, stop);
+    if (!verified.hash || verified.hash.hex != hash || !verified.revision ||
+        verified.revision->identity != *delivery.identity || fs::canonical(target, error) != canonicalTarget || error ||
+        media::readFileRevision(target, error) != verified.revision)
+        return std::nullopt;
+    return RecordingPublication{relative, hash, *verified.revision, delivery};
+}
+
 void requireRecordingFolder(const fs::path& folder) {
     if (fs::is_symlink(fs::symlink_status(folder.parent_path())) || fs::is_symlink(fs::symlink_status(folder)))
         throw std::runtime_error("recording audio directories must not be symlinks");
@@ -87,16 +110,24 @@ struct RecordingEdit::Files {
         std::int64_t mediaId = 0;
         std::optional<Payload> previousMedia{};
         bool reusedOwned = false;
+        std::optional<RecordingPublication> enrollment{};
     };
     std::vector<Asset> assets;
     engine::AudioRecordingResult source;
     fs::path publicationDirectory;
     std::shared_ptr<const StagedTake::Data> stagedTake;
     std::shared_ptr<media::detail::PublishedRollback> publications;
+    RecordingPublicationObserver publicationObserver;
     ~Files(){if(!publicationDirectory.empty()){std::error_code ignored;fs::remove_all(publicationDirectory,ignored);}}
     bool committed=false,keepPrivate=false;
     bool slotPlacement = false;
 };
+bool RecordingEdit::setPublicationObserver(RecordingPublicationObserver observer) {
+    if (audio::onAudioThread || !ok || !files_ || files_->committed || files_->publications) return false;
+    files_->publicationObserver = std::move(observer);
+    return true;
+}
+
 struct RecordingEdit::PreparedSource {
     std::int64_t mediaId;
     std::optional<OpRequest> mediaEdit;
@@ -1804,6 +1835,11 @@ bool publishStagedTake(RecordingEdit& edit,std::stop_token stop) {
                     proof.modified != asset.stageProof->modified)
                     throw std::runtime_error("recording publication changed during rename");
                 asset.publishedProof = proof;
+                if (files->publicationObserver) {
+                    auto enrollment = verifiedRecordingPublication(projectFolder, asset.target, asset.hash, published, stop);
+                    if (stop.stop_requested()) throw std::runtime_error("recording publication cancelled");
+                    if (enrollment && enrollment->revision == proof) asset.enrollment = std::move(enrollment);
+                }
                 continue;
             }
             rollback->files.pop_back();
@@ -1877,10 +1913,12 @@ StagedRefresh refreshStagedCommit(Store& store,const StagedTake& staged,Recordin
                 bindPublishedRecording(current.requests, b.mediaId, a.target, projectFolder, a.reusedOwned);
             b.target = a.target;
             b.publishedProof = a.publishedProof;
+            b.enrollment = a.enrollment;
             b.reusedOwned = a.reusedOwned;
         }
         replacement->keepPrivate = replacement->keepPrivate || published->keepPrivate;
         replacement->publications = published->publications;
+        replacement->publicationObserver = std::move(published->publicationObserver);
         current.options.beforeCommit = std::move(edit.options.beforeCommit);
         edit = std::move(current);
         return StagedRefresh::ready;
@@ -2006,6 +2044,10 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
                         return false;
                     }
                 }
+                if (files->publicationObserver) {
+                    for (const auto& asset : files->assets)
+                        if (asset.enrollment) files->publicationObserver(db, *asset.enrollment);
+                }
                 return true;
             } catch (const std::exception& failure) {
                 error = failure.what();
@@ -2028,6 +2070,11 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
                                                       media::PublishPolicy::AtomicOnly);
             if(published.status==media::PublishStatus::published) {
                 rollback->files.back().identity=published.identity;
+                if (files->publicationObserver) {
+                    if (const auto enrollment = verifiedRecordingPublication(
+                            media::projectFolder(db), asset.target, asset.hash, published))
+                        files->publicationObserver(db, *enrollment);
+                }
                 continue;
             }
             rollback->files.pop_back();

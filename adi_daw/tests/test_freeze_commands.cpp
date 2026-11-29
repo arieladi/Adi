@@ -7,6 +7,7 @@
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "freeze_fixture.hpp"
 #include "replace_operator_new.hpp"
 #include <cstdlib>
@@ -392,6 +393,36 @@ void recovery() {
     check(reused.ready() && freeze::commitFreeze(*p.store, reused, 0).ok,
           "identical cache safely reuses prior immutable files after undo");
 }
+void freezeEnrollsOwnedAudio() {
+    Project project;
+    Counts counts;
+    const media::MediaRetirementLedger ledger{"test.freeze.ownership"};
+    const auto raw = capture(project, counts);
+    auto prepared = freeze::prepareFreeze(*project.store, raw, 0, 100);
+    check(prepared.ready(), prepared.error().c_str());
+    auto& db = project.store->db();
+    db.exec("CREATE TABLE late_freeze_receipt(id INTEGER REFERENCES tracks(id) DEFERRABLE INITIALLY DEFERRED)");
+    CommitOptions veto;
+    veto.beforeCommit = [](SQLite::Database& writer, std::int64_t, std::string&) {
+        writer.exec("INSERT INTO late_freeze_receipt VALUES(999)");
+        return true;
+    };
+    const auto refused = freeze::commitFreeze(*project.store, prepared, 0, veto, &ledger);
+    check(!refused.ok && ledger.load(db).owned.empty(), "late freeze rollback leaves no media ownership receipt");
+    const auto committed = freeze::commitFreeze(*project.store, prepared, 0, {}, &ledger);
+    const auto saved = ledger.load(db);
+    check(committed.ok && saved.owned.size() == 2, "both freshly published freeze streams enter the owner's ledger");
+    for (const auto& claim : saved.owned) {
+        const auto location = project.root.path() / claim.source.relativePath;
+        const auto proof = media::blake3FileWithRevision(location, {});
+        check(proof.hash && proof.hash.hex == claim.source.blake3 && proof.revision == claim.revision,
+              "ownership records the verified post-rename stream revision");
+    }
+    check(History(*project.store).undo().ok, "undo keeps the previously published freeze streams");
+    auto again = freeze::prepareFreeze(*project.store, raw, 0, 200);
+    const auto reused = freeze::commitFreeze(*project.store, again, 0, {}, &ledger);
+    check(reused.ok && ledger.load(db).owned.size() == 2, "reusing kept streams adds no publication receipt");
+}
 void warmSession() {
     Project p;
     Counts live, rendered;
@@ -558,6 +589,7 @@ int main() {
         lifecycle();
         flattenFrozenTrack();
         recovery();
+        freezeEnrollsOwnedAudio();
         refusals();
         mutedMidiDoesNotForward();
         warmSession();

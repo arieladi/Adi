@@ -40,6 +40,7 @@
 namespace adi::recording { struct RecordingEdit; }
 namespace adi::engine { struct PendingArrangementClip; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
+namespace adi::media { class MediaRetirementLedger; }
 namespace adi::ui {
 using media::pathFromUtf8;
 // The history's first entry in a project made by New; never undone (Live 5.4.2).
@@ -469,11 +470,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {},
         const std::shared_ptr<const engine::PendingArrangementClip> &pending = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
+    bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger &);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }
 
   private:
+    bool commitMaterialBatchImpl(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger *);
     SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
                                                     const std::filesystem::path &, std::int64_t nowUtc,
                                                     std::string_view expectedHash);

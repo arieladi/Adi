@@ -9,6 +9,7 @@
 #include <string_view>
 namespace adi { class Store; }
 namespace adi::media {
+class MediaRetirementLedger;
 namespace detail {
 std::string portableFilename(std::string name, std::string_view fallback);
 std::string portableFilenameKey(const std::filesystem::path& filename);
@@ -38,6 +39,7 @@ struct CollectionControl {
     std::filesystem::path originalFolder;
     std::stop_token stop;
     std::function<void(std::string_view)> preflight;
+    const MediaRetirementLedger* retirement = nullptr;
 };
 
 enum class ArchivePhase { Snapshot, CollectMedia, WriteArchive, Publish };

@@ -31,6 +31,7 @@
 namespace adi {
 
 class Store;
+namespace media { class MediaRetirementLedger; }
 
 class History {
 public:
@@ -110,8 +111,14 @@ public:
     // Caps are project metadata. Setting a policy also compacts atomically.
     UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &);
     UndoCompactionResult compactUndo();
+    // These overloads stage any newly unreachable owned audio in the same SQL transaction.
+    UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &, const media::MediaRetirementLedger&);
+    UndoCompactionResult compactUndo(const media::MediaRetirementLedger&);
     /// Drops a saved line without changing the current project or named snapshots.
     Result dropBranch(std::int64_t branchId);
+    /// Also queue the caller's managed media that the drop makes unreachable.
+    /// The intents and the branch change commit in the same transaction.
+    Result dropBranch(std::int64_t branchId, const media::MediaRetirementLedger&);
     struct ReplayBaseResult {
         bool ok = false;
         std::int64_t baseSeq = 0;
@@ -216,6 +223,8 @@ public:
                                            std::int64_t utcMicros, int utcOffsetMinutes);
 
 private:
+    UndoCompactionResult compactUndoImpl(const UndoRetentionPolicy*, const media::MediaRetirementLedger*);
+    Result dropBranchImpl(std::int64_t branchId, const media::MediaRetirementLedger*);
     Store& store_;
     OpJournal journal_;
 };

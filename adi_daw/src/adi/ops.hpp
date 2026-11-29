@@ -38,6 +38,7 @@ class Store;
 class AppliedSource;
 class OpCapturedTransaction;
 struct OpTransactionInputs;
+namespace media { class MediaRetirementLedger; }
 
 /// A decoded op payload. CBOR on the wire (ADR-0025), this in memory.
 using Payload = nlohmann::json;
@@ -334,6 +335,9 @@ public:
 
     CommitResult commit(std::span<const OpRequest>);
     CommitResult commit(std::span<const OpRequest>, const CommitOptions& options);
+    /// Queue newly unreachable managed media when optional compaction succeeds.
+    /// Retirement intents stay tentative until the edit transaction commits.
+    CommitResult commit(std::span<const OpRequest>, const CommitOptions&, const media::MediaRetirementLedger&);
     /// Group [previous end, end) under one Undo ID. Ends must increase, end
     /// at requests.size(), and partition requests into undoable groups.
     /// Applies and publishes the entire batch once, using its first ID for
@@ -372,9 +376,12 @@ public:
     [[nodiscard]] std::int64_t currentBranchId() const;
 
 private:
+    CommitResult commitWithRetirement(std::span<const OpRequest>, const CommitOptions&,
+                                      const media::MediaRetirementLedger*);
     CommitResult commitImpl(std::span<const OpRequest>, const CommitOptions&,
                             const AppliedSource*, const OpTransactionInputs*,
-                            std::span<const std::size_t> groupEnds = {});
+                            std::span<const std::size_t> groupEnds = {},
+                            const media::MediaRetirementLedger* = nullptr);
     bool writeHeadSeq(std::optional<std::int64_t>);
     friend class History;
     Store& store_;

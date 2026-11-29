@@ -274,7 +274,7 @@ std::optional<FileIdentity> identityAt(const fs::path& path,std::error_code& err
 #endif
 }
 #if !defined(_WIN32)
-NativeFile openLeaseInode(const FileIdentity& identity,std::error_code& error) {
+NativeFile openLeaseInode(const FileIdentity& identity,std::error_code& error, std::uint32_t domain=0) {
     const fs::path directory=fs::path("/tmp")/("adi-project-leases-"+std::to_string(static_cast<std::uint64_t>(::getuid())));
     if(::mkdir(directory.c_str(),0700)!=0 && errno!=EEXIST){error=nativeError();return invalidFile;}
     struct stat info{};
@@ -282,7 +282,9 @@ NativeFile openLeaseInode(const FileIdentity& identity,std::error_code& error) {
     if(!S_ISDIR(info.st_mode) || info.st_uid!=::getuid() || (info.st_mode&0077)!=0){error=std::make_error_code(std::errc::permission_denied);return invalidFile;}
     const auto parent=::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if(parent<0){error=nativeError();return invalidFile;}
-    const auto name=std::to_string(identity.volume)+"-"+std::to_string(identity.file)+".lock";
+    auto name=std::to_string(identity.volume)+"-"+std::to_string(identity.file);
+    if(domain!=0)name+="-"+std::to_string(domain);
+    name+=".lock";
     const auto result=::openat(parent,name.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if(result<0)error=nativeError();else error.clear();
     (void)::close(parent);
@@ -290,11 +292,11 @@ NativeFile openLeaseInode(const FileIdentity& identity,std::error_code& error) {
     return result;
 }
 #endif
-std::error_code lockNative(NativeFile file,bool exclusive) noexcept {
+std::error_code lockNative(NativeFile file,bool exclusive, [[maybe_unused]] std::uint32_t domain=0) noexcept {
 #if defined(_WIN32)
     // Outside SQLite's lock bytes and maximum possible database length. Byte
     // locking here never obstructs actual SQLite header/page reads or writes.
-    OVERLAPPED range{};range.OffsetHigh=0x10000000u;
+    OVERLAPPED range{};range.OffsetHigh=0x10000000u;range.Offset=domain;
     const DWORD flags=LOCKFILE_FAIL_IMMEDIATELY|(exclusive?LOCKFILE_EXCLUSIVE_LOCK:0u);
     if(!LockFileEx(file,flags,0,1,0,&range))return nativeError();
 #else
@@ -302,9 +304,9 @@ std::error_code lockNative(NativeFile file,bool exclusive) noexcept {
 #endif
     return {};
 }
-void unlockNative(NativeFile file) noexcept {
+void unlockNative(NativeFile file, [[maybe_unused]] std::uint32_t domain=0) noexcept {
 #if defined(_WIN32)
-    OVERLAPPED range{};range.OffsetHigh=0x10000000u;(void)UnlockFileEx(file,0,1,0,&range);
+    OVERLAPPED range{};range.OffsetHigh=0x10000000u;range.Offset=domain;(void)UnlockFileEx(file,0,1,0,&range);
 #else
     (void)::flock(file,LOCK_UN);
 #endif
@@ -720,6 +722,56 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::createShared(const fs::path&
 std::shared_ptr<ProjectFileLease> ProjectFileLease::openExclusive(const fs::path& path,std::error_code& error) noexcept {return open(path,false,true,error);}
 FileIdentity ProjectFileLease::identity()const noexcept{return impl_->id;}
 const fs::path& ProjectFileLease::path()const noexcept{return impl_->path;}
+
+struct ProjectJobAdmission::Impl {
+    std::shared_ptr<ProjectFileLease> project;
+    NativeOwner handle;
+    std::uint32_t domain = 0;
+    ~Impl() { if (domain != 0) unlockNative(handle.value, domain); }
+};
+ProjectJobAdmission::ProjectJobAdmission(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ProjectJobAdmission::~ProjectJobAdmission() = default;
+
+std::unique_ptr<ProjectJobAdmission> ProjectJobAdmission::acquire(const fs::path& path,
+    const FileIdentity& expected, std::uint32_t domain, ProjectJobAdmissionMode mode,
+    std::error_code& error) noexcept {
+    if (audio::onAudioThread) { error = std::make_error_code(std::errc::operation_not_permitted); return {}; }
+    if (domain == 0) { error = std::make_error_code(std::errc::invalid_argument); return {}; }
+    try {
+        auto lease = std::make_unique<Impl>();
+        lease->project = ProjectFileLease::openShared(path, error);
+        if (!lease->project) return {};
+        if (lease->project->identity() != expected) {
+            error = std::make_error_code(std::errc::state_not_recoverable);
+            return {};
+        }
+        const auto& project = lease->project->path();
+#if defined(_WIN32)
+        lease->handle.value = CreateFileW(project.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lease->handle.value == invalidFile) { error = nativeError(); return {}; }
+        const auto identity = identityOf(lease->handle.value, error);
+        if (!identity) return {};
+        if (*identity != expected) { error = std::make_error_code(std::errc::state_not_recoverable); return {}; }
+#else
+        // Do not open a second descriptor for the database itself. Closing
+        // it could drop the caller's SQLite POSIX record locks.
+        lease->handle.value = openLeaseInode(expected, error, domain);
+        if (lease->handle.value == invalidFile) return {};
+#endif
+        error = lockNative(lease->handle.value, mode == ProjectJobAdmissionMode::exclusive, domain);
+        if (error) return {};
+        lease->domain = domain;
+        const auto current = identityAt(project, error);
+        if (!current) return {};
+        if (*current != expected) { error = std::make_error_code(std::errc::state_not_recoverable); return {}; }
+        return std::unique_ptr<ProjectJobAdmission>(new ProjectJobAdmission(std::move(lease)));
+    } catch (const fs::filesystem_error& exception) { error = exception.code(); }
+    catch (...) { error = std::make_error_code(std::errc::not_enough_memory); }
+    return {};
+}
+
 bool ProjectFileLease::removeExclusive(const FileRevision& expected, std::error_code& error,
                                        const std::function<std::error_code()>& validate) noexcept {
     if(audio::onAudioThread || !impl_->exclusive || impl_->file==invalidFile){
@@ -1128,6 +1180,10 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
             identityError.clear();
             const auto status=fs::symlink_status(source,identityError);
             if(identityError || !fs::is_regular_file(status))return false;
+            if (hooks.expectedSource) {
+                const auto revision = readFileRevision(source, identityError);
+                return revision == hooks.expectedSource && revision->identity == *identity;
+            }
             const auto current=identityAt(source,identityError);
             return current && *current==*identity;
         };
@@ -1176,6 +1232,7 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         if (hooks.afterCopy) hooks.afterCopy(copy.path);
         const auto actual = blake3File(copy.path);
         if (!actual || actual.hex != expected.hex) throw std::runtime_error("published copy hash mismatch");
+        if (hooks.expectedSource && !sameStage()) throw std::runtime_error("staging file changed during copy fallback");
         const auto copyIdentity = identityAt(copy.path, identityError);
         if (!copyIdentity) throw std::runtime_error("verified copy identity unavailable: " + identityError.message());
         // The name is claimed exclusively in one filesystem operation. A file

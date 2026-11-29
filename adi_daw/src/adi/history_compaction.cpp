@@ -3,6 +3,7 @@
 #include "adi/digest.hpp"
 #include "adi/history_policy.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/track_recording.hpp"
@@ -288,16 +289,45 @@ UndoCompactionResult compactUndo(Store &store, const UndoRetentionPolicy &policy
     validate(policy);
     return compactStoredUndo(store, policy);
 }
+namespace {
+UndoCompactionResult compactWithRetirement(Store& store, const UndoRetentionPolicy& policy,
+                                           const media::MediaRetirementLedger* retirement) {
+    if (!retirement) return compactUndo(store, policy);
+    auto& db = store.db();
+    const auto owned = retirement->load(db).owned;
+    if (owned.empty()) return compactUndo(store, policy);
+    const auto before = media::referencedFiles(store);
+    if (!before) throw std::runtime_error(before.error);
+    auto result = compactUndo(store, policy);
+    if (result.ok && result.removedOps > 0) {
+        const auto after = media::referencedFiles(store);
+        retirement->stage(db, media::planMediaRetirement(before, after, owned));
+    }
+    return result;
+}
+} // namespace
+
+UndoCompactionResult compactUndo(Store& store, const UndoRetentionPolicy& policy,
+                                 const media::MediaRetirementLedger& retirement) {
+    if (undoDefinitelyWithinBudget(store.db(), policy)) return compactUndo(store, policy);
+    return compactWithRetirement(store, policy, &retirement);
+}
+
 UndoCompactionResult tryCompactUndo(Store& store) {
+    return tryCompactUndo(store, nullptr);
+}
+
+UndoCompactionResult tryCompactUndo(Store& store, const media::MediaRetirementLedger* retirement) {
     auto& db=store.db();UndoCompactionResult result;
     bool active=false;
     try{
         db.exec("SAVEPOINT adi_optional_compaction");active=true;
         const auto policy = undoPolicy(db);
-        if (undoDefinitelyWithinBudget(db, policy))
+        if (undoDefinitelyWithinBudget(db, policy)) {
             result.ok = true;
-        else
-            result = compactUndo(store, policy);
+        } else {
+            result = compactWithRetirement(store, policy, retirement);
+        }
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;
     }catch(const std::exception& error){

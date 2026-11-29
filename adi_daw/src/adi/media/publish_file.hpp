@@ -94,6 +94,27 @@ private:
                                                  bool exclusive, std::error_code&) noexcept;
     std::unique_ptr<Impl> impl_;
 };
+
+enum class ProjectJobAdmissionMode { shared, exclusive };
+
+// A nonblocking gate for cooperating jobs and retirement. Use the same nonzero
+// caller-selected domain on both sides. The existing project-open lease and
+// SQLite locks are independent. Also holds a shared project-open lease to
+// keep cooperating replacement on the same file generation. On POSIX, the
+// private lease directory coordinates one OS user on one machine.
+class ProjectJobAdmission final {
+public:
+    ~ProjectJobAdmission();
+    ProjectJobAdmission(const ProjectJobAdmission&) = delete;
+    ProjectJobAdmission& operator=(const ProjectJobAdmission&) = delete;
+    [[nodiscard]] static std::unique_ptr<ProjectJobAdmission> acquire(const std::filesystem::path&,
+        const FileIdentity& expected, std::uint32_t domain, ProjectJobAdmissionMode, std::error_code&) noexcept;
+private:
+    struct Impl;
+    explicit ProjectJobAdmission(std::unique_ptr<Impl>);
+    std::unique_ptr<Impl> impl_;
+};
+
 struct PublishResult {
     PublishStatus status = PublishStatus::failed;
     bool usedFallback = false; // A publication fallback was selected.
@@ -111,6 +132,8 @@ struct PublishHooks {
     std::error_code (*syncDirectory)(const std::filesystem::path&) = nullptr;
     std::error_code (*syncFile)(const std::filesystem::path&) = nullptr;
     void (*retryWait)(unsigned milliseconds) = nullptr;
+    // Bind a retirement move to the revision proved under the publication lease.
+    std::optional<FileRevision> expectedSource{};
 };
 // Source is a private, closed staging file on the destination filesystem.
 // Never replaces a destination. Fallback flushes, closes and verifies a private

@@ -11,6 +11,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/render/private_copy.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -221,8 +222,11 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
     }
     return result;
 }
+CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t generation, CommitOptions options) {
+    return commitFreeze(store, prepared, generation, std::move(options), nullptr);
+}
 CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t generation,
-                          CommitOptions options) {
+                          CommitOptions options, const media::MediaRetirementLedger *retirement) {
     CommitResult result;
     const auto files = prepared.files_;
     if (!prepared.ready() || files->committed) {
@@ -276,6 +280,15 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
                 return false;
             }
             created.push_back(file.target);
+            if (retirement && published.durabilityConfirmed) {
+                const auto verified = media::blake3FileWithRevision(file.target, files->capture.stopToken());
+                const auto relative = file.target.lexically_relative(media::projectFolder(db));
+                if (!verified.hash || verified.hash.hex != file.hash || !verified.revision ||
+                    !retirement->recordPublication(db, {{relative, file.hash}, *verified.revision}, published)) {
+                    error = "freeze ownership receipt changed after publication";
+                    return false;
+                }
+            }
         }
         if (files->capture.cancelled()) {
             error = "freeze publication cancelled";

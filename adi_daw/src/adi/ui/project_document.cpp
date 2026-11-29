@@ -14,6 +14,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/midi_capture.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
@@ -3214,6 +3215,14 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob j
     }
 }
 bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job) {
+    return commitMaterialBatchImpl(material, job, nullptr);
+}
+bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                            const media::MediaRetirementLedger &retirement) {
+    return commitMaterialBatchImpl(material, job, &retirement);
+}
+bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                                const media::MediaRetirementLedger *retirement) {
     if (!material.edit.ok) {
         error_ = material.edit.error;
         if (const auto failed = material.refusedImport; failed && *failed < job.batch.imports.size()) {
@@ -3225,7 +3234,13 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
         return false;
     }
     const auto result = ops_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
-        return clip_edit::commitMaterial(store, material, actor);
+        if (!retirement) return clip_edit::commitMaterial(store, material, actor);
+        return clip_edit::commitMaterial(store, material, actor,
+            [retirement](SQLite::Database &writer, const clip_edit::MaterialPublication &published) {
+                if (!retirement->recordPublication(writer,
+                        {{published.relativePath, published.blake3}, published.revision}, published.delivery))
+                    throw std::runtime_error("could not enroll the imported audio publication");
+            });
     });
     if (!result) {
         error_ = result.stale ? "The project changed while the drop was being prepared: drop the files again."

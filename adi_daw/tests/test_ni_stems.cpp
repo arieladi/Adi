@@ -6,6 +6,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/stem_import.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
@@ -468,16 +469,23 @@ void integration() {
     check(count(*dest, "tracks") == 1 && count(*dest, "media_files") == 0,
           "preparation changes no project rows");
     check(!media::commitStemImport(*dest, prepared, 43).ok, "stale document generation refuses import");
+    const media::MediaRetirementLedger ledger{"test.ni_stem.publication"};
+    const auto songFolder = media::projectFolder(*dest);
+    const std::size_t expectedOwned = media::syncPublishedDirectory(songFolder / "audio") ? 0U : 3U;
+    bool sawTentativeClaims = false;
     CommitOptions fail;
-    fail.beforeCommit = [](SQLite::Database &, std::int64_t, std::string &message) {
+    fail.beforeCommit = [&](SQLite::Database &db, std::int64_t, std::string &message) {
+        sawTentativeClaims = ledger.load(db).owned.size() == expectedOwned;
         message = "injected late SQL failure";
         return false;
     };
-    const auto failed = media::commitStemImport(*dest, prepared, 42, Actor::Import, fail);
+    const auto failed = media::commitStemImport(*dest, prepared, 42, Actor::Import, fail, &ledger);
     check(!failed.ok && count(*dest, "tracks") == 1 && count(*dest, "media_files") == 0,
           "late SQL failure rolls back whole import");
     check(fs::is_empty(dir.path() / "audio"), "late SQL failure removes newly published assets");
-    const auto committed = media::commitStemImport(*dest, prepared, 42);
+    check(sawTentativeClaims && ledger.load(dest->db()).owned.empty(),
+          "imported container and decoded stem receipts share the native rollback");
+    const auto committed = media::commitStemImport(*dest, prepared, 42, Actor::Import, {}, &ledger);
     check(committed.ok, committed.error.empty()
                             ? "same prepared sources survive late publication failure for retry"
                             : committed.error.c_str());
@@ -487,6 +495,12 @@ void integration() {
           "import creates group and four stems without audible premixed master");
     check(count(*dest, "media_files") == 3,
           "identical silent slots deduplicate within captured native batch");
+    const auto owned = ledger.load(dest->db()).owned;
+    check(owned.size() == expectedOwned && std::ranges::all_of(owned, [&](const auto& claim) {
+              const auto verified = media::blake3FileWithRevision(songFolder / claim.source.relativePath, {});
+              return *claim.source.relativePath.begin() == "audio" && verified.hash &&
+                     verified.hash.hex == claim.source.blake3 && verified.revision == claim.revision;
+          }), "NI import durably enrolls the new container and each unique decoded stem only");
     check(dest->db().execAndGet("SELECT color FROM tracks WHERE id=101").getInt() == 3 &&
               dest->db().execAndGet("SELECT COUNT(*) FROM tracks WHERE id>101 AND color IS NULL").getInt() ==
                   3,
@@ -565,8 +579,16 @@ void integration() {
               fs::file_size(blocker) == 16,
           "late asset collision preserves external file and rolls back all SQL");
     fs::remove(blocker);
-    check(media::commitStemImport(*blocked, blockedImport, 42).ok,
+    fs::copy_file(stemWave, blocker);
+    const auto preexisting = media::blake3FileWithRevision(blocker, {});
+    check(media::commitStemImport(*blocked, blockedImport, 42, Actor::Import, {}, &ledger).ok,
           "same captured import can retry after external collision is resolved");
+    const auto afterReuse = ledger.load(blocked->db()).owned;
+    const std::size_t expectedAfterReuse = media::syncPublishedDirectory(blocker.parent_path()) ? 0U : 2U;
+    check(afterReuse.size() == expectedAfterReuse && std::ranges::none_of(afterReuse, [&](const auto& claim) {
+              return claim.source.relativePath.filename() == blocker.filename();
+          }) && preexisting.revision && media::blake3FileWithRevision(blocker, {}).revision == preexisting.revision,
+          "NI retry preserves a pre-existing identical delivery without claiming it");
     store->db().exec(
         "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,0,12000);");
     render::Queue collision;
