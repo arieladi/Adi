@@ -2,6 +2,10 @@ Codex took the library seat on 27 November 2026.
 
 # Library engine seat
 
+## Audio files chain, 29 November
+
+The audio-file queue is on `seats/audio-files-chain`, based on `land/basics-1129d` at `ab9e4aabd` while PR #853 is open. This log records each item and its head. PD-17 is first, followed by PD-18, PD-16, HI-05, TM-FC-06 and the PD-02 song package.
+
 ## Still unbuilt in the library rows
 
 - TM-MD-04, TM-WT-01 and TM-WT-05. Run the prepared workstation fixtures on Live 12.4 and record the remaining measurements. This execution environment has no Live 12.4 host.
@@ -42,6 +46,10 @@ Use the same candidate set from the Browser chain's `BrowserLibrarySnapshot::app
 Shared edits are in `CMakeLists.txt`, `audio/transients.*`, `library/index.*`, `media/analysis_cache.*`, `material_commands.*`, `warp_commands.*`, `sample_slots.*`, and the panel-free `ui/project_document.*`. The hot-swap changes bind the ranked content hash to the import, and acknowledge the initial sample state after the newly loaded device is realized so immediate Undo reaches live playback. Tests cover existing Warp and import behavior, the opt-in, and a real OneShot. Project edits reuse the current Warp and sample-assignment ops.
 
 ## For win
+
+- Please record the audio-file assignment and `seats/audio-files-chain` in `collab/SEATS.md`. PD-17 uses the existing `files.copyImportedMedia` key and its `always`, `ask` and `never` values. The new default is `always` per ADR-0272 d2.
+- Please reserve `files.trashPurgeDays` for the age cutoff, with `0` disabling age-based removal. Please reserve `media.verify` for a replayable background hash verification and assign the next available schema minor if a persistent pending file identity needs a new column. PD-18's verified deduplication and read-only relink suggestions can use current storage.
+- TM-FC-03 leaves the processed-media folder to you. The audit lists `Samples/Imported` and `Samples/Processed/Freeze` and `Bounce` as candidates. Please confirm the folder names before those paths change.
 
 A. The 32-recording gate below favors the candidate over the incumbent for timing. Can the candidate ship as the default timing source after the Live readings, with the incumbent key estimator retained? The smaller real-key check favored the incumbent and the downbeat result still varies by instrument.
 
