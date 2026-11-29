@@ -910,7 +910,9 @@ void nativeEndAtHeldHalfFrame() {
         }
     }
 }
-enum class SteppedNativeEnd { Crop, ReverseCrop, ReverseNatural, ReverseNaturalAcrossStep };
+enum class SteppedNativeEnd {
+    Crop, ReverseCrop, ReverseNatural, ReverseNaturalAcrossStep, ForwardNatural, ForwardNaturalAcrossStep
+};
 
 void nativeEndAfterIntegralTempoStep(SteppedNativeEnd kind, Precision width = Precision::Float32) {
     constexpr std::uint32_t rate = 44100, trimmedSourceFrames = 217, cropSourceFrame = 70;
@@ -918,16 +920,20 @@ void nativeEndAfterIntegralTempoStep(SteppedNativeEnd kind, Precision width = Pr
     constexpr std::int64_t denominator = q * 55;
     static_assert(step * 60 * rate == stepFrame * q * 120);
     static_assert(tie * 60 * rate * 2 == 105 * denominator);
-    const bool crossesStep = kind == SteppedNativeEnd::ReverseNaturalAcrossStep;
-    const bool natural = kind == SteppedNativeEnd::ReverseNatural || crossesStep;
+    const bool crossesStep = kind == SteppedNativeEnd::ReverseNaturalAcrossStep ||
+        kind == SteppedNativeEnd::ForwardNaturalAcrossStep;
+    const bool natural = kind == SteppedNativeEnd::ReverseNatural ||
+        kind == SteppedNativeEnd::ForwardNatural || crossesStep;
+    const bool reflected = kind == SteppedNativeEnd::ReverseCrop || kind == SteppedNativeEnd::ReverseNatural ||
+        kind == SteppedNativeEnd::ReverseNaturalAcrossStep;
     const auto origin = crossesStep ? 0 : step;
     const std::uint32_t signalFrames = crossesStep ? 768 : natural ? cropSourceFrame : trimmedSourceFrames;
     for (const int delta : {-1,0,1}) {
         const auto localEnd = step-origin+tie+delta;
         const auto end = stepFrame + ((tie+delta) * 60 * rate + denominator/2) / denominator;
         const auto render = [&](bool tested) {
-            const bool reverse = tested && kind != SteppedNativeEnd::Crop;
-            const auto frames = natural && !reverse ? 2*signalFrames : signalFrames;
+            const bool reverse = tested && reflected;
+            const auto frames = natural && !tested ? 2*signalFrames : signalFrames;
             Fixture f(rate);
             {
                 std::vector<float> stereo(frames * 2,0.0f);
@@ -950,7 +956,7 @@ void nativeEndAfterIntegralTempoStep(SteppedNativeEnd kind, Precision width = Pr
                     reverse ? WarpMarker{frames-cropSourceFrame,q/8} : WarpMarker{cropSourceFrame,localEnd};
                 std::vector<WarpMarker> markers{{0,0},middle};
                 if (!natural) markers.push_back({frames,localEnd+q/8});
-                else if (!reverse) markers.push_back({frames,2*localEnd});
+                else if (!tested) markers.push_back({frames,2*localEnd});
                 const auto map = audio::writeWarpMap(markers,frames);
                 if (!map) throw std::runtime_error("write stepped native Re-Pitch source markers");
                 SQLite::Statement media(db,"UPDATE audio_clips SET warp_mode='re-pitch',src_len_frames=?,"
@@ -1701,10 +1707,16 @@ int main(int argc,char** argv) {
             nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,Precision::Float64);
         }
         else if(argc==2 && std::string_view(argv[1])=="--reverse-stepped-natural") {
-            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural);
-            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural,Precision::Float64);
-            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep);
-            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep,Precision::Float64);
+            for (const auto precision : {Precision::Float32,Precision::Float64}) {
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural,precision);
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep,precision);
+            }
+        }
+        else if(argc==2 && std::string_view(argv[1])=="--forward-stepped-natural") {
+            for (const auto precision : {Precision::Float32,Precision::Float64}) {
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNatural,precision);
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNaturalAcrossStep,precision);
+            }
         }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
@@ -1716,7 +1728,20 @@ int main(int argc,char** argv) {
             r3EndAtHeldHalfFrame(true,q);
         }
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,Precision::Float64);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural,Precision::Float64);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep,Precision::Float64);reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();
+            redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);
+            for (const auto precision : {Precision::Float32,Precision::Float64}) {
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,precision);
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural,precision);
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep,precision);
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNatural,precision);
+                nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNaturalAcrossStep,precision);
+            }
+            reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
+            steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();
+            r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);
+            rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();

@@ -1345,14 +1345,14 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     }
                     std::optional<std::int64_t> exactArrangementEnd;
                     if (arrangementStreaming && !row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
-                        (end < tail || (a->reverse && !fixedTerminalFrame)) &&
+                        (end < tail || !fixedTerminalFrame) &&
                         sourceOrigin <= std::numeric_limits<std::int64_t>::max()-end) {
                         const auto exact = warpClock.exactSampleAtTick(sourceOrigin+end);
                         if (end < tail) {
                             exactArrangementEnd = exact;
                         } else if (exact) {
-                            // Reflected Re-Pitch uses the forward processor, with its
-                            // dynamic clock measured from the rounded source origin.
+                            // Both Re-Pitch directions use a forward processor with
+                            // its dynamic clock measured from the rounded source origin.
                             const auto originFrame = warpClock.frameAtTick(warpSourceOrigin);
                             if (std::isfinite(originFrame) && originFrame >= 0 && originFrame < 0x1p50) {
                                 const auto processorOrigin = std::llround(originFrame);
