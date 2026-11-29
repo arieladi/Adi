@@ -767,6 +767,10 @@ void capture(const char *program, const char *destination, bool time, const char
         }
     }
     auto binding = f.binding(corner);
+    binding.declares = [](int id) { return Core::hasParameter(id - 1); };
+    binding.hasBandTrim = true;
+    for (int id = Core::VolumeLowTrim + 1; id <= Core::WidthHighTrim + 1; ++id)
+        f.values[static_cast<std::size_t>(id)] = .5; // neutral band trim in the registered panel
     auto &scope = *f.dsp.shaperScope();
     const int key = (time ? 7 : 0) * 3 + 1;
     scope.select(time ? 7 : 0, 1);
