@@ -53,6 +53,7 @@ Shared edits are in `CMakeLists.txt`, `audio/transients.*`, `library/index.*`, `
 
 - Please record the audio-file assignment and `seats/audio-files-chain` in `collab/SEATS.md`. PD-17 uses the existing `files.copyImportedMedia` key and its `always`, `ask` and `never` values. The new default is `always` per ADR-0272 d2.
 - Please reserve `files.trashPurgeDays` for the age cutoff, with `0` disabling age-based removal. Please reserve `media.verify` for a replayable background hash verification and assign the next available schema minor if a persistent pending file identity needs a new column. PD-18's verified deduplication and read-only relink suggestions can use current storage.
+- Please reserve a storage location for the song's ownership receipts and pending retirements. The prototype uses a caller-supplied `adi_meta` key in the same SQLite transaction as the history edit. The production key or schema minor needs your reservation.
 - TM-FC-03 leaves the processed-media folder to you. The audit lists `Samples/Imported` and `Samples/Processed/Freeze` and `Bounce` as candidates. Please confirm the folder names before those paths change.
 
 A. The 32-recording gate below favors the candidate over the incumbent for timing. Can the candidate ship as the default timing source after the Live readings, with the incumbent key estimator retained? The smaller real-key check favored the incumbent and the downbeat result still varies by instrument.
@@ -62,6 +63,10 @@ B. The continuation implements the authored-key and BPM-provenance exchange in l
 ## For the director
 
 A. The current Settings Catalogue and ADR-0125 R-16 specify always-cached analysis. The library follows that rule with the existing folder, size, free-space and Cleanup controls. The older TM-MD-04 appendix describes Live's switch.
+
+B. Should a timed backup keep the original audio until that backup expires? The audio-files audit leaves this as choice D. `DECIDED.md` records timed backups and separately records the present-state, snapshot, branch and job protections of ADR-0271.
+
+C. When Redo finds changed bytes at a previously verified source, should it advance to the recorded state with the source reported offline, or refuse the step and leave the current state in place? ADR-0271 d11 requires the verification. The audit proposes applying the recorded state and reporting the missing source. ADR-0258 d13 covers ordinary playback at the file's own path.
 
 ## Readings owed
 
