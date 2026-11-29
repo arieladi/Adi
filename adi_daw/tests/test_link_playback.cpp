@@ -1764,9 +1764,17 @@ void privateLinkSourceRetry(RetryAuthority authority) {
             throw std::runtime_error("change the independent direct-WAV control");
     }
 
-    const bool admitted = playback.prepare(*project.store,nextPacket,ownerTime);
+    const auto admitBacking = [&](LinkPlayback& adapter, const Store& store,
+                                  const LinkPlayback::Preparation& candidate) {
+        if (adapter.prepare(store,candidate,ownerTime)) return true;
+        // The new file can still be cold after one owner deadline on a busy
+        // machine. Continue only with the same authorized private source.
+        return replacedBacking && LinkPlaybackTestAccess::privateSource(adapter) &&
+            adapter.prepare(store,candidate,ownerTime);
+    };
+    const bool admitted = admitBacking(playback,*project.store,nextPacket);
     LinkPlaybackTestAccess::setRetryProbe(playback,nullptr);
-    if (!admitted || !referencePlayback.prepare(*reference.store,nextReferencePacket,ownerTime))
+    if (!admitted || !admitBacking(referencePlayback,*reference.store,nextReferencePacket))
         throw std::runtime_error("admit the Link retry and its independent reference");
     auto frame = captured(start+microsForFrames(pcmSample),true,wantedTempo);
     frame.beat = (static_cast<double>(boundary)*120+static_cast<double>(pcmSample-boundary)*wantedTempo)/(60*rate);
