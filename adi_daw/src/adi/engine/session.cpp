@@ -1865,10 +1865,11 @@ bool Session::rebuild() {
     return rebuildWithPreimage(std::nullopt);
 }
 
-bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
+bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage,
+                                 std::optional<FormatCursor> formatCursor) {
     if (!settleDeferredLinkDraft(true)) return false;
     if (const auto preview = rebuildGestureRuntime(gestureRuntime_)) {
-        if (*preview) publishPreparedDeviceFormat();
+        if (*preview) publishPreparedDeviceFormat(formatCursor);
         return *preview;
     }
     error_.clear();
@@ -2028,7 +2029,7 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
     const bool ok = devices_.rebuildNow();
     if (!ok) error_ = devices_.lastRebuildError();
     else {
-        publishPreparedDeviceFormat(); // durable publication precedes auxiliary work
+        publishPreparedDeviceFormat(formatCursor); // durable publication precedes auxiliary work
         if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
             if (retainedSceneBanks) {
                 auto& periods = sceneTempoBanks_->periods;
@@ -4029,8 +4030,12 @@ static std::int64_t reprojectCursor(std::int64_t sample, double oldRate, double 
     return projected >= static_cast<long double>(last) ? last : std::llround(projected);
 }
 
-void Session::publishPreparedDeviceFormat() noexcept {
+void Session::publishPreparedDeviceFormat(std::optional<FormatCursor> formatCursor) noexcept {
     const auto [sampleRate,maxFrames] = graph_.publishedFormat();
+    auto cursorRate = installedCursorRate_;
+    if (formatCursor)
+        cursorRate = transport_.lastLocateRevision() == formatCursor->locateRevision
+            ? formatCursor->sampleRate : sampleRate;
     if (stoppedRateChange_ && sampleRate == spec_.sampleRate && maxFrames == spec_.maxFrames) {
         const auto change = std::exchange(stoppedRateChange_, std::nullopt);
         rejectedStoppedRate_.reset();
@@ -4059,10 +4064,10 @@ void Session::publishPreparedDeviceFormat() noexcept {
             }
         }
         publishDriverClock();
-    } else if (installedCursorRate_ > 0.0 && sampleRate > 0.0 && installedCursorRate_ != sampleRate) {
+    } else if (cursorRate > 0.0 && sampleRate > 0.0 && cursorRate != sampleRate) {
         // SC-382: carry song time across a successful rate change. The
         // hardware grant stays closed while the cursor is still in old frames.
-        const auto position = reprojectCursor(transport_.position(), installedCursorRate_, sampleRate);
+        const auto position = reprojectCursor(transport_.position(), cursorRate, sampleRate);
         if (position != transport_.position())
             transport_.locate(position);
         if (const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState()))
@@ -4112,13 +4117,14 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     std::optional<device::DeviceHost::RebuildSpec> previousRebuild;
     std::shared_ptr<ClipPlayback> previousClips;
     std::shared_ptr<MidiClips> previousMidi;
+    const auto locateRevision = transport_.lastLocateRevision();
+    auto originRate = installedCursorRate_;
+    // A later explicit locate uses the most recently accepted hardware frame
+    // domain, even if that grant did not have a renderable graph.
+    if (const auto rejected = rejectedStoppedRate_)
+        originRate = rejected->locateRevision == locateRevision ? rejected->cursorRate : rejected->requestedRate;
+    const FormatCursor formatCursor{originRate,locateRevision};
     if (projectStoppedCursor) {
-        const auto locateRevision = transport_.lastLocateRevision();
-        auto originRate = installedCursorRate_;
-        // A later explicit locate is supplied in the latest accepted hardware
-        // frame domain, even if that grant had no renderable graph.
-        if (const auto rejected = rejectedStoppedRate_)
-            originRate = rejected->locateRevision == locateRevision ? rejected->cursorRate : rejected->requestedRate;
         previousRebuild = devices_.rebuildSpec();
         previousClips = clips_;
         previousMidi = midi_;
@@ -4126,10 +4132,10 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     }
     const auto finish = [&](bool ok) {
         if (!ok && stoppedRateChange_) {
-            const auto locateRevision = transport_.lastLocateRevision();
-            const auto originRate = locateRevision == stoppedRateChange_->locateRevision
+            const auto currentLocate = transport_.lastLocateRevision();
+            const auto cursorRate = currentLocate == stoppedRateChange_->locateRevision
                 ? stoppedRateChange_->originRate : sampleRate;
-            rejectedStoppedRate_ = RejectedRateChange{sampleRate, originRate, locateRevision};
+            rejectedStoppedRate_ = RejectedRateChange{sampleRate, cursorRate, currentLocate};
             // Keep an ordinary off-cycle rebuild on the installed format.
             spec_.sampleRate = oldRate;
             spec_.maxFrames = oldFrames;
@@ -4163,12 +4169,12 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
             spec_.maxFrames = maxFrames;
         }
         if (!loaded_) return finish(true);
-        if (rebuild() && deviceFormatReady(sampleRate,maxFrames)) return finish(true);
+        if (rebuildWithPreimage({},formatCursor) && deviceFormatReady(sampleRate,maxFrames)) return finish(true);
         if (serialFallback) {
             // The second graph uses the original cursor transaction and the
             // same actual grant. No position was committed by the first failure.
             graph_.setParallelRendering(0, *serialFallback, 2);
-            return finish(rebuild() && deviceFormatReady(sampleRate,maxFrames));
+            return finish(rebuildWithPreimage({},formatCursor) && deviceFormatReady(sampleRate,maxFrames));
         }
         return finish(false);
     } catch (...) {

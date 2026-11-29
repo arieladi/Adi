@@ -677,7 +677,11 @@ private:
         std::array<std::int64_t, 4> stamp;
     };
     [[nodiscard]] static std::optional<AuthoredPreimage> authoredPreimage(const Store&);
-    bool rebuildWithPreimage(std::optional<AuthoredPreimage>);
+    struct FormatCursor {
+        double sampleRate;
+        std::uint64_t locateRevision;
+    };
+    bool rebuildWithPreimage(std::optional<AuthoredPreimage>, std::optional<FormatCursor> = {});
     bool primeExternalSources(ClipPlayback&, const TimingView&, std::int64_t primeTick, bool followDriver);
     bool prepareLoad(const Store&, DeviceLoader, SessionSpec, bool staged);
     [[nodiscard]] std::string offlineRemoteIssue();
@@ -972,7 +976,7 @@ private:
                        std::optional<std::int32_t> serialFallback = {});
     void primeAtTimelineSample(ClipPlayback&, const TimingView&, std::int64_t sample);
     void publishDeviceFormat(double sampleRate, std::int32_t maxFrames) noexcept;
-    void publishPreparedDeviceFormat() noexcept;
+    void publishPreparedDeviceFormat(std::optional<FormatCursor>) noexcept;
     std::uint64_t runtimeEpoch_ = 0;
     rows::Model playbackModel_;
     std::map<std::int64_t, std::int64_t> auditionedTakeLanes_;
