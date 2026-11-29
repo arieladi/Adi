@@ -1253,7 +1253,7 @@ void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock bl
         static_cast<LaunchAudioDriver*>(state)->retargetPinnedRun(previous,next,run);
     };
     if ((block.preparedScene && block.preparedScene->token > driver.performedSceneToken()) ||
-        driver.launcher_.admitWhileStopped(block,view,sink)) transport.play();
+        driver.launcher_.admitWhileStopped(block,view,sink,driver.wasPlaying_)) transport.play();
     driver.finishRanges();
 }
 

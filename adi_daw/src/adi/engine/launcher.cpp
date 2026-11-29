@@ -1110,7 +1110,8 @@ void Launcher::drain(const LaunchBlock& block, const LaunchView& view, std::int6
     }
 }
 
-bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& view, LaunchSink sink) noexcept {
+bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& view, LaunchSink sink,
+                                 bool transportJustStopped) noexcept {
     timedPrefix_.reset();
     if (!block.tickAtSample || !block.sampleAtTick || block.sample < 0 || view.tracks.size() > tracks_.size())
         return false;
@@ -1135,6 +1136,12 @@ bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& vie
         for (auto* request : {&track.back,&track.user,&track.gateStop}) {
             if (!fresh(*request)) continue;
             const auto pending = **request;
+            // At the rolling-to-held cut, retain the future manual grid just
+            // as a rolling prefix would. Later gestures can stop a held run.
+            if (transportJustStopped && request == &track.user && pending.action == Action::Stop &&
+                pending.clip == 0 && !pending.sceneGesture && pending.grid != LaunchQuantization::None &&
+                block.sampleAtTick(block.clock,pending.tick) > block.sample)
+                continue;
             request->reset();
             transition(track,block,view,sink,pending,0,now);
         }

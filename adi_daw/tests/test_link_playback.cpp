@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/link_playback.hpp"
+#include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launcher.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp.hpp"
@@ -11,6 +13,7 @@
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "juce/device_core.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -37,6 +40,15 @@
 #endif
 
 namespace adi::engine {
+struct TimedSceneOverlayTestAccess {
+    static const LaunchAudioClip* adoptedClip(const Session& session,std::int64_t clip) noexcept {
+        const auto* timing = dynamic_cast<const Session::TimingView*>(session.graph_.adoptedTransportState());
+        if (!timing || !timing->launchAudio) return nullptr;
+        const auto& bank = timing->launchAudio->mediaAt(session.transport_.position());
+        return bank ? bank->clip(clip) : nullptr;
+    }
+};
+
 struct LinkPlaybackTestAccess {
     static void setRetryProbe(LinkPlayback& link, const ClipPlayback::RequestSnapshotProbeForTest* probe) {
         link.retryProbeForTest_ = probe;
@@ -89,6 +101,7 @@ using namespace adi::engine;
 constexpr auto ppq = textproj::kPPQ;
 constexpr double rate = 48000;
 constexpr std::int32_t blockSize = 64;
+constexpr std::int32_t stopGraphDelay = 37;
 int checks = 0, failures = 0;
 void check(bool good, const char* message) {
     ++checks;
@@ -173,6 +186,7 @@ struct Content {
     std::string_view warpMode = "re-pitch";
     bool fractional = false;
     std::optional<int> interiorCurve = {};
+    bool transportStopSlot = false;
     bool signedRetrySource = false;
 };
 
@@ -211,7 +225,7 @@ struct Project {
         if (content.warpLandmarks) {
             addLandmark(samples, 0, 6000);
             addLandmark(samples, 0, 18000);
-        } else if (content.signedRetrySource) {
+        } else if (content.signedRetrySource || content.transportStopSlot) {
             samples = signedRetrySamples();
         } else {
             for (std::size_t i = 0; i < 48000; ++i)
@@ -279,31 +293,54 @@ struct Project {
             loop.bind(1, Payload{{"on", true}, {"start", content.loop->first}, {"end", content.loop->second}}.dump());
             loop.exec();
         }
-        const auto hash = media::blake3File(directory.path() / "source.wav");
-        if (!hash) throw std::runtime_error("hash Link playback fixture");
-        SQLite::Statement setHash(db, "UPDATE media_files SET hash_blake3=? WHERE id=1");
-        setHash.bind(1, hash.hex); setHash.exec();
-        const auto warp = audio::writeWarpMap(std::array{WarpMarker{0, 0}, WarpMarker{48000, 2 * ppq}}, 48000);
-        SQLite::Statement setWarp(db, "UPDATE audio_clips SET warp_markers=? WHERE clip_id=7");
-        setWarp.bind(1, warp.bytes.data(), static_cast<int>(warp.bytes.size())); setWarp.exec();
+        {
+            const auto hash = media::blake3File(directory.path() / "source.wav");
+            if (!hash) throw std::runtime_error("hash Link playback fixture");
+            SQLite::Statement setHash(db, "UPDATE media_files SET hash_blake3=? WHERE id=1");
+            setHash.bind(1, hash.hex); setHash.exec();
+            const auto warp = audio::writeWarpMap(std::array{WarpMarker{0, 0}, WarpMarker{48000, 2 * ppq}}, 48000);
+            SQLite::Statement setWarp(db, "UPDATE audio_clips SET warp_markers=? WHERE clip_id=7");
+            setWarp.bind(1, warp.bytes.data(), static_cast<int>(warp.bytes.size())); setWarp.exec();
+        }
         NoteRecord note{};
         note.start_ticks = content.fractional ? ppq : 0; note.dur_ticks = content.fractional ? ppq/1000 : ppq; note.note_id = 42;
         note.key = 60; note.channel = 1; note.vel_on = 100; note.vel_off = 40; note.probability = 10000;
         if (!store->putEventStream(8, "notes", writeStream<NoteRecord>(FourCC::Notes, std::array{note})))
             throw std::runtime_error("write Link playback notes");
+        if (content.transportStopSlot) {
+            test::applySessionSchema(db);
+            db.exec("INSERT INTO scenes(id,ord,name,tempo_bpm,tempo_enabled) VALUES"
+                    "(10,0,'Native stop test',120,0),(20,1,'Dormant tempo',140,1);"
+                    "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(17,1,'audio',0,11531520);"
+                    "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                    "SELECT 17,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers FROM audio_clips WHERE clip_id=7;"
+                    "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,10,17);"
+                    "INSERT INTO clip_launch(clip_id,ram_mode,launch_quant) VALUES(17,0,1)");
+            {
+                SQLite::Statement saved(db,"INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.launchQuantization',?)");
+                saved.bind(1,std::to_string(static_cast<int>(LaunchQuantization::Quarter)));
+                saved.exec();
+            }
+            store.reset();
+            store=Store::open(directory.path()/"song.adi",error);
+            if (!store) throw std::runtime_error("reopen the saved native stop fixture");
+        }
+        auto& activeDb=store->db();
         session.graph().setFadeFrames(0);
         session.graph().setLatencyHeadroom(0);
         SessionSpec spec{2, rate, blockSize}; spec.precision = precision; spec.externalTempoBpm = external;
-        if (!session.load(*store, [this, position=content.fractional || content.interiorCurve.has_value()](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+        if (!session.load(*store, [this, position=content.fractional || content.interiorCurve.has_value(),
+                                   delayFrames=content.transportStopSlot ? stopGraphDelay : 0](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
             auto value = std::make_unique<Instrument>();
             value->positionDevice=position;
+            value->delayFrames=delayFrames;
             instrument = value.get(); ++instances; return value;
         }, spec)) throw std::runtime_error(session.error());
         if (!session.problems().empty()) throw std::runtime_error(session.problems().front());
         prime();
         originalDigest = digestProject(*store).text;
-        originalChanges = sqlite3_total_changes(db.getHandle());
-        sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_STMT,
+        originalChanges = sqlite3_total_changes(activeDb.getHandle());
+        sqlite3_trace_v2(activeDb.getHandle(), SQLITE_TRACE_STMT,
             [](unsigned, void* opaque, void*, void*) {
                 if (audio::onAudioThread) ++*static_cast<unsigned*>(opaque);
                 return 0;
@@ -374,6 +411,145 @@ LinkPlayback::Result render(LinkPlayback& playback, Buffer& buffer, const LinkFr
     audio::CallbackScope callback;
     return playback.processCaptured(buffer.io, frame, 4, command);
 }
+struct BoundaryStopCapture {
+    std::array<std::array<double,blockSize>,2> resumed{};
+    std::int64_t heldClip = -1, heldSample = -1, dueTick = -1, resumeClip = -1;
+    std::uint64_t heldRun = 0;
+    LaunchQueuedAction heldAction = LaunchQueuedAction::None;
+};
+
+enum class BoundaryStopTiming { FutureQuarter, DueQuarter, AlreadyHeld };
+
+BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<LaunchRequestKind> slotStop, bool local,
+                                 BoundaryStopTiming timing = BoundaryStopTiming::FutureQuarter) {
+    constexpr std::int64_t hardwareDelay = 23;
+    const std::int64_t stopAt = timing==BoundaryStopTiming::DueQuarter ? 24000 : 23983;
+    const auto startAt = stopAt-2*blockSize;
+    constexpr std::int64_t anchor = 12000000;
+    const auto startTick = (startAt * ppq + 12000) / 24000;
+    Content content;
+    content.transportStopSlot=true;
+    Project fixture(width,120,content);
+    auto link = participant();
+    LinkPlayback playback(fixture.session,*link);
+    Buffer buffer(width);
+    check(playback.setLaunchTick(startTick),"choose an exact musical start just before the authored Quarter");
+    const auto incarnation = fixture.session.launchIncarnation();
+    const auto* graph = fixture.session.graph().currentGraph();
+    check(incarnation && graph && graph->latencySamples()==stopGraphDelay,
+          "reopened Session publishes a stored native slot on the actual compensated graph");
+    check(fixture.session.postLaunchGesture(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,10,17,incarnation}}),
+          "queue the actual saved slot");
+    std::int64_t stream = 0;
+    const auto frameAt = [&](std::int64_t position, bool playing) {
+        auto frame = captured(anchor+microsForFrames(stream+hardwareDelay+stopGraphDelay),playing);
+        frame.beat = static_cast<double>(position)/24000.0;
+        return frame;
+    };
+    const auto renderLink = [&](std::int32_t count, const LinkFrame& frame, const LinkCommand& command = {}) {
+        buffer.io.frames = count;
+        buffer.io.streamTimeSamples = stream;
+        const auto result = render(playback,buffer,frame,command);
+        stream += count;
+        return result;
+    };
+    const auto launch = renderLink(blockSize,frameAt(startAt,true));
+    check(launch.valid && launch.started && fixture.session.transport().position()==startAt+blockSize,
+          "the actual peer launch opens the saved native run and advances an exact callback");
+    const auto* native = TimedSceneOverlayTestAccess::adoptedClip(fixture.session,17);
+    check(native && native->warpPageReader(),"the active Session bank opens the saved Re-Pitch pager");
+    auto frame = frameAt(startAt+blockSize,true);
+    const auto rolling = renderLink(split ? blockSize-1 : blockSize,frame);
+    std::array<LaunchTrackStatus,4> rows{};
+    LaunchStatusHeader header{};
+    check(rolling.valid && !rolling.waiting && fixture.session.readLaunchStatus(rows,header) &&
+          rows[0].track==1 && rows[0].clip==17 && rows[0].run!=0,
+          "the ordinary saved native slot really plays before either Stop");
+    const auto activeRun = rows[0].run;
+    BoundaryStopCapture capture;
+    const auto last = split ? blockSize-2 : blockSize-1;
+    check(buffer.sample(0,last)>.20 && buffer.sample(1,last)<-.20,
+          "the real compensated rolling native slot contributes signed stereo");
+    const auto enqueueStop = [&] {
+        const std::optional<std::int64_t> track = slotStop==LaunchRequestKind::StopTrack
+            ? std::optional<std::int64_t>{1} : std::nullopt;
+        check(fixture.session.postLaunchGesture(std::array{LaunchRequest{*slotStop,track,{},{},incarnation}}),
+              "enqueue the actual Track or All Stop against the saved Quarter grid");
+    };
+    if (slotStop && timing!=BoundaryStopTiming::AlreadyHeld) enqueueStop();
+    frame=frameAt(stopAt-(split ? 1 : 0),false);
+    frame.transportChangeMicros=anchor+microsForFrames(stopAt-startAt+hardwareDelay+stopGraphDelay);
+    LinkCommand command;
+    if (local) command.transport=LinkTransport::Stop;
+    Audit audit;
+    const auto stopped=renderLink(split ? blockSize : blockSize-1,frame,command);
+    capture.heldSample = fixture.session.transport().position();
+    check(stopped.valid && stopped.stopped && stopped.stopOffset==(split ? 1 : 0) &&
+          !fixture.session.transport().playing() && capture.heldSample==stopAt,
+          "actual global Stop holds the identical logical playhead in both physical partitions");
+    check(fixture.session.readLaunchStatus(rows,header),"read launch status after the actual transport stops");
+    if (timing==BoundaryStopTiming::AlreadyHeld) {
+        check(rows[0].clip==17 && rows[0].run==activeRun,
+              "the previous real global Stop leaves the native slot held");
+        enqueueStop();
+        buffer.io.frames=1;
+        buffer.io.streamTimeSamples=stream++;
+        { audio::CallbackScope callback; fixture.session.process(buffer.io); }
+        check(!fixture.session.transport().playing() && fixture.session.transport().position()==stopAt &&
+              fixture.session.readLaunchStatus(rows,header),"a later slot Stop can settle while already held");
+    }
+    capture.heldClip=rows[0].clip;
+    capture.heldRun=rows[0].run;
+    capture.heldAction=rows[0].queued.action;
+    capture.dueTick=capture.heldAction==LaunchQueuedAction::Stop ? rows[0].queued.tick : -1;
+    if (!slotStop)
+        check(capture.heldClip==17 && capture.heldRun==activeRun && capture.heldAction==LaunchQueuedAction::None,
+              "the global transport Stop alone holds the same native slot run");
+    fixture.session.transport().play();
+    buffer.io.frames=blockSize;
+    buffer.io.streamTimeSamples=stream;
+    { audio::CallbackScope callback; fixture.session.process(buffer.io); }
+    check(fixture.session.readLaunchStatus(rows,header) && fixture.session.transport().position()==stopAt+blockSize,
+          "ordinary resumed graph processing passes the former Quarter Stop deadline");
+    capture.resumeClip=rows[0].clip;
+    for (std::size_t channel=0; channel<capture.resumed.size(); ++channel)
+        for (std::size_t index=0; index<capture.resumed[channel].size(); ++index)
+            capture.resumed[channel][index]=buffer.sample(static_cast<int>(channel),static_cast<int>(index));
+    check(audit.clean() && fixture.sqlOnCallback==0 && fixture.unchanged(),
+          "Stop and subsequent motion keep callback work and authored state bounded");
+    return capture;
+}
+
+void transportStopPriority() {
+    const std::array<std::optional<LaunchRequestKind>,3> commands{{
+        std::nullopt,LaunchRequestKind::StopTrack,LaunchRequestKind::StopAll}};
+    for (const auto width : {Precision::Float32,Precision::Float64}) {
+        for (const auto local : {false,true}) {
+            for (const auto kind : commands) {
+                const auto zero=boundaryStop(width,false,kind,local);
+                const auto split=boundaryStop(width,true,kind,local);
+                check(zero.heldClip==split.heldClip && zero.heldRun==split.heldRun && zero.heldAction==split.heldAction &&
+                      zero.dueTick==split.dueTick && zero.resumeClip==split.resumeClip && zero.resumed==split.resumed,
+                      "the same transport Stop cannot change the stored native run or signed PCM with the callback boundary");
+                if (kind)
+                    check(zero.heldClip==17 && zero.heldRun!=0 && zero.heldAction==LaunchQueuedAction::Stop &&
+                          zero.dueTick==ppq && zero.resumeClip==0 && zero.resumed[0][stopGraphDelay+4]>.20 &&
+                          zero.resumed[1][stopGraphDelay+4]<-.20 && zero.resumed[0][stopGraphDelay+17]==0,
+                          "the future Quarter remains queued, plays its 17-frame signed prefix and stops through compensation");
+            }
+        }
+        for (const auto kind : {LaunchRequestKind::StopTrack,LaunchRequestKind::StopAll}) {
+            for (const auto timing : {BoundaryStopTiming::DueQuarter,BoundaryStopTiming::AlreadyHeld}) {
+                const auto control=boundaryStop(width,false,kind,true,timing);
+                check(control.heldClip==0 && control.heldRun==0 && control.heldAction==LaunchQueuedAction::None &&
+                      control.resumeClip==0 && control.resumed[0][stopGraphDelay+4]==0,
+                      "due-now and later held requests still settle without restarting the native run");
+            }
+        }
+    }
+}
+
+
 void launchStop() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Project project(width);
@@ -2026,6 +2202,7 @@ int main(int argc, char** argv) {
             std::printf("%d checks, %d failures\n", checks, failures);
             return failures ? 1 : 0;
         }
+        transportStopPriority();
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
         privateLinkSourceRetries(); optOutAndValidation(); drift();
