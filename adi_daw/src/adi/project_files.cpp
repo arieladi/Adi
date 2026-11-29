@@ -359,6 +359,28 @@ std::set<std::int64_t> packageHistory(SQLite::Database& db, std::stop_token stop
     }
 }
 using CollectionBytes = std::optional<std::uintmax_t>;
+using OutsideLocations = std::map<std::string, bool>;
+
+void noteOutsideMedia(OutsideLocations& locations, const fs::path& song, const fs::path& path, bool unresolved) {
+    std::error_code error;
+    const auto canonical = fs::weakly_canonical(path, error);
+    const auto physical = error ? path.lexically_normal() : canonical;
+    if (physical == song || localPath(physical.lexically_relative(song))) return;
+    const bool unavailable = unresolved || !fs::is_regular_file(physical, error);
+    auto& recorded = locations[media::pathUtf8(physical)];
+    recorded = recorded || unavailable;
+}
+
+std::string outsideMediaWarning(const OutsideLocations& locations) {
+    if (locations.empty()) return {};
+    std::string warning = "Files used in place outside the project.";
+    for (const auto& [path, unavailable] : locations) {
+        warning += '\n';
+        warning += path;
+        if (unavailable) warning += " (unavailable)";
+    }
+    return warning;
+}
 
 void addCollectionBytes(media::CollectionEstimate& estimate, CollectionBytes bytes) {
     if (!bytes) {
@@ -431,8 +453,20 @@ media::PackageSizeEstimate measurePackageMedia(SQLite::Database& db, const fs::p
         return gather(paths, name, hash, false);
     }, false, stop, false, &present, history, &eligible);
 
+    const auto song = fs::weakly_canonical(folder);
+    OutsideLocations presentOutside, historyOutside;
+    const auto noteRecorded = [&](OutsideLocations& locations, const std::set<PathKey>& choices, bool unavailable) {
+        for (const auto& choice : choices) {
+            checkSaveCancellation(stop);
+            const auto relative = media::pathFromUtf8(std::get<0>(choice));
+            const auto hint = media::pathFromUtf8(std::get<1>(choice));
+            if (!relative.empty() && !relative.is_absolute()) noteOutsideMedia(locations, song, folder / relative, unavailable);
+            if (hint.is_absolute()) noteOutsideMedia(locations, song, hint, unavailable);
+        }
+    };
     for (const auto& [hash, sources] : mediaPaths) {
-        const auto measure = [&](const std::set<PathKey>& choices, const std::set<PathKey>& tried) -> CollectionBytes {
+        const auto measure = [&](OutsideLocations& locations, const std::set<PathKey>& choices,
+                                 const std::set<PathKey>& tried) -> CollectionBytes {
             for (const auto& key : choices) {
                 checkSaveCancellation(stop);
                 if (tried.contains(key)) continue;
@@ -442,16 +476,29 @@ media::PackageSizeEstimate measurePackageMedia(SQLite::Database& db, const fs::p
                     media::pathFromUtf8(hint), name, hash, error, stop);
                 checkSaveCancellation(stop);
                 if (path.empty()) continue;
+                noteOutsideMedia(locations, song, path, false);
                 std::error_code sizeError;
                 const auto bytes = fs::file_size(path, sizeError);
                 if (!sizeError) return bytes;
             }
             return std::nullopt;
         };
-        const auto bytes = measure(sources.present, {});
-        if (!sources.present.empty()) addCollectionBytes(totals.presentOnly, bytes);
-        if (history)
-            addCollectionBytes(totals.withUndo, bytes ? bytes : measure(sources.history, sources.present));
+        const auto presentBytes = measure(presentOutside, sources.present, {});
+        if (!sources.present.empty()) addCollectionBytes(totals.presentOnly, presentBytes);
+        noteRecorded(presentOutside, sources.present, !presentBytes);
+        if (history) {
+            const auto historyBytes = presentBytes ? presentBytes : measure(historyOutside, sources.history, sources.present);
+            addCollectionBytes(totals.withUndo, historyBytes);
+            noteRecorded(historyOutside, sources.history, !historyBytes);
+        }
+    }
+    totals.presentOnlyOutside = outsideMediaWarning(presentOutside);
+    if (history) {
+        for (const auto& [path, unavailable] : presentOutside) {
+            auto& recorded = historyOutside[path];
+            recorded = recorded || unavailable;
+        }
+        totals.withUndoOutside = outsideMediaWarning(historyOutside);
     }
     return totals;
 }
@@ -1613,7 +1660,7 @@ media::FileResult media::estimateSongPackage(const fs::path& input, PackageSizeE
         checkSaveCancellation(stop);
         read.commit();
         result = measured;
-        return {true, {}};
+        return {true, {}, result.withUndoOutside};
     } catch (const SaveCancelled&) {
         return {false, "collection preflight cancelled", {}, true};
     } catch (const std::exception& error) {
@@ -1732,16 +1779,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
         const auto folder=media::projectFolder(*this),audio=folder/"audio";
         const auto physicalFolder=fs::canonical(folder);
         const auto originalFolder=fs::weakly_canonical(control.originalFolder.empty()?folder:control.originalFolder);
-        std::map<std::string,bool> outsideFiles;
-        const auto noteOutside=[&](const fs::path& path,bool unresolved) {
-            std::error_code error;
-            const auto canonical=fs::weakly_canonical(path,error);
-            const auto physical=error?path.lexically_normal():canonical;
-            if(physical==originalFolder || localPath(physical.lexically_relative(originalFolder)))return;
-            const bool unavailable=unresolved || !fs::is_regular_file(physical,error);
-            auto& recorded=outsideFiles[media::pathUtf8(physical)];
-            recorded=recorded || unavailable;
-        };
+        OutsideLocations outsideFiles;
         struct Source {
             std::string hash;
             fs::path path;
@@ -1812,7 +1850,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
                     if (path.is_absolute()) namedPaths.insert(path);
                 }
             }
-            for (const auto& path : namedPaths) noteOutside(path,source.empty());
+            for (const auto& path : namedPaths) noteOutsideMedia(outsideFiles, originalFolder, path, source.empty());
             if (retained.contains(hash)) continue;
             if (source.empty()) {
                 if (unresolved.empty()) unresolved=error;
@@ -1821,14 +1859,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             if (original.empty()) original = media::pathUtf8(source.filename());
             sources.push_back({hash, std::move(source), std::move(original)});
         }
-        if (!outsideFiles.empty()) {
-            warning="Files used in place outside the project.";
-            for (const auto& [path,unavailable] : outsideFiles) {
-                warning+='\n';
-                warning+=path;
-                if (unavailable) warning+=" (unavailable)";
-            }
-        }
+        warning = outsideMediaWarning(outsideFiles);
         if (control.preflight) control.preflight(warning);
         if (control.sizePreflight) {
             checkSaveCancellation(control.stop);

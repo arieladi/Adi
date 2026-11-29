@@ -1090,6 +1090,13 @@ void dualPackageSizeAndPinnedSource() {
           preview.presentOnly.audioBytes == fs::file_size(current) &&
           preview.withUndo.audioBytes == fs::file_size(current) + fs::file_size(history) &&
           !stageHasPayload(song.temp.path()), "a read-only dry run reports both scope sizes without writing a package");
+    const auto currentName = media::pathUtf8(fs::weakly_canonical(current));
+    const auto oldName = media::pathUtf8(fs::weakly_canonical(history));
+    check(preview.presentOnlyOutside.find(currentName) != std::string::npos &&
+          preview.presentOnlyOutside.find(oldName) == std::string::npos &&
+          previewResult.warning.find(currentName) != std::string::npos &&
+          previewResult.warning.find(oldName) != std::string::npos,
+          "the dry run names current and Undo-only audio used in place before staging any bytes");
     std::stop_source previewStop;
     previewStop.request_stop();
     const auto cancelledPreview = media::estimateSongPackage(song.store->path(), preview, previewStop.get_token());
@@ -1122,6 +1129,10 @@ void dualPackageSizeAndPinnedSource() {
           "selected present-only package uses the snapshot measured before a later live commit");
 
     fs::remove(history);
+    const auto absentPreview = media::estimateSongPackage(song.store->path(), preview);
+    check(absentPreview.ok &&
+          absentPreview.warning.find(oldName + " (unavailable)") != std::string::npos,
+          "the dry run names an unavailable external history source");
     estimate.reset();
     std::stop_source cancel;
     control.stop = cancel.get_token();

@@ -50,6 +50,8 @@ struct CollectionEstimate {
 struct PackageSizeEstimate {
     CollectionEstimate presentOnly;
     CollectionEstimate withUndo;
+    std::string presentOnlyOutside;
+    std::string withUndoOutside;
 };
 struct CollectionControl {
     std::filesystem::path originalFolder;
