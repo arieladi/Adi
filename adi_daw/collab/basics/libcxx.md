@@ -34,6 +34,14 @@ Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/worksp
 
 ## Results
 
+### 29 November 2026, 10:17 IST — libcxx/main `90f6c6959d1b471fdbeb7ddf7c2f6c8b9ada8b2c`
+
+Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 365 registered non-performance CTest suites passed with `ctest -LE performance`.
+
+JUCE Debug also built and linked libc++ and libc++abi. The three offscreen window suites passed.
+
+The exact patched Scala parser and Scala test source passed strict Clang 20 Apple Silicon syntax against macOS 26.1 SDK headers targeting macOS 14, and strict Linux GCC syntax. A 50-case comparison with the previous parser under a comma-decimal global locale matched under both GCC and Clang/libc++, including single and repeated plus signs, subnormals, underflow, overflow, and error lines. The existing CTest suite includes the new representable subnormal case.
+
 ### 29 November 2026, 10:03 IST — main `2c25924b57a9ab15e84c50d5407c1f3c577080e0`
 
 Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 365 registered non-performance CTest suites passed with `ctest -LE performance`.
