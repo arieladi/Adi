@@ -81,6 +81,8 @@
 | `411b3a5c` (origin/main) | core, filter: the six | build OK; 3/6; agent_log, app_control, link_playback failed (main's) |
 | `9e6e6953` | core, filter: the six | build OK; 2/6; agent_log, app_control, link_playback failed (as main), library timeout (127.6 s); ui_document, clip_playback passed |
 | `9e6e6953` | core, filter: library | build OK; 1/1 passed (9.8 s) |
+| `5ba58fe6` | all | core build OK, **299/301** (agent_log main's, warp_playback prime deadline; loudness_ffmpeg skipped); ui build OK, **4/4** |
+| `5ba58fe6` | core, filter: warp_playback | build OK; 1/1 passed |
 
 Taken together, every core test except agent_log and library has passed on this chain at or after `39d7234a`
 (the four fixes after it touch tests and one refusal text only): the full core run on `39d7234a` (297 passed)
@@ -132,13 +134,23 @@ local/engine-win plus round 2's commits. origin/main had not moved (`411b3a5c`, 
 Conclusion of round 2: every failure in the chain's full runs is either main's (agent_log, app_control,
 link_playback: they fail on origin/main on the same slot tonight) or the load (library, ui_document,
 clip_playback, warp_playback, project_files: each passes on the chain when run with few others). No fix was
-needed this round. A wholly clean full run was not possible tonight: the PC never went quiet (eight sessions).
+needed this round.
+
+- Mode all on `5ba58fe63` (07:02 to 07:48, the PC quieter): core and ui **build OK**. Core **299 of 301**:
+  failed only agent_log (main's) and warp_playback "prime warped project" (its 5 s prime deadline; 103 s for
+  the suite under load); loudness_ffmpeg skipped. UI **4 of 4**. app_control, link_playback, library,
+  ui_document and clip_playback all passed in this full run.
+- warp_playback alone on `5ba58fe63` (07:49 to 07:59): **passes**.
+
+So on the chain's latest head every test has passed in a full run or alone, except `adi_agent_log_tests`,
+which fails the same way on origin/main. That is the closest to a clean mode-all run this PC gave tonight.
 
 ### For the director
 
-- **Landing is his word.** Recommendation (round 2): land it. Its remaining full-run failures are main's
-  (agent_log, app_control, link_playback fail on origin/main on the same slot) or the load (each passes on the
-  chain run with few others). If he wants a wholly clean mode-all run first, it needs a quiet build PC. The
+- **Landing is his word.** Recommendation (round 2): land it. The last mode all (`5ba58fe6`) passed 299 of
+  301 core and 4 of 4 ui; of the two failures agent_log fails on origin/main too and warp_playback passed
+  alone. Earlier full-run failures were main's (app_control, link_playback fail on origin/main on the same
+  slot) or the load (each passes on the chain run with few others). The
   work is on `local/engine-win-r2` (= `local/engine-win` plus round 2's log commits; round 2 made no code
   change).
 - New in round 2, not the chain's: on the build PC origin/main itself fails `adi_app_control_tests` "receive
