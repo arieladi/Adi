@@ -150,20 +150,20 @@ bool drawnZeroCrossed(const AdiShaperWaveBank::View& view, float scale, float of
                       std::uint64_t step) noexcept {
     using Node = AdiShaperWaveBank::Node;
     constexpr double width = 8191.0;
-    const auto nodes = view.nodes;
+    const auto drawn = view.nodes;
     const auto zero = [&](const Node& n) {
         return n.shape != AdiShaperWaveBank::Shape::SourceCorner && n.y * scale + offset == 0.f;
     };
     const auto within = [&](double lo, double hi) {
-        auto it = std::upper_bound(nodes.begin(), nodes.end(), lo,
+        auto it = std::upper_bound(drawn.begin(), drawn.end(), lo,
                                    [](double position, const Node& n) { return position < n.x; });
-        for (; it != nodes.end() && it->x <= hi; ++it)
+        for (; it != drawn.end() && it->x <= hi; ++it)
             if (zero(*it)) return true;
         return false;
     };
     const double from = static_cast<double>(begin) * (width / 0x1p64);
     const double span = static_cast<double>(step) * (width / 0x1p64);
-    if (span >= width) return std::any_of(nodes.begin(), nodes.end(), zero);
+    if (span >= width) return std::any_of(drawn.begin(), drawn.end(), zero);
     const double to = from + span;
     // Past the cycle's end the span goes on from its start, where x 0 lies.
     return to <= width ? within(from, to) : within(from, width) || within(-1.0, to - width);

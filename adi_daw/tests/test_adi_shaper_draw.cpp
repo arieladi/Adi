@@ -213,7 +213,7 @@ void repeatingASelection() {
             return a + (u - std::floor(u)) * (b - a);
         };
     };
-    const auto same = [](double x) { return x; };
+    const auto unmoved = [](double x) { return x; };
 
     // A bend, a held step and the step out of it: the points at .2, .45 and .6.
     const Points p = mixedCurve();
@@ -221,7 +221,7 @@ void repeatingASelection() {
     draw::repeatSelection(d, .15, .65, 2);
     check(d.size() == p.size() + 3, "double time on three points adds a copy of them");
     check(playsAs(d, p, .2, .6, within(.2, .6, 2)), "double time plays the selected part twice across it");
-    check(playsAs(d, p, 0., .2, same) && playsAs(d, p, .6, 1., same), "the curve outside the selection plays as before");
+    check(playsAs(d, p, 0., .2, unmoved) && playsAs(d, p, .6, 1., unmoved), "the curve outside the selection plays as before");
 
     // Lines, the points at .25, .5 and .75; their ends differ, so each copy joins the next with a hard step.
     const Points l{{0.f, 0.f, 0.f, Shape::Line}, {.25f, 1.f, 0.f, Shape::Line}, {.5f, 0.f, 0.f, Shape::Line},
@@ -230,7 +230,7 @@ void repeatingASelection() {
     draw::repeatSelection(t, .2, .9, 3);
     check(t.size() == 10, "triple time on three points: three copies of three");
     check(playsAs(t, l, .25, .75, within(.25, .75, 3)), "triple time plays the selected part three times");
-    check(playsAs(t, l, 0., .25, same) && playsAs(t, l, .75, 1., same), "and leaves the rest");
+    check(playsAs(t, l, 0., .25, unmoved) && playsAs(t, l, .75, 1., unmoved), "and leaves the rest");
     const double join = .25 + .5 / 3.;
     check(draw::heightAt(t, join - .001) < .5 && near(draw::heightAt(t, join + 1e-4), 1., .01),
           "a hard step where one copy ends and the next starts");
