@@ -383,6 +383,7 @@ Session::Session()
     endpoint_->owner_=this;
 }
 Session::~Session() {
+    reverseTerminal_.state.reset();
     scopeRuntime_->revoke();
     endpoint_->owner_=nullptr;
     endpoint_->keyRoutes_.reset();
@@ -1057,9 +1058,13 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
 }
 
 SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSource,
-                                  std::shared_ptr<const TimingView> timing) {
-    return [this, clipSource, midiSource, timing=std::move(timing)](std::int64_t id) {
+                                  std::shared_ptr<const TimingView> timing, bool requireEmptyExternal) {
+    return [this, clipSource, midiSource, timing=std::move(timing), requireEmptyExternal](std::int64_t id) {
         auto nodes = sources_ && !frozenSources_.contains(id) ? sources_(id) : std::vector<Node *>{};
+        if (!nodes.empty()) {
+            if (requireEmptyExternal) throw std::runtime_error("terminal Warp source exchange requires no external nodes");
+            timing->externalSourcesSupplied = true;
+        }
         if (auto* monitor = timing->inputMonitorSource(id)) nodes.push_back(monitor);
         if (clipSource) {
             const auto frozen = frozenSources_.find(id);
@@ -1884,6 +1889,7 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage,
     timing->gestureGeneration=gestureAudio_->reserveGeneration();
     const auto gestureGeneration=timing->gestureGeneration;
     timing->spec = spec_;
+    timing->sourceProviderRevision = sourceProviderRevision_;
     timing->settings=spec_.performanceState ? transportSettings_ : TransportSettings{};
     timing->authoredPreimage = std::move(preimage);
     timing->inputSlice.resize(64);
@@ -1897,6 +1903,19 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage,
     timing->prepareDeviceClockChanges();
     std::shared_ptr<ClipPlayback> nextClips;
     const auto* retry = timing->settings.loopEnabled ? nullptr : activeLinkSourceRetry_;
+    const bool prepareReverseTerminal = spec_.performanceState &&
+        !activeLinkSourceRetry_ && !primeExternalAt_ && reverseTerminalCanBorrowGraph() &&
+        !sceneClockPending() && !spec_.externalTempoBpm && performedTempo_.empty() &&
+        !spec_.synchronousClipReads && !spec_.offline && !spec_.exporting && !spec_.launchAudio &&
+        spec_.sampleRate == 96000 && spec_.channels == 2 && !timing->settings.loopEnabled &&
+        model_.slotClips.empty();
+    if (prepareReverseTerminal) {
+        reverseTerminal_.formatEpoch = runtimeEpoch_;
+        reverseTerminal_.precision = spec_.precision;
+        reverseTerminal_.intent = ClipPlayback::ReverseTerminalPrepare::Intent::QueueOnly;
+    } else {
+        reverseTerminal_.state.reset();
+    }
     const auto retryStillCurrent = [&] {
         if (!retry) return false;
         const auto current = linkSourceRetryKey(retry->store);
@@ -1915,6 +1934,11 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage,
             nextClips.reset(new ClipPlayback(clipProject_, transport_, spec_.sampleRate,
                                             spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
                                             spec_.synchronousClipReads, ClipPlayback::Backing::CheckRetry));
+        }
+        if (!nextClips && prepareReverseTerminal) {
+            nextClips.reset(new ClipPlayback(clipProject_,transport_,spec_.sampleRate,spec_.channels,spec_.maxFrames,
+                spec_.progressiveDecoder,spec_.synchronousClipReads,ClipPlayback::Backing::Ordinary,
+                ClipPlayback::WarpPlayback::Streaming,&reverseTerminal_));
         }
         if (!nextClips)
             nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
@@ -2023,12 +2047,15 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage,
     prepareMidiInput(*timing, model_, *midi_);
     const auto retainedSceneBanks = timing->launchAudio && sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()
         ? timing->launchAudio->tempoBankCount() : 0;
+    const auto terminalTiming = prepareReverseTerminal ? timing : std::shared_ptr<TimingView>{};
     attach(std::move(timing)); // publish the matching clock with this graph
     gestureAudio_->stageReset(gestureGeneration); // tagged, inert until this graph is adopted
     ++stats_.rebuilds;
     const bool ok = devices_.rebuildNow();
     if (!ok) error_ = devices_.lastRebuildError();
     else {
+        if (terminalTiming && !terminalTiming->externalSourcesSupplied)
+            terminalTiming->reverseTerminalSourcePublication = graph_.stats().published;
         publishPreparedDeviceFormat(formatCursor); // durable publication precedes auxiliary work
         if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
             if (retainedSceneBanks) {
@@ -2293,6 +2320,7 @@ bool Session::readPlayback(const Store &store) {
             });
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+        reverseTerminal_.state.reset();
         clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
         if (read) read->commit();
         return true;
@@ -3098,6 +3126,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
 }
 
 void Session::installExternalTempoDraft(ExternalTempoDraft& draft, const Store* store) {
+    reverseTerminal_.state.reset();
     spec_ = draft.spec;
     performedTempo_ = std::move(draft.history);
     authoredResumeAt_ = draft.authoredResume;
@@ -3664,7 +3693,10 @@ bool Session::cancelPreparedScene(const Store& store, std::int64_t scene) {
     return canceled;
 }
 
-void Session::setSourcesFor(SourceFn fn) { sources_ = std::move(fn); }
+void Session::setSourcesFor(SourceFn fn) {
+    sources_ = std::move(fn);
+    ++sourceProviderRevision_;
+}
 
 bool Session::setAudioMonitorInputs(std::span<const RecordingTarget> targets) {
     if (!loaded_) {
@@ -3968,6 +4000,122 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
     return rebuild();
 }
 
+bool Session::reverseTerminalCanBorrowGraph() const noexcept {
+    return graph_.fadeFrames() == 0 && model_.devices.empty() && model_.routing.empty() &&
+        std::ranges::none_of(model_.strips, [](const auto& strip) { return strip.delaySamples != 0; });
+}
+
+void Session::publishReadyReverseTerminal() {
+    if (!live_ || !clips_ || !midi_ || !clipProject_ || pendingLoad_ || deferredLinkDraft_ ||
+        activeLinkSourceRetry_ || spec_.externalTempoBpm || !performedTempo_.empty() ||
+        transportSettings_.loopEnabled || gestureClips(gestureRuntime_) || gestureHoldsExternalTempo(gestureRuntime_) ||
+        !frozenSources_.empty() || !frozenGroupChildren_.empty() || recording_->pending() ||
+        recordingForDevices_.load(std::memory_order_acquire) || !deviceFormatReady(spec_.sampleRate,spec_.maxFrames) ||
+        !reverseTerminalCanBorrowGraph() ||
+        !ClipPlayback::reverseTerminalReady(reverseTerminal_)) return;
+    try {
+        auto rebuild = devices_.rebuildSpec();
+        const auto previous = std::dynamic_pointer_cast<const TimingView>(rebuild.transportState);
+        auto* const incumbent = graph_.currentGraph();
+        const auto publication = graph_.stats().published;
+        if (!previous || !incumbent || graph_.currentTransportState() != previous.get() ||
+            graph_.adoptedTransportState() != previous.get() ||
+            previous->reverseTerminalSourcePublication != publication || previous->externalSourcesSupplied ||
+            !rebuild.monitors.empty() || incumbent->latencySamples() != 0 ||
+            previous->inputMonitors || !previous->midiInputRoutes.empty() || !previous->midiHardware.empty() ||
+            !previous->midiHistories.empty() || !previous->midiPreviewRoutes.empty() ||
+            previous->preparedScene || previous->linkFirstSlice || previous->settings.loopEnabled ||
+            previous->spec.sampleRate != spec_.sampleRate || previous->spec.maxFrames != spec_.maxFrames ||
+            previous->spec.channels != spec_.channels || previous->spec.precision != spec_.precision ||
+            reverseTerminal_.formatEpoch != runtimeEpoch_ || reverseTerminal_.precision != spec_.precision ||
+            previous->sourceProviderRevision != sourceProviderRevision_ ||
+            appliedSource_.sequence() != appliedSequence_) return;
+        // Keep the same driver and catalog, including queued Stop or Back
+        // on an ordinary untimed scene without occupied slots.
+        if (const auto& launch = previous->launchAudio) {
+            const auto& bank = launch->mediaAt(0);
+            if (!launchAudioDriver_ || launchAudioDriver_->sourceEditReserved() || !bank->stored() || launch->tempoBankCount() != 0 ||
+                !bank->view().slots.empty()) return;
+        }
+        const auto project = clipProject_;
+        const auto ordinary = clips_;
+        const auto midi = midi_;
+        const auto epoch = runtimeEpoch_, config = graph_.configurationRevision();
+        const auto authored = appliedSequence_;
+        const auto sourceProvider = sourceProviderRevision_;
+        auto ticket = reverseTerminal_;
+        // A failed candidate leaves the ordinary graph installed. Offer
+        // each ready result once, without realizing it again on every tick.
+        reverseTerminal_.state.reset();
+        ticket.intent = ClipPlayback::ReverseTerminalPrepare::Intent::CandidateOnly;
+        auto candidate = std::shared_ptr<ClipPlayback>(new ClipPlayback(project,transport_,spec_.sampleRate,spec_.channels,
+            spec_.maxFrames,spec_.progressiveDecoder,false,ClipPlayback::Backing::Ordinary,
+            ClipPlayback::WarpPlayback::Streaming,&ticket));
+        if (!candidate->currentReverseTerminalBacking() ||
+            !candidate->retainTerminalLaunchAttachments(*ordinary)) return;
+
+        auto timing = std::make_shared<TimingView>(previous->tempo,previous->sampleRate);
+        timing->session = this;
+        timing->generationControls = previous->generationControls;
+        timing->gestureAudio = previous->gestureAudio;
+        timing->gestureGeneration = previous->gestureGeneration;
+        timing->settings = previous->settings;
+        timing->spec = previous->spec;
+        timing->authoredPreimage = previous->authoredPreimage;
+        timing->signatures = previous->signatures;
+        timing->deviceClockChanges = previous->deviceClockChanges;
+        timing->lastTickSeconds = previous->lastTickSeconds;
+        timing->loopBegin = previous->loopBegin;
+        timing->loopEnd = previous->loopEnd;
+        timing->punchOutSample = previous->punchOutSample;
+        timing->stripLanes = previous->stripLanes;
+        timing->inputSlice.resize(64);
+        timing->outputSlice.resize(static_cast<std::size_t>(std::max(64,spec_.channels)));
+        timing->outputSlice64.resize(timing->outputSlice.size());
+        timing->sourceReadiness = candidate->readiness();
+        timing->tempoRevision = previous->tempoRevision;
+        timing->sourceProviderRevision = sourceProvider;
+        timing->midiHardwareRouting = previous->midiHardwareRouting;
+        timing->launchAudio = previous->launchAudio;
+        timing->launchSource = previous->launchSource;
+        timing->protectExternalSessionAudio = previous->protectExternalSessionAudio;
+        timing->protectCompatiblePinnedPages = previous->protectCompatiblePinnedPages;
+        timing->preparedPinnedRestart = previous->preparedPinnedRestart;
+        timing->authoredPerformanceTempo = previous->authoredPerformanceTempo;
+        if (timing->authoredPerformanceTempo)
+            timing->delayedSourceReadiness = candidate->readiness(ClipPlayback::ReadinessScope::Delayed);
+        rebuild.transportState = timing;
+        rebuild.devicesFor = [this,timing](std::int64_t track) { return graphTrackChain(track,*timing); };
+        auto installedSources = playbackSources(candidate.get(),midi.get(),timing);
+        rebuild.sourcesFor = playbackSources(candidate.get(),midi.get(),timing,true);
+        const auto policy = rebuild.nodePreparation;
+        rebuild.nodePreparation = NodePreparePolicy::PreservePrepared;
+        const auto ready = devices_.prepareCandidate(model_,rebuild);
+        if (!ready.ok() || ready.graph->graph()->graph().latencySamples() != 0) return;
+        rebuild.sourcesFor = std::move(installedSources);
+        std::string error;
+        const auto current = [&] {
+            return live_ && clipProject_ == project && clips_ == ordinary && midi_ == midi &&
+                runtimeEpoch_ == epoch && graph_.configurationRevision() == config &&
+                graph_.stats().published == publication && reverseTerminalCanBorrowGraph() &&
+                graph_.currentGraph() == incumbent && graph_.adoptedTransportState() == previous.get() &&
+                devices_.rebuildSpec().transportState == previous && appliedSequence_ == authored &&
+                appliedSource_.sequence() == authored && sourceProviderRevision_ == sourceProvider &&
+                candidate->currentReverseTerminalBacking();
+        };
+        if (!graph_.publishCandidate(*ready.graph,current,error)) return;
+        rebuild.nodePreparation = policy;
+        clips_ = std::move(candidate);
+        devices_.attachHost(graph_,std::move(rebuild));
+        ++stats_.rebuilds;
+        attachTaps();
+        refreshProblems();
+    } catch (const std::exception&) {
+        // Any refused optional candidate leaves the installed ordinary
+        // source and its owner bindings in charge.
+    }
+}
+
 bool Session::tick(std::int64_t nowMs) {
     const bool ownerCurrent = settleDeferredLinkDraft(false);
     if(ownerCurrent && presentationPending_ && cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph())) {
@@ -3985,6 +4133,7 @@ bool Session::tick(std::int64_t nowMs) {
     pumpGestureCoordinator(*this,nowMs);
     if (auto* playback = clips(); playback && playback->pollDecodeProblems())
         refreshProblems();
+    if (ownerCurrent) publishReadyReverseTerminal();
     return ownerCurrent && devices_.tick(nowMs);
 }
 
@@ -5398,6 +5547,7 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
 }
 
 void Session::release() {
+    reverseTerminal_.state.reset();
     publishDeviceFormat(0.0,0);
     ++runtimeEpoch_;
     if (launchAudioDriver_) {

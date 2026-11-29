@@ -20,6 +20,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/pitch_compare.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/audio/warp_render_cache.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -64,6 +65,22 @@ struct ClipProject {
     std::optional<launch::LaunchData> session;
     std::optional<std::map<std::int64_t,std::optional<media::FileRevision>>> launchFiles;
     clip_edit::ProjectPitchEditsRead pitchEdits;
+};
+
+struct ClipPlayback::ReverseTerminalPrepare::State {
+    State() : owner(nextOwner.fetch_add(1,std::memory_order_relaxed)) {}
+    void clear() noexcept {
+        task.reset();
+        request.reset();
+    }
+    inline static std::atomic<std::uint64_t> nextOwner{1};
+    const std::uint64_t owner;
+    std::weak_ptr<const ClipProject> project;
+    std::uint64_t formatEpoch = 0;
+    Precision precision = Precision::Float32;
+    std::int32_t maxFrames = 0;
+    std::optional<audio::ReverseTerminalRequest> request;
+    std::shared_ptr<const audio::ReverseTerminalTask> task;
 };
 
 namespace {
@@ -407,6 +424,7 @@ struct Clip {
     bool retryWav = false;
     std::optional<audio::WarpMode> reversedUnityR3;
     std::optional<ReversedAffineR3Aperture> reversedAffineR3;
+    bool preparedReverseTerminal = false;
     bool monitorInputOnly = false;
     bool failed = false; // page worker only
     // Open streams and cache pins die with the generation off the callback.
@@ -439,6 +457,34 @@ struct Clip {
     std::atomic<std::uint32_t> requestSeq{0}, underruns{0}, errors{0};
     std::atomic<bool> invalidWarpRate{false};
     Clip() = default;
+    bool installReverseTerminal(const audio::ReverseTerminalSpan& span,const audio::ReverseTerminalPcm& rendered) {
+        const auto width = static_cast<std::size_t>(span.pageFrames);
+        const auto head = static_cast<std::size_t>(span.first % span.pageFrames);
+        const auto firstCount = width - head;
+        const auto lastCount = static_cast<std::size_t>(span.frames) - firstCount;
+        std::array<std::unique_ptr<float[]>,2> next{
+            std::make_unique<float[]>(2*width),std::make_unique<float[]>(2*width)};
+        std::copy_n(rendered.data(),2*firstCount,next.front().get()+2*head);
+        std::copy_n(rendered.data()+2*firstCount,2*lastCount,next.back().get());
+        // No ordinary state has changed. The real checked reader still
+        // matches the worker's bound revision at the owner source cut.
+        if (!reader || !reader->currentRetryBacking()) return false;
+        const auto firstPage = static_cast<std::int64_t>(span.first/span.pageFrames);
+        for (std::size_t index = 0; index < next.size(); ++index) {
+            auto& page = pages[index];
+            page.data = std::move(next[index]);
+            page.number.store(firstPage+static_cast<std::int64_t>(index),std::memory_order_relaxed);
+            page.state.store(2,std::memory_order_release);
+        }
+        allocatedPages = next.size();
+        pageFrames = span.pageFrames;
+        length = static_cast<std::int64_t>(span.sourceFrames);
+        preparedReverseTerminal = true;
+        // The sealed pages are the snapshot. Do not keep a raw stream open
+        // for the whole generation, especially on Windows replacement.
+        reader.reset();
+        return true;
+    }
     [[nodiscard]] std::size_t pageCapacity() const noexcept { return pages.size(); }
     void allocateNativeLoopCache(std::size_t& remainingBytes) noexcept {
         const auto sourcePages=1+(sourceLength-1)/static_cast<std::uint64_t>(pageFrames);
@@ -1328,6 +1374,7 @@ struct ClipPlayback::Impl {
     std::int32_t maxFrames, channels;
     const bool synchronousReads;
     std::optional<WarpArrangementClock> warpClock;
+    std::optional<audio::ReverseTerminalRequest> terminalBacking;
     std::vector<std::unique_ptr<Clip>> clips;
     SnapshotPublisher<PitchComparison> pitchComparisons;
     std::vector<ClipMediaSource> externalSources;
@@ -1356,14 +1403,57 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
 ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport& transport,
                            double rate,std::int32_t channels,std::int32_t maxFrames, audio::ProgressiveDecoder* decoder,
                            bool synchronousReads, Backing backing,WarpPlayback warpPlayback)
+    : ClipPlayback(std::move(project),transport,rate,channels,maxFrames,decoder,synchronousReads,
+                   backing,warpPlayback,nullptr) {}
+ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport& transport,
+                           double rate,std::int32_t channels,std::int32_t maxFrames, audio::ProgressiveDecoder* decoder,
+                           bool synchronousReads, Backing backing,WarpPlayback warpPlayback,ReverseTerminalPrepare* terminal)
     :impl_(std::make_shared<Impl>(transport,maxFrames,channels,synchronousReads)) {
-    if(!project) return;
+    using TerminalIntent = ReverseTerminalPrepare::Intent;
+    const bool candidateOnly = terminal && terminal->intent == TerminalIntent::CandidateOnly;
+    if(!project) {
+        if (terminal && !candidateOnly) terminal->state.reset();
+        return;
+    }
     if(!std::isfinite(rate) || rate<44100 || rate>768000 || rate!=std::floor(rate) || channels<1 || channels>64 || maxFrames<1 || maxFrames>4096)
         throw std::runtime_error("clip playback format outside 44.1-768 kHz integer rate / 1-64 channels / 1-4096 frames");
     impl_->sampleRate = static_cast<std::uint32_t>(rate);
     const auto tempo = TempoMap::fromRows(project->rows.tempo);
     impl_->warpClock.emplace(tempo,rate);
     const auto& warpClock = *impl_->warpClock;
+    ReverseTerminalPrepare::State* terminalState = nullptr;
+    if (terminal) {
+        const bool hasActiveSessionCatalog = project->session &&
+            (!project->session->slots().empty() || std::ranges::any_of(project->session->scenes(), [](const auto& scene) {
+                return scene.tempoEnabled || scene.signatureEnabled || scene.follow.enabled;
+            }));
+        const bool eligible = !synchronousReads && backing == Backing::Ordinary &&
+            warpPlayback == WarpPlayback::Streaming && rate == 96000 && channels == 2 && !hasActiveSessionCatalog &&
+            project->rows.audioClips.size() == 1 && warpClock.constantFramesPerTick() > 0;
+        if (candidateOnly) {
+            if (!eligible || !terminal->state || terminal->state->project.lock() != project ||
+                terminal->state->formatEpoch != terminal->formatEpoch || terminal->state->precision != terminal->precision ||
+                terminal->state->maxFrames != maxFrames || !reverseTerminalReady(*terminal)) return;
+            terminalState = terminal->state.get();
+        } else if (eligible) {
+            try {
+                if (!terminal->state) terminal->state = std::make_shared<ReverseTerminalPrepare::State>();
+                auto& state = *terminal->state;
+                if (state.project.lock() != project || state.formatEpoch != terminal->formatEpoch ||
+                    state.precision != terminal->precision || state.maxFrames != maxFrames) {
+                    state.clear();
+                    state.project = project;
+                    state.formatEpoch = terminal->formatEpoch;
+                    state.precision = terminal->precision;
+                    state.maxFrames = maxFrames;
+                }
+                terminalState = &state;
+            } catch (const std::exception&) { terminal->state.reset(); }
+        } else if (terminal->state) {
+            terminal->state->clear();
+        }
+    }
+    bool hasTerminalRequest = false;
     std::unordered_map<fs::path, SourceReaders> readers;
     if (!project->pitchEdits.error.empty()) throw std::runtime_error(project->pitchEdits.error);
     std::unordered_map<const audio::WarpTask*, std::weak_ptr<PreparedSource>> warpedReaders;
@@ -1452,10 +1542,15 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 warpClock.constantFramesPerTick()==0 &&
                 a->srcLenFrames>static_cast<std::int64_t>(slots)*clip->pageFrames &&
                 a->srcLenFrames<=static_cast<std::int64_t>(nativeOutputRawPages)*clip->pageFrames;
+            const bool checkTerminalBacking = terminalState && !pitch && a->reverse &&
+                (warpMode == audio::WarpMode::Complex || warpMode == audio::WarpMode::ComplexPro) &&
+                source->format == "wav" && a->formantShift == 0 && a->transposeSemis == 0 && a->channelMode == 0 &&
+                row.timeBase == 0 && !row.loopEnabled && !row.endMarkerTicks && row.contentOffsetTicks > 0;
+            if (candidateOnly && !checkTerminalBacking) return;
             auto& opened = readers[clip->path];
             std::optional<std::uint64_t> sourceFrames;
             const bool checkRetryBacking=backing == Backing::CheckRetry;
-            const bool checkBacking=checkRetryBacking || checkNativeOutputBacking;
+            const bool checkBacking=checkRetryBacking || checkNativeOutputBacking || checkTerminalBacking;
             auto& nativeBacking=checkBacking ? opened.checkedNative : opened.native;
             auto& refusedBacking=checkBacking ? opened.refusedCheckedNative : opened.refusedNative;
             clip->reader=nativeBacking.lock();
@@ -1471,6 +1566,15 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             // existing ordinary reader. A retry still requires its stamp.
             if (!clip->reader && checkNativeOutputBacking && !checkRetryBacking)
                 clip->reader=opened.native.lock();
+            if (!clip->reader && checkTerminalBacking) {
+                clip->reader = opened.native.lock();
+                if (!clip->reader) {
+                    try {
+                        clip->reader = std::make_shared<WavSource>(clip->path);
+                        opened.native = clip->reader;
+                    } catch (const std::exception&) { opened.refusedNative = true; }
+                }
+            }
             if (!clip->reader) {
                 std::error_code inspectError;
                 if (!fs::exists(clip->path, inspectError) && !inspectError)
@@ -1647,9 +1751,41 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             const auto first = sourceDuration(row.contentOffsetTicks);
                             if (first >= 0 && first < natural) {
                                 const auto count = std::min(clip->end-clip->start,natural-first);
+                                if (checkTerminalBacking && count > 0 && count == clip->end-clip->start &&
+                                    clip->reader->parsedRevision) {
+                                    const auto span = audio::reverseTerminalSpan(spec,clip->sourceRate,clip->channels,
+                                        static_cast<std::uint64_t>(first),static_cast<std::uint64_t>(count));
+                                    if (span) {
+                                        try {
+                                            const audio::ReverseTerminalRequest request{clip->path,*clip->reader->parsedRevision,*span};
+                                            if (terminalState->request != request) {
+                                                if (candidateOnly) return;
+                                                terminalState->clear();
+                                                terminalState->request = request;
+                                            }
+                                            hasTerminalRequest = true;
+                                            if (candidateOnly) {
+                                                if (const auto* result = terminalState->task->result()) {
+                                                    std::optional<audio::ReverseTerminalRequest> proof{request};
+                                                    if (!clip->installReverseTerminal(*span,*result)) {
+                                                        hasTerminalRequest = false;
+                                                    } else {
+                                                        impl_->terminalBacking.swap(proof);
+                                                    }
+                                                }
+                                            } else if (!terminalState->task) {
+                                                terminalState->task = audio::WarpRenderCache::requestReverseTerminal(
+                                                    terminalState->owner,request);
+                                            }
+                                        } catch (const std::exception&) {
+                                            if (!candidateOnly) terminalState->clear();
+                                            hasTerminalRequest = false;
+                                        }
+                                    }
+                                }
                                 const auto firstPage = first/clip->pageFrames;
                                 const auto lastPage = (first+count-1)/clip->pageFrames;
-                                if (count > 0 && lastPage-firstPage <= 1 &&
+                                if (!clip->preparedReverseTerminal && count > 0 && lastPage-firstPage <= 1 &&
                                     audio::canRenderReversedAffineR3Prefix(spec,clip->sourceRate,clip->channels,
                                         static_cast<std::uint64_t>(first),static_cast<std::uint64_t>(count))) {
                                     const auto successor = lastPage == firstPage ? -1 : lastPage;
@@ -1659,7 +1795,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             }
                         }
                     }
-                    if (!nativeIdentity && !clip->reversedUnityR3 && !clip->reversedAffineR3) {
+                    if (candidateOnly && !clip->preparedReverseTerminal) return;
+                    if (!nativeIdentity && !clip->reversedUnityR3 && !clip->reversedAffineR3 && !clip->preparedReverseTerminal) {
                         clip->sourceStart=0;clip->sourceLength=spec.anchors.back().outputFrame;clip->sourceRate=clip->rate;
                         clip->preparedRate=clip->rate;
                         clip->length=static_cast<std::int64_t>(clip->sourceLength);
@@ -1933,7 +2070,10 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         t->owner=impl_;
         for(auto* clip:t->clips) clip->playbackDelay=t->playbackDelay;
     }
-    if(impl_->clips.empty() || impl_->synchronousReads) return;
+    if (!candidateOnly && terminalState && (!hasTerminalRequest || impl_->fatalProblemCount != 0)) terminalState->clear();
+    if(impl_->synchronousReads || std::ranges::all_of(impl_->clips,[](const auto& clip) {
+        return clip->preparedReverseTerminal;
+    })) return;
     // A single worker handles native-rate playback and small conversion jobs.
     // Spread heavier conversion work without increasing the number of workers
     // with every added clip. Each clip still has exactly one page writer.
@@ -1949,6 +2089,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     std::vector<std::vector<Clip*>> shards(workerCount);
     std::size_t native=0, resampled=0;
     for(const auto& clip:impl_->clips) {
+        if (clip->preparedReverseTerminal) continue;
         auto& next=needsConversion(clip)?resampled:native;
         shards[next++%workerCount].push_back(clip.get());
     }
@@ -2717,6 +2858,14 @@ void ClipPlayback::attachLaunchAudio(std::int64_t id, std::shared_ptr<const Laun
     track->attachLaunch(std::move(runtime), before);
     impl_->tracks.push_back(std::move(track));
 }
+
+bool ClipPlayback::retainTerminalLaunchAttachments(const ClipPlayback& ordinary) {
+    for (const auto& track : ordinary.impl_->tracks) {
+        if (track->playbackDelay != 0 || track->recordingTracks) return false;
+        if (track->launchAudio) attachLaunchAudio(track->track,track->launchAudio,true);
+    }
+    return true;
+}
 void ClipPlayback::muteWhileRecording(std::int64_t id, const std::span<const std::int64_t>& recordingTracks) noexcept {
     for (auto& track : impl_->tracks) {
         if (track->track == id) {
@@ -2767,13 +2916,22 @@ bool ClipPlayback::currentRetryBacking() const {
         return !clip->errors.load(std::memory_order_relaxed) && clip->reader->currentRetryBacking();
     });
 }
+bool ClipPlayback::currentReverseTerminalBacking() const noexcept {
+    if (audio::onAudioThread || !impl_->terminalBacking || !fatalProblems().empty()) return false;
+    const auto& proof=*impl_->terminalBacking;
+    std::error_code error;
+    return media::readFileRevision(proof.source,error)==proof.revision;
+}
+bool ClipPlayback::reverseTerminalReady(const ReverseTerminalPrepare& terminal) noexcept {
+    return !audio::onAudioThread && terminal.state && terminal.state->task && terminal.state->task->result();
+}
 bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
     if (audio::onAudioThread) return false;
     const auto found = std::ranges::find_if(impl_->clips, [&](const auto& clip) { return clip->clipId == clipId; });
     if (found == impl_->clips.end()) return false;
     const auto& clip = **found;
     return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive &&
-        !clip.reversedUnityR3 && !clip.reversedAffineR3 && clip.sourceRate==clip.rate &&
+        !clip.reversedUnityR3 && !clip.reversedAffineR3 && !clip.preparedReverseTerminal && clip.sourceRate==clip.rate &&
         clip.reader && !clip.reader->file.pinned;
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
