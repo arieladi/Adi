@@ -3140,6 +3140,7 @@ namespace {
 bool prepareDroppedAudio(Store &store, const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
                          std::string &why, const std::filesystem::path &defaultsIndex, std::stop_token stop = {}) {
     out.verifyPending = {};
+    out.capturedProject.reset();
     // Reserve past earlier files in the same drop. A file already in the pool keeps its id.
     RowIds rows(store.db());
     if (out.firstFreeId > 1)
@@ -3176,33 +3177,11 @@ bool prepareDroppedAudio(Store &store, const std::string &utf8Path, std::int64_t
     why.clear();
     return true;
 }
-} // namespace
-
-bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
-                                    const std::filesystem::path &defaultsIndex) {
-    return prepareDroppedAudio(*store_, utf8Path, nowUtc, out, error_, defaultsIndex);
-}
-
-bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
-                                    std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
-                                    const std::filesystem::path &defaultsIndex) {
-    return captureImport(project, utf8Path, nowUtc, out, why, stop, defaultsIndex, {});
-}
-
-bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
-                                    std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
-                                    const std::filesystem::path &defaultsIndex,
-                                    const std::shared_ptr<const engine::PendingArrangementClip> &pending) {
-    out.verifyPending = {};
-    // The worker owns its connection (SPEC 3.8). Media capture requires a writable store.
-    StoreError error{};
-    auto store = Store::open(project, error, false);
-    if (!store) {
-        why = "The project could not be read for the import: " + std::string(toString(error));
-        return false;
-    }
+bool captureDroppedAudio(Store& store, const std::string& utf8Path, std::int64_t nowUtc, AudioImport& out,
+                         std::string& why, std::stop_token stop, const std::filesystem::path& defaultsIndex,
+                         const std::shared_ptr<const engine::PendingArrangementClip>& pending) {
     if (!pending)
-        return prepareDroppedAudio(*store, utf8Path, nowUtc, out, why, defaultsIndex, stop);
+        return prepareDroppedAudio(store, utf8Path, nowUtc, out, why, defaultsIndex, stop);
 
     if (stop.stop_requested()) {
         why = "Cancelled.";
@@ -3211,9 +3190,9 @@ bool ProjectDocument::captureImport(const std::filesystem::path &project, const 
 
     static constexpr auto changed = "source changed while its audio was pending verification";
     try {
-        SQLite::Transaction read(store->db(), SQLite::TransactionBehavior::DEFERRED);
+        SQLite::Transaction read(store.db(), SQLite::TransactionBehavior::DEFERRED);
         const auto input = pathFromUtf8(utf8Path);
-        const auto source = input.is_absolute() ? input : media::projectFolder(*store) / input;
+        const auto source = input.is_absolute() ? input : media::projectFolder(store) / input;
         const auto sameSource = [source, pending] {
             std::error_code pathError;
             const auto physical = std::filesystem::canonical(source, pathError);
@@ -3229,9 +3208,9 @@ bool ProjectDocument::captureImport(const std::filesystem::path &project, const 
             why = stop.stop_requested() ? "Cancelled." : changed;
             return false;
         }
-        if (!prepareDroppedAudio(*store, utf8Path, nowUtc, out, why, defaultsIndex, stop)) return false;
+        if (!prepareDroppedAudio(store, utf8Path, nowUtc, out, why, defaultsIndex, stop)) return false;
         const auto row = out.media.opType == "media.import" ? out.media.payload.at("row") :
-                         media::mediaRow(store->db(), out.mediaId);
+                         media::mediaRow(store.db(), out.mediaId);
         if (row.at("hash_blake3") != verified.hash.hex || !sameSource()) {
             why = changed;
             return false;
@@ -3251,6 +3230,51 @@ bool ProjectDocument::captureImport(const std::filesystem::path &project, const 
         why = failure.what();
         return false;
     }
+}
+} // namespace
+
+bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
+                                    const std::filesystem::path &defaultsIndex) {
+    return prepareDroppedAudio(*store_, utf8Path, nowUtc, out, error_, defaultsIndex);
+}
+
+bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
+                                    std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
+                                    const std::filesystem::path &defaultsIndex) {
+    return captureImport(project, utf8Path, nowUtc, out, why, stop, defaultsIndex, {});
+}
+
+bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
+                                    std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
+                                    const std::filesystem::path &defaultsIndex,
+                                    const std::shared_ptr<const engine::PendingArrangementClip> &pending) {
+    return captureImport(PlainImportJob{project}, utf8Path, nowUtc, out, why, stop, defaultsIndex, pending);
+}
+
+ProjectDocument::PlainImportJob ProjectDocument::plainImportJob() const {
+    return {store_->path(), captureBoundMediaSource(*store_, "The song could not be bound for the import.")};
+}
+
+bool ProjectDocument::captureImport(const PlainImportJob& job, const std::string &utf8Path, std::int64_t nowUtc,
+                                    AudioImport &out, std::string &why, std::stop_token stop,
+                                    const std::filesystem::path &defaultsIndex,
+                                    const std::shared_ptr<const engine::PendingArrangementClip>& pending) {
+    out.verifyPending = {};
+    out.capturedProject.reset();
+    // The worker owns its connection (SPEC 3.8). Media capture requires a writable store.
+    BoundMediaRead readSource(job.project, job.boundSource, false);
+    if (!readSource.store) {
+        why = "The project could not be read for the import: " +
+            (readSource.admissionError ? readSource.admissionError.message() : std::string(toString(readSource.openError)));
+        return false;
+    }
+    if (!captureDroppedAudio(*readSource.store, utf8Path, nowUtc, out, why, stop, defaultsIndex, pending))
+        return false;
+    if (job.boundSource) {
+        out.capturedProject.emplace(AudioImport::CapturedProject{std::move(readSource.admission),
+            [source = job.boundSource](const Store& owner) { return matchesBoundMediaSource(owner, source); }});
+    }
+    return true;
 }
 
 bool ProjectDocument::saveSampleDefaults(std::int64_t clip, const std::filesystem::path &defaultsIndex) {

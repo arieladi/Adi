@@ -162,6 +162,110 @@ void pathReplacement(bool configured) {
     }
 }
 
+struct PlainCapture {
+    bool ok = false;
+    ui::AudioImport imported;
+    std::string error;
+};
+
+PlainCapture capturePlain(const ProjectDocument::PlainImportJob& job, const fs::path& source,
+                          const std::shared_ptr<const engine::PendingArrangementClip>& pending = {}) {
+    PlainCapture result;
+    std::jthread worker([&] {
+        result.ok = ProjectDocument::captureImport(job, media::pathUtf8(source), 1,
+                                                  result.imported, result.error, {}, {}, pending);
+    });
+    worker.join();
+    return result;
+}
+
+ui::AudioDropEdit planPlain(ProjectDocument& document, ui::AudioImport captured) {
+    const auto track = document.store().db().execAndGet(
+        "SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64();
+    return ui::dropAudio(*document.view().current(), track, 0, {{"Input", std::move(captured)}},
+                         false, nullptr, &document.store());
+}
+
+void plainAdmission(bool configured) {
+    test::TempDirectory temp{"plain_drop_admission", configured ? "configured" : "legacy"};
+    const auto song = temp.path() / "Song.adi";
+    const auto source = temp.path() / "Input.wav";
+    writeSource(source);
+    auto document = open(song, configured);
+    const auto job = document->plainImportJob();
+    const auto head = OpJournal(document->store()).headSeq();
+    auto held = exclude(document->store());
+    const auto blocked = capturePlain(job, source);
+    if (configured)
+        check(!blocked.ok && blocked.imported.mediaId == 0 && !blocked.error.empty(),
+              "ordinary configured capture refuses before reading under exclusive retirement");
+    else
+        check(blocked.ok, "unconfigured ordinary capture keeps its admission-free route");
+    held.reset();
+
+    const auto preview = ProjectDocument::capturePendingMaterial(capture(*document, source));
+    require(bool(preview), "prepare an exact pending audition for ordinary capture");
+    auto prepared = capturePlain(job, source, preview);
+    require(prepared.ok && bool(prepared.imported.verifyPending), prepared.error);
+    auto edit = planPlain(*document, std::move(prepared.imported));
+    require(edit.refusal.empty(), edit.refusal);
+
+    const auto& file = *document->store().boundFileLease();
+    std::error_code admissionError;
+    auto retirement = media::ProjectJobAdmission::acquire(file.path(), file.identity(), domain,
+        media::ProjectJobAdmissionMode::exclusive, admissionError);
+    check(bool(retirement) != configured, "only configured captured edits keep shared admission until owner apply");
+    retirement.reset();
+    require(OpJournal(document->store()).headSeq() == head, "capture and placement planning leave history unchanged");
+    const auto applied = OpJournal(document->store()).commit(edit.ops, edit.commitOptions);
+    check(applied.ok && document->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 1,
+          "the ordinary owner applies the bound import and its pending revision check");
+    edit = {};
+    check(bool(exclude(document->store())), "finishing the ordinary owner edit releases native admission");
+}
+
+void plainPathReplacement(bool configured) {
+    test::TempDirectory temp{"plain_drop_replacement", configured ? "configured" : "legacy"};
+    const auto origin = temp.path() / "Song.adi";
+    const auto snapshot = temp.path() / "Copy.adi";
+    const auto parked = temp.path() / "Parked.adi";
+    const auto source = temp.path() / "Input.wav";
+    writeSource(source);
+    auto original = open(origin, configured);
+    const auto job = original->plainImportJob();
+    const auto identity = original->store().boundFileLease()->identity();
+    const auto head = OpJournal(original->store()).headSeq();
+    auto prepared = capturePlain(job, source);
+    require(prepared.ok, prepared.error);
+    require(original->saveCopy(snapshot, true), original->error());
+    original.reset();
+#if defined(_WIN32)
+    // The native HANDLE can prevent replacing its own pathname while the read is admitted.
+    {
+        auto replacement = open(snapshot, configured, false);
+        require(replacement->store().boundFileLease()->identity() != identity &&
+                OpJournal(replacement->store()).headSeq() == head, "the copy has a new identity and the same head");
+        const auto edit = planPlain(*replacement, std::move(prepared.imported));
+        check(edit.refusal.empty() != configured, "only legacy capture can apply to an equal-head replacement");
+    }
+#endif
+    fs::rename(origin, parked);
+    fs::rename(snapshot, origin);
+    auto replacement = open(origin, configured, false);
+    require(replacement->store().boundFileLease()->identity() != identity &&
+            OpJournal(replacement->store()).headSeq() == head, "same-path replacement keeps the original Undo head");
+    const auto reopened = capturePlain(job, source);
+    check(reopened.ok != configured, "only unconfigured capture can read a same-path, same-head replacement");
+#if !defined(_WIN32)
+    const auto edit = planPlain(*replacement, std::move(prepared.imported));
+    check(configured ? !edit.refusal.empty() && edit.ops.empty() : edit.refusal.empty() && !edit.ops.empty(),
+          "only legacy capture can apply to a same-path, same-head replacement");
+#endif
+    check(OpJournal(replacement->store()).headSeq() == head &&
+          replacement->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0,
+          "refusing a stale capture writes no rows or history");
+}
+
 #if defined(ADI_WITH_PD)
 std::int64_t insertColorCab(ProjectDocument& document) {
     const auto track = document.store().db().execAndGet(
@@ -250,6 +354,10 @@ int main() {
         configuredCapture();
         pathReplacement(true);
         pathReplacement(false);
+        plainAdmission(true);
+        plainAdmission(false);
+        plainPathReplacement(true);
+        plainPathReplacement(false);
 #if defined(ADI_WITH_PD)
         sampleAdmission(true);
         sampleAdmission(false);

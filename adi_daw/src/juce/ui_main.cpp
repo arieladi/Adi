@@ -2785,7 +2785,15 @@ class AdiApplication final : public juce::JUCEApplication,
             importStop_ = std::stop_source{};
             const auto installed = installGeneration_;
             const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
-            const auto project = document_->projectPath();
+            auto captureJob = ProjectDocument::PlainImportJob{document_->projectPath()};
+            std::string captureFailure;
+            if (paths.size() == 1) {
+                try {
+                    captureJob = document_->plainImportJob();
+                } catch (const std::exception& error) {
+                    captureFailure = error.what();
+                }
+            }
             const auto defaultsIndex = appdata::libraryIndexFile();
             const auto now = juce::Time::currentTimeMillis() * 1000;
             std::optional<ProjectDocument::MaterialBatchJob> preview;
@@ -2798,9 +2806,11 @@ class AdiApplication final : public juce::JUCEApplication,
                 }
             }
             import_ = std::thread([this, paths = std::move(paths), finished = std::move(done), installed, asker,
-                                   project, defaultsIndex, now, preview = std::move(preview),
+                                   captureJob = std::move(captureJob), captureFailure = std::move(captureFailure),
+                                   defaultsIndex, now, preview = std::move(preview),
                                    running = importing_, stop = importStop_.get_token()] {
-                const auto pending = preview ? ProjectDocument::capturePendingMaterial(*preview, stop) : nullptr;
+                const auto pending = captureFailure.empty() && preview ?
+                    ProjectDocument::capturePendingMaterial(*preview, stop) : nullptr;
                 if (pending) {
                     juce::MessageManager::callAsync([this, job = *preview, pending, installed, asker, stop] {
                         if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this ||
@@ -2810,7 +2820,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     });
                 }
                 std::vector<AdiRootComponent::CapturedFile> captured;
-                std::string why;
+                std::string why = captureFailure;
                 std::int64_t nextId = 0;
                 for (std::size_t i = 0; i < paths.size() && why.empty(); ++i) {
                     const auto name = pathFromUtf8(paths[i]).filename().u8string();
@@ -2827,7 +2837,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     AudioImport one;
                     one.firstFreeId = nextId;
                     std::string bad;
-                    if (!ProjectDocument::captureImport(project, paths[i], now, one, bad, stop, defaultsIndex, pending)) {
+                    if (!ProjectDocument::captureImport(captureJob, paths[i], now, one, bad, stop, defaultsIndex, pending)) {
                         if (stop.stop_requested()) {
                             why = "Cancelled.";
                             break;

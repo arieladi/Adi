@@ -464,6 +464,15 @@ class ProjectDocument final : public engine::BlockProcessor {
                               AudioImport &out, std::string &why, std::stop_token stop,
                               const std::filesystem::path &defaultsIndex,
                               const std::shared_ptr<const engine::PendingArrangementClip> &pending);
+    struct PlainImportJob {
+        std::filesystem::path project;
+        std::optional<BoundMediaSource> boundSource{};
+    };
+    [[nodiscard]] PlainImportJob plainImportJob() const;
+    static bool captureImport(const PlainImportJob&, const std::string &utf8Path, std::int64_t nowUtc,
+                              AudioImport &out, std::string &why, std::stop_token stop = {},
+                              const std::filesystem::path &defaultsIndex = {},
+                              const std::shared_ptr<const engine::PendingArrangementClip> &pending = {});
     [[nodiscard]] std::filesystem::path projectPath() const { return store_->path(); }
     // An explicit Library write, available even for a read-only project.
     bool saveSampleDefaults(std::int64_t clip, const std::filesystem::path &defaultsIndex);

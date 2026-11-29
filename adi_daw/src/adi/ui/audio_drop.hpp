@@ -7,10 +7,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+namespace adi::media { class ProjectJobAdmission; }
 namespace adi::ui {
 // Live's file drop on the arrangement (manual 6.1; the drop area's "Drop Files and Devices Here"):
 // an audio file dropped on an audio track makes a clip there, starting where it was dropped; one
@@ -31,6 +34,11 @@ struct AudioImport {
     std::shared_ptr<const library::SampleSettings> savedDefaults = {};
     // An exact pending audition contributes a transient check to its native drop transaction.
     decltype(CommitOptions::beforeCommit) verifyPending{};
+    struct CapturedProject {
+        std::shared_ptr<media::ProjectJobAdmission> admission;
+        std::function<bool(const Store&)> matches;
+    };
+    std::optional<CapturedProject> capturedProject{};
 };
 // One file of a drop: its clip's name and what its capture found.
 struct DroppedAudio {
@@ -41,6 +49,8 @@ struct AudioDropEdit : TrackEdit {
     std::int64_t endOnTarget = 0; // additional files may be sent to other tracks
     std::int64_t lastClip = 0; // reserve every newcomer before allocating leftovers
     CommitOptions commitOptions{};
+    // Keep configured reads admitted through the synchronous owner submission.
+    std::vector<std::shared_ptr<media::ProjectJobAdmission>> projectAdmissions{};
 };
 namespace audio_drop_detail {
 // The first id past every live row of a kind and every id a remark still holds for it: `RowIds`' rule
@@ -111,11 +121,19 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
         edit.refusal = "Drop an audio file.";
         return edit;
     }
-    for (const auto &f : files)
+    for (auto &f : files) {
         if (f.import.sampleRate <= 0 || f.import.frames <= 0) {
             edit.refusal = "That file holds no audio ADI can play.";
             return edit;
         }
+        if (auto& captured = f.import.capturedProject; captured) {
+            if (!store || !captured->admission || !captured->matches || !captured->matches(*store)) {
+                edit.refusal = "The project changed while the files were read: drop them again.";
+                return edit;
+            }
+            edit.projectAdmissions.push_back(std::move(captured->admission));
+        }
+    }
     if (!snapshot.tempo) {
         edit.refusal = "The project has no tempo yet.";
         return edit;
