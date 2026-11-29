@@ -76,6 +76,17 @@ public:
         return renderFrame(arrangement_, frame, input, output);
     }
 
+    /// Nominal source phase after reflecting and folding the same clock
+    /// as the render. A clip-level envelope follows this phase, independent
+    /// of any overlapping grains or transient slices.
+    [[nodiscard]] double sourceFrameAt(std::int64_t frame) const noexcept {
+        const auto* player = get();
+        if (!player) return 0;
+        const auto view = clockView(arrangement_, lapAt(arrangement_, frame));
+        const auto clock = view.clock();
+        return player->sourceAtTick(clock.tickAtFrame(clock.context, static_cast<double>(view.processorFrame(frame))));
+    }
+
     bool renderFrame(Placement placement, std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
         const auto* player = get();

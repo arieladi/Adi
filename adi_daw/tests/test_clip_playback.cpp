@@ -5,6 +5,7 @@
 #include "adi/engine/clip_fade.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/history.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/audio/decode.hpp"
@@ -14,6 +15,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/auto_fades.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
@@ -28,6 +30,7 @@
 #include <fstream>
 #include <iterator>
 #include <numbers>
+#include <string_view>
 #include <thread>
 #include <cstdlib>
 #include <filesystem>
@@ -893,6 +896,150 @@ std::vector<double> renderSplitPcm(Fixture& f,Precision width,std::int32_t frame
     }
     return result;
 }
+
+void installVolumeEnvelopeTable(Store& store) {
+    store.db().exec("CREATE TABLE IF NOT EXISTS clip_volume_envelopes ("
+                    "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE, data BLOB NOT NULL) STRICT");
+}
+
+void volumeEnvelopePlayback() {
+    constexpr auto placementFrames = 800;
+    for (const auto width : {Precision::Float32, Precision::Float64}) {
+        Fixture fixture(48000, 2, 4000, -1);
+        installVolumeEnvelopeTable(*fixture.store);
+        fixture.add(1, 0, placementFrames, 17, 300);
+        fixture.store->db().exec(
+            "UPDATE clips SET gain_db=-6,fade_in_ticks=24024,fade_out_ticks=24024,loop_enabled=1,"
+            "loop_start_ticks=24024,loop_len_ticks=48048,content_offset_ticks=12012");
+        SessionSpec format{2, 48000, 1024};
+        format.precision = width;
+        fixture.session.graph().setFadeFrames(0);
+        if (!fixture.session.load(*fixture.store, {}, format))
+            throw std::runtime_error(fixture.session.error());
+
+        const auto plain = renderSplitPcm(fixture, width, placementFrames);
+        const std::array<clip_volume::Point, 4> points{{
+            {0, -12, 0, {}}, {100, 0, 0, {}}, {200, 12, 0, {}}, {299, -6, 0, {}}}};
+        const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+        if (!committed.ok || !fixture.session.refresh(*fixture.store))
+            throw std::runtime_error(committed.ok ? fixture.session.error() : committed.error);
+        const auto shaped = renderSplitPcm(fixture, width, placementFrames);
+        if (plain.empty() || shaped.empty()) throw std::runtime_error("prime clip volume envelope");
+        const auto tolerance = width == Precision::Float64 ? 1e-12 : 1e-6;
+        const auto same = [tolerance](double firstValue, double secondValue) {
+            return std::abs(firstValue - secondValue) < tolerance;
+        };
+        const auto plainGain = std::pow(10.0, -6.0 / 20);
+        const auto boost = std::pow(10.0, 12.0 / 20);
+        check(same(shaped[50], 0.25 * plainGain) && same(shaped[150], 0.5 * plainGain * boost) &&
+                  same(shaped[250], 0.5 * plainGain) && same(shaped[350], shaped[150]),
+              "source-window knots repeat inside the clip loop and keep plain gain and fades independent");
+        check(same(shaped[750], 0.5 * plainGain * boost * 0.49) && shaped[0] == 0 && shaped[799] == 0,
+              "the +12 dB peak multiplies the authored fade-out with exact silent endpoints");
+        check(History(*fixture.store).undo().ok && fixture.session.refresh(*fixture.store) &&
+                  renderSplitPcm(fixture, width, placementFrames) == plain,
+              "one Undo removes the volume envelope and restores bit-exact dry rendering");
+        check(History(*fixture.store).redo().ok && fixture.session.refresh(*fixture.store) &&
+                  renderSplitPcm(fixture, width, placementFrames) == shaped,
+              "one Redo restores the exact rendered volume envelope");
+
+        fixture.store->db().exec("UPDATE audio_clips SET reverse=1");
+        if (!fixture.session.refresh(*fixture.store)) throw std::runtime_error(fixture.session.error());
+        const auto reversed = renderSplitPcm(fixture, width, placementFrames);
+        check(!reversed.empty() && same(reversed[49], 0.5 * plainGain * boost * 0.49) &&
+                  same(reversed[149], 0.5 * plainGain),
+              "a reversed window keeps every volume knot attached to its original source frame");
+    }
+}
+
+void warpedVolumeEnvelopePlayback() {
+    constexpr auto lapFrames = 14400;
+    for (const auto* mode : {"re-pitch", "complex"}) {
+        Fixture fixture(48000, 2, 16000, -1);
+        installVolumeEnvelopeTable(*fixture.store);
+        fixture.add(1, 0, 2 * lapFrames, 19, 12000);
+        auto& db = fixture.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0);"
+                "UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=6918912,pos_ns=NULL,length_ns=NULL,"
+                "loop_enabled=1,loop_len_ticks=3459456");
+        const std::array<WarpMarker, 3> markers{{{0, 0}, {6000, 1153152}, {12000, 3459456}}};
+        const auto markerMap = audio::writeWarpMap(markers, 12000);
+        if (!markerMap) throw std::runtime_error("prepare clip volume Warp map");
+        SQLite::Statement setMap(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=1");
+        setMap.bind(1, mode);
+        setMap.bind(2, markerMap.bytes.data(), static_cast<int>(markerMap.bytes.size()));
+        setMap.exec();
+        fixture.load(1024);
+        const auto plain = renderSplitPcm(fixture, Precision::Float32, 2 * lapFrames);
+        const std::array<clip_volume::Point, 2> points{{{3000, -6, 0, {}}, {9000, 12, 0, {}}}};
+        const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+        if (!committed.ok || !fixture.session.refresh(*fixture.store))
+            throw std::runtime_error(committed.ok ? fixture.session.error() : committed.error);
+        const auto shaped = renderSplitPcm(fixture, Precision::Float32, 2 * lapFrames);
+        const auto followsSource = [&](std::size_t frame, double decibels) {
+            const auto factor = std::pow(10.0, decibels / 20);
+            return !plain.empty() && !shaped.empty() && std::abs(plain[frame]) > 0.1 &&
+                std::abs(shaped[frame] - plain[frame] * factor) < 2e-6;
+        };
+        check(followsSource(2400, -6) && followsSource(9600, 12) &&
+                  followsSource(lapFrames + 2400, -6) && followsSource(lapFrames + 9600, 12),
+              std::string_view(mode) == "re-pitch"
+                  ? "native Warp projects source volume knots through nonuniform markers and repeated loop laps"
+                  : "R3 Warp multiplies output PCM at source volume knots after compensation and loop wrapping");
+    }
+}
+
+class VolumeSquareDevice final : public device::DeviceInstance {
+public:
+    const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    void process(const NodeIo& io) noexcept override {
+        for (std::int32_t channel = 0; channel < io.channels; ++channel) {
+            for (std::int32_t frame = io.blockOffset; frame < io.blockOffset + io.frames; ++frame) {
+                const auto input = io.in[channel][frame];
+                io.out[channel][frame] = input * input;
+            }
+        }
+    }
+
+private:
+    device::DeviceIdentity identity_{"vst3", "volume-square", "Square", "", "1"};
+};
+
+void offlineVolumeEnvelopePlayback() {
+    Fixture fixture(48000, 2, 1024, -1);
+    installVolumeEnvelopeTable(*fixture.store);
+    fixture.add(1, 0, 256, 0, 1024);
+    const auto mediaHash = media::blake3File(fixture.dir.path() / "audio.wav");
+    if (!mediaHash) throw std::runtime_error("hash clip volume render source");
+    auto& db = fixture.store->db();
+    SQLite::Statement sourceHash(db, "UPDATE media_files SET hash_blake3=? WHERE id=1");
+    sourceHash.bind(1, mediaHash.hex);
+    sourceHash.exec();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name,version,subtype) "
+            "VALUES(1,'vst3','volume-square','Square','1','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Square')");
+    const std::array<clip_volume::Point, 1> points{{{0, -6, 0, {}}}};
+    const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+    if (!committed.ok) throw std::runtime_error(committed.error);
+
+    render::FreezeCaptureSpec format;
+    format.tracks = {1};
+    format.endSample = 256;
+    format.session = {2, 48000, 64};
+    const auto capture = render::captureFreezeAudio(*fixture.store, format,
+        [](const DeviceRequest&, std::string&) { return std::make_unique<VolumeSquareDevice>(); });
+    if (!capture.ready()) throw std::runtime_error(capture.error());
+    const auto& streams = capture.streams().front();
+    audio::WavReader pre(streams.preFx), post(streams.postFx);
+    std::array<float, 512> dry{}, wet{};
+    const auto expected = 0.5 * std::pow(10.0, -6.0 / 20);
+    check(pre.read(dry.data(), 256) == 256 && post.read(wet.data(), 256) == 256 &&
+              std::abs(dry[200] - expected) < 1e-6 && std::abs(wet[200] - expected * expected) < 1e-6,
+          "offline freeze PCM applies clip volume before the track's nonlinear device");
+}
+
 bool twoSplitAudioRoundTrip(Fixture& f,Precision width,std::int32_t frames,
                            std::int32_t clipBegin,std::int32_t clipEnd,
                            std::int32_t firstCut,std::int32_t lastCut,
@@ -2155,6 +2302,9 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
         if(only=="all" || only=="take-lanes")takeLanePlayback();
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
+        if(only=="all" || only=="volume-envelope"){
+            volumeEnvelopePlayback();warpedVolumeEnvelopePlayback();offlineVolumeEnvelopePlayback();
+        }
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="auto-fades")automaticFades();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}

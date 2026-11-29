@@ -14,6 +14,7 @@
 #include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/engine/warp_r3_pages.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -64,6 +65,7 @@ struct ClipProject {
     std::optional<launch::LaunchData> session;
     std::optional<std::map<std::int64_t,std::optional<media::FileRevision>>> launchFiles;
     clip_edit::ProjectPitchEditsRead pitchEdits;
+    std::map<std::int64_t, clip_volume::Envelope> volumeEnvelopes;
 };
 
 namespace {
@@ -135,6 +137,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
         if (p->session) p->launchFiles = readLaunchFiles(*p);
     }
     p->pitchEdits=clip_edit::readProjectPitchEdits(store);
+    p->volumeEnvelopes = clip_volume::readProject(store);
     return p;
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
@@ -367,6 +370,9 @@ struct Clip {
     int mode = 0;
     float gain = 1;
     double gainWide = 1;   ///< the same gain unrounded, for a graph at 64
+    clip_volume::Envelope volumeEnvelope;
+    std::vector<audio::WarpAnchor> volumeWarpAnchors;
+    double constantVolumeGain = 1;
     fs::path path;
     std::unique_ptr<WarpClipPlayer> streamingWarp;
     std::unique_ptr<WarpR3Pages> r3Warp;
@@ -415,6 +421,35 @@ struct Clip {
         if (loopLength > 0 && n >= loopBegin) n = loopBegin+(n-loopBegin)%loopLength;
         return n < length ? n : -1;
     }
+    double volumeSourceFrame(std::int64_t time) const noexcept {
+        if (r3Warp) return r3Warp->sourceFrameAt(time);
+        if (streamingWarp) {
+            const auto frame = streamingWarp->sourceFrameAt(time);
+            return reverse ? static_cast<double>(sourceLength - 1) - frame : frame;
+        }
+        const auto phase = sourceAt(time);
+        if (volumeWarpAnchors.empty()) {
+            const auto frame = static_cast<double>(phase) * sourceRate / rate;
+            return reverse ? static_cast<double>(sourceLength - 1) - frame : frame;
+        }
+
+        // Prepared Warp pages read an output-rate render. Invert its own
+        // sample anchors to keep the envelope attached to the physical source.
+        const auto* first = volumeWarpAnchors.data();
+        const auto* endAnchors = first + volumeWarpAnchors.size();
+        const auto frame = reverse
+            ? static_cast<double>(endAnchors[-1].outputFrame - 1) - static_cast<double>(phase)
+            : static_cast<double>(phase);
+        const auto* next = std::upper_bound(first + 1, endAnchors, frame,
+            [](double position, const audio::WarpAnchor& anchor) {
+                return position < static_cast<double>(anchor.outputFrame);
+            });
+        const auto* right = std::min(next, endAnchors - 1);
+        const auto& left = right[-1];
+        const auto progress = (frame - static_cast<double>(left.outputFrame)) /
+            static_cast<double>(right->outputFrame - left.outputFrame);
+        return std::lerp(static_cast<double>(left.sourceFrame), static_cast<double>(right->sourceFrame), progress);
+    }
     template<typename V> V shaped(std::int64_t time,V gainValue)const noexcept {
         const auto local=time-start+offset;
         const auto shape=[](std::int64_t progressed,std::int64_t width,std::int64_t curve,std::optional<double> tension) {
@@ -425,6 +460,10 @@ struct Clip {
         else if(fadeIn>0)gainValue*=clipFadeShape(static_cast<V>(time-start)/static_cast<V>(fadeIn),inCurve,inTension);
         if(fadeClock[2])gainValue*=shape(*fadeClock[3]-1-local,*fadeClock[3]-*fadeClock[2],outCurve,outTension);
         else if(fadeOut>0)gainValue*=clipFadeShape(static_cast<V>(end-1-time)/static_cast<V>(fadeOut),outCurve,outTension);
+        if (!volumeEnvelope.empty())
+            gainValue *= static_cast<V>(clip_volume::gain(volumeEnvelope, volumeSourceFrame(time)));
+        else if (constantVolumeGain != 1)
+            gainValue *= static_cast<V>(constantVolumeGain);
         return gainValue;
     }
     template<class Value>
@@ -1297,6 +1336,14 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             auto clip=std::make_unique<Clip>();
             clip->clipId=row.id; clip->mediaId=source->id; clip->storedBlake3=source->hashBlake3;
             clip->reverse=a->reverse;
+            if (const auto authored = project->volumeEnvelopes.find(row.id);
+                authored != project->volumeEnvelopes.end() && !authored->second.empty()) {
+                const auto& points = authored->second;
+                if (points.size() == 1)
+                    clip->constantVolumeGain = clip_volume::gain(points, points.front().sourceFrame);
+                else
+                    clip->volumeEnvelope = points;
+            }
             clip->path = mediaPath(*source);
             // Reuse the open stream for each source within this generation.
             // Plain compressed clips consume progressive prefixes. For Warp,
@@ -1454,6 +1501,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         for (auto& anchor : spec.anchors)
                             anchor = {last.sourceFrame-anchor.sourceFrame,last.outputFrame-anchor.outputFrame};
                     }
+                    if (!clip->volumeEnvelope.empty()) clip->volumeWarpAnchors = spec.anchors;
                     const bool nativeIdentity = clip->reader && spec.mode == audio::WarpMode::Beats &&
                         clip->sourceRate == clip->rate && spec.transposeSemis == 0 && spec.formantScale == 1 &&
                         std::all_of(spec.anchors.begin(), spec.anchors.end(), [](const auto& anchor) {
