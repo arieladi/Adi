@@ -274,16 +274,24 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
 using PathTransform=std::function<bool(Payload&,const std::string&,const std::string&)>;
 // Visit both sides of every captured media op, even on inactive branches.
 // Callers own the SQL transaction when writing; a read-only pass gathers files.
-void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {}) {
+void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {},
+                bool includeFacts = false,const PathTransform* current = nullptr,bool includeHistory = true) {
     {
-        SQLite::Statement rows(db,"SELECT id,rel_path,abs_path_hint,orig_name,hash_blake3,missing FROM media_files WHERE embedded=0");
+        const auto& present=current?*current:transform;
+        SQLite::Statement rows(db,"SELECT id,rel_path,abs_path_hint,orig_name,hash_blake3,missing,"
+                                  "sample_rate,channels,frames FROM media_files WHERE embedded=0");
         SQLite::Statement update(db,"UPDATE media_files SET rel_path=?,abs_path_hint=?,missing=? WHERE id=?");
         while(rows.executeStep()) {
             checkSaveCancellation(stop);
             Payload paths={{"rel_path",rows.getColumn(1).isNull()?Payload(nullptr):Payload(rows.getColumn(1).getString())},
                 {"abs_path_hint",rows.getColumn(2).isNull()?Payload(nullptr):Payload(rows.getColumn(2).getString())},
                 {"missing",rows.getColumn(5).getInt64()}};
-            if(!transform(paths,rows.getColumn(3).getString(),rows.getColumn(4).getString()) || !write)continue;
+            if (includeFacts) {
+                paths["sample_rate"] = rows.getColumn(6).getInt64();
+                paths["channels"] = rows.getColumn(7).getInt64();
+                paths["frames"] = rows.getColumn(8).getInt64();
+            }
+            if(!present(paths,rows.getColumn(3).getString(),rows.getColumn(4).getString()) || !write)continue;
             update.reset();
             if(paths["rel_path"].is_null())update.bind(1);else update.bind(1,paths["rel_path"].get<std::string>());
             if(paths["abs_path_hint"].is_null())update.bind(2);else update.bind(2,paths["abs_path_hint"].get<std::string>());
@@ -291,6 +299,7 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             update.bind(4,rows.getColumn(0).getInt64());update.exec();
         }
     }
+    if(!includeHistory)return;
     history_detail::visitCheckpointState(db,[&](Payload& state){
         checkSaveCancellation(stop);
         bool changed=false;
@@ -303,6 +312,9 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
                 const auto value=[&](const char* name)->Payload&{return row.at(columns.at(name)).at(1);};
                 if(value("embedded")!=0)continue;
                 Payload paths={{"rel_path",value("rel_path")},{"abs_path_hint",value("abs_path_hint")},{"missing",value("missing")}};
+                if (includeFacts)
+                    for (const auto* field : {"sample_rate", "channels", "frames"})
+                        if (columns.contains(field)) paths[field] = value(field);
                 if(!transform(paths,value("orig_name").get<std::string>(),value("hash_blake3").get<std::string>()))continue;
                 changed=true;
                 if(write)for(const auto* field:{"rel_path","abs_path_hint","missing"}){
@@ -336,6 +348,103 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
         }
     }
 }
+using CollectionBytes = std::optional<std::uintmax_t>;
+
+void addCollectionBytes(media::CollectionEstimate& estimate, CollectionBytes bytes) {
+    if (!bytes) {
+        estimate.allAvailable = false;
+        return;
+    }
+    if (*bytes > (std::numeric_limits<std::uintmax_t>::max)() - estimate.audioBytes)
+        throw std::runtime_error("collected audio byte estimate overflows");
+    estimate.audioBytes += *bytes;
+    ++estimate.files;
+}
+
+media::PackageSizeEstimate measurePackageMedia(SQLite::Database& db, const fs::path& folder,
+                                                bool history, std::stop_token stop) {
+    struct LegacyChunks {
+        std::uintmax_t bytes = 0;
+        std::int64_t nextIndex = 0;
+        bool contiguous = true;
+    };
+    std::map<std::string, LegacyChunks> embedded;
+    {
+        // A blob's length is available from its SQLite record header, even
+        // when its payload spans overflow pages. Include unflagged chunks.
+        SQLite::Statement chunks(db,
+            "SELECT m.hash_blake3,b.chunk_index,length(b.data) FROM media_files m "
+            "LEFT JOIN media_blobs b ON b.media_id=m.id "
+            "WHERE m.embedded<>0 OR b.media_id IS NOT NULL ORDER BY m.id,b.chunk_index");
+        while (chunks.executeStep()) {
+            checkSaveCancellation(stop);
+            const auto hash = chunks.getColumn(0).getString();
+            auto& file = embedded[hash];
+            if (chunks.getColumn(1).isNull()) continue;
+            const auto bytes = static_cast<std::uintmax_t>(chunks.getColumn(2).getInt64());
+            if (bytes > (std::numeric_limits<std::uintmax_t>::max)() - file.bytes)
+                throw std::runtime_error("embedded media byte estimate overflows");
+            file.contiguous &= chunks.getColumn(1).getInt64() == file.nextIndex++;
+            file.bytes += bytes;
+        }
+    }
+    media::PackageSizeEstimate totals;
+    const auto emptyDigest = media::blake3Bytes({}).hex;
+    for (const auto& [hash, file] : embedded) {
+        const auto bytes = file.contiguous && (file.bytes != 0 || hash == emptyDigest)
+            ? CollectionBytes(file.bytes) : std::nullopt;
+        addCollectionBytes(totals.presentOnly, bytes);
+        if (history) addCollectionBytes(totals.withUndo, bytes);
+    }
+
+    using PathKey = std::tuple<std::string,std::string,std::string>;
+    struct Candidates {
+        std::set<PathKey> present;
+        std::set<PathKey> history;
+    };
+    std::map<std::string, Candidates> mediaPaths;
+    const auto gather = [&](const Payload& paths, const std::string& name, const std::string& hash, bool present) {
+        if (embedded.contains(hash)) return false;
+        const auto text = [&](const char* key) {
+            const auto& value = paths.at(key);
+            return value.is_null() ? std::string{} : value.get<std::string>();
+        };
+        auto& sources = mediaPaths[hash];
+        (present ? sources.present : sources.history).emplace(text("rel_path"), text("abs_path_hint"), name);
+        return false;
+    };
+    const PathTransform present = [&](Payload& paths, const std::string& name, const std::string& hash) {
+        return gather(paths, name, hash, true);
+    };
+    visitPaths(db, [&](Payload& paths, const std::string& name, const std::string& hash) {
+        return gather(paths, name, hash, false);
+    }, false, stop, false, &present, history);
+
+    for (const auto& [hash, sources] : mediaPaths) {
+        const auto measure = [&](const std::set<PathKey>& choices, const std::set<PathKey>& tried) -> CollectionBytes {
+            for (const auto& key : choices) {
+                checkSaveCancellation(stop);
+                if (tried.contains(key)) continue;
+                const auto& [relative, hint, name] = key;
+                std::string error;
+                const auto path = media::resolveMedia(folder, media::pathFromUtf8(relative),
+                    media::pathFromUtf8(hint), name, hash, error, stop);
+                checkSaveCancellation(stop);
+                if (path.empty()) continue;
+                std::error_code sizeError;
+                const auto bytes = fs::file_size(path, sizeError);
+                if (!sizeError) return bytes;
+            }
+            return std::nullopt;
+        };
+        const auto bytes = measure(sources.present, {});
+        if (!sources.present.empty()) addCollectionBytes(totals.presentOnly, bytes);
+        if (history)
+            addCollectionBytes(totals.withUndo, bytes ? bytes : measure(sources.history, sources.present));
+    }
+    return totals;
+}
+
 void rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
                    UntitledMedia* untitled, std::stop_token stop) {
     if(oldFolder==newFolder)return;
@@ -685,6 +794,26 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         state->stamp = *before;
         job.data_ = std::move(state);
         return {true, {}, {}};
+    } catch (const std::exception& error) {
+        return {false, error.what(), {}};
+    }
+}
+
+StoreFileResult StoreFileSave::measureCollection(const media::ArchiveControl& control, bool keepUndoHistory) {
+    if (audio::onAudioThread || !data_ || !data_->reader) return {false, "save job has no pinned source", {}};
+    try {
+        checkSaveCancellation(control.stop);
+        const auto sizes = measurePackageMedia(*data_->reader, data_->sourceFolder,
+                                              keepUndoHistory || bool(control.packagePreflight), control.stop);
+        checkSaveCancellation(control.stop);
+        if (control.packagePreflight) control.packagePreflight(sizes);
+        checkSaveCancellation(control.stop);
+        if (control.sizePreflight) control.sizePreflight(keepUndoHistory ? sizes.withUndo : sizes.presentOnly);
+        checkSaveCancellation(control.stop);
+        return {true, {}, {}};
+    } catch (const SaveCancelled&) {
+        data_->cancelled = true;
+        return {false, "collection preflight cancelled", {}};
     } catch (const std::exception& error) {
         return {false, error.what(), {}};
     }
@@ -1461,6 +1590,45 @@ void Store::finishUntitledSave() noexcept {
 }
 
 namespace adi {
+std::vector<media::detail::StagedAudioMember> media::detail::stagedPackageAudio(Store& store, std::stop_token stop) {
+    std::map<std::string, StagedAudioMember> members;
+    try {
+        visitPaths(store.db(), [&](const Payload& paths, const std::string&, const std::string& hash) {
+            const auto& recordedPath = paths.at("rel_path");
+            if (!recordedPath.is_string() || !paths.at("abs_path_hint").is_null())
+                throw std::runtime_error("collected media has no portable path");
+            const auto name = recordedPath.get<std::string>();
+            const auto path = media::pathFromUtf8(name);
+            if (!localPath(path) || media::pathUtf8(path.lexically_normal()) != name)
+                throw std::runtime_error("collected media has an invalid path: " + name);
+            const auto [position, inserted] = members.try_emplace(name, StagedAudioMember{name, hash});
+            auto& member = position->second;
+            if (!inserted && member.hash != hash)
+                throw std::runtime_error("collected path has conflicting hashes: " + name);
+            if (member.sampleRate == 0) {
+                const auto numeric = [&](const char* field) {
+                    const auto fact = paths.find(field);
+                    return fact != paths.end() && fact->is_number_integer() ? fact->get<std::int64_t>() : 0;
+                };
+                const auto rate = numeric("sample_rate"), channels = numeric("channels"), frames = numeric("frames");
+                if (rate > 0 && channels > 0 && frames > 0) {
+                    member.sampleRate = rate;
+                    member.channels = channels;
+                    member.frames = frames;
+                }
+            }
+            return false;
+        }, false, stop, true);
+    } catch (const SaveCancelled&) { return {}; }
+    std::vector<StagedAudioMember> result;
+    result.reserve(members.size());
+    for (auto& [name, member] : members) {
+        (void)name;
+        result.push_back(std::move(member));
+    }
+    return result;
+}
+
 fs::path media::findOwnedMediaInHistory(Store& store, std::string_view hash, std::stop_token stop) {
     if (audio::onAudioThread || stop.stop_requested() || hash.empty()) return {};
     const auto folder = projectFolder(store);
@@ -1626,6 +1794,27 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             }
         }
         if (control.preflight) control.preflight(warning);
+        if (control.sizePreflight) {
+            checkSaveCancellation(control.stop);
+            media::CollectionEstimate estimate;
+            estimate.allAvailable = unresolved.empty();
+            const auto countFile = [&](const fs::path& path) {
+                checkSaveCancellation(control.stop);
+                std::error_code sizeError;
+                const auto bytes = fs::file_size(path, sizeError);
+                if (sizeError) {
+                    estimate.allAvailable = false;
+                    return;
+                }
+                if (bytes > (std::numeric_limits<std::uintmax_t>::max)() - estimate.audioBytes)
+                    throw std::runtime_error("collected audio byte estimate overflows");
+                estimate.audioBytes += bytes;
+                ++estimate.files;
+            };
+            for (const auto& source : sources) countFile(source.path);
+            for (const auto& item : retained) countFile(item.second);
+            control.sizePreflight(estimate);
+        }
         checkSaveCancellation(control.stop);
         if (!unresolved.empty()) throw std::runtime_error(unresolved);
         std::map<std::string,std::string> locations;

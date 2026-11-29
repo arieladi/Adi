@@ -3,6 +3,7 @@
 #include "adi/ops.hpp"
 #include <functional>
 #include <set>
+#include <stop_token>
 namespace adi::history_detail {
 inline constexpr std::string_view kRestoreRedoOp = "history.restoreState";
 
@@ -20,6 +21,8 @@ void finishPendingRedoTip(SQLite::Database&, std::int64_t tip);
 // still keep the branch pointer when no trustworthy state can be captured.
 std::int64_t keepRedoState(Store&, std::int64_t tip, std::string_view name, std::int64_t nowUtc);
 std::optional<std::string> keptRedoStateHash(SQLite::Database&, std::int64_t branch);
+Payload readCheckpointTables(SQLite::Database&, const std::string& hash,
+                             std::span<const std::string_view> tables, std::stop_token);
 std::set<std::string> historyRestoreStateHashes(SQLite::Database&);
 void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
                              const std::string& hash);

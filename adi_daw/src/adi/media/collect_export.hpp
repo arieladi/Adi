@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 namespace adi { class Store; }
 namespace adi::media {
 namespace detail {
@@ -17,6 +19,11 @@ std::filesystem::path portableMediaFilename(const std::filesystem::path& source,
 std::filesystem::path numberedFilename(const std::filesystem::path& filename, unsigned ordinal);
 using MediaNames = std::map<std::string, std::filesystem::path>;
 MediaNames occupiedMediaNames(const std::filesystem::path& directory);
+struct StagedAudioMember {
+    std::string relativePath, hash;
+    std::int64_t sampleRate = 0, channels = 0, frames = 0;
+};
+std::vector<StagedAudioMember> stagedPackageAudio(Store&, std::stop_token);
 }
 struct FileResult {
     bool ok = false;
@@ -34,10 +41,20 @@ FileResult extractMedia(Store&);
 
 // Collection on a private copy still reports locations relative to the original
 // song's folder. The callback runs synchronously before collection copies files.
+struct CollectionEstimate {
+    std::uintmax_t audioBytes = 0;
+    std::size_t files = 0;
+    bool allAvailable = true;
+};
+struct PackageSizeEstimate {
+    CollectionEstimate presentOnly;
+    CollectionEstimate withUndo;
+};
 struct CollectionControl {
     std::filesystem::path originalFolder;
     std::stop_token stop;
     std::function<void(std::string_view)> preflight;
+    std::function<void(CollectionEstimate)> sizePreflight{};
 };
 
 enum class ArchivePhase { Snapshot, CollectMedia, WriteArchive, Publish };
@@ -51,6 +68,10 @@ struct ArchiveControl {
     // The move check's outside locations, including known unavailable files.
     // Runs on the worker and borrows the report for the duration of the call.
     std::function<void(std::string_view)> mediaPreflight{};
+    std::function<void(CollectionEstimate)> sizePreflight{};
+    // Both audio totals are measured on a single pinned committed source,
+    // before the database backup or legacy chunk extraction writes payloads.
+    std::function<void(PackageSizeEstimate)> packagePreflight{};
 };
 // Snapshot includes committed WAL data. Undo is optional. The source is opened read-only;
 // all relocation/extraction affects the copy. Existing ZIPs are never replaced.
@@ -60,4 +81,7 @@ FileResult collectExport(const std::filesystem::path& input,
                          const std::filesystem::path& output,
                          const ArchiveControl& control = {},
                          bool keepUndoHistory = false);
+enum class PackageContents { WithUndo, PresentOnly };
+FileResult packageSong(const std::filesystem::path& input, const std::filesystem::path& output,
+                       const ArchiveControl& control = {}, PackageContents = PackageContents::WithUndo);
 } // namespace adi::media

@@ -123,6 +123,9 @@ struct PublishHooks {
 [[nodiscard]] PublishResult publishFile(const std::filesystem::path& source,
     const std::filesystem::path& target, PublishHooks hooks = {},
     PublishPolicy policy = PublishPolicy::VerifiedCopyFallback) noexcept;
+// Publish only the closed staging revision the caller just verified.
+[[nodiscard]] PublishResult publishVerifiedFile(const std::filesystem::path& source,
+    const std::filesystem::path& target, const FileRevision& expected) noexcept;
 struct ReplaceHooks {
     std::error_code (*syncFile)(const std::filesystem::path&) = nullptr;
     std::error_code (*rename)(const std::filesystem::path&, const std::filesystem::path&) = nullptr;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ops.hpp"
+#include <stop_token>
 namespace adi {
 struct UndoRetentionPolicy {
     std::int64_t maxTransactions = 2000;
@@ -41,6 +42,9 @@ std::string storeCheckpointContent(SQLite::Database &, const Payload &);
 Payload readCheckpointContent(SQLite::Database &, const std::string &);
 Payload checkpointState(Store &);
 Payload checkpointAt(Store &, std::optional<std::int64_t> seq);
+// Replay one adjacent whole retained edit without changing journal metadata.
+// For a private history image only, within the caller's rollback transaction.
+void replayRetainedEdit(Store &, std::int64_t transaction, bool inverse, std::stop_token);
 void installCheckpoint(Store &, const Payload &, bool preserveContentPools = false);
 void copyCheckpointPools(const Store &, Store &);
 } // namespace history_detail

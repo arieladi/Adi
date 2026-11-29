@@ -1113,7 +1113,8 @@ void PublicationReceipt::release() noexcept {
     impl_->file.value = invalidFile;
 }
 
-PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,PublishPolicy policy) noexcept {
+static PublishResult publishFileImpl(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                                     PublishPolicy policy, const FileRevision* expectedSource) noexcept {
     if(audio::onAudioThread)return {};
     bool copying = false;
     try {
@@ -1128,6 +1129,10 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
             identityError.clear();
             const auto status=fs::symlink_status(source,identityError);
             if(identityError || !fs::is_regular_file(status))return false;
+            if (expectedSource) {
+                const auto revision = readFileRevision(source, identityError);
+                return revision && *revision == *expectedSource && revision->identity == *identity;
+            }
             const auto current=identityAt(source,identityError);
             return current && *current==*identity;
         };
@@ -1193,5 +1198,13 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         result.usedFallback = true;
         return result;
     } catch (const std::exception& e) { return {PublishStatus::failed, copying, e.what()}; }
+}
+PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                          PublishPolicy policy) noexcept {
+    return publishFileImpl(source, target, hooks, policy, nullptr);
+}
+PublishResult publishVerifiedFile(const fs::path& source, const fs::path& target,
+                                  const FileRevision& expected) noexcept {
+    return publishFileImpl(source, target, {}, PublishPolicy::AtomicOnly, &expected);
 }
 }

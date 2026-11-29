@@ -10,6 +10,7 @@
 #include "adi/store.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1046,6 +1047,22 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
 
 namespace adi {
 namespace history_detail {
+void replayRetainedEdit(Store &store, std::int64_t transaction, bool inverse, std::stop_token stop) {
+    auto &db = store.db();
+    if (!store.path().empty() || sqlite3_get_autocommit(db.getHandle()) != 0)
+        throw std::runtime_error("retained replay requires a private rollback transaction");
+    auto edits = txnOps(db, transaction);
+    if (edits.empty()) throw std::runtime_error("retained transaction is missing");
+    if (inverse) std::reverse(edits.begin(), edits.end());
+    OpContext context{store, db};
+    for (const auto &edit : edits) {
+        if (stop.stop_requested()) throw std::runtime_error("retained edit replay cancelled");
+        std::string error;
+        if ((inverse && !edit.hasInverse) || !applyOne(context, edit, inverse, error))
+            throw std::runtime_error("could not replay retained transaction");
+    }
+}
+
 Payload checkpointAt(Store &store, std::optional<std::int64_t> seq) {
     auto &db = store.db();
     // A move across stored baselines installs a checkpoint, which turns

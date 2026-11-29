@@ -156,7 +156,8 @@ std::string storeCheckpointContent(SQLite::Database& db,const Payload& state) {
     std::sort(manifest["tables"].begin(),manifest["tables"].end(),[](const auto& a,const auto& b){return a.at("name").template get<std::string>()<b.at("name").template get<std::string>();});
     return intern(db,"history_state_manifests",manifest);
 }
-Payload readCheckpointContent(SQLite::Database& db,const std::string& hash) {
+Payload readCheckpointTables(SQLite::Database& db, const std::string& hash,
+                             std::span<const std::string_view> tableNames, std::stop_token stop) {
     const auto manifest=decodeObject(db,"history_state_manifests",hash);
     if(manifest.at("format")!=1)throw std::runtime_error("unsupported checkpoint manifest format");
     Payload result={{"format",1},{"schema_major",manifest.at("schema_major")},
@@ -164,8 +165,12 @@ Payload readCheckpointContent(SQLite::Database& db,const std::string& hash) {
     if (const auto range = manifest.find("loop_range"); range != manifest.end())
         result["loop_range"] = *range;
     for(const auto& table:manifest.at("tables")){
+        const auto& name = table.at("name").get_ref<const std::string&>();
+        if (!tableNames.empty() && std::find(tableNames.begin(), tableNames.end(), name) == tableNames.end())
+            continue;
         Payload rows=Payload::array();
         for(const auto& rowHash:table.at("row_hashes")){
+            if (stop.stop_requested()) throw std::runtime_error("checkpoint projection cancelled");
             auto row=decodeObject(db,"history_state_rows",rowHash.template get<std::string>());
             if(!row.is_array() || row.size()!=table.at("columns").size())throw std::runtime_error("invalid checkpoint content row shape");
             rows.push_back(std::move(row));
@@ -173,6 +178,9 @@ Payload readCheckpointContent(SQLite::Database& db,const std::string& hash) {
         result["tables"].push_back({{"name",table.at("name")},{"columns",table.at("columns")},{"rows",std::move(rows)}});
     }
     return result;
+}
+Payload readCheckpointContent(SQLite::Database& db,const std::string& hash) {
+    return readCheckpointTables(db, hash, {}, {});
 }
 std::optional<std::string> keptRedoStateHash(SQLite::Database& db, std::int64_t branch) {
     return redoStateHash(db, keptRedoKey(branch));

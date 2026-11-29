@@ -3,6 +3,8 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/zip_writer.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/store.hpp"
 #include "adi/digest.hpp"
 #include "adi/check.hpp"
@@ -12,10 +14,12 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <miniz.h>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <optional>
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -287,6 +291,54 @@ void moveNamesFilesUsedInPlace() {
           collected.warning.find("outside-history.bin") != std::string::npos &&
           f.store->collectAllAndSave().warning.empty(),
           "in-place collection names the outside files once and then uses only song-local copies");
+}
+
+void archiveEstimatesMediaBeforeCopying() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "preflight_size"};
+    song.add("Samples/Recorded/current.bin", "current", 1);
+    const auto outside = library.path() / "outside.bin";
+    const auto historical = library.path() / "past.bin";
+    song.addAt(outside, "outside sample", 2);
+    song.addAt(historical, "history-only sample", 3);
+    OpRequest detach;
+    detach.opType = "media.unlink";
+    detach.payload = {{"id", 3}};
+    check(OpJournal(*song.store).commit(detach).ok,
+          "archive size fixture retains the past file only in Undo");
+    const auto presentBytes = fs::file_size(song.temp.path() / "Samples/Recorded/current.bin") + fs::file_size(outside);
+    for (const bool includeUndo : {false, true}) {
+        std::optional<media::CollectionEstimate> estimate;
+        bool copiedMedia = false;
+        std::stop_source afterPreflight;
+        media::ArchiveControl control;
+        control.stop = afterPreflight.get_token();
+        control.sizePreflight = [&](media::CollectionEstimate observed) {
+            estimate = observed;
+            for (const auto& entry : fs::directory_iterator(song.temp.path())) {
+                if (!entry.path().filename().string().starts_with(".adi-media-")) continue;
+                const auto audio = entry.path() / "project/audio";
+                if (fs::exists(audio)) copiedMedia |= !fs::is_empty(audio);
+            }
+            afterPreflight.request_stop();
+        };
+        const auto target = song.temp.path() / (includeUndo ? "history.zip" : "present.zip");
+        const auto result = media::collectExport(song.store->path(), target, control, includeUndo);
+        check(estimate && estimate->allAvailable && estimate->files == (includeUndo ? 3u : 2u) &&
+              estimate->audioBytes == presentBytes + (includeUndo ? fs::file_size(historical) : 0u),
+              "the package check measures unique verified files in the selected Undo scope");
+        check(result.cancelled && !fs::exists(target) && !copiedMedia,
+              "the size can be shown and cancelled before copying media or publishing the package");
+    }
+    fs::remove(historical);
+    std::optional<media::CollectionEstimate> incomplete;
+    media::ArchiveControl checkMissing;
+    checkMissing.sizePreflight = [&](const auto estimate) { incomplete = estimate; };
+    const auto target = song.temp.path() / "missing-history.zip";
+    const auto refused = media::collectExport(song.store->path(), target, checkMissing, true);
+    check(incomplete && !incomplete->allAvailable && incomplete->files == 2u && incomplete->audioBytes == presentBytes &&
+          !refused.ok && refused.warning.find("past.bin (unavailable)") != std::string::npos && !fs::exists(target),
+          "the preflight reports available bytes and names a missing history file before refusing the package");
 }
 
 void moveReportsPhysicalOutsideLocation() {
@@ -564,6 +616,121 @@ void exportHistory() {
           current->db().execAndGet("SELECT COUNT(*) FROM media_files").getInt() == 0,
           "default ZIP has no history-only sample or edit to redo");
 }
+void movingPackageDefaultsToUndo() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "portable_history"};
+    const auto oldSource = library.path() / "history-only.bin";
+    song.addAt(oldSource, "audio only for history", 7);
+    check(History(*song.store).undo().ok, "package fixture gives Undo an external source of its own");
+    const auto before = digestProject(*song.store).text;
+    std::optional<media::CollectionEstimate> size;
+    media::ArchiveControl control;
+    control.sizePreflight = [&](const auto estimate) { size = estimate; };
+    const auto defaultZip = song.temp.path() / "move.zip";
+    const auto presentZip = song.temp.path() / "move-present.zip";
+    const auto defaultPackage = media::packageSong(song.store->path(), defaultZip, control);
+    check(defaultPackage.ok && size && size->files == 1u && size->audioBytes == fs::file_size(oldSource),
+          "the default move check measures and includes the history-only audio");
+    check(media::packageSong(song.store->path(), presentZip, {}, media::PackageContents::PresentOnly).ok &&
+          digestProject(*song.store).text == before, "present-only packaging preserves the source project");
+    const auto defaultRoot = song.temp.path() / "default-open";
+    const auto presentRoot = song.temp.path() / "present-open";
+    check(ZipReader(defaultZip).extract(defaultRoot) && ZipReader(presentZip).extract(presentRoot),
+          "both move package scopes unpack into ordinary songs");
+    fs::remove(oldSource);
+    StoreError openError{};
+    auto withHistory = Store::open(defaultRoot / "song.adi", openError);
+    auto present = Store::open(presentRoot / "song.adi", openError);
+    check(withHistory && History(*withHistory).redo().ok && resolves(*withHistory, 7),
+          "the default move package redoes its edit with no access to the original source");
+    check(present && !History(*present).canRedo() &&
+          present->db().execAndGet("SELECT COUNT(*) FROM media_files").getInt() == 0,
+          "the explicit present-only package omits history and history-only media");
+}
+void movingPackageVerifiesManifest() {
+    using media::ArchivePhase;
+    Fixture song;
+    song.store->db().exec(
+        "INSERT INTO tracks(id,kind,name) VALUES(3,'audio','Mix');"
+        "INSERT INTO device_chains(id,track_id) VALUES(3,3);"
+        "INSERT INTO plugin_refs(id,format,uid,name,version) VALUES(3,'vst3','fixture.effect','Fixture Effect','4.2');"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,3,0,3,'Fixture Effect');");
+    test::TempDirectory library{"collect_export", "manifest-audio"};
+    const auto recording = library.path() / "take.wav";
+    {
+        audio::WavWriter writer(recording, 44100, 1, audio::WavFormat::Pcm16);
+        const std::array<float, 7> samples{0.0f, 0.125f, 0.0f, -0.125f, 0.0f, 0.25f, 0.0f};
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    check(media::importMedia(*song.store, recording, 5, 123).ok, "manifest fixture records one mono WAV");
+    const auto target = song.temp.path() / "package.zip";
+    const auto unpacked = song.temp.path() / "package-unpacked";
+    check(media::packageSong(song.store->path(), target).ok && ZipReader(target).extract(unpacked),
+          "verified package extracts into a separate directory");
+    const auto manifestText = read(unpacked / "manifest.json");
+    const auto manifest = Payload::parse(manifestText, nullptr, false);
+    const auto sound = unpacked / "audio" / "take.wav";
+    const auto pdf = unpacked / "song.adi";
+    if (manifest.is_discarded()) {
+        check(false, "package carries a readable manifest");
+    } else {
+        check(manifest.at("project") == "song.adi" && manifest.at("files").size() == 2u &&
+              manifest.at("includesUndo") == true, "manifest declares the database, audio and default Undo scope");
+        const auto& entries = manifest.at("files");
+        const auto& audioEntry = entries.at(0);
+        const auto& projectEntry = entries.at(1);
+        check(audioEntry.at("path") == "audio/take.wav" && audioEntry.at("bytes") == fs::file_size(sound) &&
+              audioEntry.at("blake3") == media::blake3File(sound).hex && audioEntry.at("sampleRate") == 44100 &&
+              audioEntry.at("channels") == 1 && audioEntry.at("frames") == 7,
+              "manifest records exact audio bytes, digest and native facts");
+        check(projectEntry.at("path") == "song.adi" && projectEntry.at("bytes") == fs::file_size(pdf) &&
+              projectEntry.at("blake3") == media::blake3File(pdf).hex, "manifest covers the archived SQLite bytes");
+        const auto plugins = manifest.value("plugins", Payload::object());
+        const auto currents = plugins.value("current", Payload::array());
+        check(currents.size() == 1u && currents.at(0) == Payload{{"id", "fixture.effect"},
+              {"name", "Fixture Effect"}, {"format", "vst3"}, {"version", "4.2"}} &&
+              plugins.value("retainedOnly", Payload(nullptr)) == Payload::array(),
+              "manifest names the exact portable plug-in identity and recorded version");
+    }
+    StoreError openError{};
+    auto reopened = Store::open(pdf, openError, true);
+    check(reopened && checkProject(*reopened, true).clean(), "unpacked package passes the ordinary project check");
+
+    const auto refused = song.temp.path() / "rejected.zip";
+    bool injected = false;
+    media::ArchiveControl control;
+    control.progress = [&](media::ArchiveProgress progress) {
+        if (progress.phase != ArchivePhase::Publish) return;
+        for (const auto& entry : fs::directory_iterator(song.temp.path())) {
+            if (!entry.path().filename().string().starts_with(".adi-media-")) continue;
+            const auto stage = entry.path();
+            const auto root = stage / "project";
+            const auto original = root / "audio" / "take.wav";
+            auto changed = read(original);
+            if (changed.empty()) return;
+            changed.back() = static_cast<char>(changed.back() ^ 1);
+            const auto replacement = stage / "different";
+            write(replacement, changed);
+            media::ZipWriter forged(stage / "replacement.zip");
+            injected = forged.addFile(root / "song.adi", "song.adi") &&
+                       forged.addFile(replacement, "audio/take.wav") &&
+                       (!fs::exists(root / "manifest.json") || forged.addFile(root / "manifest.json", "manifest.json")) &&
+                       forged.finish();
+            if (injected) {
+                fs::remove(stage / "archive.zip");
+                fs::rename(stage / "replacement.zip", stage / "archive.zip");
+            }
+            break;
+        }
+    };
+    const auto refusal = media::packageSong(song.store->path(), refused, control);
+    check(injected && !refusal.ok && !fs::exists(refused) &&
+          refusal.error.find("audio/take.wav") != std::string::npos,
+          "package refuses an entry with altered bytes and valid ZIP CRC, and names the entry");
+    check(media::blake3File(recording).hex == media::blake3File(sound).hex,
+          "verification failure leaves the original external audio unchanged");
+}
 // On unix SQLite names a project by its resolved path (macOS's temporary folder
 // /var/... is a link to /private/var/...) and ".." climbs physical parents. A
 // link shallower than its target reproduces that on any unix system: paths
@@ -616,6 +783,94 @@ void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
         "CREATE TRIGGER media_never_embedded_insert BEFORE INSERT ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
         "CREATE TRIGGER media_never_embedded_update BEFORE UPDATE OF embedded ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
         "CREATE TRIGGER media_blobs_forbidden BEFORE INSERT ON media_blobs BEGIN SELECT RAISE(ABORT,'no blobs'); END;");
+}
+bool stageHasPayload(const fs::path& folder) {
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        if (!entry.path().filename().string().starts_with(".adi-media-")) continue;
+        for (const auto& item : fs::recursive_directory_iterator(entry.path())) {
+            if (item.is_regular_file()) return true;
+        }
+    }
+    return false;
+}
+void dualPackageSizeAndPinnedSource() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "dual_package"};
+    const auto current = library.path() / "current.bin";
+    const auto history = library.path() / "history.bin";
+    const auto late = library.path() / "late.bin";
+    song.addAt(current, "present bytes", 1);
+    song.addAt(history, "retained historical bytes", 2);
+    OpRequest unlink;
+    unlink.opType = "media.unlink";
+    unlink.payload = {{"id", 2}};
+    check(OpJournal(*song.store).commit(unlink).ok, "dual preflight fixture retains a history-only digest");
+    std::optional<media::PackageSizeEstimate> estimate;
+    bool payload = true;
+    media::ArchiveControl control;
+    control.packagePreflight = [&](const auto observed) {
+        estimate = observed;
+        payload = stageHasPayload(song.temp.path());
+        song.addAt(late, "new WAL commit after both totals", 3);
+    };
+    const auto archive = song.temp.path() / "present.zip";
+    const auto packaged = media::packageSong(song.store->path(), archive, control, media::PackageContents::PresentOnly);
+    check(estimate && estimate->presentOnly.allAvailable && estimate->withUndo.allAvailable &&
+          estimate->presentOnly.files == 1u && estimate->withUndo.files == 2u &&
+          estimate->presentOnly.audioBytes == fs::file_size(current) &&
+          estimate->withUndo.audioBytes == fs::file_size(current) + fs::file_size(history),
+          "one callback reports the exact unique present and retained-history totals");
+    check(!payload, "both totals arrive before copying the snapshot or any audio payload");
+    const auto unpacked = song.temp.path() / "present";
+    StoreError error{};
+    auto opened = packaged.ok && ZipReader(archive).extract(unpacked) ?
+        Store::open(unpacked / "song.adi", error, true) : nullptr;
+    check(opened && opened->db().execAndGet("SELECT count(*) FROM media_files").getInt() == 1 &&
+          song.store->db().execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
+          !History(*opened).canUndo(),
+          "selected present-only package uses the snapshot measured before a later live commit");
+
+    fs::remove(history);
+    estimate.reset();
+    std::stop_source cancel;
+    control.stop = cancel.get_token();
+    control.packagePreflight = [&](const auto observed) {
+        estimate = observed;
+        cancel.request_stop();
+    };
+    const auto rejected = song.temp.path() / "after-missing.zip";
+    const auto result = media::packageSong(song.store->path(), rejected, control);
+    check(estimate && estimate->presentOnly.allAvailable && estimate->presentOnly.files == 2u &&
+          !estimate->withUndo.allAvailable && estimate->withUndo.files == 2u && result.cancelled &&
+          !fs::exists(rejected), "missing history affects only its own completeness and can cancel before writes");
+}
+void legacyPackageSizeBeforeExtraction() {
+    Fixture song;
+    legacy(song, false);
+    // Declared sizes are stale, so the estimate must count actual SQL chunks.
+    song.store->db().exec("UPDATE media_files SET size_bytes=1");
+    const auto before = digestProject(*song.store).text;
+    std::optional<media::PackageSizeEstimate> estimate;
+    std::optional<media::CollectionEstimate> selected;
+    std::stop_source cancel;
+    media::ArchiveControl control;
+    control.stop = cancel.get_token();
+    bool payload = true;
+    control.packagePreflight = [&](const auto observed) { estimate = observed; };
+    control.sizePreflight = [&](const auto observed) {
+        selected = observed;
+        payload = stageHasPayload(song.temp.path());
+        cancel.request_stop();
+    };
+    const auto archive = song.temp.path() / "legacy-size.zip";
+    const auto result = media::collectExport(song.store->path(), archive, control);
+    check(estimate && selected && estimate->presentOnly.allAvailable && estimate->withUndo.allAvailable &&
+          estimate->presentOnly.files == 2u && estimate->withUndo.files == 2u && selected->files == 2u &&
+          estimate->presentOnly.audioBytes == 160000u && estimate->withUndo.audioBytes == 160000u &&
+          selected->audioBytes == 160000u, "both totals use actual lengths of flagged and unflagged legacy chunks");
+    check(result.cancelled && !payload && !fs::exists(archive) && !fs::exists(song.temp.path() / "audio") &&
+          digestProject(*song.store).text == before,
+          "legacy size cancellation writes no database or extracted media payload and leaves the source unchanged");
 }
 void extraction(bool upgraded) {
     Fixture f; legacy(f, upgraded);
@@ -800,10 +1055,12 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation();
+        archiveEstimatesMediaBeforeCopying();
         moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory();
         collectKeepsOwnedMedia(); collectReusesOwnedHistoryLocation(); collectRevalidatesOwnedMedia();
         collectionRefusals(); collectRelink();
-        exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli();
+        exportHistory(); movingPackageDefaultsToUndo(); movingPackageVerifiesManifest(); linkedOutputFolder();
+        dualPackageSizeAndPinnedSource(); legacyPackageSizeBeforeExtraction(); extraction(false); extraction(true); resolution(); rollbackAndCli();
         replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
     }
     catch (const std::exception& e) { check(false, e.what()); }
