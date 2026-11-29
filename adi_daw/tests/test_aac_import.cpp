@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/audio/decode.hpp"
 #include "adi/audio/aac_codec.hpp"
+#include "adi/audio/pcm_stream.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/media/blake3.hpp"
@@ -11,6 +13,7 @@
 #include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
+#include "scoped_environment.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -22,6 +25,7 @@
 #include <iterator>
 #include <new>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <utility>
 namespace {std::atomic<unsigned> allocations{0},frees{0};}
@@ -165,6 +169,147 @@ void decode(){
     auto low=hooks();low.freeSpace=[](const fs::path&){return std::uint64_t{1};};DecodeCache noSpace(temp.path()/"low",roomy(),low);
     check(problem([&]{(void)noSpace.playable(fixture("stereo.m4a"));})==DecodeProblem::NoSpace && clean(noSpace.folder()),"AAC decoded extent is reserved before native decoding and space refusal cleans its stage");
 }
+std::set<fs::path> pendingAacStages() {
+    std::set<fs::path> stages;
+    for (const auto& entry : fs::directory_iterator(fs::temp_directory_path())) {
+        if (entry.path().filename().string().starts_with("adi-aac-")) stages.insert(entry.path());
+    }
+    return stages;
+}
+void capturedAacPrefix() {
+    if (!aacCodecAvailable()) return; // decode() already checks native availability.
+    constexpr std::uint64_t previewFrames = 16384;
+    test::TempDirectory temp{"aac_import", "captured_prefix"};
+#if defined(_WIN32)
+    const test::ScopedPathVariable scopedTemp(L"TEMP", temp.path());
+    const test::ScopedPathVariable scopedTmp(L"TMP", temp.path());
+#else
+    const test::ScopedPathVariable scopedTemp("TMPDIR", temp.path());
+#endif
+    check(fs::equivalent(fs::temp_directory_path(), temp.path()),
+          "AAC private stage inventory belongs only to this test process");
+    const auto stages = pendingAacStages();
+    for (const std::string name : {"mono", "stereo"}) for (const bool adts : {false, true}) {
+        const auto extension = adts ? ".aac" : ".m4a";
+        const auto source = fixture(name + extension);
+        const auto longPath = temp.path() / (name + "-long" + extension);
+        if (adts) {
+            const auto single = bytes(source);
+            auto repeated = single;
+            repeated.insert(repeated.end(), single.begin(), single.end());
+            save(longPath, repeated);
+        } else {
+            auto doubled = readAacAudioMovie(source).tracks.front();
+            const auto packets = doubled.packets;
+            doubled.packets.insert(doubled.packets.end(), packets.begin(), packets.end());
+            constexpr std::uint64_t extraPriming = 137;
+            doubled.priming += extraPriming;
+            doubled.frames += static_cast<std::uint64_t>(packets.size()) * 1024 - extraPriming;
+            writeAacAudioMovie(longPath, doubled);
+        }
+        for (const auto& candidate : {source, longPath}) {
+            const auto path = fs::canonical(candidate);
+            const auto track = adts ? readAdts(path) : readAacAudioMovie(path).tracks.front();
+            const auto channels = aacConfig(track.config).channels;
+            std::vector<float> expected;
+            decodeAacPcm(track, temp.path() / "ordinary", [&](std::span<const float> pcm) {
+                expected.insert(expected.end(), pcm.begin(), pcm.end());
+            });
+            const auto wanted = std::min(track.frames, previewFrames);
+            check(expected.size() == track.frames * channels &&
+                  (candidate == source || track.frames > previewFrames),
+                  "ordinary AAC reference spans the complete source");
+            expected.resize(static_cast<std::size_t>(wanted) * channels);
+            if (candidate == longPath && name == "stereo" && !adts) {
+                auto noEdit = track;
+                noEdit.frames += noEdit.priming;
+                noEdit.priming = 0;
+                std::vector<float> untrimmed;
+                decodeAacPcm(noEdit, temp.path() / "missing-edit", [&](std::span<const float> pcm) {
+                    untrimmed.insert(untrimmed.end(), pcm.begin(), pcm.end());
+                });
+                check(track.priming == 1161 && untrimmed.size() >= expected.size() &&
+                      !std::equal(expected.begin(), expected.end(), untrimmed.begin()),
+                      "dropping the non-packet-aligned M4A edit changes the audible reference prefix");
+            }
+            std::error_code error;
+            const auto revision = media::readFileRevision(path, error);
+            if (!revision) throw std::runtime_error("capture exact AAC fixture revision");
+            auto opened = openCapturedPcmStream(path, *revision);
+            if (!opened.ready()) std::printf("captured AAC %s: %s\n", media::pathUtf8(path.filename()).c_str(), opened.error.c_str());
+            check(opened.ready(), "open the bounded AAC prefix at the captured revision");
+            if (!opened.ready()) continue;
+            const auto& info = opened.stream->info();
+            check(info.sampleRate == track.sampleRate && info.channels == channels && info.frames == wanted &&
+                  info.format == (adts ? SourceFormat::Adts : SourceFormat::Mp4),
+                  "captured AAC describes its prefix without replacing native rate or format");
+            std::array<float, 8192> block{};
+            std::vector<float> got;
+            bool ended = false;
+            for (unsigned i = 0; i < 6; ++i) {
+                const auto read = opened.stream->read(std::span(block).first(4096u * channels));
+                if (read.status == PcmReadStatus::End) { ended = true; break; }
+                if (read.status != PcmReadStatus::Frames) break;
+                got.insert(got.end(), block.begin(), block.begin() + static_cast<std::ptrdiff_t>(read.frames * channels));
+            }
+            if (got != expected && got.size() == expected.size()) {
+                const auto difference = std::mismatch(got.begin(), got.end(), expected.begin());
+                std::printf("captured AAC first differing sample %zu, wanted %zu samples\n",
+                            static_cast<std::size_t>(difference.first - got.begin()), expected.size());
+            }
+            check(ended && got == expected && opened.stream->framesRead() == wanted,
+                  "bounded native AAC prefix is sample-exact through its final frame");
+        }
+    }
+
+    check(pendingAacStages() == stages, "successful AAC previews remove every private rewrap");
+
+    const auto damaged = fs::canonical(temp.path()) / "bad-packets.m4a";
+    const auto valid = fixture("stereo.m4a");
+    auto broken = bytes(valid);
+    const auto damageSource = readAacAudioMovie(valid);
+    for (const auto& packet : damageSource.tracks.front().packets)
+        std::fill_n(broken.begin() + static_cast<std::ptrdiff_t>(packet.offset), packet.size, std::uint8_t{0});
+    save(damaged, broken);
+    std::error_code damagedError;
+    const auto damagedRevision = media::readFileRevision(damaged, damagedError);
+    check(damagedRevision && !openCapturedPcmStream(damaged, *damagedRevision).ready() &&
+          pendingAacStages() == stages, "failed native AAC packets leave no private rewrap");
+
+    // A file changed after bounded opening can no longer supply another block.
+    const auto mutablePath = temp.path() / "changing.m4a";
+    fs::copy_file(fixture("stereo.m4a"), mutablePath);
+    const auto path = fs::canonical(mutablePath);
+    std::error_code error;
+    const auto revision = media::readFileRevision(path, error);
+    if (!revision) throw std::runtime_error("capture mutation fixture revision");
+    std::stop_source stop;
+    stop.request_stop();
+    check(openCapturedPcmStream(path, *revision, stop.get_token()).status == PcmOpenStatus::Cancelled &&
+          pendingAacStages() == stages, "pre-cancelled AAC open leaves no private rewrap");
+    auto opened = openCapturedPcmStream(path, *revision);
+    check(opened.ready(), "AAC mutation control opens the intact initial receipt");
+    if (!opened.ready()) return;
+    std::array<float, 128> block{};
+    check(opened.stream->read(block).status == PcmReadStatus::Frames, "first retained AAC block plays before the edit");
+    const auto time = fs::last_write_time(path);
+    {
+        std::fstream writer(path, std::ios::binary | std::ios::in | std::ios::out);
+        writer.seekg(-1, std::ios::end);
+        char tail = 0;
+        writer.get(tail);
+        writer.seekp(-1, std::ios::end);
+        writer.put(static_cast<char>(tail ^ 1));
+        writer.close();
+        if (!writer) throw std::runtime_error("change AAC bytes");
+    }
+    fs::last_write_time(path, time);
+    block.fill(1);
+    check(opened.stream->read(block).status == PcmReadStatus::Failed &&
+          std::ranges::all_of(block, [](float sample) { return sample == 1; }) &&
+          !media::blake3FileAtRevision(path, *revision, {}).hash,
+          "the changed AAC source leaves the output intact and refuses its old verification guard");
+}
 void material(){
     if(!aacCodecAvailable())return;
     test::TempDirectory temp{"aac_import","native"};StoreError error{};auto store=Store::createEmpty(temp.path()/"song.adi",error);
@@ -207,5 +352,5 @@ int main(){try{
     const auto testRoot=media::pathUtf8(environment.path());
     if(setenv("ADI_HOME",testRoot.c_str(),1)!=0)throw std::runtime_error("set test appdata");
 #endif
-    transport();decode();material();
+    transport();decode();capturedAacPrefix();material();
 }catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

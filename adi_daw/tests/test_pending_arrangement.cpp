@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/audio/aac_codec.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/pending_arrangement.hpp"
 #include "adi/engine/session.hpp"
@@ -408,6 +409,13 @@ int main() {
         compressedDropPreview(temp.path() / "flac-44100", fixtures / "decode/tone24.flac", 44100);
         compressedDropPreview(temp.path() / "ogg-vorbis", fixtures / "pcm_stream/long.ogg");
         compressedDropPreview(temp.path() / "ogg-flac", fixtures / "pcm_stream/tone-flac.oga");
+        if (audio::aacCodecAvailable()) {
+            compressedDropPreview(temp.path() / "aac-m4a", fixtures / "aac_import/mono.m4a", 44100);
+            compressedDropPreview(temp.path() / "aac-adts", fixtures / "aac_import/stereo.aac");
+        } else {
+            check(!audio::aacPlatformDecoderPresent(), "a registered AAC decoder enables pending audition");
+            std::printf("AAC pending fixtures skipped: %s\n", audio::aacUnavailableReason().c_str());
+        }
     } catch (const std::exception& error) {
         std::printf("FAIL %s\n", error.what());
         ++failures;

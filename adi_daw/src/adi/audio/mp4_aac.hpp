@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -48,6 +49,16 @@ struct AacMovie {
 // ADTS, one LC mono/stereo access unit per frame, fixed config, no inferred
 // priming/tail trim. The raw transport carries no authored gapless duration.
 [[nodiscard]] AacTrack readAdts(const std::filesystem::path &);
+namespace detail {
+inline constexpr std::uint64_t kAacPreviewFrames = 16384;
+// Read at most the prefix ADTS headers or the bounded MP4 metadata. Packet
+// references name the retained source, which remains open through rewrap.
+[[nodiscard]] AacTrack readAacPrefix(std::istream&, std::uint64_t bytes, bool adts,
+                                     const std::function<void()>& checkpoint);
+void writeAacPrefixMovie(const std::filesystem::path&, const AacTrack&, std::istream&,
+                         const std::function<void()>& checkpoint);
+}
+
 // New private destination only (the caller owns no-clobber publication).
 // All tracks must be stereo AAC-LC at one sample rate and have equal duration.
 // Generic players select the first track; NI metadata lives in moov/udta/stem.

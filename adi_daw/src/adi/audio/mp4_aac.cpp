@@ -95,7 +95,7 @@ View one(View parent, std::string_view type, bool required = true) {
         bad("missing structural box");
     return found;
 }
-Bytes read(std::ifstream &f, std::uint64_t at, std::size_t n) {
+Bytes read(std::istream &f, std::uint64_t at, std::size_t n) {
     if (at > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         bad("file offset too large");
     Bytes b(n);
@@ -254,11 +254,8 @@ std::uint32_t aacSampleRate(std::span<const std::uint8_t> config) {
     if(info.channels!=2)unsupported("NI AAC requires stereo");
     return info.sampleRate;
 }
-static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        bad("cannot open file");
-    const auto size = std::filesystem::file_size(path);
+static AacMovie readMovie(const std::filesystem::path& path, std::istream& file, std::uint64_t size,
+                          bool stereoAligned, const std::function<void()>& checkpoint = {}) {
     Bytes moov;
     bool gotMoov = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mdats;
@@ -266,6 +263,7 @@ static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) 
     for (std::uint64_t at = 0; at < size;) {
         if (++roots > 100000)
             bad("too many root boxes");
+        if (checkpoint && roots % 256 == 0) checkpoint();
         if (size - at < 8)
             bad("truncated file box");
         auto head = read(file, at, 8);
@@ -408,6 +406,7 @@ static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) 
                 auto offset = be(offsets, 8 + static_cast<std::size_t>(chunk - 1) * (co64.empty() ? 4 : 8),
                                  co64.empty() ? 4 : 8);
                 for (std::uint64_t j = 0; j < num; ++j, ++packet) {
+                    if (checkpoint && packet % 256 == 0) checkpoint();
                     const auto bytes =
                         constant ? constant : be(stsz, 12 + static_cast<std::size_t>(packet) * 4, 4);
                     if (!bytes || bytes > 1024 * 1024)
@@ -459,14 +458,19 @@ static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) 
         throw AacTransportError(AacTransportProblem::NoAudio,"no audio track");
     return movie;
 }
+static AacMovie readMovie(const std::filesystem::path& path, bool stereoAligned) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) bad("cannot open file");
+    return readMovie(path, file, std::filesystem::file_size(path), stereoAligned);
+}
 AacMovie readAacMovie(const std::filesystem::path& path){return readMovie(path,true);}
 AacMovie readAacAudioMovie(const std::filesystem::path& path){return readMovie(path,false);}
-AacTrack readAdts(const std::filesystem::path& path) {
-    std::ifstream input(path,std::ios::binary);
-    if(!input)bad("cannot open ADTS file");
-    const auto bytes=std::filesystem::file_size(path);AacTrack result;result.file=path;
+static AacTrack readAdts(const std::filesystem::path& path, std::istream& input, std::uint64_t bytes,
+                         std::size_t packetLimit = 0, const std::function<void()>& checkpoint = {}) {
+    AacTrack result;result.file=path;
     for(std::uint64_t at=0;at<bytes;) {
         if(result.packets.size()>=maxPackets)unsupported("excessive ADTS packet count");
+        if (checkpoint) checkpoint();
         if(bytes-at<7)bad("truncated ADTS header");
         const auto h=read(input,at,7);
         if(h[0]!=0xff || (h[1]&0xf6)!=0xf0)bad("invalid ADTS sync/layer");
@@ -484,12 +488,34 @@ AacTrack readAdts(const std::filesystem::path& path) {
         const std::uint32_t header=(h[1]&1U)?7U:9U;
         if(length<=header || length>bytes-at)bad("truncated/empty ADTS packet");
         result.packets.push_back({at+header,length-header});at+=length;
+        if (result.packets.size() == packetLimit) break;
     }
     if(result.packets.empty())bad("no ADTS audio");
     result.frames=result.packets.size()*1024;return result;
 }
+AacTrack readAdts(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) bad("cannot open ADTS file");
+    return readAdts(path, file, std::filesystem::file_size(path));
+}
+AacTrack detail::readAacPrefix(std::istream& input, std::uint64_t bytes, bool adts,
+                               const std::function<void()>& checkpoint) {
+    constexpr std::uint64_t framesPerPacket = 1024;
+    if (adts) return readAdts({}, input, bytes, kAacPreviewFrames / framesPerPacket, checkpoint);
+    auto movie = readMovie({}, input, bytes, false, checkpoint);
+    auto& track = movie.tracks.front();
+    if (track.priming > kAacPreviewFrames) unsupported("AAC edit exceeds the preview priming budget");
+    const auto frames = std::min(track.frames, kAacPreviewFrames);
+    const auto needed = (track.priming + frames + framesPerPacket - 1) / framesPerPacket;
+    if (needed > track.packets.size()) bad("AAC prefix exceeds the original packet count");
+    const auto first = track.packets.begin();
+    return {{}, track.sampleRate, frames, track.priming, std::move(track.config),
+            {first, first + static_cast<std::ptrdiff_t>(needed)}};
+}
 static void writeMovie(const std::filesystem::path &path, std::span<const AacTrack> tracks,
-                   const std::string &manifest, const std::function<void()> &checkpoint,bool stereo) {
+                   const std::string &manifest, const std::function<void()> &checkpoint,bool stereo,
+                   std::istream* retained = nullptr) {
+    if (retained && tracks.size() != 1) bad("a retained AAC input describes one track");
     if (tracks.empty() || tracks.size() > 5 || manifest.size() > 1024 * 1024)
         bad("invalid output track/manifest count");
     const auto rate = tracks[0].sampleRate;
@@ -623,7 +649,9 @@ static void writeMovie(const std::filesystem::path &path, std::span<const AacTra
         put(stsz, t.packets.size(), 4);
         Bytes co64(4, 0);
         put(co64, t.packets.size(), 4);
-        std::ifstream source(t.file, std::ios::binary);
+        std::ifstream fileSource;
+        if (!retained) fileSource.open(t.file, std::ios::binary);
+        auto& source = retained ? *retained : fileSource;
         if (!source)
             bad("cannot open packet source");
         for (const auto &p : t.packets) {
@@ -660,5 +688,9 @@ void writeAacMovie(const std::filesystem::path& path,std::span<const AacTrack> t
 }
 void writeAacAudioMovie(const std::filesystem::path& path,const AacTrack& track,const std::function<void()>& checkpoint) {
     writeMovie(path,std::span<const AacTrack>(&track,1),{},checkpoint,false);
+}
+void detail::writeAacPrefixMovie(const std::filesystem::path& path, const AacTrack& track,
+                                 std::istream& input, const std::function<void()>& checkpoint) {
+    writeMovie(path, std::span<const AacTrack>(&track, 1), {}, checkpoint, false, &input);
 }
 } // namespace adi::audio
