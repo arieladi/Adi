@@ -4411,6 +4411,101 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(reopened->browser.agentChosen() && reopened->browserArea().getWidth() == 462,
           "the AI width is remembered after reopening the window, independently of entering AI");
 }
+void browserAgentConversation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-conversation.adi", true, {}, error);
+    check(document != nullptr, "AGT-05: a project for the Browser conversation");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "browser-conversation");
+    root.setSize(1200, 520);
+    auto &browser = root.browser;
+    settings::AppSettings preferences(appdata::App::Daw, dir / "browser-conversation-settings.json");
+    browser.restoreLabel(preferences);
+    const auto label = [&browser](const char *name) {
+        const auto &labels = browser.sidebar();
+        const auto at = std::ranges::find_if(labels, [name](const auto &entry) { return entry.name == name; });
+        return at == labels.end() ? -1 : static_cast<int>(at - labels.begin());
+    };
+    browser.choose(label("Samples"));
+    browser.search.setText("ordinary sample query", false);
+    std::vector<std::string> sent;
+    bool accept = false;
+    browser.onSubmitAsk = [&](std::string line) {
+        sent.push_back(std::move(line));
+        return accept;
+    };
+
+    using Message = BrowserPanel::AgentMessage;
+    using Speaker = Message::Speaker;
+    using CardReference = BrowserPanel::AgentCardReference;
+    BrowserPanel::AgentMode mode;
+    mode.canAnswer = true;
+    mode.project = "project";
+    browser.setAgentMode(mode);
+    browser.choose(label("AI"));
+    check(browser.ask.isVisible() && browser.ask.isEnabled() && browser.ask.getText().isEmpty() &&
+              !browser.search.isVisible() && preferences.get("browser.lastLabel") == "label:Samples",
+          "ADR-0261 d4: AI shows a separate Ask draft and preserves the last ordinary label");
+    const juce::KeyPress enter(juce::KeyPress::returnKey);
+    browser.ask.keyPressed(enter);
+    browser.ask.setText("  tighten the drums  ", true);
+    browser.ask.keyPressed({juce::KeyPress::returnKey, juce::ModifierKeys::shiftModifier, 0});
+    browser.search.onReturnKey();
+    check(sent.empty(), "typing, an empty Ask, a modified Return and Search Return send nothing");
+    browser.ask.keyPressed(enter);
+    check(sent == std::vector<std::string>{"tighten the drums"} && browser.ask.getText().isNotEmpty(),
+          "Ask Enter submits one trimmed request and keeps a draft the host declines");
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{"instrument", "Replace instrument"});
+    browser.search.setText("hot-swap filter", false);
+    browser.ask.keyPressed(enter);
+    check(browser.search.isVisible() && !browser.ask.isVisible() && sent.size() == 1,
+          "Hot-Swap uses ordinary search and cannot submit an Ask");
+    browser.setHotSwap(std::nullopt);
+    check(browser.ask.isVisible() && browser.ask.getText() == "  tighten the drums  ",
+          "returning to AI restores the unsent Ask draft");
+    accept = true;
+    browser.ask.keyPressed(enter);
+    check(sent.size() == 2 && browser.ask.getText().isEmpty(), "only an accepted submission clears its draft");
+    check(root.command(AppCommands::SearchBrowser) && browser.selected() == label("All") &&
+              browser.search.isVisible() && browser.search.getText() == "ordinary sample query",
+          "Ctrl/Cmd+F goes to All and restores search without sending");
+
+    mode.cards = {{"older", "First proposal", 1}, {"newer", "Second proposal", 2}};
+    mode.timeline = {Message{Speaker::User, "Why is the bass silent?"}, CardReference{"older"},
+                     CardReference{"older"}};
+    for (int row = 0; row < 22; ++row)
+        mode.timeline.push_back(Message{Speaker::Agent, "A reply wraps across the pane and stays in the conversation."});
+    mode.timeline.push_back(CardReference{"newer"});
+    browser.setAgentMode(mode);
+    browser.choose(label("AI"));
+    check(browser.agentCardArea(0).isEmpty() && !browser.agentCardArea(1).isEmpty(),
+          "the chronological conversation follows its newest card, with older cards reachable by scrolling");
+    const auto wheel = [&browser](float vertical) {
+        juce::MouseWheelDetails details{};
+        details.deltaY = vertical;
+        browser.mouseWheelMove(pressAt(browser, browser.contentArea().getCentre().toFloat()), details);
+    };
+    wheel(20.f);
+    const auto older = browser.agentCardArea(0);
+    check(!older.isEmpty() && older.getY() > browser.nameHeaderArea().getBottom() + 8 &&
+              browser.agentCardArea(1).isEmpty(),
+          "scrolling reveals the older card below the earlier message");
+    mode.timeline.push_back(Message{Speaker::User, "Another question"});
+    browser.setAgentMode(mode);
+    check(browser.agentCardArea(0) == older && browser.agentButtonArea(1, BrowserPanel::CardButton::Apply).isEmpty(),
+          "new messages keep a scrolled reading position and hidden cards have no live hit area");
+    mode.canAnswer = false;
+    browser.setAgentMode(mode);
+    browser.ask.setText("waiting, agent unavailable", false);
+    browser.ask.keyPressed(enter);
+    check(browser.agentChosen() && !browser.ask.isEnabled() && sent.size() == 2,
+          "waiting proposals retain the pane while an unavailable agent receives no request");
+    mode.project = "another project";
+    browser.setAgentMode(mode);
+    check(browser.ask.getText().isEmpty(), "the Ask draft never follows the user into another project");
+}
+
 void agentProposalWindow(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "agent-proposal-window.adi", true, {}, error);
@@ -4429,7 +4524,9 @@ void agentProposalWindow(AppCommands &commands, const std::filesystem::path &dir
         decisions.emplace_back(id, approve);
         return acceptDecision;
     };
-    root.browser.setAgentMode({false, {}, {card}});
+    BrowserPanel::AgentMode waiting;
+    waiting.cards.push_back(card);
+    root.browser.setAgentMode(std::move(waiting));
     const auto &labels = root.browser.sidebar();
     const auto aiLabel = std::ranges::find_if(labels, [](const auto &entry) { return entry.name == "AI"; });
     check(aiLabel != labels.end(), "AGT-05: a waiting proposal exposes the AI label");
@@ -35426,6 +35523,7 @@ int main(int argc, char **argv) {
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
     trace("browserAgentMode", [&] { browserAgentMode(commands, temp.path()); });
+    trace("browserAgentConversation", [&] { browserAgentConversation(commands, temp.path()); });
     trace("agentProposalWindow", [&] { agentProposalWindow(commands, temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });

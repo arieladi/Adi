@@ -56,6 +56,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -1773,6 +1775,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void shutdown() override {
         stopTimer();
+        if (agentHistoryRead_.valid()) agentHistoryRead_.wait();
         appControl_.reset();
         clearProjectOpen();
         stopProjectSave();
@@ -4065,9 +4068,92 @@ class AdiApplication final : public juce::JUCEApplication,
         return shown;
     }
 
-    // The Browser's AI mode (ADR-0261 d2 and d7, ADR-0262): its label and cards follow the agent's
-    // readiness, the waiting proposals and the song's head. The cards are read (one history read each)
-    // only when one of those changed, at most four times a second, never from a paint.
+    struct AgentHistoryScope {
+        std::uint64_t generation;
+        std::filesystem::path file;
+        std::string project;
+        bool operator==(const AgentHistoryScope &) const = default;
+    };
+    struct AgentHistoryPage {
+        AgentHistoryScope scope;
+        std::int64_t after;
+        std::optional<std::vector<control::AgentLogEntry>> entries;
+    };
+
+    void appendAgentHistory(control::AgentLogEntry entry) {
+        using Kind = control::AgentLogKind;
+        using Message = BrowserPanel::AgentMessage;
+        auto &event = entry.event;
+        std::size_t bytes = 0;
+        if ((event.kind == Kind::Request || event.kind == Kind::Answer) && !event.text.empty()) {
+            const auto speaker = event.kind == Kind::Request ? Message::Speaker::User : Message::Speaker::Agent;
+            bytes = event.text.size();
+            agentTimeline_.emplace_back(Message{speaker, std::move(event.text)}, bytes);
+        } else if (event.kind == Kind::Proposal && !event.id.empty()) {
+            bytes = event.id.size();
+            agentTimeline_.emplace_back(BrowserPanel::AgentCardReference{std::move(event.id)}, bytes);
+        } else {
+            return;
+        }
+        constexpr std::size_t maxRows = 128, maxBytes = 512 * 1024;
+        agentTimelineBytes_ += bytes;
+        // Keep the newest whole message even when it alone exceeds the recent-history budget.
+        while (agentTimeline_.size() > 1 && (agentTimeline_.size() > maxRows || agentTimelineBytes_ > maxBytes)) {
+            agentTimelineBytes_ -= agentTimeline_.front().second;
+            agentTimeline_.pop_front();
+        }
+        agentTimelineSequence_ = entry.sequence;
+    }
+
+    void refreshAgentHistory(const std::string &project, juce::uint32 now) {
+        constexpr juce::uint32 pollMs = 1000;
+        std::optional<AgentHistoryScope> scope;
+        if (!project.empty())
+            scope = AgentHistoryScope{installGeneration_, document_->store().path(), project};
+        if (scope != agentHistoryScope_) {
+            agentHistoryScope_ = std::move(scope);
+            agentHistorySequence_ = agentTimelineSequence_ = 0;
+            agentTimeline_.clear();
+            agentTimelineBytes_ = 0;
+            agentHistoryReadMs_ = now - pollMs;
+            agentModeStamp_.clear();
+        }
+        if (agentHistoryRead_.valid()) {
+            if (agentHistoryRead_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                return;
+            try {
+                auto page = agentHistoryRead_.get();
+                if (agentHistoryScope_ == page.scope && page.after == agentHistorySequence_ &&
+                    page.entries && !page.entries->empty()) {
+                    // The byte cap can make a nonterminal page short. Continue until an empty page.
+                    for (auto &entry : *page.entries) {
+                        const auto sequence = entry.sequence;
+                        appendAgentHistory(std::move(entry));
+                        agentHistorySequence_ = sequence;
+                    }
+                    agentHistoryReadMs_ = now - pollMs;
+                }
+            } catch (const std::exception &) {
+                // Keep the confirmed conversation and retry the log on a later tick.
+            }
+        }
+        if (!agentHistoryScope_ || !root_->browser.agentChosen() || now - agentHistoryReadMs_ < pollMs)
+            return;
+        agentHistoryReadMs_ = now;
+        try {
+            auto *control = appControl_.get(); // shutdown waits for this read before destroying AppControl
+            agentHistoryRead_ = std::async(std::launch::async,
+                [control, scope = *agentHistoryScope_, after = agentHistorySequence_]() mutable {
+                    auto entries = control->agentHistory(scope.project, after, 32);
+                    return AgentHistoryPage{std::move(scope), after, std::move(entries)};
+                });
+        } catch (const std::exception &) {
+            // A read can be retried if the process cannot start a worker now.
+        }
+    }
+
+    // The Browser's AI mode (ADR-0261 d2 and d7, ADR-0262) follows readiness, waiting proposals,
+    // the song's head and the local conversation. Update the snapshot at most four times a second.
     void syncAgentMode() {
         if (!root_ || !document_)
             return;
@@ -4076,6 +4162,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         agentModeCheckedMs_ = now;
         const auto project = appControl_ ? appControl_->liveProject() : std::string{};
+        refreshAgentHistory(project, now);
         const auto readiness = project.empty() ? control::AgentCheck{} : appControl_->agentReadiness(project);
         std::string stamp;
         if (!project.empty()) {
@@ -4084,11 +4171,15 @@ class AdiApplication final : public juce::JUCEApplication,
                 stamp += " " + id;
             const auto head = History(document_->store()).head();
             stamp += " @" + (head ? std::to_string(*head) : std::string("-"));
+            stamp += " #" + std::to_string(agentTimelineSequence_);
         }
-        if (stamp == agentModeStamp_)
+        if (stamp == agentModeStamp_ && root_->browser.agentMode().project == project)
             return;
         agentModeStamp_ = stamp;
         BrowserPanel::AgentMode mode;
+        mode.project = project;
+        mode.timeline.reserve(agentTimeline_.size());
+        for (const auto &entry : agentTimeline_) mode.timeline.push_back(entry.first);
         if (!project.empty()) {
             mode.canAnswer = readiness.canAnswer();
             for (const auto &card : appControl_->reviewCards(project))
@@ -4364,6 +4455,12 @@ class AdiApplication final : public juce::JUCEApplication,
     std::string controlSettings_;
     std::string agentModeStamp_;
     juce::uint32 agentModeCheckedMs_ = 0;
+    std::optional<AgentHistoryScope> agentHistoryScope_;
+    std::future<AgentHistoryPage> agentHistoryRead_;
+    juce::uint32 agentHistoryReadMs_ = 0;
+    std::int64_t agentHistorySequence_ = 0, agentTimelineSequence_ = 0;
+    std::deque<std::pair<BrowserPanel::AgentTimelineItem, std::size_t>> agentTimeline_;
+    std::size_t agentTimelineBytes_ = 0;
     std::optional<DiagnosticLog> diagnosticLog_;
     audio::DecodeCacheLimits cacheLimits_;
     std::unique_ptr<AppCommands> commands_;

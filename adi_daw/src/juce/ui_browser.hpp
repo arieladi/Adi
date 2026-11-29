@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 namespace adi::settings { class AppSettings; }
 namespace adi::ui {
@@ -62,11 +63,13 @@ class BrowserList final : public juce::ListBox {
 // (DF-W34); double-click, Enter and drag load through the engine's insert (N57).
 // Sounds lists the user's saved device presets (SC-85).
 class BrowserPanel final : public juce::Component, public juce::SettableTooltipClient,
-                           public juce::FileDragAndDropTarget, private juce::ListBoxModel {
+                           public juce::FileDragAndDropTarget, private juce::ListBoxModel,
+                           private juce::ScrollBar::Listener {
   public:
     explicit BrowserPanel(AdiRootComponent &);
     ~BrowserPanel() override {
         search.removeKeyListener(&searchKeys_);
+        agentScrollbar_.removeListener(this);
         list.setModel(nullptr);
     }
     void paint(juce::Graphics &) override;
@@ -104,6 +107,12 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // search and preview rows, the dark edge.
     static constexpr int kStripWidth = 20, kSidebarWidth = 113, kRowHeight = 19, kBarHeight = 27;
     juce::TextEditor search;
+    class AskField final : public juce::TextEditor {
+      public:
+        std::function<void()> onSubmit;
+        bool keyPressed(const juce::KeyPress &) override;
+        void paintOverChildren(juce::Graphics &) override;
+    } ask;
     BrowserList list;
     class PreviewToggle final : public juce::Button {
       public:
@@ -216,10 +225,19 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         std::size_t steps = 0;    // the Undos (Behind) or Redos (Ahead) that make it current
         bool canAskAgain = false; // ADI's own agent's proposals only
     };
+    struct AgentMessage {
+        enum class Speaker { User, Agent };
+        Speaker speaker = Speaker::User;
+        std::string text;
+    };
+    struct AgentCardReference { std::string id; };
+    using AgentTimelineItem = std::variant<AgentMessage, AgentCardReference>;
     struct AgentMode {
         bool canAnswer = false; // ADI's agent can answer now (AppControl::agentReadiness)
         std::string head;       // who answers and how far it may go: "Agent · asks first · local model"
         std::vector<AgentCard> cards;
+        std::string project;
+        std::vector<AgentTimelineItem> timeline;
         bool shown() const noexcept { return canAnswer || !cards.empty(); }
     };
     // The root calls this when the queue, the head or the agent's readiness changes, never from a paint.
@@ -229,6 +247,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool agentChosen() const noexcept;
     // The root owns the column's width and updates it when the pane changes.
     std::function<void()> onAgentPaneChanged;
+    // Called only for an enabled Ask field's Enter. A refusal keeps the draft.
+    std::function<bool(std::string)> onSubmitAsk;
     enum class CardButton { Apply, Reject, OpenList, AskAgain };
     // A card, and one of its buttons where a click finds it; empty when it is off the pane or the card
     // does not offer that button.
@@ -247,6 +267,27 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool agentConnected_ = false;
     std::vector<juce::String> agentRequests_, agentDetails_; // built in setAgentMode, drawn by paint
     juce::String agentHead_;
+    struct AgentRow {
+        std::optional<std::size_t> card;
+        bool fromUser = false;
+        juce::String text;
+        juce::TextLayout lines;
+        juce::Rectangle<int> area;
+    };
+    std::vector<AgentRow> agentRows_;
+    std::vector<std::optional<std::size_t>> agentCardRows_;
+    juce::ScrollBar agentScrollbar_{true};
+    int agentContentHeight_ = 0;
+    double agentScroll_ = 0.;
+    void submitAsk();
+    void rebuildAgentRows();
+    void layoutAgentRows(bool followEnd);
+    juce::Rectangle<int> agentViewport() const noexcept;
+    double agentMaxScroll() const noexcept;
+    void setAgentScroll(double);
+    void scrollBarMoved(juce::ScrollBar *, double) override;
+    juce::Rectangle<int> agentRowArea(const AgentRow &) const noexcept;
+    juce::Rectangle<int> agentCardBounds(std::size_t) const noexcept;
     void paintAgentPane(juce::Graphics &);
     bool setAgentLabelVisible(bool);
     void setSidebarScroll(double);
