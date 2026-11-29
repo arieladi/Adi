@@ -98,4 +98,26 @@ class SessionViewPanel final : public juce::Component {
     bool enterDown_ = false;
 };
 
+/// The two-button switch as the sheet draws it (ADR-0269 d2): the group, the lit half in the accent,
+/// the Session half's three columns and the Arrangement half's three lanes. `sw` is the whole
+/// switch, the halves inside it; `lit` is the view shown.
+void paintViewSwitch(juce::Graphics &, const session_view::Box &sw, const session_view::Box &sessionHalf,
+                     const session_view::Box &arrangementHalf, session_view::MainView lit);
+
+/// The same switch at the top right of the Arrangement's tracks (ADR-0269 d2), the Arrangement lit.
+/// Its size is the sheet's (58 by 20); the owner places it and shows it while the song can hold a
+/// Session View.
+class ViewSwitch final : public juce::Component, public juce::SettableTooltipClient {
+  public:
+    ViewSwitch();
+    static constexpr int kWidth = 58, kHeight = 20;
+    /// The half under a point of the switch, if any.
+    [[nodiscard]] std::optional<session_view::MainView> halfAt(juce::Point<int>) const noexcept;
+    [[nodiscard]] session_view::Box half(session_view::MainView) const noexcept;
+    /// A click on a half asks for its view.
+    std::function<void(session_view::MainView)> onView;
+    void paint(juce::Graphics &) override;
+    void mouseDown(const juce::MouseEvent &) override;
+};
+
 } // namespace adi::ui

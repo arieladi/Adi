@@ -195,24 +195,57 @@ void SessionViewPanel::paintStrip(juce::Graphics &g) const {
         g.fillEllipse(knobX - r, static_cast<float>(follow.y) + static_cast<float>(follow.h) / 2.f - r, 2 * r, 2 * r);
     }
 
-    // The two-button switch (ADR-0269 d2): Session lit while it is shown, its icon three columns; the
-    // Arrangement's three lanes.
-    const auto sw = layout_.viewSwitch();
+    // The two-button switch (ADR-0269 d2): Session lit while it is shown.
+    paintViewSwitch(g, layout_.viewSwitch(), layout_.switchHalf(sv::MainView::Session),
+                    layout_.switchHalf(sv::MainView::Arrangement), sv::MainView::Session);
+}
+
+void paintViewSwitch(juce::Graphics &g, const sv::Box &sw, const sv::Box &session, const sv::Box &arrangement,
+                     sv::MainView lit) {
+    // The lit half in the accent with its icon in ink; the other's icon dim. Session's icon is three
+    // columns, the Arrangement's three lanes (the sheet).
     g.setColour(look::group);
     g.fillRoundedRectangle(rect(sw), kGroupRadius);
     g.setColour(look::groupEdge);
     g.drawRoundedRectangle(rect(sw).reduced(0.5f), kGroupRadius, 1.f);
-    const auto session = layout_.switchHalf(sv::MainView::Session);
-    const auto arrangement = layout_.switchHalf(sv::MainView::Arrangement);
+    const bool sessionLit = lit == sv::MainView::Session;
     g.setColour(look::accent);
-    g.fillRoundedRectangle(rect(session), kHalfRadius);
-    g.setColour(look::ink);
+    g.fillRoundedRectangle(rect(sessionLit ? session : arrangement), kHalfRadius);
+    g.setColour(sessionLit ? look::ink : look::textDim);
     for (int k = 0; k < 3; ++k)
         g.fillRoundedRectangle(static_cast<float>(session.x + 7 + k * 5), static_cast<float>(session.y + 4), 3.f, 8.f, 1.f);
-    g.setColour(look::textDim);
+    g.setColour(sessionLit ? look::textDim : look::ink);
     for (int k = 0; k < 3; ++k)
         g.fillRoundedRectangle(static_cast<float>(arrangement.x + 6), static_cast<float>(arrangement.y) + 4.f + 3.2f * static_cast<float>(k),
                                14.f, 2.f, 1.f);
+}
+
+ViewSwitch::ViewSwitch() {
+    setTitle("Session/Arrangement");
+    setTooltip("Switch between the Session View and the Arrangement View (Tab).");
+    setSize(kWidth, kHeight);
+}
+sv::Box ViewSwitch::half(sv::MainView v) const noexcept {
+    // The halves as the Session View's strip places them (Layout::switchHalf), in the switch's own box.
+    const auto &m = sv::sheetMeasures();
+    const int inset = (kWidth - 2 * m.switchHalf) / 2;
+    return {v == sv::MainView::Session ? inset : kWidth - inset - m.switchHalf, 2, m.switchHalf, kHeight - 4};
+}
+std::optional<sv::MainView> ViewSwitch::halfAt(juce::Point<int> p) const noexcept {
+    for (const auto v : {sv::MainView::Session, sv::MainView::Arrangement})
+        if (half(v).contains(p.x, p.y))
+            return v;
+    return std::nullopt;
+}
+void ViewSwitch::paint(juce::Graphics &g) {
+    paintViewSwitch(g, {0, 0, kWidth, kHeight}, half(sv::MainView::Session), half(sv::MainView::Arrangement),
+                    sv::MainView::Arrangement);
+}
+void ViewSwitch::mouseDown(const juce::MouseEvent &e) {
+    if (!e.mods.isLeftButtonDown())
+        return;
+    if (const auto v = halfAt(e.getPosition()); v && onView)
+        onView(*v);
 }
 
 void SessionViewPanel::paintColumn(juce::Graphics &g, std::size_t c) const {
@@ -572,11 +605,15 @@ bool SessionViewPanel::keyPressed(const juce::KeyPress &key) {
     const auto command = sv::commandForKey(*chord, sv::MainView::Session, keyOptions);
     if (!command)
         return false;
-    if (*command == sv::Command::LaunchSelected)
-        enterDown_ = true;
     auto ctx = context;
     ctx.view = sv::MainView::Session;
-    apply(sv::run(*command, model, ctx));
+    auto out = sv::run(*command, model, ctx);
+    // The window's general command here (a track title's Delete, ...): the key goes on to the shell.
+    if (out.passToShell && out.edits.empty() && out.launches.empty())
+        return false;
+    if (*command == sv::Command::LaunchSelected)
+        enterDown_ = true;
+    apply(out);
     return true;
 }
 

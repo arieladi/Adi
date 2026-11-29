@@ -35,6 +35,9 @@
 #include "ui_analysis.hpp"
 #include "ui_mixer.hpp"
 #include "ui_mixview.hpp"
+#include "ui_session.hpp"
+#include "adi/engine/launcher.hpp"
+#include "adi/launch_quantization.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_gui_extra/juce_gui_extra.h> // the Shortcuts page's key editor (WIN-04)
 #include <array>
@@ -795,6 +798,35 @@ class AdiRootComponent final : public juce::Component,
     MixerPanel mixerView{*this, true};
     // The Mix View (ADR-0209): docked in place of the arrangement and its track controls.
     MixViewPanel mixViewPanel{*this};
+    // Live's Session View (TM-SV-05; ADR-0269 d1, d2): shown in place of the arrangement, its track
+    // controls and the Mixer View; Tab (with Use Tab Key to Move Focus off) and F3 switch, and so does
+    // the two-button switch at the top right of the tracks (`viewSwitch` in the Arrangement, the
+    // panel's own in the Session View). Only a song that holds the Session tables has one; until their
+    // storage is active (1.26) no saved song does, and the Arrangement shows no switch.
+    SessionViewPanel sessionView;
+    ViewSwitch viewSwitch;
+    // The launcher is the document's engine Session, so the application hands its doors over: the
+    // launch incarnation a gesture is stamped with, the completed status frame (read each frame while
+    // the view is shown) and the gesture's dispatch (outside Undo; false with the reason). Unset
+    // outside the application: the view shows the song and a launch says it needs the engine.
+    struct SessionLauncher {
+        std::function<std::uint64_t()> incarnation;
+        std::function<bool(std::span<engine::LaunchTrackStatus>, engine::LaunchStatusHeader &)> readStatus;
+        std::function<bool(std::span<const OpRequest>, std::string &why)> dispatch;
+    };
+    SessionLauncher sessionLauncher;
+    session_view::MainView mainView() const noexcept { return mainView_; }
+    // Whether the song holds the Session tables (read after each change of the project).
+    bool sessionAvailable() const noexcept { return sessionAvailable_; }
+    // Shows the Session or the Arrangement; false with the reason said when the song has no Session.
+    bool setMainView(session_view::MainView);
+    // What a click or a key in the Session View asks for: edits as one step of Undo (copies through
+    // `session_view::prepareEdit`), launches as one gesture outside it, the clipboard and the view
+    // kept here; a refusal to the Status Bar.
+    bool submitSessionOutcome(const session_view::Outcome &);
+    // The Session View's model from the project as it is now, and the strip's two settings.
+    void rebuildSessionView();
+    juce::Rectangle<int> sessionArea() const noexcept { return sessionArea_; }
     SharedSpectrumView infoSpectrum{true};
     std::function<void(const juce::PopupMenu &)> onInfoMenu;
     std::shared_ptr<SharedAnalysis> sharedAnalysis;
@@ -1198,7 +1230,23 @@ class AdiRootComponent final : public juce::Component,
     juce::Component *hovered_ = nullptr;
     juce::String infoText_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
-        mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_;
+        mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_, sessionArea_;
+    // The Session View's side of the root (ui_shell_session.cpp).
+    void wireSessionView();
+    bool songHoldsSession() noexcept;
+    void sessionFrame();
+    // Lays the Session View in over the arrangement's place; false when it is not shown.
+    bool placeSessionView(juce::Rectangle<int> area);
+    // Tab and F3 through the Session View's keys; true when the key switched the view.
+    bool sessionViewKey(const juce::KeyPress &);
+    void chooseLaunchQuantization();
+    session_view::MainView mainView_ = session_view::MainView::Arrangement;
+    bool sessionAvailable_ = false;
+    std::uint64_t sessionGeneration_ = ~0ull;
+    std::vector<engine::LaunchTrackStatus> sessionStatus_;
+    std::optional<session_view::Clipboard> sessionClipboard_;
+    std::optional<LaunchQuantization> launchQuantization_;
+    bool followActionsOn_ = true;
     int leftWidth_ = 0, rightWidth_ = 0;
     int shownPanelWidth(const PanelGeometry &) const noexcept;
     std::string error_;

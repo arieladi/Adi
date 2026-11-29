@@ -2,6 +2,7 @@
 #include "adi/appdata.hpp"
 #include "adi/plugin_registry.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/launch_ops.hpp"
 #include "adi/engine/sample_preview.hpp"
 #include "adi/history.hpp"
 #include "adi/interchange/midi_clip_file.hpp"
@@ -2158,6 +2159,27 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say(stored ? ref.name + " went in as " + kind + ", as this project holds it." :
                                     ref.name + " went in as " + kind + ": its plug-in catalogue does not say its kind.");
             return true;
+        };
+        // The Session View's launcher (TM-SV-05): the document's engine Session. A launch is one gesture
+        // outside Undo; the status frame is read on the window's clock.
+        root->sessionLauncher.incarnation = [this]() -> std::uint64_t {
+            return document_ ? document_->session().launchIncarnation() : 0;
+        };
+        root->sessionLauncher.readStatus = [this](std::span<engine::LaunchTrackStatus> statusRows,
+                                                  engine::LaunchStatusHeader &header) {
+            return document_ != nullptr && document_->session().readLaunchStatus(statusRows, header);
+        };
+        root->sessionLauncher.dispatch = [this](std::span<const OpRequest> ops, std::string &why) {
+            if (!document_) {
+                why = "Launching needs an open project.";
+                return false;
+            }
+            const auto result = engine::dispatchLaunchOperations(document_->session(), ops);
+            if (result.status == engine::LaunchOperationStatus::Queued)
+                return true;
+            why = result.issues.empty() ? std::string("The launch was refused.")
+                                        : result.issues.front().key + ": " + result.issues.front().problem;
+            return false;
         };
         // The control bar's Re-Enable Automation and Automation Arm (manual 25.4, 25.1; N26): the
         // session's state, through the document.

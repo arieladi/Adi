@@ -1709,6 +1709,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addChildComponent(mixerView);
     addChildComponent(mixerViewResizer);
     addChildComponent(mixViewPanel);
+    wireSessionView(); // ui_shell_session.cpp
     mixViewPanel.adoptViewState();
     arrangement.geometry.left = state_.timelineLeft;
     arrangement.geometry.scale = state_.pixelsPerQuarter;
@@ -2000,6 +2001,8 @@ void AdiRootComponent::frame() noexcept {
             arrangement.geometry.reveal(reader(), track, false))
             dirty_.mark(DirtySet::Layout);
     }
+    // The Session View follows the project and, while shown, the launcher (ui_shell_session.cpp).
+    sessionFrame();
     lastDrain_ = dirty_.drain();
     arrangement.frame((lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0);
     devices.frame(arrangement.geometry.selection.track);
@@ -2128,9 +2131,10 @@ void AdiRootComponent::resized() {
     if (fullMix) {
         for (auto *child : std::initializer_list<juce::Component*>{
                  &arrangement, &arrangement.overview, &namesBar, &mixer, &strip, &browser, &browserResizer,
-                 &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
+                 &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum,
+                 &sessionView, &viewSwitch})
             child->setVisible(false);
-        browserArea_ = mixerArea_ = mixerViewArea_ = stripArea_ = {};
+        browserArea_ = mixerArea_ = mixerViewArea_ = stripArea_ = sessionArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
         infoSpectrum.setBounds({});
         if (mixViewPanel.getParentComponent() == this) {
@@ -2274,7 +2278,17 @@ void AdiRootComponent::resized() {
                 span = span.getUnionWith(r.getHorizontalRange());
         const int barY = top + arrangement.overviewHeight();
         // The sheet's row, 26 high: it ends above Set, which stands at the ruler's foot.
-        namesBar.setBounds(span.getStart(), barY, span.getLength(), ArrangementView::kRulerHeight - 3);
+        // A song that can hold a Session View has Live's two-button switch at the top right of the
+        // tracks (ADR-0269 d2): at the bar's right end, the bar narrower by it.
+        const int switchRoom = sessionAvailable_ && span.getLength() > 2 * ViewSwitch::kWidth ? ViewSwitch::kWidth + 6 : 0;
+        namesBar.setBounds(span.getStart(), barY, span.getLength() - switchRoom, ArrangementView::kRulerHeight - 3);
+        viewSwitch.setVisible(switchRoom > 0);
+        if (switchRoom > 0) {
+            viewSwitch.setBounds(span.getEnd() - ViewSwitch::kWidth - 3,
+                                 barY + (namesBar.getHeight() - ViewSwitch::kHeight) / 2, ViewSwitch::kWidth,
+                                 ViewSwitch::kHeight);
+            viewSwitch.toFront(false);
+        }
         strip.setHead(arrangement.overviewHeight() + ArrangementView::kRulerHeight);
     }
     namesBar.setVisible(namesBar.getWidth() > 0);
@@ -2295,6 +2309,15 @@ void AdiRootComponent::resized() {
     clipResizer.setBounds(clipArea_.getX(), clipArea_.getY() - 3, clipArea_.getWidth(), 6);
     clipResizer.toFront(false);
     status.clipToggle.setToggleState(state_.clipView, juce::dontSendNotification);
+    // The Session View, when shown, takes the place of the arrangement, its track controls, their
+    // strip and the Mixer View (ui_shell_session.cpp).
+    {
+        auto sessionPlace = arrangement.getBounds();
+        for (const auto &r : {mixerArea_, stripArea_, mixerViewArea_})
+            if (!r.isEmpty())
+                sessionPlace = sessionPlace.getUnion(r);
+        (void)placeSessionView(sessionPlace);
+    }
     dirty_.mark(DirtySet::All);
 }
 void AdiRootComponent::paint(juce::Graphics &g) {
@@ -2414,8 +2437,13 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
     }
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
-    // With Use Tab Key to Move Focus off, Shift+Tab switches the Detail View.
-    // Tab's Arrangement/Session switch waits for Session View.
+    // With Use Tab Key to Move Focus off, Tab and F3 switch between the Arrangement and the Session
+    // View in a song that has one (ui_shell_session.cpp); Shift+Tab switches the Detail View.
+    if (sessionViewKey(key))
+        return true;
+    // The Session View's keys while it is shown, wherever the focus is in the window.
+    if (mainView_ == session_view::MainView::Session && sessionView.isVisible() && sessionView.keyPressed(key))
+        return true;
     const auto mods = key.getModifiers();
     const bool plainTab = key.getKeyCode() == juce::KeyPress::tabKey && !mods.isCommandDown() &&
                           !mods.isCtrlDown() && !mods.isAltDown();

@@ -44,6 +44,7 @@
 #include "knobs_device.hpp"
 #include "mix_seek_fixture.hpp"
 #include "session_view_window_fixture.hpp"
+#include "session_view_shell_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
@@ -29180,6 +29181,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--session-view-only") {
         // The Session View's panel, painted in software with no native peer (TM-SV-05).
         trace("sessionViewWindow", [&] { adi::uitest::sessionViewWindowChecks(check); });
+        trace("sessionViewShell", [&] { adi::uitest::sessionViewShellChecks(check, commands, temp.path()); });
         std::printf("%d checks, %d failures (Session View)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -33080,6 +33082,7 @@ int main(int argc, char **argv) {
         }
     }
     trace("sessionViewWindow", [&] { adi::uitest::sessionViewWindowChecks(check); });
+    trace("sessionViewShell", [&] { adi::uitest::sessionViewShellChecks(check, commands, temp.path()); });
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });

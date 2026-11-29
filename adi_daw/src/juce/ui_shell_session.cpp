@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The root's side of the Session View (TM-SV-05; ADR-0269 d1, d2): the view shown in place of the
+// arrangement, its track controls and the Mixer View; the switch between the two views (Tab, F3, the
+// two-button switch); the model rebuilt after each change of the project and the launcher's status
+// taken each frame; and what the view asks for submitted: edits as one step of Undo, launches as one
+// gesture outside it.
+#include "ui_shell.hpp"
+
+#include "adi/engine/launch_store.hpp"
+#include "adi/store.hpp"
+#include "adi/store_rows.hpp"
+#include "adi/transport_settings.hpp"
+#include "adi/ui/session_view_edits.hpp"
+
+#include <array>
+#include <exception>
+
+namespace adi::ui {
+namespace sv = session_view;
+
+namespace {
+// Live's Global Quantization chooser, in Live's order (manual 7.6), by the setting's code.
+constexpr std::array<const char *, 14> kQuantizationNames{"None", "8 Bars", "4 Bars", "2 Bars", "1 Bar",
+                                                          "1/2",  "1/2T",   "1/4",    "1/4T",   "1/8",
+                                                          "1/8T", "1/16",   "1/16T",  "1/32"};
+// A new Set's Global Quantization is 1 Bar (Live's default).
+constexpr auto kDefaultQuantization = LaunchQuantization::Bar;
+// Queued launches, stops and recordings blink on the window's clock: on and off every 250 ms. Live's
+// rate is a reading owed (the session window log, "For the director" C).
+constexpr std::int64_t kBlinkMs = 250;
+
+const char *quantizationName(LaunchQuantization q) noexcept {
+    const auto code = static_cast<std::size_t>(q);
+    return code < kQuantizationNames.size() ? kQuantizationNames[code] : kQuantizationNames[4];
+}
+} // namespace
+
+void AdiRootComponent::wireSessionView() {
+    addChildComponent(sessionView);
+    addChildComponent(viewSwitch);
+    sessionView.onOutcome = [this](const sv::Outcome &out) { (void)submitSessionOutcome(out); };
+    sessionView.onMessage = [this](const std::string &message) { say(message); };
+    sessionView.onLaunchQuantization = [this] { chooseLaunchQuantization(); };
+    sessionView.onFollowActions = [this] {
+        // Live's Follow Actions switch: a setting of the Set, outside Undo, as Play is.
+        OpRequest request;
+        request.opType = "session.setFollowActionsEnabled";
+        request.payload = Payload::object();
+        request.payload["on"] = !followActionsOn_;
+        if (const auto result = submitter_.submit(std::move(request)); !result) {
+            fail(result.error);
+            return;
+        }
+        if (afterEdit)
+            afterEdit();
+        rebuildSessionView();
+    };
+    viewSwitch.onView = [this](sv::MainView v) { (void)setMainView(v); };
+}
+
+bool AdiRootComponent::songHoldsSession() noexcept {
+    try {
+        return editStore().db().tableExists("clip_slots");
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+void AdiRootComponent::rebuildSessionView() {
+    auto &store = editStore();
+    sessionAvailable_ = songHoldsSession();
+    sessionGeneration_ = view_.generation();
+    if (!sessionAvailable_) {
+        sessionView.model.rebuild({});
+        sessionView.refresh();
+        return;
+    }
+    // Read on the message thread from the store the edits go to; a song the view cannot read shows
+    // what it last could, and the Status Bar says why.
+    try {
+        const auto projectRows = rows::readModel(store);
+        sessionView.model.rebuild(sv::modelInput(projectRows, engine::launch::readLaunchData(store, projectRows)));
+        const auto saved = readTransportSettings(store);
+        launchQuantization_ = saved.launchQuantization;
+        followActionsOn_ = saved.followActionsEnabled;
+    } catch (const std::exception &e) {
+        fail(std::string("The Session View could not read the song: ") + e.what());
+    }
+    sessionView.setLaunchQuantization(quantizationName(launchQuantization_.value_or(kDefaultQuantization)));
+    sessionView.setFollowActionsOn(followActionsOn_);
+    const auto now = view_.current();
+    sessionView.context.nextClipId = now ? audio_drop_detail::newClipId(*now) : 0;
+    sessionView.context.clipboard = sessionClipboard_ ? &*sessionClipboard_ : nullptr;
+    sessionView.keyOptions.useTabToMoveFocus = commands_.tabMovesFocus();
+    sessionView.refresh();
+}
+
+bool AdiRootComponent::setMainView(sv::MainView v) {
+    if (v == mainView_)
+        return true;
+    if (v == sv::MainView::Session) {
+        rebuildSessionView();
+        if (!sessionAvailable_)
+            return fail("This song has no Session View: it cannot hold scenes yet.");
+        // The docked Mix View stands where both views stand; the Session View takes the place back,
+        // as the Arrangement's own button does.
+        if (state_.mixView && !state_.mixViewDetached && !setMixView(false, false))
+            return false;
+    }
+    mainView_ = v;
+    resized();
+    if (v == sv::MainView::Session)
+        focusIfShowing(sessionView);
+    dirty_.mark(DirtySet::All);
+    return true;
+}
+
+bool AdiRootComponent::sessionViewKey(const juce::KeyPress &key) {
+    const auto chord = SessionViewPanel::chordOf(key);
+    if (!chord || (chord->key != sv::Key::Tab && chord->key != sv::Key::F3))
+        return false;
+    sv::KeyOptions options;
+    options.useTabToMoveFocus = commands_.tabMovesFocus();
+    const auto asked = sv::commandForKey(*chord, mainView_, options);
+    // A song without the Session tables keeps today's keys: Tab does nothing, F3 nothing.
+    if (!asked || *asked != sv::Command::ToggleView || !sessionAvailable_)
+        return false;
+    (void)setMainView(sv::toggled(mainView_));
+    return true;
+}
+
+bool AdiRootComponent::placeSessionView(juce::Rectangle<int> area) {
+    const bool showing = mainView_ == sv::MainView::Session && sessionAvailable_;
+    if (!showing) {
+        sessionView.setVisible(false);
+        sessionArea_ = {};
+        return false;
+    }
+    for (auto *child : std::initializer_list<juce::Component *>{&arrangement, &arrangement.overview, &namesBar, &mixer,
+                                                                 &strip, &mixerView, &mixerViewResizer})
+        child->setVisible(false);
+    viewSwitch.setVisible(false);
+    sessionArea_ = area;
+    sessionView.setMixerHeight(0); // the mixer strips under the columns: see the session window log
+    sessionView.setBounds(area);
+    sessionView.setVisible(true);
+    return true;
+}
+
+void AdiRootComponent::sessionFrame() {
+    if (const auto latest = view_.generation(); latest != sessionGeneration_) {
+        const bool was = sessionAvailable_;
+        if (mainView_ == sv::MainView::Session) {
+            rebuildSessionView();
+        } else {
+            sessionAvailable_ = songHoldsSession();
+            sessionGeneration_ = latest;
+        }
+        if (!sessionAvailable_)
+            mainView_ = sv::MainView::Arrangement;
+        if (was != sessionAvailable_)
+            resized();
+    }
+    if (mainView_ != sv::MainView::Session || !sessionView.isVisible())
+        return;
+    if (sessionLauncher.readStatus) {
+        engine::LaunchStatusHeader header;
+        if (sessionLauncher.readStatus(sessionStatus_, header))
+            (void)sessionView.model.applyStatus(
+                std::span<const engine::LaunchTrackStatus>(sessionStatus_.data(), header.trackCount), header);
+        else if (header.trackCount > sessionStatus_.size())
+            sessionStatus_.resize(header.trackCount); // only when the tracks grew: read again next frame
+    }
+    sessionView.context.incarnation = sessionLauncher.incarnation ? sessionLauncher.incarnation() : 0;
+    sessionView.setBlinkOn((input.ms() / kBlinkMs) % 2 == 0);
+    sessionView.refresh();
+}
+
+bool AdiRootComponent::submitSessionOutcome(const sv::Outcome &out) {
+    // The panel has said the refusal already.
+    if (!out.refusal.empty())
+        return false;
+    if (out.clipboard) {
+        // The clips' images are taken now, before a Cut's edit takes the clips away.
+        sessionClipboard_ = *out.clipboard;
+        std::string why;
+        if (!sv::snapshotClipboard(editStore(), *sessionClipboard_, why))
+            return fail(why);
+        sessionView.context.clipboard = &*sessionClipboard_;
+    }
+    bool ok = true;
+    if (!out.edits.empty() || !out.copies.empty()) {
+        if (out.copies.empty()) {
+            ok = submitEdits(out.edits);
+        } else {
+            auto prepared = sv::prepareEdit(editStore(), out, sessionClipboard_ ? &*sessionClipboard_ : nullptr);
+            if (!out.label.empty() && !prepared.requests.empty())
+                prepared.requests.front().label = out.label;
+            ok = commitEdit(std::move(prepared));
+        }
+        if (!ok)
+            return false;
+        // The selection an edit names is of what it made: applied after the rebuild it brings.
+        rebuildSessionView();
+        if (out.selection)
+            sessionView.model.select(*out.selection);
+        sessionView.refresh();
+    }
+    if (!out.launches.empty()) {
+        if (!sessionLauncher.dispatch)
+            return fail("Launching needs the audio engine, which this window has not been given.");
+        std::string why;
+        if (!sessionLauncher.dispatch(out.launches, why))
+            return fail(why.empty() ? std::string("The launch was refused.") : why);
+    }
+    if (out.capture)
+        say("Capture and Insert Scene is not wired into the window yet.");
+    if (out.rename)
+        say("Renaming in the Session View waits for its name editor.");
+    if (out.recordInto)
+        say("Session Record into a slot is not wired into the window yet.");
+    // A slot or a title selected selects its track for the window, as Live's Device View follows it.
+    if (out.selection && out.selection->track != 0 &&
+        (out.selection->focus == sv::Focus::Slot || out.selection->focus == sv::Focus::Track) &&
+        out.selection->track != session_.selection().track) {
+        auto picked = arrangement.geometry.selection;
+        picked.track = out.selection->track;
+        picked.toTrack = 0;
+        picked.picked.clear();
+        picked.clearMaterial();
+        arrangement.geometry.selection = picked;
+        publishSelection(SelectionOrigin::Other);
+    }
+    if (out.view)
+        return setMainView(*out.view);
+    return true;
+}
+
+void AdiRootComponent::chooseLaunchQuantization() {
+    juce::PopupMenu menu;
+    const auto chosen = static_cast<std::int64_t>(launchQuantization_.value_or(kDefaultQuantization));
+    const SafePointer<AdiRootComponent> safe(this);
+    for (std::size_t code = 0; code < kQuantizationNames.size(); ++code) {
+        const auto value = static_cast<std::int64_t>(code);
+        menu.addItem(kQuantizationNames[code], true, value == chosen, [safe, value] {
+            if (!safe)
+                return;
+            // Live's Global Quantization: a setting of the Set, outside Undo.
+            OpRequest request;
+            request.opType = "transport.setLaunchQuantization";
+            request.payload = Payload::object();
+            request.payload["code"] = value;
+            if (const auto result = safe->submitter_.submit(std::move(request)); !result) {
+                safe->fail(result.error);
+                return;
+            }
+            if (safe->afterEdit)
+                safe->afterEdit();
+            safe->rebuildSessionView();
+        });
+    }
+    const auto chooser = sessionView.layout().launchChooser();
+    menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(
+        sessionView.localAreaToGlobal(juce::Rectangle<int>(chooser.x, chooser.y, chooser.w, chooser.h))));
+}
+
+} // namespace adi::ui
