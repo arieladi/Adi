@@ -327,6 +327,8 @@ it touches only the Sampler's and OneShot's voice code that those suites cover.
 
 ## Next (in the mission's order)
 
+0. Round 4 starts from `local/sampler-r3` (this log's commit is its head). First a full check
+   (mode all) of that head: the last full one was of 796a0b6aa, before the Shaper.
 1. Not yet run anywhere: Linux GCC/Clang and macOS (warnings as errors). Round 3's code was
    written for them (every narrowing spelled, no braced temporaries kept as views).
 2. Envelopes: done in round 3 for the pitch, filter and Aux envelopes (slopes, Loop modes, the
