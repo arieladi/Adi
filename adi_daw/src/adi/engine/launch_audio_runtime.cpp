@@ -150,6 +150,35 @@ CueTempoUnits cueTempoUnits(std::uint32_t bpm, std::uint32_t rate) noexcept {
     return {denominator / factor,numerator / factor};
 }
 
+std::optional<std::int64_t> exactResidentRawFollow(const LaunchAudioClip& pcm,const LaunchSlot& source,
+    const LaunchSlot& target,const LaunchTransition& edge,const LaunchBlock& block,
+    std::int64_t followTick,std::uint32_t bpm) noexcept {
+    if (!bpm || block.sampleRate!=pcm.rate() || !pcm.hasDirectPcm() || pcm.usesPages() || pcm.followsTempo() ||
+        pcm.latencySamples()!=0 || pcm.legacyAperture() || !source.nativePcmClock || source.fade || source.legato ||
+        source.mode!=LaunchMode::Trigger || source.physicalStartFrame>=0 || source.physicalFrames!=0 ||
+        source.startTick<0 || source.loopStartTick<source.startTick || source.loopEndTick<=source.loopStartTick ||
+        source.endTick<source.loopEndTick || edge.sourceTick!=source.startTick || !edge.newRun || edge.fade ||
+        target.track!=source.track || !target.legato || target.fade || target.mode!=LaunchMode::Trigger ||
+        target.physicalStartFrame>=0 || target.physicalFrames!=0 || target.loopEndTick>target.loopStartTick ||
+        !target.quantization || (*target.quantization!=LaunchQuantization::None &&
+                                *target.quantization!=LaunchQuantization::Quarter)) return {};
+    const auto [ticks,frames]=cueTempoUnits(bpm,pcm.rate());
+    const auto frameAt=[&](std::int64_t tick)->std::optional<std::int64_t> {
+        if (tick<0 || tick>=exactCueTickLimit || tick%ticks!=0 || tick/ticks>exactCueFrameLimit/frames) return {};
+        return tick/ticks*frames;
+    };
+    const auto start=frameAt(source.startTick), head=frameAt(source.loopStartTick), end=frameAt(source.loopEndTick);
+    if (!start || !head || !end || static_cast<std::uint64_t>(*end)>pcm.frames() ||
+        pcm.frameForTick(source.startTick,bpm)!=*start || pcm.frameForTick(source.loopStartTick,bpm)!=*head ||
+        pcm.frameForTick(source.loopEndTick,bpm)!=*end) return {};
+    const auto due=launch_quantize::nextGridTick(std::max(followTick,edge.tick),*target.quantization,block.meters);
+    const auto launch=frameAt(edge.tick), cut=due ? frameAt(*due) : std::nullopt;
+    if (!launch || !cut || *launch!=edge.sample || *cut<=*launch ||
+        block.sampleAtTick(block.clock,edge.tick)!=*launch || block.tickAtSample(block.clock,*launch)!=edge.tick ||
+        block.sampleAtTick(block.clock,*due)!=*cut || block.tickAtSample(block.clock,*cut)!=*due) return {};
+    return (ticks+frames-1)/frames;
+}
+
 struct ConstantCueLoop {
     std::int64_t firstWrap, lapFrames;
     bool integralSourceHead, thirdSampleLap;
@@ -2235,10 +2264,28 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     }, [](void* state, const LaunchTransition& edge) noexcept -> std::optional<LaunchFollowRequest> {
         const auto& call = *static_cast<const Context*>(state);
         if (!call.follow) return std::nullopt;
-        auto next = call.follow->followOnLaunch(edge,call.view,call.incarnation,call.block.followActionsEnabled,call.seed);
+        const LaunchSlot* sourceSlot=nullptr;
+        auto next = call.follow->followOnLaunch(edge,call.view,call.incarnation,call.block.followActionsEnabled,call.seed,sourceSlot);
         if (next && next->linked && next->physicalLaps == 0 && next->request.clip) {
             const auto* source = call.media->clip(edge.newClip);
             const auto* target = call.media->clip(*next->request.clip);
+            if (source && sourceSlot && target && target->pageReader() && target->stereoOutput() &&
+                !target->followsTempo() && needsWorkerCueLease(*target) && target->rate()==source->rate() &&
+                call.fixedTempoBpm!=0 && call.fixedTempoBpm==call.media->bpm() &&
+                !call.runtime.beforeClock_ && !call.arrangementLoop && next->request.track && next->request.scene &&
+                nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),target->clip())) {
+                const auto key=std::pair{*next->request.track,*next->request.scene};
+                const auto linked=std::ranges::lower_bound(call.view.slots,key,{},[](const LaunchSlot& slot) {
+                    return std::pair{slot.track,slot.scene};
+                });
+                if (linked!=call.view.slots.end() && std::pair{linked->track,linked->scene}==key && linked->clip==target->clip()) {
+                    if (const auto lap=exactResidentRawFollow(*source,*sourceSlot,*linked,edge,call.block,next->tick,call.fixedTempoBpm)) {
+                        next->minimumMusicalLapTicks=*lap;
+                        next->nativeAuthority={call.media->pcmRevision(),edge.newRun,edge.newClip};
+                        return next;
+                    }
+                }
+            }
             // A fixed bank can forecast the wrapped musical phase. Keep the
             // original path when a prepared clock pair or Arrangement wrap
             // can rebase the pending deadline.
@@ -2660,10 +2707,15 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             call.paired[i] = {pair[i],staged.reader,staged.wraps.carryFadeAt,staged.firstReset,staged.period};
         }
     };
-    sink.currentNativeFollowBank = [](void* raw,std::uint64_t pcmRevision) noexcept {
+    sink.currentNativeFollowBank = [](void* raw,const NativeLinkedFollowAuthority& authority) noexcept {
         const auto& call = *static_cast<Context*>(raw);
-        return !call.runtime.beforeClock_ && !call.arrangementLoop &&
-            call.media->pcmRevision() == pcmRevision;
+        if (call.runtime.beforeClock_ || call.arrangementLoop || call.media->pcmRevision()!=authority.pcmRevision) return false;
+        const auto* source=call.media->clip(authority.sourceClip);
+        if (!source || source->followsTempo()) return source!=nullptr;
+        const bool sameSourceEdit=call.driver.hasSourceEdit() &&
+            call.driver.sourceEdit_.address.clip==authority.sourceClip &&
+            call.driver.sourceEdit_.address.run==authority.run;
+        return call.fixedTempoBpm!=0 && call.fixedTempoBpm==call.media->bpm() && !sameSourceEdit;
     };
     sink.rawSourceTickAfterBankChange =
         [](void* state, std::int64_t clip, std::int64_t oldAnchor, std::int64_t elapsed) noexcept

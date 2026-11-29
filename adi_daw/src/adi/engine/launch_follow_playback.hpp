@@ -58,6 +58,9 @@ public:
     [[nodiscard]] std::optional<LaunchFollowRequest> followOnLaunch(
         const LaunchTransition&, const LaunchView&, std::uint64_t incarnation,
         bool globallyEnabled, std::uint64_t passSeed) const noexcept;
+    [[nodiscard]] std::optional<LaunchFollowRequest> followOnLaunch(
+        const LaunchTransition&, const LaunchView&, std::uint64_t incarnation,
+        bool globallyEnabled, std::uint64_t passSeed, const LaunchSlot*& source) const noexcept;
 
     /// A caller uses the performed scene boundary and the scene's ordinal
     /// within the current pass. The target is a single scene gesture.

@@ -232,7 +232,7 @@ struct LaunchSink {
                                  std::uint64_t run,bool continuous) noexcept = nullptr;
     void (*stagePairedScheduledCarry)(void*,std::span<const LaunchScheduledCarryCandidate,2>) noexcept = nullptr;
     // Resolve the actual media bank in this forecast/deadline callback.
-    bool (*currentNativeFollowBank)(void*,std::uint64_t pcmRevision) noexcept = nullptr;
+    bool (*currentNativeFollowBank)(void*,const NativeLinkedFollowAuthority&) noexcept = nullptr;
     std::optional<std::int64_t> (*rawSourceTickAfterBankChange)(void*, std::int64_t clip,
         std::int64_t oldAnchorTick, std::int64_t framesSinceAnchor) noexcept = nullptr;
 };

@@ -905,7 +905,10 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
                 const auto relative = std::max(block.sample,editSample) - block.sample;
                 const auto offset = static_cast<std::int32_t>(std::min<std::int64_t>(
                     block.frames,std::max<std::int64_t>(cursor,relative)));
-                if (offset < boundary) {
+                // Saved raw Follow forecasts already defer to this region at its cut.
+                const bool tiedResidentRawFollow = offset == boundary && next == &track.follow &&
+                    (*next)->nativeAuthority && slot && slot->nativePcmClock;
+                if (offset < boundary || tiedResidentRawFollow) {
                     boundary = offset;
                     next = nullptr;
                     editRegion = true;
@@ -1667,7 +1670,7 @@ bool Launcher::currentNativeFollow(const Track& track,const Pending& pending, La
     if (!authority) return true;
     return track.run.serial == authority.run && track.run.clip == authority.sourceClip &&
         !track.run.region && !track.run.physicalRegion && !track.run.nativePlacement &&
-        sink.currentNativeFollowBank && sink.currentNativeFollowBank(sink.context,authority.pcmRevision);
+        sink.currentNativeFollowBank && sink.currentNativeFollowBank(sink.context,authority);
 }
 
 void Launcher::prefetchLinkedLegato(Track& track, const LaunchView& view, const LaunchBlock& block,

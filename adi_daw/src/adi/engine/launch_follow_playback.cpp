@@ -203,6 +203,14 @@ bool LaunchFollowPlayer::hasClipOrSceneActions(std::int64_t clip) const noexcept
 std::optional<LaunchFollowRequest> LaunchFollowPlayer::followOnLaunch(
     const LaunchTransition& transition, const LaunchView& view, std::uint64_t incarnation,
     bool globallyEnabled, std::uint64_t passSeed) const noexcept {
+    const LaunchSlot* source=nullptr;
+    return followOnLaunch(transition,view,incarnation,globallyEnabled,passSeed,source);
+}
+
+std::optional<LaunchFollowRequest> LaunchFollowPlayer::followOnLaunch(
+    const LaunchTransition& transition, const LaunchView& view, std::uint64_t incarnation,
+    bool globallyEnabled, std::uint64_t passSeed, const LaunchSlot*& source) const noexcept {
+    source=nullptr;
     if (!globallyEnabled || transition.newClip <= 0)
         return {};
     const auto entries = std::span<const Entry>(entries_.data(), entries_.size());
@@ -215,6 +223,7 @@ std::optional<LaunchFollowRequest> LaunchFollowPlayer::followOnLaunch(
     if (slot == view.slots.end() || slotAddress(*slot) != address || slot->clip != entry->clip)
         return {};
 
+    source=&*slot;
     FollowClipClock clock{transition.tick, transition.sourceTick, slot->endTick, {}};
     if (slot->loopEndTick > slot->loopStartTick)
         clock.loop = FollowSourceLoop{slot->loopStartTick, slot->loopEndTick};

@@ -1234,16 +1234,23 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
             "the warm cue is sample-exact through track PDC and the cold cue keeps the old run with no late replay");
 }
 
-enum class WorkerFollowCase { Warm, Cold, Manual, Stop };
-enum class WorkerFollowSource { Physical, Native, Aligned };
+enum class WorkerFollowCase { Warm, Cold, Manual, Stop, Region, RegionTie };
+enum class WorkerFollowSource { Physical, Native, Aligned, ResidentRaw };
+
+constexpr float rawFollowWitness(std::int64_t frame,std::size_t channel,bool target=false) {
+    const auto sign=target ? -1.F : 1.F;
+    return channel==0 ? sign*(.55F+static_cast<float>((frame*29)%251)/4096.F) :
+                       -sign*(.6F+static_cast<float>((frame*43)%257)/4096.F);
+}
 
 void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                         WorkerFollowSource sourceKind = WorkerFollowSource::Physical) {
     const auto physical = sourceKind == WorkerFollowSource::Physical;
     const auto aligned = sourceKind == WorkerFollowSource::Aligned;
+    const auto residentRaw = sourceKind == WorkerFollowSource::ResidentRaw;
     constexpr int savedStart = 2400;
-    const auto loopHead = physical ? 124800 : 29280;
-    const auto loopEnd = physical ? 134400 : 39937;
+    const auto loopHead = physical ? 124800 : residentRaw ? 29250 : 29280;
+    const auto loopEnd = physical ? 134400 : residentRaw ? 39900 : 39937;
     const auto firstEnd = loopEnd - savedStart, period = loopEnd - loopHead;
     constexpr int cue = 18*8192-1, manualCue = 16*8192-1, cutFrames = blockFrames-17;
     constexpr std::uint64_t incarnation = 113;
@@ -1254,6 +1261,8 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     const auto cold = testCase == WorkerFollowCase::Cold;
     const auto manual = testCase == WorkerFollowCase::Manual;
     const auto stop = testCase == WorkerFollowCase::Stop;
+    const auto region = testCase == WorkerFollowCase::Region;
+    const auto regionTie = testCase == WorkerFollowCase::RegionTie;
     const auto frameToTick = [](int frame) {
         return static_cast<std::int64_t>(std::llround(static_cast<double>(frame)*quarter/(rate/2)));
     };
@@ -1273,10 +1282,32 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     addSlot(*store,101,10,.55f,extent,phaseAt(due+140),false);
     addSlot(*store,102,20,-.8f,extent,cue+40,true);
     if (manual) addSlot(*store,103,30,-.7f,extent,manualCue+40,true);
+    if (residentRaw) {
+        constexpr auto frames=240000u;
+        std::vector<float> signedPcm(frames*2);
+        for (const auto clip:{101,102}) {
+            for (std::uint32_t frame=0;frame<frames;++frame)
+                for (std::size_t channel=0;channel<2;++channel)
+                    signedPcm[static_cast<std::size_t>(frame)*2+channel]=rawFollowWitness(frame,channel,clip==102);
+            const auto path=folder.path()/(std::to_string(clip)+".wav");
+            {
+                audio::WavWriter writer(path,rate,2,audio::WavFormat::Float32);
+                writer.write(signedPcm.data(),frames);
+                writer.close();
+            }
+            const auto hash=media::blake3File(path);
+            require(static_cast<bool>(hash),"hash the genuinely signed saved stereo raw and R3 source images");
+            SQLite::Statement update(db,"UPDATE media_files SET hash_blake3=? WHERE id=?");
+            update.bind(1,hash.hex); update.bind(2,clip); update.exec();
+        }
+    }
     db.exec("UPDATE clip_launch SET launch_quant=1,follow_enabled=1,follow_linked=1,"
             "follow_loop_count=1,follow_a=4 WHERE clip_id=101;"
             "UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL WHERE id>=102");
-    if (physical)
+    if (residentRaw)
+        db.exec("UPDATE audio_clips SET warp_enabled=0,warp_markers=NULL WHERE clip_id=101;"
+                "UPDATE clip_launch SET ram_mode=1 WHERE clip_id=101");
+    else if (physical)
         db.exec("UPDATE audio_clips SET warp_enabled=0,warp_markers=NULL WHERE clip_id=101;"
                 "UPDATE clip_launch SET ram_mode=1 WHERE clip_id=101;"
                 "UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,length_ns=4500000000 WHERE id=101");
@@ -1331,9 +1362,18 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     require(target && outgoing && target->pageReader() && target->latencySamples() == 2048 &&
             !target->allWorkerPhasesPrimed() && problems.empty() &&
             bank->view().slots.front().physicalStartFrame == (physical ? savedStart : -1) &&
-            outgoing->followsTempo() == (!physical && !aligned) &&
+            outgoing->followsTempo() == (!physical && !aligned && !residentRaw) &&
             outgoing->latencySamples() == (aligned ? 2048 : 0),
             "prepare the requested outgoing loop and a long aligned incoming source");
+    if (residentRaw) {
+        const auto view=bank->view();
+        const auto& source=view.slots.front();
+        require(source.nativePcmClock && source.physicalFrames==0 && outgoing->hasDirectPcm() &&
+                !outgoing->usesPages() && !outgoing->legacyAperture() && source.startTick==frameToTick(savedStart) &&
+                source.loopStartTick==frameToTick(loopHead) && source.loopEndTick==frameToTick(loopEnd) &&
+                store->db().execAndGet("SELECT ram_mode FROM clip_launch WHERE clip_id=101").getInt()==1,
+                "the real caller is the tick-only saved resident native raw loop");
+    }
     auto& pages = *target->pageReader();
     struct ResumeOnExit { Gate& gate; ~ResumeOnExit(){ gate.resume.store(true,std::memory_order_release); } } resume{gate};
     auto runtime = std::make_shared<LaunchAudioRuntime>(bank,std::vector<std::int64_t>{1},blockFrames);
@@ -1347,6 +1387,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
     transport.play();
     const auto finish = due+delay+blockFrames+100;
     std::vector<float> pcm(static_cast<std::size_t>(finish));
+    std::vector<float> rightPcm(residentRaw ? pcm.size() : 0);
     struct Trace { std::array<LaunchTransition,4> edges{}; std::size_t count = 0; } trace;
     const auto through = [&](int end) {
         while (transport.position() < end) {
@@ -1362,7 +1403,8 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                 return std::llround(static_cast<const TempoMap*>(raw)->ticksToSeconds(tick)*rate);
             };
             std::array<float,blockFrames> right{};
-            float* channels[]{pcm.data()+transport.position(),right.data()};
+            float* channels[]{pcm.data()+transport.position(),
+                residentRaw ? rightPcm.data()+transport.position() : right.data()};
             NodeIo io;
             io.out = channels;
             io.channels = 2;
@@ -1374,7 +1416,7 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                     [](void* opaque,const LaunchTransition& edge,std::int64_t) noexcept {
                         auto& report = *static_cast<Trace*>(opaque);
                         if (report.count < report.edges.size()) report.edges[report.count++] = edge;
-                    });
+                    },nullptr,nullptr,nullptr,residentRaw ? 120u : 0u);
                 source->process(io);
                 runtime->finish();
             }
@@ -1417,11 +1459,59 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
             "a Linked Follow does not occupy public queued status");
     const auto oldRun = rows[0].run;
     require(observed(cold ? gate.entered : gate.warmed),"private forecast requests the exact far R3 PCM pages");
-    std::array<float,cutFrames> expected{};
-    if (testCase == WorkerFollowCase::Warm) {
+    if (residentRaw && cold) {
         const audio::CallbackScope callback;
-        require(pages.read(102,cue,cutFrames,false),"measure the exact aligned cue");
-        std::ranges::copy(pages.channel(0),expected.begin());
+        require(pages.reserveWorkerCue(102,cue,1,false),"the actual first sample on page 17 is already warm");
+        pages.releaseCue(102);
+        require(!pages.reserveWorkerCue(102,cue,cutFrames,false),"the actual mandatory page 18 remains cold");
+    }
+    std::array<float,cutFrames> expected{}, expectedRight{};
+    if (testCase == WorkerFollowCase::Warm) {
+        std::shared_ptr<const LaunchAudioProject> separate;
+        auto* oracle=&pages;
+        if (residentRaw) {
+            separate=prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,incarnation+1,problems);
+            const auto* item=separate ? separate->clip(102) : nullptr;
+            require(item && item->pageReader() && item->pageReader()!=&pages && problems.empty(),
+                    "prepare independent signed aligned pages from the saved target");
+            oracle=item->pageReader();
+            { const audio::CallbackScope callback; oracle->prefetch(102,cue); }
+            require(waitUntil([&] {
+                const audio::CallbackScope callback;
+                if (!oracle->reserveWorkerCue(102,cue,cutFrames,false)) return false;
+                oracle->releaseCue(102);
+                return true;
+            }),"wait for the independent complete target suffix");
+        }
+        const audio::CallbackScope callback;
+        require(oracle->read(102,cue,cutFrames,false),"measure the exact aligned cue");
+        std::ranges::copy(oracle->channel(0),expected.begin());
+        if (residentRaw) std::ranges::copy(oracle->channel(1),expectedRight.begin());
+    }
+    if (residentRaw && region) {
+        through(600);
+        const LaunchClipRegionEdit edit{1,101,incarnation,oldRun,
+            {frameToTick(savedStart),frameToTick(240000),LaunchClipLoopRegion{frameToTick(loopHead),frameToTick(loopEnd)}},
+            ClipUpdateRate::None};
+        require(runtime->postRegionEdit(driver,edit,transport.position()),"post a live region that supersedes the saved run authority");
+        through(600+blockFrames);
+        require(driver.readStatus(rows,status) && rows[0].run==oldRun && rows[0].hasLiveRegion,
+                "the applied region keeps the old run and supersedes its pending private cue");
+    }
+    if (residentRaw && regionTie) {
+        through(due-17);
+        {
+            const audio::CallbackScope callback;
+            require(pages.reserveWorkerCue(102,cue,blockFrames,false),"the same-sample region competes with a complete warm cue");
+            pages.releaseCue(102);
+        }
+        const LaunchClipRegionEdit edit{1,101,incarnation,oldRun,
+            {frameToTick(savedStart),frameToTick(240000),LaunchClipLoopRegion{frameToTick(loopHead),frameToTick(loopEnd)}},
+            ClipUpdateRate::Quarter};
+        require(runtime->postRegionEdit(driver,edit,transport.position()),"post the old run region on the Follow quarter");
+        through(due+cutFrames);
+        require(driver.readStatus(rows,status) && rows[0].run==oldRun && rows[0].hasLiveRegion && trace.count==1,
+                "the region at the exact cue sample supersedes the Follow on its original run");
     }
     if (manual || stop) {
         through(noGrid ? due : due-blockFrames);
@@ -1468,6 +1558,26 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
                : (trace.count == 1 && rows[0].run == oldRun &&
                   (physical ? pcm[static_cast<std::size_t>(heard+140)] == .55f
                             : *std::max_element(pcm.begin()+heard+124,pcm.begin()+heard+157) > .45f));
+    if (residentRaw) {
+        for (int frame=0;frame<(warm ? heard+cutFrames : finish);++frame) {
+            for (std::size_t channel=0;channel<2;++channel) {
+                const auto logical=frame-delay;
+                const auto phase=logical<firstEnd ? savedStart+logical : phaseAt(logical);
+                const auto wanted=logical<0 || (stop && logical>=due) ? 0.F :
+                    warm && logical>=due ? (channel==0 ? expected : expectedRight)[static_cast<std::size_t>(logical-due)] :
+                    rawFollowWitness(phase,channel);
+                const auto actual=(channel==0 ? pcm : rightPcm)[static_cast<std::size_t>(frame)];
+                if (actual!=wanted) {
+                    std::fprintf(stderr,"resident raw Follow %d: signed mismatch at %d channel %zu: %.9g vs %.9g\n",
+                                 static_cast<int>(testCase),frame,channel,actual,wanted);
+                    throw std::runtime_error("the entire old prefix and selected aligned suffix match independent signed PCM");
+                }
+            }
+        }
+        require(!warm || (trace.edges[1].oldRun==oldRun && trace.edges[1].newRun!=oldRun &&
+                trace.edges[1].sourceTick==frameToTick(cue-inherited)+frameToTick(inherited)),
+                "the exact inherited saved tick starts the one-shot on a new run");
+    }
     std::printf("Linked worker Legato %s source %d case %d: cut %d, cue %d, clip %lld, transitions %zu, underruns %u\n",
                 noGrid ? "None" : "Quarter",static_cast<int>(sourceKind),static_cast<int>(testCase),due,cue,
                 static_cast<long long>(rows[0].clip),trace.count,pages.underrunSamples());
@@ -1731,6 +1841,11 @@ int main() {
         for (const auto testCase : {WorkerCueCase::Warm,WorkerCueCase::ColdCue,WorkerCueCase::RepeatWrap,
                                     WorkerCueCase::ColdRepeatStart})
             workerLegato(testCase,true);
+        for (const auto noGrid:{false,true})
+            for (const auto testCase:{WorkerFollowCase::Warm,WorkerFollowCase::Cold,WorkerFollowCase::Stop})
+                linkedWorkerLegato(noGrid,testCase,WorkerFollowSource::ResidentRaw);
+        linkedWorkerLegato(false,WorkerFollowCase::Region,WorkerFollowSource::ResidentRaw);
+        linkedWorkerLegato(false,WorkerFollowCase::RegionTie,WorkerFollowSource::ResidentRaw);
         workerTempoScene(SceneCase::Restart);
         workerTempoScene(SceneCase::Legato);
         retainedWorkerTempoScene(false);
