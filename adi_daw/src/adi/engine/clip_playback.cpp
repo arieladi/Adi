@@ -2910,6 +2910,25 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                     if (!complete) { releaseAll(); return false; }
                     if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
                 }
+            } else if (canLeaseTonesHead && clip->loopLength > 0 && target.looping()) {
+                const auto lastTime = target.sampleAt(frames-1);
+                const auto nextTime = target.sampleAt(frames);
+                const auto nextSource = clip->sourceAt(nextTime);
+                if (nextSource >= 0) {
+                    const bool transportWrap = lastTime == target.loopEnd()-1 && nextTime == target.loopBegin();
+                    const bool clipWrap = nextSource == clip->loopBegin &&
+                        clip->sourceAt(lastTime) == clip->loopBegin+clip->loopLength-1;
+                    if (transportWrap || clipWrap) {
+                        // At a tie the actual transport sample chooses the
+                        // source head, including the clip's visible extent.
+                        const auto head = nextSource/clip->pageFrames;
+                        if (head != required.front()) {
+                            const auto requested=clip->wanted(target,frames,true,&complete);
+                            if (!complete) { releaseAll(); return false; }
+                            if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
+                        }
+                    }
+                }
             }
             for(const auto number:required) {
                 if(number<0)continue;
