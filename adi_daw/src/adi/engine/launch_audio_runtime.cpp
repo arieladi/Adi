@@ -1669,7 +1669,19 @@ bool LaunchAudioRuntime::freezeIdleClock(LaunchAudioDriver& driver, const Launch
     installed.sample = transport.position();
     installed.incarnation = incarnation();
     installed.followPass = driver.pass_;
-    return driver.launcher_.freezeIdleClock(installed);
+    const auto slots = project_->view().slots;
+    const LaunchSlot* residentRaw = nullptr;
+    if (slots.size() == 1 && transport.streamedFrames() > 0) {
+        const auto& slot = *slots.data();
+        const auto* pcm = project_->clip(slot.clip);
+        if (pcm && pcm->hasDirectPcm() && !pcm->usesPages() && pcm->rate() == installed.sampleRate &&
+            slot.nativePcmClock && !slot.physicalLoopBeginFrame && !slot.physicalLoopEndFrame &&
+            slot.physicalStartFrame >= 0 && slot.physicalFrames > 0 &&
+            slot.physicalStartFrame <= std::numeric_limits<std::int64_t>::max() - slot.physicalFrames &&
+            static_cast<std::uint64_t>(slot.physicalStartFrame + slot.physicalFrames) <= pcm->frames())
+            residentRaw = &slot;
+    }
+    return driver.launcher_.freezeIdleClock(installed,residentRaw);
 }
 
 void LaunchAudioRuntime::releaseIdleClock(LaunchAudioDriver& driver) const noexcept {
@@ -2047,7 +2059,6 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             }
         }
     }
-    driver.beginSourceCallback();
     if (!driver.wasPlaying_ || transport.streamedFrames() == 0) ++driver.pass_;
     driver.wasPlaying_ = true;
     block.incarnation = project_->incarnation();
@@ -2647,13 +2658,17 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         block.reanchorAudioSources = context.previousMedia != nullptr;
         context.view = context.media->view();
         context.view.tracks = tracks_;
-        driver.beginSourceSlice(block,*context.media,tracks_);
-        if (!driver.launcher_.idleClockFrozen(block))
+        if (!driver.launcher_.idleClockFrozen(block)) {
+            // The frozen clock prefix defers source replacement just like
+            // launch, region and gain ingress.
+            if (context.offset == 0) driver.beginSourceCallback();
+            driver.beginSourceSlice(block,*context.media,tracks_);
             driver.gains_.begin(block, tracks_, gainRevision(), &driver,
                 [](const void* raw, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept {
                     const auto* retained = static_cast<const LaunchAudioDriver*>(raw)->retainedFor(track,clip,run);
                     return retained ? retained->gainRevision : std::uint64_t{0};
                 });
+        }
         if (!driver.launcher_.process(block, context.view, sink))
             break;
         driver.lastMediaBpm_ = context.media->bpm();

@@ -272,9 +272,9 @@ public:
     // Freeze an empty ingress at an exact old-clock cut, then resolve only
     // uncontested Scene actions. Commands seen before freezing use the normal path.
     bool freezeTimedScenePrefix(const LaunchBlock&, std::uint64_t token) noexcept;
-    // Driver only. A zero-token prefix protects an idle shared bank for one
-    // physical clock cut and defers ingress until the next callback.
-    [[nodiscard]] bool freezeIdleClock(const LaunchBlock&) noexcept;
+    // Driver only. Freeze one clock cut in a shared bank. A proven resident
+    // one-shot may continue for this full block. Defer ingress to the next callback.
+    [[nodiscard]] bool freezeIdleClock(const LaunchBlock&, const LaunchSlot* residentRaw = nullptr) noexcept;
     [[nodiscard]] bool idleClockFrozen(const LaunchBlock&) const noexcept;
     void releaseIdleClock() noexcept;
     void abandonSelectedScene(std::uint64_t token) noexcept;
