@@ -20705,6 +20705,70 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     host.removeChildComponent(&root);
     document->release();
 }
+void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "plugin-editor-export.adi", true, {}, error);
+    check(document != nullptr, "a project for the Export editor lock");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "plugin-editor-export");
+    root.setSize(1200, 720);
+    root.frame();
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    root.pluginHost = &host;
+    const auto visible = AdiRootComponent::pluginWindowKey(101);
+    const auto hidden = AdiRootComponent::pluginWindowKey(102);
+    const auto unopened = AdiRootComponent::pluginWindowKey(103);
+    int opened = 0;
+    const auto makeEditor = [] {
+        auto editor = std::make_unique<juce::Component>();
+        editor->setSize(320, 200);
+        return editor;
+    };
+    root.pluginEditor = [&](std::int64_t, std::string &) {
+        ++opened;
+        AdiRootComponent::PluginEditorView editor;
+        editor.view = makeEditor();
+        return editor;
+    };
+    check(host.openView(visible, 101, makeEditor(), {}, false) &&
+              host.openView(hidden, 102, makeEditor(), {}, false), "two software editor windows open");
+    auto *window = host.window(visible);
+    auto *hiddenWindow = host.window(hidden);
+    if (!window || !hiddenWindow)
+        return;
+    auto *content = host.content(visible);
+    window->setVisible(true); // Exercise visibility of the same wrapper used by a native editor.
+    host.show(hidden, false);
+    check(window->getPeer() == nullptr && hiddenWindow->getPeer() == nullptr,
+          "the editor windows have no native peer");
+
+    root.setEnabled(false); // Foreground Export owns input.
+    check(host.contains(visible) && host.content(visible) == content && !window->isVisible() && !window->isEnabled(),
+          "Export hides and disables the open editor without destroying it");
+    const bool focused = root.openPluginWindow(101);
+    const bool openedWhileLocked = root.togglePluginWindow(103, true);
+    check(!focused && !openedWhileLocked && opened == 0 && !host.contains(unopened),
+          "editor show requests are refused before opening or focusing plug-in content");
+    if (openedWhileLocked)
+        host.close(unopened);
+    check(!host.openView(AdiRootComponent::pluginWindowKey(104), 104, makeEditor(), {}, false),
+          "the host itself refuses another plug-in editor during Export");
+    host.show(visible, true);
+    host.ownerMinimised(true);
+    host.ownerMinimised(false);
+    check(!window->isVisible() && !host.shown(visible) && !host.shown(hidden),
+          "visibility and owner restoration cannot reveal an editor during Export");
+
+    root.setEnabled(true);
+    check(host.contains(visible) && host.content(visible) == content && window->isEnabled() && window->isVisible() &&
+              host.shown(visible) && host.contains(hidden) && !host.shown(hidden),
+          "after Export the same visible editor returns and the user-hidden one stays hidden");
+    const auto openedBefore = opened;
+    check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened),
+          "a fresh editor request works again after Export");
+}
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window
 // at its own size, never scaled, and a second closes it; one window at a time unless Ctrl/Cmd or
@@ -30895,6 +30959,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--export-plugin-editors-only") {
+        pluginEditorsDuringExport(commands, temp.path());
+        std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
         appearanceSettingsView(settings, commands, temp.path());
         settingsInfoView(temp.path());
@@ -34896,6 +34965,7 @@ int main(int argc, char **argv) {
     trace("stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
     trace("deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
     trace("pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
+    trace("pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });

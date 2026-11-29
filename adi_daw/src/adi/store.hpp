@@ -339,6 +339,9 @@ private:
                                                       const std::shared_ptr<media::ProjectFileLease>&);
     friend class StoreFileSave;
     friend class ui::ProjectDocument;
+    friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
+    [[nodiscard]] bool beginFileExport();
+    void endFileExport() noexcept;
     bool exportInProgress_ = false;
     bool exportCaptureActive_ = false;
     CopyState saveCopyImpl(const std::filesystem::path&, StoreFileCollision, StoreCopyPolicy,

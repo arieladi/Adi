@@ -9,6 +9,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
@@ -21,6 +22,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 #include <cstdio>
@@ -62,6 +64,105 @@ std::string historyBytes(Store& s) {
 }
 bool resolves(Store& s) {
     std::string error;return media::resolveMedia(media::projectFolder(s),media::mediaRow(s.db(),10),error).is_absolute();
+}
+void exportFileOperations() {
+    Fixture fixture;
+    const auto project = fixture.source;
+    fixture.store.reset();
+    std::string error;
+    auto document = ui::ProjectDocument::open(project, false, {}, error);
+    check(document != nullptr, "export file gate: open a file-backed document");
+    if (!document) return;
+    auto& store = document->store();
+    constexpr std::int64_t stamp = 1'800'000'000'000'000;
+    const auto refused = [](const StoreFileResult& result) {
+        if (!result.ok && result.error.find("export") == std::string::npos)
+            std::printf("unexpected refusal: %s\n", result.error.c_str());
+        return !result.ok && result.error.find("export") != std::string::npos;
+    };
+    const auto syncTarget = fixture.target("sync");
+    const auto stagedTarget = fixture.target("staged");
+    const auto pinnedTarget = fixture.target("pinned");
+    const auto readerTarget = fixture.target("second-connection");
+    const auto sessionTarget = fixture.target("session");
+    StoreFileSave pinned;
+    check(store.prepareFileSave(pinnedTarget, StoreSaveKind::copy, pinned).ok,
+          "export file gate: pin a copy without starting its worker");
+    if (!document->beginExport() || !document->exportReady()) {
+        check(false, ("export file gate: begin a stopped export. " + document->error()).c_str());
+        return;
+    }
+    check(refused(store.saveCopy(syncTarget)) && !fs::exists(syncTarget),
+          "export file gate: direct Save a Copy refuses before publishing");
+    check(refused(store.saveSessionCopy(sessionTarget)) && !fs::exists(sessionTarget),
+          "export file gate: direct session copy refuses before publishing");
+    StoreFileSave staged;
+    check(refused(store.prepareFileSave(stagedTarget, StoreSaveKind::copy, staged)) && !fs::exists(stagedTarget),
+          "export file gate: low-level copy preparation refuses");
+    const auto writePinned = std::async(std::launch::async, [&] { return pinned.write(); }).get();
+    check(refused(writePinned) && !fs::exists(pinnedTarget),
+          "export file gate: a pinned copy cannot write while exporting");
+    backup::Job stagedBackup;
+    const auto folder = backup::directoryFor(project);
+    check(refused(backup::prepare(store, stamp, stagedBackup)) && stagedBackup.path.empty() && !fs::exists(folder),
+          "export file gate: queued backup refuses before creating its folder");
+    const auto directBackup = std::async(std::launch::async, [=] { return Store::writeProjectBackup(project, stamp); }).get();
+    check(refused(directBackup) && !fs::exists(folder),
+          "export file gate: path-only backup refuses before creating its folder");
+    auto alias = project.parent_path() / "." / project.filename();
+    StoreError readerError{};
+    auto reader = Store::open(alias, readerError, true);
+    check(reader && refused(reader->saveCopy(readerTarget)) && !fs::exists(readerTarget),
+          "export file gate: an independently opened reader cannot copy the same project");
+    std::error_code linkError;
+    const auto hardLink = project.parent_path() / "Same project.adi";
+    fs::create_hard_link(project, hardLink, linkError);
+    if (!linkError) alias = hardLink;
+    const auto writeBackup = std::async(std::launch::async, [=] { return Store::writeProjectBackup(alias, stamp); }).get();
+    check(refused(writeBackup) && Store::projectBackups(project).empty() && !fs::exists(folder),
+          "export file gate: path-only backup rejects an alias of the exporting database");
+    const auto unrelatedPath = project.parent_path() / "Unrelated.adi";
+    auto unrelated = Store::create(unrelatedPath, readerError);
+    check(unrelated && unrelated->saveCopy(fixture.target("unrelated")).ok,
+          "export file gate: a different database can concurrently save a copy");
+    document->endExport();
+    if (!writePinned.ok)
+        check(pinned.write().ok && fs::exists(pinnedTarget), "export file gate: the pinned copy retries after export");
+    const auto resumedTarget = fixture.target("resumed");
+    check(store.saveCopy(resumedTarget).ok && fs::exists(resumedTarget), "export file gate: copies resume after export");
+    check(Store::writeProjectBackup(project, stamp + 1).ok, "export file gate: path-only backup resumes after export");
+    backup::Job resumedBackup;
+    check(backup::prepare(store, stamp + 2, resumedBackup).ok && backup::write(resumedBackup).file.ok,
+          "export file gate: queued backup preparation and writing resume after export");
+
+    StoreFileSave writing;
+    const auto writingTarget = fixture.target("writing");
+    const bool prepared = store.prepareFileSave(writingTarget, StoreSaveKind::copy, writing).ok;
+    check(prepared, "export file gate: prepare a copy that will overlap admission");
+    if (!prepared) return;
+    std::promise<void> reached, release;
+    auto reachedWorker = reached.get_future();
+    auto releaseWorker = release.get_future();
+    auto worker = std::async(std::launch::async, [&] {
+        bool held = false;
+        return writing.write({}, [&](StoreSaveProgress progress) {
+            if (!held && progress.phase == StoreSavePhase::copying) {
+                held = true;
+                reached.set_value();
+                releaseWorker.wait_for(std::chrono::seconds(8));
+            }
+        });
+    });
+    const bool writingActive = reachedWorker.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const bool exportAdmitted = writingActive && document->beginExport();
+    if (exportAdmitted) document->endExport();
+    release.set_value();
+    const auto written = worker.get();
+    check(writingActive && !exportAdmitted && document->error().find("save") != std::string::npos,
+          "export file gate: an already writing low-level copy prevents export admission");
+    check(written.ok && document->beginExport(), "export file gate: a completed worker releases its admission");
+    document.reset();
+    check(Store::writeProjectBackup(project, stamp + 3).ok, "export file gate: closing the Store releases admission");
 }
 void projectBackups() {
     Fixture fixture;
@@ -735,5 +836,28 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
-    std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
+int main(int argc, char** argv) {
+    try {
+        exportFileOperations();
+        if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
+            projectBackups();
+            backupFolderSpelling();
+            automaticProjectBackups();
+            copiesAndSwitches();
+            sessionCopies();
+            sharedCopyPrivacy();
+            namedSaveAsKeepsMediaReferences();
+            refusalsAndMissingMedia();
+            readOnlySource();
+            historyBranches();
+            symlinkedDestination();
+            checkpointRelocation();
+            unknownMajorAndReaders();
+            stagedFileSaves();
+        }
+    } catch (const std::exception& error) {
+        check(false, error.what());
+    }
+    std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}

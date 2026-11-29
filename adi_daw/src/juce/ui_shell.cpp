@@ -1872,7 +1872,13 @@ std::string AdiRootComponent::pluginWindowKey(std::int64_t device) { return "plu
 bool AdiRootComponent::pluginWindowOpen(std::int64_t device) const {
     return pluginHost != nullptr && pluginHost->contains(pluginWindowKey(device));
 }
+void AdiRootComponent::enablementChanged() {
+    if (pluginHost)
+        pluginHost->setPluginEditorsEnabled(isEnabled());
+}
 bool AdiRootComponent::openPluginWindow(std::int64_t device) {
+    if (!isEnabled())
+        return false;
     if (!pluginWindowOpen(device)) return togglePluginWindow(device, false);
     pluginWindowsShown_ = true;
     commands_.manager.commandStatusChanged();
@@ -1881,6 +1887,8 @@ bool AdiRootComponent::openPluginWindow(std::int64_t device) {
     return true;
 }
 bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
+    if (!isEnabled())
+        return false;
     if (pluginHost == nullptr || !pluginEditor)
         return fail("Plug-in windows open in the application.");
     const auto key = pluginWindowKey(device);
@@ -1891,6 +1899,8 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     // The editor first: a plug-in that has none refuses before any other window closes.
     std::string why;
     auto editor = pluginEditor(device, why);
+    if (!isEnabled())
+        return false; // The plug-in's opener may have pumped messages that started Export.
     if (!editor.view)
         return fail(why.empty() ? "This device has no plug-in window." : why);
     // One plug-in window at a time unless Multiple Plug-In Windows is on, or Ctrl/Cmd is held
@@ -1946,6 +1956,8 @@ void AdiRootComponent::pluginAdded(std::int64_t device) {
     autoOpenFrames_ = 60;
 }
 void AdiRootComponent::followPluginWindows() {
+    if (!isEnabled())
+        return;
     // Auto-Open (WIN-03): the added plug-in's window, once the feed knows its track and name for the
     // title. One the feed never shows within the frames given is let go.
     if (autoOpen_ != 0) {

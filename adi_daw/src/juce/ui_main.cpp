@@ -405,6 +405,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 quitExportProbe_ = std::make_shared<QuitExportProbe>(juce::File(args[++i].unquoted()));
             else if (a == "--export-drop-probe" && i + 1 < args.size())
                 exportDropProbe_ = juce::File(args[++i].unquoted());
+            else if (a == "--export-doors-probe" && i + 1 < args.size())
+                exportDoorsProbe_ = juce::File(args[++i].unquoted());
             else if (a.startsWithChar('-')) {
                 setApplicationReturnValue(2);
                 quit();
@@ -927,6 +929,18 @@ class AdiApplication final : public juce::JUCEApplication,
             reportAudioExport("Wait for the audio import to finish before exporting.");
             return;
         }
+        if (chooser_ || chooserHistory_ || replaceProjectPrompt_) {
+            reportAudioExport("Close the open file dialog before exporting.");
+            return;
+        }
+        if (export_.joinable()) {
+            reportAudioExport("Wait for Collect and Export to finish before exporting audio.");
+            return;
+        }
+        if (backupJob_.valid()) {
+            reportAudioExport("Wait for the project backup to finish before exporting.");
+            return;
+        }
         try {
             if (const auto error = exportAdmissionError(c); !error.empty()) {
                 reportAudioExport(error);
@@ -1149,13 +1163,15 @@ class AdiApplication final : public juce::JUCEApplication,
             const bool hide = !completion.output.empty() || audioExport_->lease->stopToken().stop_requested();
             if (audioExport_->documentLocked) {
                 document_->endExport();
-                root_->setEnabled(true);
-                commands_->manager.commandStatusChanged();
                 exportWindow_->exitModalState(0);
             }
-            audioExport_.reset();
             if (hide)
                 exportWindow_->setVisible(false);
+            if (audioExport_->documentLocked) {
+                root_->setEnabled(true);
+                commands_->manager.commandStatusChanged();
+            }
+            audioExport_.reset();
         }
         if (exportPage_)
             exportPage_->showDone(completion.message);
@@ -3516,6 +3532,90 @@ class AdiApplication final : public juce::JUCEApplication,
             finish(false, e.what());
         }
     }
+    void runExportDoorsProbe() {
+        int failed = 0;
+        const auto check = [&](bool ok, std::string_view name) {
+            std::fprintf(stderr, "Export admission %s: %.*s\n", ok ? "PASS" : "FAIL",
+                         static_cast<int>(name.size()), name.data());
+            if (!ok)
+                ++failed;
+        };
+        ExportChoices choices;
+        choices.lengthTicks = textproj::kWhole;
+        const auto accept = [&] {
+            if (!exportWindow_ || !exportWindow_->isVisible())
+                openExport(choices);
+            const ExportPicker picker{installGeneration_, document_->store().path(), exportPage_};
+            acceptExportDestination(exportPage_->choices(), exportDoorsProbe_, false, picker);
+        };
+        const auto refused = [&](std::string_view reason) {
+            return !audioExport_ && !document_->exporting() && !render::currentHeavyJob() &&
+                   root_->error().find(reason) != std::string::npos;
+        };
+        const auto cancelAttempt = [&] {
+            requestAudioExportCancel();
+            pollAudioExport();
+        };
+
+        openExport(choices);
+        if (!exportPage_ || exportWindow_->getPeer() || window_->getPeer()) {
+            check(false, "the Export page must have no native peer");
+        } else {
+            // Exercise the same owner state a Save As chooser holds without launching a native dialog.
+            chooser_ = std::make_unique<juce::FileChooser>("Save fixture", exportDoorsProbe_, "*.adi", false);
+            accept();
+            check(refused("dialog"), "an open Save dialog excludes Audio Export");
+            cancelAttempt();
+            chooser_.reset();
+
+            std::promise<BackupJobResult> backup;
+            backupJob_ = backup.get_future();
+            accept();
+            check(refused("backup"), "a timed backup already in flight excludes Audio Export");
+            cancelAttempt();
+            backup.set_value({});
+            (void)backupJob_.get();
+
+            // The real archive worker waits at its first ZIP checkpoint until admission is tested.
+            const auto archive = std::make_shared<QuitExportProbe>(exportDoorsProbe_.getSiblingFile("Held.zip"));
+            collectAndExport(archive->zip, {{}, [archive](media::ArchiveProgress progress) {
+                if (progress.phase == media::ArchivePhase::WriteArchive && !archive->checkpoint.exchange(true))
+                    archive->watchdog.store(!archive->resume.try_acquire_for(std::chrono::seconds(3)));
+            }});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (exportResult_.valid() && !archive->checkpoint.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool held = archive->checkpoint.load();
+            check(held, "Collect and Export is held in the archive worker");
+            if (held) {
+                accept();
+                check(refused("Collect and Export"), "an active Collect and Export excludes Audio Export");
+                cancelAttempt();
+            }
+            archive->resume.release();
+            if (exportResult_.valid()) {
+                exportResult_.wait_for(std::chrono::seconds(2));
+                pollCollectAndExport();
+            }
+            check(!export_.joinable(), "the held archive finishes after release");
+
+            accept();
+            check(audioExport_ && document_->exporting(), "Audio Export is admitted when the file jobs finish");
+            if (audioExport_) {
+                collectAndExport(exportDoorsProbe_.getSiblingFile("Refused.zip"));
+                check(!export_.joinable(), "Audio Export refuses a new Collect and Export");
+                pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
+                pollProjectBackups();
+                check(!backupJob_.valid() && pendingProjectBackups_.size() == 1,
+                      "Audio Export keeps a due timed backup queued");
+                pendingProjectBackups_.clear();
+            }
+            cancelAttempt();
+        }
+        setApplicationReturnValue(failed == 0 ? 0 : 1);
+        stopTimer();
+        quit();
+    }
     bool chooseMidiFile(bool exporting) {
         if (chooser_ || !document_ || !root_)
             return false;
@@ -4222,6 +4322,10 @@ class AdiApplication final : public juce::JUCEApplication,
             runExportDropProbe();
             return;
         }
+        if (exportDoorsProbe_ != juce::File{}) {
+            runExportDoorsProbe();
+            return;
+        }
         if (smokeOutput_ != juce::File{}) {
             // Native-window smoke: software screenshot only, never an audio device.
             if (!window_->isShowing() || window_->getPeer() == nullptr) {
@@ -4250,9 +4354,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     bool noAudio_ = false, smokeSettings_ = false;
-    juce::File smokeOutput_, exportDropProbe_;
+    juce::File smokeOutput_, exportDropProbe_, exportDoorsProbe_;
     std::shared_ptr<QuitExportProbe> quitExportProbe_;
-    bool headlessProbe() const { return quitExportProbe_ || exportDropProbe_ != juce::File{}; }
+    bool headlessProbe() const {
+        return quitExportProbe_ || exportDropProbe_ != juce::File{} || exportDoorsProbe_ != juce::File{};
+    }
     bool controlTest_ = false;
     bool testLaunch() const { return smokeOutput_ != juce::File{} || controlTest_; }
     std::unique_ptr<settings::AppSettings> settings_;

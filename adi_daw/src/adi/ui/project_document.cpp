@@ -1321,12 +1321,16 @@ bool ProjectDocument::beginExport() {
     }
     if ((mixerDrag_ && !endMixerDrag()) || !closeAutomationWrites())
         return false;
+    if (!store_->beginFileExport()) {
+        error_ = "Wait for the project save or backup before exporting.";
+        return false;
+    }
     if (mailbox_.desiredPlaying() && !mailbox_.post(TransportMailbox::Command::Stop)) {
+        store_->endFileExport();
         error_ = "The transport command queue is full. Try exporting again.";
         return false;
     }
     mailbox_.holdForExport(true);
-    store_->exportInProgress_ = true;
     error_.clear();
     return true;
 }
@@ -1359,8 +1363,8 @@ bool ProjectDocument::captureExportState() {
     return true;
 }
 void ProjectDocument::endExport() noexcept {
-    store_->exportInProgress_ = false;
     mailbox_.holdForExport(false);
+    store_->endFileExport();
 }
 bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort) {
     pluginStateWarning_.clear();
@@ -2110,6 +2114,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
 }
 
 std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target) {
+    if (refuseDuringExport()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
         if (error_.empty()) error_ = "The device is no longer current.";
