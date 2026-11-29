@@ -59,7 +59,9 @@ No stream takes a number by itself: a schema minor, an op name or a register id 
 
 **His rulings of the evening** are ADR-0269 (the Session View's sheet and switch, the Mix View's place in a chain, take lanes brought forward, Undo), ADR-0270 (an export stops the song; rendering in the background for jobs, Freeze and the bounces, on proof) and ADR-0271 (a song's audio files), all on `win/adr-0269` for the next stack. Three ideas of his panel are parked as DF-E93 to DF-E95.
 
-**Next free:** ADR-0272; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E96; SC-486.
+**29 November.** GitHub closed the account for a night (flagged, most likely for the volume of automated pushes from win's 21 streams and the other seats) and opened it again in the morning; nothing was lost. Since then win lands one stack at a time, checked on the second PC before each push: #846, #848, #849 are in, #850 is in its checks. Session View's minor is 1.24 now (ADR-0272 d8; the session seat asked in its log). The director's rulings since ADR-0272 (fades P to X, the clip's volume curve, no onboarding, Warp off by default and the Warp modes) are owed as ADR-0273.
+
+**Next free:** ADR-0273; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E96; SC-486.
 
 ---
 
