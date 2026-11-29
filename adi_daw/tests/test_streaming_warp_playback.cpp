@@ -19,6 +19,7 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/window_state.hpp"
+#include "adi/ui/project_document.hpp"
 #include "juce/device_core.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -1872,9 +1873,132 @@ void reverseTonesColdRunway() {
         reverseTonesColdRunway(grant);
 }
 
+constexpr std::int32_t songLocalFrames=512;
+
+void reverseTonesColdSongLoop(const std::filesystem::path& saved,std::uint32_t begin,std::uint32_t end,
+                              std::int64_t headPage,std::span<const StereoFrame> pcm) {
+    using Command=ui::TransportMailbox::Command;
+    constexpr std::uint64_t tailBit=1u<<7;
+    constexpr auto silent=[](const StereoFrame& frame){return frame==StereoFrame{};};
+    const auto resume=end-songLocalFrames;
+    const auto headBit=std::uint64_t{1}<<headPage;
+    TonesPageHold hold{headPage};
+    std::string error;
+    auto document=ui::ProjectDocument::open(saved,false,{},error);
+    if (!document) throw std::runtime_error(error);
+    auto& session=document->session();
+    auto& transport=session.transport();
+    auto& mailbox=document->mailbox();
+    session.graph().setFadeFrames(0);
+    device::DeviceCore device;
+    struct CloseDevice { device::DeviceCore& core; ~CloseDevice(){core.close();} } close{device};
+    ReleaseTonesPageWorker release{hold};
+    requireUnity(device.open(*document,96000,songLocalFrames,songLocalFrames).opened &&
+                 session.deviceFormatReady(96000,songLocalFrames),"open the actual document's default Device grant");
+    auto* clips=session.clips();
+    const auto delay=session.graph().currentGraph()->latencySamples();
+    requireUnity(delay==4096 && clips->problems().empty(),"real native Tones track has its measured same-track delay");
+    clips->setRequestSnapshotProbeForTest(&hold.probe);
+    const auto publications=session.graph().stats().published;
+    const auto postFrom=[&](std::uint32_t at) {
+        OpRequest play;
+        play.opType="transport.play";
+        play.payload=Payload::object();
+        requireUnity(document->ops().submit(std::move(play)).ok && document->synchronise() &&
+                     session.clips()==clips && session.graph().stats().published==publications &&
+                     mailbox.post(Command::Locate,at) && mailbox.post(Command::Play),
+                     "the ordinary local Play op and locate keep the same reader and graph");
+    };
+    const auto stop=[&] {
+        OpRequest operation;
+        operation.opType="transport.stop";
+        operation.payload=Payload::object();
+        requireUnity(document->ops().submit(std::move(operation)).ok && document->synchronise() &&
+                     mailbox.post(Command::Stop),"submit and post the actual local Stop");
+    };
+    const auto render=[&](std::span<StereoFrame> output) {
+        std::array<float,songLocalFrames> left{},right{};
+        float* channels[]{left.data(),right.data()};
+        {
+            const audio::CallbackScope callback;
+            device.process(channels,2,nullptr,0,static_cast<std::int32_t>(output.size()));
+        }
+        for (std::size_t i=0;i<output.size();++i) output[i]={left[i],right[i]};
+    };
+    std::array<StereoFrame,songLocalFrames> block{};
+    postFrom(resume-songLocalFrames);
+    render(block);
+    waitForTonesPages([&]{return hold.waiting.load()==headPage;});
+    requireUnity(transport.playing() && transport.streamedFrames()==songLocalFrames &&
+                 transport.position()==resume && std::ranges::all_of(block,silent) && hold.claims.load()==tailBit,
+                 "the same genuinely cold head stays optional for a later wrap during normal read-ahead");
+    stop();
+    render(block);
+    requireUnity(!transport.playing() && std::ranges::all_of(block,silent),"actual Stop cancels the still silent lead-in");
+
+    postFrom(resume);
+    render(block);
+    requireUnity(mailbox.desiredPlaying() && !transport.playing() && transport.position()==resume &&
+                 transport.looping() && transport.loopBegin()==begin && transport.loopEnd()==end &&
+                 transport.streamedFrames()==0 && std::ranges::all_of(block,silent),
+                 "cold local Play holds the exact tail coordinate while the actual song head is unavailable");
+    stop();
+    render(block);
+    requireUnity(!mailbox.desiredPlaying() && !transport.playing() && transport.position()==resume &&
+                 std::ranges::all_of(block,silent),"Stop cancels the genuinely pending local start without relocating it");
+    requireUnity(mailbox.post(Command::Locate,0),"post a real separate stopped seek");
+    render(block);
+    requireUnity(transport.position()==0 && !transport.playing(),"the re-seek starts away from the original pending coordinate");
+
+    postFrom(resume);
+    const auto shorter=std::span(block).first(103);
+    render(shorter);
+    requireUnity(mailbox.desiredPlaying() && !transport.playing() && transport.position()==resume &&
+                 transport.streamedFrames()==0 && std::ranges::all_of(shorter,silent) && hold.claims.load()==tailBit,
+                 "the real cold head holds a shorter retry at the exact song-loop boundary");
+    {
+        auto current=session.beginRender();
+        auto launched=transport;
+        launched.play();
+        requireUnity(current.sourcesReady(launched,songLocalFrames,true),
+                     "the separate current-block readiness used by Link stays silence-ready");
+    }
+    hold.blockAt(headPage+1);
+    waitForTonesPages([&]{return hold.waiting.load()==headPage+1;});
+    requireUnity(hold.claims.load()==(tailBit|headBit),"actual worker publishes the real song head while its optional next page stays cold");
+
+    const auto lead=static_cast<std::size_t>(delay);
+    std::vector<StereoFrame> captured(lead+pcm.size());
+    auto audible=std::span(captured).subspan(lead);
+    render(std::span(captured).first(shorter.size()));
+    requireUnity(transport.playing() && transport.streamedFrames()==static_cast<std::int64_t>(shorter.size()),
+                 "available head admits the stopped local transport in a shorter physical callback");
+    for (std::size_t n=shorter.size();n<lead;) {
+        const auto count=std::min(block.size(),lead-n);
+        render(std::span(captured).subspan(n,count));
+        n+=count;
+    }
+    requireUnity(std::ranges::all_of(std::span(captured).first(lead),silent) &&
+                 transport.streamedFrames()==delay && transport.delayedSample(0,delay)==resume &&
+                 transport.delayedSample(songLocalFrames-1,delay)==end-1 &&
+                 transport.delayedSample(songLocalFrames,delay)==begin,
+                 "normal silent track delay preserves the real exclusive End and wrapped Begin history");
+    render(audible.first(songLocalFrames));
+    render(audible.subspan(songLocalFrames));
+    requireUnity(bitEqual(audible,pcm) && hold.claims.load()==(tailBit|headBit) &&
+                 transport.position()==static_cast<std::int64_t>(begin)+delay+
+                     static_cast<std::int64_t>(pcm.size())-songLocalFrames &&
+                 !clips->underrunSamples() && !clips->readErrors(),
+                 "signed stereo matches the independent prepared head with no optional reads or missed frames");
+    stop();
+    render(block);
+    requireUnity(!transport.playing() && !mailbox.playing() && std::ranges::all_of(block,silent),
+                 "ordinary local Stop silences the next physical callback");
+}
+
 enum class DelayedTonesWrap { Authored, VisibleEnd, Transport, CombinedTie };
 
-void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
+void reverseTonesDelayedWrap(DelayedTonesWrap shape,bool coldLocal=false) {
     using Command=ui::TransportMailbox::Command;
     SavedWindow source(96000,audio::WarpMode::Tones);
     constexpr std::uint32_t authoredHead=47785, authoredEnd=118784, offset=57399, afterWrap=64, quiet=17;
@@ -1890,6 +2014,13 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
     const auto headBit=std::uint64_t{1}<<headPage;
     constexpr std::uint64_t tailBit=1u<<7;
     constexpr auto silent=[](const StereoFrame& x){return x==StereoFrame{};};
+    std::vector<StereoFrame> hypothetical;
+    if (coldLocal && shape==DelayedTonesWrap::CombinedTie) {
+        Session authoredOnly;
+        source.load(authoredOnly,true,placementFrame+authoredHead);
+        hypothetical=compensatedPlayback(authoredOnly,1,1);
+        requireUnity(!silent(hypothetical.front()),"the alternate authored head is audibly distinct");
+    }
     const std::array<std::int64_t,1> tracks{1};
     const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,source.tick(500000)});
     edit_plan::Options options;
@@ -1923,18 +2054,25 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
     std::vector<StereoFrame> expected;
     {
         Session dry;
-        source.load(dry,true,resume);
+        const auto grant=coldLocal ? songLocalFrames : delayedFrames;
+        source.load(dry,true,wrap-static_cast<std::uint32_t>(grant));
         requireUnity(dry.graph().currentGraph()->latencySamples()==0,"independently prepared control has no track delay");
-        expected=compensatedPlayback(dry,delayedFrames+afterWrap+quiet,delayedFrames);
+        expected=compensatedPlayback(dry,static_cast<std::size_t>(grant)+afterWrap+quiet,grant);
     }
     const auto pcm=std::span(expected);
-    requireUnity(!silent(pcm[delayedFrames-1]),"prepared final tail is audible");
-    if (visibleEnd) {
-        requireUnity(std::ranges::all_of(pcm.subspan(delayedFrames),silent),"visible End excludes the authored wrap");
+    if (coldLocal) {
+        requireUnity(!silent(pcm[songLocalFrames-1]) && !silent(pcm[songLocalFrames]),"the actual song tail and head are audible");
+        if (!hypothetical.empty())
+            requireUnity(!bitEqual(pcm.subspan(songLocalFrames,1),hypothetical),"the tie chooses the real song head over the authored head");
     } else {
-        requireUnity(!silent(pcm[delayedFrames]) && !silent(pcm[delayedFrames+afterWrap-1]) &&
-                     (songLoop || std::ranges::all_of(pcm.last(quiet),silent)),
-                     "prepared control supplies signed wrapped stereo through the exact audible extent");
+        requireUnity(!silent(pcm[delayedFrames-1]),"prepared final tail is audible");
+        if (visibleEnd) {
+            requireUnity(std::ranges::all_of(pcm.subspan(delayedFrames),silent),"visible End excludes the authored wrap");
+        } else {
+            requireUnity(!silent(pcm[delayedFrames]) && !silent(pcm[delayedFrames+afterWrap-1]) &&
+                         (songLoop || std::ranges::all_of(pcm.last(quiet),silent)),
+                         "prepared control supplies signed wrapped stereo through the exact audible extent");
+        }
     }
     {
         SQLite::Statement clip(source.store->db(),"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks)"
@@ -1950,6 +2088,12 @@ void reverseTonesDelayedWrap(DelayedTonesWrap shape) {
     source.store.reset();
     source.store=Store::open(saved,problem);
     requireUnity(static_cast<bool>(source.store),"reopen the delayed stereo source");
+
+    if (coldLocal) {
+        source.store.reset();
+        reverseTonesColdSongLoop(saved,nextTime,wrap,headPage,pcm);
+        return;
+    }
 
     TonesPageHold hold{visibleEnd ? -1 : headPage};
     DelayedTonesDevice playback(*source.store);
@@ -2560,7 +2704,10 @@ int main(int argc,char** argv) {
 #else
         if (setenv("ADI_HOME", cache.path().c_str(), 1) != 0) throw std::runtime_error("set Warp test cache");
 #endif
-        if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-runway-only") {
+        if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-song-loop-only") {
+            reverseTonesDelayedWrap(DelayedTonesWrap::Transport,true);
+            reverseTonesDelayedWrap(DelayedTonesWrap::CombinedTie,true);
+        } else if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-runway-only") {
             reverseTonesColdRunway();
         } else if (argc == 2 && std::string_view(argv[1]) == "--broken-first-authored-callback") {
             reverseTonesDelayedWrap(DelayedTonesWrap::VisibleEnd);
@@ -2599,6 +2746,8 @@ int main(int argc,char** argv) {
         reversedUnityPreparedParity(96000,audio::WarpMode::Tones);
         reversedTonesKeepsColdSuccessorReady();
         reversedTonesDelayedWraps();
+        reverseTonesDelayedWrap(DelayedTonesWrap::Transport,true);
+        reverseTonesDelayedWrap(DelayedTonesWrap::CombinedTie,true);
         reverseTonesColdRunway();
         reversedTonesKeepsExactWrapReady();
         reversedTonesKeepsAuthoredWrapReady(false);
