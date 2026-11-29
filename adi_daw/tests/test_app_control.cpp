@@ -161,9 +161,8 @@ int bindingHelper() {
     return 0;
 }
 
-/// A faux helper that does real work: it reads the project and proposes one
-/// rename on the head it read. Run twice, it proposes on whatever head is current.
-int proposingHelper() {
+/// A faux helper that reads the project and proposes on the head it read.
+int proposingHelper(bool pairFixture = false) {
     const auto start = helperReceive();
     if (!start.is_object()) return 2;
     const auto id = start.value("id", std::string{});
@@ -183,9 +182,20 @@ int proposingHelper() {
         helperSend({{"type", "ended"}, {"id", id}, {"reason", "fixture_read_failed"}});
         return 0;
     }
-    const Json edit = {{"baseHead", read.at("head")}, {"request", "replaced by the host"},
-                       {"ops", Json::array({{{"op", "track.rename"},
-                                             {"payload", {{"id", 101}, {"name", "Agent name"}}}}})}};
+    std::string name = "Agent name";
+    Json ops = Json::array();
+    if (pairFixture) {
+        const auto& tracks = read.at("tracks");
+        const auto track = std::find_if(tracks.begin(), tracks.end(), [](const Json& row) {
+            return row.at("id") == 101;
+        });
+        if (track == tracks.end()) return 4;
+        const bool opening = track->at("name").get<std::string>() == "Keys";
+        name = opening ? "Wide Keys" : "Close Keys";
+        ops.push_back({{"op", "mixer.setVolume"}, {"payload", {{"id", 101}, {"db", opening ? -3.0 : -6.0}}}});
+    }
+    ops.push_back({{"op", "track.rename"}, {"payload", {{"id", 101}, {"name", name}}}});
+    const Json edit = {{"baseHead", read.at("head")}, {"request", "replaced by the host"}, {"ops", std::move(ops)}};
     const auto proposed = tool("propose", "changeset_propose", edit);
     if (!proposed.is_object() || proposed.value("status", std::string{}) != "awaiting_review") {
         helperSend({{"type", "ended"}, {"id", id}, {"reason", "fixture_propose_failed"}});
@@ -335,6 +345,92 @@ void testReviewCards(const std::filesystem::path& executable) {
     require(owner.roundTrip([&] { return app.askAgain(launch, second); }).reason == "not_waiting" &&
                 app.reviewCards(uuid).empty(),
             "an applied card cannot be asked again");
+}
+
+/// ADR-0273 d16. Equal request text must not make distinct accepted proposals
+/// share an Undo step. Each helper run still produces only one proposal.
+void testPerProposalUndo(const std::filesystem::path& executable) {
+    const test::TempDirectory temp("app_control", "proposal_undo");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Proposal Undo.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open test document: " + error);
+
+    OpRequest create;
+    create.opType = "track.create";
+    create.payload = {{"id", 101}, {"kind", "audio"}, {"name", "Keys"}, {"index", 0}};
+    require(document->ops().submit(std::move(create)).ok, "give the test an independent user edit");
+    const auto initialHead = OpJournal(document->store()).headSeq();
+    const auto initialUndo = document->ops().nextUndo();
+    require(initialHead && initialUndo && initialUndo->actor == "user", "capture the user's pre-proposal head");
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.tier = Tier::Propose;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    app.attach(document.get());
+    const auto project = app.liveProject();
+    AgentLaunch launch;
+    launch.command = {executable, {"--proposal-undo-helper"}};
+    launch.provider.kind = AgentProviderKind::Faux;
+    launch.provider.model = "fixture-model";
+    require(app.checkAgent(launch, project).canAnswer(), "the same faux launch is ready for both proposals");
+    constexpr auto request = "Refine the Keys track";
+
+    const auto hasState = [&](std::string_view name, float volume) {
+        const auto snapshot = document->view().committed();
+        const auto* track = snapshot->findTrack(101);
+        return track && track->name == name && track->volumeDb == volume;
+    };
+    struct Accepted {
+        std::string id;
+        std::int64_t txnId;
+    };
+    const auto proposeAndAccept = [&] {
+        const auto base = OpJournal(document->store()).headSeq();
+        const auto run = owner.roundTrip([&] { return app.runAgent(launch, project, request); });
+        require(run.reason == "completed", "one helper run queues one proposal");
+        const auto cards = app.reviewCards(project);
+        require(cards.size() == 1 && cards.front().request == request && cards.front().changeCount == 2 &&
+                    cards.front().freshness.state == Freshness::Current &&
+                    OpJournal(document->store()).headSeq() == base, "a current two-op card leaves the project alone");
+        const auto& id = cards.front().id;
+        const auto accepted = app.review(id, true);
+        require(accepted.ok && accepted.txnId > 0 && app.reviewCards(project).empty(),
+                "Apply accepts this proposal as one transaction");
+        return Accepted{id, accepted.txnId};
+    };
+    const auto isStep = [&](const std::optional<History::Step>& step, const Accepted& accepted) {
+        return step && step->txnId == accepted.txnId && step->opCount == 2 &&
+               step->actor == "agent" && step->label == request;
+    };
+
+    require(hasState("Keys", 0), "the fixture starts at the user's exact state");
+    const auto first = proposeAndAccept();
+    const auto firstHead = OpJournal(document->store()).headSeq();
+    require(firstHead != initialHead && hasState("Wide Keys", -3) && isStep(document->ops().nextUndo(), first),
+            "the first accepted proposal is a two-op undo step");
+    const auto second = proposeAndAccept();
+    const auto secondHead = OpJournal(document->store()).headSeq();
+    require(first.id != second.id && first.txnId != second.txnId && firstHead != secondHead &&
+                hasState("Close Keys", -6) && isStep(document->ops().nextUndo(), second),
+            "accepting another proposal under the same request makes its own step");
+
+    require(document->ops().undo().ok && OpJournal(document->store()).headSeq() == firstHead &&
+                hasState("Wide Keys", -3) && isStep(document->ops().nextUndo(), first) &&
+                isStep(document->ops().nextRedo(), second), "one Undo removes only the second proposal");
+    require(document->ops().undo().ok && OpJournal(document->store()).headSeq() == initialHead &&
+                hasState("Keys", 0) && isStep(document->ops().nextRedo(), first),
+            "two Undos remove both proposals");
+    const auto restoredUserStep = document->ops().nextUndo();
+    require(restoredUserStep && restoredUserStep->txnId == initialUndo->txnId && restoredUserStep->actor == "user",
+            "undoing the proposals leaves the prior user edit intact");
+    require(document->ops().redo().ok && OpJournal(document->store()).headSeq() == firstHead &&
+                hasState("Wide Keys", -3) && isStep(document->ops().nextRedo(), second),
+            "one Redo reapplies only the first proposal");
+    require(document->ops().redo().ok && OpJournal(document->store()).headSeq() == secondHead &&
+                hasState("Close Keys", -6) && !document->ops().nextRedo(),
+            "the second Redo reapplies only the second proposal");
 }
 
 void testAppControl(const std::filesystem::path& executable) {
@@ -569,9 +665,11 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--binding-helper") return bindingHelper();
         if (argc == 2 && std::string_view(argv[1]) == "--proposing-helper") return proposingHelper();
+        if (argc == 2 && std::string_view(argv[1]) == "--proposal-undo-helper") return proposingHelper(true);
         testAppControl(std::filesystem::absolute(argv[0]));
         testFreshnessOnTheTree();
         testReviewCards(std::filesystem::absolute(argv[0]));
+        testPerProposalUndo(std::filesystem::absolute(argv[0]));
         std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {

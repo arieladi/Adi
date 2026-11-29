@@ -4057,9 +4057,10 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         agentModeCheckedMs_ = now;
         const auto project = appControl_ ? appControl_->liveProject() : std::string{};
+        const auto readiness = project.empty() ? control::AgentCheck{} : appControl_->agentReadiness(project);
         std::string stamp;
         if (!project.empty()) {
-            stamp = project + (appControl_->agentReadiness(project).canAnswer() ? " ready" : " idle");
+            stamp = project + " " + std::to_string(static_cast<int>(readiness.state)) + " " + readiness.detail;
             for (const auto &waiting : appControl_->proposals())
                 stamp += " " + waiting.id;
             const auto head = History(document_->store()).head();
@@ -4070,8 +4071,7 @@ class AdiApplication final : public juce::JUCEApplication,
         agentModeStamp_ = stamp;
         BrowserPanel::AgentMode mode;
         if (!project.empty()) {
-            mode.canAnswer = appControl_->agentReadiness(project).canAnswer();
-            mode.head = "Agent \xc2\xb7 asks first";
+            mode.canAnswer = readiness.canAnswer();
             for (const auto &card : appControl_->reviewCards(project)) {
                 BrowserPanel::AgentCard shown;
                 shown.id = card.id;
@@ -4090,6 +4090,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 }
                 mode.cards.push_back(std::move(shown));
             }
+            if (mode.canAnswer)
+                mode.head = "Agent \xc2\xb7 asks first";
+            else if (!readiness.detail.empty())
+                mode.head = readiness.detail;
+            else
+                mode.head = mode.cards.empty() ? "Agent unavailable" : "Proposals for review";
         }
         auto &browser = root_->browser;
         if (!browser.onApplyCard) {
