@@ -981,8 +981,12 @@ class AdiApplication final : public juce::JUCEApplication,
             finishAudioExport({std::string("The export could not start: ") + e.what(), {}});
         }
     }
+    bool renderCompletionReady() const {
+        return renderDone_.valid() &&
+               renderDone_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
     void requestAudioExportCancel() {
-        if (!audioExport_)
+        if (!audioExport_ || renderCompletionReady())
             return;
         audioExport_->lease->requestStop();
         if (exportPage_)
@@ -1007,6 +1011,10 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!audioExport_ || !audioExport_->documentLocked)
             return;
         if (render_.joinable()) {
+            if (renderCompletionReady()) {
+                finishSettledAudioExport();
+                return;
+            }
             const auto status = audioExport_->lease->status();
             if (!status.cancelling && (status.phase != render::HeavyJobPhase::rendering || status.fraction < 0.0))
                 exportPage_->showPreparing(renderStage(status));
@@ -1044,6 +1052,13 @@ class AdiApplication final : public juce::JUCEApplication,
             finishAudioExport({std::string("The export could not start: ") + e.what(), {}});
         }
     }
+    static bool moveConfirmedExportReplacement(const std::filesystem::path &path,
+                                                const std::optional<ConfirmedExportDestination> &target,
+                                                std::stop_token stop, const std::function<bool()> &moveToTrash) {
+        std::error_code error;
+        return !stop.stop_requested() && target && target->existing &&
+               media::readFileRevision(path, error) == target->existing && !stop.stop_requested() && moveToTrash();
+    }
     void startRender(std::vector<render::Job> jobs) {
         // The transport has stopped and plug-in state has been captured. Each
         // file in the batch uses that same read-only copy of the song.
@@ -1071,8 +1086,6 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         auto host = std::make_shared<render::HostDispatch>();
         renderHost_ = host;
-        auto completed = std::make_shared<std::promise<void>>();
-        renderDone_ = completed->get_future();
         render::Control control;
         control.stop = lease->stopToken();
         control.heavyJob = lease;
@@ -1110,19 +1123,18 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         };
         auto made = holdingOff(loader_.fn(), projectPlugins_.holdOff, {});
-        render_ = std::thread([this, alive, completed, jobs = std::move(jobs), stateWarning = std::move(stateWarning),
-                               made = std::move(made), control, stop = lease->stopToken(), pinned = std::move(pinned),
-                               folder = audioExport_->output.parent_path(), target = audioExport_->target]() mutable {
-            ExportCompletion completion;
+        auto renderAudio = [jobs = std::move(jobs), stateWarning = std::move(stateWarning),
+                            made = std::move(made), control, stop = lease->stopToken(),
+                            folder = audioExport_->output.parent_path(), target = audioExport_->target]() mutable {
             std::unique_ptr<ExportDestinationTransaction> delivery;
             try {
                 delivery = std::make_unique<ExportDestinationTransaction>(folder);
                 delivery->prepare(jobs, target, [&control, &target](const std::filesystem::path &path) {
                     bool moved = false;
                     control.onHost([&] {
-                        std::error_code error;
-                        if (target && target->existing && media::readFileRevision(path, error) == target->existing)
-                            moved = juce::File(juce::String::fromUTF8(media::pathUtf8(path).c_str())).moveToTrash();
+                        moved = moveConfirmedExportReplacement(path, target, control.stop, [&] {
+                            return juce::File(juce::String::fromUTF8(media::pathUtf8(path).c_str())).moveToTrash();
+                        });
                     });
                     return moved;
                 }, stop);
@@ -1134,33 +1146,55 @@ class AdiApplication final : public juce::JUCEApplication,
                 std::set<std::string> warnings;
                 for (const auto &entry : entries)
                     warnings.insert(entry.result.warnings.begin(), entry.result.warnings.end());
-                if (std::all_of(entries.begin(), entries.end(), [](const render::Entry &entry) {
-                        return entry.result.state == render::JobState::Completed;
-                    })) {
-                    stateWarning = withWarning(std::move(stateWarning), delivery->publish(entries, stop));
-                } else {
-                    stateWarning = withWarning(std::move(stateWarning), delivery->rollback());
+                const bool complete = std::all_of(entries.begin(), entries.end(), [](const render::Entry &entry) {
+                    return entry.result.state == render::JobState::Completed;
+                });
+                const auto deliveryWarning = complete ? delivery->publish(entries, stop) : delivery->rollback();
+                stateWarning = withWarning(std::move(stateWarning), deliveryWarning);
+                if (!complete) {
                     for (auto &entry : entries)
                         entry.result.output.clear(); // staged files were not delivered
                 }
-                completion = exportCompletion(entries, stop.stop_requested());
+                auto completion = exportCompletion(entries, stop.stop_requested());
                 for (const auto &warning : warnings)
                     stateWarning = withWarning(std::move(stateWarning), warning);
+                completion.message = withWarning(std::move(completion.message), stateWarning);
+                if (complete) {
+                    std::error_code cleanup;
+                    if (!delivery->commit(stop, &cleanup))
+                        throw std::runtime_error("The export was cancelled.");
+                    if (cleanup) {
+                        try {
+                            completion.message += " Temporary export files could not be removed.";
+                        } catch (...) {}
+                    }
+                }
+                return completion;
             } catch (const std::exception &e) {
-                if (delivery)
-                    stateWarning = withWarning(std::move(stateWarning), delivery->rollback());
-                completion.message = stop.stop_requested() ? "The export was cancelled."
-                                                          : "The export failed: " + std::string(e.what());
+                if (delivery) {
+                    const auto rollbackWarning = delivery->rollback();
+                    stateWarning = withWarning(std::move(stateWarning), rollbackWarning);
+                }
+                const auto message = stop.stop_requested()
+                                         ? "The export was cancelled."
+                                         : "The export failed: " + std::string(e.what());
+                return ExportCompletion{withWarning(message, stateWarning), {}};
             }
-            delivery.reset();
-            pinned.reset();
-            completion.message = withWarning(std::move(completion.message), stateWarning);
-            completed->set_value();
-            juce::MessageManager::callAsync([this, alive, completion = std::move(completion)]() mutable {
-                if (alive->load())
-                    finishAudioExport(std::move(completion));
-            });
-        });
+        };
+        std::packaged_task<ExportCompletion()> producer(std::move(renderAudio));
+        renderDone_ = producer.get_future();
+        render_ = std::thread(std::move(producer));
+    }
+    void finishSettledAudioExport() {
+        ExportCompletion completion;
+        try {
+            completion = renderDone_.get();
+        } catch (const std::exception &e) {
+            completion.message = "The export failed: " + std::string(e.what());
+        } catch (...) {
+            completion.message = "The export failed while delivering audio.";
+        }
+        finishAudioExport(std::move(completion));
     }
     void finishAudioExport(ExportCompletion completion) {
         if (render_.joinable())
@@ -1192,10 +1226,12 @@ class AdiApplication final : public juce::JUCEApplication,
         requestAudioExportCancel();
         afterAudioExport_ = {};
         renderAlive_->store(false);
-        if (render_.joinable())
+        if (render_.joinable()) {
             renderHost_->wait(renderDone_);
-        if (audioExport_)
+            finishSettledAudioExport();
+        } else if (audioExport_) {
             finishAudioExport({"The export was cancelled.", {}});
+        }
         renderAlive_ = std::make_shared<std::atomic<bool>>(true);
     }
     void confirmExportInterruption(const juce::String &action, std::function<void()> proceed) {
@@ -3619,6 +3655,39 @@ class AdiApplication final : public juce::JUCEApplication,
                 pendingProjectBackups_.clear();
             }
             cancelAttempt();
+
+            const auto existing = exportDoorsProbe_.getSiblingFile("Former.wav");
+            const auto formerPath = pathFromUtf8(existing.getFullPathName().toStdString());
+            if (existing.replaceWithText("previous export")) {
+                const auto target = std::optional{confirmExportDestination(formerPath)};
+                std::stop_source stop;
+                stop.request_stop(); // Cancel arrives before the pending action reaches the owner.
+                int trashCalls = 0;
+                const auto move = [&] {
+                    ++trashCalls;
+                    return existing.moveFileTo(exportDoorsProbe_.getSiblingFile("Simulated Trash.wav"));
+                };
+                const bool moved = moveConfirmedExportReplacement(formerPath, target, stop.get_token(), move);
+                check(!moved && trashCalls == 0 && existing.loadFileAsString() == "previous export",
+                      "Cancel before the owner action leaves the former export in place");
+            } else {
+                check(false, "the former output can be created");
+            }
+
+            accept();
+            pollAudioExport();
+            if (render_.joinable()) {
+                // The worker and its publication finish while the owner still holds this turn.
+                renderHost_->wait(renderDone_);
+                const bool published = exportDoorsProbe_.existsAsFile();
+                stopRender();
+                check(published && exportDoorsProbe_.existsAsFile() &&
+                          root_->status.showExportedFile.isVisible() &&
+                          root_->error().find(exportDoorsProbe_.getFileName().toStdString()) != std::string::npos,
+                      "stopping after publication settles reports the delivered file");
+            } else {
+                check(false, "the final Export fixture started its worker");
+            }
         }
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();
@@ -4628,7 +4697,7 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::ScopedMessageBox pluginStateQuitPrompt_;
     std::thread render_;
     std::shared_ptr<render::HostDispatch> renderHost_;
-    std::future<void> renderDone_;
+    std::future<ExportCompletion> renderDone_;
     std::shared_ptr<std::atomic<bool>> renderAlive_ = std::make_shared<std::atomic<bool>>(true);
     std::unique_ptr<UndoHistoryWindow> historyWindow_; // shows the main root's list; goes before it
 };
