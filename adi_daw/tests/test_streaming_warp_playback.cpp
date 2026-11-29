@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #if defined(ADI_TEST_WARP_WRAP_CALLBACK)
 #include <pthread.h>
@@ -1351,10 +1352,12 @@ std::vector<StereoFrame> reflected(std::vector<StereoFrame> pcm) {
 
 void preparedR3SelectedChannel() {
     using namespace prepared_channel;
-    for (const auto transpose : {0.0,3.0}) {
+    for (const auto& [mode,transpose] : {std::pair{audio::WarpMode::Complex,0.0},
+                                         std::pair{audio::WarpMode::Complex,3.0},
+                                         std::pair{audio::WarpMode::Tones,3.0}}) {
         // One saved source keeps the media hash and resolved path throughout
         // Stereo -> Left -> Right -> Left -> Stereo.
-        SavedProject project(audio::WarpMode::Complex, 1, true, transpose);
+        SavedProject project(mode,1,true,transpose);
         const auto before = cachedWaves();
         const auto stereo = project.hear(0);
         const auto afterStereo = cachedWaves();
@@ -1372,7 +1375,7 @@ void preparedR3SelectedChannel() {
         const auto hash = media::blake3Bytes(std::as_bytes(std::span(stereo)));
         std::vector<std::filesystem::path> stereoKey;
         std::ranges::set_difference(afterStereo,before,std::back_inserter(stereoKey));
-        std::printf("prepared Stereo PCM %s, cache %s\n", hash.hex.c_str(),
+        std::printf("prepared %s Stereo PCM %s, cache %s\n", audio::warpModeName(mode),hash.hex.c_str(),
                     stereoKey.size()==1 ? stereoKey.front().string().c_str() : "missing");
         std::vector<std::filesystem::path> leftKey, rightKey;
         std::ranges::set_difference(afterLeft,afterStereo,std::back_inserter(leftKey));
@@ -1385,7 +1388,7 @@ void preparedR3SelectedChannel() {
               cachedWaves() == afterRight,
               "prepared reverse reflects each matching forward recipe without creating a new cache entry");
     }
-    for (const auto mode : {audio::WarpMode::Complex, audio::WarpMode::ComplexPro}) {
+    for (const auto mode : {audio::WarpMode::Complex, audio::WarpMode::ComplexPro, audio::WarpMode::Tones}) {
         for (const int direction : {1,2}) {
             const SavedProject quiet(mode,direction,false), mixed(mode,direction,true);
             const auto selected = mixed.hear(direction);
@@ -1574,6 +1577,8 @@ int main() {
         for (const auto rate : {44100u,48000u})
             for (const auto mode : {audio::WarpMode::Complex,audio::WarpMode::ComplexPro})
                 reversedUnitySelectedChannels(rate,mode);
+        for (const auto rate : {44100u,48000u,96000u})
+            reversedUnitySelectedChannels(rate,audio::WarpMode::Tones);
         reversedUnityPreparedParity(44100,audio::WarpMode::ComplexPro);
         reversedUnityPreparedParity(48000,audio::WarpMode::Complex,UnityMarkerShape::IdentityInterior);
         reversedUnityOneFrameKeepsPrepared();
