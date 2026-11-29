@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+namespace adi::media { class JobMediaLease; }
+
 namespace adi::render {
 class HeavyJobLease;
 using JobId = std::uint64_t;
@@ -95,14 +97,19 @@ class PinnedProject {
 public:
     // Throws when no copy can be made; nothing is left behind then.
     [[nodiscard]] static std::shared_ptr<const PinnedProject> capture(Store& live);
+    /// Admit the job across processes before reading the project snapshot.
+    [[nodiscard]] static std::shared_ptr<const PinnedProject> capture(Store& live, std::uint32_t admissionDomain);
     ~PinnedProject();
     PinnedProject(const PinnedProject&) = delete;
     PinnedProject& operator=(const PinnedProject&) = delete;
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 private:
+    static std::shared_ptr<const PinnedProject> captureImpl(Store&, std::optional<std::uint32_t> admissionDomain);
     explicit PinnedProject(std::filesystem::path path) : path_(std::move(path)) {}
     std::filesystem::path path_;
+    std::unique_ptr<media::ProjectJobAdmission> admission_;
     std::shared_ptr<media::ProjectFileLease> lease_;
+    std::shared_ptr<media::JobMediaLease> mediaLease_;
 };
 struct PublicationReport {
     bool durabilityConfirmed = false;

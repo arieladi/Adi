@@ -14,6 +14,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/midi_capture.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
@@ -425,6 +426,15 @@ struct ProjectDocument::TrackRenderWork {
 };
 namespace {
 void appendSharedStorageWarning(const Store &store, std::string &warning) {
+clip_edit::MaterialPublicationObserver enrollOwnedPublication(const media::MediaRetirementLedger* retirement) {
+    if (!retirement) return {};
+    return [retirement](SQLite::Database& writer, const clip_edit::MaterialPublication& published) {
+        if (!retirement->recordPublication(writer,
+                {{published.relativePath, published.blake3}, published.revision}, published.delivery))
+            throw std::runtime_error("could not enroll the imported audio publication");
+    };
+}
+
     if (!store.synchronizedLocation())
         return;
     if (!warning.empty())
@@ -3225,7 +3235,7 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
         return false;
     }
     const auto result = ops_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
-        return clip_edit::commitMaterial(store, material, actor);
+        return clip_edit::commitMaterial(store, material, actor, enrollOwnedPublication(retirement));
     });
     if (!result) {
         error_ = result.stale ? "The project changed while the drop was being prepared: drop the files again."
@@ -3234,6 +3244,14 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
     }
     error_.clear();
     return true;
+    return commitMaterialBatchImpl(material, job, store_->songTrashLedger());
+}
+bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                            const media::MediaRetirementLedger &retirement) {
+    return commitMaterialBatchImpl(material, job, &retirement);
+}
+bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                                const media::MediaRetirementLedger *retirement) {
 }
 bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceRuntimeToken &expected,
                                           std::uint64_t stamp) {

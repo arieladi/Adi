@@ -16,6 +16,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/scan_process.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -35,6 +36,31 @@ namespace {
 using namespace adi;using namespace adi::engine;
 int checks=0,failures=0;
 void check(bool ok,const char* what){++checks;if(!ok){++failures;std::printf("FAIL %s\n",what);}}
+struct RecordingEnrollment {
+    media::MediaRetirementLedger ledger{"test.fixture.recording-retirement"};
+    int calls = 0;
+
+    bool attach(recording::RecordingEdit& edit) {
+#if defined(_WIN32)
+        // Confirm the fixture's directory sync on Windows filesystems that
+        // cannot flush directory handles. WAV publication still uses native rename.
+        edit.publicationHooks.syncDirectory = [](const std::filesystem::path&) { return std::error_code{}; };
+#endif
+        return edit.setPublicationObserver([this](SQLite::Database& db, const recording::RecordingPublication& proof) {
+            ++calls;
+            if (!ledger.recordPublication(db, {{proof.relativePath, proof.blake3}, proof.revision}, proof.delivery))
+                throw std::runtime_error("recording did not supply a verified publication in the project transaction");
+        });
+    }
+
+    bool contains(SQLite::Database& db, const std::filesystem::path& target) const {
+        const auto state = ledger.load(db);
+        const auto hash = media::blake3FileWithRevision(target, {});
+        return state.owned.size() == 1 && state.pending.empty() && hash.hash && hash.revision &&
+            state.owned.front().source.relativePath == std::filesystem::path("Samples") / "Recorded" / target.filename() &&
+            state.owned.front().source.blake3 == hash.hash.hex && state.owned.front().revision == *hash.revision;
+    }
+};
 AudioRecordingResult finish(AudioInputRecorder& recorder) {
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     while(std::chrono::steady_clock::now()<deadline){if(auto result=recorder.poll())return *result;std::this_thread::sleep_for(std::chrono::milliseconds(1));}
@@ -688,9 +714,14 @@ void heardPlacementAndHistory() {
         const std::array<recording::ClipIds,1> ids={{{7,8,"Take 1"}}};auto prepared=recording::prepareCommit(*f.store,recorded,ids);
         if(!prepared.ok)std::printf("prepare: %s\n",prepared.error.c_str());
         check(prepared.ok && digestProject(*f.store).text==before,"recording attachment captures without project writes");
+        RecordingEnrollment enrollment;
+        check(enrollment.attach(prepared), "normal recording accepts a project publication observer");
+
         const auto committed=recording::commit(*f.store,prepared);if(!committed.ok)std::printf("commit: %s\n",committed.error.c_str());
         check(committed.ok && committed.seqs.size()==2,"recorded media and the take's placement commit as one native undo group");
         auto& db=f.store->db();const auto owned=media::projectFolder(*f.store)/media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files").getString());
+        check(enrollment.calls == 1 && enrollment.contains(db, owned),
+              "normal recording enrolls the exact durable native file in its commit");
         check(owned.filename()=="One 0001.wav" &&
               db.execAndGet("SELECT orig_name FROM media_files").getString()=="One 0001.wav",
               "the recorded WAV and media name use the track name rather than the clip label");
@@ -700,10 +731,12 @@ void heardPlacementAndHistory() {
         check(exact,"actual recorded input is heard at exact original sample placement and duration in either graph width");
         const auto after=digestProject(*f.store).text;History history(*f.store);
         check(history.undo().ok && digestProject(*f.store).text==before && std::filesystem::exists(owned),"undo removes captured rows while retaining recorded audio for redo");
+        check(enrollment.contains(db, owned), "undo retains the native recording receipt for redo");
         check(history.redo().ok && digestProject(*f.store).text==after && f.play(precision)==heard,"redo restores literal media and heard PCM without recording again");
         check(!recording::commit(*f.store,prepared).ok && std::filesystem::exists(owned),"repeat commit cannot remove an already published recording");
         f.store.reset();StoreError opened{};f.store=Store::open(f.temporary.path()/"song.adi",opened);
         check(f.store && digestProject(*f.store).text==after && f.play(precision)==heard,"reopened recording history and owned media restore the same project and heard PCM");
+        check(f.store && enrollment.contains(f.store->db(), owned), "reopen retains the committed recording receipt");
     }
 }
 void numberedRecordingFiles() {
@@ -1106,7 +1139,11 @@ void lateSqlAndOwnedReuse() {
     db.exec("CREATE TABLE late_parent(id INTEGER PRIMARY KEY);CREATE TABLE late_child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES late_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TRIGGER reject_recording AFTER INSERT ON audio_clips BEGIN INSERT INTO late_child(id,parent) VALUES(NEW.clip_id,999);END");
     const auto before=digestProject(*f.store).text;auto prepared=recording::prepareCommit(*f.store,recorded,ids);
     auto published=publicationTarget(prepared);
+    RecordingEnrollment enrollment;
+    check(enrollment.attach(prepared), "failing recording accepts a project publication observer");
     const auto failed=recording::commit(*f.store,prepared);
+    check(enrollment.calls == 1 && enrollment.ledger.load(db).owned.empty(),
+          "deferred SQL failure rolls back the recording receipt already written in that transaction");
     const bool retained=std::filesystem::exists(published);
 #if defined(_WIN32)
     const bool cleanupAccepted=!retained;
@@ -1124,10 +1161,13 @@ void lateSqlAndOwnedReuse() {
     const auto reusedBefore=digestProject(*f.store).text;auto reuse=recording::prepareCommit(*f.store,repeated,ids);
     const auto reusedPath=publicationTarget(reuse);
     std::filesystem::copy_file(repeated.tracks[0].file,reusedPath);
+    check(enrollment.attach(reuse), "identical late arrival accepts the same observer");
     check(reuse.ok && !recording::commit(*f.store,reuse).ok && digestProject(*f.store).text==reusedBefore &&
           media::blake3File(reusedPath).hex==originalHash.hex && media::blake3File(published).hex==originalHash.hex &&
           std::filesystem::exists(repeated.tracks[0].file),
           "failed SQL after reusing an identical late arrival keeps both old WAVs and the private take");
+    check(enrollment.calls == 1 && enrollment.ledger.load(db).owned.empty(),
+          "identical late arrival does not acquire ownership");
     db.exec("DROP TRIGGER reject_recording;DROP TABLE late_child;DROP TABLE late_parent");
     auto collision=recording::prepareCommit(*f.store,repeated,ids);
     const auto occupied=publicationTarget(collision);
@@ -1137,6 +1177,37 @@ void lateSqlAndOwnedReuse() {
           std::filesystem::exists(repeated.tracks[0].file),
           "recording publication never overwrites a different file that arrives after preparation");
     repeated.discard();
+}
+void publicationOwnershipGuards() {
+    Fixture f;
+    const auto recorded = f.capture();
+    const std::array ids{recording::ClipIds{7,8,"One"}};
+    auto prepared = recording::prepareCommit(*f.store, recorded, ids);
+    RecordingEnrollment enrollment;
+    check(enrollment.attach(prepared), "uncertain publication accepts an observer");
+    prepared.publicationHooks.syncDirectory = [](const std::filesystem::path&) {
+        return std::make_error_code(std::errc::io_error);
+    };
+    check(recording::commit(*f.store, prepared).ok && f.play(Precision::Float32)[512] == Fixture::sample(0) &&
+          enrollment.calls == 0 &&
+          enrollment.ledger.load(f.store->db()).owned.empty(),
+          "published recording with an unconfirmed directory sync remains playable without retirement enrollment");
+
+#if !defined(_WIN32)
+    Fixture aliased;
+    const auto other = aliased.capture();
+    auto renamed = recording::prepareCommit(*aliased.store, other, ids);
+    check(enrollment.attach(renamed), "aliased publication accepts an observer");
+    renamed.publicationHooks.syncDirectory = [](const std::filesystem::path& folder) {
+        const auto replacement = folder.parent_path() / "Relocated";
+        std::filesystem::rename(folder, replacement);
+        std::filesystem::create_directory_symlink(replacement, folder);
+        return media::syncPublishedDirectory(replacement);
+    };
+    check(recording::commit(*aliased.store, renamed).ok && enrollment.calls == 0 &&
+          enrollment.ledger.load(aliased.store->db()).owned.empty(),
+          "physically relocated publication does not acquire retirement authority outside Samples/Recorded");
+#endif
 }
 void groupDedupAndGuards() {
     Fixture f;auto recorded=f.capture(true);const std::array<recording::ClipIds,2> ids={{{7,8,"One"},{9,10,"Two"}}};auto prepared=recording::prepareCommit(*f.store,recorded,ids);
@@ -1167,11 +1238,16 @@ void stagedPublicationAndRefresh() {
     const std::array initial{recording::ClipIds{7,8,"One","Displayed Track"},recording::ClipIds{9,10,"Two"}};
     const auto before = digestProject(*f.store).text;
     auto edit = recording::prepareStagedCommit(*f.store, staged, initial);
+    RecordingEnrollment enrollment;
+    check(enrollment.attach(edit), "staged recording accepts an observer before dispatch");
+
     check(edit.ok && !recording::commit(*f.store, edit).ok, "owner requires completed worker publication before SQL");
     if (!edit.ok) return;
     const bool published = std::async(std::launch::async, [&] { return recording::publishStagedTake(edit); }).get();
     check(published && digestProject(*f.store).text == before, "publication worker never changes project rows");
     if (!published) return;
+    check(enrollment.calls == 0 && enrollment.ledger.load(f.store->db()).owned.empty() &&
+          !edit.setPublicationObserver({}), "worker publication leaves SQL untouched and closes observer registration");
     OpRequest rename;
     rename.opType = "track.rename";
     rename.payload = {{"id",21},{"name","Renamed during publication"}};
@@ -1186,6 +1262,10 @@ void stagedPublicationAndRefresh() {
           media::mediaRow(db, 8).at("rel_path") == "Samples/Recorded/Displayed Track 0001.wav" &&
           media::mediaRow(db, 8).at("orig_name") == "Displayed Track 0001.wav",
           "one atomic project edit lands the current clips and reuses the published media");
+    const auto target = folder / "Samples" / "Recorded" / "Displayed Track 0001.wav";
+    check(enrollment.calls == 1 && enrollment.contains(db, target),
+          "the rebased owner commit enrolls the exact worker publication once");
+
     check(std::filesystem::exists(recorded.tracks.front().file), "staged commit leaves private cleanup to the worker");
     const auto cleanup = std::async(std::launch::async, [&] { return recording::cleanupStagedTake(edit); }).get();
     check(cleanup.empty() && !std::filesystem::exists(recorded.tracks.front().file) && History(*f.store).undo().ok &&
@@ -1198,6 +1278,7 @@ void stagedPublicationAndRefresh() {
     const auto duplicateStage = recording::stageTake(duplicate, folder);
     const std::array repeated{recording::ClipIds{27,28,"Repeat","Other track name"}};
     auto reuse = recording::prepareStagedCommit(*f.store, duplicateStage, repeated);
+    check(enrollment.attach(reuse), "staged repeat accepts the same observer");
     check(reuse.ok && recording::publishStagedTake(reuse) &&
           std::none_of(reuse.requests.begin(), reuse.requests.end(), [](const auto &request) {
               return request.opType == "media.import" || request.opType == "media.relink";
@@ -1205,6 +1286,8 @@ void stagedPublicationAndRefresh() {
           media::mediaRow(db, 8).at("rel_path") == "Samples/Recorded/Displayed Track 0001.wav" &&
           !std::filesystem::exists(folder / "Samples" / "Recorded" / "Other track name 0001.wav"),
           "the publication worker verifies and reuses an identical owned WAV without renaming it");
+    check(enrollment.calls == 1 && enrollment.contains(db, target),
+          "reusing a verified WAV preserves its original retirement receipt");
 }
 
 void stagedPublicationRefusesChangedContent() {
@@ -1289,6 +1372,8 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
         check(prepared.ok && digestProject(*fixture.store).text==before,"loop preparation stages source once without changing project rows");
         if(!prepared.ok)continue;
         SQLite::Database outside((fixture.temporary.path()/"song.adi").string(),SQLite::OPEN_READONLY);
+        RecordingEnrollment enrollment;
+        check(enrollment.attach(prepared), "grouped loop recording accepts a publication observer");
         int hooks=0;
         prepared.options.beforeCommit=[&](SQLite::Database& db,std::int64_t,std::string&) {
             ++hooks;
@@ -1326,6 +1411,8 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
             "partial pass four replaces its prefix while pass three retains the uncovered tail, with exact PCM");
         const auto owned=media::projectFolder(*fixture.store)/media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files").getString());
         check(std::filesystem::exists(owned) && !std::filesystem::exists(recorded.directory()),"successful loop publication retains one owned source and removes private capture");
+        check(enrollment.calls == 1 && enrollment.contains(outside, owned),
+              "the grouped recording commits one durable enrollment with all four passes");
         const auto after=digestProject(*fixture.store).text;History history(*fixture.store);
         for(int remaining=3;remaining>=0;--remaining) {
             const auto next=history.nextUndo();const auto undone=history.undo();
@@ -1336,6 +1423,7 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
             check(fixture.play(precision)==loopOracle(remaining*128,512),"each undo restores exact preceding main-lane PCM");
         }
         check(digestProject(*fixture.store).text==before && std::filesystem::exists(owned),"undoing all passes restores the project but keeps owned audio for Redo");
+        check(enrollment.contains(outside, owned), "undoing all recorded passes retains the ownership receipt for redo");
         for(int restored=1;restored<=4;++restored)check(history.redo().ok,"redo restores one recorded pass");
         check(digestProject(*fixture.store).text==after && fixture.play(precision)==loopOracle(448,512),"redo restores exact complete loop comp and journal material");
     }
@@ -1903,7 +1991,7 @@ int main(int argc,char** argv){try{
     midiLoopTakes();midiLoopOverdubPasses();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
-    stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
+    stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();publicationOwnershipGuards();
     unwarpedRecordingTempoChanges();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();mixedAudioAndMidiLoopUndo();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();

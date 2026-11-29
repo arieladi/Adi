@@ -5,6 +5,7 @@
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/store.hpp"
 #include "session_schema_fixture.hpp"
@@ -173,6 +174,40 @@ void mixedCommit() {
             project.scalar("SELECT count(*) FROM event_streams WHERE clip_id=42") == 3 &&
             project.db().execAndGet("SELECT hex(data) FROM event_streams WHERE clip_id=42 AND stream_kind='notes'").getString() == noteBytes,
             "native audio and MIDI slot rows reopen from the database");
+}
+
+void stagedSlotEnrollsConfiguredOwnership() {
+    Project project;
+    auto& song = *project.store;
+    const auto ledger = media::MediaRetirementLedger::forStore("test.retirement.slot-recording", song);
+    int queued = 0;
+    require(song.configureSongTrash({"SlotFixtureTrash", ledger, 27, [&](media::SongTrashRetirementJob) { ++queued; }}),
+            "configure native retirement authority for the slot song");
+    const auto take = project.capture();
+    require(take.audio.has_value(), "record a real audio stream and MIDI in the two slots");
+    const auto root = media::projectFolder(song);
+    const auto staged = recording::stageTake(*take.audio, root);
+    auto edit = recording::prepareSlotCommit(song, take, ids, captureClock, &staged);
+    require(staged.ok && edit.ok && recording::publishStagedTake(edit), "publish staged slot audio off the owner SQL path");
+    require(ledger.load(song.db()).owned.empty(), "file-worker publication alone must not write the ownership ledger");
+
+    const auto committed = recording::commit(song, edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    const auto row = media::mediaRow(song.db(), 91);
+    const auto relative = media::pathFromUtf8(row.at("rel_path").get<std::string>());
+    const auto observed = media::blake3FileWithRevision(root / relative, {});
+    const auto state = ledger.load(song.db());
+    require(observed.hash && observed.revision && state.owned.size() == 1 && state.pending.empty() && queued == 0 &&
+            state.owned.front().source.relativePath == relative && state.owned.front().source.blake3 == observed.hash.hex &&
+            state.owned.front().revision == *observed.revision,
+            "ordinary slot commit enrolls exactly the staged audio's verified native publication");
+    History history(song);
+    require(history.undo().ok && project.scalar("SELECT count(*) FROM clip_slots") == 0 &&
+            ledger.load(song.db()).pending.empty() && queued == 0 &&
+            media::blake3FileWithRevision(root / relative, {}).revision == observed.revision &&
+            history.redo().ok && project.scalar("SELECT count(*) FROM clip_slots WHERE clip_id IN (41,42)") == 2,
+            "Undo and Redo keep the mixed slot take as one edit without retiring its audio");
+    require(recording::cleanupStagedTake(edit).empty(), "finish normal slot publication cleanup");
 }
 
 void staleStageRefresh() {
@@ -371,6 +406,7 @@ void routedMidiSlots() {
 int main() {
     try {
         mixedCommit();
+        stagedSlotEnrollsConfiguredOwnership();
         staleStage();
         midiOnly();
         routedMidiSlots();

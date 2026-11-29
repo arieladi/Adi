@@ -41,6 +41,7 @@ namespace adi::recording { struct RecordingEdit; }
 namespace adi::engine { struct PendingArrangementClip; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
 namespace adi::ui {
+namespace adi::media { class MediaRetirementLedger; }
 using media::pathFromUtf8;
 // The history's first entry in a project made by New; never undone (Live 5.4.2).
 inline constexpr const char *kNewProjectLabel = "New project";
@@ -474,11 +475,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     WaveformCache &waveforms() noexcept { return waveforms_; }
 
   private:
+    bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger &);
     SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
                                                     const std::filesystem::path &, std::int64_t nowUtc,
                                                     std::string_view expectedHash);
     enum class TrackRenderKind { Freeze, BounceToNew, BounceInPlace };
     struct TrackRenderWork;
+    bool commitMaterialBatchImpl(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger *);
     bool startTrackRender(TrackRenderKind, std::int64_t track);
     void pollTrackRender();
     void stopTrackRender();

@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace adi::media {
+class MediaRetirementLedger;
 struct SeparatedStem {
     std::string file;        // one UTF-8 basename beneath the closed result folder
     std::string name;        // authored display name, not an inferred model order
@@ -46,6 +47,8 @@ private:
     std::string error_;
     friend PreparedSeparation prepareSeparatedStems(Store&,const SeparationResult&,const SeparationImportOptions&);
     friend CommitResult commitSeparatedStems(Store&,PreparedSeparation&,std::uint64_t,Actor,const CommitOptions&);
+    friend CommitResult commitSeparatedStems(Store&,PreparedSeparation&,std::uint64_t,Actor,const CommitOptions&,
+                                              const MediaRetirementLedger*);
 };
 
 /// Owner-worker result gateway, NOT a model runner. The producer must be
@@ -64,4 +67,8 @@ PreparedSeparation prepareSeparatedStems(Store&,const SeparationResult&,const Se
 /// never deletes a published file another importer could already be using.
 CommitResult commitSeparatedStems(Store&,PreparedSeparation&,std::uint64_t documentGeneration,
                                   Actor = Actor::Import,const CommitOptions& extra = {});
+/// With an explicit ledger, fresh durable stem files may be enrolled in that
+/// same transaction once their path, digest and native revision are verified.
+CommitResult commitSeparatedStems(Store&,PreparedSeparation&,std::uint64_t documentGeneration,
+                                  Actor,const CommitOptions&,const MediaRetirementLedger*);
 } // namespace adi::media

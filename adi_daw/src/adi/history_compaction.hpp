@@ -34,8 +34,12 @@ bool undoDefinitelyWithinBudget(SQLite::Database &, const UndoRetentionPolicy &)
 UndoRetentionStatus undoRetentionStatus(SQLite::Database &, std::int64_t baseSeq);
 void writeUndoPolicy(SQLite::Database &, const UndoRetentionPolicy &);
 UndoCompactionResult compactUndo(Store &, const UndoRetentionPolicy &);
+UndoCompactionResult compactUndo(Store &, const UndoRetentionPolicy &, const media::MediaRetirementLedger&);
 // Isolate optional retention work from an existing edit transaction.
 UndoCompactionResult tryCompactUndo(Store &);
+// Reports whether the savepoint added a new intent. The caller still owns the
+// outer transaction and may dispatch only after it commits.
+UndoCompactionResult tryCompactUndo(Store &, const media::MediaRetirementLedger*, bool* retirementStaged = nullptr);
 // Content-addressed typed rows, used by the current checkpoint and stored states.
 std::string storeCheckpointContent(SQLite::Database &, const Payload &);
 Payload readCheckpointContent(SQLite::Database &, const std::string &);

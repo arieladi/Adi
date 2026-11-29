@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/media/collect_export.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/retirement_ledger.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
@@ -337,6 +339,45 @@ void moveReportsOutsideHistoryForOwnedBytes() {
 bool resolves(Store& store,std::int64_t id) {
     std::string error;
     return !media::resolveMedia(media::projectFolder(store),media::mediaRow(store.db(),id),error).empty();
+}
+void collectEnrolsOnlyNewOwnedMedia() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "ownership_enrollment"};
+    song.add("Samples/Recorded/already-present.bin", "existing song-owned source", 1);
+    song.addAt(library.path() / "new.bin", "outside bytes for a managed copy", 2);
+    song.addAt(library.path() / "reused.bin", "verify existing publication", 3);
+    const auto audio = song.temp.path() / "audio";
+    fs::create_directory(audio);
+    write(audio / "reused.bin", "verify existing publication");
+    const auto ledger = media::MediaRetirementLedger::forStore("test.collect.ownership", *song.store);
+    check(song.store->configureSongTrash({"FixtureVault", ledger, 31, [](media::SongTrashRetirementJob) {}}),
+          "configure the song before ordinary Collect");
+    const auto original = media::blake3FileWithRevision(library.path() / "new.bin", {});
+    const auto reused = media::blake3FileWithRevision(audio / "reused.bin", {});
+    const auto before = digestProject(*song.store).text;
+    auto& db = song.store->db();
+    db.exec("CREATE TEMP TRIGGER fail_collect_receipt BEFORE INSERT ON adi_meta "
+            "WHEN NEW.key='test.collect.ownership' BEGIN SELECT RAISE(ABORT,'reject ownership receipt'); END");
+    const auto refused = song.store->collectAllAndSave();
+    check(!refused.ok && refused.error.find("reject ownership receipt") != std::string::npos &&
+          digestProject(*song.store).text == before && ledger.load(db).owned.empty(),
+          "collect rolls back path changes with its failed ownership receipt");
+    db.exec("DROP TRIGGER fail_collect_receipt");
+    // The existing publish rollback conservatively leaves verified bytes in
+    // place where a path-bound remove is unavailable. Remove only this fixture.
+    fs::remove(audio / "new.bin");
+    const auto copied = song.store->collectAllAndSave();
+    const auto owned = ledger.load(db).owned;
+    const auto proof = media::blake3FileWithRevision(audio / "new.bin", {});
+    check(copied.ok && owned.size() == 1 && owned.front().source.relativePath == "audio/new.bin" &&
+          proof.hash && proof.hash.hex == owned.front().source.blake3 && proof.revision == owned.front().revision,
+          "collect records only the fresh verified owned copy with its native revision");
+    check(resolves(*song.store, 1) && resolves(*song.store, 2) && resolves(*song.store, 3),
+          "collect resolves both owned and reused files after enrollment");
+    std::error_code pathError;
+    check(original.revision && media::readFileRevision(library.path() / "new.bin", pathError) == original.revision &&
+              reused.revision && media::readFileRevision(audio / "reused.bin", pathError) == reused.revision,
+          "ordinary Collect preserves the outside original and the already present copy");
 }
 std::string identities(Store& store) {
     std::string result;
@@ -802,6 +843,7 @@ int main() {
         publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation();
         moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory();
         collectKeepsOwnedMedia(); collectReusesOwnedHistoryLocation(); collectRevalidatesOwnedMedia();
+        collectEnrolsOnlyNewOwnedMedia();
         collectionRefusals(); collectRelink();
         exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli();
         replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();

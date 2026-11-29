@@ -605,12 +605,17 @@ std::unique_ptr<Store> Store::open(const std::filesystem::path& path, StoreError
     return openWithLease(path, err, readOnly, false);
 }
 
+std::unique_ptr<Store> Store::openBound(const std::filesystem::path& path,
+                                       const media::FileIdentity& expected, StoreError& err, bool readOnly) {
+    return openWithLease(path, err, readOnly, false, &expected);
+}
+
 std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& path, StoreError& err) {
     return openWithLease(path, err, false, true);
 }
 
 std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, StoreError& err,
-                                           bool readOnly, bool exclusive) {
+                                           bool readOnly, bool exclusive, const media::FileIdentity* expected) {
     if(audio::onAudioThread){err=StoreError::CannotOpen;return nullptr;}
     std::shared_ptr<media::ProjectFileLease> lease;
     std::error_code leaseError;
@@ -623,11 +628,24 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             return nullptr;
         }
     }
+    const auto matchesCapturedFile = [&] {
+        if (!expected) return true;
+        std::error_code pathError;
+        return lease && lease->identity() == *expected && media::readFileIdentity(lease->path(), pathError) == *expected;
+    };
+    if (!matchesCapturedFile()) {
+        err = StoreError::CannotOpen;
+        return nullptr;
+    }
     std::unique_ptr<SQLite::Database> db;
     try {
         db = std::make_unique<SQLite::Database>(
             sqlitePath(lease?lease->path():path), readOnly ? SQLite::OPEN_READONLY : SQLite::OPEN_READWRITE);
     } catch (const SQLite::Exception&) {
+        err = StoreError::CannotOpen;
+        return nullptr;
+    }
+    if (!matchesCapturedFile()) {
         err = StoreError::CannotOpen;
         return nullptr;
     }
@@ -796,6 +814,7 @@ bool Store::closeFinalized() {
     if (closed_ || !db_) return true;
     // Release the export's native admission before dropping its file lease.
     endFileExport();
+    songTrash_.reset();
     closed_ = true;
 
     if (readOnly_ || synchronizedLocation_) {

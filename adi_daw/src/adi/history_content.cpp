@@ -76,7 +76,8 @@ struct RestoreReferences {
     std::int64_t seq;
     std::string forward, inverse;
 };
-std::vector<RestoreReferences> restoreReferences(SQLite::Database& db) {
+std::vector<RestoreReferences> restoreReferences(SQLite::Database& db,
+                                                 const std::set<std::int64_t>* selectedOps = nullptr) {
     SQLite::Statement rows(db, "SELECT seq,payload,inverse FROM ops WHERE op_type=?");
     rows.bind(1, std::string(kRestoreRedoOp));
     const auto hashOf = [](const SQLite::Column& field) {
@@ -90,11 +91,15 @@ std::vector<RestoreReferences> restoreReferences(SQLite::Database& db) {
         return payload->at("state_hash").get<std::string>();
     };
     std::vector<RestoreReferences> out;
-    while (rows.executeStep())
-        out.push_back({rows.getColumn(0).getInt64(), hashOf(rows.getColumn(1)), hashOf(rows.getColumn(2))});
+    while (rows.executeStep()) {
+        const auto seq = rows.getColumn(0).getInt64();
+        if (!selectedOps || selectedOps->contains(seq))
+            out.push_back({seq, hashOf(rows.getColumn(1)), hashOf(rows.getColumn(2))});
+    }
     return out;
 }
-void visitKeptRedoStates(SQLite::Database& db, const std::function<bool(Payload&)>& visitor, bool write) {
+void visitKeptRedoStates(SQLite::Database& db, const std::function<bool(Payload&)>& visitor, bool write,
+                         const std::set<std::int64_t>* selectedOps) {
     std::map<std::string, std::string> visited;
     const auto visit = [&](const std::string& oldHash) -> const std::string& {
         auto [entry, fresh] = visited.try_emplace(oldHash, oldHash);
@@ -107,12 +112,17 @@ void visitKeptRedoStates(SQLite::Database& db, const std::function<bool(Payload&
     };
     std::vector<std::pair<std::string, std::string>> kept;
     {
-        SQLite::Statement rows(db, "SELECT m.key,m.value FROM op_branches b JOIN adi_meta m "
-                                   "ON m.key='history.kept_redo.'||b.id UNION ALL "
-                                   "SELECT m.key,m.value FROM ops o JOIN adi_meta m "
+        SQLite::Statement rows(db, "SELECT m.key,m.value,NULL FROM op_branches b JOIN adi_meta m "
+                                   "ON m.key='history.kept_redo.'||b.id WHERE (?=0 OR NOT EXISTS("
+                                   "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.'||b.id)) "
+                                   "UNION ALL SELECT m.key,m.value,o.seq FROM ops o JOIN adi_meta m "
                                    "ON m.key='history.pending_redo.'||o.seq WHERE o.op_type<>'history.root'");
-        while (rows.executeStep())
-            kept.emplace_back(rows.getColumn(0).getString(), rows.getColumn(1).getString());
+        rows.bind(1, selectedOps ? 1 : 0);
+        while (rows.executeStep()) {
+            const auto seq = rows.getColumn(2);
+            if (!selectedOps || seq.isNull() || selectedOps->contains(seq.getInt64()))
+                kept.emplace_back(rows.getColumn(0).getString(), rows.getColumn(1).getString());
+        }
     }
     for (const auto& [key, oldHash] : kept) {
         const auto& hash = visit(oldHash);
@@ -123,7 +133,7 @@ void visitKeptRedoStates(SQLite::Database& db, const std::function<bool(Payload&
         writeHash.bind(2, key);
         writeHash.exec();
     }
-    for (const auto& edge : restoreReferences(db)) {
+    for (const auto& edge : restoreReferences(db, selectedOps)) {
         const auto& forward = visit(edge.forward);
         const auto& inverse = visit(edge.inverse);
         if (forward == edge.forward && inverse == edge.inverse)
@@ -259,16 +269,20 @@ void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
     if (storeCheckpointContent(target, readCheckpointContent(source, hash)) != hash)
         throw std::runtime_error("recorded restore hash changed during copy");
 }
-void visitCheckpointState(SQLite::Database& db,const std::function<bool(Payload&)>& visitor,bool write) {
-    visitKeptRedoStates(db, visitor, write);
+void visitCheckpointState(SQLite::Database& db, const std::function<bool(Payload&)>& visitor, bool write,
+                          const std::set<std::int64_t>* selectedOps) {
+    visitKeptRedoStates(db, visitor, write, selectedOps);
     const auto exists=[&](const char* table){SQLite::Statement query(db,"SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");query.bind(1,table);return query.executeStep();};
     if (exists("history_roots") &&
         db.execAndGet("SELECT count(*) FROM history_roots").getInt64() != 0) {
         std::map<std::string, std::vector<std::int64_t>> roots;
         {
             SQLite::Statement rows(db, "SELECT seq,state_hash FROM history_roots ORDER BY seq");
-            while (rows.executeStep())
-                roots[rows.getColumn(1).getString()].push_back(rows.getColumn(0).getInt64());
+            while (rows.executeStep()) {
+                const auto seq = rows.getColumn(0).getInt64();
+                if (!selectedOps || selectedOps->contains(seq))
+                    roots[rows.getColumn(1).getString()].push_back(seq);
+            }
         }
         for (const auto &[oldHash, seqs] : roots) {
             auto saved = readCheckpointContent(db, oldHash);
@@ -321,6 +335,9 @@ void visitCheckpointState(SQLite::Database& db,const std::function<bool(Payload&
     if(exists("history_checkpoint_content")){
         const auto hash=storeCheckpointContent(db,*state);SQLite::Statement link(db,"INSERT INTO history_checkpoint_content(id,state_hash) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state_hash=excluded.state_hash");link.bind(1,hash);link.exec();
     }
+}
+void visitCheckpointState(SQLite::Database& db, const std::function<bool(Payload&)>& visitor, bool write) {
+    visitCheckpointState(db, visitor, write, nullptr);
 }
 void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& checkCancellation) {
     const auto restoreHashes = historyRestoreStateHashes(db);

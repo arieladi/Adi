@@ -24,6 +24,7 @@
 #include "adi/ops.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@
 namespace adi {
 
 class Store;
+namespace media { class MediaRetirementLedger; }
 
 class History {
 public:
@@ -72,6 +74,16 @@ public:
     Result undo(StoredRestore = StoredRestore::Refuse);
     Result redo(StoredRestore = StoredRestore::Refuse);
 
+    struct RedoCandidate {
+        std::optional<std::int64_t> head;
+        Step step;
+    };
+    using RedoVerifier = std::function<bool(const RedoCandidate&, std::string& rejection)>;
+    // The caller can run a file check and choose whether to apply its findings.
+    // Verification runs without a SQL writer. Its result is valid only for
+    // the exact connection revision, head and whole step shown to the caller.
+    Result redoVerified(const RedoVerifier&, StoredRestore = StoredRestore::Refuse);
+
     /// NULL means the branch is at its root: nothing done, nothing to undo.
     [[nodiscard]] std::optional<std::int64_t> head() const;
 
@@ -110,8 +122,14 @@ public:
     // Caps are project metadata. Setting a policy also compacts atomically.
     UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &);
     UndoCompactionResult compactUndo();
+    // These overloads stage any newly unreachable owned audio in the same SQL transaction.
+    UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &, const media::MediaRetirementLedger&);
+    UndoCompactionResult compactUndo(const media::MediaRetirementLedger&);
     /// Drops a saved line without changing the current project or named snapshots.
     Result dropBranch(std::int64_t branchId);
+    /// Also queue the caller's managed media that the drop makes unreachable.
+    /// The intents and the branch change commit in the same transaction.
+    Result dropBranch(std::int64_t branchId, const media::MediaRetirementLedger&);
     struct ReplayBaseResult {
         bool ok = false;
         std::int64_t baseSeq = 0;
@@ -216,6 +234,9 @@ public:
                                            std::int64_t utcMicros, int utcOffsetMinutes);
 
 private:
+    Result redoImpl(StoredRestore, const RedoVerifier*);
+    UndoCompactionResult compactUndoImpl(const UndoRetentionPolicy*, const media::MediaRetirementLedger*);
+    Result dropBranchImpl(std::int64_t branchId, const media::MediaRetirementLedger*);
     Store& store_;
     OpJournal journal_;
 };
