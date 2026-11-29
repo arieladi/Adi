@@ -1,0 +1,62 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI fades sheet 2</title>
+<style>html,body{margin:0;background:#101010}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the fade system, proposal 2 (29 November 2026): the other way in. Sheet 1 is fading by hand; this is
+// fading by choosing: a right-click on the selection gives ready fades and a small page of numbers.
+const W=1920,H=1080;let s=R(0,0,W,H,'#0f1012');
+s+=T(24,34,'Fades, the second way in: choose, do not drag',{z:19,w:700})+T(24,54,'Both ways stay. By hand (sheet 1): drag, with or without Shift. By choice (this sheet): right-click the selected clips and pick a fade, or type its numbers.',{z:12,f:C.dim});
+s+=R(1716,14,186,22,C.acc,{r:5})+T(1809,30,'FADES SHEET  ·  proposal 2',{z:11.5,w:700,a:'middle',f:C.ink});
+const pan=(x,y,w,h,t,sub)=>R(x,y,w,h,C.panel,{r:8,s:'#404044'})+R(x+1,y+1,w-2,32,C.head,{r:7})+T(x+14,y+22,t,{z:13,w:700})+T(x+w-14,y+22,sub||'',{z:11,f:C.dim,a:'end'});
+const menu=(x,y,w,items)=>{let g=`<g filter="url(#sh)">`+R(x,y,w,items.length*24+10,'#2c2d31',{r:6,s:'#55565c'})+`</g>`;items.forEach((it,k)=>{const iy=y+5+k*24;if(it==='-'){g+=L(x+8,iy+12,x+w-8,iy+12,'#45464c');return}
+  const[t,r2,hot,sub]=it;if(hot)g+=R(x+4,iy,w-8,24,'#3f5866',{r:4});g+=T(x+14,iy+16,t,{z:11.5,f:C.text})+(r2?T(x+w-(sub?26:14),iy+16,r2,{z:10.5,f:C.dim,a:'end'}):'')+(sub?P(`M${x+w-16} ${iy+7}l5 5l-5 5`,{s:C.dim,sw:1.6}):'')});return g};
+s+=`<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity="0.55"/></filter></defs>`;
+// ================= 1. the menu =================
+{const x=24,y=76,w=1040,h=980;s+=pan(x,y,w,h,'1  ·  Right-click on the selected clips','every entry acts on all of them at once');
+ // a few clips behind
+ const cx=x+16,cy=y+48;s+=R(cx,cy,w-32,150,'#202022',{r:6});
+ [[0.02,0.2],[0.25,0.17],[0.45,0.2],[0.68,0.13],[0.83,0.14]].forEach(([a,l],k)=>{const px=cx+a*(w-32),pw=l*(w-32);s+=R(px,cy+10,pw,56,'#5ec8ff',{r:3,op:0.5})+R(px,cy+10,pw,13,'#5ec8ff',{r:3})+T(px+5,cy+21,'Lead Vocals '+(k+1),{z:10,f:C.ink,w:600})+R(px-0.5,cy+9.5,pw+1,57,'none',{r:3,s:'#fff',sw:1.3})});
+ [[0.25,0.17],[0.68,0.13]].forEach(([a,l],k)=>{const px=cx+a*(w-32),pw=l*(w-32);s+=R(px,cy+78,pw,56,'#5eb4ff',{r:3,op:0.5})+R(px,cy+78,pw,13,'#5eb4ff',{r:3})+T(px+5,cy+89,'Backing Vox '+(k+1),{z:10,f:C.ink,w:600})+R(px-0.5,cy+77.5,pw+1,57,'none',{r:3,s:'#fff',sw:1.3})});
+ const mx=x+120,my=y+150;
+ s+=menu(mx,my,250,[['Cut','Ctrl+X'],['Copy','Ctrl+C'],['Duplicate','Ctrl+D'],'-',['Fades','',1,1],['Crossfade where they touch','Ctrl+Alt+F'],'-',['Consolidate','Ctrl+J'],['Reverse','R'],['Deactivate','0']]);
+ s+=menu(mx+246,my+92,270,[['Fade In','',0,1],['Fade Out','',1,1],['Both ends','',0,1],'-',['Set Fades...','Ctrl+Alt+Shift+F'],['Open the fade editor',''],'-',['Copy fades',''],['Paste fades',''],['Remove fades','']]);
+ s+=menu(mx+512,my+116,300,[['None',''],['5 ms',''],['10 ms',''],['50 ms',''],['250 ms','',1],['1 / 16',''],['1 / 4',''],['1 bar',''],['To the grid line','snaps'],'-',['Vocal breath out','preset'],['Long tail','preset'],['Drum cut','preset'],'-',['Other...','']]);
+ let ty=y+560;const say=(t,f)=>{s+=T(x+18,ty,t,{z:11.5,f:f||'#c8c8c8'});ty+=22};
+ say('Fade In, Fade Out and Both ends each open the same list:');
+ say('• lengths in time and in the song\'s grid, so a fade can be a sixteenth at any tempo;',C.dim);
+ say('• "To the grid line" ends each fade on the next grid line inside its clip;',C.dim);
+ say('• your saved fades from the editor, by name, with their curve;',C.dim);
+ say('• "Other..." asks for one number.',C.dim);
+ ty+=8;say('The chosen fade goes on every selected clip, the same on all. Shift while choosing uses the sharing set for Shift (graded, by share, and so on), with the chosen length as the largest.');
+ ty+=8;say('Copy fades and Paste fades carry one clip\'s fades to any number of others.');
+ say('Each entry has a key that you can change, and each is one step of Undo.',C.dim);
+ ty+=14;s+=R(x+16,ty-14,w-32,74,'#26262a',{r:6,s:'#45464d'})+T(x+30,ty+6,'The same in the Edit menu, and for a whole track',{z:12,w:700})+T(x+30,ty+26,'Right-click a track\'s name: "Fades on this track..." gives every clip on it the fade you choose, now and for clips added later if you tick that.',{z:11,f:C.dim})+T(x+30,ty+46,'That is Auto Fades of sheet 1, reached from where you would look for it.',{z:11,f:C.faint})}
+// ================= 2. Set Fades =================
+{const x=1080,y=76,w=816,h=600;s+=pan(x,y,w,h,'2  ·  Set Fades...','the numbers, for the whole selection');
+ const px=x+18,pw=w-36;let yy=y+56;const row=(t,ctl)=>{s+=T(px,yy+14,t,{z:11.5,f:'#bdbdbd'});s+=ctl(px+pw-470,yy);yy+=32};
+ s+=T(px,yy,'7 clips selected on 2 tracks',{z:11.5,f:'#f0d28a'});yy+=18;
+ const half=(lab,on,len,shape)=>{s+=R(px,yy,pw,128,'#26262a',{r:6,s:'#3c3d43'})+R(px+12,yy+13,26,13,on?C.acc:'#33343a',{r:6.5})+CI(px+12+(on?19:7),yy+19.5,4.5,on?C.ink:'#8a8a8a')+T(px+48,yy+24,lab,{z:12.5,w:700});
+  s+=T(px+14,yy+56,'Length',{z:11,f:C.dim})+box(px+80,yy+42,90,22,len,{z:11})+chooser(px+176,yy+42,90,22,'ms',{z:10.5})+T(px+282,yy+56,'or',{z:10.5,f:C.faint})+chooser(px+304,yy+42,120,22,'1 / 16 note',{z:10.5});
+  s+=T(px+14,yy+92,'Shape',{z:11,f:C.dim})+chooser(px+80,yy+78,186,22,shape,{z:10.5})+T(px+282,yy+92,'Curve',{z:11,f:C.dim})+R(px+330,yy+86,200,6,'#0d0d0f',{r:3})+R(px+330,yy+86,120,6,C.acc,{r:3})+CI(px+450,yy+89,6,'#e0e0e0');
+  // a small curve
+  const gx=px+pw-190,gy=yy+14,gw=176,gh=100;s+=R(gx,gy,gw,gh,'#16171a',{r:5,s:'#3a3b41'});let d='';for(let k=0;k<=30;k++){const u=k/30,v=u*u*(3-2*u);d+=(k?'L':'M')+(gx+6+(gw-12)*u).toFixed(1)+' '+(lab==='Fade in'?(gy+gh-6-(gh-12)*v):(gy+6+(gh-12)*v)).toFixed(1)}s+=P(d,{s:C.acc,sw:2});yy+=138};
+ half('Fade in',1,'20','S-curve');half('Fade out',1,'240','Vocal breath out (preset)');
+ s+=T(px,yy+14,'Across the selection',{z:11.5,f:'#bdbdbd'});s+=chooser(px+170,yy,pw-170,22,'The same on every clip',{z:11});yy+=26;
+ s+=T(px+170,yy+10,'or: graded from first to last  ·  the same share of each clip  ·  to the next clip',{z:10.5,f:C.faint});yy+=30;
+ s+=T(px,yy+14,'Where two clips touch',{z:11.5,f:'#bdbdbd'});s+=chooser(px+170,yy,pw-170,22,'Leave them as they are',{z:11});yy+=26;
+ s+=T(px+170,yy+10,'or: make a crossfade of this length  ·  equal power  ·  equal gain',{z:10.5,f:C.faint});yy+=30;
+ s+=R(px,yy+3,24,12,'#33343a',{r:6})+CI(px+6,yy+9,4.2,'#8a8a8a')+T(px+32,yy+13,'Only clips that have no fade yet',{z:11,f:'#bdbdbd'});
+ s+=btn(x+w-336,y+h-44,110,28,'Save as preset',{z:11.5})+btn(x+w-220,y+h-44,96,28,'Cancel',{z:12})+btn(x+w-118,y+h-44,102,28,'Apply to 7',{on:1,z:12})}
+// ================= 3. the setting =================
+{const x=1080,y=692,w=816,h=364;s+=pan(x,y,w,h,'3  ·  In Settings','how fading behaves, once');
+ const px=x+18,pw=w-36;let yy=y+52;const row=(t,v,sub)=>{s+=T(px,yy+14,t,{z:11.5,f:'#bdbdbd'})+chooser(px+300,yy,pw-300,22,v,{z:11});if(sub){s+=T(px+300,yy+38,sub,{z:10.5,f:C.faint});yy+=18}yy+=34};
+ row('New clips and comp edges','No fade','the default, as ruled: nothing fades by itself');
+ row('A plain drag on a selection','The same fade on every clip');
+ row('With Shift held','Graded across the selection','or: the same share of each clip  ·  to the pointer  ·  to the next clip');
+ row('A new fade starts as','S-curve, 0 curve','or any saved fade');
+ row('Fades are','Applied while playing','or: written into the audio when made');
+ row('Auto Fades for new songs','Off');
+ s+=T(px,y+h-18,'Every one of these can also be changed for one drag, in the chooser that follows the pointer.',{z:11,f:C.dim})}
+finish(W,H,s);
+</script></body></html>
