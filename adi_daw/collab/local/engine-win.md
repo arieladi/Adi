@@ -78,13 +78,16 @@
 | `69f8be74` | core, filter: agent_log, warp_playback, ui_document, library | 2/4 passed; agent_log failed (main's), library timed out (120 s) |
 | `c2cbf510` | all | core build OK, 296/301 (agent_log, app_control, link_playback, library timeout; loudness_ffmpeg skipped); ui build OK, 3/4 (ui_document timing) |
 | `2dcbd2fb` | all (round 2) | core build OK, 295/301 (agent_log, app_control, link_playback, ui_document, clip_playback timeout, library timeout; loudness_ffmpeg skipped); ui build OK, **4/4** |
+| `411b3a5c` (origin/main) | core, filter: the six | build OK; 3/6; agent_log, app_control, link_playback failed (main's) |
+| `9e6e6953` | core, filter: the six | build OK; 2/6; agent_log, app_control, link_playback failed (as main), library timeout (127.6 s); ui_document, clip_playback passed |
+| `9e6e6953` | core, filter: library | build OK; 1/1 passed (9.8 s) |
 
 Taken together, every core test except agent_log and library has passed on this chain at or after `39d7234a`
 (the four fixes after it touch tests and one refusal text only): the full core run on `39d7234a` (297 passed)
 plus the filtered reruns of warp_playback and ui_document. A single clean full run on a quiet build PC is still
 owed.
 
-### Unfinished
+### Unfinished (as round 1 left it; round 2 below settles the library and ui_document questions)
 
 - Closing mode-all run on `c2cbf510` (reported 04:3x): core and ui **build OK**. Core: 296 passed, failed
   agent_log (main's), `adi_app_control_tests` "receive its WebSocket reply" (first failure in four full runs;
@@ -114,12 +117,33 @@ local/engine-win plus round 2's commits. origin/main had not moved (`411b3a5c`, 
   (main's, the same three checks), app_control "receive its WebSocket reply", link_playback (eight checks),
   ui_document "opening yields to the owner between slow plug-in loads", clip_playback (timeout at 605 s),
   library (timeout at 120 s, it ran last); loudness_ffmpeg skipped.
-- As round 1 asked, origin/main is checked on the same slot with the same six tests for comparison (below).
+- As round 1 asked, origin/main (`411b3a5c`) was checked on the same slot with the same six tests
+  (05:47 to 06:21): **main fails agent_log (the same three checks), app_control "receive its WebSocket reply"
+  and link_playback (ten checks)**; ui_document, clip_playback and library passed there. So those three
+  failures are main's, on this PC, not the chain's.
+- The chain (`9e6e6953`) with the same six tests right after (06:21 to 06:50): agent_log, app_control,
+  link_playback fail as on main; **ui_document and clip_playback pass**; library timed out (127.6 s, it ran
+  last, RUN_SERIAL, beside the other slots' builds).
+- The chain with library alone (06:52 to 07:00): **library passes in 9.8 s**. The chain changes no library
+  source or test; its store.cpp change (defensive connection, the PD-12 removable-volume check, the WAL size
+  report) adds one volume lookup per open. The library index worker runs at background priority on Windows
+  (the comment by its CMake entry), which is why it starves when the PC is loaded.
+
+Conclusion of round 2: every failure in the chain's full runs is either main's (agent_log, app_control,
+link_playback: they fail on origin/main on the same slot tonight) or the load (library, ui_document,
+clip_playback, warp_playback, project_files: each passes on the chain when run with few others). No fix was
+needed this round. A wholly clean full run was not possible tonight: the PC never went quiet (eight sessions).
 
 ### For the director
 
-- **Landing is his word.** Recommendation: land it once a quiet build PC gives one clean mode-all run (the
-  remaining failures are timing tests under eight sessions' load and agent_log, which fails without the chain).
+- **Landing is his word.** Recommendation (round 2): land it. Its remaining full-run failures are main's
+  (agent_log, app_control, link_playback fail on origin/main on the same slot) or the load (each passes on the
+  chain run with few others). If he wants a wholly clean mode-all run first, it needs a quiet build PC. The
+  work is on `local/engine-win-r2` (= `local/engine-win` plus round 2's log commits; round 2 made no code
+  change).
+- New in round 2, not the chain's: on the build PC origin/main itself fails `adi_app_control_tests` "receive
+  its WebSocket reply" and `adi_link_playback_tests` (ten checks) beside `adi_agent_log_tests`; whoever owns
+  control and Link should look (load or real is not settled).
   The GCC, Clang and macOS legs have never seen this chain: they run when it is pushed.
 - The gathering's open points stand, with its recommendations (held log, "For the director"): Create Analysis
   Files is Live's row (accept); two backup paths (SC-157's Backup folder and the seat's dated ZIP: keep the ZIP
