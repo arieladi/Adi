@@ -10,6 +10,8 @@ param(
 
     [string]$LogDirectory = 'sc313-windows-repeat-logs',
 
+    [string]$DesktopHelper,
+
     [ValidateRange(10, 3600)]
     [int]$TestTimeoutSeconds = 900
 )
@@ -22,16 +24,19 @@ $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'")
 $logRoot = (New-Item -ItemType Directory -Path $LogDirectory -Force).FullName
 $runDirectory = (New-Item -ItemType Directory -Path (Join-Path $logRoot "$phase-$stamp-$PID")).FullName
 $summaryFile = Join-Path $runDirectory 'summary.csv'
-$helper = Join-Path $runDirectory 'sc313-windows-repeat.exe'
-$objectFile = Join-Path $runDirectory 'sc313-windows-repeat.obj'
-$source = Join-Path $PSScriptRoot 'sc313-windows-repeat.cpp'
-$compiler = (Get-Command cl.exe -CommandType Application).Source
-
 Write-Host "SC-313 $phase logs at $runDirectory"
-& $compiler /nologo /std:c++20 /EHsc /W4 /WX "/Fo$objectFile" "/Fe$helper" $source User32.lib 2>&1 |
-    Tee-Object -FilePath (Join-Path $runDirectory 'compile.log')
-if ($LASTEXITCODE -ne 0) {
-    throw "SC-313 helper compilation failed. See $runDirectory"
+if ($DesktopHelper) {
+    $helper = (Resolve-Path -LiteralPath $DesktopHelper).ProviderPath
+} else {
+    $helper = Join-Path $runDirectory 'sc313-windows-repeat.exe'
+    $objectFile = Join-Path $runDirectory 'sc313-windows-repeat.obj'
+    $source = Join-Path $PSScriptRoot 'sc313-windows-repeat.cpp'
+    $compiler = (Get-Command cl.exe -CommandType Application).Source
+    & $compiler /nologo /std:c++20 /EHsc /W4 /WX "/Fo$objectFile" "/Fe$helper" $source User32.lib 2>&1 |
+        Tee-Object -FilePath (Join-Path $runDirectory 'compile.log')
+    if ($LASTEXITCODE -ne 0) {
+        throw "SC-313 helper compilation failed. See $runDirectory"
+    }
 }
 
 if (-not $Preflight) {
@@ -105,9 +110,14 @@ try {
 
         if (-not $valid) {
             $helperLines | ForEach-Object { Write-Host $_ }
+            if (Test-Path -LiteralPath $testLog -PathType Leaf) {
+                Select-String -LiteralPath $testLog -Pattern 'SC-313|FAIL |tests failed' |
+                    Select-Object -Last 25 | ForEach-Object { Write-Host $_.Line }
+            }
             throw "SC-313 $phase trial $trialIndex ($mode) failed or had invalid foreground evidence. See $summaryFile"
         }
         ++$verified[$mode]
+        Write-Host "SC-313 verified $phase $trialIndex/$total mode=$mode foreground_pid=$expectedProcess test_pid=$testProcess"
     }
 } finally {
     if (-not $Preflight) {
