@@ -971,6 +971,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 if (begin == end) return std::int64_t{0};
                 const auto bpm = warpClock.fixedBpmForInterval(begin,end);
                 if (const auto held = projectFixedTempoFrame(end-begin,rate,bpm)) return held->rounded;
+                if (const auto stepped = warpClock.exactSampleDistance(begin,end)) return *stepped;
                 const auto beginSeconds = begin == origin ? originSeconds : warpClock.ticksToSeconds(begin);
                 return samples(warpClock.ticksToSeconds(end)-beginSeconds,rate);
             };

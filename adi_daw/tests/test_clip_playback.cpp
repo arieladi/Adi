@@ -877,6 +877,137 @@ void effectiveHeldRelativeDurations() {
         }
     }
 }
+void steppedRelativeDurations() {
+    constexpr std::int64_t quarter = textproj::kPPQ;
+    constexpr std::int64_t begin = quarter - 600, steppedEnd = quarter + 1988;
+    constexpr std::int64_t rampWidth = 6000, rawSource = 401;
+    constexpr std::uint32_t rate = 44'100, mediaFrames = 4096;
+    constexpr std::int32_t frames = 24;
+    static_assert(35*(600+2*1988)==9152*35/2);
+    enum class Clock { Held, Step, Linear, Bezier };
+    enum class Use { FadeIn, FadeOut, RawOffset };
+
+    const auto elapsed = [&](Clock clock, std::int64_t tick) {
+        constexpr long double held = 35.L/9152;
+        if (clock == Clock::Held || tick <= quarter)
+            return static_cast<long double>(tick-begin)*35/9152;
+        const auto ticks = tick-quarter;
+        if (clock == Clock::Step)
+            return static_cast<long double>(600+2*ticks)*35/9152;
+        const auto inRamp = static_cast<long double>(std::min(ticks,rampWidth))/rampWidth;
+        const auto scaled = static_cast<long double>(rampWidth)*rate/quarter;
+        const auto after = static_cast<long double>(std::max(std::int64_t{0},ticks-rampWidth))*2*held;
+        if (clock == Clock::Linear)
+            return 600*held - scaled*std::log1p(-inRamp/2) + after;
+        // Tension +1 follows musical fraction 2s-s² and tempo 120-60s².
+        const auto s=1-std::sqrt(1-inRamp);
+        const auto root=std::sqrt(2.L);
+        return 600*held + 2*scaled*(std::atanh(s/root)/root+std::log1p(-s*s/2)/2) + after;
+    };
+    const auto absolute = [&](Clock clock, std::int64_t tick) {
+        if (tick<=quarter) return (tick*35+4576)/9152;
+        return static_cast<std::int64_t>(std::llround(static_cast<long double>(begin)*35/9152+elapsed(clock,tick)));
+    };
+
+    for (const auto clock : {Clock::Held,Clock::Step,Clock::Linear,Clock::Bezier}) {
+        for (const int delta : {-1,0,1}) {
+            const bool ramp = clock == Clock::Linear || clock == Clock::Bezier;
+            if (ramp && delta!=0) continue;
+            const auto end = (clock == Clock::Held ? begin+4576 : steppedEnd)+delta;
+            const auto width = static_cast<std::int64_t>(std::llround(elapsed(clock,end)));
+            if (clock==Clock::Step && delta==0)
+                check(width==18 && absolute(clock,end)-absolute(clock,begin)==17,
+                      "the true held step needs a relative round independently of rounded absolute addresses");
+            for (const auto use : {Use::FadeIn,Use::FadeOut,Use::RawOffset}) {
+                for (const auto precision : {Precision::Float32,Precision::Float64}) {
+                    Fixture f(rate,2,mediaFrames);
+                    for (std::size_t i=1;i<f.media.size();i+=2) f.media[i]=-f.media[i];
+                    {
+                        audio::WavWriter writer(f.dir.path()/"audio.wav",rate,2,audio::WavFormat::Float32);
+                        writer.write(f.media.data(),mediaFrames);writer.close();
+                    }
+                    f.add(1,0,64,rawSource,mediaFrames-512);
+                    const auto clipBegin = use==Use::FadeOut ? quarter-9152 : begin;
+                    const auto clipEnd = use==Use::FadeOut ? end : quarter+10'000;
+                    {
+                        auto& db=f.store->db();
+                        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0)");
+                        if (clock!=Clock::Held) {
+                            SQLite::Statement row(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,?,?,?)");
+                            row.bind(1,quarter);row.bind(2,ramp ? 120 : 60);
+                            row.bind(3,clock==Clock::Linear ? 1 : clock==Clock::Bezier ? 2 : 0);
+                            row.bind(4,clock==Clock::Bezier ? 1 : 0);row.exec();
+                            if (ramp) {
+                                row.reset();row.bind(1,quarter+rampWidth);row.bind(2,60);
+                                row.bind(3,0);row.bind(4,0);row.exec();
+                            }
+                        }
+                        SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,"
+                            "length_ticks=?,fade_in_ticks=?,fade_out_ticks=?,fade_in_curve=1,fade_out_curve=1,"
+                            "content_offset_ticks=? WHERE id=1");
+                        clip.bind(1,clipBegin);clip.bind(2,clipEnd-clipBegin);
+                        clip.bind(3,use==Use::FadeIn ? end-begin : 0);
+                        clip.bind(4,use==Use::FadeOut ? end-begin : 0);
+                        clip.bind(5,use==Use::RawOffset ? end-begin : 0);clip.exec();
+                    }
+                    StoreError error{};
+                    f.store.reset();
+                    f.store=Store::open(f.dir.path()/"session.adi",error);
+                    if (!f.store) throw std::runtime_error(toString(error));
+                    if (ramp) {
+                        const auto tempo = TempoMap::fromRows(rows::readModel(*f.store).tempo);
+                        const WarpArrangementClock prepared(tempo,rate);
+                        check(tempo.bpmAt(end)<120 && !prepared.exactSampleDistance(begin,end),
+                              "a saved active ramp uses the integrated duration instead of a held certificate");
+                    }
+                    SessionSpec spec{2,rate,64};
+                    spec.precision=precision;
+                    f.session.graph().setFadeFrames(0);
+                    if (!f.session.load(*f.store,{},spec)) throw std::runtime_error(f.session.error());
+                    const auto first=absolute(clock,clipBegin), exclusive=absolute(clock,clipEnd);
+                    const auto renderAt=use==Use::FadeOut ? exclusive-frames+2 : first;
+                    f.session.transport().locate(renderAt);
+                    f.session.transport().play();
+                    if (!f.session.clips()->prime(std::chrono::seconds(5))) throw std::runtime_error("prime saved relative duration");
+                    std::array<float,2*frames> narrow{};
+                    std::array<double,2*frames> wide{};
+                    float* out[]{narrow.data(),narrow.data()+frames};
+                    double* out64[]{wide.data(),wide.data()+frames};
+                    AudioIo io;
+                    io.numOut=2;io.frames=frames;
+                    if (precision==Precision::Float64) io.out64=out64;
+                    else io.out=out;
+                    f.session.process(io);
+                    double errorPeak=0;
+                    for (std::int32_t i=0;i<frames;++i) {
+                        const auto at=renderAt+i;
+                        for (std::size_t channel=0;channel<2;++channel) {
+                            double want=0;
+                            if (at>=first && at<exclusive) {
+                                const auto progress = use==Use::FadeOut ? exclusive-1-at : at-first;
+                                const auto scale = use==Use::RawOffset ? 1. :
+                                    std::min(1.,static_cast<double>(progress)/static_cast<double>(width));
+                                const auto raw = rawSource+at-first+(use==Use::RawOffset ? width : 0);
+                                want=static_cast<double>(f.media[static_cast<std::size_t>(raw)*2+channel])*scale;
+                            }
+                            const auto index=channel*frames+static_cast<std::size_t>(i);
+                            const double heard=precision==Precision::Float64 ? wide[index] : narrow[index];
+                            errorPeak=std::max(errorPeak,std::abs(heard-want));
+                        }
+                    }
+                    const auto matches=errorPeak<(precision==Precision::Float64 ? 1e-12 : 1e-7);
+                    if (!matches)
+                        std::printf("Relative clock %d, use %d, delta %d, precision %d: width %lld, maximum PCM error %.12g\n",
+                            static_cast<int>(clock),static_cast<int>(use),delta,static_cast<int>(precision),
+                            static_cast<long long>(width),errorPeak);
+                    check(matches && f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+                          "reopened signed stereo uses the independently rounded relative fade or raw offset");
+                }
+            }
+        }
+    }
+}
+
 void properties() {
     Fixture f;f.add(1,0,500,10,1000);f.add(2,0,500,10,1000);f.add(3,0,500,10,1000);
     f.store->db().exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=1; UPDATE clips SET muted=1 WHERE id=3; UPDATE audio_clips SET channel_mode=2 WHERE clip_id=2");
@@ -2466,6 +2597,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="fade-lead")editedFadesUseSavedTempoLeadIn();
         if(only=="all" || only=="fade-held")exactHeldFadeDurations();
         if(only=="all" || only=="held-redundant-interval"){activeRampClosesHeldInterval();effectiveHeldRelativeDurations();}
+        if(only=="all" || only=="stepped-relative")steppedRelativeDurations();
         if(only=="all" || only=="source-held")exactHeldLegacySourceRange();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
