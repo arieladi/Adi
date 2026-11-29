@@ -636,10 +636,11 @@ private:
         std::shared_ptr<ClipPlayback> clips;
     };
     [[nodiscard]] std::optional<LinkSourceRetry::Key> linkSourceRetryKey(const Store&) const;
-    bool stageExternalTempo(const Store&, std::optional<double>, std::vector<rows::TempoEvent>,
+    bool stageExternalTempo(const Store&, std::optional<double>, std::vector<rows::TempoEvent>&,
                             std::optional<std::int64_t> authoredResume, std::int64_t primeTick, bool followDriver,
                             const std::function<bool()>& publishGuard, LinkSourceRetry&,
-                            const ClipPlayback::RequestSnapshotProbeForTest*, std::shared_ptr<LinkFirstSlice> = {});
+                            const ClipPlayback::RequestSnapshotProbeForTest*, std::shared_ptr<LinkFirstSlice>,
+                            std::shared_ptr<ClipPlayback>& ordinaryClips);
     bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
                             const std::function<bool()>& publishGuard, LinkSourceRetry*,
                             const ClipPlayback::RequestSnapshotProbeForTest*,
@@ -898,6 +899,7 @@ private:
         LinkSourceRetry& retry;
         const LinkSourceRetry::Key& key;
         const ClipPlayback::RequestSnapshotProbeForTest* probeForTest;
+        std::shared_ptr<ClipPlayback>& ordinaryClips;
     };
     const ActiveLinkSourceRetry* activeLinkSourceRetry_ = nullptr;
     std::unique_ptr<ExternalTempoDraft> deferredLinkDraft_;

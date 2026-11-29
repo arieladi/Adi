@@ -328,8 +328,7 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
         return false;
     }
     std::shared_ptr<LinkFirstSlice> receipt;
-    if (packet.tempo && !packet.reset &&
-        retrySource_.clips && retrySource_.key) {
+    if (packet.tempo && !packet.reset) {
         try { receipt=std::make_shared<LinkFirstSlice>(key(packet)); }
         catch (const std::bad_alloc&) { return false; }
     }
