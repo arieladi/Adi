@@ -50,7 +50,8 @@ inline settings::Value editContentFolders(settings::Value folders, std::span<con
 inline settings::Value relocateContentFolder(settings::Value folders, const std::filesystem::path &gone,
                                              const std::filesystem::path &found) {
     std::error_code status;
-    if (!folders.is_array() || !std::filesystem::is_directory(found, status))
+    if (!folders.is_array() || !std::filesystem::is_directory(found, status) ||
+        contentFolderMatches(contentFolderText(gone), found))
         return folders;
     const auto matchesFound = [&found](const settings::Value &stored) { return contentFolderMatches(stored, found); };
     if (std::any_of(folders.begin(), folders.end(), matchesFound))

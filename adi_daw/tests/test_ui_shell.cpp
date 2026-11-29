@@ -9722,6 +9722,9 @@ void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir
     const auto merged = relocateContentFolder(both, gone, here);
     check(unchanged == stored && merged.size() == 1 && merged[0].get<std::string>() == contentFolderText(here),
           "SC-142: a path that is no folder changes nothing; a folder already listed drops the gone entry");
+    fs::create_directories(gone);
+    check(relocateContentFolder(both, gone, gone) == both,
+          "SC-142: locating a folder that has returned at its original path keeps its Place");
 }
 void browserNameAndHide(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

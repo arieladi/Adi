@@ -624,7 +624,11 @@ class AdiApplication final : public juce::JUCEApplication,
     void relocateBrowserFolder(const std::filesystem::path &gone, const std::filesystem::path &found) {
         const auto current = settings_->get(kContentFolders);
         const auto updated = relocateContentFolder(current, gone, found);
-        if (current == updated) return;
+        if (current == updated) {
+            // A restored drive can put the Place back at its original path.
+            startLibrary();
+            return;
+        }
         std::string error;
         if (!settings_->set(kContentFolders, updated, {settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000}, error)) {
             report(error);
