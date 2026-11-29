@@ -18,6 +18,8 @@ struct BuiltinInfo {
     // Its audio is held while a whole state applies. (Every built-in now
     // reopens a parameter its state omits at the default: DF-E57.)
     bool resetMissingParameters=false;
+    // Audio inputs the graph may connect as a key, in addition to the main bus.
+    int keyInputs=0;
 };
 [[nodiscard]] std::span<const BuiltinInfo> builtinCatalog() noexcept;
 [[nodiscard]] const BuiltinInfo* findBuiltin(std::string_view uid) noexcept;
