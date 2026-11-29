@@ -112,3 +112,59 @@ Keep each independent import trial in a fresh output folder so generated Live
 analysis sidecars stay local to that trial. Keep the exported WAVs, visible
 marker observations and saved-map evidence with the respective case. The
 manifest labels source material and procedures for a future Live measurement.
+
+## Compare rendered Warp audio
+
+The comparison uses original drums, monophonic bass and a dense stereo mix.
+Each source lasts four bars at 120 BPM. The kit includes unity, 5% and 30%
+tempo changes in both directions, and one 84–156 BPM musical ramp. All exports
+cover the same 16 quarter notes at 48 kHz in stereo Float32 WAV. The unchanged
+source files use PCM24. Generate the kit and build the headless render and
+callback probes from `adi_daw`.
+
+```sh
+python3 tools/warp_bench/live_comparison_fixtures.py /path/to/warp-kit
+cmake -S . -B /path/to/adi-bench-build -DADI_BUILD_BENCHMARKS=ON \
+  -DADI_WITH_JUCE=OFF -DADI_WERROR=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build /path/to/adi-bench-build --config Release \
+  --target adi_warp_compare_render adi_warp_callback_receipt
+python3 tools/warp_bench/render_comparison.py /path/to/warp-kit \
+  --renderer /path/to/adi-bench-build/adi_warp_compare_render \
+  --engine-revision COMMIT_SHA --mode re-pitch
+```
+
+Use Python 3.11 or later with NumPy and SciPy for scoring. Run the Re-Pitch
+oracle on the first three-source matrix. Its calibration detects an injected
+one-frame shift, incorrect pitch, an incorrect ramp law and alias energy.
+Then run the exporter for `beats` and `complex-pro` in that order. The
+exporter uses ADI's real render queue and retains the reopened project inputs
+under `projects/`. A saved musical cycle marker supplies the exclusive export
+range. Its CSV verifies the resulting frame count against the independent
+manifest and lists render process CPU and wall time. [Re-Pitch oracle](RE-PITCH-REFERENCE.md)
+
+Follow the Windows procedure for the paired Live audio and playback captures.
+Measure CPU in matching Release playback environments on the same workstation.
+A headless paced callback receipt covers ADI's driver processing and graph
+compensation, while a physical loopback captures interface timing.
+[Live workstation procedure](WINDOWS-LIVE12-HANDOFF.md)
+
+```sh
+python3 tools/warp_bench/run_callback_matrix.py /path/to/warp-kit \
+  --runner /path/to/adi-bench-build/adi_warp_callback_receipt \
+  --host-version COMMIT_SHA --mode beats --wait-for-warp \
+  --output /path/to/warp-kit/adi-callback-beats.csv
+python3 tools/warp_bench/test_comparison_measurements.py /path/to/warp-kit
+python3 tools/warp_bench/compare_renders.py --kit /path/to/warp-kit \
+  --adi-export-csv /path/to/warp-kit/adi-export-re-pitch.csv \
+  --adi-export-csv /path/to/warp-kit/adi-export-beats.csv \
+  --adi-export-csv /path/to/warp-kit/adi-export-complex-pro.csv \
+  --json /path/to/warp-kit/comparison.json --csv /path/to/warp-kit/comparison.csv
+```
+
+Optional `--live-export-csv` and `--callback-csv` can be supplied once per
+receipt file. Callback inputs specify `host`, `mode`, `case` and `source`.
+The scorer keeps raw onset offsets and one global alignment for
+paired audio, one reference level per file, primary attack RMS, pitch errors,
+stereo correlation and original WAV hashes. Missing Live sources or device
+receipts leave the corresponding fields blank. The detailed JSON preserves
+every measured onset and pitch window.
