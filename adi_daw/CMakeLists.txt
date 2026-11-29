@@ -367,6 +367,7 @@ add_library(adi_core STATIC
     src/adi/cue_settings.cpp
     src/adi/transport_settings.cpp
     src/adi/auto_fades.cpp
+    src/adi/smooth_comp_edges.cpp
     src/adi/store.cpp
     src/adi/project_files.cpp
     src/adi/ops.cpp
@@ -2472,7 +2473,8 @@ target_link_libraries(adi_clip_playback_tests PRIVATE adi_core adi_warnings Thre
 add_test(NAME adi_clip_playback_tests COMMAND adi_clip_playback_tests)
 target_compile_definitions(adi_clip_playback_tests PRIVATE
     ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode"
-    ADI_AUTO_FADES_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-auto-fades.sql")
+    ADI_AUTO_FADES_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-auto-fades.sql"
+    ADI_SMOOTH_COMP_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
 set_tests_properties(adi_clip_playback_tests PROPERTIES TIMEOUT 600)
 
 # ADR-0207 d2: 64-bit summing at every mix point, Live's Fact Sheet case.

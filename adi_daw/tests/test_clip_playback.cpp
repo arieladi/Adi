@@ -14,6 +14,8 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/auto_fades.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/smooth_comp_edges.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
@@ -2290,6 +2292,58 @@ void automaticFades() {
     check(std::abs(withAuthored[1239] - 0.5f * (239.0f / 480.0f)) < 1e-6f,
           "an authored fade takes precedence over automatic fade-in");
 }
+
+void smoothCompEdges() {
+    Fixture f(48000, 2, 100000, -1.0);
+    f.add(1, 0, 600, 0, 2000);
+    f.add(2, 400, 600, 2000, 2000);
+    f.add(3, 1000, 600, 4000, 2000);
+    f.add(4, 2000, 600, 6000, 2000);
+    f.store->db().exec("UPDATE media_files SET sample_rate=48000,frames=100000 WHERE id=1;"
+                       "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(71,1,0,'take','Take');"
+                       "UPDATE clips SET lane_id=71 WHERE id=4");
+    const auto selected = std::array<std::int64_t, 3>{3, 1, 2};
+    check(!clip_edit::prepareSmoothCompEdges(*f.store, selected).edit.ok,
+          "older projects can still comp without the optional smoothing table");
+    std::ifstream sql(ADI_SMOOTH_COMP_SCHEMA_PATH);
+    if (!sql) throw std::runtime_error("cannot open staged clip volume schema");
+    f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+
+    const auto copy = clip_edit::prepareTakeToMain(*f.store, 1, 71, {1, ns(2000)}, {1, ns(2600)}, 48000);
+    check(copy.ok && clip_edit::commitPrepared(*f.store, copy).ok &&
+              f.store->db().execAndGet("SELECT SUM(fade_in_ticks+fade_out_ticks) FROM clips").getInt64() == 0 &&
+              f.store->db().execAndGet("SELECT count(*) FROM clip_volume_envelopes").getInt() == 0,
+          "copying a take to the comp authors no fades by default");
+
+    const clip_volume::Envelope authored{{4000, 0.0}, {4300, 1.0, 0.4}, {4500, -2.0}, {4700, 0.0}};
+    check(OpJournal(*f.store).commit(clip_volume::set(3, authored)).ok, "author a pre-existing comp volume curve");
+    const auto smooth = clip_edit::prepareSmoothCompEdges(*f.store, selected);
+    check(smooth.edit.ok && smooth.crossfades == 1 && smooth.cutsWithoutOverlap == 1 && smooth.edit.requests.size() == 3 &&
+              clip_edit::commitPrepared(*f.store, smooth.edit).ok,
+          "one Smooth Comp Edges submission handles a true overlap and reports a touching cut separately");
+    const auto outgoing = clip_volume::read(*f.store, 1);
+    const auto middle = clip_volume::read(*f.store, 2);
+    const auto incoming = clip_volume::read(*f.store, 3);
+    const auto outMid = clip_volume::gain(outgoing, 500);
+    const auto inMid = clip_volume::gain(middle, 2100);
+    check(outMid > 0.69 && outMid < 0.72 && inMid > 0.69 && inMid < 0.72 &&
+              std::abs(outMid * outMid + inMid * inMid - 1.0) < 0.02,
+          "the authored equal-power ramps share the audible overlap using absolute source frames");
+    check(clip_volume::gain(middle, 2600) < 0.001 && clip_volume::gain(incoming, 4000) == 0.0 &&
+              clip_volume::decibels(incoming, 4380) == clip_volume::decibels(authored, 4380),
+          "the touching cut has edge ramps and keeps the existing Bezier curve outside the new fade");
+    check(f.store->db().execAndGet("SELECT pos_ns FROM clips WHERE id=2").getInt64() == ns(400) &&
+              f.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=2").getInt64() == ns(600),
+          "smoothing leaves clip geometry unchanged");
+    const auto repeated = clip_edit::prepareSmoothCompEdges(*f.store, selected);
+    check(repeated.edit.ok && repeated.edit.requests.empty(), "repeating Smooth Comp Edges makes no new step");
+    History history(*f.store);
+    const auto step = history.nextUndo();
+    check(step && step->label == "Smooth Comp Edges" && step->opCount == 3 && history.undo().ok &&
+              clip_volume::read(*f.store, 1).empty() && clip_volume::read(*f.store, 2).empty() &&
+              clip_volume::read(*f.store, 3) == authored && history.redo().ok && clip_volume::read(*f.store, 2) == middle,
+          "one Undo restores all prior envelopes and Redo restores the exact smoothed points");
+}
 }
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -2307,6 +2361,7 @@ int main(int argc,char** argv) {
         }
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="auto-fades")automaticFades();
+        if(only=="all" || only=="smooth-comp-edges")smoothCompEdges();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}
