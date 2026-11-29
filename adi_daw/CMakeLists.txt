@@ -967,6 +967,26 @@ add_executable(adi_foundry_quality_tests tests/test_foundry_quality.cpp)
 target_link_libraries(adi_foundry_quality_tests PRIVATE adi_foundry adi_warnings)
 add_test(NAME adi_foundry_quality_tests COMMAND adi_foundry_quality_tests)
 
+target_sources(adi_foundry PRIVATE src/adi/foundry/kit.cpp src/adi/foundry/runner.cpp)
+find_package(Git QUIET)
+if(Git_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE _adi_foundry_revision
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_adi_foundry_revision MATCHES "^[0-9a-f]+$")
+        target_compile_definitions(adi_foundry PRIVATE ADI_FOUNDRY_BUILD_REVISION="${_adi_foundry_revision}")
+    endif()
+endif()
+if(ADI_WITH_PD)
+    add_executable(adi_foundry_kit_tests tests/test_foundry_kit.cpp)
+    target_link_libraries(adi_foundry_kit_tests PRIVATE adi_foundry adi_warnings)
+    add_test(NAME adi_foundry_kit_tests COMMAND adi_foundry_kit_tests)
+
+    add_executable(adi_foundry_run_tests tests/test_foundry_run.cpp)
+    target_link_libraries(adi_foundry_run_tests PRIVATE adi_foundry adi_warnings)
+    add_test(NAME adi_foundry_run_tests COMMAND adi_foundry_run_tests "${ADI_FOUNDRY_SAMPLE}")
+endif()
+
 add_executable(adi_mcp tools/adi-mcp/main.cpp)
 target_link_libraries(adi_mcp PRIVATE adi_control adi_settings adi_changeset adi_core adi_warnings)
 set_target_properties(adi_mcp PROPERTIES OUTPUT_NAME adi-mcp)

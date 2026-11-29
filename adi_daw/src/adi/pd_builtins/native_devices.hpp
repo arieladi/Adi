@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace adi::engine {
@@ -26,8 +27,8 @@ struct PdTransport {
 
 // ADR-0203 d4: a shipped canvas can use the same native core as its compiled
 // Pd external, without introducing a second 64-sample scheduler. Construction
-// and prepare are off-thread; every other method is serialized on the audio
-// thread. The host still owns parameter declarations, MIDI routing and samples.
+// and prepare are off-thread. The host still owns parameter declarations,
+// MIDI routing and samples.
 class NativePdDevice {
   public:
     virtual ~NativePdDevice() = default;
@@ -42,6 +43,10 @@ class NativePdDevice {
     virtual void resetTypedMidi() noexcept {}
     virtual void tempo(double) noexcept {}
     virtual void midi(const engine::MpeOut&) noexcept {}
+    // Owner thread: optional key/root for each successive Sampler slot.
+    // An empty span restores the ordinary full-range slot zones.
+    virtual bool setSamplerSlotKeys(std::span<const int>) { return false; }
+    virtual void pumpMainThread() {}
 };
 
 // A synced core's position for one segment (the devices queue's item 6): its

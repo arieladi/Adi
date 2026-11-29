@@ -204,7 +204,7 @@ public:
         if(choice==engine::RouteChoice::NoteExpression)return false;
         route_.store(choice==engine::RouteChoice::Plain?engine::ExpressionRoute::Plain:engine::ExpressionRoute::MpeMidi,std::memory_order_release);return true;
     }
-    void pumpMainThread()override{(void)samples_.collect();}
+    void pumpMainThread()override{(void)samples_.collect();native_->pumpMainThread();}
     std::vector<std::string> stateRoles()const override {
         std::vector<std::string> roles{"state"};
         for(const auto& declaration:declarations_.samples)roles.push_back("sample:"+std::to_string(declaration.id));
@@ -250,6 +250,20 @@ public:
             // DF-E37 (c): the real value is preferred, clamped and turned back
             // into a position; a bad known value refuses the whole state.
             if(!builtin_values::read(value,declarations_.params,pending))return false;
+            const auto slotKeys=value.find("slotKeys");
+            const bool samplerSlots=info_.uid==samplerUid &&
+                (slotKeys!=value.end() || extra_.contains("slotKeys"));
+            std::vector<int> keys;
+            if(samplerSlots && slotKeys!=value.end()) {
+                if(!slotKeys->is_array() || slotKeys->size()>declarations_.samples.size())return false;
+                keys.reserve(slotKeys->size());
+                for(const auto& key:*slotKeys) {
+                    if(!key.is_number_integer())return false;
+                    const auto note=key.get<std::uint64_t>();
+                    if(note>127)return false;
+                    keys.push_back(static_cast<int>(note));
+                }
+            }
             // DF-E57: a parameter the state set (by its position or by its
             // real value) keeps that value; every one it did not set returns
             // to its default, for every built-in: a newer version's added
@@ -265,12 +279,13 @@ public:
                     pending.emplace_back(i,static_cast<float>(descriptors_[i].defaultValue.normalized));
                 }
             }
-            // ADI-Shaper also holds its audio while the whole state applies
-            // (its flag); the others apply within one block, as before.
+            // Keep Sampler keys and their parameter state together, as with
+            // the existing whole-state hold for ADI-Shaper.
             std::optional<ReactivationGate::Hold> hold;
-            if(info_.resetMissingParameters) {
+            if(info_.resetMissingParameters || samplerSlots) {
                 hold.emplace(gate_);
             }
+            if(samplerSlots && !native_->setSamplerSlotKeys(keys))return false;
             extra_=std::move(value);
             for(const auto& [index,target]:pending)store(index,target);
             parameterRevision_.fetch_add(1,std::memory_order_release);
