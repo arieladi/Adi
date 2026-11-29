@@ -90,3 +90,33 @@ The final probe linked ADI's pinned Debug SQLite 3.53.4 and reopened a read-only
 - SC-249. I recommend retaining the named Off default for new audio tracks. Check Insert Audio Track in a fresh factory Live 12 Set with no saved track defaults, then compare the initial Monitor state with Return to Default. The manual names Off for the audio reset and also describes default Auto monitoring. [Live 12 routing manual](https://www.ableton.com/en/manual/routing-and-i-o/) [Ableton track defaults](https://help.ableton.com/hc/en-us/articles/209071029-Using-defaults)
 - SC-251. I recommend taking the [speed queue worker commit](https://github.com/arieladi/Adi/commit/007e07fee97d3ae0c0ad6441490577a6a2d0fe25) once in the landing stack. The tested Windows reconciliation retains numbered `Samples/Recorded` names, signed linear punch and Beats Warp, and the existing loop and mixed MIDI paths. Use `stagedPath` for the local path in `prepareSources` to keep the MSVC build warning-clean. SANITY-CHECK at `de2a5b99` marks this row as on main. Take publication there uses the synchronous publication path. The tested speed worker remains on the speed chain. [Speed report](https://github.com/arieladi/Adi/blob/basics/speed-log/adi_daw/collab/basics/speed.md)
 - SC-258. I recommend holding Undo, Redo and history restore from the start of an Arrangement take until its clip lands. With a new audio track in Live 12, arm it, begin recording, and press Ctrl+Z after the waveform begins to grow. The reading needed is whether the key changes the arm state or the prior edit, and whether the same take continues and lands on Stop. [Live 12 Undo shortcut](https://www.ableton.com/en/live-manual/12/live-keyboard-shortcuts/#editing)
+
+## 29 November — SC-27 / CT-03 Arrangement MIDI loop recording
+
+With the 1129c landing stack and the former Record admission check, both headless cases stopped at
+Record. MIDI-only and mixed audio/MIDI reported “Loop recording supports audio tracks.” The new
+fixture recorded six checks with two failures.
+
+The live take preview accumulates notes at their wrapped Arrangement positions. Stop publishes them
+into one MIDI clip per track, adding to a uniquely covered compatible clip when available. Separate
+notes keep their own IDs, even when the keys and times overlap. Held notes end at the wrap. Pitch,
+other note expression and controller points follow their pass. The loop uses additive recording with
+either Arrangement Overdub switch position. Record Quantize is applied inside its pass, so one Undo
+removes one changed pass. A mixed recording groups the matching audio and MIDI passes into one Undo
+step. A pass with no material creates no history entry.
+
+An ambiguous, linked or repeating existing clip keeps its contents and the new MIDI goes into a
+single take lane. Playback of the accumulated clip begins after Stop publishes
+the clip.
+
+The focused document fixture passed all 28 checks, including a MIDI-only recording with no audio
+input, the mixed capture, expression and sustain, wrapped hold duration, pass Undo and Redo, and
+reopening the saved clip. All 341 recording-command checks passed, including adding to an existing
+clip, keeping a fallback clip when merging is unsafe, and atomic refusal of a mixed recording.
+
+`basics/recording-chain` head `afb19944c` includes main `39eb77ed8` and 1129c `e6454394c`.
+The Debug app built with MSVC warnings as errors. All 35 headless Windows suites passed, including
+the 19 UI suites. The full shell passed in 420.31 seconds. All three acceptance tests passed in
+452.16 seconds, including the realtime benchmark and both WTS-01 suites. The later merges changed
+documentation and the timeout of an unrelated history fuzz test. Schema, op, parity and CI
+validators passed. Linux with DISPLAY unset remains for the landing run.
