@@ -1366,16 +1366,19 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 } else {
                     double localArrangementFramesPerTick = 0;
                     std::optional<std::int64_t> exactArrangementOrigin;
+                    bool exactSteppedLaps = false;
                     if (arrangementStreaming && spec.mode == audio::WarpMode::RePitch && row.timeBase == 0 && sourceOrigin >= 0 &&
                         warpClock.constantFramesPerTick() == 0) {
                         // A one-shot needs the clock only through its audible End.
                         const auto clockEnd = !row.loopEnabled && end < endTicks-sourceOrigin ?
                             sourceOrigin+end : endTicks;
-                        if (warpClock.fixedBpmForInterval(sourceOrigin,clockEnd) > 0 &&
-                            warpClock.exactSampleAtTick(clockEnd)) {
-                            if (const auto exact = warpClock.exactSampleAtTick(sourceOrigin)) {
+                        const auto exactStart = warpClock.exactSampleAtTick(sourceOrigin);
+                        if (exactStart && warpClock.exactSampleAtTick(clockEnd)) {
+                            if (warpClock.fixedBpmForInterval(sourceOrigin,clockEnd) > 0) {
                                 localArrangementFramesPerTick = warpClock.framesPerTickAt(warpSourceOrigin);
-                                if (!row.loopEnabled) exactArrangementOrigin = exact;
+                                if (!row.loopEnabled) exactArrangementOrigin = exactStart;
+                            } else {
+                                exactSteppedLaps = row.loopEnabled;
                             }
                         }
                     }
@@ -1410,7 +1413,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
                         static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,
-                        exactArrangementEnd,localArrangementFramesPerTick,exactArrangementOrigin);
+                        exactArrangementEnd,localArrangementFramesPerTick,exactArrangementOrigin,exactSteppedLaps);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
