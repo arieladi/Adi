@@ -6,6 +6,10 @@ Codex took the library seat on 27 November 2026.
 
 The audio-file queue is on `seats/audio-files-chain`, based on `land/basics-1129d` at `ab9e4aabd` while PR #853 is open. This log records each item and its head. PD-17 is first, followed by PD-18, PD-16, HI-05, TM-FC-06 and the PD-02 song package.
 
+| Item | Head | Result |
+|---|---|---|
+| PD-17, copy imports by default and name in-place media | `bf92a8e5d` | **PR requested.** The new settings and native drop tests failed with the old `never` default. The move test also failed to report current and history-only external sources. The default now copies into the song, and `never` uses the original path. The move preflight reports outside paths before copying, including unavailable paths and paths retained by Undo. Linux `ctest -LE performance` passed 370/370 in 389.02 s. Native MSVC 19.52 Debug with `ADI_WERROR=ON` passed settings, material commands, Collect and Export, and the document suite. [Head](https://github.com/arieladi/Adi/commit/bf92a8e5deb5a4cf3ba415aff01150da5b8706e5) · [MSVC job](https://github.com/arieladi/Adi/actions/runs/46277976135/job/141393460482) |
+
 ## Still unbuilt in the library rows
 
 - TM-MD-04, TM-WT-01 and TM-WT-05. Run the prepared workstation fixtures on Live 12.4 and record the remaining measurements. This execution environment has no Live 12.4 host.
