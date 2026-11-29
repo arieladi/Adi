@@ -356,10 +356,12 @@ void compactedFork() {
         if (!entry.isCurrent)
             old = entry.id;
     const auto *newest = find(view, last.txnId);
-    check(compacted.ok && !compacted.protectedHistory && compacted.baseSeq == first.seqs.back() &&
-              view.error.empty() && view.steps.size() == 1 && old != 0 && newest &&
-              newest->applied && newest->parentSeq == first.seqs.back(),
-          "compacted fork exposes one active step and independently stored dead-end metadata");
+    check(compacted.ok && compacted.protectedHistory && compacted.baseSeq == first.seqs.back() &&
+              view.error.empty() && view.steps.size() == 7 && old != 0 && newest &&
+              newest->applied && newest->parentSeq == first.seqs.back() && view.undoSteps == 1 &&
+              view.retention.stepBoundary && !view.retention.byteBoundary && view.retention.stepLimit() &&
+              view.retention.protectedTransactions == 6,
+          "compacted fork shows the active Undo boundary and the saved line above the step cap");
     check(history.undo().ok && !history.canUndo() && projectName(f) == "B1" && history.nextRedo() &&
               history.nextRedo()->txnId == last.txnId,
           "retained branch undoes to its own baseline and keeps real redo");
@@ -367,10 +369,10 @@ void compactedFork() {
               projectName(f) == "6",
           "prepared branch navigation opens the stored dead end");
     const auto switched = history.readTimeline();
-    check(switched.error.empty() && switched.baseSeq == 6 && switched.steps.size() == 1 &&
-              !switched.steps[0].applied && !switched.steps[0].onCurrentLine &&
-              branch(switched, old)->storedStateHash,
-          "stored dead end is not an applied undo step on the active suffix");
+    check(switched.error.empty() && switched.baseSeq == switched.originSeq && switched.steps.size() == 7 &&
+              !switched.steps[0].applied && !switched.steps[0].onCurrentLine && switched.undoSteps == 6 &&
+              !switched.retention.stepBoundary && !switched.retention.byteBoundary,
+          "the reopened branch's Undo boundary remains the original project");
     check(history.switchToBranch(1, History::StoredRestore::SessionReloadPrepared).ok &&
               projectName(f) == "B1" && history.redo().ok && projectName(f) == "B2",
           "returning to the retained branch restores its baseline and redo tail");

@@ -113,6 +113,7 @@ std::optional<ProjectView::LocalEdit> ProjectView::prepareLocalEdit(const Store&
             // The Arrangement's prepared move can splice overlapping clips
             // or automation. Admit the common form that only changes one
             // retained MIDI clip's position and/or track.
+            if (request.payload.contains("loop")) return {};
             const auto& changes = request.payload.at("changes");
             if (!changes.is_array() || changes.size() != 1) return {};
             const auto& change = changes.front();

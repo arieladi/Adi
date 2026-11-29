@@ -12,6 +12,17 @@ inline constexpr std::int64_t initialTrackMonitorMode(std::string_view kind) noe
     return kind == "midi" || kind == "instrument" ? 2 : 0; // Auto for MIDI and instruments
 }
 
+// Standalone Arm switches are performance state (ADR-0269 d13). The
+// authored arm bit still participates in captured structural operations.
+struct ManualTrackArm {
+    bool armed = false, authoredArm = false;
+};
+using ManualTrackArms = std::map<std::int64_t, ManualTrackArm>;
+[[nodiscard]] std::string manualTrackArmKey(std::int64_t track);
+[[nodiscard]] ManualTrackArms readManualTrackArms(SQLite::Database &);
+[[nodiscard]] bool resolveTrackArm(const ManualTrackArms &, std::int64_t track, bool authoredArm) noexcept;
+void discardManualTrackArms(SQLite::Database &);
+
 struct TrackRecordingOptions {
     bool recordEnabled=true,playEnabled=false,keepMonitoringLatency=true;
     std::string recordGrid="1/16",playGrid="1/16";

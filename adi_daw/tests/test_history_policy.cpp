@@ -2,6 +2,7 @@
 #include "adi/history.hpp"
 #include "adi/history_policy.hpp"
 #include "adi/store.hpp"
+#include "adi/transport_settings.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cstdio>
@@ -88,6 +89,87 @@ void daily() {
     check(reopenedService.poll(now + 2 * day, 0).status == DailyHistorySnapshots::Status::Unchanged,
           "a newly opened document service does not treat existing log rows as new edits");
 }
+
+void checkpointLoopRange() {
+    Project p;
+    auto &store = *p.store;
+    const auto noRange = history_detail::checkpointState(store);
+    const auto submit = [&](const char *type, Payload values) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(values);
+        const auto result = OpJournal(store).commit(request);
+        if (!result.ok)
+            throw std::runtime_error(result.error);
+    };
+    submit("transport.setLoop", {{"on", true}, {"start", 960}, {"end", 2880}});
+    const auto recorded = history_detail::checkpointState(store);
+    const auto install = [&](const Payload &state) {
+        SQLite::Transaction transaction(store.db());
+        const auto hash = history_detail::storeCheckpointContent(store.db(), state);
+        history_detail::installCheckpoint(store, history_detail::readCheckpointContent(store.db(), hash));
+        transaction.commit();
+        return readTransportSettings(store);
+    };
+    const auto noRangeRestored = install(noRange);
+    check(noRangeRestored.loopEnabled && history_detail::checkpointState(store)["loop_range"].is_null(),
+          "a checkpoint without a brace removes its range and keeps the legacy Loop switch on");
+
+    submit("transport.setLoop", {{"on", false}, {"start", 3840}, {"end", 7680}});
+    submit("transport.setPunch", {{"in", true}, {"out", false}});
+    const auto restored = install(recorded);
+    check(restored.loopStartTicks == 960 && restored.loopEndTicks == 2880 && !restored.loopEnabled &&
+              restored.punchIn && !restored.punchOut,
+          "a stored checkpoint restores the shared loop and punch positions and leaves both switches live");
+
+    auto legacy = recorded;
+    legacy.erase("loop_range");
+    submit("transport.setLoop", {{"on", true}, {"start", 7680}, {"end", 10560}});
+    const auto oldCheckpoint = install(legacy);
+    check(oldCheckpoint.loopStartTicks == 7680 && oldCheckpoint.loopEndTicks == 10560 && oldCheckpoint.loopEnabled,
+          "a checkpoint written before positions were recorded keeps the active range");
+}
+
+void retainedLoopRange() {
+    Project source;
+    Project target;
+    const auto move = [&](int start, int end) {
+        OpRequest request;
+        request.opType = "arranger.setLoopRange";
+        request.payload = {{"start", start}, {"end", end}};
+        const auto result = OpJournal(*source.store).commit(request);
+        if (!result.ok)
+            throw std::runtime_error(result.error);
+        return result.seqs.front();
+    };
+    const auto first = move(960, 2880);
+    move(3840, 7680);
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = 1;
+    const auto compacted = History(*source.store).setUndoRetentionPolicy(policy);
+    check(compacted.ok && compacted.baseSeq == first && compacted.transactions == 1,
+          "position fixture keeps its oldest range as a checkpoint and one step for replay");
+    target.store->db().exec("INSERT INTO session_state(key,value) VALUES('transport.loopEnabled','true')");
+    const auto restored = History::restoreReplayBase(*source.store, *target.store);
+    const auto initial = readTransportSettings(*target.store);
+    check(restored.ok && restored.retainedSeqs.size() == 1 && initial.loopStartTicks == 960 &&
+              initial.loopEndTicks == 2880 && initial.loopEnabled,
+          "replay starts at the compacted position without changing the target's Loop switch");
+    if (!restored.ok || restored.retainedSeqs.size() != 1)
+        return;
+    for (const auto &op : OpJournal(*source.store).recent(4)) {
+        if (op.seq != restored.retainedSeqs.front())
+            continue;
+        OpRequest request;
+        request.opType = op.opType;
+        request.payload = op.payload;
+        check(OpJournal(*target.store).commit(request).ok, "the retained range edit replays after the checkpoint");
+    }
+    const auto after = readTransportSettings(*target.store);
+    check(after.loopStartTicks == 3840 && after.loopEndTicks == 7680 && after.loopEnabled,
+          "checkpoint and retained edit reproduce the last position with the independent switch");
+}
+
 void dates() {
     Project p;
     DailyHistorySnapshots service(*p.store);
@@ -241,6 +323,8 @@ void reopenAndReadonly() {
 int main() {
     try {
         daily();
+        checkpointLoopRange();
+        retainedLoopRange();
         dates();
         budgets();
         blockedAndRollback();
