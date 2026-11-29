@@ -34,7 +34,7 @@ class Database;
 }
 
 namespace adi {
-namespace media { struct FileIdentity; class ProjectFileLease; }
+namespace media { struct CollectionControl; struct FileIdentity; class ProjectFileLease; }
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
@@ -234,7 +234,10 @@ public:
     /// Copy current and undo/branch media into audio/, verify their hashes and
     /// save the new locations atomically. Owner thread; no live SQL statements
     /// or transaction. Refresh readers after success. No undo step is appended.
+    /// The warning names any source files used in place outside the song folder.
     [[nodiscard]] StoreFileResult collectAllAndSave();
+    /// The same collection on a copy, with the original folder as the move boundary.
+    [[nodiscard]] StoreFileResult collectAllAndSave(const media::CollectionControl&);
     /// Portable ZIP of a committed snapshot. The destination must not exist.
     [[nodiscard]] StoreFileResult collectAndExport(const std::filesystem::path&, bool keepUndoHistory = false) const;
 

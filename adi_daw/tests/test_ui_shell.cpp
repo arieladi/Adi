@@ -7023,13 +7023,14 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
     root.frame();
     commands.activate(root);
     std::string why;
-    // A fresh settings file: every choice off, and the prompt asks.
+    const ImportChoices copyByDefault{.copyIn = true};
+    // Fresh settings copy into the song, keep Warp and fades off, and ask.
     {
         settings::AppSettings fresh(appdata::App::Daw, dir / "import-settings.json");
-        check(importChoicesFrom(fresh) == ImportChoices{} && importAsks(fresh), "the prompt's defaults are all off, and it asks");
+        check(importChoicesFrom(fresh) == copyByDefault && importAsks(fresh), "fresh import settings copy into the song and ask");
     }
     settings.set("editing.importOptions", std::string("ask"), {}, why);
-    check(keepImportChoices(settings, ImportChoices{}, why), "the choices start off");
+    check(keepImportChoices(settings, copyByDefault, why), "the choices start at the copy default");
     const auto audioTrack = [&] {
         for (const auto &t : root.reader().tracks())
             if (t->kind == "audio")
@@ -7040,13 +7041,12 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
         const auto *t = root.reader().findTrack(audioTrack);
         return t != nullptr ? t->clips.size() : std::size_t{0};
     };
-    // A drop asks first, every choice off.
+    // A drop asks first and preselects copying the file.
     check(root.dropAudio(media::pathUtf8(wav), audioTrack, 0, "Prompted") && root.importPrompt() != nullptr &&
               root.importPrompt()->isVisible() && clipsOn() == 0,
           "a drop opens the prompt and imports nothing yet");
     if (auto *prompt = root.importPrompt()) {
-        check(prompt->choices() == ImportChoices{} && !prompt->mode.isEnabled(), "every choice off; the Warp mode waits for Warp");
-        prompt->copy.setToggleState(true, juce::dontSendNotification);
+        check(prompt->choices() == copyByDefault && !prompt->mode.isEnabled(), "Copy is on and the Warp mode waits for Warp");
         prompt->warp.setToggleState(true, juce::sendNotificationSync);
         check(prompt->mode.isEnabled(), "Warp on offers its mode");
         prompt->warp.setToggleState(false, juce::sendNotificationSync);

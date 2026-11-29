@@ -2369,7 +2369,9 @@ void mixSurfacePublication(const std::filesystem::path &file) {
 // own, as the app's worker does, and committed through the document as one undo step.
 void importWithChoices(const std::filesystem::path &dir) {
     std::string error;
-    auto doc = ui::ProjectDocument::open(dir / "import-choices.adi", true, {}, error);
+    const auto song = dir / "import-choices-song";
+    std::filesystem::create_directories(song);
+    auto doc = ui::ProjectDocument::open(song / "import-choices.adi", true, {}, error);
     check(doc != nullptr, "a project for the import with choices");
     if (!doc)
         return;
@@ -2396,9 +2398,9 @@ void importWithChoices(const std::filesystem::path &dir) {
             n = t->clips.size();
         return n;
     };
-    // Copy on: the file lands in the project's folder and plays from there, in one undo step.
-    ui::ImportChoices copy;
-    copy.copyIn = true;
+    // The same defaults the drop uses land the file inside the song in one undo step.
+    settings::AppSettings importSettings(appdata::App::Daw, dir / "import-defaults.json");
+    const auto copy = ui::importChoicesFrom(importSettings);
     const auto before = doc->ops().nextUndo();
     auto job = doc->materialJob(wav.string(), audioTrack, 0, copy, 1'700'000'000'000'000);
     auto prepared = ui::ProjectDocument::prepareMaterial(job);
@@ -2410,13 +2412,22 @@ void importWithChoices(const std::filesystem::path &dir) {
         SQLite::Database db(doc->store().path().string(), SQLite::OPEN_READONLY);
         const auto rel = db.execAndGet("SELECT rel_path FROM media_files ORDER BY id DESC LIMIT 1").getString();
         const auto copied = doc->store().path().parent_path() / ui::pathFromUtf8(rel);
-        check(std::filesystem::exists(copied) && copied.parent_path().filename() == "audio" &&
-                  copied.parent_path().parent_path() == doc->store().path().parent_path(),
-              "the file was copied into the project's audio folder, and the pool points there");
+        check(copy.copyIn && std::filesystem::is_regular_file(copied) && copied.parent_path() == song / "audio",
+              "the default copies the dropped file into the song and the pool points there");
     }
     const auto step = doc->ops().nextUndo();
     check(step && (!before || step->txnId != before->txnId), "one undo step");
     check(doc->ops().undo().ok && (doc->synchronise(), clipsOn(audioTrack) == 0), "one undo takes the clip and its pool row away");
+    check(importSettings.set("files.copyImportedMedia", std::string("never"), {}, error),
+          "the import policy can be changed to use in place");
+    const auto inPlace = ui::importChoicesFrom(importSettings);
+    job = doc->materialJob(media::pathUtf8(wav), audioTrack, 0, inPlace, 1'700'000'000'000'001);
+    prepared = ui::ProjectDocument::prepareMaterial(job);
+    const auto inPlaceClip = doc->commitMaterial(prepared, job);
+    const auto inPlaceSource = doc->store().db().execAndGet("SELECT abs_path_hint FROM media_files").getString();
+    check(!inPlace.copyIn && inPlaceClip != 0 && std::filesystem::equivalent(ui::pathFromUtf8(inPlaceSource), wav),
+          "the explicit use-in-place import plays from the chosen external path");
+    check(doc->ops().undo().ok && doc->synchronise(), "the in-place drop is one undo step");
     // Create Fades on Clip Edges on: the clip has short fades at both ends.
     ui::ImportChoices fades;
     fades.edgeFades = true;

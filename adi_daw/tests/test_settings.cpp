@@ -204,8 +204,11 @@ void testRulings() {
     const auto* results = find("library.maxResults");
     check(results && results->defaultValue == 0 && results->min == 0,
           "browser results are unlimited by default: 0 is legal and the default");
-    check(dflt("files.copyImportedMedia") == "never" && dflt("lookfeel.wheelChangesParameters") == "never",
-          "imported media is never copied and the wheel never moves a control, as Live");
+    const auto* importedMedia = find("files.copyImportedMedia");
+    check(importedMedia && importedMedia->defaultValue == "always" &&
+              importedMedia->choices == std::vector<Value>{"always", "ask", "never"} &&
+              dflt("lookfeel.wheelChangesParameters") == "never",
+          "imports copy by default and keep the explicit use-in-place choice");
     const auto* metronome = find("audio.metronomeOutput");
     check(metronome && metronome->defaultValue == "" && metronome->help.find("Cue Out") != std::string::npos,
           "the metronome's empty output is Live's Cue Out");

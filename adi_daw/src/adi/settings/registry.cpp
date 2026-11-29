@@ -418,9 +418,9 @@ void catalogueSettings(std::vector<Setting>& r) {
                      "in the song folder. Finished takes go into the song's Samples/Recorded folder.",
                      ""));
     r.push_back(choice("files.copyImportedMedia", ff, "Copy imported media into the project",
-                       "Always, ask, or never, in Live's Collect Files wording. Default: never, "
-                       "as Live (ADR-0203).",
-                       {"always", "ask", "never"}, "never"));
+                       "Always copies into the song folder and is the default. Never uses the "
+                       "original file in place. Ask offers the choice on import (ADR-0271, ADR-0272).",
+                       {"always", "ask", "never"}, "always"));
     r.push_back(choice("files.openOnStart", ff, "Open on start",
                        "What opens when ADI starts: nothing, the last project, or a template.",
                        {"nothing", "lastProject", "template"}, "template"));

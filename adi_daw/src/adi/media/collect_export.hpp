@@ -24,6 +24,15 @@ struct FileResult {
 // retain public files rather than race a pathname unlink. A crash may leave
 // harmless unreferenced files.
 FileResult extractMedia(Store&);
+
+// Collection on a private copy still reports locations relative to the original
+// song's folder. The callback runs synchronously before collection copies files.
+struct CollectionControl {
+    std::filesystem::path originalFolder;
+    std::stop_token stop;
+    std::function<void(std::string_view)> preflight;
+};
+
 enum class ArchivePhase { Snapshot, CollectMedia, WriteArchive, Publish };
 struct ArchiveProgress {
     ArchivePhase phase;
@@ -32,6 +41,9 @@ struct ArchiveProgress {
 struct ArchiveControl {
     std::stop_token stop;
     std::function<void(ArchiveProgress)> progress;
+    // The move check's outside locations, including known unavailable files.
+    // Runs on the worker and borrows the report for the duration of the call.
+    std::function<void(std::string_view)> mediaPreflight{};
 };
 // Snapshot includes committed WAL data. Undo is optional. The source is opened read-only;
 // all relocation/extraction affects the copy. Existing ZIPs are never replaced.
