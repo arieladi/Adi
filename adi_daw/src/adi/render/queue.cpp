@@ -290,12 +290,10 @@ std::int64_t positiveEnd(std::int64_t begin, std::int64_t length) {
         throw std::invalid_argument("invalid export region bounds");
     return begin+length;
 }
-std::int64_t tickSample(std::int64_t ticks, const engine::WarpArrangementClock& tempo, double rate) {
-    if (const auto held = tempo.exactSampleAtTick(ticks)) return *held;
-    const double sample=tempo.ticksToSeconds(ticks)*rate;
-    if (!std::isfinite(sample) || sample < 0 || sample >= static_cast<double>(std::numeric_limits<std::int64_t>::max()))
-        throw std::invalid_argument("export region exceeds the supported timeline");
-    return static_cast<std::int64_t>(std::llround(sample));
+std::int64_t tickSample(std::int64_t ticks, const engine::WarpArrangementClock& tempo) {
+    const auto sample = tempo.nearestSampleAtTick(ticks,std::numeric_limits<std::int64_t>::max()-1);
+    if (!sample) throw std::invalid_argument("export region exceeds the supported timeline");
+    return *sample;
 }
 void resolveRegion(Job& job, const rows::Model& model, const engine::WarpArrangementClock& tempo, NameContext& names) {
     const auto region=std::find_if(model.markers.begin(),model.markers.end(),
@@ -304,8 +302,8 @@ void resolveRegion(Job& job, const rows::Model& model, const engine::WarpArrange
         throw std::invalid_argument("export region must name a cycle marker");
     if (region->timeBase==0 && region->posTicks && region->lengthTicks) {
         const auto end=positiveEnd(*region->posTicks,*region->lengthTicks);
-        job.beginSample=tickSample(*region->posTicks,tempo,job.session.sampleRate);
-        job.endSample=tickSample(end,tempo,job.session.sampleRate);
+        job.beginSample=tickSample(*region->posTicks,tempo);
+        job.endSample=tickSample(end,tempo);
     } else if (region->timeBase==1 && region->posNs && region->lengthNs) {
         const auto end=positiveEnd(*region->posNs,*region->lengthNs);
         const auto rate=static_cast<std::int64_t>(job.session.sampleRate);
