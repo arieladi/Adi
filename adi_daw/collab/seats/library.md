@@ -12,6 +12,10 @@ The audio-file queue is on `seats/audio-files-chain`, based on `land/basics-1129
 
 ## Still unbuilt in the library rows
 
+- PD-18. Finish the verified deduplication change and its Windows gate. Durable pending rows and verification need their format and op reservations. Some import routes still wait for the hash before they can play.
+- PD-16 and HI-05. Connect the trash and retirement ledger to the running song, including original file ownership, the retained-history and job checks, and the agreed age setting. Integrate the Redo hash check once its mismatch behavior is settled.
+- TM-FC-06 and TM-FC-03. Connect kept freeze and bounce files to the reachability inventory and prove that derived-cache eviction leaves the kept media available with plug-ins absent. The recipe reuse path still needs production wiring.
+- PD-02. Build move-package preflight, the manifest and staged verification, with Undo included by default and a present-state-only option.
 - TM-MD-04, TM-WT-01 and TM-WT-05. Run the prepared workstation fixtures on Live 12.4 and record the remaining measurements. This execution environment has no Live 12.4 host.
 - TM-WT-01. Enable the candidate in production playback after the timing rollout decision. The candidate currently has an opt-in engine path and measured comparison.
 
@@ -67,6 +71,8 @@ A. The current Settings Catalogue and ADR-0125 R-16 specify always-cached analys
 B. Should a timed backup keep the original audio until that backup expires? The audio-files audit leaves this as choice D. `DECIDED.md` records timed backups and separately records the present-state, snapshot, branch and job protections of ADR-0271.
 
 C. When Redo finds changed bytes at a previously verified source, should it advance to the recorded state with the source reported offline, or refuse the step and leave the current state in place? ADR-0271 d11 requires the verification. The audit proposes applying the recorded state and reporting the missing source. ADR-0258 d13 covers ordinary playback at the file's own path.
+
+D. What should the song's trash folder be called? `DECIDED.md` and ADR-0271 d1 and d8 establish a trash inside the song but leave its name open. The audit calls it out separately from the system Recycle Bin for timed backups. A private `.adi-trash` directory would keep the two distinct while the engine exposes entries and sizes to the window.
 
 ## Readings owed
 
