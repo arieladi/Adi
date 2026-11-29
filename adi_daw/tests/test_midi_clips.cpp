@@ -1233,6 +1233,65 @@ void livePlayQuantizeRamp() {
         }
     }
 }
+void monitoredBezierFirstFeasibleSample() {
+    struct Probe { int rate; double head, tail; std::int64_t early, next; };
+    // Independent parametric integration puts the sixteenth three billionths
+    // of a frame above early. Its nearest placement and first feasible MIDI
+    // sample differ. The following sixteenth has a separate integrated ceiling.
+    constexpr std::array probes{
+        Probe{44100,320.05000121828755,65.010156497464664,2179,4695},
+        Probe{48000,320.00961450699276,65.001952946732914,2372,5111},
+        Probe{96000,320.00961450719512,65.001952946774011,4744,10221}
+    };
+    for (const auto& probe : probes) for (const int delta : {-1,0,1,2}) {
+        Fixture f(probe.rate,64);
+        auto& db = f.store->db();
+        db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=1; DELETE FROM tempo_map");
+        {
+            SQLite::Statement start(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,0.375)");
+            start.bind(1,probe.head);
+            start.exec();
+            SQLite::Statement end(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?)");
+            end.bind(1,textproj::kPPQ);
+            end.bind(2,probe.tail);
+            end.exec();
+        }
+        OpRequest setting;
+        setting.opType = "track.setPlayQuantize";
+        setting.payload = {{"id",1},{"on",true},{"grid","1/16"},{"forgivenessMs",0.0}};
+        const auto saved = OpJournal(*f.store).commit(setting);
+        if (!saved.ok) throw std::runtime_error(saved.error);
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(f.dir.path()/"session.adi",error);
+        if (!f.store) throw std::runtime_error(toString(error));
+        f.load();
+        {
+            const auto block = f.session.beginRender();
+            check(block.sampleAtTick(textproj::kPPQ/4)==probe.early,
+                  "the reopened ramp places the ordinary sixteenth on the rounded earlier sample");
+        }
+        const auto input = probe.early+delta;
+        const auto expected = delta <= 1 ? probe.early+1 : probe.next;
+        const WarpArrangementClock clock(rows::readModel(*f.store).tempo,probe.rate);
+        const auto release = playQuantizeReleaseOnClock(input,clock,240).value_or(-1);
+        f.clock=probe.early-32;
+        f.session.transport().locate(f.clock);
+        if (!f.session.enqueueMidiInput(input,{0,EventType::NoteOn,0,66,1,0,.75}) ||
+            !f.session.enqueueMidiInput(input+13,{0,EventType::NoteOff,0,66,1,0,0}))
+            throw std::runtime_error("queue monitored MIDI on the saved ramp");
+        while (f.clock < expected+64) f.render();
+        const auto& heard = f.instrument->heard;
+        std::printf("Ramp Play-Q %d Hz input %lld, pure %lld, hosted %lld/%lld, expected %lld/%lld\n",
+                    probe.rate,static_cast<long long>(input),static_cast<long long>(release),
+                    static_cast<long long>(heard[0].clock),static_cast<long long>(heard[1].clock),
+                    static_cast<long long>(expected),static_cast<long long>(expected+13));
+        check(release==expected && f.instrument->count==2 && heard[0].e.type==EventType::NoteOn &&
+              heard[1].e.type==EventType::NoteOff && heard[0].e.noteId==heard[1].e.noteId &&
+              heard[0].clock==expected && heard[1].clock==expected+13,
+              "a monitored ramp attack waits for the first feasible actual grid sample and keeps its note length");
+    }
+}
 void monitoredFractionalCeiling() {
     constexpr std::int64_t rate = 44100, sixteenth = textproj::kPPQ/4, samplesPerSixteenthBpm = rate*15;
     const auto run = [&]<std::size_t N>(const std::array<std::int64_t,N>& bpms,
@@ -3218,6 +3277,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "play-quantize-ramp") livePlayQuantizeRamp(); }
     catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "play-quantize-ramp-ceiling") monitoredBezierFirstFeasibleSample(); }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all") monitoredFractionalCeiling(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "rounded-metadata") roundedSessionMetadata(); }
