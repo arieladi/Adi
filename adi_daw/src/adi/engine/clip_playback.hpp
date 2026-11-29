@@ -103,6 +103,9 @@ public:
     // Construction on the audio callback refuses with an empty function.
     enum class ReadinessScope { All, Delayed };
     [[nodiscard]] Readiness readiness(ReadinessScope = ReadinessScope::All) const;
+    // Same single driver, if a prepared candidate loses its selection after a
+    // successful readiness check and cannot render the admitted range.
+    void releaseReadiness() noexcept;
     // Simulates an unavailable disk worker, without stopping the audio driver.
     void stallForTest(bool stall) noexcept;
     struct RequestSnapshotProbeForTest {

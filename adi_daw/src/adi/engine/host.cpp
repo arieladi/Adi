@@ -95,18 +95,33 @@ bool GraphHost::publish(PreparedGraph& ready) {
 }
 
 bool GraphHost::publishCandidate(PreparedGraph& ready, const std::function<bool()>& admit, std::string& error) {
+    return publishCandidate(ready, admit, error, Selection::OnAcquire);
+}
+
+bool GraphHost::publishCandidate(PreparedGraph& ready, const std::function<bool()>& admit, std::string& error,
+                                 Selection selection) {
     error.clear();
-    if (!ready.value_ || ready.host_.lock() != identity_) {
+    const auto* current = pub_.peek();
+    if (current && current->requiresDriverOffer_ && current->seq != pub_.inUseSeq()) {
+        error = "the pending driver candidate must render or withdraw before another publication";
+    } else if (!ready.value_ || ready.host_.lock() != identity_) {
         error = "the ready graph is empty, expired or belongs to another host";
     } else if (ready.configuration_ != configuration_ || ready.formatEpoch_ != formatEpoch_) {
         error = "the ready graph belongs to an older host configuration";
+    } else if (selection == Selection::DriverFirstSlice &&
+               identity_->withdrawn.load(std::memory_order_relaxed) > identity_->observedWithdrawal.load(std::memory_order_acquire)) {
+        error = "the driver still holds an earlier withdrawn candidate";
     } else if (!ready.value_->graph().graph().preparationCurrent()) {
         error = "a ready graph node changed preparation or shape";
     } else {
         try {
             auto problems = ready.value_->graph().problems();
             auto* realized = &ready.value_->graph();
-            if (!pub_.publishPreparedIf(ready.value_, [&] { return !admit || admit(); })) {
+            if (!pub_.publishPreparedIf(ready.value_, [&] {
+                    if (admit && !admit()) return false;
+                    ready.value_->requiresDriverOffer_ = selection == Selection::DriverFirstSlice;
+                    return true;
+                })) {
                 error = "the ready graph publication became stale";
                 return false;
             }
@@ -127,6 +142,39 @@ bool GraphHost::publishCandidate(PreparedGraph& ready, const std::function<bool(
     return false;
 }
 
+bool GraphHost::isAnnouncedCurrent(const GraphTransportState& state, std::uint64_t seq) const noexcept {
+    const auto* published = pub_.peek();
+    return published && published->seq == seq && published->transportState() == &state &&
+        pub_.inUseSeq() == seq &&
+        identity_->withdrawn.load(std::memory_order_relaxed) <= identity_->observedWithdrawal.load(std::memory_order_acquire);
+}
+
+bool GraphHost::withdrawDriverCandidate(const GraphTransportState& state, std::uint64_t previousSeq,
+                                       std::string& error) {
+    const auto* candidate = pub_.peek();
+    if (!candidate || candidate->transportState() != &state || !candidate->requiresDriverOffer_) return false;
+    try {
+        std::vector<std::string> problems;
+        const auto* restored = pub_.restoreUnannounced(candidate, previousSeq,
+            [&](const PublishedGraph& previous, PublishedGraph& rejected) {
+                problems = previous.graph().problems();
+                rejected.withdrawn_ = true;
+            });
+        if (!restored) {
+            error = "the rejected driver candidate lost its previous publication";
+            return false;
+        }
+        identity_->withdrawn.store(candidate->seq, std::memory_order_release);
+        live_ = &restored->graph();
+        problems_.swap(problems);
+        error_.clear();
+        return true;
+    } catch (const std::exception& failure) {
+        error = failure.what();
+        return false;
+    }
+}
+
 bool GraphHost::rebuild(const rows::Model& model, const RealizeOptions& opts, double sampleRate,
         std::int32_t maxFrames, const std::function<void(GraphPlan&)>& transformPlan,
         std::shared_ptr<const GraphTransportState> transportState, NodePreparePolicy policy) {
@@ -135,7 +183,10 @@ bool GraphHost::rebuild(const rows::Model& model, const RealizeOptions& opts, do
 }
 
 std::size_t GraphHost::collect() {
-    const std::size_t n = pub_.collect();
+    const auto observed = identity_->observedWithdrawal.load(std::memory_order_acquire);
+    const std::size_t n = pub_.collectIf([observed](const PublishedGraph& graph) noexcept {
+        return graph.withdrawn_ && graph.seq <= observed;
+    });
     stats_.reclaimed.fetch_add(static_cast<std::int64_t>(n), std::memory_order_relaxed);
     return n;
 }
@@ -243,23 +294,45 @@ void clearOutput(const AudioIo& io) noexcept {
 }
 }
 
-const PublishedGraph* GraphHost::acquireRender(const void* context,AdmitPhysicalCandidate admit) noexcept {
+const PublishedGraph* GraphHost::acquireRender(const void* context, AdmitPhysicalCandidate admit) noexcept {
     stats_.blocks.fetch_add(1, std::memory_order_relaxed);
     ++renderSerial_;
     renderActive_ = true;
+    const auto withdrawn = identity_->withdrawn.load(std::memory_order_acquire);
+    if (withdrawn != identity_->observedWithdrawal.load(std::memory_order_relaxed))
+        identity_->observedWithdrawal.store(withdrawn, std::memory_order_release);
     // Retain the previous publication until its history has been carried. The
     // publisher's strictly-greater reclamation rule protects both pointers.
     const PublishedGraph* snap = pub_.peek();
     if (!snap) return nullptr;
 
-    const bool adopting = snap->seq != lastSeq_;
-    if (adopting) {
+    if (snap->seq != lastSeq_) {
+        if (snap->requiresDriverOffer_) return lastSnap_;
         if (lastSnap_ != nullptr) {
             const auto* state = snap->transportState();
-            const auto* prior = lastSnap_->transportState();
-            if (admit && !admit(context,prior,state)) return lastSnap_;
-            if (state && !state->readyToAdopt(prior)) return lastSnap_;
+            const auto* previous = lastSnap_->transportState();
+            if (admit && !admit(context, previous, state)) return lastSnap_;
+            if (state && !state->readyToAdopt(previous)) return lastSnap_;
         }
+    }
+    commitRenderSelection(*snap);
+    return snap;
+}
+
+bool GraphHost::matchingPhysicalCompensation(const PublishedGraph& oldGraph, const PublishedGraph& newGraph,
+                                             std::uint64_t physicalBlock) noexcept {
+    auto& before = oldGraph.graph().graph();
+    auto& after = newGraph.graph().graph();
+    before.pinPhysicalPdc(physicalBlock);
+    after.pinPhysicalPdc(physicalBlock);
+    return before.physicalPdcSettled() && after.physicalPdcSettled() &&
+        before.latencySamples() == after.latencySamples();
+}
+
+void GraphHost::commitRenderSelection(const PublishedGraph& selected) noexcept {
+    const auto* snap = &selected;
+    const bool adopting = snap->seq != lastSeq_;
+    if (adopting) {
         // Accepted MIDI ownership is independent of the optional audio ring
         // history policy. Transfer pending deliveries before the old graph can
         // retire even when ring-history carry has deliberately been disabled.
@@ -301,13 +374,12 @@ const PublishedGraph* GraphHost::acquireRender(const void* context,AdmitPhysical
     if (adopting) {
         if (const auto* state = snap->transportState()) state->adopted();
     }
-    return snap;
 }
 
 GraphHost::RenderBlock::RenderBlock(GraphHost& host) noexcept : RenderBlock(host,nullptr,nullptr) {}
 
-GraphHost::RenderBlock::RenderBlock(GraphHost& host,const void* context,AdmitPhysicalCandidate admit) noexcept
-    : host_(host), snapshot_(host.acquireRender(context,admit)), serial_(host.renderSerial_) {
+GraphHost::RenderBlock::RenderBlock(GraphHost& host, const void* context, AdmitPhysicalCandidate admit) noexcept
+    : host_(host), snapshot_(host.acquireRender(context, admit)), serial_(host.renderSerial_) {
     // Transport/latency queries and every logical slice must observe the same
     // physically admitted compensation plan, before any samples are rendered.
     if (snapshot_) snapshot_->graph().graph().pinPhysicalPdc(serial_);
@@ -330,12 +402,21 @@ const GraphTransportState* GraphHost::RenderBlock::transportState() const noexce
 NodeId GraphHost::RenderBlock::find(const Node& node) const noexcept {
     return valid() ? snapshot_->graph().graph().find(node) : kInvalidNode;
 }
+bool GraphHost::RenderBlock::offerDriverCandidate(const void* context, AdmitCandidate admit) noexcept {
+    if (!valid() || !admit) return false;
+    const auto* candidate = host_.pub_.peek();
+    if (!candidate || candidate == snapshot_ || !candidate->requiresDriverOffer_ ||
+        !admit(context, *snapshot_, *candidate, serial_))
+        return false;
+    host_.commitRenderSelection(*candidate);
+    snapshot_ = candidate;
+    return true;
+}
 bool GraphHost::RenderBlock::pushInputEvent(NodeId node, const Event& event) const noexcept {
     return valid() && snapshot_->graph().graph().pushInputEvent(node, event);
 }
 bool GraphHost::RenderBlock::process(const AudioIo& io, std::span<const std::int64_t> excludedTracks) noexcept {
-    if (!valid() || io.frames <= 0 || io.numOut < 0 || io.numIn < 0 ||
-        io.frames > snapshot_->maxFrames()) {
+    if (!valid() || io.frames <= 0 || io.numOut < 0 || io.numIn < 0 || io.frames > snapshot_->maxFrames()) {
         clearOutput(io);
         return false;
     }

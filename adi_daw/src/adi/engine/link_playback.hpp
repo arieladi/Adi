@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "adi/engine/link_session.hpp"
+#include "adi/engine/link_driver_offer.hpp"
 #include "adi/engine/process.hpp"
 #include "adi/engine/session.hpp"
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 namespace adi { class Store; }
@@ -15,13 +16,14 @@ namespace adi::engine {
 // process(). The caller transports copies through its normal driver mailbox.
 class LinkPlayback final {
 public:
-    enum class CaptureClock : std::uint8_t {Supplied,Link};
+    using CaptureClock = LinkCaptureClock;
     struct Preparation {
         std::uint64_t serial=0, generation=0;
         std::int64_t capturedMicros=0, boundaryTick=0;
         std::optional<double> tempo;
         bool reset=false;
         CaptureClock captureClock=CaptureClock::Supplied;
+        std::uint64_t adapter=0;
         [[nodiscard]] explicit operator bool()const noexcept{return serial!=0;}
         friend bool operator==(const Preparation&, const Preparation&) = default;
     };
@@ -33,6 +35,7 @@ public:
         double phaseErrorFrames=0;
     };
     LinkPlayback(Session& session,LinkSession& link)noexcept;
+    ~LinkPlayback();
     // Driver only, between calls. The position used by the next quantized start.
     [[nodiscard]] bool setLaunchTick(std::int64_t tick)noexcept;
     // buffer.outputLatencyMicros is PHYSICAL driver latency only; this adapter
@@ -47,11 +50,16 @@ public:
     [[nodiscard]] bool prepare(const Store&,const Preparation&,std::int64_t nowMicros);
 private:
     friend struct LinkPlaybackTestAccess;
+    [[nodiscard]] Result consumeWithOffer(Session::RenderBlock&,const AudioIo&,const LinkFrame&,
+                                          double quantum,const LinkCommand&,CaptureClock,bool validInput) noexcept;
     [[nodiscard]] Result consume(Session::RenderBlock&,const AudioIo&,const LinkFrame&,
-                                 double quantum,const LinkCommand&,CaptureClock)noexcept;
+                                 double quantum,const LinkCommand&,CaptureClock,bool reoffer = false)noexcept;
+    [[nodiscard]] static LinkCaptureKey key(const Preparation&) noexcept;
+    [[nodiscard]] bool settleSubmitted(const Store&, const Preparation&, std::int64_t nowMicros);
     Session& session_;
     LinkSession& link_;
-    std::atomic<std::uint64_t> requested_{0},prepared_{0};
+    const std::uint64_t incarnation_;
+    std::atomic<std::uint64_t> requested_{0},prepared_{0},reofferSerial_{0};
     Preparation pending_;
     std::int64_t launchTick_=0,lastChange_=0,launchMicros_=0,stopMicros_=0;
     bool linked_=false,haveChange_=false,pendingStart_=false,pendingStop_=false,anchored_=false,pendingLocal_=false;
@@ -62,6 +70,8 @@ private:
     double beatOffset_=0,performedBeat_=0,endBeat_=0,pendingLinkTempo_=0;
     Preparation retryPacket_;
     Session::LinkSourceRetry retrySource_;
+    std::shared_ptr<LinkFirstSlice> submitted_;
+    std::optional<LinkCaptureKey> lastSubmitted_;
     // Test context outlives this owner and its unpublished source worker.
     const ClipPlayback::RequestSnapshotProbeForTest* retryProbeForTest_ = nullptr;
 };

@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/link_playback.hpp"
 #include "adi/engine/audio_io_slice.hpp"
+#include "adi/engine/link_first_slice.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/textproj.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 
 namespace adi::engine {
 namespace {
 constexpr double ppq=static_cast<double>(textproj::kPPQ);
-constexpr std::int64_t maximumAge=2000000;
-constexpr std::int64_t clockLimit=std::int64_t{1}<<50;
+constexpr auto maximumAge=maximumLinkPreparationAge;
+constexpr auto clockLimit=linkCaptureClockLimit;
+std::atomic<std::uint64_t> nextIncarnation{1};
 void silence(const AudioIo& io)noexcept {
     SilenceProcessor silent;
     if(io.frames>0 && io.numOut>=0 && io.numOut<=AudioIoSlice::maximumChannels)
@@ -41,7 +44,15 @@ std::int32_t offsetAt(std::int64_t time,std::int64_t origin,double rate,std::int
 }
 }
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
-LinkPlayback::LinkPlayback(Session& session,LinkSession& link)noexcept:session_(session),link_(link){}
+LinkPlayback::LinkPlayback(Session& session,LinkSession& link)noexcept
+    :session_(session),link_(link),incarnation_(nextIncarnation.fetch_add(1,std::memory_order_relaxed)) {}
+LinkPlayback::~LinkPlayback() {
+    if (submitted_) (void)submitted_->reject();
+}
+LinkCaptureKey LinkPlayback::key(const Preparation& packet) noexcept {
+    return {packet.adapter,packet.serial,packet.generation,packet.capturedMicros,
+            packet.boundaryTick,packet.tempo,packet.reset,packet.captureClock};
+}
 bool LinkPlayback::setLaunchTick(std::int64_t tick)noexcept {
     if(tick<0 || static_cast<double>(tick)>1e9*ppq)return false;
     launchTick_=tick;return true;
@@ -57,15 +68,45 @@ LinkPlayback::Result LinkPlayback::process(const AudioIo& io,const LinkBuffer& i
     if(buffer.outputLatencyMicros<0 || buffer.outputLatencyMicros>10000000-graphLatency){silence(io);return {};}
     buffer.outputLatencyMicros+=graphLatency;
     buffer.queryLaunch=true;buffer.launchBeat=static_cast<double>(launchTick_)/ppq;
-    return consume(block,io,link_.process(buffer,command),buffer.quantum,command,CaptureClock::Link);
+    const auto frame=link_.process(buffer,command);
+    return consumeWithOffer(block,io,frame,buffer.quantum,command,CaptureClock::Link,true);
 }
 LinkPlayback::Result LinkPlayback::processCaptured(const AudioIo& io,const LinkFrame& frame,
                                                   double quantum,const LinkCommand& command)noexcept {
-    auto block=session_.beginRender();return consume(block,io,frame,quantum,command,CaptureClock::Supplied);
+    auto block=session_.beginRender();
+    const AudioIoSlice whole(io,0,io.frames);
+    return consumeWithOffer(block,io,frame,quantum,command,CaptureClock::Supplied,whole.valid() && io.frames>0);
+}
+LinkPlayback::Result LinkPlayback::consumeWithOffer(Session::RenderBlock& block,const AudioIo& io,const LinkFrame& frame,
+                                                    double quantum,const LinkCommand& command,CaptureClock clock,
+                                                    bool validInput) noexcept {
+    const auto& transport=session_.transport();
+    const auto request=key(pending_);
+    const LinkDriverOffer offer{io,request,frame,command,clock,pendingLinkTempo_,
+        validInput && validFrame(frame,quantum) && validCommand(command),
+        haveEnd_ && expectedSample_==transport.position() && expectedRevision_==transport.revision() &&
+            transport.playing() && !transport.looping() && transport.countInRemaining()==0,
+        pendingStart_,pendingStop_};
+    block.offerLink(offer);
+    const bool reoffer=request.serial && reofferSerial_.load(std::memory_order_acquire)==request.serial;
+    auto result=consume(block,io,frame,quantum,command,clock,offer.rejectedPending || reoffer);
+    const auto* receipt=block.linkReceipt();
+    if (receipt && receipt->request==request && receipt->state()==LinkFirstSlice::State::Rendered) {
+        prepared_.store(request.serial,std::memory_order_release);
+        if (key(pending_)==request) {
+            pending_={};
+            repairTick_.reset();
+        }
+        if (key(result.preparation)==request) {
+            result.preparation={};
+            result.waiting=pendingStart_;
+        }
+    }
+    return result;
 }
 LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const AudioIo& io,
                                           const LinkFrame& frame,double quantum,const LinkCommand& command,
-                                          CaptureClock captureClock)noexcept {
+                                          CaptureClock captureClock,bool reoffer)noexcept {
     Result result;result.frame=frame;
     AudioIoSlice whole(io,0,io.frames);
     if(!block.valid() || !whole.valid() || io.frames<=0 || io.frames>block.maxFrames() ||
@@ -103,7 +144,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         if(pending_ && !inFlight && !changedIntent && !reset && tempo &&
            captured>=pending_.capturedMicros && captured-pending_.capturedMicros<250000)
             return; // bound drift-preparation churn without delaying peer tempo changes
-        if(!pending_ || prepared_.load(std::memory_order_acquire)==pending_.serial ||
+        if(reoffer || !pending_ || prepared_.load(std::memory_order_acquire)==pending_.serial ||
            (!inFlight && !equalTempo(pending_.tempo,tempo)) || changedIntent ||
            captured-pending_.capturedMicros>maximumAge) {
             auto boundary=repairTick_.value_or(block.tick());
@@ -114,7 +155,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
                 boundary=static_cast<std::int64_t>(std::llround(projected));
             }
             pending_={requested_.fetch_add(1,std::memory_order_acq_rel)+1,block.generation(),
-                      captured,boundary,tempo,reset,captureClock};
+                      captured,boundary,tempo,reset,captureClock,incarnation_};
             pendingLinkTempo_=frame.tempo;
         }
         result.preparation=pending_;result.waiting=true;
@@ -164,7 +205,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         (!repairTick_ || std::abs(block.bpmAtTick(*repairTick_)-target)<1e-8) &&
         (!pendingStart_ || block.constantExternalTempo());
     if(!clockReady)request(target,pendingStart_);
-    else if(pending_) {
+    else if (pending_ && (!block.linkReceipt() || block.linkReceipt()->request != key(pending_))) {
         // Returning to the audible clock can supersede owner work without
         // asking for another graph. Revoke that packet before it can publish.
         if(prepared_.load(std::memory_order_acquire)!=pending_.serial)
@@ -240,8 +281,32 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     result.waiting=result.waiting || pendingStart_;
     return result;
 }
+bool LinkPlayback::settleSubmitted(const Store& store,const Preparation& packet,
+                                  std::int64_t nowMicros) {
+    if (submitted_ && submitted_->state()==LinkFirstSlice::State::Waiting) {
+        const auto& request=submitted_->request;
+        const bool superseded=requested_.load(std::memory_order_acquire)!=request.serial;
+        const bool expired=packet.adapter==incarnation_ && packet.captureClock==request.clock &&
+            linkCaptureTimeInRange(nowMicros) && nowMicros>=request.capturedMicros &&
+            nowMicros-request.capturedMicros>maximumAge;
+        if (superseded || expired) (void)submitted_->reject();
+    }
+    if (!session_.settleDeferredLinkDraft(false,&store)) return false;
+    if (submitted_) {
+        const auto serial=submitted_->request.serial;
+        const auto outcome=submitted_->state();
+        if (outcome==LinkFirstSlice::State::Rendered)
+            prepared_.store(serial,std::memory_order_release);
+        else if (outcome==LinkFirstSlice::State::Rejected &&
+                 requested_.load(std::memory_order_acquire)==serial)
+            reofferSerial_.store(serial,std::memory_order_release);
+        submitted_.reset();
+    }
+    return true;
+}
 bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int64_t nowMicros) {
-    if(audio::onAudioThread)return false;
+    if(audio::onAudioThread || !settleSubmitted(store,packet,nowMicros))return false;
+    if(packet.adapter!=incarnation_ || lastSubmitted_==key(packet))return false;
     if(packet != retryPacket_) retrySource_ = {};
     retryPacket_ = packet;
     if(!packet || nowMicros<-clockLimit || nowMicros>clockLimit ||
@@ -262,9 +327,20 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
         retrySource_ = {};
         return false;
     }
+    std::shared_ptr<LinkFirstSlice> receipt;
+    if (packet.tempo && !packet.reset &&
+        retrySource_.clips && retrySource_.key) {
+        try { receipt=std::make_shared<LinkFirstSlice>(key(packet)); }
+        catch (const std::bad_alloc&) { return false; }
+    }
+    bool submitted=false;
     const bool ok=packet.reset?session_.setExternalTempo(store,packet.tempo,guard,packet.boundaryTick):
-        session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard,&retrySource_,retryProbeForTest_);
-    if(ok)prepared_.store(packet.serial,std::memory_order_release);
+        session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard,&retrySource_,
+                                    retryProbeForTest_,receipt,&submitted);
+    if (ok && submitted) {
+        lastSubmitted_=key(packet);
+        submitted_=std::move(receipt);
+    } else if (ok) prepared_.store(packet.serial,std::memory_order_release);
     return ok;
 }
 } // namespace adi::engine

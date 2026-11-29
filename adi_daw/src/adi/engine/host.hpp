@@ -77,10 +77,13 @@ public:
     [[nodiscard]] std::int32_t maxFrames() const noexcept { return maxFrames_; }
 
 private:
+    friend class GraphHost;
     // The graph retires first; its block metadata remains alive through it.
     std::shared_ptr<const GraphTransportState> transportState_;
     std::unique_ptr<RealizedGraph> graph_;
     std::int32_t maxFrames_ = 0;
+    bool requiresDriverOffer_ = false;
+    bool withdrawn_ = false;  // serialized owner only
 };
 
 /// Holds the live graph, replaces it, and renders through whichever one is
@@ -143,7 +146,14 @@ public:
         double sampleRate, std::int32_t maxFrames,
         const std::function<void(GraphPlan&)>& transformPlan,
         std::shared_ptr<const GraphTransportState> transportState, NodePreparePolicy);
+    enum class Selection { OnAcquire, DriverFirstSlice };
+    /// FirstValidSlice allows the driver to inspect candidate timing before
+    /// adopting any history. Its readiness check must preserve old ownership.
+    // Owner after the pending driver's receipt has been definitively rejected.
+    bool withdrawDriverCandidate(const GraphTransportState&, std::uint64_t previousSeq, std::string& error);
+    [[nodiscard]] bool isAnnouncedCurrent(const GraphTransportState&, std::uint64_t seq) const noexcept;
     bool publishCandidate(PreparedGraph&, const std::function<bool()>& admit, std::string& error);
+    bool publishCandidate(PreparedGraph&, const std::function<bool()>& admit, std::string& error, Selection);
 
     /// Owner only. The format of the last graph that completed publication.
     [[nodiscard]] std::pair<double,std::int32_t> publishedFormat() const noexcept {
@@ -269,7 +279,12 @@ public:
     /// logical slices. Acquiring the next handle expires this one even when the
     /// publication did not change. Keep it on the single driver's stack; owner
     /// publication/collection is allowed throughout its lifetime.
+    using AdmitCandidate = bool (*)(const void*, const PublishedGraph&, const PublishedGraph&,
+                                    std::uint64_t physicalBlock) noexcept;
     using AdmitPhysicalCandidate = bool (*)(const void*,const GraphTransportState*,const GraphTransportState*) noexcept;
+    // Driver only, for a clock capture that has already used the old latency.
+    [[nodiscard]] static bool matchingPhysicalCompensation(const PublishedGraph&, const PublishedGraph&,
+                                                            std::uint64_t physicalBlock) noexcept;
     class RenderBlock final {
     public:
         ~RenderBlock();
@@ -281,6 +296,9 @@ public:
         [[nodiscard]] const GraphTransportState* transportState() const noexcept;
         [[nodiscard]] NodeId find(const Node&) const noexcept;
         bool pushInputEvent(NodeId, const Event&) const noexcept;
+        /// Offer an already captured clock and its whole physical input
+        /// before querying the resulting timing or queuing any events.
+        [[nodiscard]] bool offerDriverCandidate(const void*, AdmitCandidate) noexcept;
         /// False writes silence at both widths and never dereferences an expired
         /// publication. A successful slice applies its clock exactly once.
         bool process(const AudioIo&, std::span<const std::int64_t> excludedTracks = {}) noexcept;
@@ -288,16 +306,14 @@ public:
     private:
         friend class GraphHost;
         explicit RenderBlock(GraphHost&) noexcept;
-        RenderBlock(GraphHost&,const void* context,AdmitPhysicalCandidate admit) noexcept;
+        RenderBlock(GraphHost&, const void*, AdmitPhysicalCandidate) noexcept;
         GraphHost& host_;
         const PublishedGraph* snapshot_ = nullptr;
         std::uint64_t serial_ = 0;
     };
     [[nodiscard]] RenderBlock beginRender() noexcept { return RenderBlock(*this); }
-    /// Driver only. The physical input predicate runs on the single pinned
-    /// pair before source readiness can reserve pages or adoption can retire it.
-    [[nodiscard]] RenderBlock beginRender(const void* context,AdmitPhysicalCandidate admit) noexcept {
-        return RenderBlock(*this,context,admit);
+    [[nodiscard]] RenderBlock beginRender(const void* context, AdmitPhysicalCandidate admit) noexcept {
+        return RenderBlock(*this, context, admit);
     }
 
     /// Render one block through whatever is current. Allocates nothing, locks
@@ -311,7 +327,8 @@ public:
 private:
     using Pub = SnapshotPublisher<PublishedGraph>;
 
-    const PublishedGraph* acquireRender(const void*,AdmitPhysicalCandidate) noexcept;
+    const PublishedGraph* acquireRender(const void*, AdmitPhysicalCandidate) noexcept;
+    void commitRenderSelection(const PublishedGraph&) noexcept;
 
     void fadeIn(const AudioIo& io) noexcept;
 
@@ -319,7 +336,12 @@ private:
     /// one merge walk over two sorted edge lists. Returns edges carried.
     std::int32_t handover(const PublishedGraph& from, const PublishedGraph& to) noexcept;
 
-    std::shared_ptr<const void> identity_ = std::make_shared<const int>(0);
+    struct Identity {
+        // Once restored, the candidate stays alive until the next physical
+        // handle observes that exchange before peeking at any publication.
+        std::atomic<std::uint64_t> withdrawn{0}, observedWithdrawal{0};
+    };
+    std::shared_ptr<Identity> identity_ = std::make_shared<Identity>();
     Pub pub_;
     std::uint64_t configuration_ = 0, formatEpoch_ = 0;
     double publishedSampleRate_ = 0.0;

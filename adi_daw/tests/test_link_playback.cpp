@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/link_playback.hpp"
+#include "adi/engine/link_first_slice.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp.hpp"
@@ -40,6 +41,9 @@ namespace adi::engine {
 struct LinkPlaybackTestAccess {
     static void setRetryProbe(LinkPlayback& link, const ClipPlayback::RequestSnapshotProbeForTest* probe) {
         link.retryProbeForTest_ = probe;
+    }
+    static const LinkFirstSlice* submitted(const LinkPlayback& link) {
+        return link.submitted_.get();
     }
     static ClipPlayback* privateSource(const LinkPlayback& link) {
         return link.retrySource_.clips.get();
@@ -683,7 +687,7 @@ void delayedPageAtLinkBoundary() {
                 std::abs(actual.pcm[0]-reference.pcm[0]));
 }
 
-enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore, WithdrawUnsubmitted, WithdrawCold };
+enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore, WithdrawUnsubmitted, WithdrawCold, OfferPlays, OfferExpires, OfferWithdraws, OfferRefresh };
 
 struct ColdRetryPage {
     std::binary_semaphore entered{0}, resume{0}, finished{0};
@@ -870,6 +874,106 @@ void privateLinkSourceRetry(RetryAuthority authority) {
         withdrawToHeardTempo(privateWorker);
         return;
     }
+    if (authority == RetryAuthority::OfferPlays || authority == RetryAuthority::OfferExpires ||
+        authority == RetryAuthority::OfferWithdraws || authority == RetryAuthority::OfferRefresh) {
+        const auto beforeSwap = project.session.graph().stats();
+        check(packet.serial == referenceResult.preparation.serial && packet.adapter != referenceResult.preparation.adapter &&
+              !referencePlayback.prepare(*reference.store,packet,stamp),
+              "the same numerical serial cannot replay another adapter's packet");
+        check(playback.prepare(*project.store,packet,stamp),
+              "the actual same-packet retry nominates its warm retained worker");
+        const auto* receipt = LinkPlaybackTestAccess::submitted(playback);
+        if (!receipt) throw std::runtime_error("the real owner did not nominate the retained worker");
+        const auto submitted = project.session.graph().stats();
+        check(receipt->state() == LinkFirstSlice::State::Waiting && !privateWorker.expired() &&
+              submitted.published == beforeSwap.published+1 && submitted.swaps == beforeSwap.swaps &&
+              project.session.clips() == clips && project.session.spec().externalTempoBpm == 120,
+              "nomination keeps the old owner image and performs no MIDI/PDC handoff");
+        check(!playback.prepare(*project.store,packet,stamp) &&
+              project.session.graph().stats().published == submitted.published,
+              "repeating the same submitted packet does not publish another graph");
+        {
+            auto generic = project.session.beginRender();
+            check(generic.valid() && generic.generation() == packet.generation &&
+                  generic.externalTempoBpm() == 120 && receipt->state() == LinkFirstSlice::State::Waiting,
+                  "generic acquisition without a Link offer borrows only the old timing");
+        }
+        auto frame = captured(start+microsForFrames(held),true,140);
+        frame.beat = static_cast<double>(held)*120/(60*rate);
+        if (authority == RetryAuthority::OfferRefresh) {
+            check(renameRetryTrack(project) && renameRetryTrack(reference) &&
+                  receipt->state() == LinkFirstSlice::State::Rejected &&
+                  !playback.prepare(*project.store,packet,stamp),
+                  "ordinary owner refresh withdraws before the driver sees its receipt");
+            project.prime();
+            reference.prime();
+            const auto actual = render(playback,buffer,frame);
+            const auto control = render(referencePlayback,expected,frame);
+            check(actual.valid && control.valid && sameStereo() && heldMidi() &&
+                  instrument->last.bpm == 120 && actual.preparation && actual.preparation.serial != packet.serial &&
+                  actual.preparation.tempo == packet.tempo,
+                  "the next same-intent capture reoffers immediately on the refreshed audible base");
+            (void)project.session.graph().collect();
+            check(privateWorker.expired(),"a newer physical announcement permits the retired worker to be collected");
+            return;
+        }
+        if (authority == RetryAuthority::OfferPlays) {
+            constexpr auto limit = blockSize+1;
+            std::array<double,2*limit> oversized{};
+            oversized.fill(.875);
+            double* outputs[]{oversized.data(),oversized.data()+limit};
+            AudioIo wrong;
+            wrong.frames=limit;wrong.numOut=2;wrong.out64=outputs;
+            const auto refused = playback.processCaptured(wrong,frame);
+            check(!refused.valid && std::ranges::all_of(oversized,[](double v){return v==0;}) &&
+                  receipt->state() == LinkFirstSlice::State::Waiting &&
+                  project.session.graph().stats().swaps == beforeSwap.swaps &&
+                  project.session.transport().position() == held && heldMidi(),
+                  "a real over-grant callback keeps the nomination waiting and the held note exact");
+            frame.capturedMicros = packet.capturedMicros+maximumLinkPreparationAge;
+            if (!referencePlayback.prepare(*reference.store,referenceResult.preparation,stamp))
+                throw std::runtime_error("warm independent 140 control");
+            Audit audit;
+            const auto accepted = render(playback,buffer,frame);
+            const auto control = render(referencePlayback,expected,frame);
+            check(accepted.valid && control.valid && !accepted.preparation && sameStereo() &&
+                  instrument->last.bpm == 140 && heldMidi() && audit.clean() &&
+                  receipt->state() == LinkFirstSlice::State::Rendered &&
+                  project.session.graph().stats().swaps == beforeSwap.swaps+1,
+                  "at the exact expiry limit a valid first physical slice elects and acknowledges once");
+            check(project.session.spec().externalTempoBpm == 120 &&
+                  !playback.prepare(*project.store,packet,frame.capturedMicros.value()) &&
+                  project.session.spec().externalTempoBpm == 140 &&
+                  sameRetrySource(privateWorker,retrySourceLifetime(project.session.clips())),
+                  "owner reconciliation finally promotes the exact rendered source and refuses replay");
+            return;
+        }
+        if (authority == RetryAuthority::OfferExpires)
+            frame.capturedMicros = packet.capturedMicros+maximumLinkPreparationAge+1;
+        else frame.tempo = 120;
+        project.prime();
+        reference.prime();
+        Audit audit;
+        const auto actual = render(playback,buffer,frame);
+        const auto control = render(referencePlayback,expected,frame);
+        const auto afterSelection = project.session.graph().stats();
+        check(actual.valid && control.valid && sameStereo() && heldMidi() && audit.clean() &&
+              instrument->last.bpm == 120 && afterSelection.swaps == beforeSwap.swaps &&
+              afterSelection.historyCarried == beforeSwap.historyCarried &&
+              receipt->state() == LinkFirstSlice::State::Rejected,
+              "rejected capture renders exact 120 stereo and MIDI with no graph or PDC handoff");
+        if (authority == RetryAuthority::OfferWithdraws)
+            check(!actual.preparation,"return to the heard tempo revokes the nomination without a new packet");
+        else
+            check(actual.preparation && actual.preparation.serial != packet.serial &&
+                  actual.preparation.generation == packet.generation && actual.preparation.tempo == 140,
+                  "one microsecond beyond age issues a fresh request from the old audible generation");
+        check(!playback.prepare(*project.store,packet,frame.capturedMicros.value_or(frame.audibleMicros)) &&
+              project.session.spec().externalTempoBpm == 120 && project.session.graph().currentGraph() == graph,
+              "the owner restores the exact old publication without replaying or promoting the candidate");
+        return;
+    }
+
     if (authority == RetryAuthority::LateSerial) {
         const auto oldPublished = project.session.graph().stats().published;
         const auto oldSwaps = project.session.graph().stats().swaps;
@@ -1093,6 +1197,14 @@ void privateLinkSourceRetry(RetryAuthority authority) {
 
     const bool admitted = playback.prepare(*project.store,nextPacket,ownerTime);
     LinkPlaybackTestAccess::setRetryProbe(playback,nullptr);
+    if (!admitted || !referencePlayback.prepare(*reference.store,nextReferencePacket,ownerTime))
+        throw std::runtime_error("admit the Link retry and its independent reference");
+    auto frame = captured(start+microsForFrames(pcmSample),true,wantedTempo);
+    frame.beat = (static_cast<double>(boundary)*120+static_cast<double>(pcmSample-boundary)*wantedTempo)/(60*rate);
+    const auto rendered = render(playback,buffer,frame);
+    const auto renderedReference = render(referencePlayback,expected,frame);
+    if (authority == RetryAuthority::Same && LinkPlaybackTestAccess::submitted(playback))
+        (void)playback.prepare(*project.store,nextPacket,ownerTime);
     const auto adoptedWorker = retrySourceLifetime(project.session.clips());
     if (authority == RetryAuthority::Same) {
         check(admitted && sameRetrySource(privateWorker,adoptedWorker) && cold.firstPageClaims.load() == 1,
@@ -1102,12 +1214,6 @@ void privateLinkSourceRetry(RetryAuthority authority) {
               cold.firstPageClaims.load() == 2,
               "invalidation disposes the old worker and fresh preparation completes page one on a new worker");
     }
-    if (!admitted || !referencePlayback.prepare(*reference.store,nextReferencePacket,ownerTime))
-        throw std::runtime_error("admit the Link retry and its independent reference");
-    auto frame = captured(start+microsForFrames(pcmSample),true,wantedTempo);
-    frame.beat = (static_cast<double>(boundary)*120+static_cast<double>(pcmSample-boundary)*wantedTempo)/(60*rate);
-    const auto rendered = render(playback,buffer,frame);
-    const auto renderedReference = render(referencePlayback,expected,frame);
     check(rendered.valid && renderedReference.valid && sameStereo() && heldMidi() &&
           (!replacedBacking || (buffer.sample(0,0) > .5 && buffer.sample(1,0) < -.35)) &&
           project.session.spec().externalTempoBpm == wantedTempo && project.session.clips()->underrunSamples() == 0,
@@ -1947,6 +2053,205 @@ void fractionalPerformedRepair() {
           "both realtime slices and private map adoption preserve the device, persisted tempo and journal");
 }
 
+void retainedSdkPeer(bool withdraw) {
+    ColdRetryPage cold;
+    const Content content{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true};
+    Project actual(Precision::Float64,120,content), reference(Precision::Float64,120,content);
+    auto local=participant(), remote=participant();
+    LinkPlayback adapter(actual.session,*local);
+    Buffer audioOut(Precision::Float64), expected(Precision::Float64);
+    check(local->enableStartStopSync(true) && remote->enableStartStopSync(true) &&
+          local->enable(true) && remote->enable(true),
+          "open two actual musical Link SDK participants explicitly");
+    const auto inspect = [](LinkSession& sdk,const LinkCommand& command=LinkCommand{}) {
+        audio::CallbackScope scope;
+        return sdk.process({sdk.clockMicros(),0,4},command);
+    };
+    const auto discoveryDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    bool joined=false;
+    do {
+        const auto other=inspect(*remote);
+        const auto here=inspect(*local);
+        joined=other.peers==1 && here.peers==1;
+        if (joined) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now()<discoveryDeadline);
+    check(joined,"real peer discovery is already complete before the retained packet is captured");
+    if (!joined) throw std::runtime_error("native peers did not discover");
+
+    actual.session.transport().play();
+    reference.session.transport().play();
+    constexpr std::int64_t hardwareDelay=277;
+    constexpr auto change=188*blockSize;
+    const auto origin=local->clockMicros()-microsForFrames(change+blockSize)-15000;
+    struct Observation { LinkPlayback::Result result; std::int32_t playedLatency; bool clean; };
+    const auto drive = [&](std::int64_t at,const LinkCommand& command=LinkCommand{}) {
+        Audit audit;
+        audio::CallbackScope scope;
+        const auto result=adapter.process(audioOut.io,{at,hardwareDelay,4},command);
+        return Observation{result,actual.session.graph().renderedLatency(),audit.clean()};
+    };
+    const auto renderWitness = [&] {
+        audio::CallbackScope scope;
+        reference.session.process(expected.io);
+    };
+    const auto sameStereo = [&] {
+        return std::memcmp(audioOut.wide.data(),expected.wide.data(),sizeof(audioOut.wide))==0;
+    };
+    bool oldExact=true, allRealtime=true;
+    Observation capture{};
+    for (int offset=0;offset<=change;offset+=blockSize) {
+        actual.prime();
+        reference.prime();
+        LinkCommand command;
+        if (offset==0) {
+            command.transport=LinkTransport::Play;
+            command.requestBeat=true;
+        }
+        if (offset==change) command.tempo=140;
+        // The measured packet starts its SDK TTL at the real capture,
+        // independently of how long the fixture's preroll took to warm.
+        const auto callbackTime=offset==change ? local->clockMicros() : origin+microsForFrames(offset);
+        capture=drive(callbackTime,command);
+        renderWitness();
+        oldExact=oldExact && capture.result.valid && sameStereo() && actual.instrument->last.bpm==120;
+        allRealtime=allRealtime && capture.clean;
+    }
+    const auto packet=capture.result.preparation;
+    const auto priorLatency=capture.playedLatency;
+    auto* instrument=actual.instrument;
+    const auto heldNote=instrument->active;
+    const auto held=actual.session.transport().position();
+    const auto sameNote = [&] {
+        return heldNote && actual.instrument==instrument && actual.instances==1 &&
+               instrument->active==heldNote && instrument->ons()==1 && instrument->offs()==0;
+    };
+    check(oldExact && allRealtime && held==change+blockSize && priorLatency==2048 && sameNote() &&
+          audioOut.sample(0,0)>.2 && audioOut.sample(1,0)<-.2,
+          "before nomination the actual rendered graph has 2,048 frames and exact signed 120 stereo and MIDI");
+    if (!packet || !packet.tempo || packet.captureClock!=LinkPlayback::CaptureClock::Link ||
+        capture.result.frame.tempo!=140 || std::abs(*packet.tempo-140)>.701)
+        throw std::runtime_error("capture the real native 140 intent");
+
+    LinkPlaybackTestAccess::setRetryProbe(adapter,&cold.probe);
+    const bool immediate=adapter.prepare(*actual.store,packet,local->clockMicros());
+    const auto worker=retrySourceLifetime(LinkPlaybackTestAccess::privateSource(adapter));
+    const bool parked=!immediate && !worker.expired() && cold.entered.try_acquire_for(std::chrono::seconds(10));
+    cold.resume.release();
+    const bool warmed=parked && cold.finished.try_acquire_for(std::chrono::seconds(10)) &&
+                      !cold.timeLimit.load() && cold.firstPageClaims.load()==1;
+    check(warmed,"the SDK packet actually times out with page two parked and retains completed page one");
+    if (!warmed) return;
+
+    const auto before=actual.session.graph().stats();
+    const auto* oldClips=actual.session.clips();
+    if (!adapter.prepare(*actual.store,packet,local->clockMicros()))
+        throw std::runtime_error("unchanged native retry could not nominate: "+actual.session.error());
+    const auto* receipt=LinkPlaybackTestAccess::submitted(adapter);
+    if (!receipt) throw std::runtime_error("native retry failed to take the deferred retained branch");
+    check(receipt->state()==LinkFirstSlice::State::Waiting && !worker.expired() &&
+          actual.session.spec().externalTempoBpm==120 && actual.session.clips()==oldClips &&
+          actual.session.graph().stats().published==before.published+1 &&
+          actual.session.graph().stats().swaps==before.swaps,
+          "native nomination neither changes owner tempo nor touches old graph history");
+    LinkPlaybackTestAccess::setRetryProbe(adapter,nullptr);
+
+    const auto expires=packet.capturedMicros+maximumLinkPreparationAge;
+    const auto observeTempo = [&](double tempo) {
+        while (local->clockMicros()<expires-10000) {
+            const auto frame=inspect(*local);
+            if (frame.valid && frame.enabled && frame.peers==1 && frame.tempo==tempo && frame.requestedPlaying)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+    if (!observeTempo(140)) throw std::runtime_error("native 140 did not settle in the real peer group");
+    if (withdraw) {
+        LinkCommand next;
+        next.tempo=160;
+        next.transport=LinkTransport::Play;
+        (void)inspect(*remote,next);
+        if (!observeTempo(160)) throw std::runtime_error("remote 160 did not propagate before the original expiry");
+    }
+    actual.prime();
+    const auto decisiveStamp=local->clockMicros();
+    const auto decisive=drive(decisiveStamp);
+    // The independent renderer is still on this exact physical sample.
+    // Its owner work must not consume the actual packet's capture lifetime.
+    if (!withdraw && !reference.session.setExternalTempoAt(*reference.store,packet.tempo,packet.boundaryTick))
+        throw std::runtime_error("prepare the independent performed 140 reference");
+    reference.prime();
+    renderWitness();
+    const auto heardState=receipt->state();
+    const auto physicalOffset=decisive.result.frame.audibleMicros-decisiveStamp;
+    const auto age=decisiveStamp-packet.capturedMicros;
+    check(decisive.result.valid && decisive.result.frame.enabled && decisive.result.frame.peers==1 &&
+          decisive.result.frame.requestedPlaying && decisive.result.frame.tempo==(withdraw ? 160 : 140) &&
+          decisive.result.frame.capturedMicros==decisiveStamp && age>=0 && age<=maximumLinkPreparationAge &&
+          physicalOffset==hardwareDelay+microsForFrames(priorLatency) && physicalOffset==42944 &&
+          decisive.playedLatency==priorLatency,
+          "actual SDK capture uses the prior physically played compensation and hardware latency exactly once");
+    std::printf("SDK %s at %lld: raw %.9g, packet age %lld us, physical delay %lld us, receipt %u\n",
+                withdraw ? "remote withdrawal" : "warm election",static_cast<long long>(held),
+                decisive.result.frame.tempo,static_cast<long long>(age),static_cast<long long>(physicalOffset),
+                static_cast<unsigned>(heardState));
+    if (!withdraw) {
+        check(heardState==LinkFirstSlice::State::Rendered && sameStereo() && sameNote() && decisive.clean &&
+              instrument->last.bpm==*packet.tempo && !decisive.result.preparation &&
+              actual.session.graph().stats().swaps==before.swaps+1 &&
+              actual.session.spec().externalTempoBpm==120,
+              "unchanged live SDK intent elects the warm worker once with exact first stereo and held MIDI");
+        check(!adapter.prepare(*actual.store,packet,local->clockMicros()) &&
+              actual.session.spec().externalTempoBpm==packet.tempo &&
+              sameRetrySource(worker,retrySourceLifetime(actual.session.clips())),
+              "owner promotion consumes that native Rendered receipt without replaying the old packet");
+    } else {
+        const auto fresh=decisive.result.preparation;
+        const auto after=actual.session.graph().stats();
+        check(heardState==LinkFirstSlice::State::Rejected && sameStereo() && sameNote() && decisive.clean &&
+              instrument->last.bpm==120 && after.swaps==before.swaps && after.historyCarried==before.historyCarried &&
+              actual.session.spec().externalTempoBpm==120 && actual.session.clips()==oldClips &&
+              fresh && fresh.serial!=packet.serial && fresh.generation==packet.generation &&
+              fresh.captureClock==LinkPlayback::CaptureClock::Link && fresh.tempo && std::abs(*fresh.tempo-160)<=.801,
+              "the real remote command revokes before candidate readiness or history and the old signed stereo remains exact");
+        if (!fresh || !fresh.tempo) throw std::runtime_error("missing fresh native 160 intent");
+        if (!adapter.prepare(*actual.store,fresh,local->clockMicros()) ||
+            !reference.session.setExternalTempoAt(*reference.store,fresh.tempo,fresh.boundaryTick))
+            throw std::runtime_error("prepare the fresh actual and independent performed clock");
+        actual.prime();
+        reference.prime();
+        const auto next=drive(local->clockMicros());
+        renderWitness();
+        check(next.result.valid && next.clean && sameStereo() && sameNote() &&
+              instrument->last.bpm==*fresh.tempo && actual.session.clips()->underrunSamples()==0,
+              "first physical output of the fresh native intent matches independent signed stereo and held MIDI");
+        {
+            auto timing=actual.session.beginRender();
+            check(timing.valid() && timing.bpmAtTick(packet.boundaryTick)==120 &&
+                  timing.bpmAtTick(fresh.boundaryTick-1)==120 && timing.bpmAtTick(fresh.boundaryTick)==*fresh.tempo &&
+                  timing.sampleAtTick(fresh.boundaryTick)==held,
+                  "fresh native performed history excludes the rejected 140 and retains the exact old-clock cut");
+        }
+        (void)actual.session.graph().collect();
+        check(worker.expired(),"the first fresh physical announcement permits collection of the rejected worker");
+    }
+    check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+          "native election and withdrawal preserve the authored Store on both controls");
+    check(local->enable(false) && remote->enable(false),"close both actual SDK participants");
+}
+
+void suppliedLinkOffers() {
+    for (const auto authority : {RetryAuthority::OfferPlays, RetryAuthority::OfferExpires,
+                                 RetryAuthority::OfferWithdraws, RetryAuthority::OfferRefresh})
+        privateLinkSourceRetry(authority);
+}
+
+void retainedSdkPeers() {
+    retainedSdkPeer(false);
+    retainedSdkPeer(true);
+}
+
 void peers() {
     Project project(Precision::Float32);
     auto local = participant(), remote = participant();
@@ -2005,6 +2310,16 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--sdk-retained-peer") {
+            retainedSdkPeers();
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--supplied-offer") {
+            suppliedLinkOffers();
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--late-retained-store") {
             privateLinkSourceRetry(RetryAuthority::LateStore);
             std::printf("%d checks, %d failures\n", checks, failures);
@@ -2028,12 +2343,15 @@ int main(int argc, char** argv) {
         }
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
-        privateLinkSourceRetries(); optOutAndValidation(); drift();
+        privateLinkSourceRetries(); suppliedLinkOffers(); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();
         performedHistoryLoopRepair(); backwardSeekRepair(); fractionalPerformedRepair(); fractionalPerformedPrefixPhase();
-        if (argc == 2 && std::string_view(argv[1]) == "--peers") peers();
+        if (argc == 2 && std::string_view(argv[1]) == "--peers") {
+            retainedSdkPeers();
+            peers();
+        }
     } catch (const std::exception& error) {
         ++failures; std::printf("EXCEPTION: %s\n", error.what());
     }

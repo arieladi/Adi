@@ -1788,6 +1788,10 @@ bool ClipPlayback::waitForWarp(std::stop_token stop) const {
     }
     return false;
 }
+void ClipPlayback::releaseReadiness() noexcept {
+    for (std::size_t i = 0; i < impl_->clips.size(); ++i) impl_->clips[i]->releaseAdmission();
+}
+
 ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
     if(audio::onAudioThread)return {};
     const bool delayedOnly = scope == ReadinessScope::Delayed;
