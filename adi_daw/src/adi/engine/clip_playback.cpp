@@ -433,6 +433,7 @@ struct Clip {
     std::shared_ptr<PreparedSource> prepared;
     std::optional<media::ClipPitchRenderPlan> pitchComparisonPlan;
     std::shared_ptr<audio::ProgressiveFile> progressive;
+    std::shared_ptr<const PendingArrangementClip> pendingPcm;
     bool reverse = false;
     bool monitorInputOnly = false;
     bool failed = false; // page worker only
@@ -648,7 +649,11 @@ struct Clip {
         // The worker reads each requested source span contiguously. In a reversed
         // window, that span lives at the reflected offset with the frames reversed.
         first=sourceStart+(reverse?sourceLength-first-count:first);
-        if(progressive) {
+        if (pendingPcm) {
+            if (!media::readPendingPcm(pendingPcm->waveform, first,
+                                       std::span(out,static_cast<std::size_t>(count)*channels)))
+                throw MissingClipMedia("pending PCM source changed or exceeded its captured prefix");
+        } else if(progressive) {
             const auto result=progressive->read(first,std::span(out,static_cast<std::size_t>(count)*channels));
             if(result==audio::ProgressiveRead::Pending)throw PrefixPending{};
             if(result!=audio::ProgressiveRead::Frames)throw std::runtime_error("progressive source failed: "+progressive->error());
@@ -1252,11 +1257,19 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if (project->pending && source->id == project->pending->mediaId) {
                 if (a->warpEnabled || pitch) throw std::runtime_error("pending audio must use native playback");
                 const auto& pending = project->pending->waveform;
-                std::error_code failure;
-                auto checked = media::openPendingWaveform(pending, failure);
-                if (!checked) throw MissingClipMedia("pending source changed or cannot be reopened");
                 clip->path = pending.path;
-                clip->reader = std::make_shared<WavSource>(pending.path, std::move(checked));
+                if (pending.decodedPrefix) {
+                    if (!media::currentPendingPcm(pending)) throw MissingClipMedia("pending PCM source changed");
+                    clip->pendingPcm = project->pending;
+                    clip->channels = pending.channels;
+                    clip->sourceRate = pending.sampleRate;
+                    sourceFrames = pending.frames;
+                } else {
+                    std::error_code failure;
+                    auto checked = media::openPendingWaveform(pending, failure);
+                    if (!checked) throw MissingClipMedia("pending source changed or cannot be reopened");
+                    clip->reader = std::make_shared<WavSource>(pending.path, std::move(checked));
+                }
             } else {
                 clip->path = mediaPath(*source);
                 // Reuse the open stream for each source within this generation.
@@ -2402,7 +2415,9 @@ bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
     const auto found = std::ranges::find_if(impl_->clips, [&](const auto& clip) { return clip->clipId == clipId; });
     if (found == impl_->clips.end()) return false;
     const auto& clip = **found;
-    return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive && clip.sourceRate == clip.rate && clip.reader && !clip.reader->file.pinned;
+    const auto native = clip.pendingPcm || (clip.reader && !clip.reader->file.pinned);
+    return native && !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive &&
+           clip.sourceRate == clip.rate;
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {

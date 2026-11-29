@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Pending compressed audio MSVC verification
+on:
+  push:
+    branches: [verify/audio-files-compressed-msvc]
+permissions:
+  contents: read
+concurrency:
+  group: audio-files-compressed-msvc
+  cancel-in-progress: true
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh
+      - name: Build and test with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git -C s rev-parse HEAD)" = "$GITHUB_SHA"
+          build="C:/b/pending-${GITHUB_RUN_ID}"
+          test_temp="C:/b/pending-temp-${GITHUB_RUN_ID}"
+          mkdir -p "$test_temp"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target adi_pending_arrangement_tests adi_pending_waveform_tests adi_pcm_stream_tests adi_material_commands_tests
+          TEMP="$test_temp" TMP="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --timeout 300 -R '^adi_(pending_(arrangement|waveform)|pcm_stream|material_commands)_tests$'

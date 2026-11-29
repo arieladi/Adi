@@ -2051,6 +2051,8 @@ add_test(NAME adi_pending_waveform_tests COMMAND adi_pending_waveform_tests)
 
 add_executable(adi_pending_arrangement_tests tests/test_pending_arrangement.cpp)
 target_link_libraries(adi_pending_arrangement_tests PRIVATE adi_core adi_warnings Threads::Threads)
+target_compile_definitions(adi_pending_arrangement_tests PRIVATE
+    ADI_PENDING_AUDIO_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 add_test(NAME adi_pending_arrangement_tests COMMAND adi_pending_arrangement_tests)
 
 add_executable(adi_play_quantize_tests tests/test_play_quantize.cpp)
