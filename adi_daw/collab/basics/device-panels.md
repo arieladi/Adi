@@ -8,7 +8,7 @@ The chain started at `origin/main` `17faaa0ea`. A merge check against `ad3fcbebd
 
 The full Linux Debug headless run passed **385 of 385** with `ctest -LE performance --parallel 2`. The five-job run hit a Link Warp preparation deadline. Link passed by itself and in the full two-job rerun.
 
-The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
+The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. The device preset, built-in device, UI document and acceptance suites passed. `adi_ui_shell_tests` failed one existing assertion on the runner about JUCE making a plug-in window topmost. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
 ## Color Cab
 
