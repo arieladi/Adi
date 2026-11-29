@@ -399,7 +399,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     if (((!oneShotGap || slot.fade) && !repeatedFadedGaps && resets <= explicitLimit) ||
         resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
-    if (scheduledFadedEnd && !gridAtEnd && !repeatedFadedGaps) return wraps;
+    const auto fadesBeforeSavedEnd = scheduledFadedEnd && oneShotGap && savedSpan > step;
+    if (scheduledFadedEnd && !gridAtEnd && !repeatedFadedGaps && !fadesBeforeSavedEnd) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
     const auto savedMinimumFrames = period + (gridAtEnd ? 0 : 1);
     if ((gridAtEnd || firstGridAtEnd) && !pages.player().sourceEndAtLeast(sourceEnd)) return wraps;
@@ -465,6 +466,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         block.sampleAtTick(block.clock,restart.tick+step) != first+period ||
         block.sampleAtTick(block.clock,restart.tick+resets*step) != next) return wraps;
 
+    std::int32_t savedFadeDemand = 0;
     if (scheduled || fadedEndRepeat) {
         const auto inherited = pages.player().launchAt(static_cast<double>(position.anchorTick),
                                                        static_cast<double>(position.anchorSourceTick));
@@ -492,10 +494,17 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto spills = end-lastFade < fadeFrames;
             const auto fitsInheritedFade = oneShotGap
                 ? first-inherited.endFrame > fadeFrames : inherited.endFrame == first;
-            const auto fitsSavedFade = repeatedFadedGaps
-                ? first+period-saved.endFrame > fadeFrames : saved.endFrame == first+period;
+            const auto fitsSavedFade = repeatedFadedGaps ? first+period-saved.endFrame > fadeFrames :
+                fadesBeforeSavedEnd ? saved.endFrame >= first+period+fadeFrames : saved.endFrame == first+period;
             if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || !fitsSavedFade ||
                 period < fadeFrames || (spills && (!allowCarriedFade || oneShotGap))) return wraps;
+            if (fadesBeforeSavedEnd) {
+                // A reset before End reads the outgoing continuation. Each
+                // subsequent body and Fade reuse this same saved placement.
+                const auto fadeEnd = first+period+fadeFrames;
+                if (fadeEnd > end) return wraps;
+                savedFadeDemand = static_cast<std::int32_t>(fadeEnd-position.frame);
+            }
             if (spills) wraps.carryFadeAt = lastReset;
         } else if (!oneShotGap && (inherited.endFrame < inheritedEnd ||
                                   saved.endFrame < first+savedMinimumFrames)) {
@@ -526,7 +535,9 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     std::copy_n(ordinaryWraps.data(),ordinaryCount,wraps.positions.data());
     wraps.count = ordinaryCount;
     wraps.positions.data()[wraps.count++] = {demandStartFrame,demandStartTick,restart.sourceTick};
-    if (oneShotGap && resets == 1) {
+    if (savedFadeDemand > 0) {
+        wraps.demandFrames = savedFadeDemand;
+    } else if (oneShotGap && resets == 1) {
         // Each read stops at its physical crop or the callback's exclusive
         // End, whichever comes first.
         wraps.demandFrames = frames;
