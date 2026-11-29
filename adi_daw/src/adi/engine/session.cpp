@@ -725,7 +725,12 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
     } else {
         if (row.remoteHostId && !err.empty()) sessionProblems_.push_back(deviceRef(row) + ": " + err);
         inst->setOffline(spec_.offline || spec_.exporting);
-        restoreState(store, row, *inst);
+        try {
+            restoreState(store, row, *inst);
+        } catch (const std::bad_alloc &) {
+            if (!spec_.offline && !spec_.exporting) throw;
+            throw std::runtime_error(e.name + ": there is not enough memory to restore its plug-in state");
+        }
         ++stats_.loaded;
         syncRoute(e, *inst);
     }
@@ -2827,8 +2832,15 @@ bool Session::sceneClockPending() const noexcept {
 bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int64_t lane) {
     if (audio::onAudioThread)
         return false;
-    if (!loaded_ || gestureHoldsExternalTempo(gestureRuntime_)) {
-        error_ = "take audition needs an open session with no active gesture";
+    if (!loaded_ || !spec_.performanceState || spec_.exporting ||
+        !appliedSource_.sameConnection(adi::appliedSource(store)) || gestureHoldsExternalTempo(gestureRuntime_)) {
+        error_ = "take audition needs the current live project with no active edit gesture";
+        return false;
+    }
+    const auto trackRow = std::ranges::find(model_.tracks, track, &rows::Track::id);
+    if (trackRow == model_.tracks.end() ||
+        (trackRow->kind != "audio" && trackRow->kind != "midi" && trackRow->kind != "instrument")) {
+        error_ = "that track has no take lanes";
         return false;
     }
     if (lane != 0 && (frozenSources_.contains(track) || frozenGroupChildren_.contains(track) ||
@@ -2838,22 +2850,46 @@ bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int6
         error_ = "that take lane cannot be auditioned";
         return false;
     }
-    const auto previous = auditionedTakeLanes_.find(track);
-    const auto prior = previous != auditionedTakeLanes_.end() ? previous->second : 0;
+    const auto prior = auditionedTakeLane(track).value_or(0);
+    error_.clear();
     if (prior == lane)
         return true;
+    auto previousAuditions = auditionedTakeLanes_;
+    auto previousProject = clipProject_;
+    auto previousClips = clips_;
+    auto previousMidi = midi_;
+    auto previousStripAutomation = stripAutomation_;
+    auto previousDeviceAutomation = deviceAutomation_;
+    auto previousBindings = devices_.rebuildSpec();
     if (lane != 0)
         auditionedTakeLanes_[track] = lane;
     else
         auditionedTakeLanes_.erase(track);
-    if (refresh(store))
-        return true;
-    if (prior != 0)
-        auditionedTakeLanes_[track] = prior;
-    else
-        auditionedTakeLanes_.erase(track);
-    playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+    auto previousPlayback = std::move(playbackModel_);
+    try {
+        if (refresh(store)) return true;
+    } catch (const std::exception& failure) {
+        error_ = failure.what();
+    } catch (...) {
+        error_ = "take audition preparation failed";
+    }
+    // A refused rebuild leaves the former graph published. Keep its source
+    // image on the owner too so a subsequent rebuild uses the same selection.
+    auditionedTakeLanes_ = std::move(previousAuditions);
+    playbackModel_ = std::move(previousPlayback);
+    clipProject_ = std::move(previousProject);
+    clips_ = std::move(previousClips);
+    midi_ = std::move(previousMidi);
+    stripAutomation_ = std::move(previousStripAutomation);
+    deviceAutomation_ = std::move(previousDeviceAutomation);
+    devices_.attachHost(graph_, std::move(previousBindings));
     return false;
+}
+
+std::optional<std::int64_t> Session::auditionedTakeLane(std::int64_t track) const noexcept {
+    const auto audition = auditionedTakeLanes_.find(track);
+    if (audition == auditionedTakeLanes_.end()) return std::nullopt;
+    return audition->second;
 }
 
 bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
@@ -4149,30 +4185,20 @@ CountInPosition Session::RenderBlock::countInPosition() const noexcept {
             static_cast<int>((step % perBar) / divisions) + 1,
             static_cast<int>(step % divisions) + 1};
 }
-bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
-    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
-        (timing && io.frames > timing->spec.maxFrames)) {
-        // A stopped device uses an empty callback to consume the meter's
-        // pending reset. It renders no graph and advances no transport.
-        if (io.frames == 0) session_.mainLoudness_.process(io);
-        if (io.frames > 0) {
-            SilenceProcessor silence;
-            silence.process(io);
-        }
-        return false;
-    }
-    auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
-    auto* launchDriver = session_.launchAudioDriver_.get();
-    if (launchAudio && launchDriver)
-        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
-    const auto remaining = session_.transport_.countInRemaining();
-    auto prefix = io.frames;
-    auto punch = RecordingPunch::Within;
-    RecordingPunchWindow punchWindow;
+namespace {
+struct RecordingDriverSlice {
+    std::int32_t frames;
+    RecordingPunch punch = RecordingPunch::Within;
+    RecordingPunchWindow punchWindow{};
+};
+template<class Timing>
+RecordingDriverSlice recordingDriverSlice(std::int32_t frames, const Timing* timing,
+                                          const Transport& transport, bool captureRecording) noexcept {
+    RecordingDriverSlice slice{frames};
+    const auto remaining = transport.countInRemaining();
+    auto& [prefix, punch, punchWindow] = slice;
     if (remaining > 0 && remaining < prefix && timing)
         prefix = static_cast<std::int32_t>(remaining);
-    const auto &transport = session_.transport_;
     if (timing && captureRecording) {
         const bool looping = transport.looping();
         if (timing->settings.punchIn) {
@@ -4195,6 +4221,30 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         if (looping)
             punchWindow = {}; // only linear takes use these bounds for placement
     }
+    return slice;
+}
+} // namespace
+
+bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
+    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
+        (timing && io.frames > timing->spec.maxFrames)) {
+        // A stopped device uses an empty callback to consume the meter's
+        // pending reset. It renders no graph and advances no transport.
+        if (io.frames == 0) session_.mainLoudness_.process(io);
+        if (io.frames > 0) {
+            SilenceProcessor silence;
+            silence.process(io);
+        }
+        return false;
+    }
+    auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
+    auto* launchDriver = session_.launchAudioDriver_.get();
+    if (launchAudio && launchDriver)
+        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
+    const auto& transport = session_.transport_;
+    const auto remaining = transport.countInRemaining();
+    const auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);
     if ((remaining > 0 || prefix < io.frames) && timing &&
         (static_cast<std::size_t>(io.numIn) > timing->inputSlice.size() ||
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||
@@ -4330,9 +4380,44 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     session_.publishDriverClock();
     return true;
 }
+
+void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t frames,
+                                          bool captureRecording) noexcept {
+    if (!graph_.valid() || frames <= 0 || streamStart < 0 ||
+        streamStart > std::numeric_limits<std::int64_t>::max() - frames)
+        return;
+    auto& transport = session_.transport_;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
+    const bool hadCountIn = transport.countInRemaining() > 0;
+    // Count-in and punch boundaries can cut a gap exactly like an ordinary
+    // buffer. Advancing them here neither renders plug-ins nor fills scratch.
+    while (frames > 0) {
+        const auto [count, punch, window] = recordingDriverSlice(frames, timing, transport, captureRecording);
+        if (captureRecording) {
+            AudioIo missing;
+            missing.frames = count;
+            missing.streamTimeSamples = streamStart;
+            session_.recording_->captureDropout(missing, transport, punch, window,
+                                                timing ? &timing->tempo : nullptr, graph_.generation());
+        }
+        transport.advance(count);
+        streamStart += count;
+        frames -= count;
+    }
+    if (hadCountIn && transport.countInRemaining() == 0)
+        session_.countInTail_ = false;
+    session_.playbackRunning_.store(transport.playing(), std::memory_order_release);
+    session_.publishDriverClock();
+}
+
 void Session::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);
+}
+
+void Session::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
+    auto block = beginRender();
+    block.processDropout(streamStart, frames);
 }
 
 bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcept {

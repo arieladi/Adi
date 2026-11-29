@@ -1,0 +1,174 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI built-in devices sheet, proposal 3</title>
+<style>html,body{margin:0;background:#0c0c0e}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the built-in devices' panels, proposal 3 (28 November 2026). SC-455. The director: proposal 2 "still
+// doesn't look as good" as the pictures he liked. This sheet draws to that level: depth, glow, a large
+// main knob with its value inside, the signal behind every curve, and only the controls reached for on
+// a card's face. It also draws his request of the same day: Auto Filter with a low cut and a high cut
+// in one instance. ADI's own drawing; every control is one the device has, bar that one addition.
+const W=1920,H=1080,O='#ffa93a',B='#4fc3ea',G='#62d36b',INK='#16171a';
+const X=`<defs>
+<filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="glow2" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="csh" x="-5%" y="-5%" width="110%" height="116%"><feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000" flood-opacity=".65"/></filter>
+<filter id="ksh" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000" flood-opacity=".7"/></filter>
+<linearGradient id="card" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b2c31"/><stop offset="1" stop-color="#1c1d21"/></linearGradient>
+<linearGradient id="hd" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3b41"/><stop offset="1" stop-color="#2c2d32"/></linearGradient>
+<linearGradient id="scr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#17181c"/><stop offset="1" stop-color="#0d0e11"/></linearGradient>
+<radialGradient id="dl" cx="36%" cy="26%" r="85%"><stop offset="0" stop-color="#55565e"/><stop offset=".55" stop-color="#2d2e33"/><stop offset="1" stop-color="#191a1d"/></radialGradient>
+<linearGradient id="fO" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${O}" stop-opacity=".42"/><stop offset="1" stop-color="${O}" stop-opacity=".02"/></linearGradient>
+<linearGradient id="fB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${B}" stop-opacity=".45"/><stop offset="1" stop-color="${B}" stop-opacity=".03"/></linearGradient>
+<linearGradient id="fY" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6d24a" stop-opacity=".55"/><stop offset="1" stop-color="#f6d24a" stop-opacity=".04"/></linearGradient>
+<linearGradient id="fS" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b8bcc6" stop-opacity=".34"/><stop offset="1" stop-color="#b8bcc6" stop-opacity=".03"/></linearGradient>
+</defs>`;
+let s=R(0,0,W,H,'#0f1012');
+s+=T(20,30,'ADI  ·  the built-in devices, third proposal',{z:17,w:700});
+s+=T(20,48,'Drawn to the level of the pictures you liked, on the controls ADI\'s devices have. The top row is the Device View; the two below are devices opened in full.',{z:11.5,f:C.dim});
+s+=R(1716,12,190,22,C.acc,{r:5});s+=T(1811,27,'DEVICES SHEET  ·  proposal 3',{z:11.5,w:700,a:'middle',f:C.ink});
+const para=(x,y,lines,o={})=>lines.map((t,k)=>T(x,y+k*(o.lh||16),t,{z:o.z||12,f:o.f||'#c4c6cc',w:o.w||400})).join('');
+// ---- parts ----
+const card=(x,y,w,h,name,o={})=>`<g filter="url(#csh)">`+R(x,y,w,h,'url(#card)',{r:11,s:'#3d3e44'})+`</g>`+
+  `<path d="M${x+1} ${y+36}V${y+12}Q${x+1} ${y+1} ${x+12} ${y+1}H${x+w-12}Q${x+w-1} ${y+1} ${x+w-1} ${y+12}V${y+36}Z" fill="url(#hd)"/>`+L(x+1,y+36,x+w-1,y+36,'#17181b')+
+  CI(x+20,y+18.5,6.5,'none',{s:O,sw:2})+L(x+20,y+10.5,x+20,y+17.5,O,2,{cap:'round'})+
+  T(x+38,y+24,name,{z:15,w:600,f:'#eceef2'})+
+  (o.open===false?'':R(x+w-34,y+9,22,19,'#2a2b30',{r:5,s:'#4a4b52'})+P(`M${x+w-28} ${y+23}L${x+w-18} ${y+14}M${x+w-24} ${y+14}h6v6`,{s:'#d8dae0',sw:1.5}));
+const ring=(cx,cy,r,a0,a1,col,sw,glow)=>`<path d="${arc(cx,cy,r,a0,a1)}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-linecap="round"${glow?` filter="url(#${glow})"`:''}/>`;
+// a knob: value inside when it is large enough, else below; its name above
+function kb(cx,cy,r,v,col,label,val,o={}){const a0=-138,a1=138,av=o.bi?a0+(a1-a0)*v:a0+(a1-a0)*v,rw=Math.max(3.2,r*0.13);let g='';
+  g+=ring(cx,cy,r,a0,a1,'#0b0c0e',rw+1.5);g+=ring(cx,cy,r,a0,a1,'#34353b',rw-0.5);
+  if(o.bi)g+=ring(cx,cy,r,Math.min(0,av),Math.max(0,av)+0.01,col,rw,r>40?'glow':'glow2');else g+=ring(cx,cy,r,a0,av+0.01,col,rw,r>40?'glow':'glow2');
+  if(o.mod)g+=`<path d="${arc(cx,cy,r+rw+4,a0+(a1-a0)*o.mod[0],a0+(a1-a0)*o.mod[1])}" fill="none" stroke="${B}" stroke-width="2" stroke-dasharray="3 3" stroke-linecap="round"/>`;
+  g+=`<g filter="url(#ksh)">`+CI(cx,cy,r-rw-3,'url(#dl)',{s:'#0c0d0f',sw:1.2})+`</g>`+CI(cx,cy,r-rw-3.6,'none',{s:'#ffffff',sw:1,op:0.07});
+  const[px,py]=pol(cx,cy,r-rw-5,av),[qx,qy]=pol(cx,cy,r-rw-5-Math.max(5,r*0.2),av);g+=L(qx,qy,px,py,col,Math.max(1.8,r*0.045),{cap:'round'});
+  const inside=r>=26;
+  if(inside)g+=T(cx,cy+(o.vz||Math.max(11,r*0.3))*0.36,val,{z:o.vz||Math.max(11,r*0.3),w:700,a:'middle',f:'#f6f7f9'});
+  else g+=T(cx,cy+r+16,val,{z:11,f:'#e3e5ea',a:'middle',w:600});
+  g+=T(cx,cy-r-(r>40?14:9),label,{z:r>40?12:10,f:'#9a9da6',a:'middle',w:600,ls:0.7});
+  if(o.min)g+=T(cx-r*0.78,cy+r+10,o.min,{z:9.5,f:'#70737c',a:'middle'})+T(cx+r*0.78,cy+r+10,o.max,{z:9.5,f:'#70737c',a:'middle'});
+  return g}
+const pills=(x,y,w,h,labels,sel,o={})=>{let g=R(x,y,w,h,'#141518',{r:h/2,s:'#3c3d43'});const n=labels.length,cw=w/n;
+  labels.forEach((t,k)=>{if(k===sel)g+=`<g filter="url(#glow2)">`+R(x+k*cw+2,y+2,cw-4,h-4,o.c||O,{r:(h-4)/2})+`</g>`;
+   g+=T(x+k*cw+cw/2,y+h/2+(o.z||11)*0.36,t,{z:o.z||11,a:'middle',f:k===sel?INK:'#d0d2d8',w:k===sel?700:500})});return g};
+const tog=(x,y,w,h,t,on,o={})=>(on?`<g filter="url(#glow2)">`+R(x,y,w,h,o.c||O,{r:h/2})+`</g>`:R(x,y,w,h,'#26272c',{r:h/2,s:'#45464d'}))+T(x+w/2,y+h/2+(o.z||11)*0.36,t,{z:o.z||11,a:'middle',f:on?INK:'#d0d2d8',w:on?700:500});
+const vbox=(x,y,w,h,name,val)=>R(x,y,w,h,'#141518',{r:5,s:'#3c3d43'})+T(x+8,y+h/2+3.8,name,{z:10.5,f:'#9a9da6'})+T(x+w-8,y+h/2+3.8,val,{z:10.5,f:'#eceef2',a:'end',w:600});
+function meter(x,y,h,a,b,o={}){let g='';[[x,a],[x+8,b]].forEach(m=>{g+=R(m[0],y,5,h,'#0a0b0d',{r:2})+`<rect x="${m[0]}" y="${(y+h-h*m[1]).toFixed(1)}" width="5" height="${(h*m[1]).toFixed(1)}" rx="2" fill="url(#mv)"/>`+R(m[0]-1,y+h-h*Math.min(0.97,m[1]+0.09),7,1.6,'#f4f4f4')});
+  if(!o.nolabel)g+=T(x+2.5,y+h+12,'L',{z:8.5,f:'#70737c',a:'middle'})+T(x+10.5,y+h+12,'R',{z:8.5,f:'#70737c',a:'middle'});return g}
+function screen(x,y,w,h,fn){const id='q'+(UID++);return `<clipPath id="${id}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/></clipPath>`+R(x,y,w,h,'url(#scr)',{r:7})+`<g clip-path="url(#${id})">`+fn()+'</g>'+R(x,y,w,h,'none',{r:7,s:'#34353b'})}
+const fx=u=>Math.log10(1+u*999)/3;                          // 20 Hz .. 20 kHz across the width, near enough
+const grid=(x,y,w,h,o={})=>{let g='';[['20',0.0],['100',0.233],['1k',0.566],['10k',0.9]].concat(w<400?[]:[['20k',1.0]]).forEach(a=>{g+=L(x+w*a[1],y,x+w*a[1],y+h,'#ffffff',1,{op:0.06});
+  g+=T(x+w*a[1]+(a[1]>0.95?-4:4),y+h-5,a[0],{z:9,f:'#6b6e77',a:a[1]>0.95?'end':'start'})});
+  (o.db||['+12','0','-12','-24']).forEach((t,k,arr)=>{const yy=y+h*(k+1)/(arr.length+1);g+=L(x,yy,x+w,yy,'#ffffff',1,{op:0.05})+T(x+w-5,yy-3,t,{z:8.5,f:'#5d6068',a:'end'})});return g};
+function spectrum(x,y,w,h,seed,fill,peak,tilt){const r=rng(seed);let d=`M${x} ${y+h}`;const n=Math.floor(w/2.5);
+  for(let k=0;k<=n;k++){const u=k/n;const env=0.25+0.5*Math.exp(-Math.pow((u-(peak||0.28))*2.5,2))-(tilt==null?0.22:tilt)*u;const v=Math.max(0.02,env*(0.74+0.26*r()));d+=`L${(x+u*w).toFixed(1)} ${(y+h-v*h).toFixed(1)}`}
+  return `<path d="${d}L${x+w} ${y+h}Z" fill="${fill}"/>`}
+const curve=(d,col,fill,x,y,w,h)=>(fill?`<path d="${d}L${x+w} ${y+h}L${x} ${y+h}Z" fill="${fill}"/>`:'')+`<path d="${d}" fill="none" stroke="${col}" stroke-width="2.4" stroke-linejoin="round" filter="url(#glow2)"/>`;
+const dot=(x,y,col)=>`<g filter="url(#glow2)">`+CI(x,y,6,col)+`</g>`+CI(x,y,6,'none',{s:'#0d0e11',sw:1.6})+CI(x,y,2,'#0d0e11');
+const cap=(x,y,t,o={})=>T(x,y,t,{z:10,f:'#8b8e97',w:600,ls:0.9,a:o.a||'start'});
+
+// ================= the Device View: three devices =================
+const Y0=70,H0=392;
+// ---- Auto Filter, with a low cut and a high cut at once ----
+{const x=20,y=Y0,w=664;s+=card(x,y,w,H0,'Auto Filter');
+ s+=meter(x+18,y+62,140,0.62,0.57);
+ s+=kb(x+124,y+140,58,0.8,O,'HIGH CUT','8.00 kHz',{min:'20 Hz',max:'20 kHz',mod:[0.62,0.9]});
+ s+=kb(x+246,y+134,33,0.24,O,'LOW CUT','120 Hz');
+ s+=kb(x+330,y+126,20,0.35,O,'RES','35 %')+kb(x+392,y+126,20,0.0,O,'DRIVE','0 %');
+ s+=L(x+432,y+84,x+432,y+168,'#3a3b41');
+ s+=kb(x+474,y+126,20,0.3,B,'LFO','30 %')+kb(x+536,y+126,20,0.45,B,'RATE','0.80 Hz')+kb(x+598,y+126,20,0.5,B,'ENV','0 %',{bi:1});
+ s+=pills(x+200,y+190,448,26,['LP','HP','BP','Notch','Low + High','More'],4);
+ const gx=x+16,gy=y+228,gw=w-32,gh=148;
+ s+=screen(gx,gy,gw,gh,()=>{let g=grid(gx,gy,gw,gh)+spectrum(gx,gy+gh*0.18,gw,gh*0.82,31,'url(#fS)',0.3);
+  const lo=0.233,hi=0.87,top=gy+gh*0.36;let d='';for(let k=0;k<=200;k++){const u=k/200;let v=1;if(u<lo)v=Math.exp(-Math.pow((lo-u)/0.07,2));else if(u>hi)v=Math.exp(-Math.pow((u-hi)/0.045,2));
+   v+=0.22*Math.exp(-Math.pow((u-lo)/0.03,2))+0.22*Math.exp(-Math.pow((u-hi)/0.025,2));d+=(k?'L':'M')+(gx+gw*u).toFixed(1)+' '+(gy+gh-(v*(gy+gh-top))).toFixed(1)}
+  g+=curve(d,O,'url(#fO)',gx,gy,gw,gh)+dot(gx+gw*lo,top-(gy+gh-top)*0.22,O)+dot(gx+gw*hi,top-(gy+gh-top)*0.22,O);return g});
+ s+=note(gx+gw-22,gy+20,1);}
+// ---- Delay ----
+{const x=699,y=Y0,w=560;s+=card(x,y,w,H0,'Delay');
+ s+=meter(x+18,y+62,140,0.55,0.6);
+ s+=kb(x+124,y+140,58,0.2,O,'TIME','3 / 16',{min:'1',max:'16'});
+ s+=kb(x+246,y+134,33,0.52,O,'FEEDBACK','50 %')+kb(x+332,y+134,33,0.5,O,'DRY / WET','50 %');
+ s+=pills(x+392,y+66,152,26,['Sync','Free'],0)+tog(x+392,y+100,72,26,'Link',true)+tog(x+472,y+100,72,26,'Freeze',false)+tog(x+392,y+134,152,26,'Ping Pong',false);
+ s+=pills(x+200,y+190,344,26,['Repitch','Fade','Jump'],0);
+ const gx=x+16,gy=y+228,gw=320,gh=148;
+ s+=screen(gx,gy,gw,gh,()=>{let g=grid(gx,gy,gw,gh,{db:['0','-12','-24']})+spectrum(gx,gy+gh*0.25,gw,gh*0.75,17,'url(#fS)',0.4);
+  const f=0.56;let d='';for(let k=0;k<=160;k++){const u=k/160;const v=Math.exp(-Math.pow((u-f)/0.22,2));d+=(k?'L':'M')+(gx+gw*u).toFixed(1)+' '+(gy+gh*0.9-v*gh*0.62).toFixed(1)}
+  g+=curve(d,B,'url(#fB)',gx,gy,gw,gh)+dot(gx+gw*f,gy+gh*0.28,B);return g});
+ s+=cap(x+352,y+246,'FEEDBACK FILTER')+tog(x+490,y+232,54,22,'On',true,{c:B,z:10});
+ s+=kb(x+394,y+322,22,0.5,B,'FREQ','1.00 kHz')+kb(x+494,y+322,22,1.0,B,'WIDTH','9.0');}
+// ---- Reverb ----
+{const x=1274,y=Y0,w=626;s+=card(x,y,w,H0,'Reverb');
+ const gx=x+16,gy=y+52,gw=w-32,gh=150;
+ s+=screen(gx,gy,gw,gh,()=>{let g='';[['0',0.0],['100 ms',0.3],['1 s',0.62],['10 s',1.0]].forEach(a=>{g+=L(gx+gw*a[1],gy,gx+gw*a[1],gy+gh,'#ffffff',1,{op:0.06})+T(gx+gw*a[1]+(a[1]>0.95?-4:4),gy+gh-5,a[0],{z:9,f:'#6b6e77',a:a[1]>0.95?'end':'start'})});
+  const r=rng(5);for(let k=0;k<13;k++){const u=0.012+k*0.0125,e=(0.95-k*0.055)*(0.75+0.25*r());g+=`<rect x="${(gx+gw*u).toFixed(1)}" y="${(gy+gh-14-e*(gh-30)).toFixed(1)}" width="3" height="${(e*(gh-30)).toFixed(1)}" rx="1.5" fill="${B}" filter="url(#glow2)"/>`}
+  let d='';for(let k=0;k<=160;k++){const u=0.1+0.9*k/160;const v=0.62*Math.exp(-(u-0.1)*3.6);d+=(k?'L':'M')+(gx+gw*u).toFixed(1)+' '+(gy+gh-14-v*(gh-30)).toFixed(1)}
+  g+=`<path d="${d}L${gx+gw} ${gy+gh-14}L${gx+gw*0.1} ${gy+gh-14}Z" fill="url(#fO)"/><path d="${d}" fill="none" stroke="${O}" stroke-width="2.4" filter="url(#glow2)"/>`;
+  g+=R(gx+gw-208,gy+10,9,9,B,{r:2})+T(gx+gw-194,gy+18.5,'Early reflections',{z:10,f:'#b9bcc4'})+R(gx+gw-86,gy+10,9,9,O,{r:2})+T(gx+gw-72,gy+18.5,'Tail',{z:10,f:'#b9bcc4'});return g});
+ s+=meter(x+18,y+232,112,0.5,0.54);
+ s+=kb(x+92,y+296,24,0.1,B,'PREDELAY','12 ms')+kb(x+178,y+296,28,0.45,O,'SIZE','72 %');
+ s+=kb(x+300,y+292,50,0.42,O,'DECAY','2.80 s',{min:'0.1',max:'20 s'});
+ s+=kb(x+422,y+296,28,0.83,O,'STEREO','100°')+kb(x+520,y+296,33,0.4,O,'DRY / WET','40 %');
+ s+=tog(x+56,y+352,74,24,'Freeze',false)+tog(x+138,y+352,56,24,'Flat',true)+tog(x+202,y+352,52,24,'Cut',false)+tog(x+394,y+352,74,24,'Chorus',true)+tog(x+476,y+352,60,24,'Spin',true);}
+
+// ================= two devices opened in full =================
+const Y1=494,H1=566;
+// ---- Multiband Dynamics ----
+{const x=20,y=Y1,w=720;s+=card(x,y,w,H1,'Multiband Dynamics',{open:false});
+ const gx=x+16,gy=y+52,gw=w-32,gh=226,c1=gx+gw*0.233,c2=gx+gw*0.7;
+ s+=screen(gx,gy,gw,gh,()=>{let g=R(gx,gy,c1-gx,gh,O,{op:0.06})+R(c1,gy,c2-c1,gh,G,{op:0.16})+R(c2,gy,gx+gw-c2,gh,B,{op:0.06});
+  g+=grid(gx,gy,gw,gh,{db:['+12','0','-12','-24','-36']})+spectrum(gx,gy+gh*0.24,gw,gh*0.76,23,'url(#fB)',0.3,0.2);
+  g+=R(c1,gy,c2-c1,34,G,{op:0.22});return g});
+ [[c1,O],[c2,G]].forEach(a=>{s+=`<line x1="${a[0]}" y1="${gy}" x2="${a[0]}" y2="${gy+gh}" stroke="#f2f3f5" stroke-width="2" filter="url(#glow2)"/>`+`<g filter="url(#ksh)">`+R(a[0]-8,gy+gh/2-15,16,30,'#eceef2',{r:5})+`</g>`+L(a[0]-2.5,gy+gh/2-7,a[0]-2.5,gy+gh/2+7,'#6b6e77',1.5)+L(a[0]+2.5,gy+gh/2-7,a[0]+2.5,gy+gh/2+7,'#6b6e77',1.5)});
+ s+=T((gx+c1)/2,gy+16,'Low',{z:12.5,w:600,a:'middle',f:'#d7d9de'})+T((gx+c1)/2,gy+29,'20 Hz – 120 Hz',{z:9.5,a:'middle',f:'#8b8e97'});
+ s+=T((c1+c2)/2,gy+16,'Mid',{z:12.5,w:700,a:'middle',f:'#f4f5f7'})+T((c1+c2)/2,gy+29,'120 Hz – 2.50 kHz',{z:9.5,a:'middle',f:'#d2ead5'});
+ s+=T((c2+gx+gw)/2,gy+16,'High',{z:12.5,w:600,a:'middle',f:'#d7d9de'})+T((c2+gx+gw)/2,gy+29,'2.50 kHz – 20 kHz',{z:9.5,a:'middle',f:'#8b8e97'});
+ s+=R(c1-30,gy+gh-22,60,17,'#26272c',{r:4,s:'#4a4b52'})+T(c1,gy+gh-10,'120 Hz',{z:10,a:'middle',w:600})+R(c2-30,gy+gh-22,60,17,'#26272c',{r:4,s:'#4a4b52'})+T(c2,gy+gh-10,'2.50 kHz',{z:10,a:'middle',w:600});
+ const iy=y+292,ih=196;s+=R(x+16,iy,w-32,ih,'#1d2a21',{r:9,s:'#3f7a4c'});
+ s+=`<g filter="url(#glow2)">`+R(x+16,iy,96,24,G,{r:9})+`</g>`+T(x+64,iy+16.5,'Mid band',{z:11.5,w:700,a:'middle',f:INK});
+ s+=tog(x+124,iy+2,56,20,'On',true,{c:G,z:10})+tog(x+186,iy+2,56,20,'Solo',false,{z:10});
+ const cy=iy+112;
+ s+=cap(x+126,iy+50,'ABOVE THE THRESHOLD',{a:'middle'})+cap(x+318,iy+50,'BELOW THE THRESHOLD',{a:'middle'})+cap(x+482,iy+50,'TIME',{a:'middle'})+cap(x+606,iy+50,'GAIN',{a:'middle'});
+ s+=kb(x+84,cy,31,0.7,G,'THRESHOLD','-18.5 dB',{vz:11.5})+kb(x+168,cy,31,0.45,G,'RATIO','4 : 1');
+ s+=L(x+222,iy+62,x+222,iy+ih-22,'#34503b');
+ s+=kb(x+276,cy,31,0.3,G,'THRESHOLD','-48.0 dB',{vz:11.5})+kb(x+360,cy,31,0.5,G,'RATIO','1 : 1');
+ s+=L(x+414,iy+62,x+414,iy+ih-22,'#34503b');
+ s+=kb(x+452,cy,22,0.25,G,'ATTACK','12.0 ms')+kb(x+512,cy,22,0.5,G,'RELEASE','180 ms');
+ s+=L(x+552,iy+62,x+552,iy+ih-22,'#34503b');
+ s+=kb(x+584,cy,20,0.5,G,'INPUT','0.0 dB',{bi:1})+kb(x+634,cy,20,0.6,G,'OUTPUT','3.2 dB',{bi:1});
+ s+=R(x+664,iy+40,8,132,'#0a0b0d',{r:2})+R(x+664,iy+40,8,46,'#f2a93b',{r:2})+R(x+686,iy+40,8,132,'#0a0b0d',{r:2})+`<rect x="${x+686}" y="${iy+90}" width="8" height="82" rx="2" fill="url(#mv)"/>`+T(x+668,iy+186,'GR',{z:8.5,f:'#8b8e97',a:'middle'})+T(x+690,iy+186,'Out',{z:8.5,f:'#8b8e97',a:'middle'});
+ s+=pills(x+16,y+506,130,28,['RMS','Peak'],0)+tog(x+156,y+506,92,28,'Soft Knee',true);
+ s+=vbox(x+260,y+506,112,28,'Time','100 %')+vbox(x+380,y+506,122,28,'Amount','100 %')+vbox(x+510,y+506,96,28,'Output','0.0 dB')+tog(x+614,y+506,90,28,'Sidechain',false);
+ s+=note(x+w-30,y+66,2);}
+// ---- Saturator ----
+{const x=755,y=Y1,w=640;s+=card(x,y,w,H1,'Saturator',{open:false});
+ s+=meter(x+18,y+60,250,0.7,0.66);
+ s+=kb(x+166,y+196,92,0.66,O,'DRIVE','12.0 dB',{vz:28,min:'-36',max:'+36 dB'});
+ const gx=x+300,gy=y+52,gw=w-316,gh=290;
+ s+=screen(gx,gy,gw,gh,()=>{let g='';for(let k=1;k<6;k++)g+=L(gx+gw*k/6,gy,gx+gw*k/6,gy+gh,'#ffffff',1,{op:0.05})+L(gx,gy+gh*k/6,gx+gw,gy+gh*k/6,'#ffffff',1,{op:0.05});
+  g+=L(gx,gy+gh,gx+gw,gy,'#ffffff',1,{op:0.16});
+  g+=spectrum(gx+2,gy+gh*0.42,gw*0.8,gh*0.58,9,'url(#fY)',0.36,0.1);
+  let d='';for(let k=0;k<=120;k++){const u=k/120;const v=Math.tanh(u*2.5)/Math.tanh(2.5);d+=(k?'L':'M')+(gx+gw*u).toFixed(1)+' '+(gy+gh-v*gh*0.86).toFixed(1)}
+  g+=curve(d,O,'url(#fO)',gx,gy,gw,gh);
+  g+=T(gx+8,gy+16,'0 dB',{z:9.5,f:'#8b8e97'})+T(gx+8,gy+gh-8,'-inf',{z:9.5,f:'#8b8e97'})+T(gx+gw/2,gy+gh-8,'Input',{z:9.5,f:'#8b8e97',a:'middle'})+T(gx+gw-8,gy+gh-8,'0 dB',{z:9.5,f:'#8b8e97',a:'end'});return g});
+ s+=pills(x+16,y+356,w-32,28,['Analog Clip','Soft Sine','Bass Shaper','Medium Curve'],0)+pills(x+16,y+390,w-32,28,['Hard Curve','Sinoid Fold','Digital Clip','Waveshaper'],-1);
+ s+=L(x+16,y+432,x+w-16,y+432,'#34353b');
+ s+=kb(x+64,y+492,33,1.0,O,'OUTPUT','0.0 dB')+kb(x+156,y+492,33,1.0,O,'DRY / WET','100 %');
+ s+=tog(x+212,y+462,84,24,'Soft Clip',false)+tog(x+212,y+492,40,24,'HQ',false)+tog(x+258,y+492,38,24,'DC',false);
+ s+=L(x+312,y+446,x+312,y+538,'#34353b');
+ s+=cap(x+328,y+462,'COLOR')+tog(x+382,y+448,48,22,'On',true,{z:10});
+ s+=kb(x+356,y+506,18,0.5,O,'BASE','0.0 dB',{bi:1})+kb(x+432,y+506,18,0.5,O,'FREQ','1.00 kHz')+kb(x+508,y+506,18,0.3,O,'WIDTH','0.30')+kb(x+584,y+506,18,0.5,O,'DEPTH','0.0 dB',{bi:1});}
+// ---- notes ----
+{const x=1410,y=Y1,w=490;s+=R(x,y,w,H1,'#18191c',{r:11,s:'#34353b'});
+ s+=T(x+20,y+32,'What is different from proposal 2',{z:14,w:700});
+ s+=para(x+20,y+56,['Depth and glow; larger knobs with the value inside; the card','shows the controls reached for and opens to the whole device;','the Device View is drawn tall, about a third of the window.','Orange is the device\'s own controls, blue is what moves them','(LFO, envelope, the delay\'s filter), a band has its band\'s colour.']);
+ s+=note(x+30,y+166,1)+T(x+52,y+171,'Auto Filter with two cutoffs',{z:13,w:700});
+ s+=para(x+52,y+192,['Your request: one Auto Filter where you set a low cut and a','high cut together, instead of two devices in a row. Drawn','as one more filter type, "Low + High": two dots on the','curve, two knobs. An addition; Live\'s types all stay.']);
+ s+=note(x+30,y+282,2)+T(x+52,y+287,'A device opened in full',{z:13,w:700});
+ s+=para(x+52,y+308,['The arrow on a card opens the whole device, as the two','below the Device View. Multiband: the edges of the bands','are dragged on the picture; the chosen band has its own','editor, with Live\'s upper and lower threshold for each band.']);
+ s+=L(x+20,y+392,x+w-20,y+392,'#34353b');
+ s+=T(x+20,y+420,'Still yours to say',{z:13,w:700});
+ s+=para(x+20,y+442,['This sheet assumes: tall cards, the rest of the controls behind','the arrow, orange main knobs. Say if any of the three should','be otherwise.']);
+ s+=para(x+20,y+506,['A drawing shows the aim. The window is then built to it and','shown to you beside this sheet.'],{f:'#8b8e97',z:11.5});}
+document.getElementById('o').innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${DEFS()}${X}${s}</svg>`;
+</script></body></html>

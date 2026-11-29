@@ -486,9 +486,15 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationValueAddress> automationValueAt(juce::Point<float>,bool snapToGrid,
                                                            bool allowAdd) const;
     void automationContextMenu(const juce::MouseEvent &);
-    bool draggingTakeSelection_ = false;
+    struct TakeGesture {
+        std::int64_t track, lane, anchor;
+        std::uint64_t generation;
+        std::optional<std::int64_t> wholeAudioClip;
+        bool swipe = false;
+        bool dragged = false;
+    };
+    std::optional<TakeGesture> takeGesture_;
     bool draggingTimeRange_ = false;
-    std::int64_t takeAnchor_ = 0;
     void simplifyAutomationEnvelope(const AutomationValueAddress &, std::int64_t begin,
                                     std::int64_t end, std::uint64_t generation);
     void insertAutomationShape(const AutomationValueAddress &, automation::Shape, std::int64_t begin,
@@ -798,7 +804,7 @@ class ArrangementView final : public juce::Component {
         std::int64_t track, lane, start, end;
     };
     std::optional<TakeSelection> takeSelection;
-    bool copyTakeSelectionToMain();
+    bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
 
     // The colour chooser's pick: the colour at `index` of Live's palette on every selected track, one
     // undo step ("Recolour Track").

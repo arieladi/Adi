@@ -410,7 +410,7 @@ void catalogueSettings(std::vector<Setting>& r) {
     r.push_back(make("cache.folder", Type::Path, ff, "Cache Folder",
                      "Where the decoding cache lives. Empty: the application cache folder (ADR-0149).", ""));
     r.push_back(make("files.projectsFolder", Type::Path, ff, "Default projects folder",
-                     "Where new projects are saved (REAPER).", ""));
+                     "Where new projects are saved. Empty: the ADI/Projects folder in your Documents.", ""));
     r.push_back(make("files.renderFolder", Type::Path, ff, "Default render folder",
                      "Where exports are written.", ""));
     r.push_back(make("files.recordFolder", Type::Path, ff, "Default record folder",
@@ -482,6 +482,13 @@ void catalogueSettings(std::vector<Setting>& r) {
         };
         r.push_back(std::move(marks));
     }
+    r.push_back(ranged(kBrowserSidebarWidthKey, Type::Int, "", "Browser sidebar width",
+                       "The width of the Browser's left list, set by dragging the line beside it.",
+                       kBrowserSidebarWidthDefault, kBrowserSidebarWidthMin, kBrowserSidebarWidthMax));
+    r.push_back(make(kBrowserColumnsKey, Type::Text, "", "Browser columns",
+                     "The columns the Browser's list shows beside Name, chosen from its header's menu.", ""));
+    r.push_back(make(kBrowserShowExtensionsKey, Type::Bool, "", "Browser file extensions",
+                     "Show file names in the Browser with their extension.", true));
     r.push_back(make(kBrowserPreviewEnabledKey, Type::Bool, "", "Browser Preview",
                      "Play an audio file when it is selected in the Browser.", kBrowserPreviewStartsEnabled));
     r.push_back(ranged(kStandalonePreviewLevelKey, Type::Real, "", "Preview level without a song",

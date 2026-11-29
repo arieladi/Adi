@@ -153,4 +153,6 @@
 29080 Open Backup...: 
 29081 Consolidate: Cmd+J
 29082 Audio Engine On/Off: Cmd+Alt+Shift+E
-29083 Show or Hide Clip Volume Curve: Alt+Shift+V
+29083 Browser Back: Cmd+[
+29084 Browser Forward: Cmd+]
+29085 Show or Hide Clip Volume Curve: Alt+Shift+V

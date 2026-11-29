@@ -139,9 +139,12 @@ struct MidiConsolidation {
     TimePoint at,const edit_plan::Options&);
 [[nodiscard]] PreparedEdit prepareDuplicateRange(Store&,const RangeSelection&,const edit_plan::Options&);
 [[nodiscard]] PreparedEdit prepareMoveRange(Store&,const RangeSelection&,TimePoint destination,const edit_plan::Options&);
-/// Splice the selected portion of a take onto its track's main lane.
+/// Splice a take-lane range onto its track's main lane. Drag and swipe both
+/// pass their two endpoints in the same clock, in either direction.
 [[nodiscard]] PreparedEdit prepareTakeToMain(Store&, std::int64_t track, std::int64_t lane,
                                              TimePoint begin, TimePoint end, double referenceRate);
+/// Choose a single complete audio pass, using its exact stored time bounds.
+[[nodiscard]] PreparedEdit prepareChooseTake(Store&, std::int64_t takeClip, double referenceRate);
 /// Whole-Set clipboard, including global maps and automation. Owner-thread
 /// value; its media/tuning/lane identities are rechecked during preparation.
 struct TimeCopy {

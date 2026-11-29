@@ -77,6 +77,15 @@
 #if defined(_MSC_VER) && defined(_DEBUG)
 #include <crtdbg.h>
 #endif
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 namespace {
 thread_local bool audit = false;
 std::atomic<unsigned> allocations{0};
@@ -150,6 +159,20 @@ juce::Colour renderedPixel(juce::Component &component, juce::Point<int> at) {
         component.paintEntireComponent(g, true);
     }
     return image.getPixelAt(at.x, at.y);
+}
+void maskBrowserHeadingText(const BrowserPanel &browser, juce::Graphics &g) {
+    if (!browser.isVisible())
+        return;
+    const auto iconGutter = browser.list.getLocalBounds().withWidth(22);
+    const auto position = browser.getPosition() + browser.list.getPosition();
+    const auto &rows = browser.rows();
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const auto &item = rows[index];
+        if (item.heading.isNotEmpty() && !item.folds()) {
+            const auto bounds = browser.list.getRowPosition(static_cast<int>(index), true);
+            g.fillRect(bounds.getIntersection(iconGutter) + position);
+        }
+    }
 }
 juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
     // Narrow transport fields can now cross the gap between the original text masks.
@@ -242,6 +265,8 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             g.fillRect(root.browser.contentArea().withHeight(19) + at);
             // The names in the content list are words as well; each row's icon, left of them, stays.
             g.fillRect(root.browser.contentArea().withTrimmedTop(19).withTrimmedLeft(22) + at);
+            // Plain headings and empty-search notices have no icon and their words start in the gutter.
+            maskBrowserHeadingText(root.browser, g);
         }
         g.fillRect(area.getX(), area.getBottom() - ArrangementView::kTimeRulerHeight, area.getWidth(),
                    ArrangementView::kTimeRulerHeight);
@@ -323,10 +348,11 @@ void reference(AdiRootComponent &root, const char *name, bool write) {
     check(expected.isValid(), "reference exists");
     if (!expected.isValid())
         return;
-    if (!compactBarMask.isEmpty()) {
+    {
         juce::Graphics mask(expected);
         mask.setColour(juce::Colours::black);
         mask.fillRect(compactBarMask);
+        maskBrowserHeadingText(root.browser, mask);
     }
     bool equal =
         expected.getWidth() == image.getWidth() && expected.getHeight() == image.getHeight();
@@ -686,6 +712,19 @@ juce::MouseEvent pressAt(juce::Component &c, juce::Point<float> at, juce::Modifi
     const auto now = juce::Time::getCurrentTime();
     return {juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f, &c, &c, now, at,
             now, 1, false};
+}
+// SC-147: opens every closed heading of Audio Effects or Plug-Ins, as a user's clicks would.
+bool openBrowserGroups(BrowserPanel &browser) {
+    for (int guard = 0; guard < 1000; ++guard) {
+        const auto closed = std::ranges::find_if(browser.rows(), [](const BrowserPanel::Row &row) {
+            return !row.group.empty() && !row.folderOpen;
+        });
+        if (closed == browser.rows().end())
+            return true;
+        if (!browser.load(static_cast<int>(closed - browser.rows().begin())))
+            return false;
+    }
+    return false;
 }
 // The mouse at `at` in a drag that began at `from`.
 juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point<float> at, juce::ModifierKeys mods = {}) {
@@ -2494,23 +2533,23 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     const auto loopRange = [&] { return loopOf(view.current()->transport); };
     const auto insert = [&] { return root.arrangement.geometry.selection.insert; };
     const auto q = textproj::kPPQ;
-    const auto near = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
+    const auto tempoMatches = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
 
     // One drag can move through several steps without writing intermediate undo transactions.
     press(bar.tempo, 0);
     drag(bar.tempo, 0, 4.f);
     drag(bar.tempo, 0, 8.f);
-    check(near(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
+    check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "dragging tempo has not written an undo step");
     release(bar.tempo, 0, 8.f);
-    check(near(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
+    check(tempoMatches(bpm(), 122) && bar.editing() == nullptr && submitter.nextUndo() &&
               submitter.nextUndo()->label == "Change Tempo",
           "an eight-point coarse drag adds 2 BPM and leaves no text editor");
     root.command(AppCommands::Undo);
-    check(near(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
+    check(tempoMatches(bpm(), 120) && !submitter.canUndo(), "one undo restores the whole tempo drag");
     wheel(bar.tempo, 2, true);
     wheel(bar.tempo, 2, true);
-    check(near(bpm(), 120.02), "wheel events in the same frame both step the fine tempo");
-    check(bar.tempo.keyPressed(down) && near(bpm(), 120.01), "the arrow steps the selected fine tempo");
+    check(tempoMatches(bpm(), 120.02), "wheel events in the same frame both step the fine tempo");
+    check(bar.tempo.keyPressed(down) && tempoMatches(bpm(), 120.01), "the arrow steps the selected fine tempo");
     root.frame();
 
     press(bar.signature, 2);
@@ -4187,6 +4226,110 @@ void bypassedDeviceAppearance(AppCommands &commands, const std::filesystem::path
           "SC-90: reactivating restores the appearance of the whole device");
     view.setLookAndFeel(nullptr);
 }
+void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "folded-device.adi", true, {}, error);
+    check(document != nullptr, "SC-485: a project for the folded Device View");
+    if (!document) return;
+
+    auto publication = std::make_shared<ParameterPublication>();
+    DevicePanelData data;
+    data.id = 50;
+    data.track = 2;
+    data.instance = 1;
+    data.available = true;
+    data.name = "Multiband Dynamics";
+    publication->push_back(data);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "folded-device");
+    UiPeerRoot surface;
+    surface.setSize(1200, 720);
+    surface.addAndMakeVisible(root);
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    root.setBounds(surface.getLocalBounds());
+    root.frame();
+    root.devices.publication = [&] { return publication; };
+    root.arrangement.geometry.selection.track = data.track;
+    root.frame();
+    auto *peer = surface.getPeer();
+    check(peer && root.devices.panels.size() == 1, "SC-485: a software peer presents one device");
+    if (!peer || root.devices.panels.size() != 1) return;
+
+    int activations = 0;
+    root.devices.submit = [&](const std::string &op, Payload) {
+        if (op == "device.setEnabled") ++activations;
+        return true;
+    };
+    auto &panel = *root.devices.panels.front();
+    const auto folded = [&] { return root.devices.folded(data.id); };
+    struct DoubleClickTimeout {
+        int previous = juce::MouseEvent::getDoubleClickTimeout();
+        ~DoubleClickTimeout() { juce::MouseEvent::setDoubleClickTimeout(previous); }
+    } timeout;
+    juce::MouseEvent::setDoubleClickTimeout(40);
+    auto time = juce::Time::currentTimeMillis();
+    const auto mouse = [&](juce::Point<int> spot, juce::ModifierKeys mods, int millis) {
+        juce::ModifierKeys::currentModifiers = mods;
+        peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse,
+                               surface.getLocalPoint(&panel, spot).toFloat(), mods, 1.f, 0.f, time += millis);
+    };
+    const auto click = [&](juce::Point<int> spot, int gap = 1000) {
+        mouse(spot, {}, gap);
+        mouse(spot, juce::ModifierKeys::leftButtonModifier, 1);
+        mouse(spot, {}, 1);
+    };
+    const auto doubleClick = [&](juce::Point<int> spot) {
+        click(spot);
+        click(spot, 1);
+    };
+    const auto flushClicks = [] {
+        // A software peer does not dispatch JUCE's posted timer messages. While
+        // one is outstanding, the timer worker can stop advancing its countdowns.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        do {
+            juce::Timer::callPendingTimersSynchronously();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (std::chrono::steady_clock::now() < deadline);
+        juce::Timer::callPendingTimersSynchronously();
+    };
+
+    doubleClick(panel.title.getBounds().getCentre());
+    check(folded() && document->views().load("folded-device").foldedDevices.contains(data.id),
+          "SC-485: double-clicking the device title folds and remembers it");
+    check(panel.enabled.isVisible() && panel.getLocalBounds().contains(panel.enabled.getBounds()) &&
+              panel.getLocalBounds().contains(panel.foldSwitch()) &&
+              !panel.foldSwitch().intersects(panel.enabled.getBounds()),
+          "SC-485: the full activator and fold switch fit independently on the folded strip");
+    doubleClick({panel.getWidth() / 2, panel.getHeight() - 8});
+    check(!folded(), "SC-485: a double-click low on the folded title opens the device");
+
+    root.devices.fold(data.id);
+    doubleClick(panel.foldSwitch().getCentre());
+    check(!folded(), "SC-485: double-clicking the fold switch opens the device only once");
+
+    root.devices.fold(data.id);
+    doubleClick(panel.enabled.getBounds().getCentre());
+    flushClicks();
+    check(!folded() && activations == 0 && panel.enabled.getToggleState(),
+          "SC-485: double-clicking the folded activator unfolds without changing audio");
+
+    root.devices.fold(data.id);
+    click(panel.enabled.getBounds().getCentre());
+    flushClicks();
+    check(folded() && activations == 1 && !panel.enabled.getToggleState(),
+          "SC-485: a single click still switches the folded device off");
+
+    const auto beforeReplacement = activations;
+    click(panel.enabled.getBounds().getCentre());
+    ++data.instance;
+    publication = std::make_shared<ParameterPublication>(ParameterPublication{data});
+    root.frame();
+    flushClicks();
+    check(folded() && activations == beforeReplacement && root.devices.panels.size() == 1 &&
+              root.devices.panels.front()->enabled.getToggleState(),
+          "SC-485: a delayed click does not activate a replacement using the same device ID");
+}
 // Live's file drop (manual 6.1): an audio file on an audio track's lane makes a clip there, named
 // after the file, on the nearest grid line; on a MIDI track it is refused; below the tracks it
 // makes a new audio track. Each drop is one undo step (#308).
@@ -4251,6 +4394,83 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
     check(scrollPosition >= 0 && scrollPosition <= std::max(0, remainingScroll) &&
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
+}
+void browserSidebarResize(const std::filesystem::path &dir) {
+    const auto settingsFile = dir / "browser-sidebar-width.json";
+    settings::AppSettings settings(appdata::App::Daw, settingsFile);
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-sidebar-width.adi", true, {}, error);
+    check(document != nullptr, "SC-145: a project for the Browser's pane divider");
+    if (!document)
+        return;
+    auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                  document->views(), document->sessionState(), "browser-sidebar-width");
+    auto &browser = root->browser;
+    browser.setSize(308, 443); // The Browser column in a 1200×720 Compact window with Info shown.
+    browser.restoreLabel(settings);
+    const auto saved = [&] { return settings.get(settings::kBrowserSidebarWidthKey).get<int>(); };
+    const auto grip = browser.sidebarDividerArea();
+    check(browser.sidebarArea() == juce::Rectangle<int>(4, 27, 113, 412) &&
+              grip == juce::Rectangle<int>(114, 27, 5, 412) && browser.contentArea().getX() == 119 &&
+              !browser.list.getBounds().intersects(grip) && !browser.search.getBounds().intersects(grip) &&
+              saved() == 113,
+          "SC-145: the left list starts at Live's 113 px and the line beside it belongs to the Browser");
+    const auto down = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    const auto start = grip.getCentre().toFloat();
+    browser.mouseMove(pressAt(browser, start));
+    const bool cursor = browser.getMouseCursor() == juce::MouseCursor::LeftRightResizeCursor;
+    browser.mouseMove(pressAt(browser, browser.contentArea().getCentre().toFloat()));
+    check(cursor && browser.getMouseCursor() == juce::MouseCursor::NormalCursor,
+          "SC-145: the pointer shows the drag over the line only");
+    const int selected = browser.selected();
+    browser.mouseDown(pressAt(browser, start, down));
+    browser.mouseDrag(dragAt(browser, start, start.translated(40.f, 0.f), down));
+    check(browser.sidebarArea().getWidth() == 153 && browser.contentArea().getX() == 159 &&
+              browser.list.getX() == 159 && browser.contentArea().getRight() == 304 &&
+              browser.sidebarRowBounds(0).getWidth() == 153 && browser.selected() == selected && saved() == 113,
+          "SC-145: a drag widens the left list and narrows the content pane, saving waits for release");
+    browser.mouseUp(dragAt(browser, start, start.translated(40.f, 0.f), down));
+    check(saved() == 153, "SC-145: the width is kept with the program on release");
+    browser.mouseDown(pressAt(browser, start.translated(40.f, 0.f), down));
+    browser.mouseDrag(dragAt(browser, start.translated(40.f, 0.f), start.translated(1000.f, 0.f), down));
+    browser.mouseUp(dragAt(browser, start.translated(40.f, 0.f), start.translated(1000.f, 0.f), down));
+    check(browser.contentArea().getWidth() == BrowserPanel::kContentMinWidth &&
+              browser.sidebarArea().getWidth() == 308 - 8 - 2 - BrowserPanel::kContentMinWidth,
+          "SC-145: the content pane keeps its least width");
+    const auto wide = browser.sidebarDividerArea().getCentre().toFloat();
+    browser.mouseDown(pressAt(browser, wide, down));
+    browser.mouseUp(dragAt(browser, wide, wide.translated(-1000.f, 0.f), down));
+    check(browser.sidebarArea().getWidth() == settings::kBrowserSidebarWidthMin &&
+              saved() == settings::kBrowserSidebarWidthMin,
+          "SC-145: the left list stops at its least width");
+    const auto narrow = browser.sidebarDividerArea().getCentre().toFloat();
+    browser.mouseDown(pressAt(browser, narrow, down));
+    browser.mouseUp(dragAt(browser, narrow, narrow.translated(90.f, 0.f), down));
+    check(saved() == settings::kBrowserSidebarWidthMin + 90, "SC-145: a drag back keeps the new width");
+    browser.setSize(160, 443);
+    check(browser.contentArea().getWidth() == BrowserPanel::kContentMinWidth && saved() == settings::kBrowserSidebarWidthMin + 90,
+          "SC-145: a narrower Browser narrows the shown left list, not the kept width");
+    root.reset();
+    auto again = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                   document->views(), document->sessionState(), "browser-sidebar-width");
+    again->browser.setSize(308, 443);
+    again->browser.restoreLabel(settings);
+    check(again->browser.sidebarArea().getWidth() == settings::kBrowserSidebarWidthMin + 90 &&
+              again->browser.contentArea().getX() == again->browser.sidebarArea().getRight() + 2,
+          "SC-145: a new window opens the left list at the kept width");
+    auto &panel = again->browser;
+    const auto samples = std::ranges::find(panel.sidebar(), true, &BrowserPanel::Entry::samples);
+    const int samplesRow = static_cast<int>(samples - panel.sidebar().begin());
+    const auto row = panel.sidebarRowBounds(samplesRow);
+    const int before = panel.selected();
+    panel.mouseDown(pressAt(panel, juce::Point<int>(row.getRight() - 1, row.getCentreY()).toFloat(), down));
+    panel.mouseUp(pressAt(panel, juce::Point<int>(row.getRight() - 1, row.getCentreY()).toFloat(), down));
+    const bool gripKeepsLabel = panel.selected() == before && samplesRow != before;
+    panel.mouseDown(pressAt(panel, row.withWidth(40).getCentre().toFloat(), down));
+    check(samples != panel.sidebar().end() && gripKeepsLabel && panel.selected() == samplesRow &&
+              panel.sidebarArea().getWidth() == settings::kBrowserSidebarWidthMin + 90,
+          "SC-145: a press on the line does not choose the label under it; a click away from it does");
 }
 void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;
@@ -4484,6 +4704,53 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             plugIns = static_cast<int>(i);
     }
     browser.choose(audioEffects);
+    {
+        // SC-147: the seven folders start closed, as Live's; a click on the triangle, a double-click,
+        // Enter and the arrows open and close one.
+        const auto &rows = browser.rows();
+        const bool allClosed = rows.size() == 7 && std::ranges::all_of(rows, [](const BrowserPanel::Row &row) {
+            return !row.group.empty() && !row.folderOpen && row.depth == 0 && row.selectable();
+        });
+        check(allClosed, "SC-147: Audio Effects starts as Live's seven closed folders");
+        auto *model = browser.list.getListBoxModel();
+        model->listBoxItemClicked(0, pressAt(browser.list, {10.f, 9.f}));
+        const auto opened = rows.size() > 1 && rows[0].folderOpen && rows[1].device != nullptr && rows[1].depth == 1;
+        const auto openRows = rows.size();
+        model->listBoxItemClicked(0, pressAt(browser.list, {10.f, 9.f}));
+        check(opened && openRows > 7 && rows.size() == 7 && !rows[0].folderOpen,
+              "SC-147: a click on a folder's triangle opens and closes it");
+        model->listBoxItemClicked(1, pressAt(browser.list, {60.f, 28.f}));
+        check(rows.size() == 7 && !rows[1].folderOpen, "SC-147: a click on a folder's name does not open it");
+        browser.list.selectRow(1);
+        check(browser.list.getSelectedRow() == 1, "SC-147: a folder is a row the keyboard can select");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && rows.size() > 1 &&
+                  rows[1].folderOpen && browser.list.getSelectedRow() == 1,
+              "SC-147: Right opens the selected folder");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) &&
+                  browser.list.getSelectedRow() == 2 && rows.size() > 2 && rows[2].device != nullptr,
+              "SC-147: Right on an open folder steps to its first device");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                  browser.list.getSelectedRow() == 1 && rows.size() > 1 && rows[1].folderOpen,
+              "SC-147: Left on a device steps to its folder");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 7 &&
+                  !rows[1].folderOpen,
+              "SC-147: Left closes the open folder");
+        model->returnKeyPressed(1);
+        const bool enterOpens = rows.size() > 1 && rows[1].folderOpen;
+        model->listBoxItemDoubleClicked(1, pressAt(browser.list, {60.f, 28.f}));
+        check(enterOpens && rows.size() > 1 && !rows[1].folderOpen,
+              "SC-147: Enter and a double-click open and close a folder too");
+        check(model->getNameForRow(1).endsWith(", collapsed"), "SC-147: a folder says whether it is open");
+        browser.search.setText("reverb", false);
+        browser.search.onTextChange();
+        check(std::ranges::none_of(rows, [](const BrowserPanel::Row &row) { return !row.group.empty(); }) &&
+                  std::ranges::any_of(rows, [](const BrowserPanel::Row &row) { return row.device != nullptr; }),
+              "SC-147: a search shows what it finds under fixed headings");
+        browser.search.setText({}, false);
+        browser.search.onTextChange();
+        check(rows.size() == 7, "SC-147: clearing the search shows the folders as they were");
+    }
+    check(openBrowserGroups(browser), "SC-147: open every Audio Effects folder");
     std::vector<juce::String> folders;
     bool dimmedRight = true;
     int rowOf = -1;
@@ -4603,6 +4870,28 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         scan.candidates = 0;
         scan.listing = found;
         browser.setPluginScan(scan);
+        {
+            // SC-147: the formats start closed; a format opens to its makers, closed in turn.
+            const auto &rows = browser.rows();
+            check(rows.size() == 3 && rows[0].group == "format:clap" && rows[1].group == "format:vst3" &&
+                      rows[0].heading == "CLAP" && !rows[0].folderOpen && rows[2].group.empty() &&
+                      rows[2].heading.startsWith("Scan failed"),
+                  "SC-147: Plug-Ins starts as one closed folder per format, the scan failure below them");
+            check(browser.load(0) && rows.size() == 4 && rows[1].group == "vendor:clap\nNorthwind Audio" &&
+                      rows[1].depth == 1 && !rows[1].folderOpen,
+                  "SC-147: an open format shows its makers, closed");
+            check(browser.load(1) && rows.size() == 6 && rows[2].plugin && rows[3].plugin && rows[3].depth == 2,
+                  "SC-147: an open maker shows its plug-ins");
+            browser.list.selectRow(3);
+            check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && browser.list.getSelectedRow() == 1 &&
+                      browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 4 &&
+                      browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && browser.list.getSelectedRow() == 0 &&
+                      browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 3,
+                  "SC-147: Left steps from a plug-in to its maker, closes it, steps to the format and closes that");
+            check(browser.load(0) && rows.size() == 4 && !rows[1].folderOpen,
+                  "SC-147: a reopened format keeps its makers as they were");
+        }
+        check(openBrowserGroups(browser), "SC-147: open every Plug-Ins folder");
         std::vector<std::pair<juce::String, int>> layout;
         for (const auto &r : browser.rows())
             layout.emplace_back(r.plugin != nullptr ? juce::String(r.plugin->name) : r.heading, r.depth);
@@ -4794,6 +5083,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                    {"vst3", "d", "Hum", "", "1", "/d.vst3"},
                                    {"vst3", "e", "Fizz", "other", "1", "/e.vst3"}};
         browser.setPluginScan(spelled);
+        openBrowserGroups(browser);
         layout.clear();
         for (const auto &r : browser.rows())
             layout.emplace_back(r.plugin != nullptr ? juce::String(r.plugin->name) : r.heading, r.depth);
@@ -4891,6 +5181,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                 {"vst3", "fixture.shell", "First Shell", "Fixture", "1", {}, PluginEntry::Kind::Effect, 12},
                                 {"vst3", "fixture.shell", "Second Shell", "Fixture", "1", {}, PluginEntry::Kind::Effect, 34}};
         browser.setPluginScan(scan);
+        openBrowserGroups(browser);
         const auto linked = [&](std::string_view name, std::string_view parent) {
             const int row = presetRow(name);
             if (row <= 0)
@@ -5972,7 +6263,7 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
 // not run in this build.
 void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
-    auto document = ProjectDocument::open(dir / "color-cab-tile.adi", true, {}, error);
+    auto document = ProjectDocument::open(dir / "color-cab-tile.adi", true, device::withBuiltinDevices(), error);
     check(document != nullptr, "a project for Color Cab's tile");
     if (!document)
         return;
@@ -5994,11 +6285,34 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
         document->setParameterDemand(owner, ids);
     };
+#if ADI_WITH_PD
+    std::optional<ProjectDocument::SampleEditJob> pending;
+    root.devices.colorCabBuilding = [&](std::int64_t device) { return pending && pending->device == device; };
+    root.devices.resizeColorCab = [&](const DevicePanelData &target, std::size_t taps) {
+        pending = document->colorCabSizeJob(target.id, taps);
+        return true;
+    };
+    const auto finishBuild = [&] {
+        if (!pending)
+            return false;
+        auto job = std::move(*pending);
+        pending.reset();
+        const bool ok = document->applySampleEdit(ProjectDocument::captureSampleEdit(job), job);
+        if (!ok)
+            root.say(document->error());
+        return ok;
+    };
+#endif
     root.devices.assignSample = [&](std::int64_t device, std::int32_t slot, const std::string &path) {
+#if ADI_WITH_PD
+        pending = document->sampleEditJob(device, slot, media::pathFromUtf8(path), 7);
+        return true;
+#else
         const bool ok = document->assignSample(device, slot, media::pathFromUtf8(path), 7);
         if (!ok)
             root.say(document->error());
         return ok;
+#endif
     };
     root.devices.clearSample = [&](std::int64_t device, std::int32_t slot) {
         const bool ok = document->clearSample(device, slot);
@@ -6032,9 +6346,51 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     check(panels[0]->sample->drop(path), "a file dropped on the tile");
     refresh();
+    auto *size = panels[0]->colorCabSizeControl();
+    const auto *buildStatus = panels[0]->colorCabBuildStatus();
+    check(size && buildStatus, "SC-484: Color Cab has a Size chooser and a build status");
+    if (!size || !buildStatus) return;
+    check(size->getSelectedId() == 256 && size->getNumItems() == 5 &&
+              size->getItemText(0).contains(juce::String::fromUTF8("1× work")) &&
+              size->getItemText(4).contains(juce::String::fromUTF8("16× work")) &&
+              !panels[0]->title.getTooltip().containsIgnoreCase("latency"),
+          "SC-484: Color Cab shows the size and its relative convolution work");
+    check(buildStatus->isVisible() && buildStatus->getText().contains("Building new colour") &&
+              !size->isEnabled() && panels[0]->sample->state() == SampleTile::State::Empty,
+          "SC-484: a pending sample build is shown before any slot or journal change");
+    check(root.command(AppCommands::ToggleDeviceView) && !root.devices.isVisible() &&
+              root.command(AppCommands::ToggleDeviceView),
+          "SC-484: Device View can close and reopen during a build");
+    refresh();
+    size = panels[0]->colorCabSizeControl();
+    buildStatus = panels[0]->colorCabBuildStatus();
+    check(size && buildStatus && buildStatus->isVisible() && !size->isEnabled(),
+          "SC-484: reopening Device View still shows the pending build");
+    if (!size || !buildStatus) return;
+    check(finishBuild(), "SC-484: the built sample commits on the document owner");
+    refresh();
     check(panels[0]->sample->state() == SampleTile::State::Loaded && panels[0]->sample->clear.isVisible() &&
               document->ops().nextUndo() && document->ops().nextUndo()->label == "Assign device sample",
           "assigns Impulse in one step; the tile shows the sample and offers Clear");
+    check(!buildStatus->isVisible() && size->isEnabled() && root.command(AppCommands::Undo),
+          "SC-484: completion clears the sign and Undo is available for the new sample");
+    refresh();
+    check(panels[0]->sample->state() == SampleTile::State::Empty && root.command(AppCommands::Redo),
+          "SC-484: sample Undo restores the previous slot");
+    refresh();
+    const auto oldHead = OpJournal(document->store()).headSeq();
+    size->setSelectedId(512, juce::sendNotificationSync);
+    refresh();
+    check(buildStatus->isVisible() && !size->isEnabled() && size->getSelectedId() == 256 &&
+              panels[0]->sample->state() == SampleTile::State::Loaded && OpJournal(document->store()).headSeq() == oldHead,
+          "SC-484: the loaded colour and its Size stay current while a new Size is prepared");
+    check(finishBuild(), "SC-484: the prepared Size commits");
+    refresh();
+    check(!buildStatus->isVisible() && size->isEnabled() && size->getSelectedId() == 512 &&
+              root.command(AppCommands::Undo),
+          "SC-484: completion selects the new Size and Undo is available");
+    refresh();
+    check(size->getSelectedId() == 256, "SC-484: Undo sets Size from the restored slot");
     std::filesystem::rename(wav, dir / "cab-impulse-moved.wav");
     document->view().refresh(document->store());
     root.frame();
@@ -6057,7 +6413,11 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     panels[0]->sample->itemDropped(fromBrowser);
 #if ADI_WITH_PD
     // The file was moved away above: the drop reaches the engine, which says why it cannot read it.
-    check(!root.error().empty(), "a sample dropped from the browser reaches the assignment, its refusal said");
+    refresh();
+    check(buildStatus->isVisible() && !finishBuild() && !root.error().empty(),
+          "a sample dropped from the browser reaches the assignment, its refusal said");
+    refresh();
+    check(!buildStatus->isVisible(), "SC-484: a refused build clears the sign");
 #else
     check(!root.error().empty(), "a sample dropped from the browser reaches the assignment, and Pd off is said");
 #endif
@@ -8617,7 +8977,7 @@ void browserFavorites(const std::filesystem::path &dir) {
                            {"vst3", "sc133.plugin", "Unmarked", "Test Vendor", "1", "other.vst3",
                             PluginEntry::Kind::Effect}};
     browser.setPluginScan(scan);
-    check(choose(browser, "Plug-Ins") && select(browser, [](const auto &row) {
+    check(choose(browser, "Plug-Ins") && openBrowserGroups(browser) && select(browser, [](const auto &row) {
               return row.plugin && row.plugin->format == "clap";
           }) && browser.list.keyPressed(juce::KeyPress('7')),
           "SC-133: a plug-in can be marked independently of a matching UID in another format");
@@ -8857,6 +9217,7 @@ void browserContextMenus(AppCommands &commands, const std::filesystem::path &dir
               invoke("Show in File Manager") && revealed == presetPath && loads == 0,
           "SC-129: the preset popup uses its actual path and does not load the preset");
     choose("Plug-Ins");
+    openBrowserGroups(browser);
     check(rowMenu([](const auto &row) { return row.plugin != nullptr; }) &&
               invoke("Show in File Manager") && revealed == plug,
           "SC-129: a plug-in popup reveals the discovered bundle");
@@ -8943,6 +9304,132 @@ void browserClearSearch(AppCommands &commands, const std::filesystem::path &dir)
           "Escape keeps its Hot-Swap exit action and restores the ordinary query");
     browser.setHotSwap(sampleSlot);
     check(browser.search.getText() == "kick" && clear->isVisible(), "Hot-Swap keeps its own query between visits");
+}
+void browserEmptySearch(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string why;
+    auto doc = ProjectDocument::open(dir / "browser-empty-search.adi", true, {}, why);
+    check(doc != nullptr, "SC-146: a project for the Browser's empty search");
+    if (!doc)
+        return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "empty-search");
+    root.setSize(1440, 900);
+    auto &browser = root.browser;
+    const auto files = [&] {
+        LibraryListing listing;
+        listing.files = {{"808 Kick.wav", dir / "808 Kick.wav", {}}, {"Snare.wav", dir / "Snare.wav", {}}};
+        return listing;
+    };
+    browser.setListing(files());
+    const auto label = [&](const char *name) {
+        const auto found = std::ranges::find(browser.sidebar(), juce::String(name), &BrowserPanel::Entry::name);
+        if (found == browser.sidebar().end())
+            return false;
+        browser.choose(static_cast<int>(found - browser.sidebar().begin()));
+        return true;
+    };
+    const auto type = [&](const juce::String &text) {
+        browser.search.setText(text, false);
+        browser.search.onTextChange();
+    };
+    const auto says = [&](const juce::String &text) {
+        const auto &rows = browser.rows();
+        return rows.size() == 1 && rows.front().heading == text && !rows.front().file && browser.shown().empty();
+    };
+    check(label("Samples"), "SC-146: the Samples label exists");
+    type("kick 808");
+    check(browser.rows().size() == 1 && browser.rows().front().file != nullptr,
+          "SC-146: a search that finds a file shows it and no notice");
+    type("zzz");
+    check(says(juce::String(BrowserPanel::kNoMatchesIn) + "Samples"),
+          "SC-146: a search that finds nothing says so in the list, naming the label");
+    check(browser.searchKeys().keyPressed(juce::KeyPress(juce::KeyPress::downKey), &browser.search) &&
+              browser.list.getNumSelectedRows() == 0 && browser.load(0) == false,
+          "SC-146: the notice is not a row the keyboard can select or load");
+    check(label("All") && says(juce::String(BrowserPanel::kNoMatchesIn) + "All"),
+          "SC-146: the notice follows the label the search runs in");
+    type({});
+    check(label("Favorites") && browser.rows().empty(),
+          "SC-146: an empty label with no search keeps its list empty, as before");
+    type("zzz");
+    check(says(juce::String(BrowserPanel::kNoMatchesIn) + "Favorites"), "SC-146: Favorites says it too");
+    check(label("Samples"), "SC-146: back to Samples");
+    browser.setListing(files(), false);
+    check(says(BrowserPanel::kNoMatchesWhileIndexing),
+          "SC-146: while the first scan runs, a library label says the index is not done rather than no matches");
+    browser.setListing(files());
+    type({});
+    check(browser.rows().size() == 2 && browser.rows().front().file != nullptr,
+          "SC-146: clearing the search removes the notice");
+    const BrowserPanel::HotSwapFilter sampleSlot{{}, "OneShot", true};
+    browser.setHotSwap(sampleSlot);
+    type("zzz");
+    check(browser.rows().size() == 1 && browser.rows().front().heading == "No matching samples",
+          "SC-146: Hot-Swap keeps its own notice");
+    browser.setHotSwap(std::nullopt);
+}
+void browserHistory(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string why;
+    auto doc = ProjectDocument::open(dir / "browser-history.adi", true, {}, why);
+    check(doc != nullptr, "SC-139: a project for the Browser's history");
+    if (!doc)
+        return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "browser-history");
+    root.setSize(1440, 900);
+    auto &browser = root.browser;
+    LibraryListing listing;
+    listing.places = {{"Gone Soon", dir / "Gone Soon", "gone-soon"}};
+    listing.files = {{"Kick.wav", dir / "Gone Soon" / "Kick.wav", "gone-soon"}};
+    browser.setListing(listing);
+    const auto index = [&](const char *name) {
+        const auto found = std::ranges::find(browser.sidebar(), juce::String(name), &BrowserPanel::Entry::name);
+        return found == browser.sidebar().end() ? -1 : static_cast<int>(found - browser.sidebar().begin());
+    };
+    const auto at = [&](const char *name, const juce::String &text) {
+        return browser.selected() == index(name) && browser.search.getText() == text;
+    };
+    const auto type = [&](const juce::String &text) {
+        browser.search.setText(text, false);
+        browser.search.onTextChange();
+    };
+    auto *keys = commands.manager.getKeyMappings();
+    const auto cmd = juce::ModifierKeys::commandModifier;
+    check(AppCommands::commandFor("browser.back") == AppCommands::BrowserBack &&
+              AppCommands::commandFor("browser.forward") == AppCommands::BrowserForward &&
+              keys->findCommandForKeyPress(juce::KeyPress('[', cmd, 0)) == AppCommands::BrowserBack &&
+              keys->findCommandForKeyPress(juce::KeyPress(']', cmd, 0)) == AppCommands::BrowserForward,
+          "SC-139: Back and Forward are commands with stable ids, on Ctrl+[ and Ctrl+]");
+    check(at("Instruments", {}) && !browser.canGoBack() && !browser.canGoForward() && !root.command(AppCommands::BrowserBack),
+          "SC-139: a new Browser has no history");
+    browser.choose(index("Samples"));
+    type("kick");
+    check(browser.searchKeys().keyPressed(juce::KeyPress(juce::KeyPress::downKey), &browser.search),
+          "SC-139: a search taken into the list");
+    browser.choose(index("Gone Soon"));
+    browser.choose(index("All"));
+    check(at("All", "kick") && browser.canGoBack() && !browser.canGoForward(), "SC-139: four visits");
+    check(root.command(AppCommands::BrowserBack) && at("Gone Soon", "kick"), "SC-139: Back returns to the Place");
+    check(root.command(AppCommands::BrowserBack) && at("Samples", "kick") && browser.shown().size() == 1,
+          "SC-139: Back returns to the label with its search and its results");
+    check(browser.goBack() && at("Samples", {}) && browser.goBack() && at("Instruments", {}) && !browser.canGoBack(),
+          "SC-139: Back walks to the first visit and stops there");
+    check(root.command(AppCommands::BrowserForward) && at("Samples", {}) && browser.goForward() && at("Samples", "kick"),
+          "SC-139: Forward walks the same visits again");
+    browser.setListing({});
+    check(browser.goForward() && at("All", "kick"), "SC-139: Forward to a Place that has gone opens All");
+    check(browser.goBack() && at("Samples", "kick"),
+          "SC-139: the gone label's visit is now All, and Back goes on past it");
+    type("snare");
+    check(browser.canGoBack() && browser.goBack() && browser.search.getText() == "kick" && browser.goForward() &&
+              browser.search.getText() == "snare",
+          "SC-139: a search typed and not yet entered is kept as a visit when going back");
+    browser.choose(index("Instruments"));
+    check(!browser.canGoForward(), "SC-139: a new visit after going back drops the visits ahead");
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
+    check(!browser.canGoBack() && !browser.goBack(), "SC-139: Hot-Swap keeps no history");
+    browser.setHotSwap(std::nullopt);
+    check(browser.canGoBack(), "SC-139: the history returns after Hot-Swap");
 }
 void browserCurrentProject(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -9311,6 +9798,140 @@ void browserSampleFolders(AppCommands &commands, const std::filesystem::path &di
               browser.load(0) && file(1, drums, 1),
           "an overlapping Place has its own folder tree and browses the shared sample");
 }
+void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    // Canonical, so the stored folder text and the scanned Place's root are written alike.
+    const auto base = fs::canonical(dir) / "missing-place";
+    const auto user = base / "User Library", here = base / "Here", gone = base / "Gone", moved = base / "Moved" / "Gone";
+    for (const auto &folder : {user, here, moved})
+        fs::create_directories(folder);
+    std::ofstream(user / "Kick.wav") << "user";
+    std::ofstream(here / "Here.wav") << "here";
+    std::ofstream(moved / "Moved.wav") << "moved";
+    std::string error;
+    auto index = library::Index::open(base / "index.sqlite", error, false);
+    auto doc = ProjectDocument::open(base / "missing.adi", true, {}, error);
+    check(index && doc, "SC-142: a project and a library index for a Place that has gone");
+    if (!index || !doc)
+        return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "missing-place");
+    root.setSize(1200, 1000);
+    auto &browser = root.browser;
+    library::MarkerVolumeProvider volumes;
+    settings::AppSettings prefs(appdata::App::Daw, base / "missing-settings.json");
+    browser.restoreLabel(prefs);
+    settings::Value configured = settings::Value::array();
+    configured.push_back(contentFolderText(gone));
+    configured.push_back(contentFolderText(here));
+    check(prefs.set(kContentFolders, configured, {settings::Actor::User, {}, 1}, error),
+          "SC-142: two Places are configured, one of them gone");
+    const auto publish = [&] {
+        std::vector<LibraryFolder> folders{{"User Library", user, true}};
+        for (const auto &stored : prefs.get(kContentFolders)) {
+            const auto path = media::pathFromUtf8(stored.get<std::string>());
+            folders.push_back({media::pathUtf8(path.filename()), path});
+        }
+        browser.setListing(scanLibrary(*index, folders, volumes));
+    };
+    publish();
+    const auto rowNamed = [&](const char *name) {
+        for (int row = 0; row < static_cast<int>(browser.sidebar().size()); ++row)
+            if (browser.sidebar()[static_cast<std::size_t>(row)].name == name && !browser.sidebar()[static_cast<std::size_t>(row)].heading)
+                return row;
+        return -1;
+    };
+    const int goneRow = rowNamed("Gone"), hereRow = rowNamed("Here"), userRow = rowNamed("User Library");
+    const auto entry = [&](int row) -> const BrowserPanel::Entry & { return browser.sidebar()[static_cast<std::size_t>(row)]; };
+    check(goneRow >= 0 && hereRow >= 0 && userRow >= 0 && entry(goneRow).missing && !entry(hereRow).missing &&
+              !entry(userRow).missing,
+          "SC-142: the Place whose folder has gone keeps its row, marked missing; the others are not");
+    // SC-138's indexed path: the index's size and time reach the Browser's file.
+    const auto kick = std::ranges::find(browser.listing().files, user / "Kick.wav", &LibraryFile::path);
+    check(kick != browser.listing().files.end() && kick->size == 4 && kick->modifiedNs > 0,
+          "SC-138: an indexed file carries the index's size and modified time");
+    if (goneRow < 0 || hereRow < 0 || userRow < 0)
+        return;
+
+    // Drawn dim: the brightest pixel of the gone Place's name is darker than a present Place's.
+    const auto brightest = [&](int row) {
+        juce::Image picture(juce::Image::ARGB, browser.getWidth(), browser.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g(picture);
+            browser.paintEntireComponent(g, false);
+        }
+        const auto text = browser.sidebarRowBounds(row).withTrimmedLeft(25).getIntersection(browser.sidebarArea());
+        float most = 0.f;
+        for (int y = text.getY(); y < text.getBottom(); ++y)
+            for (int x = text.getX(); x < text.getRight(); ++x)
+                most = std::max(most, picture.getPixelAt(x, y).getPerceivedBrightness());
+        return most;
+    };
+    check(goneRow != browser.selected() && hereRow != browser.selected() && brightest(goneRow) < brightest(hereRow),
+          "SC-142: the gone Place's name is drawn dim");
+
+    juce::PopupMenu captured;
+    browser.onContextMenu = [&](juce::PopupMenu menu, juce::Point<int>) { captured = std::move(menu); };
+    const auto menuFor = [&](int row) {
+        captured = juce::PopupMenu();
+        browser.mouseDown(pressAt(browser, browser.sidebarRowBounds(row).getCentre().toFloat(),
+                                  juce::ModifierKeys::rightButtonModifier));
+        std::vector<juce::PopupMenu::Item> items;
+        for (juce::PopupMenu::MenuItemIterator it(captured); it.next();)
+            if (!it.getItem().isSeparator)
+                items.push_back(it.getItem());
+        return items;
+    };
+    fs::path located;
+    int locates = 0;
+    browser.locateFolder = [&](const fs::path &path) {
+        ++locates;
+        located = path;
+    };
+    browser.removeFolder = [](const fs::path &) {};
+    const auto texts = [](const std::vector<juce::PopupMenu::Item> &items) {
+        std::vector<std::string> out;
+        for (const auto &item : items)
+            out.push_back(item.text.toStdString());
+        return out;
+    };
+    const auto goneMenu = menuFor(goneRow);
+    check(texts(goneMenu) == std::vector<std::string>{"Show in File Manager", "Locate Folder...", "Remove from Places"},
+          "SC-142: a gone Place's menu offers Locate Folder before Remove from Places");
+    check(texts(menuFor(hereRow)) == std::vector<std::string>{"Show in File Manager", "Remove from Places"},
+          "SC-142: a Place that is there offers no Locate Folder");
+    const auto locate = std::ranges::find(goneMenu, juce::String("Locate Folder..."), &juce::PopupMenu::Item::text);
+    if (locate != goneMenu.end() && locate->action)
+        locate->action();
+    check(locates == 1 && located == gone, "SC-142: Locate Folder asks the app for the gone Place's folder");
+
+    // What the app does with the folder chosen: the entry takes it where it stood.
+    check(prefs.set(kContentFolders, relocateContentFolder(prefs.get(kContentFolders), located, moved),
+                    {settings::Actor::User, {}, 2}, error),
+          "SC-142: the located folder is kept in Content folders");
+    const auto stored = prefs.get(kContentFolders);
+    check(stored.size() == 2 && stored[0].get<std::string>() == contentFolderText(moved) &&
+              stored[1].get<std::string>() == contentFolderText(here),
+          "SC-142: the located folder takes the gone one's place in the list");
+    publish();
+    const int again = rowNamed("Gone");
+    check(again >= 0 && again == goneRow && !entry(again).missing,
+          "SC-142: the located Place returns in its row, no longer dim");
+    if (again >= 0)
+        browser.choose(again);
+    check(again >= 0 && browser.shown().size() == 1 && browser.shown().front()->path == moved / "Moved.wav",
+          "SC-142: the located Place lists the folder's files");
+    const auto unchanged = relocateContentFolder(stored, moved, base / "No Such Folder");
+    settings::Value both = settings::Value::array();
+    both.push_back(contentFolderText(gone));
+    both.push_back(contentFolderText(here));
+    const auto merged = relocateContentFolder(both, gone, here);
+    check(unchanged == stored && merged.size() == 1 && merged[0].get<std::string>() == contentFolderText(here),
+          "SC-142: a path that is no folder changes nothing; a folder already listed drops the gone entry");
+    fs::create_directories(gone);
+    check(relocateContentFolder(both, gone, gone) == both,
+          "SC-142: locating a folder that has returned at its original path keeps its Place");
+}
 void browserNameAndHide(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto doc = ProjectDocument::open(dir / "browser-name-and-hide.adi", true, {}, error);
@@ -9364,6 +9985,196 @@ void browserNameAndHide(AppCommands &commands, const std::filesystem::path &dir)
     click(BrowserPanel::hideButtonArea().getCentre());
     check(root.browserArea().isEmpty() && root.infoArea().isEmpty(),
           "SC-136: clicking the Browser's round button uses the Browser collapse command");
+}
+void browserColumns(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using Column = BrowserPanel::Column;
+    const auto settingsFile = dir / "browser-columns.json";
+    settings::AppSettings settings(appdata::App::Daw, settingsFile);
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-columns.adi", true, {}, error);
+    check(document != nullptr, "SC-138: a project for the Browser's columns");
+    if (!document)
+        return;
+    const auto makeRoot = [&] {
+        return std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                  document->views(), document->sessionState(), "browser-columns");
+    };
+    auto root = makeRoot();
+    auto &browser = root->browser;
+    browser.setSize(308, 443); // The Browser column in a 1200×720 Compact window with Info shown.
+    browser.restoreLabel(settings);
+
+    // Real files: a Place read without the index knows each one's size and time, as the index does.
+    const auto place = dir / "Column Sounds";
+    fs::create_directories(place / "Folder");
+    const auto big = place / "Big.wav", smallSample = place / "small.aif", tune = place / "Tune.mid";
+    std::ofstream(big, std::ios::binary) << std::string(4096, 'b');
+    std::ofstream(smallSample, std::ios::binary) << std::string(10, 's');
+    std::ofstream(tune, std::ios::binary) << std::string(100, 'm');
+    const auto now = fs::last_write_time(big);
+    fs::last_write_time(smallSample, now - std::chrono::hours(48));
+    fs::last_write_time(tune, now - std::chrono::hours(24));
+    LibraryPlace walked{"Column Sounds", place, "columns"};
+    auto files = readUnindexedPlace(walked, {});
+    sortLibraryFiles(files);
+    const auto walkedFile = [&](const fs::path &path) -> const LibraryFile * {
+        const auto found = std::ranges::find(files, path, &LibraryFile::path);
+        return found == files.end() ? nullptr : &*found;
+    };
+    const auto *bigFile = walkedFile(big), *smallFile = walkedFile(smallSample), *tuneFile = walkedFile(tune);
+    check(files.size() == 3 && bigFile && smallFile && tuneFile && bigFile->size == 4096 && smallFile->size == 10 &&
+              tuneFile->size == 100 && smallFile->modifiedNs > 0 && smallFile->modifiedNs < tuneFile->modifiedNs &&
+              tuneFile->modifiedNs < bigFile->modifiedNs,
+          "SC-138: the read-only walk reads each file's size and modified time");
+    LibraryListing listing;
+    listing.places = {{"Column Sounds", place, "columns", false, {}, {"Folder"}}};
+    listing.files = files;
+    browser.setListing(std::move(listing));
+    const auto label = std::ranges::find(browser.sidebar(), std::string("columns"), &BrowserPanel::Entry::place);
+    check(label != browser.sidebar().end(), "SC-138: the column fixture is in Places");
+    if (label == browser.sidebar().end())
+        return;
+    browser.choose(static_cast<int>(label - browser.sidebar().begin()));
+    const auto &rows = browser.rows();
+    const auto rowOf = [&](const fs::path &path) -> const BrowserPanel::Row * {
+        for (const auto &row : rows)
+            if (row.file && row.file->path == path)
+                return &row;
+        return nullptr;
+    };
+    const auto folderRow = [&]() -> const BrowserPanel::Row * {
+        for (const auto &row : rows)
+            if (row.folder)
+                return &row;
+        return nullptr;
+    };
+    // The order of the list's entries by name, a folder as its name.
+    const auto order = [&] {
+        std::vector<std::string> names;
+        for (const auto &row : rows)
+            names.push_back(row.folder ? row.folder->name : row.file ? row.file->name : std::string());
+        return names;
+    };
+    const auto header = browser.nameHeaderArea();
+    check(browser.columnHeaderArea(Column::Name) == header && browser.columnHeaderArea(Column::DateModified).isEmpty() &&
+              browser.columnHeaderArea(Column::Size).isEmpty() && browser.columnHeaderArea(Column::Kind).isEmpty() &&
+              browser.sortColumn() == Column::Name && browser.showExtensions() && rowOf(big) &&
+              browser.columnText(*rowOf(big), Column::Name) == "Big.wav",
+          "SC-138: at first the list shows Name alone over the whole header, with the extensions");
+
+    // The header's menu: Live's columns and the extensions; no native menu is shown.
+    juce::PopupMenu captured;
+    int menus = 0;
+    browser.onContextMenu = [&](juce::PopupMenu menu, juce::Point<int>) {
+        captured = std::move(menu);
+        ++menus;
+    };
+    const auto openMenu = [&] {
+        browser.mouseDown(pressAt(browser, header.getCentre().toFloat(),
+                                  juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier)));
+    };
+    const auto items = [&] {
+        std::vector<juce::PopupMenu::Item> found;
+        for (juce::PopupMenu::MenuItemIterator it(captured); it.next();)
+            if (!it.getItem().isSeparator)
+                found.push_back(it.getItem());
+        return found;
+    };
+    const auto invoke = [&](const char *text) {
+        openMenu();
+        for (const auto &item : items())
+            if (item.text == text && item.isEnabled && item.action) {
+                item.action();
+                return true;
+            }
+        return false;
+    };
+    openMenu();
+    const auto menu = items();
+    check(menus == 1 && menu.size() == 5 && menu[0].text == "Name" && !menu[0].isEnabled && menu[0].isTicked &&
+              menu[1].text == "Date Modified" && !menu[1].isTicked && menu[2].text == "Size" && menu[3].text == "Kind" &&
+              menu[4].text == "Show File Extensions" && menu[4].isTicked && browser.sortColumn() == Column::Name,
+          "SC-138: a right-click on the header offers the columns and the extensions, and sorts nothing");
+    const auto kept = [&](const char *key) { return settings.get(key); };
+    check(invoke("Size") && browser.columnShown(Column::Size) &&
+              browser.columnHeaderArea(Column::Size) == juce::Rectangle<int>(252, 27, 52, 19) &&
+              browser.columnHeaderArea(Column::Name) == juce::Rectangle<int>(119, 27, 133, 19) &&
+              kept(settings::kBrowserColumnsKey).get<std::string>() == "size",
+          "SC-138: Size takes the header's right and is kept with the program");
+    check(invoke("Date Modified") && browser.columnShown(Column::DateModified) &&
+              browser.columnHeaderArea(Column::DateModified) == juce::Rectangle<int>(208, 27, 96, 19) &&
+              browser.columnHeaderArea(Column::Size).isEmpty() &&
+              kept(settings::kBrowserColumnsKey).get<std::string>() == "date,size",
+          "SC-138: a column that would leave Name too narrow is not drawn, and stays chosen");
+    browser.setSize(500, 443);
+    check(browser.columnHeaderArea(Column::Name) == juce::Rectangle<int>(119, 27, 229, 19) &&
+              browser.columnHeaderArea(Column::DateModified) == juce::Rectangle<int>(348, 27, 96, 19) &&
+              browser.columnHeaderArea(Column::Size) == juce::Rectangle<int>(444, 27, 52, 19),
+          "SC-138: a wider Browser draws both chosen columns right of Name");
+    {
+        juce::Image picture(juce::Image::ARGB, browser.getWidth(), browser.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g(picture);
+            browser.paintEntireComponent(g, false);
+        }
+        std::set<juce::uint32> colours;
+        const auto area = browser.columnHeaderArea(Column::Size).reduced(2);
+        for (int y = area.getY(); y < area.getBottom(); ++y)
+            for (int x = area.getX(); x < area.getRight(); ++x)
+                colours.insert(picture.getPixelAt(x, y).getARGB());
+        check(colours.size() > 1, "SC-138: the Size column's title is drawn in its header");
+    }
+    const auto *folder = folderRow();
+    check(rowOf(big) && rowOf(smallSample) && rowOf(tune) && folder &&
+              browser.columnText(*rowOf(smallSample), Column::Size) == juce::File::descriptionOfSizeInBytes(10) &&
+              browser.columnText(*rowOf(big), Column::Kind) == "WAV" &&
+              browser.columnText(*rowOf(smallSample), Column::Kind) == "AIF" &&
+              browser.columnText(*rowOf(tune), Column::Kind) == "MIDI" &&
+              browser.columnText(*folder, Column::Kind) == "Folder" &&
+              browser.columnText(*folder, Column::Size).isEmpty() &&
+              browser.columnText(*folder, Column::DateModified).isEmpty() &&
+              browser.columnText(*rowOf(big), Column::DateModified).isNotEmpty(),
+          "SC-138: each row says its size, kind and date; a folder only its kind");
+
+    const auto click = [&](Column column) {
+        browser.mouseDown(pressAt(browser, browser.columnHeaderArea(column).getCentre().toFloat(),
+                                  juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier)));
+    };
+    click(Column::Size);
+    check(browser.sortColumn() == Column::Size &&
+              order() == std::vector<std::string>{"Folder", "small.aif", "Tune.mid", "Big.wav"},
+          "SC-138: a click on Size sorts from the smallest, a folder first");
+    click(Column::Size);
+    check(order() == std::vector<std::string>{"Folder", "Big.wav", "Tune.mid", "small.aif"},
+          "SC-138: a second click on Size turns the order round");
+    click(Column::DateModified);
+    check(browser.sortColumn() == Column::DateModified &&
+              order() == std::vector<std::string>{"Folder", "small.aif", "Tune.mid", "Big.wav"},
+          "SC-138: a click on Date Modified sorts from the oldest");
+    check(invoke("Date Modified") && !browser.columnShown(Column::DateModified) &&
+              browser.sortColumn() == Column::Name && kept(settings::kBrowserColumnsKey).get<std::string>() == "size",
+          "SC-138: hiding the sorted column returns the list to its order by name");
+    check(invoke("Show File Extensions") && !browser.showExtensions() && rowOf(big) &&
+              browser.columnText(*rowOf(big), Column::Name) == "Big" &&
+              !kept(settings::kBrowserShowExtensionsKey).get<bool>(),
+          "SC-138: the extensions are hidden from the names, and that is kept");
+    root.reset();
+    auto again = makeRoot();
+    again->browser.setSize(308, 443);
+    again->browser.restoreLabel(settings);
+    check(again->browser.columnShown(Column::Size) && !again->browser.columnShown(Column::DateModified) &&
+              !again->browser.columnShown(Column::Kind) && !again->browser.showExtensions(),
+          "SC-138: a new window shows the kept columns and hides the extensions");
+    std::string why;
+    check(settings.set(settings::kBrowserColumnsKey, std::string("kind,unknown"), {}, why),
+          "SC-138: keep a column word this build does not know");
+    again.reset();
+    auto third = makeRoot();
+    third->browser.restoreLabel(settings);
+    check(third->browser.columnShown(Column::Kind) && !third->browser.columnShown(Column::Size),
+          "SC-138: an unknown column word is passed over");
 }
 void browserProjectAndMidiFiles(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -11078,12 +11889,12 @@ void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDrag(dragAt(ed, grab, grab.translated(2.f, 0.f)));
     check(ed.shown(note(30)).startTicks == window.toSource(offGrid + beat / 32),
           "before the first grid line is near, an off-grid note follows the mouse");
-    const auto near = grab.translated(6.f, 0.f);
-    ed.mouseDrag(dragAt(ed, grab, near));
+    const auto snapPoint = grab.translated(6.f, 0.f);
+    ed.mouseDrag(dragAt(ed, grab, snapPoint));
     check(ed.shown(note(30)).startTicks == window.toSource(2 * beat + step) &&
               ed.shown(note(31)).startTicks - ed.shown(note(30)).startTicks == step / 2,
           "the grabbed start snaps and the other note keeps its timing relative to it");
-    ed.mouseUp(pressAt(ed, near));
+    ed.mouseUp(pressAt(ed, snapPoint));
     check(note(30).startTicks == window.toSource(2 * beat + step) &&
               note(31).startTicks - note(30).startTicks == step / 2,
           "release commits the previewed move for both notes");
@@ -14103,11 +14914,12 @@ void noteSelectionSpeed(AppCommands &commands, const std::filesystem::path &dir)
                     count, selectMs, membership, paintMs, dragMs);
         return membership;
     };
-    const auto small = measure(5000);
-    const auto large = measure(20000);
-    if (small > 0. && large > 0.) {
-        std::printf("SC-423 membership growth for 4x notes: %.2fx\n", large / small);
-        check(large < 8. * small, "SC-423: membership scales below eightfold at four times the notes");
+    const auto membershipAt5000 = measure(5000);
+    const auto membershipAt20000 = measure(20000);
+    if (membershipAt5000 > 0. && membershipAt20000 > 0.) {
+        std::printf("SC-423 membership growth for 4x notes: %.2fx\n", membershipAt20000 / membershipAt5000);
+        check(membershipAt20000 < 8. * membershipAt5000,
+              "SC-423: membership scales below eightfold at four times the notes");
     }
 }
 
@@ -15542,6 +16354,162 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         check(auditions.size() == calls + 1 && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, lane},
               "SC-339/253: the shifted take header auditions the lane below automation");
     }
+}
+
+void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "arrangement-audio-comp.adi", error);
+    check(store != nullptr, "CT-04: open an audio take-lane fixture");
+    if (!store)
+        return;
+    constexpr auto bar = 4 * textproj::kPPQ;
+    constexpr int passFrames = 96000;
+    {
+        audio::WavWriter writer(dir / "comp-passes.wav", 48000, 1, audio::WavFormat::Float32);
+        std::array<float, 480> samples{};
+        for (int pass = 0; pass < 3; ++pass) {
+            samples.fill(static_cast<float>(pass + 1) * .125f);
+            for (int frame = 0; frame < passFrames; frame += static_cast<int>(samples.size()))
+                writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        }
+        writer.close();
+    }
+    auto &db = store->db();
+    db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Audio Comp',48000);"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Vocal',0),(2,'midi','Keys',1);"
+            "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(31,1,0,'take','Earlier'),(32,1,1,'take','Latest'),"
+            "(33,2,0,'take','MIDI Take');"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+            "VALUES(1,'comp-passes','comp-passes.wav','wav',48000,1,288000)");
+    const auto addClip = [&](std::int64_t id, std::int64_t track, std::optional<std::int64_t> lane,
+                             const char *kind, const char *name) {
+        SQLite::Statement row(db, "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks) "
+                                  "VALUES(?,?,?,?,?,0,?)");
+        row.bind(1, id);
+        row.bind(2, track);
+        if (lane) row.bind(3, *lane);
+        row.bind(4, kind);
+        row.bind(5, name);
+        row.bind(6, bar);
+        row.exec();
+    };
+    addClip(11, 1, {}, "audio", "Initial");
+    addClip(12, 1, 31, "audio", "Earlier");
+    addClip(13, 1, 32, "audio", "Latest");
+    addClip(14, 2, 33, "midi", "MIDI Take");
+    db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+            "VALUES(11,1,0,96000),(12,1,96000,96000),(13,1,192000,96000)");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    auto root = std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands, persistence, session,
+                                                   "arrangement-audio-comp");
+    root->setBounds(0, 0, 1200, 740);
+    auto &arrangement = root->arrangement;
+    auto &canvas = arrangement.canvas;
+    auto &geometry = arrangement.geometry;
+    check(arrangement.toggleTakeLanes(1) && arrangement.toggleTakeLanes(2), "CT-04: reveal audio and MIDI take lanes");
+    root->frame();
+    const auto laneY = [&](std::int64_t track, int ordinal) {
+        return geometry.rowTop(root->reader(), track) + geometry.stackHeightFor(track) +
+            ordinal * ArrangementGeometry::takeLaneHeight + 5;
+    };
+    const auto point = [&](std::int64_t tick, int y) {
+        return juce::Point<float>{static_cast<float>(std::lround(geometry.x(tick))), static_cast<float>(y)};
+    };
+    const auto left = juce::ModifierKeys::leftButtonModifier;
+    const auto head = [&] { return History(*store).head(); };
+    const auto initial = [&] {
+        root->frame();
+        const auto *track = root->reader().findTrack(1);
+        return track && track->clips.size() == 1 && track->clips.front()->id == 11 && track->takeClips.size() == 2;
+    };
+    const auto hasComp = [&](const char *name, std::int64_t source, std::int64_t begin, std::int64_t end) {
+        SQLite::Statement row(db, "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                  "WHERE c.track_id=1 AND c.lane_id IS NULL AND c.name=? AND a.src_start_frames=? "
+                                  "AND c.pos_ticks=? AND c.length_ticks=?");
+        row.bind(1, name);
+        row.bind(2, source);
+        row.bind(3, begin);
+        row.bind(4, end - begin);
+        return row.executeStep() && row.getColumn(0).getInt() == 1;
+    };
+    const auto oneEdit = [&] {
+        const auto undo = History(*store).nextUndo();
+        return undo && undo->opCount == 1;
+    };
+    std::vector<std::pair<std::int64_t, std::int64_t>> auditions;
+    root->setTakeLaneAudition = [&](std::int64_t track, std::int64_t lane) {
+        auditions.emplace_back(track, lane);
+        return true;
+    };
+    const auto original = head();
+    const auto earlier = point(bar / 2, laneY(1, 0));
+    check(arrangement.toggleTakeAudition(1, 32), "CT-04: begin with the other pass auditioned");
+    canvas.mouseDown(pressAt(canvas, earlier, left));
+    check(head() == original, "CT-04: the whole-pass gesture waits to distinguish a click from a drag");
+    canvas.mouseUp(pressAt(canvas, earlier));
+    check(head() != original && oneEdit() && hasComp("Earlier", passFrames, 0, bar) &&
+              auditions == std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 32}, {1, 0}},
+          "CT-04: one click chooses the whole audio pass and restores the comp audition");
+    check(root->command(AppCommands::Undo) && head() == original && initial(),
+          "CT-04: one Undo restores the comp and leaves both take sources");
+
+    const auto from = point(bar / 4, laneY(1, 1));
+    const auto to = point(3 * bar / 4, laneY(1, 1));
+    const auto begin = geometry.tick(from.x), end = geometry.tick(to.x);
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    check(head() == original && arrangement.takeSelection && arrangement.takeSelection->start == begin &&
+              arrangement.takeSelection->end == end,
+          "CT-04: ordinary drag selects its take range without committing");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && oneEdit() &&
+              hasComp("Latest", 2 * passFrames, begin, end),
+          "CT-04: Enter copies the ordinary drag range in one edit");
+    check(root->command(AppCommands::Undo) && head() == original && initial(),
+          "CT-04: one Undo restores the comp after Enter");
+
+    check(root->command(AppCommands::DrawMode) && root->drawMode(), "CT-04: enter Draw Mode from the existing command");
+    canvas.mouseDown(pressAt(canvas, to, left));
+    canvas.mouseDrag(dragAt(canvas, to, point(bar / 2, laneY(1, 1)), left));
+    canvas.mouseDrag(dragAt(canvas, to, from, left));
+    check(head() == original, "CT-04: multiple swipe drag events only preview");
+    canvas.mouseUp(dragAt(canvas, to, from));
+    check(head() != original && oneEdit() && hasComp("Latest", 2 * passFrames, begin, end),
+          "CT-04: a reverse Draw Mode swipe writes only that range in one Undo step");
+    check(root->command(AppCommands::Undo) && head() == original && initial(),
+          "CT-04: one Undo restores the comp after a swipe");
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "CT-04: Escape cancels a live swipe");
+    canvas.mouseUp(dragAt(canvas, from, to));
+    canvas.mouseDown(pressAt(canvas, from, left));
+    const auto vertical = from.translated(0, 4);
+    canvas.mouseDrag(dragAt(canvas, from, vertical, left));
+    canvas.mouseUp(dragAt(canvas, from, vertical));
+    check(head() == original, "CT-04: a cancelled swipe and a zero-time swipe both leave the comp unchanged");
+
+    const auto midiFrom = point(bar / 4, laneY(2, 0));
+    const auto midiTo = point(3 * bar / 4, laneY(2, 0));
+    canvas.mouseDown(pressAt(canvas, midiFrom, left));
+    canvas.mouseDrag(dragAt(canvas, midiFrom, midiTo, left));
+    canvas.mouseUp(dragAt(canvas, midiFrom, midiTo));
+    check(head() == original && arrangement.takeSelection && arrangement.takeSelection->track == 2,
+          "CT-03: Draw Mode on a MIDI take still only selects a range");
+
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    check(root->submitEdit("track.rename", {{"id", 1}, {"name", "Lead Vocal"}}, "Rename Track"),
+          "CT-04: another edit refreshes the project during the gesture");
+    const auto renamed = head();
+    canvas.mouseUp(dragAt(canvas, from, to));
+    check(renamed != original && head() == renamed && initial(),
+          "CT-04: releasing a swipe captured against an earlier project generation makes no comp edit");
 }
 
 void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
@@ -17630,6 +18598,7 @@ void showcase(AppCommands &commands, const std::filesystem::path &dir) {
         for (std::size_t i = 0; i < root.browser.sidebar().size(); ++i)
             if (root.browser.sidebar()[i].name == "Plug-Ins")
                 root.browser.choose(static_cast<int>(i));
+        openBrowserGroups(root.browser);
         for (std::size_t i = 0; i < root.browser.rows().size(); ++i)
             if (root.browser.rows()[i].plugin != nullptr && root.browser.rows()[i].plugin->name == "Arc Synth")
                 root.browser.list.selectRow(static_cast<int>(i));
@@ -18040,8 +19009,9 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     check(canvas.fadeDragging().has_value(), "the drag holds the handle");
     canvas.mouseUp(dragAt(canvas, *peak, to));
     root.frame();
-    const auto near = [](std::int64_t a, std::int64_t b) { return std::abs(a - b) <= textproj::kPPQ / 16; };
-    check(near(clips()[0]->fadeInTicks, bar / 4) && clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0 &&
+    const auto matchesFadeTicks = [](std::int64_t a, std::int64_t b) { return std::abs(a - b) <= textproj::kPPQ / 16; };
+    check(matchesFadeTicks(clips()[0]->fadeInTicks, bar / 4) && clips()[0]->fadeOutTicks == 0 &&
+              clips()[1]->fadeInTicks == 0 &&
               document->ops().nextUndo() && document->ops().nextUndo()->label == "Change Fade",
           "the fade in is a quarter of a bar, one undo step, the other clip untouched");
     // The render shows the fade: the body under the fade is darker at the clip's start.
@@ -18067,7 +19037,7 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.mouseUp(dragAt(canvas, fadeStart, newStart));
     root.frame();
     const auto afterStartDrag = clips()[0]->fadeInHandles;
-    check(pickedStart && near(afterStartDrag.zeroTicks, bar / 8) &&
+    check(pickedStart && matchesFadeTicks(afterStartDrag.zeroTicks, bar / 8) &&
               afterStartDrag.peakTicks == beforeStartDrag.peakTicks,
           "the lower fade handle moves the fade start and leaves its peak fixed");
     if (afterStartDrag != beforeStartDrag) {
@@ -18126,7 +19096,8 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
         canvas.mouseDrag(dragAt(canvas, *outPeak, in));
         canvas.mouseUp(dragAt(canvas, *outPeak, in));
         root.frame();
-        check(near(clips()[0]->fadeOutTicks, bar / 8) && clips()[1]->fadeOutTicks == clips()[0]->fadeOutTicks &&
+        check(matchesFadeTicks(clips()[0]->fadeOutTicks, bar / 8) &&
+                  clips()[1]->fadeOutTicks == clips()[0]->fadeOutTicks &&
                   document->ops().nextUndo()->label == "Change Fade",
               "both chosen clips take the same fade out");
         check(root.command(AppCommands::Undo), "one undo");
@@ -21101,6 +22072,70 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     host.removeChildComponent(&root);
     document->release();
 }
+void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "plugin-editor-export.adi", true, {}, error);
+    check(document != nullptr, "a project for the Export editor lock");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "plugin-editor-export");
+    root.setSize(1200, 720);
+    root.frame();
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    root.pluginHost = &host;
+    const auto visible = AdiRootComponent::pluginWindowKey(101);
+    const auto hidden = AdiRootComponent::pluginWindowKey(102);
+    const auto unopened = AdiRootComponent::pluginWindowKey(103);
+    int opened = 0;
+    const auto makeEditor = [] {
+        auto editor = std::make_unique<juce::Component>();
+        editor->setSize(320, 200);
+        return editor;
+    };
+    root.pluginEditor = [&](std::int64_t, std::string &) {
+        ++opened;
+        AdiRootComponent::PluginEditorView editor;
+        editor.view = makeEditor();
+        return editor;
+    };
+    check(host.openView(visible, 101, makeEditor(), {}, false) &&
+              host.openView(hidden, 102, makeEditor(), {}, false), "two software editor windows open");
+    auto *window = host.window(visible);
+    auto *hiddenWindow = host.window(hidden);
+    if (!window || !hiddenWindow)
+        return;
+    auto *content = host.content(visible);
+    window->setVisible(true); // Exercise visibility of the same wrapper used by a native editor.
+    host.show(hidden, false);
+    check(window->getPeer() == nullptr && hiddenWindow->getPeer() == nullptr,
+          "the editor windows have no native peer");
+
+    root.setEnabled(false); // Foreground Export owns input.
+    check(host.contains(visible) && host.content(visible) == content && !window->isVisible() && !window->isEnabled(),
+          "Export hides and disables the open editor without destroying it");
+    const bool focused = root.openPluginWindow(101);
+    const bool openedWhileLocked = root.togglePluginWindow(103, true);
+    check(!focused && !openedWhileLocked && opened == 0 && !host.contains(unopened),
+          "editor show requests are refused before opening or focusing plug-in content");
+    if (openedWhileLocked)
+        host.close(unopened);
+    check(!host.openView(AdiRootComponent::pluginWindowKey(104), 104, makeEditor(), {}, false),
+          "the host itself refuses another plug-in editor during Export");
+    host.show(visible, true);
+    host.ownerMinimised(true);
+    host.ownerMinimised(false);
+    check(!window->isVisible() && !host.shown(visible) && !host.shown(hidden),
+          "visibility and owner restoration cannot reveal an editor during Export");
+
+    root.setEnabled(true);
+    check(host.contains(visible) && host.content(visible) == content && window->isEnabled() && window->isVisible() &&
+              host.shown(visible) && host.contains(hidden) && !host.shown(hidden),
+          "after Export the same visible editor returns and the user-hidden one stays hidden");
+    const auto openedBefore = opened;
+    check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened),
+          "a fresh editor request works again after Export");
+}
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window
 // at its own size, never scaled, and a second closes it; one window at a time unless Ctrl/Cmd or
@@ -21243,24 +22278,77 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "a click opens the editor at the plug-in's own size, never scaled, on top, the wrench lit [P:7.5-floating#1]");
 #if JUCE_WINDOWS
     {
-        // SC-313: "on top" keeps a plug-in's window above ADI's own window, never above the other programs.
-        // Two real windows on the desktop: JUCE's always-on-top made the plug-in's topmost over everything;
-        // made the main window's native owned window instead, it stays above that one only, and back off.
-        juce::DocumentWindow mainWindow("ADI main", juce::Colours::black, 0, true);
-        // Never shown: a native window's owner and topmost flag hold whether it is visible or not, and a
-        // test takes no one's desktop.
-        mainWindow.setBounds(100, 100, 400, 300);
-        juce::DocumentWindow pluginWindow("plug-in", juce::Colours::black, 0, true);
-        pluginWindow.setBounds(150, 150, 200, 150);
-        pluginWindow.setAlwaysOnTop(true);
-        check(FloatingHost::nativelyTopmost(pluginWindow),
-              "JUCE's always-on-top makes a window topmost over every program: what plug-in windows were");
-        check(FloatingHost::floatAboveOwner(pluginWindow, &mainWindow, true) &&
-                  FloatingHost::nativelyOwnedBy(pluginWindow, mainWindow) && !FloatingHost::nativelyTopmost(pluginWindow),
-              "on top: the plug-in's window is owned by ADI's, above it only, not topmost on the desktop");
-        check(FloatingHost::floatAboveOwner(pluginWindow, &mainWindow, false) &&
-                  !FloatingHost::nativelyOwnedBy(pluginWindow, mainWindow) && !FloatingHost::nativelyTopmost(pluginWindow),
-              "off: neither owned nor topmost");
+        if (GetEnvironmentVariableW(L"ADI_TEST_SC313_FOREGROUND", nullptr, 0) != 0) {
+            const auto foregroundHandle = GetForegroundWindow();
+            const auto testingProcess = GetCurrentProcessId();
+            DWORD foregroundProcess = 0;
+            if (foregroundHandle != nullptr)
+                GetWindowThreadProcessId(foregroundHandle, &foregroundProcess);
+            const char *observed = foregroundHandle == nullptr ? "none"
+                                  : foregroundProcess == testingProcess ? "self" : "other";
+            std::printf("SC-313 foreground=%s foreground_pid=%lu test_pid=%lu\n",
+                        observed, foregroundProcess, testingProcess);
+        }
+        class NativeStyleWindow final : public juce::Component {
+            class NativeStylePeer final : public UiFakePeer {
+              public:
+                NativeStylePeer(juce::Component &target, DWORD initialStyle)
+                    : UiFakePeer(target), handle_(CreateWindowExW(WS_EX_NOACTIVATE | initialStyle, L"STATIC", L"",
+                                                                  WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+                                                                  GetModuleHandleW(nullptr), nullptr)) {
+                    if (handle_ == nullptr)
+                        std::fprintf(stderr, "SC-313: CreateWindowExW failed with Win32 code %lu\n", GetLastError());
+                }
+                ~NativeStylePeer() override {
+                    if (handle_ != nullptr)
+                        DestroyWindow(handle_);
+                }
+                void *getNativeHandle() const override { return handle_; }
+
+              private:
+                const HWND handle_;
+            };
+
+          public:
+            explicit NativeStyleWindow(DWORD initialStyle) : initialStyle_(initialStyle) { addToDesktop(0); }
+
+          private:
+#if JUCE_VERSION >= 0x090005
+            juce::ComponentPeer *createNewPeer(const juce::DesktopWindowOptions &) override {
+#else
+            juce::ComponentPeer *createNewPeer(int, void *) override {
+#endif
+                return new NativeStylePeer(*this, initialStyle_);
+            }
+            const DWORD initialStyle_;
+        };
+
+        // JUCE maps always-on-top to HWND_TOPMOST. Create that native starting state directly so
+        // the fixture never requests promotion on the runner's desktop. The app still demotes a real HWND.
+        NativeStyleWindow sc313Owner(0);
+        NativeStyleWindow sc313Editor(WS_EX_TOPMOST);
+        const auto *ownerPeer = sc313Owner.getPeer();
+        const auto *editorPeer = sc313Editor.getPeer();
+        const auto ownerHandle = ownerPeer ? static_cast<HWND>(ownerPeer->getNativeHandle()) : nullptr;
+        const auto editorHandle = editorPeer ? static_cast<HWND>(editorPeer->getNativeHandle()) : nullptr;
+        const bool hiddenPeers = ownerHandle != nullptr && editorHandle != nullptr &&
+                                 !IsWindowVisible(ownerHandle) && !IsWindowVisible(editorHandle);
+        check(hiddenPeers, "SC-313: both windows have hidden native peers");
+        if (hiddenPeers) {
+            check(GetWindow(editorHandle, GW_OWNER) == nullptr, "SC-313: the hidden editor starts unowned");
+            check(FloatingHost::nativelyTopmost(sc313Editor), "SC-313: the hidden editor starts desktop-wide topmost");
+            juce::Component peerlessOwner;
+            check(!FloatingHost::floatAboveOwner(sc313Editor, &peerlessOwner, true) &&
+                      GetWindow(editorHandle, GW_OWNER) == nullptr && FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: a peerless owner leaves the native state intact for the fallback");
+            check(FloatingHost::floatAboveOwner(sc313Editor, &sc313Owner, true) &&
+                      FloatingHost::nativelyOwnedBy(sc313Editor, sc313Owner) &&
+                      !FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: enabling on top keeps the editor above its ADI owner only");
+            check(FloatingHost::floatAboveOwner(sc313Editor, &sc313Owner, false) &&
+                      GetWindow(editorHandle, GW_OWNER) == nullptr && !FloatingHost::nativelyTopmost(sc313Editor),
+                  "SC-313: disabling on top clears native ownership and leaves the editor non-topmost");
+        }
     }
 #endif
     {
@@ -21453,6 +22541,38 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
     builtinPanel.configure();
     check(!builtinPanel.configuring && !builtinPanel.search.isVisible(),
           "SC-454: direct Configure does not open on the built-in");
+}
+void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "chord-comb-info.adi", true, {}, error);
+    check(document != nullptr, "SC-484: a project for Chord Comb's Info View");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "chord-comb-info");
+    DevicePanelData chord;
+    chord.id = 17;
+    chord.name = "Chord Comb";
+    chord.uid = "org.adidaw.builtin.chord-comb";
+    chord.format = "internal";
+    chord.available = true;
+    chord.declared = {{"2", "Mode"}, {"4", "Color"}};
+    chord.records = {{.id = "2", .name = "Mode", .text = "Saw", .shape = panel::Shape::Switch},
+                     {.id = "4", .name = "Color", .text = "0"}};
+    chord.resolved.entries = {{"2"}, {"4"}};
+
+    DevicePanelView card(root.devices, chord);
+    root.addAndMakeVisible(card);
+    card.setSize(170, 180);
+    check(card.controls.size() == 2, "SC-484: the card presents Mode and Color");
+    if (card.controls.size() != 2) return;
+    root.hover(&card.controls[0]->toggle);
+    check(root.infoText().contains("Saw rings on every harmonic") &&
+              root.infoText().contains("Square rings on the odd harmonics only"),
+          "SC-484: Info View describes both Mode choices on the switch itself");
+    root.hover(&card.controls[1]->slider);
+    check(root.infoText().contains("Darkens the ringing") &&
+              root.infoText().contains("higher harmonics fade sooner"),
+          "SC-484: Info View describes Color on the knob itself");
 }
 void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -23400,7 +24520,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         }
         (void)document->takeLanded();
     }
-    // CT-02: loop audio can record, while armed MIDI still needs pass placement.
+    // CT-02 and CT-03: Arrangement Record accepts armed audio and MIDI together in a loop.
     {
         OpRequest loop;
         loop.opType = "transport.setLoop";
@@ -23409,16 +24529,8 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         root.arrangement.placeInsertMarker(textproj::kPPQ);
         block();
         frame();
-        check(!root.command(AppCommands::ArrangementRecord) && !document->recording() &&
-                  root.error().find("MIDI") != std::string::npos,
-              "SC-27: loop recording explains why it cannot start with an armed MIDI track");
-        OpRequest disarm;
-        disarm.opType = "session.setTrackArm";
-        disarm.payload = {{"id", 3}, {"armed", false}};
-        check(document->ops().submit(disarm).ok && document->synchronise(), "disarm MIDI for the loop take");
-        frame();
         check(root.command(AppCommands::ArrangementRecord) && document->recording(),
-              "SC-27: the Record command starts audio recording with Loop on");
+              "SC-27: the Record command starts with armed audio and MIDI and Loop on");
         check(root.command(AppCommands::Stop), "stop the loop take");
         block();
         check(document->settleRecording() && !document->recording() && !document->landingTake(),
@@ -25598,7 +26710,12 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<float> freeBegin{barX + 7, midY}, freeEnd{twoBars - 7, upper};
     const auto rawBegin = root.arrangement.geometry.tick(freeBegin.x);
     const auto rawEnd = root.arrangement.geometry.tick(freeEnd.x);
+    // The stroke's grid key is Alt, and Cmd on the Mac, where Option is the curve key (SC-347).
+#if JUCE_MAC
+    const juce::ModifierKeys fineFreehand(juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier);
+#else
     const juce::ModifierKeys fineFreehand(juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier);
+#endif
     canvas.mouseDown(pressAt(canvas, freeBegin, fineFreehand));
     canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, fineFreehand));
     canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, fineFreehand));
@@ -25615,6 +26732,30 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-87: Alt writes off-grid linear points and Shift reduces the vertical change");
     check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
           "SC-87: one Undo restores an existing envelope after a freehand stroke");
+    // SC-347: a stroke takes the grid key of every other Arrangement gesture, Alt (Cmd on the Mac,
+    // where Option is the curve key): with the grid off, holding it draws steps on the grid.
+#if JUCE_MAC
+    const juce::ModifierKeys strokeGridKey(juce::ModifierKeys::commandModifier);
+#else
+    const juce::ModifierKeys strokeGridKey(juce::ModifierKeys::altModifier);
+#endif
+    auto &strokeGrid = root.arrangement.geometry.grid;
+    const bool strokeGridWasOn = strokeGrid.snap;
+    strokeGrid.snap = false;
+    canvas.mouseDown(pressAt(canvas, freeBegin, strokeGridKey));
+    canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    strokeGrid.snap = strokeGridWasOn;
+    const auto strokeCell = root.arrangement.geometry.snap(rawBegin, false);
+    const auto *gridStroke = laneOf().data;
+    check(strokeCell != rawBegin && gridStroke != nullptr &&
+              std::ranges::any_of(gridStroke->points, [&](const auto &p) {
+                  return p.time == strokeCell && p.curve == 0;
+              }) &&
+              std::ranges::none_of(gridStroke->points, [&](const auto &p) { return p.time == rawBegin; }),
+          "SC-347: with the grid off, the grid key held draws a stepped stroke on the grid");
+    check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
+          "SC-347: one Undo restores the envelope after the held-key stroke");
     root.command(AppCommands::DrawMode);
     root.arrangement.geometry.selection.track = 4;
     const auto trackMenu = root.arrangement.headerMenu();
@@ -30220,7 +31361,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(sampleEditorOpens && available(sampleEditorOpens->key) && panel.change(*sampleEditorOpens, "copy") &&
               settings.get(sampleEditorOpens->key) == "copy",
           "SC-213: the sample editor can be set to open a copy");
-    panel.defaults.onClick();
+    panel.restoreDefaults();
     check(recordFolder && settings.get(recordFolder->key) == recordFolder->defaultValue,
           "File & Folder Restore Defaults resets the recording folder");
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
@@ -30231,7 +31372,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(freezeTail && available(freezeTail->key) && panel.change(*freezeTail, 7.0) &&
               settings.get(freezeTail->key) == 7.0,
           "the freeze tail is editable on Devices");
-    panel.defaults.onClick();
+    panel.restoreDefaults();
     check(freezeTail && settings.get(freezeTail->key) == freezeTail->defaultValue,
           "Devices Restore Defaults resets the freeze tail");
     panel.showPage("Licenses & Updates");
@@ -31212,6 +32353,12 @@ void untitledProjects(const std::filesystem::path &dir) {
     check(nextUntitledProject(fresh) == file(dir / "projects" / "Untitled" / "Untitled.adi") &&
               std::filesystem::is_directory(dir / "projects" / "Untitled"),
           "with no projects folder chosen, the first Untitled reserves its own project folder");
+    // SC-100, ADR-0258 d7: unset, projects live in the user's documents; this suite's ADI_HOME passes none.
+    check(defaultProjectsFolder(fresh, file(dir / "Documents")) == file(dir / "Documents" / "ADI" / "Projects") &&
+              !std::filesystem::exists(dir / "Documents"),
+          "the default projects folder is ADI/Projects under the user's documents, not made until used");
+    check(defaultProjectsFolder(fresh, {}) == file(dir / "projects") && projectsFolder(fresh) == file(dir / "projects"),
+          "with no documents folder, as under ADI_HOME, projects stay beside the settings");
     const auto folder = dir / "untitled";
     std::string why;
     check(fresh.set("files.projectsFolder", media::pathUtf8(folder), {}, why), "the projects folder is chosen");
@@ -31307,6 +32454,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--export-plugin-editors-only") {
+        pluginEditorsDuringExport(commands, temp.path());
+        std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
         appearanceSettingsView(settings, commands, temp.path());
         settingsInfoView(temp.path());
@@ -31315,6 +32467,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-components-only") {
         // These fixtures render components in software and do not create a native peer.
+        trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
@@ -32641,7 +33794,8 @@ int main(int argc, char **argv) {
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
                       C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
-                      C::ToggleClipVolumeCurve == C::AudioEngine + 1 && C::LastId == C::ToggleClipVolumeCurve,
+                      C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::ToggleClipVolumeCurve == C::BrowserForward + 1 &&
+                      C::LastId == C::ToggleClipVolumeCurve,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -32650,7 +33804,7 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, Audio Engine, and Clip Volume Curve visibility");
+                  "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, and Clip Volume Curve visibility");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -33823,6 +34977,7 @@ int main(int argc, char **argv) {
                 (*plugged)[1].format = "vst3";
                 (*plugged)[1].uid = "VST3-Synth-1-2";
                 (*plugged)[1].route = "mpe_midi";
+                (*plugged)[1].available = true;
                 integrated.devices.publication = [plugged] { return plugged; };
                 integrated.frame();
                 const auto routesOf = [&](const juce::PopupMenu &popup) {
@@ -33861,6 +35016,45 @@ int main(int argc, char **argv) {
                           remembered[0].second == engine::RouteChoice::NoteExpression &&
                           remembered[1].second == engine::RouteChoice::Auto,
                       "and it is remembered for the plug-in's next instance");
+                // SC-329: its own programs and a preset file of its own format, from the same menu.
+                std::vector<std::int32_t> chosenPrograms;
+                int presetFileAsks = 0;
+                integrated.devices.programsOf = [](const DevicePanelData &) {
+                    return std::pair<std::vector<std::string>, std::int32_t>{{"Init", "Bass"}, 1};
+                };
+                integrated.devices.selectProgram = [&](const DevicePanelData &d, std::int32_t i) {
+                    if (d.id == 12) chosenPrograms.push_back(i);
+                    return true;
+                };
+                integrated.devices.loadsPresetFiles = [](const DevicePanelData &) { return true; };
+                integrated.devices.loadPresetFile = [&](const DevicePanelData &d) { presetFileAsks += d.id == 12; };
+                {
+                    juce::PopupMenu::Item programs, loadFile;
+                    const auto pluginMenu = integrated.devices.panels[1]->commands();
+                    for (juce::PopupMenu::MenuItemIterator it(pluginMenu); it.next();) {
+                        if (it.getItem().text == "Programs") programs = it.getItem();
+                        if (it.getItem().text == juce::String::fromUTF8("Load Preset File\xe2\x80\xa6")) loadFile = it.getItem();
+                    }
+                    std::vector<juce::PopupMenu::Item> listed;
+                    if (programs.subMenu)
+                        for (juce::PopupMenu::MenuItemIterator sub(*programs.subMenu); sub.next();) listed.push_back(sub.getItem());
+                    check(listed.size() == 2 && listed[0].text == "Init" && !listed[0].isTicked && listed[1].isTicked,
+                          "a plug-in's programs in its menu, the current one ticked (SC-329)");
+                    if (listed.size() == 2 && listed[0].action) listed[0].action();
+                    if (loadFile.action) loadFile.action();
+                    check(chosenPrograms == std::vector<std::int32_t>{0} && presetFileAsks == 1,
+                          "choosing a program and Load Preset File reach the plug-in");
+                    check(integrated.devices.panels[0]->commands().getNumItems() > 0, "ADI's own device's menu stands");
+                    bool ownHasPrograms = false;
+                    const auto own = integrated.devices.panels[0]->commands();
+                    for (juce::PopupMenu::MenuItemIterator it(own); it.next();)
+                        ownHasPrograms = ownHasPrograms || it.getItem().text == "Programs";
+                    check(!ownHasPrograms, "ADI's own device has no plug-in programs");
+                }
+                integrated.devices.programsOf = nullptr;
+                integrated.devices.selectProgram = nullptr;
+                integrated.devices.loadsPresetFiles = nullptr;
+                integrated.devices.loadPresetFile = nullptr;
                 integrated.devices.rememberRoute = nullptr;
                 integrated.devices.publication = [publication] { return publication; };
                 integrated.frame();
@@ -34151,13 +35345,13 @@ int main(int argc, char **argv) {
             model->analyseOnce(); // explicit diagnostic demand; no private worker or timer
             tap->write(sine.data(), sine.data(), 1024, 1024, true);
             model->analyseOnce();
-            AnalyserView small(model);
+            AnalyserView dockedView(model);
             auto big = std::make_unique<AnalyserView>(model);
             auto *bigPtr = big.get();
             check(floating.openView("analyser", 11, std::move(big),
                                 [bigPtr](const SnapshotReader &) { bigPtr->frame(); }),
                   "a second view opens through the generic host");
-            check(small.model() == bigPtr->model(),
+            check(dockedView.model() == bigPtr->model(),
                   "the docked and the big view share one measurement model");
             std::array<float, 513> bins{};
             std::uint64_t revision = 0;
@@ -35111,8 +36305,26 @@ int main(int argc, char **argv) {
             check(button && settings.get(flag->key) == !wasOn && reread.get(flag->key) == !wasOn &&
                       button->getButtonText() == (wasOn ? "Off" : "On"),
                   "a switch applies at once and is written at once, with no OK button");
+            // SC-162: the button asks first; nothing changes until the answer is yes.
+            int asked = 0;
+            std::string askedPage;
+            std::function<void()> answerYes;
+            panel.onAskRestoreDefaults = [&](const std::string &page, std::function<void()> restore) {
+                ++asked;
+                askedPage = page;
+                answerYes = std::move(restore);
+            };
             panel.defaults.onClick();
-            check(settings.get(flag->key) == flag->defaultValue && button &&
+            check(asked == 1 && askedPage == panel.page() && answerYes && settings.get(flag->key) == !wasOn &&
+                      settings::AppSettings(appdata::App::Daw, settings.file()).get(flag->key) == !wasOn,
+                  "SC-162: Restore Defaults asks before it resets the page, and a question unanswered changes nothing");
+            answerYes = nullptr; // no: the question is dropped
+            check(settings.get(flag->key) == !wasOn, "SC-162: answering no leaves the page as it was");
+            panel.defaults.onClick();
+            if (answerYes)
+                answerYes();
+            panel.onAskRestoreDefaults = nullptr;
+            check(asked == 2 && settings.get(flag->key) == flag->defaultValue && button &&
                       button->getToggleState() == flag->defaultValue.get<bool>(),
                   "Restore Defaults puts the page back");
         } else
@@ -35187,7 +36399,7 @@ int main(int argc, char **argv) {
             std::string restoreReason;
             const bool kept = !toggle->defaultValue.get<bool>();
             settings.set(toggle->key, kept, {}, restoreReason);
-            panel.defaults.onClick();
+            panel.restoreDefaults();
             check(settings.get(toggle->key) == kept, "Restore Defaults preserves the value of a dimmed setting");
             settings.set(toggle->key, was, {}, restoreReason);
             settings.save(restoreReason);
@@ -35223,7 +36435,7 @@ int main(int argc, char **argv) {
                                settings.get(flag->key) == !initial &&
                                button->getButtonText() == (initial ? "Off" : "On");
             check(up && down && enter, "with the focus, either arrow or Enter switches a switch, at once");
-            panel.defaults.onClick();
+            panel.restoreDefaults();
         }
         if (auto *row = rowFor(ranged)) {
             auto *box = dynamic_cast<juce::Slider *>(row->control.get());
@@ -35297,6 +36509,7 @@ int main(int argc, char **argv) {
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
     trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
     trace("arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });
+    trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
     trace("trackRenderMenu", [&] { trackRenderMenu(commands, temp.path()); });
     trace("footRows", [&] { footRows(commands, temp.path()); });
     trace("newProject", [&] { newProject(commands, temp.path()); });
@@ -35309,7 +36522,9 @@ int main(int argc, char **argv) {
     trace("stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
     trace("deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
     trace("pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
+    trace("pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
+    trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
@@ -35362,17 +36577,23 @@ int main(int argc, char **argv) {
     trace("browserSearchAll", [&] { browserSearchAll(commands, temp.path()); });
     trace("browserContextMenus", [&] { browserContextMenus(commands, temp.path()); });
     trace("browserClearSearch", [&] { browserClearSearch(commands, temp.path()); });
+    trace("browserEmptySearch", [&] { browserEmptySearch(commands, temp.path()); });
+    trace("browserHistory", [&] { browserHistory(commands, temp.path()); });
     trace("browserCurrentProject", [&] { browserCurrentProject(commands, temp.path()); });
     trace("browserPlaces", [&] { browserPlaces(commands, temp.path()); });
     trace("browserLibraryRescan", [&] { browserLibraryRescan(commands, temp.path()); });
     trace("browserSampleFolders", [&] { browserSampleFolders(commands, temp.path()); });
+    trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
     trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
+    trace("browserColumns", [&] { browserColumns(temp.path()); });
     trace("browserProjectAndMidiFiles", [&] { browserProjectAndMidiFiles(commands, temp.path()); });
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+    trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+    trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });

@@ -1966,14 +1966,17 @@ bool ArrangementView::toggleTakeAudition(std::int64_t track, std::int64_t lane) 
     frame(true);
     return true;
 }
-bool ArrangementView::copyTakeSelectionToMain() {
+bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip) {
     if (!takeSelection)
         return false;
     const auto selected = *takeSelection;
     if (selected.start == selected.end)
         return false;
-    if (!root.commitEdit(clip_edit::prepareTakeToMain(root.editStore(), selected.track, selected.lane,
-            {0, std::min(selected.start, selected.end)}, {0, std::max(selected.start, selected.end)}, root.editRate())))
+    auto prepared = wholeAudioClip
+        ? clip_edit::prepareChooseTake(root.editStore(), *wholeAudioClip, root.editRate())
+        : clip_edit::prepareTakeToMain(root.editStore(), selected.track, selected.lane,
+              {0, selected.start}, {0, selected.end}, root.editRate());
+    if (!root.commitEdit(std::move(prepared)))
         return false;
     if (const auto active = auditionedTakes.find(selected.track); active != auditionedTakes.end())
         toggleTakeAudition(selected.track, active->second);
@@ -4326,7 +4329,8 @@ bool ArrangementCanvas::beginAutomationStroke(const juce::MouseEvent &e) {
         stroke.track = body.track->id;
         stroke.generation = view.root.committedGeneration();
         stroke.target = std::move(target);
-        stroke.stepped = view.geometry.grid.snap && !e.mods.isAltDown();
+        // The grid key of every Arrangement gesture: Alt, Cmd on the Mac, where Option bends a segment.
+        stroke.stepped = view.snaps(e.mods);
         stroke.top = body.top;
         stroke.bottom = body.scaleBottom;
         stroke.lastY = stroke.valueY = e.position.y;
@@ -6319,6 +6323,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
 }
 void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     focusIfShowing(*this);
+    takeGesture_.reset();
     clipVolumeCurveButtonPressed_ = false;
     if (e.mods == juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier))
         if (const auto *clip = clipVolumeCurveButtonAt(e.getPosition())) {
@@ -6374,22 +6379,30 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         view.followPaused = false; // a primary press in the Arrangement starts Follow again (§6.2)
     if (const auto take = view.geometry.takeLaneAt(view.reader(), e.y); take && !panning) {
         clearAutomationSelection();
-        takeAnchor_ = view.geometry.tick(e.x);
+        const auto anchor = std::max<std::int64_t>(0, view.geometry.tick(e.x));
         const auto &selection = view.takeSelection;
         const bool keepRange = contextMenuPress_ && selection && selection->track == take->track->id &&
                                selection->lane == take->lane->id &&
-                               takeAnchor_ >= std::min(selection->start, selection->end) &&
-                               takeAnchor_ < std::max(selection->start, selection->end);
+                               anchor >= std::min(selection->start, selection->end) &&
+                               anchor < std::max(selection->start, selection->end);
+        std::optional<std::int64_t> wholeAudioClip;
+        const bool primary = e.mods == juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier) &&
+                             e.getNumberOfClicks() == 1;
+        const bool drawing = view.root.drawMode();
         if (!keepRange) {
-            view.takeSelection = ArrangementView::TakeSelection{take->track->id, take->lane->id, takeAnchor_, takeAnchor_};
+            view.takeSelection = ArrangementView::TakeSelection{take->track->id, take->lane->id, anchor, anchor};
             for (const auto &clip : take->track->takeClips)
-                if (clip->laneId == take->lane->id && takeAnchor_ >= clip->posTicks &&
-                    takeAnchor_ - clip->posTicks < clip->lengthTicks) {
+                if (clip->laneId == take->lane->id && anchor >= clip->posTicks &&
+                    anchor - clip->posTicks < clip->lengthTicks) {
                     view.takeSelection->start = clip->posTicks;
                     view.takeSelection->end = clip->posTicks + clip->lengthTicks;
+                    if (primary && !drawing && clip->audio)
+                        wholeAudioClip = clip->id;
                 }
         }
-        draggingTakeSelection_ = !contextMenuPress_;
+        if (!contextMenuPress_)
+            takeGesture_ = TakeGesture{take->track->id, take->lane->id, anchor,
+                view.root.committedGeneration(), wholeAudioClip, primary && drawing && take->track->kind == "audio"};
         if (contextMenuPress_) {
             const auto track = take->track->id;
             const auto lane = take->lane->id;
@@ -6699,9 +6712,11 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         return;
     if (emptyTrackPress_ || emptyTrackDoubleClicked_ || contextMenuPress_ || ignoringAutomationClick_ || e.mods.isPopupMenu())
         return;
-    if (draggingTakeSelection_) {
-        if (view.takeSelection && e.mouseWasDraggedSinceMouseDown()) {
-            view.takeSelection->start = std::max<std::int64_t>(0, takeAnchor_);
+    if (takeGesture_) {
+        if (view.takeSelection && takeGesture_->generation == view.root.committedGeneration() &&
+            e.mouseWasDraggedSinceMouseDown()) {
+            takeGesture_->dragged = true;
+            view.takeSelection->start = takeGesture_->anchor;
             view.takeSelection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
             repaint();
         }
@@ -6921,8 +6936,22 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (emptyTrackDoubleClicked_)
         return;
     clipTimeBounds_.reset();
-    if (std::exchange(draggingTakeSelection_, false))
+    if (const auto gesture = std::exchange(takeGesture_, std::nullopt)) {
+        auto &selection = view.takeSelection;
+        if (!selection || selection->track != gesture->track || selection->lane != gesture->lane ||
+            gesture->generation != view.root.committedGeneration() || e.mods.isPopupMenu())
+            return;
+        if (gesture->dragged || e.mouseWasDraggedSinceMouseDown()) {
+            selection->start = gesture->anchor;
+            selection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
+            if (gesture->swipe && view.root.drawMode())
+                view.copyTakeSelectionToMain();
+            repaint();
+        } else if (gesture->wholeAudioClip && !view.root.drawMode()) {
+            view.copyTakeSelectionToMain(gesture->wholeAudioClip);
+        }
         return;
+    }
     if (std::exchange(contextMenuPress_, false))
         return;
     if (ignoringAutomationClick_)

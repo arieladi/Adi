@@ -27,13 +27,15 @@ Main is at 1.23. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.26 | engine | the modulation route side tables (source, target device and parameter, depth, curve points, mode, bipolar, enable), persisted and undoable; outputs never persist (DEV-07, ADR-0230 d4, XC-16) | none yet: engine queue item 12 | reserved; lands after DEV-06 (ADR-0249 d3) |
 | 1.27 | the pitch seat (engine, lent) | the Pitch Editor's clip-owned edit rows: stable note identities against the source's hash and the analysis version, authored edits in the project because ADIA is evictable (`docs/CLIP-VIEW-ADDITIONS.md` C1; plan row TM-PE-01, owed under DF-R3); with them, in the same minor, the marker `clip_pitch_extractions` owned by an extraction's output clip, which outlives the audio source | none yet: `seats/pitch-chain` | reserved 27 November |
 | 1.28 | the basics routing session (engine, lent) | SC-404, a MIDI track's own output: one optional row per track holding the endpoint's identifier, its saved name and a MIDI channel 1 to 16; it goes with the track on delete, Undo and duplicate | none yet: the routing chain | reserved 27 November |
-| 1.29 | — | the next minor, by reservation here | — | free |
+| 1.29 | the tracks seat (engine, lent) | the fade system's stored part: the clip-owned volume envelope, and the project's and each track's Auto Fades settings (ADR-0272 d1, ADR-0273 d6, d8, d9; AU-07; DF-W63). Asked in `basics/tracks-log` on 29 November | none yet: `basics/tracks-chain` | reserved 29 November |
+| 1.30 | the clips queue (engine, lent), or the stretcher seat if it reaches the row first | TM-WT-02's minor: each clip's own Warp mode settings (SC-211; the modes of ADR-0273 d14 need them) and a clip origin for Set 1.1.1 Here (SC-210), as a field of its own so that pickups stay addressable and the existing marker stream stays readable (the queue's recommendation, taken). Asked in `basics/clips-log` on 28 November | none yet | reserved 29 November |
+| 1.31 | — | the next minor, by reservation here | — | free |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor is now **1.24**, the rack macro tables move to **1.25** and the modulation routes to **1.26**. Nothing was on main under any of the three numbers, so nothing is burned. Where the paragraph below still speaks of 1.24 and 1.25 as the engine's and 1.26 as the session's, read them by this line.
 
 **The order of the minors.** The file on main is at 1.23. Minors 1.24 and 1.25 belong to engine rows whose branches have not landed (DEV-06, DEV-07). A later minor is staged under its number and switched on only when every minor below it is on main: 1.26, 1.27 and 1.28 wait for 1.24 and 1.25, which win lands or renumbers first.
 
-Known to want a minor and not yet reserved: DF-W6, the `tracks.role` column (win); chain volume and pan, a side table (DF-E73, ADR-0253 d8); AU-06's Arrangement clip-envelope modulation streams (ADR-0230 d4, M6); engine-win queue item 8, only if the device ref must store the VST3 class ID. From ADR-0254, each reserved when its row starts: MX-39's per-device gain-match flag and fixed gain; TM-FC-05's lane kind that plays along with the main lane; AGT-12, only if a request's scope needs a new object beside `agent_requests`.
+Known to want a minor and not yet reserved: DF-W6, the `tracks.role` column (win); chain volume and pan, a side table (DF-E73, ADR-0253 d8); AU-06's Arrangement clip-envelope modulation streams (ADR-0230 d4, M6; SC-217's relative Gain, Transpose and Sample Offset wait on it and on the clock rulings); the linked overlap bounds of a crossfade (SC-196: it goes into 1.29 if the tracks seat takes the row with the fade system, and waits for a Live reading where one side has no hidden audio); a clip-owned RAM flag shared by the Arrangement and Session View (SC-219: into the session seat's 1.24 if that seat adds it, else with 1.30); engine-win queue item 8, only if the device ref must store the VST3 class ID. From ADR-0254, each reserved when its row starts: MX-39's per-device gain-match flag and fixed gain; TM-FC-05's lane kind that plays along with the main lane; AGT-12, only if a request's scope needs a new object beside `agent_requests`.
 
 ## ADR numbers
 
@@ -41,17 +43,17 @@ The reservation table stays in `collab/README.md` ("Reserved ADR numbers"), wher
 `tools/validate_schema.py` reads it. #210, win's earlier fix that makes check 8 catch stray and missing
 rows, is kept open and folded into this work.
 
-Next free: **ADR-0273**.
+Next free: **ADR-0277**.
 
 ## Register ids (`docs/DEFERRED.md`)
 
 | Prefix | Section | Who numbers in it | Last used | Next free |
 |---|---|---|---|---|
-| DF-C | Control | the control seat, through win | DF-C9 | DF-C10 |
-| DF-M | Mix View | the Mix View seat, through win | DF-M79 | DF-M80 |
-| DF-W | Window | the window lane and win | DF-W65 | DF-W66 |
-| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E95 | DF-E96 |
-| DF-R | Repository | win | DF-R3 | DF-R4 |
+| DF-C | Control | the control seat, through win | DF-C10 | DF-C11 |
+| DF-M | Mix View | the Mix View seat, through win | DF-M82 | DF-M83 |
+| DF-W | Window | the window lane and win | DF-W71 | DF-W72 |
+| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E103 | DF-E104 |
+| DF-R | Repository | win | DF-R11 | DF-R12 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
 
@@ -71,6 +73,9 @@ Claimed by open pull requests, or reserved for a named PLAN row before its pull 
 | `clip.splitPitchSegment`, `clip.mergePitchSegments` | none yet: `seats/pitch-chain`; each carries the resolved source-bound edit image, so Undo, Redo and replay use captured bytes | the pitch seat |
 | `scene.setSignature`, `scene.setEnabled`, `session.setStopButton`, `session.setLaunchSettings`, `session.cancelSceneLaunch`, `session.backToArrangement`, `session.setFollowActionsEnabled` | none yet: `seats/session-chain` | the session seat |
 | `noteExpression.clear` | none yet: MI-08, engine queue item 19; inside `note.applyDiff`, exact Undo over the same rows | engine |
+| `clip.setVolumeEnvelope`, `arranger.setAutoFades` | none yet: `basics/tracks-chain`; the fade system's new authored data, with minor 1.29. Manual fades, their removal, paste, repeat and explicit crossfades stay on `clip.setFades` in a batch; Write Fades into Audio uses the existing media import and source replacement | the tracks seat |
+
+**Recorded at a seat's ask, nothing reserved.** Take lanes and comping (CT-01 to CT-05, `basics/takes-chain`): no schema minor and no new op. The existing lanes, `clips.lane_id`, audio source windows and main-lane clips hold the takes and the saved comp; a take choice, a drag or a swipe is one captured `arranger.splice`; audition is live session state (asked in `basics/takes-log`, 29 November). The Foundry's first step (`basics/foundry-chain`): no schema minor and no new Store op; its command ids for Start, Cancel and Discard are reserved when its window work starts, and its plan row is written with the rows owed under DF-R2.
 
 ## PLAN rows on loan (ADR-0252)
 

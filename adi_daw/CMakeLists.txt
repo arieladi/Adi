@@ -1057,6 +1057,11 @@ add_executable(adi_device_tests tests/test_device.cpp)
 target_link_libraries(adi_device_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_device_tests COMMAND adi_device_tests)
 
+add_executable(adi_wasapi_input_loss_tests tests/test_wasapi_input_loss.cpp)
+target_include_directories(adi_wasapi_input_loss_tests PRIVATE src)
+target_link_libraries(adi_wasapi_input_loss_tests PRIVATE adi_warnings)
+add_test(NAME adi_wasapi_input_loss_tests COMMAND adi_wasapi_input_loss_tests)
+
 # The nine device ops. Its own binary because its findings are per-row: the
 # round-trip corpus cannot see them, since undoing device.insert cascades
 # plugin_params away before the comparison. See the file header.
@@ -1708,6 +1713,7 @@ if(ADI_WITH_JUCE)
     # layouts depend on this flag, so all targets in a configuration must agree.
     add_compile_definitions("$<$<CONFIG:Debug>:JUCE_LOG_ASSERTIONS=1>")
     add_subdirectory("${ADI_JUCE_DIR}" "${CMAKE_BINARY_DIR}/third_party/JUCE" EXCLUDE_FROM_ALL SYSTEM)
+    include(src/juce/wasapi_input_loss.cmake)
 
     target_link_libraries(adi_plugin_scanner PRIVATE juce::juce_audio_processors_headless)
     target_compile_definitions(adi_plugin_scanner PRIVATE

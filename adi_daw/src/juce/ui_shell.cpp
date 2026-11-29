@@ -419,6 +419,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"file.open-backup", "File"}, // OpenBackup
         {"edit.consolidate", "Edit"}, // ConsolidateMidi
         {"options.audio-engine", "Options"}, // AudioEngine
+        {"browser.back", "Browser"}, // BrowserBack
+        {"browser.forward", "Browser"}, // BrowserForward
         {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
@@ -670,6 +672,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Orange Collection", "Toggle Yellow Collection", "Toggle Green Collection",
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
+                                  "Browser Back", "Browser Forward",
                                   "Show or Hide Clip Volume Curve"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
@@ -707,6 +710,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case ConsolidateMidi:
         info.addDefaultKeypress('j', cmd);
         info.setActive(active_ != nullptr && active_->canConsolidateMidi());
+        break;
+    case BrowserBack:
+        info.addDefaultKeypress('[', cmd);
+        info.setActive(active_ != nullptr && active_->browser.canGoBack());
+        break;
+    case BrowserForward:
+        info.addDefaultKeypress(']', cmd);
+        info.setActive(active_ != nullptr && active_->browser.canGoForward());
         break;
     case Undo:
         info.addDefaultKeypress('z', cmd);
@@ -1895,7 +1906,13 @@ std::string AdiRootComponent::pluginWindowKey(std::int64_t device) { return "plu
 bool AdiRootComponent::pluginWindowOpen(std::int64_t device) const {
     return pluginHost != nullptr && pluginHost->contains(pluginWindowKey(device));
 }
+void AdiRootComponent::enablementChanged() {
+    if (pluginHost)
+        pluginHost->setPluginEditorsEnabled(isEnabled());
+}
 bool AdiRootComponent::openPluginWindow(std::int64_t device) {
+    if (!isEnabled())
+        return false;
     if (!pluginWindowOpen(device)) return togglePluginWindow(device, false);
     pluginWindowsShown_ = true;
     commands_.manager.commandStatusChanged();
@@ -1904,6 +1921,8 @@ bool AdiRootComponent::openPluginWindow(std::int64_t device) {
     return true;
 }
 bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
+    if (!isEnabled())
+        return false;
     if (pluginHost == nullptr || !pluginEditor)
         return fail("Plug-in windows open in the application.");
     const auto key = pluginWindowKey(device);
@@ -1914,6 +1933,8 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     // The editor first: a plug-in that has none refuses before any other window closes.
     std::string why;
     auto editor = pluginEditor(device, why);
+    if (!isEnabled())
+        return false; // The plug-in's opener may have pumped messages that started Export.
     if (!editor.view)
         return fail(why.empty() ? "This device has no plug-in window." : why);
     // One plug-in window at a time unless Multiple Plug-In Windows is on, or Ctrl/Cmd is held
@@ -1969,6 +1990,8 @@ void AdiRootComponent::pluginAdded(std::int64_t device) {
     autoOpenFrames_ = 60;
 }
 void AdiRootComponent::followPluginWindows() {
+    if (!isEnabled())
+        return;
     // Auto-Open (WIN-03): the added plug-in's window, once the feed knows its track and name for the
     // title. One the feed never shows within the frames given is let go.
     if (autoOpen_ != 0) {
@@ -6993,6 +7016,10 @@ bool AdiRootComponent::command(int id) {
         return browser.previewSelected();
     case AppCommands::HotSwap:
         return devices.hotSwapFocused();
+    case AppCommands::BrowserBack:
+        return browser.goBack();
+    case AppCommands::BrowserForward:
+        return browser.goForward();
     case AppCommands::ToggleFavorite:
     case AppCommands::ToggleCollectionRed:
     case AppCommands::ToggleCollectionOrange:
@@ -7474,14 +7501,22 @@ bool isTestLaunch(const juce::String &commandLine) {
             return true;
     return false;
 }
+juce::File defaultProjectsFolder(const settings::AppSettings &settings, const juce::File &documents) {
+    if (documents != juce::File{})
+        return documents.getChildFile("ADI").getChildFile("Projects");
+    return juce::File(juce::String::fromUTF8(
+                          reinterpret_cast<const char *>(settings.file().parent_path().u8string().c_str())))
+        .getChildFile("projects");
+}
 juce::File projectsFolder(const settings::AppSettings &settings) {
     const auto chosen = settings.get("files.projectsFolder");
-    auto directory =
-        chosen.is_string() && !chosen.get<std::string>().empty()
-            ? juce::File(juce::String::fromUTF8(chosen.get<std::string>().c_str()))
-            : juce::File(juce::String::fromUTF8(
-                             reinterpret_cast<const char *>(settings.file().parent_path().u8string().c_str())))
-                  .getChildFile("projects");
+    // WTS-01: a launch isolated by ADI_HOME (every test) never reaches the user's documents.
+    const auto documents = juce::SystemStats::getEnvironmentVariable("ADI_HOME", {}).isNotEmpty()
+                               ? juce::File{}
+                               : juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    auto directory = chosen.is_string() && !chosen.get_ref<const std::string &>().empty()
+                         ? juce::File(juce::String::fromUTF8(chosen.get_ref<const std::string &>().c_str()))
+                         : defaultProjectsFolder(settings, documents);
     directory.createDirectory();
     return directory;
 }
