@@ -1047,7 +1047,7 @@ constexpr std::size_t unityInteriorMarkers = 9;
 struct SavedWindow {
     test::TempDirectory directory{"arrangement-reversed-r3-unity","project"};
     std::unique_ptr<Store> store;
-    const std::uint32_t rate, pageFrames, windowFrames;
+    const std::uint32_t rate, pageFrames, windowFrames, renderedFrames;
 
     std::int64_t tick(std::uint32_t at) const {
         return static_cast<std::int64_t>(std::llround(static_cast<double>(at)*quarter/(rate/2)));
@@ -1055,8 +1055,9 @@ struct SavedWindow {
 
     SavedWindow(std::uint32_t sampleRate,audio::WarpMode mode,
                 UnityMarkerShape shape=UnityMarkerShape::Endpoints,int channelMode=0,bool changedDiscarded=false,
-                bool signedTerminal=false)
-        : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),windowFrames((signedTerminal ? 4u : 8u)*pageFrames+37) {
+                bool signedTerminal=false,bool fiveFour=false)
+        : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),windowFrames((signedTerminal ? 4u : 8u)*pageFrames+(fiveFour ? 28u : 37u)),
+          renderedFrames(fiveFour ? windowFrames/4*5 : windowFrames) {
         const auto song = directory.path()/"unity.adi";
         StoreError error{};
         store = Store::createEmpty(song,error);
@@ -1104,7 +1105,7 @@ struct SavedWindow {
             SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,gain_db) "
                                       "VALUES(7,1,'audio',?,?,-6.020599913279624)");
             clip.bind(1,tick(placementFrame));
-            clip.bind(2,tick(windowFrames));
+            clip.bind(2,tick(renderedFrames));
             clip.exec();
             std::vector<WarpMarker> markers{{0,0}};
             if (shape != UnityMarkerShape::Endpoints) {
@@ -1115,7 +1116,7 @@ struct SavedWindow {
                     markers.push_back({frame,tick(frame+static_cast<std::uint32_t>(shifted))});
                 }
             }
-            markers.push_back({windowFrames,tick(windowFrames)});
+            markers.push_back({windowFrames,tick(renderedFrames)});
             const auto blob = audio::writeWarpMap(markers,windowFrames);
             requireUnity(static_cast<bool>(blob),"encode the saved unity Warp fixture");
             SQLite::Statement audioRow(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
@@ -2712,21 +2713,22 @@ struct TerminalLatencyNode final : Node {
 
 enum class TerminalOwnerChange { Unchanged, ScheduledStop, ReplaceBacking, EmptyBacking, AddExternalSource };
 
-constexpr std::uint32_t terminalVisibleLimit=4096;
+constexpr std::uint32_t terminalVisibleLimit=4096, terminalFiveFourLimit=1259;
 
-void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,std::uint32_t visible=77) {
+void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,std::uint32_t visible=77,bool fiveFour=false) {
     constexpr std::int32_t grant=512;
     constexpr auto silent=[](const StereoFrame& frame) { return frame==StereoFrame{}; };
-    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true);
-    const auto first = placementFrame + saved.windowFrames - visible;
+    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true,fiveFour);
+    const auto limit = fiveFour ? terminalFiveFourLimit : terminalVisibleLimit;
+    const auto first = placementFrame + saved.renderedFrames - visible;
     const std::array<std::int64_t,1> tracks{1};
     const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,
-        {0,saved.tick(placementFrame+saved.windowFrames+4096)});
+        {0,saved.tick(placementFrame+saved.renderedFrames+4096)});
     edit_plan::Options options;
     options.policy.automationFollowsClips=false;
     const auto trim=edit_plan::prepareTrim(*saved.store,scope,{7,{0,saved.tick(first)}},options);
     requireUnity(trim.ok && clip_edit::commitPrepared(*saved.store,trim).ok,"save the real reverse terminal Trim");
-    const bool beyondLimit=visible>terminalVisibleLimit;
+    const bool beyondLimit=visible>limit;
     if (beyondLimit) {
         SQLite::Statement row(saved.store->db(),
             "SELECT c.content_offset_ticks,c.length_ticks,a.src_start_frames,a.src_len_frames,a.warp_markers "
@@ -2739,21 +2741,21 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
         const auto packed=row.getColumn(4);
         const auto map=audio::readWarpMap({static_cast<const std::byte*>(packed.getBlob()),
                                          static_cast<std::size_t>(packed.getBytes())},saved.windowFrames);
-        requireUnity(offset && length && length->rounded==terminalVisibleLimit+1 && map && map.markers.size()==2 &&
+        requireUnity(offset && length && length->rounded==limit+1 && map && map.markers.size()==2 &&
                      map.markers.front()==WarpMarker{0,0} &&
-                     map.markers.back()==WarpMarker{savedSourceFrames,saved.tick(saved.windowFrames)},
-                     "the persisted crop and unity endpoints differ from the admitted range by one frame");
+                     map.markers.back()==WarpMarker{savedSourceFrames,saved.tick(saved.renderedFrames)},
+                     "the persisted crop and endpoints differ from the admitted range by one frame");
         audio::WarpRenderPlan selector;
         selector.mode=mode;
         selector.outputRate=96000;
         selector.sourceStart=static_cast<std::uint64_t>(row.getColumn(2).getInt64());
         selector.sourceFrames=saved.windowFrames;
-        selector.anchors={{0,0},{saved.windowFrames,saved.windowFrames}};
+        selector.anchors={{0,0},{saved.windowFrames,saved.renderedFrames}};
         const auto crop=static_cast<std::uint64_t>(offset->rounded);
         const auto count=static_cast<std::uint64_t>(length->rounded);
         requireUnity(!audio::reverseTerminalSpan(selector,96000,2,crop,count) &&
                      audio::reverseTerminalSpan(selector,96000,2,crop+1,count-1).has_value(),
-                     "the saved 4,097-frame aperture refuses while its one-frame-smaller twin qualifies");
+                     "the saved over-limit aperture refuses while its one-frame-smaller twin qualifies");
     }
     {
         auto& db=saved.store->db();
@@ -2788,11 +2790,11 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
                  reference[visible].right!=0 &&
                  std::ranges::all_of(std::span(reference).subspan(visible+1),silent),
                  "the independent stereo reference has signed first and last frames and exclusive End");
-    if (visible==terminalVisibleLimit) {
-        const auto seam=1+visible-(saved.windowFrames%saved.pageFrames);
+    if (visible==limit) {
+        const auto seam=1+visible-(saved.renderedFrames%saved.pageFrames);
         requireUnity(seam>1 && seam<visible && (seam-1)/grant==seam/grant && !silent(reference[seam-1]) &&
-                     !silent(reference[seam]) && captured%grant==2,
-                     "one physical callback crosses both pages and a two-frame slice observes last PCM and exclusive End");
+                     !silent(reference[seam]) && (fiveFour || captured%grant==2),
+                     "one physical callback crosses both pages and the final slice observes last PCM and exclusive End");
     }
 
     const auto raw=saved.directory.path()/"stereo.wav";
@@ -2917,6 +2919,9 @@ void reverseTerminalOwnerTicks() {
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::AddExternalSource);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit);
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit+1);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,true);
 }
 }
 

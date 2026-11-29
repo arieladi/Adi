@@ -413,11 +413,16 @@ std::optional<std::uint32_t> unityR3PlanPageFrames(const WarpRenderPlan& plan,
 
 bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     const auto shape = unityR3PageShape(96000,span.mode);
+    // The pinned 96 kHz R3 5:4 schedule emits 0 and 1,259 compensated
+    // frames from the first two nonfinal 4,096-frame input blocks.
+    const bool unity=span.outputFrames==span.sourceFrames;
+    const bool affine=span.sourceFrames<=maxFrames && span.sourceFrames%4==0 && span.outputFrames==span.sourceFrames/4*5 &&
+        span.frames<=1259 && std::fegetround()==FE_TONEAREST;
     return (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
         span.pageFrames == shape->pageFrames && validUnityR3Source(span.sourceStart,span.sourceFrames,2,*shape) &&
-        span.frames > 0 && span.frames <= kReverseTerminalFrames && span.first < span.sourceFrames &&
-        span.frames == span.sourceFrames-span.first &&
-        (span.sourceFrames-1)/span.pageFrames-span.first/span.pageFrames == 1;
+        (unity || affine) && span.outputFrames<=maxFrames && span.first<span.outputFrames &&
+        span.frames>0 && span.frames<=kReverseTerminalFrames && span.frames==span.outputFrames-span.first &&
+        (span.outputFrames-1)/span.pageFrames-span.first/span.pageFrames==1;
 }
 }
 
@@ -431,11 +436,15 @@ std::optional<std::uint32_t> reversedUnityR3PageFrames(const WarpRenderPlan& pla
 
 std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan& plan,
     std::uint32_t sourceRate, std::uint16_t channels, std::uint64_t first, std::uint64_t frames) noexcept {
-    if (sourceRate != 96000 || channels != 2 || frames > kReverseTerminalFrames || plan.anchors.size() != 2)
+    if (sourceRate!=96000 || plan.outputRate!=sourceRate || channels!=2 ||
+        frames>kReverseTerminalFrames || plan.transposeSemis!=0 || plan.formantScale!=1 ||
+        plan.anchors.size()!=2 || plan.anchors.front()!=WarpAnchor{0,0} ||
+        plan.anchors.back().sourceFrame!=plan.sourceFrames)
         return {};
-    const auto width = unityR3PlanPageFrames(plan,sourceRate,channels);
-    if (!width) return {};
-    ReverseTerminalSpan span{plan.sourceStart,plan.sourceFrames,first,static_cast<std::uint32_t>(frames),*width,plan.mode};
+    const auto shape=unityR3PageShape(sourceRate,plan.mode);
+    if (!shape) return {};
+    ReverseTerminalSpan span{plan.sourceStart,plan.sourceFrames,plan.anchors.back().outputFrame,first,
+                             static_cast<std::uint32_t>(frames),shape->pageFrames,plan.mode};
     return exactReverseTerminal(span) ? std::optional{span} : std::nullopt;
 }
 
@@ -520,11 +529,10 @@ bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t so
         end-first <= affineReversePrefixLimit(plan.sourceFrames,end);
 }
 
-bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,
-                                  std::uint32_t sourceRate,std::uint16_t channels,
-                                  std::uint64_t first,std::span<float> output) {
-    if (onAudioThread || !reader.read || channels != 2 || output.size()%channels != 0 ||
-        !canRenderReversedAffineR3Prefix(plan,sourceRate,channels,first,output.size()/channels)) return false;
+namespace {
+bool renderReversedAffinePrefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,
+                                std::uint32_t sourceRate,std::uint16_t channels,
+                                std::uint64_t first,std::span<float> output) {
     const auto count = output.size()/channels;
     const auto forwardEnd = plan.anchors.back().outputFrame-first;
     const auto forwardBegin = forwardEnd-count;
@@ -551,6 +559,15 @@ bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader
     if (received != count) return false;
     std::copy(candidate.begin(),candidate.end(),output.begin());
     return true;
+}
+}
+
+bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,
+                                  std::uint32_t sourceRate,std::uint16_t channels,
+                                  std::uint64_t first,std::span<float> output) {
+    return !onAudioThread && reader.read && channels==2 && output.size()%channels==0 &&
+        canRenderReversedAffineR3Prefix(plan,sourceRate,channels,first,output.size()/channels) &&
+        renderReversedAffinePrefix(plan,reader,sourceRate,channels,first,output);
 }
 
 const char* warpModeName(WarpMode mode)noexcept {
@@ -957,6 +974,7 @@ private:
         if (state.stop.stop_requested()) return {};
         const auto& input = state.request;
         const auto& span = input.span;
+        if (!exactReverseTerminal(span)) return {};
         std::optional<media::FileRevision> parsed;
         WavReader reader(input.source,parsed);
         if (parsed != input.revision || reader.sampleRate() != 96000 ||
@@ -974,8 +992,18 @@ private:
                 throw std::runtime_error("changed Warp terminal source");
         }};
         ReverseTerminalPcm pcm{};
-        renderReversedUnityR3Page(source,span.sourceStart,span.sourceFrames,96000,span.mode,2,span.first,
-                                 {pcm.data(),static_cast<std::size_t>(span.frames)*2});
+        const std::span output{pcm.data(),static_cast<std::size_t>(span.frames)*2};
+        if (span.outputFrames==span.sourceFrames) {
+            renderReversedUnityR3Page(source,span.sourceStart,span.sourceFrames,96000,span.mode,2,span.first,output);
+        } else {
+            WarpRenderPlan plan;
+            plan.sourceStart=span.sourceStart;
+            plan.sourceFrames=span.sourceFrames;
+            plan.outputRate=96000;
+            plan.mode=span.mode;
+            plan.anchors={{0,0},{span.sourceFrames,span.outputFrames}};
+            if (!renderReversedAffinePrefix(plan,source,96000,2,span.first,output)) return {};
+        }
         std::error_code error;
         if (state.stop.stop_requested() || reader.revision(error) != input.revision ||
             media::readFileRevision(input.source,error) != input.revision ||
