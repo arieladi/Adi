@@ -2288,6 +2288,29 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
     cold.transport().locate(seek);
     cold.clips()->setRequestSnapshotProbeForTest(&pages.probe);
     if (!cold.clips()->waitForWarp()) throw std::runtime_error("finish oversized Beats onset preparation");
+    if (spreadPages==10) {
+        // Hold the tenth raw page at the worker boundary. The exact
+        // request must remain parked until the last required page exists.
+        struct ReleaseLastPage {
+            ReversePageAudit& worker;
+            ~ReleaseLastPage() { worker.release(); }
+        } release{pages};
+        pages.blockedPage=9;
+        pages.hold.store(true,std::memory_order_release);
+        const bool firstReady=reverseSourcesReady(cold,seek,audition);
+        waitForReversePageWorker([&] { return pages.waitingPage.load(std::memory_order_acquire)==9; });
+        check(!firstReady && !reverseSourcesReady(cold,seek,audition) &&
+                  !cold.transport().playing() && cold.transport().position()==seek,
+              "ten-page admission waits on the actual final cold source page");
+        pages.release();
+        waitForReverseSources(cold,seek,audition);
+        const auto raw=pages.pages.load();
+        const auto mismatch=hear(cold,seek,audition);
+        check(raw==(tail|head) && std::popcount(raw)==10 && mismatch==audition &&
+              !cold.clips()->underrunSamples() && !cold.clips()->readErrors(),
+              "ten real raw pages retain exactly the two signed stereo arms");
+        return;
+    }
     if (spreadPages<=8) {
         waitForReverseSources(cold,seek,audition);
         const auto raw=pages.pages.load();
@@ -2327,8 +2350,7 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
                 cold.clips()->readErrors());
     check(mismatch==first && !cold.clips()->underrunSamples() && !cold.clips()->readErrors(),
           "the same stopped source can subsequently admit and render a fitting physical arm");
-    // Page 5 is already audible. Hold page 6 while a rolling
-    // callback reaches the rest of this fitting physical arm.
+    // Keep the first page warm and hold its successor while rolling.
     ReversePageAudit rollingPages;
     Session rolling;
     struct ReleaseRollingWorker {
@@ -2337,11 +2359,12 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
     } release{rollingPages};
     load(rolling,audition);
     rolling.transport().locate(seek);
-    rollingPages.blockedPage=6;
+    const auto residentPage=spreadPages/2;
+    rollingPages.blockedPage=residentPage+1;
     rollingPages.hold.store(true,std::memory_order_release);
     rolling.clips()->setRequestSnapshotProbeForTest(&rollingPages.probe);
     waitForReverseSources(rolling,seek,16);
-    waitForReversePageWorker([&] { return rollingPages.waitingPage.load(std::memory_order_acquire)==6; });
+    waitForReversePageWorker([&] { return rollingPages.waitingPage.load(std::memory_order_acquire)==residentPage+1; });
     const auto resident=rollingPages.pages.load();
     const auto segmentCount=static_cast<std::int32_t>(first);
     std::vector<float> left(static_cast<std::size_t>(segmentCount)),right(left.size());
@@ -2363,11 +2386,108 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
     }
     std::printf("rolling cold sparse mask %#llx audible %u expected misses %u actual misses %u\n",
                 static_cast<unsigned long long>(resident),audible,missing,rolling.clips()->underrunSamples());
-    check(resident==0x20 && missing>0 && audible>0 && partialMatches &&
+    check(resident==(std::uint64_t{1}<<residentPage) && missing>0 && audible>0 && partialMatches &&
               rolling.clips()->underrunSamples()==missing && !rolling.clips()->readErrors() &&
               callbackAllocations.load()==allocations && audio::callbackFileIo.load()==reads,
           "a fitting rolling segment preserves resident stereo and counts only the genuinely cold frames");
 
+}
+
+void savedNativeTextureTenPages() {
+    constexpr std::uint32_t rate=44100;
+    constexpr std::int64_t pageFrames=(8192*std::int64_t{rate}+47999)/48000;
+    constexpr auto frames=static_cast<std::uint32_t>(12*pageFrames);
+    constexpr std::int32_t block=4080;
+    constexpr std::int64_t step=137280, stepFrame=525;
+    static_assert(step*60*rate==stepFrame*q*120);
+    const auto tickAt=[](std::int64_t frame) {
+        return frame<=stepFrame ? (frame*q*120+30*rate)/(60*rate) :
+            step+((frame-stepFrame)*q*55+30*rate)/(60*rate);
+    };
+    constexpr std::array centers{0,11500,19500,30108,39000,47000,56000,69400};
+    std::vector<WarpMarker> markers;
+    for (std::size_t grain=0;grain<centers.size();++grain)
+        markers.push_back({centers[grain],tickAt(static_cast<std::int64_t>(grain)*716)});
+    markers.push_back({72000,tickAt(5530)});
+    markers.push_back({frames,tickAt(10000)});
+    Fixture f(rate);
+    std::vector<float> stereo(static_cast<std::size_t>(frames)*2);
+    for (std::uint32_t frame=0;frame<frames;++frame) {
+        stereo[frame*2]=.34f+static_cast<float>((frame*17)%113)/512;
+        stereo[frame*2+1]=-.26f-static_cast<float>((frame*13)%83)/512;
+    }
+    {
+        audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+        writer.write(stereo.data(),frames);writer.close();
+        auto& db=f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        SQLite::Statement clip(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
+        clip.bind(1,tickAt(11000));clip.bind(2,tickAt(7200));clip.exec();
+        const auto blob=audio::writeWarpMap(markers,frames);
+        if (!blob) throw std::runtime_error("write the ten-page Texture markers");
+        SQLite::Statement src(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='texture',warp_markers=? WHERE clip_id=7");
+        src.bind(1,frames);src.bind(2,blob.bytes.data(),static_cast<int>(blob.bytes.size()));src.exec();
+    }
+    OpRequest edit;
+    edit.opType="project.insertTempoEvent";
+    edit.payload={{"pos",step},{"bpm",55},{"curve",0}};
+    if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("author Texture's actual clock change");
+    const auto saved=f.temporary.path()/"saved.adi";
+    if (!f.store->saveAs(saved).ok) throw std::runtime_error("save the ten-page Texture project");
+    f.store.reset();
+    StoreError error{};
+    f.store=Store::open(saved,error);
+    if (!f.store) throw std::runtime_error(toString(error));
+    TempoMap warpTempo;
+    warpTempo.events={{0,120,0},{step,55,0}};
+    const WarpArrangementClock clock(warpTempo,rate);
+    const audio::WarpStreamClock view{&clock,
+        [](const void* context,double frame) noexcept { return static_cast<const WarpArrangementClock*>(context)->tickAtFrame(frame); },
+        [](const void* context,double tick) noexcept { return static_cast<const WarpArrangementClock*>(context)->frameAtTick(tick); },
+        clock.maxTicksPerFrame()};
+    struct Input {
+        const std::vector<float>& pcm;
+        std::uint64_t pages=0;
+    } logged{stereo};
+    const audio::WarpStreamInput input{&logged,[](void* context,std::int64_t raw,std::uint16_t channel) noexcept {
+        auto& samples=*static_cast<Input*>(context);
+        if (raw<0 || static_cast<std::size_t>(raw)>=samples.pcm.size()/2) return 0.0f;
+        samples.pages|=std::uint64_t{1}<<(raw/pageFrames);
+        return samples.pcm[static_cast<std::size_t>(raw)*2+channel];
+    }};
+    audio::WarpRenderPlan plan;
+    plan.sourceFrames=frames;plan.outputRate=rate;plan.mode=audio::WarpMode::Texture;
+    const audio::StreamingWarp scalar(plan,markers,rate,2);
+    std::vector<std::array<float,2>> ref(static_cast<std::size_t>(block));
+    for (std::int32_t frame=0;frame<block;++frame)
+        if (!scalar.renderFrame(frame,input,view,ref[static_cast<std::size_t>(frame)]))
+            throw std::runtime_error("render independently scheduled scalar Texture");
+    const auto required=logged.pages;
+    const auto support=scalar.sourceRange(0,block-1,view);
+    check(required==0x3ff && support.first==0 && support.last<=10*pageFrames,
+          "actual Texture grains cross ten raw pages within one bounded conservative range");
+
+    ReversePageAudit pages;
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*f.store,{}, {2,rate,block})) throw std::runtime_error(session.error());
+    session.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+    waitForReverseSources(session,0,block);
+    const auto claimed=pages.pages.load();
+    bool waveform;
+    {
+        session.transport().play();
+        std::vector<float> left(static_cast<std::size_t>(block)),right(left.size());
+        float* out[]{left.data(),right.data()};
+        const auto allocations=callbackAllocations.load(),reads=audio::callbackFileIo.load();
+        {audio::CallbackScope scope;session.process(AudioIo{out,nullptr,2,0,block,0});}
+        waveform=callbackAllocations.load()==allocations && audio::callbackFileIo.load()==reads;
+        for (std::size_t i=0;i<left.size();++i)
+            waveform=waveform && left[i]==ref[i][0] && right[i]==ref[i][1];
+    }
+    check(waveform && claimed==required && !session.clips()->underrunSamples() &&
+              !session.clips()->readErrors() && !session.graph().renderedLatency(),
+          "ten required Texture pages reproduce every signed frame through the physical tempo step");
 }
 
 void reverseNativeEndAtHeldHalfFrame() {
@@ -3378,6 +3498,8 @@ int main(int argc,char** argv) {
             savedSparseNativePageUnion(0,audio::WarpMode::Texture);
             savedSparseNativePageUnion(8);
             savedSparseNativePageUnion(10);
+            savedSparseNativePageUnion(12);
+            savedNativeTextureTenPages();
         }
         else if(argc==2 && std::string_view(argv[1])=="--long-native-page-proof")nativeLongMiddleLapPaging();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
@@ -3436,6 +3558,8 @@ int main(int argc,char** argv) {
             savedSparseNativePageUnion(0,audio::WarpMode::Texture);
             savedSparseNativePageUnion(8);
             savedSparseNativePageUnion(10);
+            savedSparseNativePageUnion(12);
+            savedNativeTextureTenPages();
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);
