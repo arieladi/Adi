@@ -583,6 +583,158 @@ void clipClockBeforeLateTempo() {
 
 // --- concurrency: an immutable program read from many threads ---------------------------
 
+void savedClipEnvelopeBezierBoundary() {
+    constexpr auto width=kQuarter/256;
+    constexpr auto halfDb=-6.020599913279624;
+    struct Reading { std::uint32_t rate; double bpm; std::int64_t start, middle, edge, end; };
+    // For shape +1 from b to 2b, use x=2s-s² and the independent
+    // integral (60*rate/b)*(2*atan(s)-log(1+s²)). The first endpoint is
+    // 29649.499999999997934536...; even an extended multiply hides its residual.
+    constexpr std::array readings{
+        Reading{44100,0x1.394b81b8042d2p+6,29581,29616,29649,29715},
+        Reading{48000,0x1.a535cd49f7b30p+6,23948,23976,24003,24057},
+        Reading{96000,0x1.a54228329711cp+6,47890,47946,48001,48108}};
+    enum class Edge { Start, End, Knot, Wrap };
+    for (const auto& reading : readings) for (const auto edge : {Edge::Start,Edge::End,Edge::Knot,Edge::Wrap}) {
+        const bool entering=edge==Edge::Start;
+        const bool exiting=edge==Edge::End;
+        const bool wrapping=edge==Edge::Wrap;
+        const auto in=entering ? reading.edge : reading.start;
+        const auto out=exiting ? reading.edge : reading.end;
+        const auto locate=reading.start-16;
+        const auto nanos=[&](std::int64_t frame) {
+            return (frame*1'000'000'000+reading.rate/2)/reading.rate;
+        };
+        const test::TempDirectory folder("automation","clip-bezier-edge");
+        const auto path=folder.path()/"clip.adi";
+        StoreError error{};
+        auto store=Store::createEmpty(path,error);
+        if(!store) throw std::runtime_error("create saved Bézier clip envelope");
+        {
+            auto& db=store->db();
+            db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Track',0),(9,'master','Main',1);"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format,channels,frames)"
+                " VALUES(1,'clip-bezier-fixture','tone.wav','wav',2,256);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value)"
+                " VALUES(1,'track',1,'volume',0,'real',0)");
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)");
+            tempo.bind(1,reading.bpm);
+            tempo.bind(2,kQuarter);
+            tempo.bind(3,2*reading.bpm);
+            tempo.exec();
+            SQLite::Statement media(db,"UPDATE media_files SET sample_rate=? WHERE id=1");
+            media.bind(1,static_cast<int>(reading.rate));
+            media.exec();
+            SQLite::Statement audioClip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns)"
+                                           " VALUES(1,1,'audio',1,?,?)");
+            audioClip.bind(1,nanos(locate));
+            audioClip.bind(2,nanos(locate+256)-nanos(locate));
+            audioClip.exec();
+            db.exec("INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(1,1,256)");
+            // A silent musical clip controls the track without moving its PCM source.
+            SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks,"
+                                      "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(2,1,'midi',0,?,?,?,0,?)");
+            clip.bind(1,entering ? kQuarter : kQuarter-width);
+            clip.bind(2,(entering || exiting) ? width : 2*width);
+            clip.bind(3,wrapping ? 1 : 0);
+            if(wrapping) clip.bind(4,width); else clip.bind(4);
+            clip.exec();
+        }
+        const auto points=entering || exiting ? stream({pt(0,halfDb,0)},false)
+            : stream({pt(0,0,0),pt(wrapping ? width/2 : width,halfDb,0)},false);
+        if(!store->putAutomationData(1,2,points)) throw std::runtime_error("write the saved Bézier clip envelope");
+        std::array<float,512> input{};
+        for(std::size_t i=0;i<input.size();i+=2) {
+            input[i]=.5f;
+            input[i+1]=-.25f;
+        }
+        {
+            audio::WavWriter writer(folder.path()/"tone.wav",reading.rate,2,audio::WavFormat::Float32);
+            writer.write(input.data(),256);
+            writer.close();
+        }
+        if(!store->close()) throw std::runtime_error("close the saved clip envelope");
+        store.reset();
+        store=Store::open(path,error);
+        if(!store) throw std::runtime_error("reopen the saved clip envelope");
+
+        const auto program=compileAutomation(rows::readModel(*store),reading.rate);
+        const auto* lane=program->lane(1);
+        if(!lane || lane->clipEnvelopes.size()!=1 || !program->problems().empty())
+            throw std::runtime_error("compile the reopened Bézier clip program");
+        const auto boundary=automationBoundaryAfter(*lane,reading.edge-1);
+        const auto& envelope=lane->clipEnvelopes.front();
+        const auto before=valueAt(*lane,reading.edge-1), after=valueAt(*lane,reading.edge);
+        const auto decreases=entering || edge==Edge::Knot;
+        check(envelope.begin==in && envelope.end==out && boundary==reading.edge &&
+                  before==(decreases ? 0 : halfDb) && after==(decreases ? halfDb : 0),
+              "saved clip bounds and held values use the shared nearest Bézier sample");
+
+        const auto render=[&] {
+            Session session;
+            session.graph().setFadeFrames(0);
+            if(!session.load(*store,{}, {2,static_cast<double>(reading.rate),256}))
+                throw std::runtime_error(session.error());
+            session.transport().locate(locate);
+            session.transport().play();
+            if(!session.clips()->prime(std::chrono::seconds(10)))
+                throw std::runtime_error("prime the physical envelope source");
+            std::array<std::array<float,256>,2> pcm{};
+            auto first=locate;
+            for(const auto last : {reading.start,reading.edge-1,reading.edge,reading.edge+1,reading.edge+8}) {
+                const auto offset=first-locate;
+                float* channels[]{pcm[0].data()+offset,pcm[1].data()+offset};
+                session.process({channels,nullptr,2,0,static_cast<std::int32_t>(last-first),offset});
+                first=last;
+            }
+            return pcm;
+        };
+        const auto actual=render();
+        store->db().exec("UPDATE automation_lanes SET time_base=1 WHERE id=1; DELETE FROM automation_data WHERE clip_id=2");
+        const auto physicalStart=decreases ? reading.edge : (wrapping ? reading.middle : reading.start);
+        const auto physicalEnd=decreases ? reading.end : reading.edge;
+        if(!store->putAutomationData(1,std::nullopt,
+                stream({pt(0,0,0),pt(nanos(physicalStart),halfDb,0),pt(nanos(physicalEnd),0,0)},true)))
+            throw std::runtime_error("save the independent literal envelope reference");
+        const auto expected=render();
+        const auto at=static_cast<std::size_t>(reading.edge-locate);
+        std::printf("Clip envelope Bézier %u Hz variant %d: edge %lld expected %lld; signed actual %+.7f/%+.7f expected %+.7f/%+.7f\n",
+                    static_cast<unsigned>(reading.rate),static_cast<int>(edge),static_cast<long long>(boundary),
+                    static_cast<long long>(reading.edge),static_cast<double>(actual[0][at]),static_cast<double>(actual[1][at]),
+                    static_cast<double>(expected[0][at]),static_cast<double>(expected[1][at]));
+        check(actual==expected && expected[0][at]>0 && expected[1][at]<0 && expected[0][at]!=expected[0][at-1],
+              "reopened clip envelope matches the independent signed stereo transition at the Bézier edge");
+    }
+}
+
+void clipEnvelopeLargeHeldRange() {
+    constexpr std::int64_t limit=std::int64_t{1}<<50;
+    constexpr std::int64_t rate=65536;
+    constexpr auto ticks=kQuarter*(limit/rate);
+    rows::Model model;
+    model.tempo={{0,60,0,0}};
+    rows::Clip clip;
+    clip.id=1;
+    clip.trackId=7;
+    clip.kind="midi";
+    clip.posTicks=ticks-kQuarter;
+    clip.lengthTicks=kQuarter;
+    model.clips.push_back(clip);
+    add(model,laneRow(1,0),{pt(0,-12,0)});
+    model.automationData.back().clipId=1;
+    const AutomationProgram exact(model,rate);
+    const auto* lane=exact.lane(1);
+    check(exact.problems().empty() && lane && lane->clipEnvelopes.size()==1 &&
+              lane->clipEnvelopes.front().begin==limit-rate && lane->clipEnvelopes.front().end==limit,
+          "a large exact held clip keeps its accepted exclusive sample at the projection limit");
+    model.clips.front().lengthTicks=2*kQuarter;
+    const AutomationProgram outside(model,rate);
+    const auto* rejected=outside.lane(1);
+    check(rejected && rejected->clipEnvelopes.empty() && hasProblem(outside,"clip time outside supported range"),
+          "a large placement beyond the exact held projection remains refused");
+}
+
 void clipEnvelopeHeldHalfFrame() {
     constexpr std::int64_t tie = 37180, exact = 228;
     constexpr auto rate = 44100;
@@ -921,6 +1073,9 @@ int main(int argc, char** argv) {
         const auto only = argc==2 ? std::string(argv[1]) : std::string{};
         if (only=="--mixed-clip-only") {
             clipEnvelopeMixedStepHalfFrame();
+        } else if (only=="--bezier-clip-envelope-only") {
+            savedClipEnvelopeBezierBoundary();
+            clipEnvelopeLargeHeldRange();
         } else if (only=="--bezier-endpoint-only") {
             savedBezierEndpoint();
         } else {
@@ -932,6 +1087,8 @@ int main(int argc, char** argv) {
             notPlayedYet();
             throughTheStore();
             clipClockBeforeLateTempo();
+            savedClipEnvelopeBezierBoundary();
+            clipEnvelopeLargeHeldRange();
             clipEnvelopeHeldHalfFrame();
             clipEnvelopeHeldLoopHalfFrame();
             clipEnvelopeMixedStepHalfFrame();
