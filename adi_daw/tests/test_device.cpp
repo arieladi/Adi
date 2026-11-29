@@ -442,14 +442,14 @@ using namespace adi;
 using namespace adi::engine;
 
 struct ArrangementRateProbe final : Node {
-    std::function<void()> onNewFormat;
+    std::function<void(double)> onPrepare;
     std::optional<DeviceTransport> clock;
     unsigned blocks = 0;
     double rate = 0;
 
     void prepare(double sampleRate, std::int32_t) override {
-        if (sampleRate == 96000 && onNewFormat)
-            onNewFormat();
+        if (onPrepare)
+            onPrepare(sampleRate);
     }
     bool wantsDeviceTransport() const noexcept override { return true; }
     void process(const NodeIo& io) noexcept override {
@@ -573,6 +573,37 @@ std::unique_ptr<Store> makeArrangementRateProject(const std::filesystem::path& d
 
 enum class ArrangementRatePath { Success, Reopen, Refused, RefusedLocate, RefusedLateLocate, RefusedLoop, RefusedPlayStop, LateLocate, SameSampleLocate, Fallback, SavedLoop };
 
+DeviceTransport checkArrangementRateFirstBlock(ArrangementRateFixture& test, Store& store,
+                                               double rate, std::int64_t expected, bool checkLoop = false) {
+    ArrangementRateFixture reference(store, rate);
+    reference.session.transport().locate(expected);
+    reference.render();
+    if (!reference.probe.clock) throw std::runtime_error("missing new-rate reference clock");
+    const auto refClock = *reference.probe.clock;
+    auto referenceRun = reference.session.transport();
+    referenceRun.play();
+    const auto ready = reference.session.clips()->primeAt(referenceRun, std::chrono::seconds(3));
+    if (!ready) throw std::runtime_error("explicit independent reference warm");
+    reference.render(true);
+    check(reference.driver.readyOnPlay && reference.driver.rendered &&
+          reference.pcm[0] != std::array<float, 32>{} &&
+          reference.pcm[1] != std::array<float, 32>{},
+          "explicit new-rate reference plays distinct nonzero stereo media");
+    test.render(true);
+    check(test.driver.readyOnPlay && test.driver.rendered && test.probe.clock &&
+          test.probe.clock->sample == expected && test.probe.rate == rate,
+          "the first physical block admits the ready media at the projected or explicitly located sample");
+    check(test.probe.clock && std::abs(test.probe.clock->quarterNotes - refClock.quarterNotes) < 1e-12 &&
+          test.pcm == reference.pcm && test.session.transport().position() == expected + 32,
+          "actual hosted phase and every stereo sample match the independent new-rate reference");
+    if (checkLoop)
+        check(test.session.transport().looping() && reference.session.transport().looping() &&
+              test.session.transport().loopBegin() == reference.session.transport().loopBegin() &&
+              test.session.transport().loopEnd() == reference.session.transport().loopEnd(),
+              "the saved loop is projected from the selected new-rate graph without relocating the held cursor");
+    return refClock;
+}
+
 void testArrangementRatePath(Store& store, ArrangementRatePath path) {
     constexpr std::int64_t origin = 127139;
     constexpr std::int64_t projection = 254278;
@@ -613,7 +644,8 @@ void testArrangementRatePath(Store& store, ArrangementRatePath path) {
                             ? explicitTarget : projection;
     int preparations = 0;
     test.driver.useWorkers = path == ArrangementRatePath::Fallback;
-    test.probe.onNewFormat = [&] {
+    test.probe.onPrepare = [&](double rate) {
+        if (rate != 96000) return;
         ++preparations;
         if (preparations != 1) return;
         if (path == ArrangementRatePath::LateLocate || path == ArrangementRatePath::SameSampleLocate || path == ArrangementRatePath::RefusedLateLocate)
@@ -677,32 +709,8 @@ void testArrangementRatePath(Store& store, ArrangementRatePath path) {
     check((test.session.transport().lastLocateRevision() == beforeLocate) == (expected == projection),
           "rate projection and ordinary transport revisions preserve explicit Locate provenance");
 
-    ArrangementRateFixture reference(store, 96000);
-    reference.session.transport().locate(expected);
-    reference.render();
-    if (!reference.probe.clock) throw std::runtime_error("missing new-rate reference clock");
-    const auto refClock = *reference.probe.clock;
-    auto referenceRun = reference.session.transport();
-    referenceRun.play();
-    const auto ready = reference.session.clips()->primeAt(referenceRun, std::chrono::seconds(3));
-    if (!ready) throw std::runtime_error("explicit independent reference warm");
-    reference.render(true);
-    check(reference.driver.readyOnPlay && reference.driver.rendered &&
-          reference.pcm[0] != std::array<float, 32>{} &&
-          reference.pcm[1] != std::array<float, 32>{},
-          "explicit new-rate reference plays distinct nonzero stereo media");
-    test.render(true);
-    check(test.driver.readyOnPlay && test.driver.rendered && test.probe.clock &&
-          test.probe.clock->sample == expected && test.probe.rate == 96000,
-          "the first physical block admits the ready media at the projected or explicitly located sample");
-    check(test.probe.clock && std::abs(test.probe.clock->quarterNotes - refClock.quarterNotes) < 1e-12 &&
-          test.pcm == reference.pcm && test.session.transport().position() == expected + 32,
-          "actual hosted phase and every stereo sample match the independent new-rate reference");
-    if (path == ArrangementRatePath::SavedLoop)
-        check(test.session.transport().looping() && reference.session.transport().looping() &&
-              test.session.transport().loopBegin() == reference.session.transport().loopBegin() &&
-              test.session.transport().loopEnd() == reference.session.transport().loopEnd(),
-              "the saved loop is projected from the selected new-rate graph without relocating the held cursor");
+    const auto refClock = checkArrangementRateFirstBlock(test, store, 96000, expected,
+                                                            path == ArrangementRatePath::SavedLoop);
     if (expected == projection)
         check(std::abs(before.quarterNotes - refClock.quarterNotes) < 1e-12,
               "physical remap retains continuous authored musical phase");
@@ -712,13 +720,157 @@ void testArrangementRatePath(Store& store, ArrangementRatePath path) {
     test.session.transport().play(false);
     const auto stoppedRevision = test.session.transport().revision();
     test.driver.useWorkers = false;
-    test.probe.onNewFormat = {};
+    test.probe.onPrepare = {};
     check(test.core.changeBlockSize(96000, 512, 128).opened &&
           test.session.deviceFormatReady(96000,128) &&
           test.session.graph().stats().published == rebuilt + 1 &&
           test.session.transport().position() == at &&
           test.session.transport().revision() == stoppedRevision,
           "same-rate capacity prepare preserves the exact cursor and revision");
+}
+
+void testStoppedRateDirections(Store& store) {
+    struct Transition {
+        double oldRate, newRate;
+        std::int64_t oldSample, newSample;
+    };
+    constexpr std::array transitions{
+        Transition{96000, 48000, 254279, 127140},
+        Transition{48000, 44100, 127139, 116809},
+        Transition{44100, 48000, 116809, 127139},
+    };
+    for (const auto& change : transitions) {
+        section("stopped Arrangement rate-down and fractional hardware grids");
+        ArrangementRateFixture test(store, change.oldRate);
+        auto& transport = test.session.transport();
+        transport.locate(change.oldSample);
+        test.render();
+        const auto revision = transport.revision();
+        const auto locate = transport.lastLocateRevision();
+        const auto before = test.session.graph().stats().published;
+        check(test.core.changeBlockSize(change.newRate, 512, 64).opened &&
+              test.session.deviceFormatReady(change.newRate, 64) &&
+              test.session.graph().stats().published == before + 1 &&
+              !transport.playing() && transport.position() == change.newSample &&
+              transport.revision() == revision + 1 && transport.lastLocateRevision() == locate,
+              "the stopped cursor installs once at the independently rounded destination frame");
+
+        const auto oldRate = static_cast<std::int64_t>(change.oldRate);
+        const auto newRate = static_cast<std::int64_t>(change.newRate);
+        const auto residual = transport.position() * oldRate - change.oldSample * newRate;
+        check(2 * std::abs(residual) <= oldRate, "projection is within half of a new device frame");
+        checkArrangementRateFirstBlock(test, store, change.newRate, change.newSample);
+    }
+}
+
+void testStoppedRateDistinctGrants(Store& store) {
+    enum class Seek { None, AfterFirst, AfterSecond };
+    struct Recovery {
+        Seek seek;
+        double rate;
+        std::int64_t sample;
+    };
+    constexpr std::array recoveries{
+        Recovery{Seek::None, 44100, 116809},
+        Recovery{Seek::AfterFirst, 44100, 220506},
+        Recovery{Seek::AfterSecond, 44100, 220500},
+        Recovery{Seek::None, 48000, 127139},
+    };
+    for (const auto& recovery : recoveries) {
+        section("successive distinct incompatible grants and explicit recovery");
+        ArrangementRateFixture test(store);
+        auto& transport = test.session.transport();
+        transport.locate(127139);
+        test.render();
+        const auto* oldGraph = test.session.graph().currentGraph();
+        const auto* oldClips = test.session.clips();
+        const auto before = test.session.graph().stats().published;
+        const auto calls = test.probe.blocks;
+        test.probe.onPrepare = [](double sampleRate) {
+            if (sampleRate == 96000 || sampleRate == 88200)
+                throw std::runtime_error("deliberate successive rate refusal");
+        };
+        for (const double refused : {96000.0, 88200.0}) {
+            const auto position = transport.position();
+            const auto revision = transport.revision();
+            const auto locate = transport.lastLocateRevision();
+            check(test.core.changeBlockSize(refused, 512, 64).opened &&
+                  test.core.sampleRate() == refused && !test.session.deviceFormatReady(refused, 64) &&
+                  !test.session.deviceFormatReady(48000, 64) &&
+                  test.session.graph().currentGraph() == oldGraph && test.session.clips() == oldClips &&
+                  test.session.graph().stats().published == before && test.session.spec().sampleRate == 48000 &&
+                  transport.position() == position && transport.revision() == revision &&
+                  transport.lastLocateRevision() == locate,
+                  "a refused distinct grant keeps the installed graph, sources and held seek provenance");
+            const auto stream = test.core.streamTime();
+            test.render(true);
+            check(!test.driver.rendered && test.pcm == decltype(test.pcm){} && test.probe.blocks == calls &&
+                  test.core.streamTime() == stream + 32 && transport.position() == position &&
+                  transport.revision() == revision,
+                  "a refused physical callback stays silent and advances only the hardware stream");
+
+            // Direct test locates are explicitly expressed in the most recent
+            // accepted hardware rate, which stays known even if its graph failed.
+            if (refused == 96000 && recovery.seek == Seek::AfterFirst)
+                transport.locate(480013);
+            if (refused == 88200 && recovery.seek == Seek::AfterSecond)
+                transport.locate(440999);
+        }
+        const auto revision = transport.revision();
+        const auto locate = transport.lastLocateRevision();
+        const auto rebase = recovery.sample != transport.position();
+        const auto preparingOldRate = recovery.rate == 48000;
+        bool prepared = false;
+        test.probe.onPrepare = [&](double rate) { if (rate == recovery.rate) prepared = true; };
+        check(test.core.changeBlockSize(recovery.rate, 512, 64).opened &&
+              prepared && test.session.deviceFormatReady(recovery.rate, 64) &&
+              !test.session.deviceFormatReady(96000, 64) && !test.session.deviceFormatReady(88200, 64) &&
+              test.session.graph().stats().published == before + 1 &&
+              (!preparingOldRate || test.session.graph().currentGraph() != oldGraph) &&
+              transport.position() == recovery.sample && transport.lastLocateRevision() == locate &&
+              transport.revision() == revision + (rebase ? 1u : 0u),
+              "recovery projects only the authoritative rate and reprepares the old grant if restored");
+        checkArrangementRateFirstBlock(test, store, recovery.rate, recovery.sample);
+    }
+}
+
+void testStoppedRateColdAdmission(Store& store) {
+    section("cold changed-rate Arrangement waits before the first audible WAV block");
+    ArrangementRateFixture test(store);
+    auto& transport = test.session.transport();
+    transport.locate(127139);
+    test.render();
+    const auto* oldClips = test.session.clips();
+    bool stalledCandidate = false;
+    test.probe.onPrepare = [&](double rate) {
+        if (rate == 96000 && test.session.clips() && test.session.clips() != oldClips) {
+            test.session.clips()->stallForTest(true);
+            stalledCandidate = true;
+        }
+    };
+    check(test.core.changeBlockSize(96000, 512, 64).opened && stalledCandidate &&
+          test.session.deviceFormatReady(96000, 64) && transport.position() == 254278,
+          "the exact granted graph can be installed while its new WAV pages are still cold");
+
+    const auto revision = transport.revision();
+    const auto fileIo = audio::callbackFileIo.load();
+    g_allocs.store(0);
+    g_counting.store(true);
+    test.render(true);
+    g_counting.store(false);
+    check(test.driver.rendered && !test.driver.readyOnPlay && !transport.playing() &&
+          test.probe.rate == 96000 && test.pcm == decltype(test.pcm){} &&
+          transport.position() == 254278 && transport.revision() == revision &&
+          g_allocs.load() == 0 && audio::callbackFileIo.load() == fileIo,
+          "the cold play request holds the projected cursor without PCM or callback allocation");
+
+    auto* source = test.session.clips();
+    source->stallForTest(false);
+    auto requested = transport;
+    requested.play();
+    if (!source->primeAt(requested, std::chrono::seconds(3)))
+        throw std::runtime_error("warm the held new-rate WAV crop");
+    checkArrangementRateFirstBlock(test, store, 96000, 254278);
 }
 
 void testStoppedArrangementRate() {
@@ -736,6 +888,9 @@ void testStoppedArrangementRate() {
         testArrangementRatePath(*first, path);
     testArrangementRatePath(*second, ArrangementRatePath::Success);
     testArrangementRatePath(*third, ArrangementRatePath::SavedLoop);
+    testStoppedRateDirections(*first);
+    testStoppedRateDistinctGrants(*first);
+    testStoppedRateColdAdmission(*first);
 }
 
 }  // namespace
