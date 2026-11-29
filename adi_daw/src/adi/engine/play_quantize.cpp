@@ -48,7 +48,13 @@ template <class SampleAt>
 std::optional<std::int64_t> releaseAtLine(long double line, long double gridTicks, std::int64_t eventSample,
                                          std::int64_t forgivenessSamples, SampleAt sampleAt) noexcept {
     if (!std::isfinite(line)) return std::nullopt;
-    const auto previous = sampleAt(line * gridTicks);
+    auto previous = sampleAt(line * gridTicks);
+    // An inverse near a ramp or step boundary can land on the next grid.
+    // The forward clock owns the first feasible physical sample.
+    if (previous && *previous > eventSample) {
+        --line;
+        previous = sampleAt(line * gridTicks);
+    }
     if (!previous || *previous > eventSample) return std::nullopt;
     if (eventSample - *previous <= forgivenessSamples) return eventSample;
     const auto next = sampleAt((line + 1) * gridTicks);
@@ -115,11 +121,8 @@ std::optional<std::int64_t> playQuantizeReleaseOnClock(std::int64_t eventSample,
         return clock.exactCeilingSampleAtTick(static_cast<std::int64_t>(tick));
     };
 
-    // The inverse can round onto a grid line whose first feasible sample
-    // is still ahead. Check only its adjacent lines against the exact clock.
-    if (const auto candidate = exactAt(line*grid); candidate && *candidate > eventSample)
-        --line;
-    else if (const auto next = exactAt((line+1)*grid); next && *next <= eventSample)
+    // A held clock may prove that the next line already owns this sample.
+    if (const auto next = exactAt((line+1)*grid); next && *next <= eventSample)
         ++line;
     return releaseAtLine(line,grid,eventSample,forgivenessSamples,
         [&](long double tick) {
