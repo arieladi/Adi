@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Chorus-Ensemble
+
+**PR requested** · `basics/device-panels-chain` · [`ac2747afb3`](https://github.com/arieladi/Adi/commit/ac2747afb35c0fb0ef8f484124c6e5ea71233e59)
+
+The three modes and stereo meter sit above the modulation row, with Amount and Rate prominent. All controls fit on the card.
+
+[Sheet 5](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-5.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved chorus-ensemble](device-panels/chorus-ensemble-sheet.png) | ![Built chorus-ensemble](device-panels/chorus-ensemble.png) |
+
 ## Hybrid Reverb
 
 **PR requested** · `basics/device-panels-chain` · [`748e542c1e`](https://github.com/arieladi/Adi/commit/748e542c1edbc1c4a0f07ec3117423ba7a6cf189)
