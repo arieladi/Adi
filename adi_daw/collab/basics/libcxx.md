@@ -4,6 +4,34 @@ Linux x86-64 with Clang, libc++ and libc++abi 20.1.8. The headless configuration
 
 Dependencies were verified using `adi_daw/tools/fetch_external.sh --build-only`. The window probe uses `--with-juce`.
 
+## 29 November handoff
+
+### Finished and proved
+
+- The restored GitHub connection accepted the pending report for Stretcher `5e5f8583`. The strict Linux Debug gate passed all 295 non-performance headless tests and all three JUCE window suites. The last verified main tip, `411b3a5c`, passed 290 headless tests and all three window suites.
+- All six portability fix branches match their published heads. Main contains the Pitch `0ef9c557e`, Server `5cce0417`, Session `6ebcbd5f` and Library benchmark `b2bd4f79` fixes. The equivalent clip-rate conversion `7c59f39e` and Darwin entropy declaration `b58e4738` are also on main. The Control catalogue's shared-pointer fix was already taken by the Control branch.
+
+### Unfinished
+
+- Run the exact fetched `main` `2c25924b` and Stretcher `107a3ce4` through the full Linux gate. The source merges are recorded separately from test results below.
+- Browser `f3b8691a` remains green headless with 290 tests. Its JUCE shell suite repeats three 90-pixel snapshot failures. The fixture cleanup and the relevant file line are in the result below.
+
+### PR requested
+
+The published fix heads below passed the full headless and window gates and are ready for the corresponding older source tips if those tips need a direct fix. Main already carries these changes.
+
+| Source chain | Ready fix head |
+| --- | --- |
+| `basics/integrate-2` | `libcxx/basics/integrate-2` `39afd389608148eb927b8c2158fd32cf318ebed1` |
+| `control/agent-chain` | `libcxx/control/agent-chain` `f11ae67a1ca3542afdb6254898982c87f6a07388` |
+| `seats/library-chain` | `libcxx/seats/library-chain` `b2bd4f792e24d318241d8e3c85c904bd350ba25d` |
+
+### System-drive cleanup
+
+Recovered 9.29 GiB of available filesystem space, measured from 1.37 GiB to 10.66 GiB free. The deleted files were generated executables in the old verification snapshots, entries in the old GCC compiler cache and the downloaded LLVM package archives. The candidate inventory records each snapshot path, size and unpublished-work check.
+
+Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/workspace/.adi-libcxx-ccache` (734 MiB), and the toolchain and SDK used by the running checks. Kept the repository and worktrees, reports, CTest evidence, recordings and benchmark measurements. If more space is needed, place the active build and cache on a separate drive once one is available.
+
 ## Results
 
 ### 28 November 2026, 21:05 IST — seats/stretcher-chain `5e5f8583392e846a8e01603c1542660b613c3a21`
