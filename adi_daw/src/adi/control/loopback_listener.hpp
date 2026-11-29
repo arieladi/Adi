@@ -41,6 +41,9 @@ public:
     void stop() noexcept;
     [[nodiscard]] std::uint16_t port() const noexcept;
 
+    /// Starts closing one connection, without waiting for the peer.
+    [[nodiscard]] bool disconnect(SessionId);
+
     /// Events have an independent, bounded queue. False means the event
     /// could not be queued. This function never waits for the network.
     [[nodiscard]] bool sendEvent(SessionId, std::string frame);

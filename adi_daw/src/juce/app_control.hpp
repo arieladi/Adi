@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/control/agent_log.hpp"
+#include "adi/control/loopback_listener.hpp"
 #include "adi/control/methods.hpp"
 #include "adi/control/session_discovery.hpp"
 
@@ -31,6 +32,13 @@ struct AppControlOptions {
     std::size_t maxOpsPerMinute = 6000;
 };
 
+struct AppControlClient {
+    LoopbackListener::SessionId id;
+    LoopbackRoute route;
+    std::optional<Tier> grant;
+    bool operator==(const AppControlClient &) const = default;
+};
+
 struct AgentStopReport {
     std::size_t rejectedProposals = 0;
     std::size_t cancelledJobs = 0;
@@ -52,11 +60,21 @@ public:
     void stop();
     void configure(AppControlOptions);
     [[nodiscard]] std::optional<SessionDiscovery> session() const;
+    /// Settings presents these owner-only snapshots without private credentials.
+    [[nodiscard]] std::vector<AppControlClient> clients() const;
+    [[nodiscard]] std::vector<AuditEvent> recentRefusals() const;
+    [[nodiscard]] Tier maximumClientGrant() const;
+    [[nodiscard]] bool setGrant(LoopbackListener::SessionId, Tier);
+    [[nodiscard]] bool revoke(LoopbackListener::SessionId);
+    [[nodiscard]] bool disconnect(LoopbackListener::SessionId);
+    [[nodiscard]] bool rotateToken(std::string& error);
     void attach(ui::ProjectDocument*);
     void tick(ui::ProjectDocument*);
     void setCataloguePlugins(const ui::PluginScan&);
     void setCataloguePresets(std::span<const preset::Entry>);
-    [[nodiscard]] std::vector<ConsentRequest> takeConsentQuestions();
+    [[nodiscard]] bool hasConsentQuestions() const;
+    [[nodiscard]] std::optional<LoopbackListener::SessionId> consentClient(const ConsentRequest &) const;
+    [[nodiscard]] std::vector<ConsentRequest> takeConsentQuestions(bool externalOnly = false);
     [[nodiscard]] bool answerConsent(const ConsentRequest&, ConsentTerm);
     [[nodiscard]] std::vector<QueuedChangeset> proposals() const;
     [[nodiscard]] agent::ApplyResult review(std::string_view id, bool approve);

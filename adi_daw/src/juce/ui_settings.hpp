@@ -135,6 +135,7 @@ class SettingsPanel final : public juce::Component {
     // time the page shows, in place of the `shortcuts.overrides` record's row.
     std::function<std::unique_ptr<juce::Component>()> shortcutKeys;
     juce::Component *shortcutsEditor() const noexcept { return shortcuts_.get(); }
+    std::function<std::unique_ptr<juce::Component>()> clientsPage;
     // Lays the page out again where it stands (the MIDI Ports table grew or shrank), keeping its rows and
     // where it is scrolled to.
     void relayout() { layoutRows(); }
@@ -152,6 +153,7 @@ class SettingsPanel final : public juce::Component {
     std::unique_ptr<juce::Component> audio_;
     std::unique_ptr<juce::Component> midi_;
     std::unique_ptr<juce::Component> shortcuts_;
+    std::unique_ptr<juce::Component> clients_;
     juce::Viewport scroll_;
     juce::Component content_;
     std::vector<std::unique_ptr<SettingRow>> rows_;

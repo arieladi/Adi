@@ -48,6 +48,7 @@ struct McpWork {
 };
 
 struct Client {
+    LoopbackRoute route = LoopbackRoute::Rpc;
     McpEndpoint::Session mcp;
     std::mutex mutex;
     std::condition_variable_any ready;
@@ -164,8 +165,86 @@ public:
         if (listener) listener->stop();
         listener.reset();
         activeSession.reset();
+        for (const auto& [id, scopes] : approved)
+            for (const auto& scope : scopes)
+                (void)ledger.revoke(scope);
+        approved.clear();
         std::lock_guard lock(questionMutex);
         questions.clear();
+    }
+
+    std::vector<AppControlClient> clientSnapshot() {
+        std::vector<AppControlClient> snapshot;
+        {
+            std::lock_guard lock(clientMutex);
+            snapshot.reserve(clients.size());
+            for (const auto& [id, client] : clients)
+                snapshot.push_back({id, client->route, grants.tierOf(client->mcp.credential)});
+        }
+        std::sort(snapshot.begin(), snapshot.end(), [](const AppControlClient& a, const AppControlClient& b) {
+            return a.id < b.id;
+        });
+        return snapshot;
+    }
+
+    bool changeGrant(SessionId id, std::optional<Tier> tier) {
+        if (tier && *tier > currentTier.load()) return false;
+        std::lock_guard lock(clientMutex);
+        const auto found = clients.find(id);
+        if (found == clients.end()) return false;
+        const auto& credential = found->second->mcp.credential;
+        if (grants.tierOf(credential) == tier) return true;
+        if (tier) {
+            grants.grant(credential, *tier);
+        } else {
+            grants.revoke(credential);
+            std::lock_guard questionLock(questionMutex);
+            std::erase_if(questions, [&credential](const ConsentRequest& request) {
+                return request.destination.externalMcp && request.destination.connection == credential;
+            });
+        }
+        const auto detail = "session " + std::to_string(id);
+        service.audit().record({service.now(), tier ? "granted" : "revoked", "external control client", "", 0,
+                                tier ? detail + ", " + std::string(toString(*tier)) : detail});
+        return true;
+    }
+
+    bool clearDisclosures(SessionId id) {
+        const auto found = approved.find(id);
+        if (found == approved.end()) return true;
+        std::erase_if(found->second, [this](const ConsentRequest& scope) { return ledger.revoke(scope); });
+        if (!found->second.empty()) return false;
+        approved.erase(found);
+        return true;
+    }
+
+    void rememberDisclosure(SessionId id, const ConsentRequest& request) {
+        auto& scopes = approved[id];
+        if (std::none_of(scopes.begin(), scopes.end(), [&](const ConsentRequest& previous) {
+                return previous.projectUuid == request.projectUuid &&
+                       previous.destination.endpoint == request.destination.endpoint &&
+                       previous.capability == request.capability && previous.fileBinding == request.fileBinding;
+            })) {
+            scopes.push_back({request.projectUuid, request.destination, request.capability, {}, request.fileBinding});
+        }
+    }
+
+    bool rotateToken(std::string& error) {
+        if (!listener) {
+            error = "the control listener is off";
+            return false;
+        }
+        stop();
+        return start(error);
+    }
+
+    bool refuseRevoked(const Client& client, const Incoming& message, const Reply& reply) {
+        if (message.kind != Incoming::Kind::Request || grants.tierOf(client.mcp.credential))
+            return false;
+        service.audit().record({service.now(), "refused", "external control client", "", errc::NotGranted,
+                                "not granted"});
+        reply(encodeError(message.id, {errc::NotGranted, "not granted", nullptr}));
+        return true;
     }
 
     void attach(ui::ProjectDocument* doc) {
@@ -185,6 +264,7 @@ public:
             auto client = std::make_shared<Client>();
             auto credential = makeSessionToken();
             if (credential.empty()) return;
+            client->route = route;
             client->mcp.credential = std::move(credential);
             client->mcp.readDestination = std::make_shared<ConsentDestination>(
                 ConsentDestination{client->mcp.credential, "external control client", true});
@@ -205,9 +285,9 @@ public:
             auto found = clients.find(id);
             if (found == clients.end()) return;
             client = std::move(found->second);
+            grants.revoke(client->mcp.credential);
             clients.erase(found);
         }
-        grants.revoke(client->mcp.credential);
         client->worker.request_stop();
         service.audit().record({service.now(), "disconnect", "external control client", "", 0, "loopback"});
     }
@@ -239,6 +319,7 @@ public:
                 return work->state.compare_exchange_strong(pending, CallState::Abandoned);
             };
         }
+        if (refuseRevoked(*client, message, reply)) return {};
         if (message.kind == Incoming::Kind::Invalid) {
             reply(encodeError(message.id, message.error));
             return {};
@@ -275,6 +356,7 @@ public:
             }
             auto pending = CallState::Pending;
             if (!work->state.compare_exchange_strong(pending, CallState::Taken)) continue;
+            if (refuseRevoked(client, work->frame, work->reply)) continue;
             client.mcp.receivedAgentEpoch = work->receivedAgentEpoch;
             work->reply(mcp.handle(work->frame, client.mcp, stop));
         }
@@ -308,6 +390,8 @@ public:
     std::unordered_map<SessionId, std::shared_ptr<Client>> clients;
     std::mutex questionMutex;
     std::vector<ConsentRequest> questions;
+    // Owner thread only. A grant restored on the same socket needs fresh disclosure consent.
+    std::unordered_map<SessionId, std::vector<ConsentRequest>> approved;
     std::shared_ptr<LiveProject> live;
     std::unique_ptr<LoopbackListener> listener;
 };
@@ -326,6 +410,30 @@ void AppControl::configure(AppControlOptions options) {
     impl_->currentMinute.store(impl_->options.maxOpsPerMinute);
 }
 std::optional<SessionDiscovery> AppControl::session() const { return impl_->activeSession; }
+std::vector<AppControlClient> AppControl::clients() const { return impl_->clientSnapshot(); }
+std::vector<AuditEvent> AppControl::recentRefusals() const {
+    auto events = impl_->service.audit().snapshot();
+    std::erase_if(events, [](const AuditEvent& event) { return event.kind != "refused"; });
+    return events;
+}
+Tier AppControl::maximumClientGrant() const { return impl_->currentTier.load(); }
+bool AppControl::setGrant(SessionId id, Tier tier) {
+    const auto clients = impl_->clientSnapshot();
+    const auto found = std::find_if(clients.begin(), clients.end(), [id](const AppControlClient& client) {
+        return client.id == id;
+    });
+    if (found == clients.end() || (!found->grant && !impl_->clearDisclosures(id))) return false;
+    return impl_->changeGrant(id, tier);
+}
+bool AppControl::revoke(SessionId id) {
+    if (!impl_->changeGrant(id, std::nullopt)) return false;
+    (void)impl_->clearDisclosures(id);
+    return true;
+}
+bool AppControl::disconnect(SessionId id) {
+    return impl_->listener && revoke(id) && impl_->listener->disconnect(id);
+}
+bool AppControl::rotateToken(std::string& error) { return impl_->rotateToken(error); }
 void AppControl::attach(ui::ProjectDocument* doc) { impl_->attach(doc); }
 
 void AppControl::setCataloguePlugins(const ui::PluginScan& scan) {
@@ -346,13 +454,47 @@ void AppControl::tick(ui::ProjectDocument* doc) {
     if (impl_->live) impl_->live->publishTelemetry(impl_->service.now());
 }
 
-std::vector<ConsentRequest> AppControl::takeConsentQuestions() {
+bool AppControl::hasConsentQuestions() const {
     std::lock_guard lock(impl_->questionMutex);
-    return std::exchange(impl_->questions, {});
+    return std::any_of(impl_->questions.begin(), impl_->questions.end(), [](const ConsentRequest& request) {
+        return request.destination.externalMcp;
+    });
+}
+
+std::optional<LoopbackListener::SessionId> AppControl::consentClient(const ConsentRequest &request) const {
+    if (!request.destination.externalMcp || !impl_->live || impl_->live->projectUuid() != request.projectUuid)
+        return std::nullopt;
+    std::lock_guard lock(impl_->clientMutex);
+    for (const auto &[id, client] : impl_->clients)
+        if (client->mcp.credential == request.destination.connection && impl_->grants.tierOf(client->mcp.credential))
+            return id;
+    return std::nullopt;
+}
+
+std::vector<ConsentRequest> AppControl::takeConsentQuestions(bool externalOnly) {
+    std::lock_guard lock(impl_->questionMutex);
+    if (!externalOnly) return std::exchange(impl_->questions, {});
+    std::vector<ConsentRequest> waiting;
+    for (auto question = impl_->questions.begin(); question != impl_->questions.end();) {
+        if (question->destination.externalMcp) {
+            waiting.push_back(std::move(*question));
+            question = impl_->questions.erase(question);
+        } else {
+            ++question;
+        }
+    }
+    return waiting;
 }
 
 bool AppControl::answerConsent(const ConsentRequest& request, ConsentTerm term) {
-    return impl_->ledger.grant(request, term, nowMicros() / 1'000'000);
+    const auto client = consentClient(request);
+    if (request.destination.externalMcp && !client)
+        return false;
+    if (!impl_->ledger.grant(request, term, nowMicros() / 1'000'000))
+        return false;
+    if (client)
+        impl_->rememberDisclosure(*client, request);
+    return true;
 }
 
 std::vector<QueuedChangeset> AppControl::proposals() const {

@@ -134,13 +134,14 @@ inline std::vector<SettingsTab> build() {
                 add(onto, groupFor(s, onto.name), &s);
                 continue;
             }
+            const auto ownName = page == "Control" ? std::string("Clients") : page;
             auto own = std::find_if(tabs.begin() + static_cast<std::ptrdiff_t>(kLiveTabs.size()), tabs.end(),
-                                    [&page](const SettingsTab &t) { return t.name == page; });
+                                    [&ownName](const SettingsTab &t) { return t.name == ownName; });
             if (own == tabs.end()) {
-                tabs.push_back({page, false, {}});
+                tabs.push_back({ownName, false, {}});
                 own = tabs.end() - 1;
             }
-            add(*own, page, &s);
+            add(*own, ownName, &s);
         }
     }
     // On Live's tabs, Live's groups first, in the order they came: a section, or the tab's own

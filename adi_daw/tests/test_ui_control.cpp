@@ -3,6 +3,7 @@
 #include "juce/ui_headless_peer.hpp"
 #include "juce/ui_shell.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/control/live_project.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/ui/project_document.hpp"
@@ -139,10 +140,15 @@ int run(const std::filesystem::path& folder) {
     decltype(head()) afterDrop;
     std::int64_t originalPosition = 0;
     Json dropPoint, dragStart, dragEnd;
-    UiControl control([&] {
-        return std::vector<UiControl::Window>{{"main", &window, &root}};
+    UiHeadlessRoot otherSurface;
+    std::unique_ptr<AdiWindow> otherWindow;
+    UiControl uiControl([&] {
+        std::vector<UiControl::Window> windows{{"main", &window, &root}};
+        if (otherWindow)
+            windows.push_back({"other", otherWindow.get(), &otherWindow->root()});
+        return windows;
     });
-    Acceptance suite(control);
+    Acceptance suite(uiControl);
     const auto empty = [] { return Json::object(); };
 
     suite.add("ui.elements", empty, [](const Json& result, const juce::Image&) {
@@ -222,6 +228,33 @@ int run(const std::filesystem::path& folder) {
     suite.add("ui.screenshot", empty, [](const Json&, const juce::Image& shot) {
         return shot.isValid() && shot.getWidth() > 0 && shot.getHeight() > 0;
     }, "render the real window from a software peer");
+
+    bool applied = false;
+    suite.add("ui.frames", [&] {
+        auto otherContent = std::make_unique<AdiRootComponent>(
+            document->view(), document->ops(), document->mailbox(), commands, document->views(),
+            document->sessionState(), "other");
+        otherWindow = std::make_unique<AdiWindow>(std::move(otherContent), commands, false);
+        otherSurface.setSize(1000, 720);
+        otherSurface.addAndMakeVisible(*otherWindow);
+        otherWindow->setBounds(otherSurface.getLocalBounds());
+        otherSurface.setVisible(true);
+        otherSurface.addToDesktop(0);
+        otherWindow->root().frame();
+        auto live = control::LiveProject::open(*document, error);
+        if (live) {
+            auto changes = agent::begin(document->store(), "Create the API test track", "test client", 1);
+            OpRequest addition;
+            addition.opType = "track.create";
+            addition.payload = {{"id", 101}, {"kind", "audio"}, {"name", "API track"}, {"index", 0}};
+            changes.ops.push_back(std::move(addition));
+            applied = live->applyChangeset(changes, {}).ok;
+        }
+        return Json::object();
+    }, [&](const Json &, const juce::Image &) {
+        return applied && root.reader().findTrack(101) != nullptr &&
+               otherWindow->root().reader().findTrack(101) != nullptr;
+    }, "CTL-09 both open windows display the API edit on the next frame");
 
     return suite.run();
 }

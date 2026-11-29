@@ -91,13 +91,17 @@ Json callTool(int id, const char* name, const Json& arguments, const char* key) 
         {"_meta", {{std::string(McpEndpoint::kMetaPrefix) + "idempotencyKey", key}}}});
 }
 
-Json exchange(Client& client, const Json& requestFrame) {
+Json exchangeFrame(Client& client, const Json& requestFrame) {
     std::string frame;
     require(client.send(dumpJson(requestFrame)), "send a WebSocket request");
     require(client.read(frame) == httplib::ws::Text, "receive its WebSocket reply");
     auto reply = Json::parse(frame);
     require(reply.at("id") == requestFrame.at("id"), "the reply matches the request id");
-    return reply.at("result");
+    return reply;
+}
+
+Json exchange(Client& client, const Json& requestFrame) {
+    return exchangeFrame(client, requestFrame).at("result");
 }
 
 int toolError(const Json& reply) {
@@ -158,6 +162,111 @@ int bindingHelper() {
     helperSend({{"type", "answer"}, {"id", id}, {"text", "The original project closed"}});
     helperSend({{"type", "ended"}, {"id", id}, {"reason", "completed"}});
     return 0;
+}
+
+void testClientControls() {
+    test::TempDirectory temp("app_control", "clients");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Private song.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open Clients test project: " + error);
+    const auto uuid = document->store().projectUuid();
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.writeDiscoveryFile = true;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    require(app.clients().empty() && !app.session() && !app.rotateToken(error),
+            "the Clients controls cannot start a disabled listener");
+    app.attach(document.get());
+    if (!app.start(error)) throw std::runtime_error("start Clients test listener: " + error);
+    const auto initial = app.session();
+    auto discovery = readSessionDiscovery();
+    require(initial && discovery && discovery->token == initial->token && discovery->port == initial->port,
+            "file pairing advertises the active session");
+    const auto rpcUrl = [](std::uint16_t port) { return "ws://127.0.0.1:" + std::to_string(port) + "/rpc"; };
+    const auto connect = [&](Client& client, const std::string& token) {
+        client.set_bearer_token_auth(token);
+        client.set_connection_timeout(2s);
+        client.set_read_timeout(3s);
+        return owner.roundTrip([&] { return static_cast<bool>(client.connect()); });
+    };
+    const auto call = [&](Client& client, const Json& frame) {
+        return owner.roundTrip([&] { return exchangeFrame(client, frame); });
+    };
+    const auto describe = request(1, "system.describe", Json::object());
+    Client first(rpcUrl(initial->port));
+    require(connect(first, initial->token), "pair the first RPC connection");
+    const auto description = call(first, describe).at("result");
+    require(description.at("server").at("name") == "adi" &&
+            description.at("projects").at(0).at("label") == "project" &&
+            description.dump().find("Private song") == std::string::npos,
+            "the app describes itself before consent without returning a project label");
+    Client second(rpcUrl(initial->port));
+    require(connect(second, initial->token) && call(second, describe).contains("result"),
+            "pair an independent RPC connection");
+    const auto connected = app.clients();
+    require(connected.size() == 2 && connected[0].route == LoopbackRoute::Rpc &&
+            connected[0].grant == Tier::Propose && connected[1].grant == Tier::Propose,
+            "the owner sees both sessions and their initial grants");
+    const auto firstId = connected[0].id;
+
+    const auto read = request(2, "project.read", {{"project", uuid}});
+    require(call(first, read).at("error").at("code") == errc::ConsentRequired,
+            "being connected and granted cannot bypass project disclosure consent");
+    auto questions = app.takeConsentQuestions();
+    require(questions.size() == 1 && app.consentClient(questions.front()) == firstId,
+            "one project disclosure reached the owner for the selected client");
+    require(app.answerConsent(questions.front(), ConsentTerm::UntilRevoked) &&
+            call(first, read).contains("result"), "the standing consent allows the project read");
+
+    const auto proposal = request(3, "changeset.propose",
+        {{"project", uuid}, {"request", "Create a track"}, {"baseHead", nullptr},
+         {"ops", Json::array({{{"op", "track.create"},
+                               {"payload", {{"id", 101}, {"kind", "audio"}, {"name", "New track"},
+                                            {"index", 0}}}}})}});
+    auto parked = std::async(std::launch::async, [&] { return exchangeFrame(first, proposal); });
+    auto turn = owner.takeFor(3s);
+    require(static_cast<bool>(turn), "a request is queued on the owner thread");
+    require(app.revoke(firstId), "the owner revokes one live grant");
+    turn();
+    require(parked.get().at("error").at("code") == errc::NotGranted &&
+            call(first, describe).at("error").at("code") == errc::NotGranted,
+            "the parked request and the very next request both see revocation");
+    require(!app.answerConsent(questions.front(), ConsentTerm::ThisTime) && !app.clients()[0].grant &&
+            app.proposals().empty() &&
+            call(second, describe).contains("result"),
+            "revocation prevents stale disclosure approval and leaves the other session usable");
+    const auto refusals = app.recentRefusals();
+    require(!refusals.empty() && refusals.back().kind == "refused" &&
+            refusals.back().code == errc::NotGranted, "the owner can see the recent refusal");
+    require(!app.setGrant(firstId, Tier::Apply) && app.setGrant(firstId, Tier::Observe) &&
+            call(first, describe).at("result").at("tier") == "observe",
+            "the owner can grant within the app's allowed tier");
+    require(call(first, read).at("error").at("code") == errc::ConsentRequired,
+            "restoring the grant does not restore the revoked disclosure");
+
+    require(app.disconnect(firstId), "the owner disconnects a selected client");
+    std::string closedFrame;
+    require(first.read(closedFrame) == httplib::ws::Fail && call(second, describe).contains("result"),
+            "disconnect closes one socket and keeps the other alive");
+
+    if (!app.rotateToken(error)) throw std::runtime_error("rotate Clients test token: " + error);
+    const auto rotated = app.session();
+    discovery = readSessionDiscovery();
+    require(rotated && discovery && rotated->token != initial->token && discovery->token == rotated->token &&
+            discovery->port == rotated->port && app.clients().empty(),
+            "rotation closes all sessions and replaces the owner-only discovery file");
+    Client expired(rpcUrl(rotated->port));
+    require(!connect(expired, initial->token), "the old token cannot pair after rotation");
+    Client fresh(rpcUrl(rotated->port));
+    require(connect(fresh, rotated->token) && call(fresh, describe).contains("result"),
+            "the replacement token pairs a new client");
+    require(!app.revoke(connected[1].id) && app.clients().size() == 1 &&
+            app.clients()[0].id != connected[1].id && call(fresh, describe).contains("result"),
+            "a selected row from before rotation cannot control a new session");
+    app.stop();
+    require(!readSessionDiscovery(), "disabling the listener removes the owner-only discovery file");
 }
 
 void testAppControl(const std::filesystem::path& executable) {
@@ -391,8 +500,9 @@ void testAppControl(const std::filesystem::path& executable) {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--binding-helper") return bindingHelper();
+        testClientControls();
         testAppControl(std::filesystem::absolute(argv[0]));
-        std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
+        std::puts("PASS -- loopback app control, Clients actions, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {
         std::printf("FAIL -- %s\n", exception.what());

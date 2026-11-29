@@ -527,6 +527,16 @@ void SettingsPanel::showPage(const std::string &name) {
                 headings_.pop_back();
             }
         }
+    if (name == "Clients" && clientsPage && !clients_) {
+        clients_ = clientsPage();
+        if (clients_)
+            content_.addChildComponent(*clients_);
+    }
+    if (clients_) {
+        clients_->setVisible(name == "Clients");
+        if (name == "Clients")
+            order_.push_back(clients_.get());
+    }
     defaults.setEnabled(true);
     rescanPlugins.setVisible(name == "Plug-Ins" && onRescanPlugins != nullptr);
     scroll_.setViewPosition(0, 0);
@@ -567,6 +577,8 @@ void SettingsPanel::find(const juce::String &query) {
         midi_->setVisible(false);
     if (shortcuts_)
         shortcuts_->setVisible(false);
+    if (clients_)
+        clients_->setVisible(false);
     // Restoring defaults is a page's; the results are no page.
     defaults.setEnabled(false);
     rescanPlugins.setVisible(false);
@@ -581,7 +593,7 @@ void SettingsPanel::layoutRows() {
     const int width = std::max(0, scroll_.getWidth() - scroll_.getScrollBarThickness());
     int y = 0;
     for (auto *c : order_) {
-        const int height = c == audio_.get() || c == midi_.get() || c == shortcuts_.get() ? c->getHeight()
+        const int height = c == audio_.get() || c == midi_.get() || c == shortcuts_.get() || c == clients_.get() ? c->getHeight()
                            : dynamic_cast<SettingsHeading *>(c) != nullptr ? SettingsHeading::kHeight
                                                                             : SettingRow::kHeight;
         c->setBounds(0, y, width, height);

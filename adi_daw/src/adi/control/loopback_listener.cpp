@@ -42,6 +42,8 @@ constexpr double kRequestsPerSecond = 50;
 static_assert(CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH == kFrameBytes);
 
 thread_local socket_t readerSocket = INVALID_SOCKET;
+// Settings can keep a row selected while the listener is restarted.
+std::atomic<LoopbackListener::SessionId> nextSession{1};
 
 // The pinned server releases only its listener in stop(). Its connection
 // entry point is virtual and process_request is protected, so we can use
@@ -329,18 +331,26 @@ public:
 
     std::uint16_t port() const noexcept { return port_.load(); }
 
-    bool sendEvent(SessionId id, std::string frame) {
-        std::shared_ptr<Peer> peer;
-        {
-            std::lock_guard lock(sessionsMutex_);
-            const auto entry = sessions_.find(id);
-            if (entry == sessions_.end()) return false;
-            peer = entry->second;
+    bool disconnect(SessionId id) {
+        if (const auto found = findPeer(id)) {
+            found->end(Close::GoingAway);
+            return true;
         }
-        return peer->event(std::move(frame));
+        return false;
+    }
+
+    bool sendEvent(SessionId id, std::string frame) {
+        const auto found = findPeer(id);
+        return found && found->event(std::move(frame));
     }
 
 private:
+    std::shared_ptr<Peer> findPeer(SessionId id) {
+        std::lock_guard lock(sessionsMutex_);
+        const auto entry = sessions_.find(id);
+        return entry == sessions_.end() ? nullptr : entry->second;
+    }
+
     httplib::Server::HandlerResponse preflight(const httplib::Request& request, httplib::Response& response) {
         using Response = httplib::Server::HandlerResponse;
         const auto refuse = [&](int status) {
@@ -385,7 +395,7 @@ private:
         {
             std::lock_guard lock(sessionsMutex_);
             if (sessions_.size() < kConnections && !server_.interrupted()) {
-                session = nextSession_++;
+                session = nextSession.fetch_add(1, std::memory_order_relaxed);
                 sessions_.emplace(session, peer);
             }
         }
@@ -441,7 +451,6 @@ private:
     std::atomic<std::uint16_t> port_{0};
     std::mutex sessionsMutex_;
     std::unordered_map<SessionId, std::shared_ptr<Peer>> sessions_;
-    SessionId nextSession_ = 1;
 };
 
 LoopbackListener::LoopbackListener(LoopbackOptions options, FrameHandler frame, SessionHandler session)
@@ -452,6 +461,7 @@ LoopbackListener::~LoopbackListener() { stop(); }
 bool LoopbackListener::start(std::string& error) { return impl_->start(error); }
 void LoopbackListener::stop() noexcept { impl_->stop(); }
 std::uint16_t LoopbackListener::port() const noexcept { return impl_->port(); }
+bool LoopbackListener::disconnect(SessionId id) { return impl_->disconnect(id); }
 bool LoopbackListener::sendEvent(SessionId session, std::string frame) {
     return impl_->sendEvent(session, std::move(frame));
 }

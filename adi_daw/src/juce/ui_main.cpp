@@ -41,6 +41,7 @@
 #include "app_midi_ports.hpp"
 #include "ui_backup_trash.hpp"
 #include "ui_diagnostic_log.hpp"
+#include "ui_clients.hpp"
 #include "ui_export.hpp"
 #include "ui_floating.hpp"
 #include "ui_project_media.hpp"
@@ -3910,6 +3911,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 settingsWindow_->panel().shortcutKeys = [this]() -> std::unique_ptr<juce::Component> {
                     return std::make_unique<ShortcutsPage>(*commands_);
                 };
+                settingsWindow_->panel().clientsPage = [this] {
+                    return std::make_unique<ClientsPage>([this] { return appControl_.get(); });
+                };
                 settingsWindow_->panel().onChange = [this] {
                     refreshDiagnosticLog();
                     commands_->reload();
@@ -4212,7 +4216,13 @@ class AdiApplication final : public juce::JUCEApplication,
         requestProjectSaveCancellation();
         document_->tick(static_cast<std::int64_t>(juce::Time::getMillisecondCounter()));
         pollAudioExport();
-        if (appControl_) appControl_->tick(document_.get());
+        if (appControl_) {
+            appControl_->tick(document_.get());
+            const bool waiting = appControl_->hasConsentQuestions();
+            if (waiting && !consentNotice_ && root_)
+                root_->say("A client requests project data. Review it in Settings > Clients.");
+            consentNotice_ = waiting;
+        }
         if (root_) {
             root_->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
             if (root_->status.setPlaybackProblems(document_->session().problems()))
@@ -4538,6 +4548,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::unique_ptr<settings::AppSettings> settings_;
     std::unique_ptr<control::AppControl> appControl_;
     std::string controlSettings_;
+    bool consentNotice_ = false;
     std::optional<DiagnosticLog> diagnosticLog_;
     audio::DecodeCacheLimits cacheLimits_;
     std::unique_ptr<AppCommands> commands_;
