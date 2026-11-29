@@ -2352,7 +2352,10 @@ add_test(NAME adi_freeze_group_tests COMMAND adi_freeze_group_tests)
 # step-free controls and a reopen in between.
 add_executable(adi_undo_sequence_tests tests/test_undo_sequences.cpp)
 target_link_libraries(adi_undo_sequence_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_undo_sequence_tests COMMAND adi_undo_sequence_tests)
+# Three parts, so that the seeded walks run side by side.
+add_test(NAME adi_undo_sequence_tests COMMAND adi_undo_sequence_tests sequences)
+add_test(NAME adi_undo_walk_tests COMMAND adi_undo_sequence_tests walks)
+add_test(NAME adi_undo_walk_budget_tests COMMAND adi_undo_sequence_tests budget)
 
 # ADR-0269 d10: the failing tests of the operations that read outside the
 # journal (the time edits, Freeze with arm). They fail until their causes are fixed.

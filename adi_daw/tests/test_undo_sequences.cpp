@@ -805,15 +805,30 @@ void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
 
 }  // namespace
 
-int main() {
+// With no argument, everything. CMake runs it in three parts so that the walks
+// run side by side: "sequences" (the mixed sequence, the net and walks 1 to 4),
+// "walks" (5 to 8) and "budget" (9 to 12, with a small Undo budget).
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const std::string part = argc > 1 ? argv[1] : "";
+    const bool all = part.empty();
+    if (!all && part != "sequences" && part != "walks" && part != "budget") {
+        std::printf("FAILED -- unknown part '%s' (sequences, walks or budget)\n", part.c_str());
+        return 2;
+    }
     try {
-        std::printf("adi_undo_sequence_tests -- ADR-0269: before, Undo, Redo, step-free controls, reopen\n");
-        for (const int reopenAt : {-1, 0, 3, 7, 12, 20}) mixedSequence(reopenAt);
-        sessionLayerStaysOutside();
-        for (std::uint64_t seed = 1; seed <= 8; ++seed) seededWalk(seed, 150, 0);
+        std::printf("adi_undo_sequence_tests %s -- ADR-0269: before, Undo, Redo, step-free controls, reopen\n",
+                    all ? "(all)" : part.c_str());
+        if (all || part == "sequences") {
+            for (const int reopenAt : {-1, 0, 3, 7, 12, 20}) mixedSequence(reopenAt);
+            sessionLayerStaysOutside();
+            for (std::uint64_t seed = 1; seed <= 4; ++seed) seededWalk(seed, 150, 0);
+        }
+        if (all || part == "walks")
+            for (std::uint64_t seed = 5; seed <= 8; ++seed) seededWalk(seed, 150, 0);
         // A small Undo budget: the history is compacted under the walk.
-        for (std::uint64_t seed = 9; seed <= 12; ++seed) seededWalk(seed, 150, 6);
+        if (all || part == "budget")
+            for (std::uint64_t seed = 9; seed <= 12; ++seed) seededWalk(seed, 150, 6);
     } catch (const std::exception& e) {
         std::printf("FAILED -- exception escaped: %s\n", e.what());
         return 1;
