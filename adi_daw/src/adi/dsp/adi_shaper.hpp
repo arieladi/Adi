@@ -5,6 +5,7 @@
 #include "adi/dsp/adi_shaper_drive.hpp"
 #include "adi/dsp/adi_shaper_filter.hpp"
 #include "adi/dsp/adi_shaper_noise.hpp"
+#include "adi/dsp/adi_shaper_pitch.hpp"
 #include "adi/dsp/adi_shaper_reverb.hpp"
 #include "adi/dsp/adi_shaper_follower.hpp"
 #include "adi/dsp/adi_shaper_follower_filter.hpp"
@@ -31,12 +32,13 @@ class AdiShaper {
     static constexpr int modBandParameterCount = 23;
     static constexpr int modStageParameterCount = modHeaderSize + 3 * modBandParameterCount;
     static constexpr int driveBandParameterCount = 16;
-    enum class Stage { Volume, Width, Pan, Filter, Sweep, Drive, Crush, Time, Noise = 9, Reverb };
+    enum class Stage { Volume, Width, Pan, Filter, Sweep, Drive, Crush, Time, Pitch, Noise, Reverb };
     // Saved stage identities also address ranks and curves. Unavailable stages leave holes.
     static constexpr std::array activeStages{Stage::Volume, Stage::Width, Stage::Pan, Stage::Filter,
-                                             Stage::Sweep, Stage::Drive, Stage::Crush, Stage::Time, Stage::Noise, Stage::Reverb};
+                                             Stage::Sweep, Stage::Drive, Stage::Crush, Stage::Time, Stage::Pitch, Stage::Noise, Stage::Reverb};
     static constexpr std::size_t stageCount = activeStages.size();
     static constexpr std::size_t stageSlots = static_cast<std::size_t>(Stage::Reverb) + 1;
+    static constexpr int pitchBandParameterCount = modBandParameterCount - 1;
     static constexpr int noiseBandParameterCount = modBandParameterCount + 5;
     static constexpr int reverbBandParameterCount = modBandParameterCount - 1 + 6;
     static constexpr int timeBandParameterCount = 14;
@@ -51,7 +53,7 @@ class AdiShaper {
                  CrushOn = DriveOn + modHeaderSize + 3 * driveBandParameterCount,
                  BaseCount = CrushOn + modStageParameterCount,
                  TimeOn = BaseCount, TimeEnd = TimeOn + modHeaderSize + 3 * timeBandParameterCount,
-                 NoiseOn = 535, NoiseEnd = NoiseOn + modHeaderSize + 3 * noiseBandParameterCount,
+                 PitchOn = TimeEnd, NoiseOn = PitchOn + modHeaderSize + 3 * pitchBandParameterCount, NoiseEnd = NoiseOn + modHeaderSize + 3 * noiseBandParameterCount,
                  ReverbOn = 625, ReverbEnd = ReverbOn + modHeaderSize + 3 * reverbBandParameterCount,
                  VolumeOrder = 715,
                  WidthFollowerLow = 726, WidthFollowerEnd = WidthFollowerLow + 3 * followerParameterCount,
@@ -113,6 +115,9 @@ class AdiShaper {
                       Primary1, Primary2, Primary3, Primary4, Primary5, Primary6, Primary7, Primary8,
                       Secondary1, Secondary2, Secondary3, Secondary4, Secondary5, Secondary6, Secondary7, Secondary8 };
     static constexpr Param modParam(Stage stage, Band band, ModControl control) noexcept {
+        if (stage == Stage::Pitch)
+            return static_cast<Param>(PitchOn + modHeaderSize + pitchBandParameterCount * static_cast<int>(band)
+                                      + static_cast<int>(control) - ModMix);
         if (stage == Stage::Noise)
             return static_cast<Param>(NoiseOn + modHeaderSize + noiseBandParameterCount * static_cast<int>(band)
                                       + static_cast<int>(control));
@@ -134,9 +139,8 @@ class AdiShaper {
         return static_cast<Param>(modParam(Stage::Reverb, band, Secondary8) + 1 + static_cast<int>(option));
     }
     static constexpr bool hasParameter(int id) noexcept {
-        return (id >= MasterMix && id < TimeEnd) || (id >= NoiseOn && id < ReverbEnd)
-            || (id >= VolumeOrder && id <= orderParam(Stage::Time))
-            || (id >= orderParam(Stage::Noise) && id <= orderParam(Stage::Reverb))
+        return (id >= MasterMix && id < ReverbEnd)
+            || (id >= VolumeOrder && id <= orderParam(Stage::Reverb))
             || (id >= WidthFollowerLow && id <= TriggerSmoothing)
             || (id >= FilterLowOffset && id <= FilterHighOffset)
             || (id >= SweepLowOffset && id <= SweepHighOffset)
@@ -370,6 +374,7 @@ class AdiShaper {
     std::array<AdiShaperSweep, 3> sweeps_;
     std::array<AdiShaperDrive, 3> drives_;
     std::array<AdiShaperCrush, 3> crush_;
+    std::array<AdiShaperPitch, 3> pitch_;
     std::array<AdiShaperNoise, 3> noise_;
     std::array<std::array<float, 2>, 3> noiseFilters_{{{.254f, 1}, {.254f, 1}, {.254f, 1}}};
     std::array<AdiShaperReverb, 3> reverb_;

@@ -29,6 +29,8 @@ static_assert(Shaper::PanLowGainLaw == 924 && Shaper::PanMidGainLaw == 925 && Sh
 static_assert(Shaper::driveParam(Band::High, Shaper::OutputTrim) + 1 == Shaper::CrushOn);
 static_assert(Shaper::modParam(Stage::Crush, Band::High, Shaper::Secondary8) + 1 == Shaper::BaseCount);
 static_assert(Shaper::orderParam(Stage::Volume) == 715 && Shaper::orderParam(Stage::Crush) == 721);
+static_assert(Shaper::PitchOn == 463 && static_cast<int>(Stage::Pitch) == 8);
+static_assert(Shaper::modParam(Stage::Pitch, Band::High, Shaper::Secondary8) + 1 == Shaper::NoiseOn);
 static_assert(Shaper::NoiseOn == 535 && Shaper::NoiseEnd == 625);
 static_assert(Shaper::noiseParam(Band::High, Shaper::NoiseLowPass) + 1 == Shaper::NoiseEnd);
 static_assert(Shaper::ReverbOn == 625 && Shaper::ReverbEnd == 715);
@@ -39,8 +41,8 @@ static_assert(Shaper::hasParameter(415) && Shaper::hasParameter(624) && Shaper::
 static_assert(static_cast<int>(Stage::Time) == 7 && Shaper::TimeOn == 415 && Shaper::TimeEnd == 463);
 static_assert(Shaper::timeParam(Band::High, Shaper::Time8) + 1 == Shaper::TimeEnd);
 static_assert(static_cast<int>(Stage::Noise) == 9 && static_cast<int>(Stage::Reverb) == 10);
-static_assert(Shaper::stageCount == 10 && Shaper::stageSlots == 11);
-static_assert(Shaper::orderParam(Stage::Time) == 722 && !Shaper::hasParameter(723));
+static_assert(Shaper::stageCount == 11 && Shaper::stageSlots == 11);
+static_assert(Shaper::orderParam(Stage::Time) == 722 && Shaper::orderParam(Stage::Pitch) == 723);
 static_assert(Shaper::orderParam(Stage::Noise) == 724 && Shaper::orderParam(Stage::Reverb) == 725);
 static_assert(Shaper::TriggerLowMode == 753 && Shaper::TriggerSmoothing == 763);
 static_assert(Shaper::followerParam(Band::High, Shaper::FollowerRelease) + 1 == Shaper::WidthFollowerEnd);
@@ -1863,7 +1865,7 @@ void reverbReturnCrossings() {
 
 void reverbReturnMix() {
     Shaper legacy;
-    for (int id = Shaper::TimeEnd; id < Shaper::NoiseOn; ++id) {
+    for (int id = Shaper::TriggerSmoothing + 1; id < Shaper::FilterLowOffset; ++id) {
         check(!Shaper::hasParameter(id), "gap between saved stage ranges has no control");
         legacy.set(static_cast<Shaper::Param>(id), 1);
     }
