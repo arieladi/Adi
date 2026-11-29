@@ -27,6 +27,11 @@ said plainly in its row.
   errors). Linux GCC/Clang and macOS run later in CI.
 - The five validators run before each push.
 
+On 29 November the Linux workspace had no route to build PC slot 19. The
+native Windows checks below use GitHub's Windows runners and an isolated
+verification branch. The checks select the exact source commit and require
+MSVC `/WX`. The landing chain carries the application and tests.
+
 ## Rounds
 
 | Round | Item | Chain head | What changed | How it was proved | State |
@@ -46,21 +51,36 @@ said plainly in its row.
 | 2 | Base moved to main | `2f12c0124` (merge below it) | `land/basics-1128c` is now an ancestor of `origin/main`, so BASE is `origin/main`; merged at `629a48341`, no conflicts. The local branch `held/server-chain` is checked out in round 1's worktree, so this round works on a local `r2/server-chain` and pushes to `origin/held/server-chain` (same for the log). | merge clean | done |
 | 2 | The app's hosting owner, engine half (Next step 1) | `2f12c0124` | New `src/juce/net_plugin_pairing.{hpp,cpp}`: `PluginServerPairings`, the app-local pairing store: address + protocol (`adps-v1` or `audiogridder`) to connection id + server fingerprint, in `config/<app>/plugin-servers/pairings.json`, an owner-only file written through the AGT-03 private-file helpers (`control::detail::writeConsentFile`, its lock). Read at every lookup, so a pairing removed by another process is gone at once; an invalid file pairs nothing and is never overwritten; at most 64 records; an empty connection id is made (`pair-` + 32 hex). New `src/juce/net_plugin_owner.{hpp,cpp}`: `PluginServerHosting`, the one owner: `PluginHostingLeases(ConsentLedger(file))`, the pairing store, `PluginServerCatalogue(pluginServerCataloguePath(app))`, and `loader()` = `makePluginServerLoader(app, cataloguedPluginServerResolver(catalogue, pairings.lookup()), leases.authorizer())`; the loader shares the owner's state and may outlive it. `ui_main.cpp`: a `hosting_` member beside `loader_`; the three sites now call `loader_.fn(hosting_.loader())` (export render, project open, new project); `refreshPluginHosting()` from the 20 ms timer calls `refresh()` once a second (it touches no file while no remote device holds a lease). `play.cpp`: the player uses the same owner and records no grant (B is still open). CMake: both sources in `adi_control`; `adi_play` and `adi_play_render_tests` link `adi_control`. The `localVst3` argument stays empty: see Next step 4. | `adi_plugin_hosting_tests` gains `pairings()` (round trip, replace, second protocol, bad protocol/host/fingerprint refused, removal by another owner, audio thread refused, invalid file pairs nothing and survives a new pairing) and `owner()` against an in-process loopback listener that accepts and closes: unpaired, paired for the other protocol, paired with no cached list each refuse by name with no socket and no question; catalogued asks one question naming the paired connection, fingerprint, address and app; This time then connects to the paired port exactly once and the offline load fails by name with no local fallback; a live load with the grant spent falls back to the local loader; after another owner unpairs, nothing connects or asks. | slot 19, mode all: pending (below) | check pending |
 
+| Round | Item | Chain head | What changed | How it was proved | State |
+|---|---|---|---|---|---|
+| 2 | Main merge and app-owner check | `0afb1ce3c` | Merged `origin/main` through #850. The app's offline export retains both the hosting loader and main's output transaction, cancellation lease and plug-in hold-off. | MSVC `/WX` application and UI suites passed on the original published round-2 head `2f12c0124`. Exact merged native check is running. [Published round 2](https://github.com/arieladi/Adi/actions/runs/46277114550) · [Merged round 2](https://github.com/arieladi/Adi/actions/runs/46277561895) | Native exact check pending. |
+| 3 | Hosting authorization and refresh | `b60abe5ff2` | A single ledger transaction authorizes the load and determines its term. The owner publishes leases under the lock used by revoke and refresh. Unreadable ledgers end standing streams. The app uses a monotonic clock for its refresh interval. | Three assertions failed against the prior implementation. They pass with the fix, and an independently consumed This-time lease keeps streaming. Full strict Linux headless passed. | Native exact check pending. |
+| 3 | Real player loopback proof | `32ab100f46` | Added a named CTest for the unchanged player and a real CLAP module hosted in a second process. It uses an isolated test ledger and pairing store. | Linux Debug `/Werror` player and fixture CTests passed at the final chain head. Real render, 100 ms withheld reply, named disconnect, retained output and fallback measurements are below. | Native exact check pending. |
+| 3 | Hosting consent isolation | `0dd4a44645` | The ledger binds a hosting grant to the sending app and exact transport, address and fingerprint. Recipients with the same identifiers on a different app or transport need approval. Grants from the earlier held implementation need approval again. | Four assertions failed against the prior scope. The strict final hosting suite passed all 82 assertions, consent passed 75, and admission passed 27. Full strict Linux headless passed. | Native exact check pending. |
+
+The final `0dd4a44645` Linux GCC Debug build passed with `ADI_WERROR=ON`,
+libstdc++ assertions, Pd and acceptance enabled. All **370 tests** selected
+by `ctest -LE performance` passed in 347.34 seconds, with zero skips. The
+six current validators and all four compiled SPEC layout checks passed.
+The exact native headless and player/app jobs are running. [Final native check](https://github.com/arieladi/Adi/actions/runs/46278583916)
+
 ## The gate, where it stands
 
-1. Plays as a device through ADI's player: proved at the engine (Session, the render queue, WAV export)
-   against a loopback server in a second process: `adi_remote_session_tests` (actual CLAP, all compensated
-   samples equal to local), `adi_native_plugin_host_tests`, `adi_remote_tcp_playback_tests`, all green on
-   MSVC. Round 2 wired the owner into the application and `adi_play` (`loader_.fn(hosting_.loader())`):
-   a device row on a paired, catalogued and granted server now loads remotely in the shipped program.
-   Nothing in the program yet **makes** a pairing, a catalogue refresh or a grant (the window's half needs
-   a picture; `adi_play` flags need answer B), so in practice it still takes the local fallback until one
-   of those lands.
-2. Opened without the server, loads the plug-in locally: proved (`withRemoteDevices`, the live fallback
-   and the named placeholder in `adi_remote_session_tests`). It is also what the shipped app does today.
-3. Never a socket on the audio thread: guarded and counted in the socket layer this round.
-4. Offline render waits and fails by name: proved (`adi_remote_session_tests` render and disconnect,
-   leading-silence preflight).
+1. The real `adi_play` opened a paired and catalogued native CLAP device through
+   the app's hosting owner and the consent ledger. A test helper prepares only the
+   private fixture profile. The player rendered 3,072 stereo frames at 48 kHz.
+   Its PCM matched the local CLAP render bit for bit after the declared 64-frame
+   link delay. The public grant flag remains the director's choice B.
+2. `adi_play --dry --save-state` opened a project carrying the same remote
+   device identity with the paired port unavailable. It loaded the exact
+   installed CLAP descriptor and saved the real fixture's `0x02` chunk.
+   DEV-25 still supplies the full VST3 class-ID lookup.
+3. The live stall, recovery and disconnect fixture exercises the TCP worker
+   under the callback socket guard. The test passes in the full Linux run.
+4. The real player waited through a 100 ms withheld reply and published only
+   after release. A separate mid-render disconnect named `Native host test` and
+   `server #7` and left a pre-existing WAV byte-for-byte intact. The Session
+   render and leading-silence regressions also pass in the full Linux run.
 
 What needs two machines: a physical-link latency and jitter reading and PTP between two clocks
 (ADR-0107 d5); a stock server across a real LAN with a real interface; mDNS discovery across a real
@@ -71,9 +91,9 @@ switch. Everything else above runs on one machine over loopback.
 1. ~~The app's hosting owner, engine half.~~ Built in round 2 (`PluginServerHosting`,
    `PluginServerPairings`, rows above). What a stock-server pairing's fingerprint proves still depends on
    question A; the store records what its owner gives it and decides nothing.
-2. `adi_play` options to pair a loopback server and grant This time from the command line, with a test
-   that plays the native CLAP fixture server through `adi_play --render` and compares it to the local
-   render. That is gate 1 through ADI's own player without the window.
+2. The real `adi_play --render` test is in the chain. Its private test helper
+   seeds pairing, catalogue and This-time consent via the engine APIs. Public
+   CLI options to pair a loopback server and grant This time still await B.
 3. The window's half (consent prompt from `takeQuestions`/`answer`, the server list, Revoke in the
    Privacy list) needs pictures agreed first (ADR-0243): not to be built before the director's sheet.
 4. DEV-25's full-class-ID lookup for the VST3 fallback and the trusted stock parameter map (call sites
