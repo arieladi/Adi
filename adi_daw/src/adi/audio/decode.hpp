@@ -189,5 +189,8 @@ private:
 /// is returned without constructing the cache: the clip worker's one call.
 [[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source);
 [[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source,std::stop_token);
+/// The returned decode pin belongs to the supplied cache, or the default
+/// cache when no owner is supplied.
+[[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source,std::stop_token,DecodeCache*);
 
 }  // namespace adi::audio

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
-#include "adi/audio/warp.hpp"
+#include "adi/audio/decode.hpp"
+#include "adi/audio/progressive_decode.hpp"
+#include "adi/audio/warp_render_cache.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/transients.hpp"
 #include <cstring>
@@ -11,12 +13,16 @@
 #include <array>
 #include <random>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <new>
 #include <numbers>
 #include <stop_token>
+#include <thread>
 #include <type_traits>
 static_assert(!std::is_default_constructible_v<adi::audio::PreparedWarp> && !std::is_copy_constructible_v<adi::audio::PreparedWarp>);
 namespace {std::atomic<unsigned> callbackAllocations{0};}
@@ -348,6 +354,123 @@ void reverseR3OutputPrefix() {
     }
 }
 
+struct PausedWarpDecode {
+    void checkpoint() {
+        std::unique_lock lock(mutex);
+        if (entered) return;
+        entered = true;
+        wake.notify_all();
+        (void)wake.wait_for(lock,std::chrono::seconds(20),[&] { return released; });
+    }
+
+    void waitUntilEntered() {
+        std::unique_lock lock(mutex);
+        if (!wake.wait_for(lock,std::chrono::seconds(15),[&] { return entered; }))
+            throw std::runtime_error("the prepared Warp worker did not enter the FLAC decoder");
+    }
+
+    void release() {
+        {
+            const std::lock_guard lock(mutex);
+            released = true;
+        }
+        wake.notify_all();
+    }
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool entered = false;
+    bool released = false;
+};
+
+std::shared_ptr<const audio::WarpResult> waitForPreparedWarp(const std::shared_ptr<const audio::WarpTask>& task) {
+    if (!task) throw std::runtime_error("the prepared Warp worker did not accept a task");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    do {
+        if (const auto result = task->result()) return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    throw std::runtime_error("timed out waiting for prepared Warp");
+}
+
+void queuedPreparedWarp(bool abandonRunning) {
+    test::TempDirectory temporary{"warp","cancel-queue"};
+    PausedWarpDecode checkpoint;
+    audio::DecodeCacheHooks hooks;
+    hooks.checkpoint = [&] { checkpoint.checkpoint(); };
+    audio::DecodeCache cache(temporary.path()/"decode",{1ULL<<30,0},std::move(hooks));
+    audio::WarpRenderCache worker(cache);
+    struct ReleaseOnExit {
+        PausedWarpDecode& checkpoint;
+        ~ReleaseOnExit() { checkpoint.release(); }
+    } release{checkpoint};
+
+    const auto source = temporary.path()/"tone.flac";
+    std::filesystem::copy_file(std::filesystem::path(__FILE__).parent_path()/"fixtures"/"decode"/"tone16.flac",source);
+    constexpr std::uint32_t wavFrames = 256;
+    const auto wavSource = [&](const char* name,float sample) {
+        const auto path = temporary.path()/name;
+        std::array<float,wavFrames> pcm;
+        pcm.fill(sample);
+        audio::WavWriter writer(path,48000,1,audio::WavFormat::Float32);
+        writer.write(pcm.data(),wavFrames);
+        writer.close();
+        return path;
+    };
+    const auto planFor = [&](const std::filesystem::path& path,std::uint32_t rate,std::uint64_t frames) {
+        audio::WarpRenderPlan plan;
+        plan.source = path;
+        plan.workFolder = temporary.path()/"prepared";
+        plan.sourceFrames = frames;
+        plan.outputRate = rate;
+        plan.mode = audio::WarpMode::RePitch;
+        plan.anchors = {{0,0},{frames,frames}};
+        return plan;
+    };
+
+    const auto info = audio::inspectPcm(source);
+    if (!info.frames || !*info.frames) throw std::runtime_error("missing FLAC fixture frames");
+    const auto compressed = planFor(source,info.sampleRate,*info.frames);
+    const auto next = planFor(wavSource("next.wav",.5f),48000,wavFrames);
+    auto first = worker.request(compressed);
+    checkpoint.waitUntilEntered();
+    std::shared_ptr<const audio::WarpTask> sentinel, replacement;
+    if (abandonRunning) {
+        const std::weak_ptr<const audio::WarpTask> active = first;
+        first.reset();
+        auto rejoined = worker.request(compressed);
+        check(rejoined && rejoined == active.lock() && !rejoined->result(),
+              "the same Warp recipe rejoins the running decode before supersession");
+        rejoined.reset();
+        sentinel = worker.request(next);
+        first = active.lock();
+        replacement = worker.request(compressed);
+        check(first && replacement && first != replacement,
+              "a later exact Warp request receives a fresh task after supersession");
+    } else {
+        auto abandoned = worker.request(planFor(wavSource("discard.wav",-.5f),48000,wavFrames));
+        sentinel = worker.request(next);
+        check(abandoned && sentinel && !abandoned->result() && !sentinel->result(),
+              "both new Warp tasks wait behind the real blocked decode");
+    }
+    checkpoint.release();
+
+    const auto old = waitForPreparedWarp(first);
+    const auto current = waitForPreparedWarp(sentinel);
+    if (abandonRunning) {
+        const auto recovered = waitForPreparedWarp(replacement);
+        check(old->error == audio::WarpError::Cancelled && !old->prepared && *recovered,
+              "only the superseded unowned decode cancels and the replacement succeeds");
+    } else {
+        check(static_cast<bool>(*old),"the still-owned running decode completes");
+    }
+    const auto pcm = *current ? read(*current->prepared) : std::vector<float>{};
+    check(pcm.size() == wavFrames && pcm[128] > .4f,
+          "the still-owned queued Warp task renders its signed PCM");
+    check(cache.entries().size()==3 && cache.stats().decodes == 1,
+          "only the retained decode and two retained Warp renders enter the cache");
+}
+
 void guardsAndLifetime() {
     test::TempDirectory temporary{"warp","guards"};const auto source=temporary.path()/"source.wav";
     std::vector<float> silence(4800,0);
@@ -370,4 +493,4 @@ void guardsAndLifetime() {
           audio::callbackFileIo.load()==io && !std::filesystem::exists(changed.workFolder),"callback refuses before allocation or file I/O");
 }
 }
-int main(){try{markerCodec();renderModes();rePitch();nativeModesAndOnsets();formants();reverseR3OutputPrefix();guardsAndLifetime();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{markerCodec();renderModes();rePitch();nativeModesAndOnsets();formants();reverseR3OutputPrefix();guardsAndLifetime();queuedPreparedWarp(false);queuedPreparedWarp(true);}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
