@@ -333,6 +333,100 @@ void unwarpedTempoChanges() {
     }
 }
 
+void bezierNearestClipEdges() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr auto width = quarter / 256;
+    constexpr int block = 128;
+    constexpr std::uint32_t mediaFrames = 256;
+    constexpr std::int64_t source = 17;
+    struct Reading { std::uint32_t rate; double bpm; std::int64_t before, edge, after; };
+    // For the +1 Bézier from b to 2b, x = 2s - s² and the integral is
+    // 60 * (2 * atan(s) - log(1+s²)) / b seconds. Integrate the 2b
+    // continuation separately to obtain the last column.
+    constexpr std::array readings{Reading{44100,0x1.a4d2b64890dfbp+6,22022,22073,22123},
+                                  Reading{48000,0x1.a535cd49f7b30p+6,23948,24003,24057},
+                                  Reading{96000,0x1.a54228329711cp+6,47890,48001,48108}};
+    for (const auto& reading : readings) {
+        for (const bool startAtBoundary : {false,true}) {
+            Fixture f(reading.rate,2,mediaFrames);
+            for (std::size_t i=1; i<f.media.size(); i+=2) f.media[i]=-f.media[i];
+            {
+                audio::WavWriter writer(f.dir.path()/"audio.wav",reading.rate,2,audio::WavFormat::Float32);
+                writer.write(f.media.data(),mediaFrames);
+                writer.close();
+            }
+            f.add(1,0,64,source,mediaFrames-static_cast<std::uint32_t>(source));
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map");
+                SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)");
+                tempo.bind(1,reading.bpm);
+                tempo.bind(2,quarter);
+                tempo.bind(3,2*reading.bpm);
+                tempo.exec();
+                SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,"
+                                          "length_ticks=? WHERE id=1");
+                clip.bind(1,startAtBoundary ? quarter : quarter-width);
+                clip.bind(2,width);
+                clip.exec();
+            }
+            const auto path=f.store->path();
+            if (!f.store->close()) throw std::runtime_error("close saved musical audio placement");
+            f.store.reset();
+            StoreError error{};
+            f.store=Store::open(path,error);
+            if (!f.store) throw std::runtime_error("reopen saved musical audio placement");
+            const auto first=startAtBoundary ? reading.edge : reading.before;
+            const auto end=startAtBoundary ? reading.after : reading.edge;
+            const auto locate=first-3;
+            const auto render = [&] {
+                Session player;
+                player.graph().setFadeFrames(0);
+                if (!player.load(*f.store,{}, {2,static_cast<double>(reading.rate),block}))
+                    throw std::runtime_error(player.error());
+                player.transport().locate(locate);
+                player.transport().play();
+                if (!player.clips()->prime(std::chrono::seconds(10)))
+                    throw std::runtime_error("prime the reopened musical audio clip");
+                std::array<float,2*block> pcm{};
+                float* out[]{pcm.data(),pcm.data()+block};
+                player.process({out,nullptr,2,0,block,0});
+                return pcm;
+            };
+            const auto actual=render();
+            const auto nanos = [&](std::int64_t frame) {
+                return (frame*1'000'000'000+reading.rate/2)/reading.rate;
+            };
+            {
+                SQLite::Statement clip(f.store->db(),"UPDATE clips SET time_base=1,pos_ns=?,length_ns=?,"
+                                                    "pos_ticks=NULL,length_ticks=NULL WHERE id=1");
+                clip.bind(1,nanos(first));
+                clip.bind(2,nanos(end)-nanos(first));
+                clip.exec();
+            }
+            const auto physical=render();
+            std::array<float,2*block> expected{};
+            for (auto frame=first; frame<end; ++frame) {
+                const auto input=static_cast<std::size_t>(source+frame-first)*2;
+                const auto output=static_cast<std::size_t>(frame-locate);
+                expected[output]=f.media[input];
+                expected[output+block]=f.media[input+1];
+            }
+            const auto firstHeard=std::find_if(actual.begin(),actual.begin()+block,[](float x) { return x!=0; });
+            const auto lastHeard=std::find_if(actual.rbegin()+block,actual.rend(),[](float x) { return x!=0; }).base();
+            std::printf("Bézier %s %u Hz: physical span [%lld,%lld), musical [%lld,%lld)\n",
+                        startAtBoundary ? "Start" : "End",static_cast<unsigned>(reading.rate),
+                        static_cast<long long>(first),static_cast<long long>(end),
+                        static_cast<long long>(locate+(firstHeard-actual.begin())),
+                        static_cast<long long>(locate+(lastHeard-actual.begin())));
+            check(physical==expected,"literal nanosecond placement preserves the independent signed crop and silence");
+            check(actual==expected,startAtBoundary
+                ? "musical Start preserves exact signed PCM on both sides of the rounded Bézier endpoint"
+                : "musical End preserves exact signed PCM on both sides of the rounded Bézier endpoint");
+        }
+    }
+}
+
 void unwarpedBezierTempoEdit() {
     constexpr int samples = 600;
     constexpr std::int64_t start = 2 * textproj::kPPQ;
@@ -2588,6 +2682,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="placement")placement();
         if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
         if(only=="all" || only=="unwarped-bezier-tempo")unwarpedBezierTempoEdit();
+        if(only=="all" || only=="bezier-nearest-edges")bezierNearestClipEdges();
         if(only=="all" || only=="unwarped-tempo-lead")unwarpedTempoEditLeadIn();
         if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
