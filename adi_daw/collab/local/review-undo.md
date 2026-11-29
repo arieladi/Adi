@@ -31,7 +31,14 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
 - **The walk alone at `b1d26df28`** (with tracks, moves, resizes, Duplicate Time, Reverse), slot 1, 06:48
   to 07:04: build OK, **passed** (395 s).
 - Validators at `d91b4dd6f` (run here): schema, ops, pd, ci, parity all ok.
-- **Full check (mode all) at `d91b4dd6f`**: started 07:06; the result follows below when it finishes.
+- **Full check (mode all) at `d91b4dd6f`** (the widened walk in its three parts), slot 1, 07:05 to 07:52.
+  Validators ok. Core: build OK with warnings as errors, **291 of 295 passed**, 4 failed:
+  `adi_undo_declared_reads_tests` **as intended** (the same fifteen lines as round 2, nothing else);
+  `adi_library_tests` (the 120 s timeout of every full run tonight); `adi_warp_playback_tests` ("prime
+  warped project", which passed alone in round 2: load); `adi_ui_document_tests` (only "first save names
+  the active project", the background-save timing line round 2 saw pass and fail). **The three walk parts
+  passed** (`adi_undo_sequence_tests`, `adi_undo_walk_tests`, `adi_undo_walk_budget_tests`), and so did
+  `adi_agent_log_tests` and `adi_link_playback_tests` this time. UI: build OK, **4 of 4 passed**.
 
 ### What the widened walk proves, and what it does not
 
