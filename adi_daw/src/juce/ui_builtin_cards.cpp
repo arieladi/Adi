@@ -16,6 +16,7 @@
 #include "builtin_cards/vocoder.hpp"
 #include "builtin_cards/shaper.hpp"
 #include "builtin_cards/oneshot.hpp"
+#include "builtin_cards/sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,7 +53,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot};
+        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
@@ -404,6 +405,7 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
         card.graph = card.decoration = card.meter = {};
         return false;
     }
+    if (sample && data->uid == "org.adidaw.builtin.sampler") card.selection.index[2] = sample->slot - 1;
     const auto body = juce::Rectangle<int>{0, kTitleHeight, authoredWidth(*view, getHeight()), getHeight() - kTitleHeight};
     card.graph = place(body, view->graph);
     card.decoration = place(body, view->decoration);
@@ -421,7 +423,7 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
                 classic ? .0001 + .9999 * builtin_card::value(*data, "4", 1.) : 1.,
                 .0001 + .9999 * builtin_card::value(*data, "6", 1.), classic && builtin_card::value(*data, "5") >= .5});
         } else {
-            sample->setCardPresentation(false);
+            sample->setCardPresentation(data->uid == "org.adidaw.builtin.sampler");
         }
     }
     for (std::size_t selectorIndex = 0; selectorIndex < card.selectors.size(); ++selectorIndex) {
@@ -651,7 +653,9 @@ bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
     }
     if (card.profile->decorate && !card.decoration.isEmpty()) {
         const auto snapshot = strip.root.current();
-        card.profile->decorate(graphics, card.decoration.toFloat(), *data, card.selection, snapshot.get());
+        auto selection = card.selection;
+        if (sample && data->uid == "org.adidaw.builtin.sampler") selection.index[2] = sample->slot - 1;
+        card.profile->decorate(graphics, card.decoration.toFloat(), *data, selection, snapshot.get());
     }
     return true;
 }
