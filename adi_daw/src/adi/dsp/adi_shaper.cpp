@@ -1221,9 +1221,9 @@ AdiShaper::PanHistory::Tap AdiShaper::PanHistory::tap(double position, double ra
     }
     if (current == 1.f || frames.empty()) return result;
     // Retain the calibrated default tap exactly, including its fractional moving read.
-    const double far = std::abs(position);
-    const double ms = rangeMs == 2.f ? far * (.710640 + far * (-.505011 + far * 1.794401))
-                    : far == 1. ? rangeMs : panDelayMs(std::min(1., far * rangeScale));
+    const double distance = std::abs(position);
+    const double ms = rangeMs == 2.f ? distance * (.710640 + distance * (-.505011 + distance * 1.794401))
+                    : distance == 1. ? rangeMs : panDelayMs(std::min(1., distance * rangeScale));
     const double delay = ms * (.001 * rate);
     result.age = static_cast<std::size_t>(delay);
     result.fraction = constant ? 0. : delay - static_cast<double>(result.age);
@@ -1232,10 +1232,10 @@ AdiShaper::PanHistory::Tap AdiShaper::PanHistory::tap(double position, double ra
 
 void AdiShaper::PanHistory::process(const Tap& tap, float& left, float& right) noexcept {
     if (transfer) {
-        float& far = tap.channel == 0 ? left : right;
-        float& near = tap.channel == 0 ? right : left;
-        near += tap.crossfeed * far;
-        far *= 1.f - tap.crossfeed;
+        float& delayedChannel = tap.channel == 0 ? left : right;
+        float& directChannel = tap.channel == 0 ? right : left;
+        directChannel += tap.crossfeed * delayedChannel;
+        delayedChannel *= 1.f - tap.crossfeed;
     } else {
         left *= tap.gain.left;
         right *= tap.gain.right;
@@ -1249,8 +1249,8 @@ void AdiShaper::PanHistory::process(const Tap& tap, float& left, float& right) n
         const float a = read(tap.age);
         const float historical = tap.fraction == 0. ? a :
             static_cast<float>(a + tap.fraction * (static_cast<double>(read(tap.age + 1)) - a));
-        auto& far = tap.channel == 0 ? left : right;
-        far = historical + current * (far - historical);
+        auto& delayedChannel = tap.channel == 0 ? left : right;
+        delayedChannel = historical + current * (delayedChannel - historical);
     }
     head = (head + 1) & mask;
 }
