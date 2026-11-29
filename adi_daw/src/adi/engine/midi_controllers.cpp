@@ -123,8 +123,13 @@ struct Clock {
         return arrangement->positionAtSeconds(static_cast<long double>(sample) / rate);
     }
     double elapsedTicks(double sample, std::int64_t origin) const noexcept {
-        if (hasRamp)
-            return static_cast<double>(rampTick(sample) - static_cast<long double>(origin));
+        if (hasRamp) {
+            // Curve values need the fractional inverse inside a real ramp.
+            // Keep the existing inverse for held values and placement bounds.
+            const auto rampPosition = arrangement->rampTickAtFrame(sample);
+            const auto position = rampPosition ? static_cast<long double>(*rampPosition) : rampTick(sample);
+            return static_cast<double>(position - static_cast<long double>(origin));
+        }
         const auto &step = atSample(sample);
         return difference(step.tick, origin) + (sample - step.sample) * step.speed;
     }
