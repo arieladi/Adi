@@ -1262,6 +1262,12 @@ bool LaunchAudioRuntime::hasCarriedFadeCapacity(LaunchAudioDriver& driver, const
         !driver.launcher_.hasFadedRun(tracks_.data()[other]);
 }
 
+std::int64_t LaunchAudioRuntime::stopCaptureTrack() const noexcept {
+    // A two-track observer has exactly one saved Fade track. In a solo
+    // runtime front() and back() are the same track.
+    return savedFadeTracks_.front() ? tracks_.front() : tracks_.back();
+}
+
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,
         LaunchBlock previous, LaunchBlock candidate, const Transport& transport, const TimedSceneLatency& latency) noexcept {
     if (active_ || outgoing.active_ || !beforeClock_ || !project_->stored() ||
@@ -1590,7 +1596,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     const auto frames = block.frames;
     active_ = frames > 0 && frames <= maxFrames_ && transport.playing();
     stopEndpointToObserve_.reset();
-    stopCaptureBpm_ = active_ && project_->stored() && tracks_.size() == 1 && !beforeClock_ &&
+    const bool twoTrackStop = active_ && fixedTempoBpm && tracks_.size() == 2 && twoTrackZeroSourceDelay_ &&
+        savedFadeTracks_.front() != savedFadeTracks_.back() &&
+        !driver.launcher_.hasFadedRun(savedFadeTracks_.front() ? tracks_.back() : tracks_.front());
+    stopCaptureBpm_ = active_ && project_->stored() && (tracks_.size() == 1 || twoTrackStop) && !beforeClock_ &&
         !transport.looping() && !block.preparedScene && streamSample >= 0 &&
         streamSample <= std::numeric_limits<std::int64_t>::max()-frames ? fixedTempoBpm : 0;
     stopCaptureFrames_ = stopCaptureBpm_ ? frames : 0;
@@ -2135,6 +2144,9 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     }
     for (const auto& planned : context.paired)
         if (planned.reader && !planned.admitted) planned.reader->releaseCue();
+    if (stopEndpointToObserve_ && tracks_.size() == 2 &&
+        !hasCarriedFadeCapacity(driver,*trackRanges(stopCaptureTrack())))
+        stopEndpointToObserve_.reset();
     observedStopEndpoint_.reset();
 }
 
@@ -2201,7 +2213,7 @@ void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioPro
         edge.oldFramesSinceStart, edge.oldVelocity * driver.gains_.currentMultiplier(edge.track, edge.oldRun),
         media.pcmRevision(), {edge.sample,edge.oldClockAnchorTick,edge.oldClockAnchorSourceTick}, pinned, sourceEnd};
     if (observedStopEndpoint_ && edge.explicitImmediateStopTrack && edge.newClip == 0 &&
-        edge.oldFramesUntilMusicalEnd == 0 && offset == 0 && !pinned) {
+        edge.oldFramesUntilMusicalEnd == 0 && offset == 0 && !pinned && edge.track == stopCaptureTrack()) {
         const auto& observed = *observedStopEndpoint_;
         const auto* rendered = trackRanges(edge.track);
         if (rendered && observed.clip == pcm && observed.reader == pcm->warpPageReader() &&
@@ -2283,7 +2295,8 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         ranges.items.data()[ranges.size++] = {offset, frames, pcm, firstSource,
             velocity, fadeElapsed, warp, sourceEnd, exact};
         if (stopCaptureBpm_ && offset+frames == stopCaptureFrames_ && !exact && pcm && section.run &&
-            fadeElapsed >= 0 && gain.before == gain.after && pcm->stereoOutput() && pcm->latencySamples() == 0) {
+            fadeElapsed >= 0 && gain.before == gain.after && pcm->stereoOutput() && pcm->latencySamples() == 0 &&
+            section.track == stopCaptureTrack()) {
             if (const auto* reader = pcm->warpPageReader(); reader &&
                 reader->player().sourceEndsAt(section.endSourceTick) &&
                 (reader->player().isRePitch() || reader->player().isBeats() || reader->player().isTexture()) &&
@@ -2363,7 +2376,7 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
     io.numOut = node.channels;
     io.out = node.out;
     io.out64 = node.out64;
-    const auto* stopCandidate = stopEndpointToObserve_ && node.blockOffset == 0 && io.numOut == 2 &&
+    const auto* stopCandidate = stopEndpointToObserve_ && track == stopCaptureTrack() && node.blockOffset == 0 && io.numOut == 2 &&
         io.frames == stopCaptureFrames_ && ranges.tailCount == 0 &&
         ((io.out && io.out[0] && io.out[1]) || (io.out64 && io.out64[0] && io.out64[1])) ?
         &*stopEndpointToObserve_ : nullptr;

@@ -290,6 +290,7 @@ private:
     };
     [[nodiscard]] TrackRanges* trackRanges(std::int64_t track) noexcept;
     [[nodiscard]] bool hasCarriedFadeCapacity(LaunchAudioDriver&, const TrackRanges&) const noexcept;
+    [[nodiscard]] std::int64_t stopCaptureTrack() const noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,
                                std::int32_t frames) noexcept;
     void fadeOut(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchTransition&, std::int32_t offset,
