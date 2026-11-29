@@ -70,8 +70,8 @@ long double integral(long double start, long double finish, long double change,
     if (x <= 0) return 0;
     if (shape == 0) {
         const auto relativeChange = change * x / start;
-        if (relativeChange >= -.5L) return std::log1p(relativeChange) / change;
-        // Preserve a positive endpoint too small to survive subtraction from the start.
+        if (relativeChange >= -.5L && std::isfinite(relativeChange)) return std::log1p(relativeChange) / change;
+        // Use the two endpoints if the ratio overflowed or lost a small end BPM.
         const auto bpm = remainingX * start + x * finish;
         return (std::log(bpm) - std::log(start)) / change;
     }
@@ -121,6 +121,16 @@ long double rampSeconds(const TempoEvent& left, const TempoEvent& right, long do
         return integral(span.firstBpm,span.lastBpm,change,tension,fraction(span,at),remaining);
     };
     return 60 * (ticks / ticksPerQuarter) * (elapsed(tick) - elapsed(static_cast<long double>(left.posTicks)));
+}
+
+template<class Float>
+Float linearRampTickAdvance(Float bpm, Float slope, Float elapsed) noexcept {
+    const auto exponent = slope * elapsed * static_cast<Float>(ticksPerQuarter) / 60;
+    // A large growth factor can overflow before multiplying by the small
+    // initial BPM. Add its logarithm before exponentiating in that case.
+    constexpr auto safeExponent = std::numeric_limits<Float>::max_exponent10 * static_cast<Float>(2.3);
+    if (exponent > safeExponent) return (std::exp(std::log(bpm) + exponent) - bpm) / slope;
+    return bpm / slope * std::expm1(exponent);
 }
 
 double segmentSeconds(const TempoEvent& left, const TempoEvent& right, std::int64_t tick) noexcept {
@@ -646,7 +656,7 @@ double WarpArrangementClock::rampTickAtFrame(const Segment& segment, double fram
     const double firstBpm = segmentBpm(left, right, static_cast<long double>(left.posTicks));
     if (tension == 0) {
         const double slope = (span.lastBpm - span.firstBpm) / static_cast<double>(span.lastTick - span.firstTick);
-        return startTick + firstBpm / slope * std::expm1(slope * elapsed * ticksPerQuarter / 60);
+        return startTick + linearRampTickAdvance(firstBpm,slope,elapsed);
     }
 
     // Newton steps use the derivative of the same integral as placement.
@@ -722,7 +732,7 @@ TempoTickPosition WarpArrangementClock::positionAtFrameExact(std::int64_t frame)
     if (tension == 0) {
         const auto slope = change / static_cast<long double>(spanLength);
         const auto bpm = startBpm + change * normalized(0);
-        offset = bpm / slope * std::expm1(slope * elapsed * ticksPerQuarter / 60);
+        offset = linearRampTickAdvance(bpm,slope,elapsed);
     } else {
         const auto scale = 60.0L * static_cast<long double>(spanLength) / ticksPerQuarter;
         const auto remaining = [&](long double candidate) noexcept {
