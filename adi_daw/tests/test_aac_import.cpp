@@ -13,6 +13,7 @@
 #include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
+#include "scoped_environment.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -179,6 +180,14 @@ void capturedAacPrefix() {
     if (!aacCodecAvailable()) return; // decode() already checks native availability.
     constexpr std::uint64_t previewFrames = 16384;
     test::TempDirectory temp{"aac_import", "captured_prefix"};
+#if defined(_WIN32)
+    const test::ScopedPathVariable scopedTemp(L"TEMP", temp.path());
+    const test::ScopedPathVariable scopedTmp(L"TMP", temp.path());
+#else
+    const test::ScopedPathVariable scopedTemp("TMPDIR", temp.path());
+#endif
+    check(fs::equivalent(fs::temp_directory_path(), temp.path()),
+          "AAC private stage inventory belongs only to this test process");
     const auto stages = pendingAacStages();
     for (const std::string name : {"mono", "stereo"}) for (const bool adts : {false, true}) {
         const auto extension = adts ? ".aac" : ".m4a";

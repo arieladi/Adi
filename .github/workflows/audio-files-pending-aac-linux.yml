@@ -35,7 +35,7 @@ jobs:
           build="$RUNNER_TEMP/adi-aac-linux"
           test_temp="$RUNNER_TEMP/adi-aac-linux-tmp"
           mkdir -p "$test_temp"
-          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 4 -LE performance
+          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 3 -LE performance
       - name: Confirm the AAC fixtures used the real Linux codec
         run: |
           set -euo pipefail
