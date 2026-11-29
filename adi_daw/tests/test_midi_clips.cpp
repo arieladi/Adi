@@ -2539,6 +2539,128 @@ void sessionControllerAndNoteNearRampHalfFrame() {
     }
 }
 
+void midiBezierEndpointEdges() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr auto width = quarter / 256;
+    struct Reading { double rate, bpm; std::int64_t tick, center; bool bezier; };
+    // For shape +1 from b to 2b the endpoint frame is 60*rate*(pi/2 - log(2))/b.
+    // The independent endpoint integrals are just below the half, while the next
+    // tick goes beyond it. At 67.5 BPM, tick 9/64 of a quarter is exactly 1/8 s.
+    constexpr std::array readings{Reading{44100,0x1.a4d2b64890dfbp+6,quarter,22073,true},
+                                  Reading{48000,0x1.a535cd49f7b30p+6,quarter,24003,true},
+                                  Reading{96000,0x1.a54228329711cp+6,quarter,48001,true},
+                                  Reading{44100,67.5,9*quarter/64,5513,false}};
+    for (const auto& reading : readings) {
+        const auto left = reading.center - (reading.bezier ? 0 : 1);
+        const auto right = reading.center + (reading.bezier ? 1 : 0);
+        const std::array expected{left,reading.center,right,reading.center};
+        for (const bool hardware : {false,true}) {
+            Fixture f(reading.rate,257);
+            f.clip(1,0,width,4*width);
+            auto& db=f.store->db();
+            {
+                db.exec("DELETE FROM tempo_map");
+                SQLite::Statement tempo(db,reading.bezier
+                    ? "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)"
+                    : "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,0,0)");
+                tempo.bind(1,reading.bpm);
+                if (reading.bezier) {
+                    tempo.bind(2,quarter);
+                    tempo.bind(3,2*reading.bpm);
+                }
+                tempo.exec();
+                SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=? WHERE id=1");
+                clip.bind(1,reading.tick-2*width);
+                clip.exec();
+            }
+            const auto makeNote = [](std::uint8_t key,std::int64_t start,std::int64_t end) {
+                NoteRecord note{};
+                note.note_id=key;
+                note.key=key;
+                note.start_ticks=start;
+                note.dur_ticks=end-start;
+                note.channel=3;
+                note.vel_on=93;
+                note.vel_off=37;
+                note.probability=10000;
+                return note;
+            };
+            const auto notes = writeStream<NoteRecord>(FourCC::Notes,std::vector{
+                makeNote(60,2*width-1,3*width),makeNote(61,2*width,3*width),
+                makeNote(62,2*width+1,3*width),makeNote(63,width,2*width)});
+            if (!f.store->putEventStream(1,"notes",notes)) throw std::runtime_error("save Bézier endpoint notes");
+            for (int side=-1; side<=1; ++side) {
+                const std::array points{controllers::Point{0,0,.25},controllers::Point{0,2*width+side,.75}};
+                const auto program=controllers::prepareWrite(*f.store,1,3,8+side,points);
+                if (!program.ok || !controllers::commitPrepared(*f.store,program).ok)
+                    throw std::runtime_error("save the boundary and neighboring controllers");
+            }
+            if (hardware) connectMidiHardware(*f.store);
+            const auto path=f.store->path();
+            if (!f.store->close()) throw std::runtime_error("close saved MIDI endpoint project");
+            f.store.reset();
+            StoreError error{};
+            f.store=Store::open(path,error);
+            if (!f.store) throw std::runtime_error("reopen the MIDI endpoint project");
+            const WarpArrangementClock clock(rows::readModel(*f.store).tempo,reading.rate);
+            check(!clock.exactSampleAtTick(reading.tick) &&
+                      clock.nearestSampleAtTick(reading.tick-1)==left &&
+                      clock.nearestSampleAtTick(reading.tick)==reading.center &&
+                      clock.nearestSampleAtTick(reading.tick+1)==right,
+                  "the shared clock agrees with the independent endpoint and both neighboring ticks");
+            f.load();
+            HardwareTrace trace;
+            f.clock=reading.center-128;
+            f.session.transport().locate(f.clock);
+            f.render(257,{},hardware ? &trace.sink : nullptr);
+
+            std::array<std::int64_t,4> edges{};
+            std::array<std::int64_t,3> controllers{};
+            bool order=false;
+            if (hardware) {
+                const auto received=std::span(trace.words).first(trace.size);
+                const auto at=[&](std::uint32_t word) {
+                    return std::ranges::find(received,word,&HardwareTrace::Word::value);
+                };
+                const auto time=[&](std::uint32_t word) {
+                    const auto hit=at(word);
+                    return hit==received.end() ? -1 : hit->sample;
+                };
+                constexpr std::uint32_t noteOn=0x20963c5du, noteOff=0x20863f25u, controller=0x20b6075fu;
+                edges={time(noteOn),time(noteOn+0x100),time(noteOn+0x200),time(noteOff)};
+                controllers={time(controller),time(controller+0x100),time(controller+0x200)};
+                order=at(noteOff)<at(controller+0x100) && at(controller+0x100)<at(noteOn+0x100);
+            } else {
+                const auto received=std::span(f.instrument->heard).first(f.instrument->count);
+                const auto at=[&](EventType type,std::uint32_t key) {
+                    return std::ranges::find_if(received,[&](const Heard& heard) {
+                        return heard.e.type==type && (type==EventType::Controller
+                            ? heard.e.paramId==key && heard.e.value==.75 : heard.e.dim==key);
+                    });
+                };
+                const auto time=[&](EventType type,std::uint32_t key) {
+                    const auto hit=at(type,key);
+                    return hit==received.end() ? -1 : hit->clock;
+                };
+                edges={time(EventType::NoteOn,60),time(EventType::NoteOn,61),time(EventType::NoteOn,62),
+                       time(EventType::NoteOff,63)};
+                controllers={time(EventType::Controller,7),time(EventType::Controller,8),time(EventType::Controller,9)};
+                order=at(EventType::NoteOff,63)<at(EventType::Controller,8) &&
+                      at(EventType::Controller,8)<at(EventType::NoteOn,61);
+            }
+            std::printf("%s %s %.0f Hz: note edges %lld/%lld/%lld, release %lld, CC %lld/%lld/%lld\n",
+                        reading.bezier ? "Bézier" : "Exact tie",hardware ? "hardware" : "hosted",reading.rate,
+                        static_cast<long long>(edges[0]),static_cast<long long>(edges[1]),
+                        static_cast<long long>(edges[2]),static_cast<long long>(edges[3]),
+                        static_cast<long long>(controllers[0]),static_cast<long long>(controllers[1]),
+                        static_cast<long long>(controllers[2]));
+            check(edges==expected,"musical note attacks and release use the shared sample around the endpoint");
+            check(controllers==std::array{left,reading.center,right} && order,
+                  "saved controller edges share the clock and arrive between the release and attack");
+        }
+    }
+}
+
 void sessionControllerFractionalRamp() {
     constexpr double rate = 48000, tickFrames = 8.5;
     constexpr std::int64_t grid = 64, rampTick = 7, left = rampTick-1, right = rampTick+1;
@@ -3717,6 +3839,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "controller-ramps") sessionControllerRamps(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "controller-ramp-midpoint-half-frame") sessionControllerAndNoteNearRampHalfFrame(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "midi-bezier-nearest-edges") midiBezierEndpointEdges(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-fractional-ramp") sessionControllerFractionalRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }

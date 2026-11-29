@@ -1103,14 +1103,12 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             // Knots before the timeline origin need a nonnegative sample.
             const auto sampleAt = [&](std::int64_t tick, bool clampNegative) {
                 if (clip.timeBase == 0) {
-                    if (const auto held = tempo.exactSampleAtTick(tick)) return *held;
-                } else if (literalStart && tick == origin) {
-                    return *literalStart;
+                    const auto sample = tempo.nearestSampleAtTick(tick,sampleLimit);
+                    if (!sample) throw std::runtime_error("MIDI time outside supported range");
+                    return *sample;
                 }
-                const auto tickSeconds = tempo.ticksToSeconds(tick);
-                // Musical notes use the absolute tempo clock directly.
-                // Adding and subtracting Start can move a near-half-frame note.
-                const auto seconds = clip.timeBase == 0 ? tickSeconds : startSeconds + tickSeconds - tempoAtOrigin;
+                if (literalStart && tick == origin) return *literalStart;
+                const auto seconds = startSeconds + tempo.ticksToSeconds(tick) - tempoAtOrigin;
                 return checkedSample(clampNegative ? std::max(0.0,seconds) : seconds,rate);
             };
             const auto at = [&](std::int64_t local) { return sampleAt(origin+local,false); };
