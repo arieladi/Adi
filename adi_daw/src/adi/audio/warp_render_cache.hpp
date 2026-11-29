@@ -30,6 +30,7 @@ struct ReverseTerminalRequest {
     std::filesystem::path source;
     media::FileRevision revision;
     ReverseTerminalSpan span;
+    std::optional<WarpInputChannel> selectedChannel{};
     friend bool operator==(const ReverseTerminalRequest&, const ReverseTerminalRequest&) = default;
 };
 

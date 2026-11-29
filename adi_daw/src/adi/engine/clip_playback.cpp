@@ -1604,7 +1604,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 a->srcLenFrames<=static_cast<std::int64_t>(nativeOutputRawPages)*clip->pageFrames;
             const bool checkTerminalBacking = terminalState && !pitch && a->reverse &&
                 (warpMode == audio::WarpMode::Complex || warpMode == audio::WarpMode::ComplexPro) &&
-                source->format == "wav" && a->formantShift == 0 && a->transposeSemis == 0 && a->channelMode == 0 &&
+                source->format == "wav" && a->formantShift == 0 && a->transposeSemis == 0 && a->channelMode <= 2 &&
                 row.timeBase == 0 && !row.loopEnabled && !row.endMarkerTicks && row.contentOffsetTicks > 0;
             if (candidateOnly && !checkTerminalBacking) return;
             auto& opened = readers[clip->path];
@@ -1797,6 +1797,13 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         for (auto& anchor : spec.anchors)
                             anchor = {last.sourceFrame-anchor.sourceFrame,last.outputFrame-anchor.outputFrame};
                     }
+                    std::optional<audio::WarpInputChannel> selectedChannel;
+                    if (clip->channels == 2 &&
+                        (spec.mode == audio::WarpMode::Tones || spec.mode == audio::WarpMode::Complex ||
+                         spec.mode == audio::WarpMode::ComplexPro)) {
+                        if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
+                        else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;
+                    }
                     const bool nativeIdentity = clip->reader && spec.mode == audio::WarpMode::Beats &&
                         clip->sourceRate == clip->rate && spec.transposeSemis == 0 && spec.formantScale == 1 &&
                         std::all_of(spec.anchors.begin(), spec.anchors.end(), [](const auto& anchor) {
@@ -1820,9 +1827,10 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                                     clip->reader->parsedRevision) {
                                     const auto span = audio::reverseTerminalSpan(spec,clip->sourceRate,clip->channels,
                                         static_cast<std::uint64_t>(first),static_cast<std::uint64_t>(count));
-                                    if (span) {
+                                    if (span && (!selectedChannel || span->outputFrames == span->sourceFrames)) {
                                         try {
-                                            const audio::ReverseTerminalRequest request{clip->path,*clip->reader->parsedRevision,*span};
+                                            const audio::ReverseTerminalRequest request{
+                                                clip->path,*clip->reader->parsedRevision,*span,selectedChannel};
                                             if (terminalState->request != request) {
                                                 if (candidateOnly) return;
                                                 terminalState->clear();
@@ -1868,13 +1876,6 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         if (pitch) {
                             pitchWarp = std::move(spec);
                         } else {
-                            std::optional<audio::WarpInputChannel> selectedChannel;
-                            if (clip->channels == 2 &&
-                                (spec.mode == audio::WarpMode::Tones || spec.mode == audio::WarpMode::Complex ||
-                                 spec.mode == audio::WarpMode::ComplexPro)) {
-                                if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
-                                else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;
-                            }
                             auto task = audio::requestWarp(std::move(spec),selectedChannel);
                             if(!task)throw std::runtime_error("cannot request Warp preparation here");
                             auto& shared = warpedReaders[task.get()];
