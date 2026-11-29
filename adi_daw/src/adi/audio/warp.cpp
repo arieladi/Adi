@@ -257,6 +257,12 @@ void renderTexture(const WarpRenderPlan& plan,WavReader& reader,WavWriter& write
     }
 }
 
+void selectStereoWarpInput(float* pcm,std::uint32_t frames,WarpInputChannel channel) noexcept {
+    const auto selected = channel == WarpInputChannel::Right ? 1u : 0u;
+    for (std::size_t frame = 0; frame < frames; ++frame)
+        pcm[2*frame+(1-selected)] = pcm[2*frame+selected];
+}
+
 template<class Read, class Write>
 void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t channels,
               Read&& readSource,Write&& write,std::stop_token stop,
@@ -297,11 +303,7 @@ void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t 
     auto read=[&](std::uint64_t position,std::uint32_t frames) {
         cancelled(stop);
         readSource(plan.sourceStart + position,interleaved.data(),frames);
-        if (channels == 2 && selectedChannel) {
-            const auto selected = *selectedChannel == WarpInputChannel::Right ? 1u : 0u;
-            for (std::size_t frame = 0; frame < frames; ++frame)
-                interleaved[2*frame+(1-selected)] = interleaved[2*frame+selected];
-        }
+        if (channels == 2 && selectedChannel) selectStereoWarpInput(interleaved.data(),frames,*selectedChannel);
         for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<channels;++channel)
             planes[channel][frame]=std::isfinite(interleaved[static_cast<std::size_t>(frame)*channels+channel])?interleaved[static_cast<std::size_t>(frame)*channels+channel]:0;
     };
@@ -430,6 +432,12 @@ bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     if (!terminal) return false;
     const auto pageDistance=(span.outputFrames-1)/span.pageFrames-span.first/span.pageFrames;
     return pageDistance<=1;
+}
+
+bool exactReverseTerminalRequest(const ReverseTerminalRequest& input) noexcept {
+    return exactReverseTerminal(input.span) && (!input.selectedChannel ||
+        (input.span.outputFrames==input.span.sourceFrames &&
+        (*input.selectedChannel==WarpInputChannel::Left || *input.selectedChannel==WarpInputChannel::Right)));
 }
 }
 
@@ -983,7 +991,7 @@ private:
         if (state.stop.stop_requested()) return {};
         const auto& input = state.request;
         const auto& span = input.span;
-        if (!exactReverseTerminal(span)) return {};
+        if (!exactReverseTerminalRequest(input)) return {};
         std::optional<media::FileRevision> parsed;
         WavReader reader(input.source,parsed);
         if (parsed != input.revision || reader.sampleRate() != 96000 ||
@@ -991,7 +999,8 @@ private:
         struct Read {
             WavReader& reader;
             const media::FileRevision& revision;
-        } read{reader,input.revision};
+            std::optional<WarpInputChannel> selectedChannel;
+        } read{reader,input.revision,input.selectedChannel};
         const WarpPcmReader source{&read,[](void* context,std::uint64_t first,float* pcm,std::uint32_t frames) {
             auto& inputRead = *static_cast<Read*>(context);
             std::error_code error;
@@ -999,6 +1008,7 @@ private:
             inputRead.reader.seek(first);
             if (inputRead.reader.read(pcm,frames) != frames || inputRead.reader.revision(error) != inputRead.revision)
                 throw std::runtime_error("changed Warp terminal source");
+            if (inputRead.selectedChannel) selectStereoWarpInput(pcm,frames,*inputRead.selectedChannel);
         }};
         ReverseTerminalPcm pcm{};
         const std::span output{pcm.data(),static_cast<std::size_t>(span.frames)*2};
@@ -1053,7 +1063,7 @@ private:
 
 std::shared_ptr<const ReverseTerminalTask> WarpRenderCache::requestReverseTerminal(
     std::uint64_t owner,const ReverseTerminalRequest& input) noexcept {
-    if (onAudioThread || !owner || !exactReverseTerminal(input.span)) return {};
+    if (onAudioThread || !owner || !exactReverseTerminalRequest(input)) return {};
     try {
         static ReverseTerminalWorker worker;
         return worker.request(owner,input);
