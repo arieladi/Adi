@@ -1,4 +1,5 @@
 PR requested · basics/device-chain at `80be659692df79c47596d340594937f5eb5dfb4b`
+PR requested · basics/browser-chain at `9d97ef6b4d63d3d134c4b600b1d0cab96e3724f7`
 
 # Basics integration
 
@@ -23,6 +24,29 @@ Renamed the sample-assignment callback’s local to `samplePath` so it does not 
 Linux GCC 14 Debug with JUCE, Pd and warnings as errors built every target, including `adi_app` and `adi_play`. The display-free Shell and Document focus passed 2/2. The complete non-performance, dedicated display-free window, and acceptance runs passed 385/385, 19/19, and 3/3. Six validators, the landing-check helper tests and all 15 Node helper tests passed.
 
 The published head passed the native Windows MSVC `/WX` build with JUCE enabled and Pd disabled. The Windows peerless step passed 26 of 27 suites. Shell failed its inherited SC-313 assertion about desktop-wide always-on-top, and the workflow skipped the subsequent native smoke. Main now has `6071c9346cdeaa3f4a9b612bee5de916fde7563d`, which tests hidden native window ownership independently of activation and passed in #853. The clean merge-tree check against current main contains that fixture and both Device cases. The single Device source push remains at the head above. [Exact Windows job](https://github.com/arieladi/Adi/actions/runs/46280936518/job/141403748970) [Landed SC-313 fix](https://github.com/arieladi/Adi/commit/6071c9346cdeaa3f4a9b612bee5de916fde7563d)
+
+### Browser
+
+Merged main `17faaa0ea062b2831c05b17101f0349ce9270eda` into owner tip `f3b8691a03a369a7a336a8681ec7559c8647f366` as `e97d58ebe776f475b9442b1449df084de8c48b3c`. The first full gate passed. After #853 landed, `9d97ef6b4d63d3d134c4b600b1d0cab96e3724f7` merged current main `ad3fcbebd28e7d77fdcfd102cc4237563b48fbb2` cleanly. That head received the single source push.
+
+Resolved SC-138, SC-139, the missing-Place part of SC-142, SC-145, SC-146 and SC-147. The owner log still tracks the scanning badge as open.
+
+| Conflict | Resolution |
+| --- | --- |
+| `adi_daw/src/juce/ui_shell.cpp` | Kept main’s Audio Engine command metadata and dispatch, and added Browser Back and Forward with their stable keys, bracket shortcuts and Browser dispatch. |
+| `adi_daw/src/juce/ui_shell.hpp` | Kept Audio Engine at 29082. Assigned the two new Browser commands 29083 and 29084, with Forward as the new end of the dense command range. |
+| `adi_daw/tests/fixtures/ui/keymap-bitwig-pc.txt` | Kept Audio Engine and added the exact Back and Forward entries. |
+| `adi_daw/tests/fixtures/ui/keymap-cubase-pc.txt` | Kept Audio Engine and added the exact Back and Forward entries. |
+| `adi_daw/tests/fixtures/ui/keymap-live-pc.txt` | Kept Audio Engine and added the exact Back and Forward entries. |
+| `adi_daw/tests/test_ui_shell.cpp` | Kept the command-ID check and the six Browser cases, including captured context menus. Added lookup guards so a missing row or folder reports a failed check in MSVC Debug. Renamed the column fixture’s `small` local to `smallSample`. |
+
+Locating a Place at its restored original folder now keeps its entry and position and restarts the scan. The existing test covers replacement at a different location and the added case covers the restored path.
+
+The first focused run found 90 differing pixels in each of the Devices, Mixer, and Mixer View pictures. SC-146's empty-search notice starts in the gutter normally used for row icons. `109c7616d` masks those heading words in both software images while retaining the icon pixels for item and folder rows. All 22 focused suites passed after the fix.
+
+Linux GCC 14 Debug with JUCE, Pd and warnings as errors built every target. On the pushed head, all 24 focused suites, 388 non-performance suites, 21 dedicated display-free window suites and three acceptance suites passed. The six validators, landing-check helper tests and 15 Node helper tests passed.
+
+The pushed head passed the native Windows MSVC `/WX` build with JUCE enabled and Pd disabled, the Windows peerless suites, and the hidden native window smoke. [Exact Windows job](https://github.com/arieladi/Adi/actions/runs/46286071654/job/141419538498)
 
 ### For win
 
