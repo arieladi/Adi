@@ -20,6 +20,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 namespace {std::atomic<unsigned> allocations{0};}
 void adi::test::countReplacedNew() noexcept{if(adi::audio::onAudioThread)++allocations;}
 namespace {
@@ -362,6 +363,52 @@ void absoluteEnvelopeSourceOffset() {
     }
 }
 
+void musicalEnvelopeOnLinearRampPlacement() {
+    constexpr std::int64_t originNs=416'667, begin=20;
+    constexpr double rate=48'000;
+    struct Probe { int curve; double tension; std::int64_t rampTicks, knot; };
+    // Independent integrate/invert of the saved ramp and one source tick.
+    for (const auto& probe : {Probe{1,0,1,46},Probe{2,.75,1,65},
+                              Probe{1,0,2,62},Probe{2,.75,2,93}}) {
+        test::TempDirectory directory("clip-envelope","linear-ramp-musical");
+        const auto path=directory.path()/"envelope.adi";
+        StoreError error{};
+        auto store=Store::createEmpty(path,error);
+        if (!store) throw std::runtime_error("create mixed envelope project");
+        {
+            auto& db=store->db();
+            db.exec("DELETE FROM tempo_map;"
+                    "INSERT INTO tracks(id,kind,name) VALUES(7,'audio','Envelope');"
+                    "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) "
+                    "VALUES(1,'track',7,'volume',0,'real',0.25);"
+                    "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,7,'midi',1,416667,4000000);");
+            SQLite::Statement first(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,.005,?,?)");
+            first.bind(1,probe.curve); first.bind(2,probe.tension); first.exec();
+            SQLite::Statement last(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,.025)");
+            last.bind(1,probe.rampTicks); last.exec();
+        }
+        const auto points=writeStream<AutomationPoint>(FourCC::Automation,
+            std::array{pt(0,-12.,0),pt(1,-3.,0)},1,StreamFlags::SortedByTime);
+        if (!store->putAutomationData(1,10,points))
+            throw std::runtime_error("store the musical envelope on absolute placement");
+        store.reset();
+        store=Store::open(path,error);
+        if (!store) throw std::runtime_error("reopen the mixed envelope project");
+        const auto program=compileAutomation(rows::readModel(*store),rate);
+        const auto& envelope=lane(*program);
+        check(program->problems().empty() && envelope.clipRegions.size()==1 &&
+              heldValueAt(envelope,begin-1,.25)==.25 && heldValueAt(envelope,begin,.25)==-12.,
+              "the exact physical 20-frame Start retains the first stored musical value");
+        const auto crossing=automationBoundaryAfter(envelope,begin);
+        std::printf("musical lane on linear %lld ns, curve %d width %lld: knot %lld expected %lld\n",
+                    static_cast<long long>(originNs),probe.curve,static_cast<long long>(probe.rampTicks),
+                    static_cast<long long>(crossing),static_cast<long long>(probe.knot));
+        check(crossing==probe.knot && heldValueAt(envelope,probe.knot-1,.25)==-12. &&
+              heldValueAt(envelope,probe.knot,.25)==-3.,
+              "the following musical knot rounds the integrated position from the literal physical origin");
+    }
+}
+
 void rendersAndStore() {
     auto m=model();m.clips.push_back(clip(10,Q,2*Q));constexpr double db=-6.1234567890123;data(m,10,{pt(0,db)});
     const auto program=compileAutomation(m,48000);const auto binding=bindStripAutomation(program,{});
@@ -407,4 +454,4 @@ void refusals() {
     bad=m;bad.clips[0].loopEnabled=true;bad.clips[0].loopLenTicks=Q;bad.clips[0].lengthTicks=Q*1100000;AutomationProgram huge(bad,48000);check(problem(huge,"repeat budget"),"excessive loop expansion refuses without unbounded allocation");
 }
 } // namespace
-int main(){try{placement();signedPrefixAndNativeEnd();curvesAndTempo();loopsAndOverlap();boundariesAndRealtime();loopBoundariesAfterBezierRamps();tempoRampPreservesPrefixTies();absoluteEnvelopeSourceOffset();rendersAndStore();refusals();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(int argc,char** argv){try{if(argc==2 && std::string_view(argv[1])=="--linear-ramp-musical-only"){musicalEnvelopeOnLinearRampPlacement();}else{placement();signedPrefixAndNativeEnd();curvesAndTempo();loopsAndOverlap();boundariesAndRealtime();loopBoundariesAfterBezierRamps();tempoRampPreservesPrefixTies();absoluteEnvelopeSourceOffset();musicalEnvelopeOnLinearRampPlacement();rendersAndStore();refusals();}}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

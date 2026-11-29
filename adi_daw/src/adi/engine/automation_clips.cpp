@@ -161,7 +161,10 @@ std::int64_t pointSample(const AutomationPoint& p,const ClipEnvelope& e,const Au
     return e.musicalSamples.data()[&p-e.points.data()];
 }
 long double storedTickAt(const AutomationClock& clock,long double seconds) noexcept {
-    return clock.ramps ? clock.tempo->positionAtSeconds(seconds) : clock.ticksAt(seconds);
+    if (!clock.ramps) return clock.ticksAt(seconds);
+    if (const auto position = clock.tempo->rampTickAtFrame(static_cast<double>(seconds * clock.rate)))
+        return *position;
+    return clock.tempo->positionAtSeconds(seconds);
 }
 void changesFor(const ClipEnvelope& e,const AutomationClock& clock,std::vector<std::int64_t>& out) {
     const auto addSample=[&](std::int64_t at) {
@@ -321,8 +324,7 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
                 }
                 if(!e.nanos && !e.loop) {
                     const auto tick=e.originTick+static_cast<long double>(p->time)-e.offsetTicks;
-                    const auto exact=exactMusicalSampleAt(*tempo,tick);
-                    e.musicalSamples.push_back(exact ? *exact : roundedSample(clock.secondsAt(tick),rate));
+                    e.musicalSamples.push_back(integratedSampleAt(clock,tick));
                 }
             }
             if(e.points.empty())continue; // empty clips do not mask arrangement automation
