@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -92,9 +93,25 @@ int appendAsChild(const fs::path& directory, std::string_view child) {
     AgentLog log(directory);
     for (int number = 0; number < 8; ++number) {
         const auto id = std::string(child) + "-" + std::to_string(number);
-        if (!log.append(kProject, {AgentLogKind::Request, id, "concurrent write"})) return 3;
+        const auto started = std::chrono::steady_clock::now();
+        if (!log.append(kProject, {AgentLogKind::Request, id, "concurrent write"})) {
+            // Say which append failed and how long it took, so the parent can tell a
+            // lock wait that ran out from a failure of the write itself.
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started);
+            std::printf("append %d failed after %lld ms\n", number, static_cast<long long>(elapsed.count()));
+            return 3;
+        }
     }
     return 0;
+}
+
+void reportChild(std::string_view name, const adi::scan::ProcessResult& result) {
+    if (result.succeeded()) return;
+    std::printf("  child %.*s: status %d, exit code %lld, os error %u, said: %s\n",
+                static_cast<int>(name.size()), name.data(), static_cast<int>(result.status),
+                static_cast<long long>(result.exitCode), static_cast<unsigned>(result.osError),
+                result.output.c_str());
 }
 
 void testConcurrentProcesses(const fs::path& executable) {
@@ -111,6 +128,9 @@ void testConcurrentProcesses(const fs::path& executable) {
     const auto b = second.get();
     const auto c = third.get();
     check(a.succeeded() && b.succeeded() && c.succeeded(), "all three child writers append successfully");
+    reportChild("first", a);
+    reportChild("second", b);
+    reportChild("third", c);
     const auto rows = AgentLog(directory).read(kProject);
     check(rows && rows->size() == 24, "competing processes lose no entries");
     if (!rows) return;
