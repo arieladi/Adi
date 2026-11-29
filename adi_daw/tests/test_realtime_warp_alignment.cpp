@@ -73,8 +73,10 @@ void arrange(Store& store) {
     addMedia(store, 1, "complex.wav", 0, sourceRampPulse);
     addMedia(store, 2, "dry.wav", 1, rampPulseFrame());
     auto& db = store.db();
+    // Isolate the two measured master channels after the stereo Warp analysis.
     db.exec("DELETE FROM tempo_map; "
-            "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Complex'),(2,'audio','Dry'),(9,'master','Main');");
+            "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Complex'),(2,'audio','Dry'),(9,'master','Main');"
+            "INSERT INTO mixer_strip(track_id,pan,pan_law) VALUES(1,-1,2),(2,1,2);");
     SQLite::Statement tempo(db, "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(?,?,?)");
     for (const auto pos : {0 * ticks, 2 * ticks, 8 * ticks}) {
         tempo.bind(1, pos);
@@ -145,49 +147,65 @@ double rms(std::span<const float> window) {
     return std::sqrt(power / static_cast<double>(window.size()));
 }
 
-void checkAlignment(const Channels& audio, std::int64_t frame, std::int32_t latency,
-                    std::int64_t tolerance, const char* label) {
-    const auto expected = frame + latency;
+void checkAlignment(const Channels& audio, const Channels& dryReference, std::int64_t frame,
+                    std::int32_t latency, std::int64_t tolerance, std::uint32_t deviceRate, const char* label) {
+    const auto sourcePeak = peakNear(dryReference[1],frame,1024);
+    const auto expected = sourcePeak + latency;
     const auto dry = peakNear(audio[1], expected, 1024);
     const auto complex = peakNear(audio[0], expected, 1024);
     const auto error = complex - dry;
+    const auto width = static_cast<std::size_t>(
+        std::llround(static_cast<double>(pulseHalfWidth)*deviceRate/rate));
     const auto pulseRms = [&](std::size_t channel, std::int64_t peak) {
-        return rms(std::span(audio[channel]).subspan(static_cast<std::size_t>(peak - pulseHalfWidth),
-                                                    2 * pulseHalfWidth + 1));
+        return rms(std::span(audio[channel]).subspan(static_cast<std::size_t>(peak) - width,2 * width + 1));
     };
     std::printf("%s: graph latency %d samples, dry offset %lld, Complex offset %lld (relative %.3f ms)"
                 ", onset RMS dry %.6f / Complex %.6f\n",
                 label, latency, static_cast<long long>(dry - frame), static_cast<long long>(complex - frame),
-                1000.0 * static_cast<double>(error) / rate, pulseRms(1, dry), pulseRms(0, complex));
-    require(dry == expected, "PDC delays the dry track by the reported latency exactly");
+                1000.0 * static_cast<double>(error) / deviceRate, pulseRms(1, dry), pulseRms(0, complex));
+    require(std::abs(sourcePeak-frame) <= 1,"dry reference peak belongs to the expected resampled input frame");
+    require(dry == expected,"PDC delays the dry track by the reported latency exactly");
+    const auto original = std::span(dryReference[1]).subspan(static_cast<std::size_t>(sourcePeak)-width,2*width+1);
+    const auto delayed = std::span(audio[1]).subspan(static_cast<std::size_t>(expected)-width,2*width+1);
+    require(std::ranges::equal(original,delayed),"PDC preserves the resampled dry waveform exactly");
     require(std::abs(error) <= tolerance, "Complex and the dry pulse align at the master");
 }
 
-void runAlignment(Store& store, Precision precision, bool readAhead) {
+void runAlignment(Store& store, Precision precision, bool readAhead, std::uint32_t deviceRate) {
     Session session;
-    SessionSpec spec{2, rate, block};
+    SessionSpec spec{2, static_cast<double>(deviceRate), block};
     spec.precision = precision;
     spec.synchronousClipReads = !readAhead;
     session.graph().setFadeFrames(0);
     if (!session.load(store, {}, spec)) throw std::runtime_error(session.error());
+    Session dryReference;
+    dryReference.graph().setFadeFrames(0);
+    spec.delayCompensation = false;
+    if (!dryReference.load(store,{},spec)) throw std::runtime_error(dryReference.error());
     const auto* graph = session.graph().currentGraph();
     require(graph != nullptr, "session has a master graph");
     const auto latency = graph->latencySamples();
-    std::printf("Complex session graph: %d samples at %u Hz, %s, %s\n", latency, rate,
+    std::printf("Complex session graph: %d samples at %u Hz, %s, %s\n", latency, deviceRate,
                 precision == Precision::Float64 ? "64-bit" : "32-bit",
                 readAhead ? "worker read-ahead" : "synchronous current-block reads");
     require(latency > 0, "real-time Complex declares its source delay to the graph");
 
-    const auto landmark = static_cast<std::int64_t>(rampPulseFrame());
-    constexpr auto rampTolerance = rate / 500; // 2 ms at the signal crest
+    const auto deviceFrame = [deviceRate](std::uint32_t sourceFrame) {
+        return std::llround(static_cast<double>(sourceFrame)*deviceRate/rate);
+    };
+    const auto landmark = deviceFrame(rampPulseFrame());
+    const auto early = deviceFrame(earlyPulse);
+    const auto rampTolerance = deviceRate / 500; // 2 ms at the signal crest
     const auto fileIoBefore = audio::callbackFileIo.load();
     session.transport().locate(0);
     session.transport().play();
     const auto rolling = render(session, precision, landmark + latency + 4096);
-    checkAlignment(rolling, earlyPulse, latency, 4, "Constant tempo after start");
-    checkAlignment(rolling, landmark, latency, rampTolerance, "Inside tempo ramp while rolling");
-    const auto silenceStart = static_cast<std::size_t>((earlyPulse + landmark) / 2 + latency - rate / 2);
-    const auto silentRms = rms(std::span(rolling[0]).subspan(silenceStart, rate));
+    dryReference.transport().play();
+    const auto dryRolling = render(dryReference,precision,landmark+4096);
+    checkAlignment(rolling,dryRolling,early,latency,4,deviceRate,"Constant tempo after start");
+    checkAlignment(rolling,dryRolling,landmark,latency,rampTolerance,deviceRate,"Inside tempo ramp while rolling");
+    const auto silenceStart = static_cast<std::size_t>((early + landmark) / 2 + latency - deviceRate / 2);
+    const auto silentRms = rms(std::span(rolling[0]).subspan(silenceStart, deviceRate));
     std::printf("Complex silent middle second: RMS %.4g\n", silentRms);
     require(silentRms < 1e-6, "Complex preserves the silent middle second");
 
@@ -197,11 +215,13 @@ void runAlignment(Store& store, Precision precision, bool readAhead) {
         require(std::all_of(channel.begin(), channel.end(), [](float sample) { return sample == 0; }),
                 "stop leaves no stale Complex pulse");
 
-    constexpr auto seekLead = 12000;
+    const auto seekLead = static_cast<std::int64_t>(deviceRate / 4);
     session.transport().locate(landmark - seekLead);
     session.transport().play();
-    const auto afterSeek = render(session, precision, seekLead + latency + 4096);
-    checkAlignment(afterSeek, seekLead, latency, rampTolerance, "Inside tempo ramp after seek");
+    const auto afterSeek = render(session,precision,seekLead+latency+4096);
+    dryReference.transport().locate(landmark-seekLead);
+    const auto drySeek = render(dryReference,precision,seekLead+4096);
+    checkAlignment(afterSeek,drySeek,seekLead,latency,rampTolerance,deviceRate,"Inside tempo ramp after seek");
     require(audio::callbackFileIo.load() == fileIoBefore, "Complex source reads stay off the audio thread");
 }
 } // namespace
@@ -218,9 +238,10 @@ int main() {
         store.reset();
         store = Store::open(saved,error);
         if (!store) throw std::runtime_error(toString(error));
-        for (const auto precision : {Precision::Float32, Precision::Float64})
-            for (const bool readAhead : {true, false})
-                runAlignment(*store, precision, readAhead);
+        for (const auto deviceRate : {44'100u,48'000u,96'000u})
+            for (const auto precision : {Precision::Float32, Precision::Float64})
+                for (const bool readAhead : {true, false})
+                    runAlignment(*store, precision, readAhead, deviceRate);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
