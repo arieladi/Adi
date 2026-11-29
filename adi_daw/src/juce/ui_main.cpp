@@ -2394,16 +2394,16 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto installed = installGeneration_;
             presetChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                                         [this, target, installed, pluginOf](const juce::FileChooser &chooser) {
-                const auto file = chooser.getResult();
-                if (file == juce::File() || installGeneration_ != installed)
+                const auto presetFile = chooser.getResult();
+                if (presetFile == juce::File() || installGeneration_ != installed)
                     return;
                 auto *plugin = pluginOf(target);
                 std::string why;
-                if (plugin == nullptr || !plugin->loadPresetFile(file.getFullPathName().toStdString(), why)) {
+                if (plugin == nullptr || !plugin->loadPresetFile(presetFile.getFullPathName().toStdString(), why)) {
                     if (root_)
                         root_->say(why.empty() ? std::string("The preset file was not loaded.") : why);
                 } else if (root_) {
-                    root_->say("Loaded " + file.getFileName().toStdString() + ".");
+                    root_->say("Loaded " + presetFile.getFileName().toStdString() + ".");
                 }
             });
         };

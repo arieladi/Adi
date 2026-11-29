@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Owned SDK fixture only. No editor, desktop input or audio device.
 #include "adi/blob.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/vst3_host.hpp"
 #include <pluginterfaces/vst/ivsteditcontroller.h>
@@ -76,17 +77,17 @@ void presetFileLoads(device::Vst3Host& host, const juce::PluginDescription& desc
           "a plug-in that declares no programs lists none and takes no program change");
     check(vst.loadsPresetFiles() && vst.presetFilePattern() == "*.vstpreset", "a VST3 offers .vstpreset files");
     test::TempDirectory temp("vst3_key", "preset_file");
-    const auto good = temp.path() / "Drive.vstpreset";
-    const auto bad = temp.path() / "not-a-preset.vstpreset";
-    juce::File(juce::String(good.string())).replaceWithData(preset.getData(), preset.getSize());
-    juce::File(juce::String(bad.string())).replaceWithText("not a preset");
+    const auto presetPath = media::pathUtf8(temp.path() / "Drive.vstpreset");
+    const auto invalidPresetPath = media::pathUtf8(temp.path() / "not-a-preset.vstpreset");
+    juce::File(juce::String::fromUTF8(presetPath.c_str())).replaceWithData(preset.getData(), preset.getSize());
+    juce::File(juce::String::fromUTF8(invalidPresetPath.c_str())).replaceWithText("not a preset");
     const auto epoch = vst.stateEpoch();
-    check(vst.loadPresetFile(good.string(), error) && vst.stateEpoch() > epoch,
+    check(vst.loadPresetFile(presetPath, error) && vst.stateEpoch() > epoch,
           "the .vstpreset loads, and as the user's act its state epoch moves (one undo step)");
     const auto after = vst.stateEpoch();
-    check(!vst.loadPresetFile(bad.string(), error) && !error.empty() && vst.stateEpoch() == after,
+    check(!vst.loadPresetFile(invalidPresetPath, error) && !error.empty() && vst.stateEpoch() == after,
           "another file is refused, with a reason, and changes nothing");
-    check(!vst.loadPresetFile((temp.path() / "missing.vstpreset").string(), error) && !error.empty(),
+    check(!vst.loadPresetFile(media::pathUtf8(temp.path() / "missing.vstpreset"), error) && !error.empty(),
           "a file that is not there is refused");
 }
 
