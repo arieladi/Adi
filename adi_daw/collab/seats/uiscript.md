@@ -1,5 +1,16 @@
 # Real-window script seat
 
+## 29 November 2026 — Clang build correction
+
+The macOS window job on `303e8b669` rejected the look-and-feel getter as a `typeid` operand
+under warnings as errors. UiControl now names the look-and-feel reference before taking its
+dynamic type. All nine changed or new application and control translation units passed
+Clang 19 syntax checks with warnings as errors and shadow checks. The Linux WTS-05 fixture
+and AT-13 also passed. [First window run](https://github.com/arieladi/Adi/actions/runs/46281475720)
+
+**PR requested** — the portability correction at `43c5175805b2974d85cdc4148e7bf8e7ff477cc2`
+on `seats/uiscript-chain`.
+
 ## 29 November 2026 — One usable session
 
 Added `adi_daw/tests/ui_scripts/one-usable-session.jsonl`, with an expectation at each of the
