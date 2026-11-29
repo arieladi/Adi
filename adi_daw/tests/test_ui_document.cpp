@@ -1818,8 +1818,9 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     check(recall->hotSwapPreset(expected, std::move(legacyPreset)) == device &&
               recalledMarkers().mediaHash.empty() && Payload::from_cbor(originalRuntime->saveState("sample:1")) == legacySample,
           "SC-482: a legacy preset restores its embedded markers over a separate role for the same source");
-    check(recall->ops().undo().ok && recall->synchronise() &&
-              recalledMarkers().frames == std::vector<std::size_t>{128},
+    const bool markerUndo = recall->ops().undo().ok && recall->synchronise();
+    recall->tick(3);
+    check(markerUndo && recalledMarkers().frames == std::vector<std::size_t>{128},
           "SC-482: one Undo restores the previously authored preset marker role");
     recall->release();
 }
