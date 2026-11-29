@@ -57,6 +57,29 @@ full shell suite in 138.83 seconds. Main's subsequent merge changed only Markdow
 
 Windows MSVC Debug passed 33 suites, including the full shell in 206.06 seconds and both rebuilt WTS-01 targets. The VST3 fixture passed 226 checks. The realtime acceptance benchmark passed in 589.44 seconds. Linux Debug passed all 17 UI suites in 69.65 seconds and six recording and transport suites in 6.12 seconds with DISPLAY unset. [Linux run](https://github.com/arieladi/Adi/actions/runs/45968234795)
 
+## 29 November — Recording gaps and backup verification (ADR-0271 d13)
+
+Gemini's two Arrangement cases reproduced headless through `DeviceCore::process`, `ProjectDocument`, and the finalized WAV. Against the 1129b base `f0dac6e71`, both recordings contained 128 frames, with C's value 0.375 at frame 64. Both said “Recorded one take.” The exact PCM and notice assertions failed in each case, four failures total. The baseline needed MSVC `/bigobj` to compile the current Debug document translation unit. [Gemini's finding](https://github.com/arieladi/Adi/blob/gemini/log/adi_daw/collab/gemini.md)
+
+| Fault after A | Kept PCM after the fix | Reported position |
+|---|---|---|
+| Callback B skipped, with a clock and xrun receipt | 192 frames, including 64 zeros, with C starting at frame 128 | 64 lost frames at take frame 64 |
+| Callback B delivered one frame above the grant | 193 frames, including 65 zeros, with C starting at frame 129 | 65 lost frames at take frame 64 |
+
+For a known missed callback, the device and Arrangement clocks keep the interval and the recorder writes exactly that amount of silence. The writer also fills gaps when it falls behind the preallocated capture ring. Its logical source offsets keep later PCM, loop pass boundaries and punch locations aligned. A Windows-only build overlay reads native WASAPI packet positions ahead of JUCE's input FIFO and carries those gaps alongside the physical input. Measured input-only loss leaves Main Mix resampling on its own delivered clock. The overlay also reports exact callback widths suppressed by JUCE. A driver that signals a loss without enough timing evidence closes the physical-input take at its verified prefix and says the count is unknown. Backends that supply neither timing nor loss evidence remain unable to diagnose an omitted buffer. These tests use injected driver events rather than an induced hardware xrun.
+
+Prepared and direct backups check the finalized staged database before publication. Files up to 4 MiB, measured by SQLite pages, use `integrity_check(1)`. Larger files use `quick_check(1)`. Both restore paths use the same gate. The headless corruption fixture shows that an inconsistent secondary index passes the quick check and fails the full check.
+
+| Windows fixture | SQLite image size | Quick check median | Full check median |
+|---|---:|---:|---:|
+| Small ADI project | 0.46 MiB | 2.40 ms | 2.61 ms |
+| Indexed journal | 3.17 MiB | 17.00 ms | 42.54 ms |
+| Dense locators | 3.93 MiB | 58.46 ms | 61.54 ms |
+
+The final probe linked ADI's pinned Debug SQLite 3.53.4 and reopened a read-only connection for each of eight samples per mode. These numbers time the check statement itself. Added median verification time was 0.21 ms, 25.54 ms and 3.08 ms respectively. The slowest full check below the cutoff was 91.50 ms on the dense fixture.
+
+`basics/recording-chain` at `6be8d39f` merges `origin/main` at `be815bcd4` with the exact tested tree `8ee0c377`. The headless document fixture `--recording-gap-only` passed all seven checks after the fix. Eight Windows MSVC Debug suites passed with warnings as errors, including device timing, WASAPI packet positions, the recorder, recording commands, transport, device routes, the whole document suite and project files. The Debug application linked with the native WASAPI overlay. `ctest -L acceptance` passed the realtime benchmark and both WTS-01 suites in 439.00 seconds. Schema, op and CI validators passed.
+
 ## For the director
 
 - SC-255 / MX-09. I recommend keeping exact pass boundaries for loop takes while the project establishes how latency correction should assign audio that crosses from one pass into the next. The manual signed adjustment is verified for linear audio. The Measure round trip button remains an MX-09 task. [Ableton Driver Error Compensation FAQ](https://help.ableton.com/hc/en-us/articles/115000234830-Driver-Error-Compensation-FAQ)
