@@ -1,4 +1,37 @@
-# Undo review, local round 1 (night of 28 to 29 November 2026)
+# Undo review, local rounds 1 and 2 (night of 28 to 29 November 2026)
+
+## Round 2 (29 Nov, from 02:45)
+
+**The branch.** `local/review-undo` is checked out in round 1's worktree, and a worktree may not take a
+branch another holds, so round 2 is on **`local/review-undo-r2`**, made from `local/review-undo` at
+`b11f62b02` (round 1's last commit). It contains all of round 1 and origin/main (`411b3a5ca`), so nothing
+needed merging. Whoever continues: take `local/review-undo-r2`; `local/review-undo` is its ancestor.
+
+| Commit | What |
+|---|---|
+| `cd57bc1df` | **Fix: Delete Clip takes the MIDI mappings that target the clip** (round 1's "Not done"). `controller_maps` joins `edit_rows.cpp`'s table list (it has no foreign keys, key `id`). `clip_image.cpp` captures the rows with `target_kind='clip'` and `target_id` = the clip under a new image key `controller_maps`, only when there are some; `deleteImage` removes them, `createImage` restores them (and refuses a row that targets another clip), `cloneImage` leaves them with the original. `clipDeleteApply` (`ops_catalog.cpp`): a Redo whose recorded inverse lacks `owned_lanes` or `controller_maps` leaves that part, as round 1 did for lanes. `clipOwnedLaneDeletion` (`tests/test_clip_edit.cpp`) gains three blocks: Delete Clip takes its mapping and no other clip's, Undo and Redo row for row; a split keeps the mapping on the left piece; an older log's Redo leaves the mapping and its Undo restores every row. `docs/OPS.md` says so in `clip.delete`'s paragraph. Such a mapping is made by MIDI Learn on a clip's own envelope (`learnController` takes the lane's owner), so a user can make one. |
+| `b4a027844` | **"Suspected 2", proved:** `recordedAutomationSteps` in `tests/test_ui_document.cpp`. One Arrangement Record of an audio take with automation armed, two hosted devices, one knob touched and released during the take, one still held at Stop. Result: **three Undo steps** (the take, then one "Record Automation" step per knob); Undo of all three leaves no clip, lane or stream the recording made; each Redo finds the rows that step had on the way down. |
+| `454e17e93` | Failing test `dragCommitAfterAStepFreeClick` in `adi_undo_declared_reads_tests` (the inventory's item 6, its work W4): an edit committed under a gesture's presentation guard is refused after a click on the Loop switch, the metronome or punch during the drag. A first case with no click shows the setup commits. |
+| `ec9e2e35d` | `seededWalk` in `tests/test_undo_sequences.cpp`: a first cut of the inventory's W9. Eight fixed seeds x 150 steps of random edits (mute, volume, pan, rename, tempo, locator, MIDI clip, clip gain, Insert Silence, Delete Time, Delete Clip), step-free controls (Loop switch and brace, metronome and options, count-in, punch, song start, seek), history moves (Undo, Redo, a move to any head the walk made, on any branch) and reopens. Every head keeps its rows; no history move may refuse; the controls stay as set; a refused edit must change nothing. On a failure it prints the seed, the step and the last ten actions. |
+
+### Round 2 checks
+
+- **origin/main alone** (`411b3a5ca`, the round's first request), slot 1, core, filter
+  `adi_agent_log_tests|adi_library_tests`, 02:45 to 02:56: build OK; `adi_library_tests` **passed**;
+  `adi_agent_log_tests` **failed on main too**, the same three lines ("all three child writers append
+  successfully", "competing processes lose no entries", "every appended entry has a distinct chronological
+  position"). So that failure is not this chain's: it is the build PC (three child processes appending to
+  one log) or main itself.
+- **Full check (mode all) at `b4a027844`** (the controller-map fix and the suspected-2 test), slot 1,
+  02:57 to 03:48. Validators ok. Core: build OK with warnings as errors, **286 of 293 passed, 1 skipped**
+  (`adi_loudness_ffmpeg_tests`, no FFmpeg), 6 failed:
+  `adi_undo_declared_reads_tests` as intended (the same twelve lines as round 1);
+  `adi_agent_log_tests` (fails on main, above); `adi_ui_document_tests` only the old timing line
+  ("opening yields to the owner between slow plug-in loads"; `recordedAutomationSteps` passed);
+  `adi_link_playback_tests` (the Link tempo lines of round 1); `adi_scan_cache_tests` (one line, 316 s);
+  `adi_progressive_decode_tests` (one line, "full worker drain completes and publishes the cache target",
+  118 s). `adi_clip_edit_tests` (the controller-map blocks) and `adi_library_tests` passed. UI: build OK,
+  **4 of 4 passed**.
 
 The Undo review's chain, continued while GitHub is closed. Nothing here is pushed: the branch is the
 local `local/review-undo` in the main repository. The review's earlier log is on another branch:
