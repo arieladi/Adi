@@ -2247,6 +2247,12 @@ add_test(NAME adi_collect_export_tests COMMAND adi_collect_export_tests)
 
 # No-clobber publication platform boundary.
 target_sources(adi_core PRIVATE src/adi/media/publish_file.cpp)
+target_sources(adi_core PRIVATE src/adi/media/retirement_ledger.cpp src/adi/media/song_trash.cpp)
+foreach(suite IN ITEMS retirement_ledger song_trash)
+    add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
+    target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings)
+    add_test(NAME adi_${suite}_tests COMMAND adi_${suite}_tests)
+endforeach()
 
 # ADR-0147: app-scoped library index, independent from the .adi schema.
 if(NOT EXISTS "${ADI_THIRD_PARTY}/utf8proc/utf8proc.c")

@@ -209,6 +209,12 @@ void testRulings() {
               importedMedia->choices == std::vector<Value>{"always", "ask", "never"} &&
               dflt("lookfeel.wheelChangesParameters") == "never",
           "imports copy by default and keep the explicit use-in-place choice");
+    const auto* trashDays = find("files.trashPurgeDays");
+    std::string trashError;
+    check(trashDays && trashDays->page.empty() && search("files.trashPurgeDays").empty() &&
+              trashDays->defaultValue == 0 && validate(*trashDays, 30, trashError) &&
+              !validate(*trashDays, -1, trashError),
+          "song trash age cleanup defaults off and accepts a positive age in days");
     const auto* metronome = find("audio.metronomeOutput");
     check(metronome && metronome->defaultValue == "" && metronome->help.find("Cue Out") != std::string::npos,
           "the metronome's empty output is Live's Cue Out");
