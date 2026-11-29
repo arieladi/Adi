@@ -32,7 +32,6 @@
 #include <fstream>
 #include <iterator>
 #include <numbers>
-#include <string_view>
 #include <thread>
 #include <cstdlib>
 #include <filesystem>
@@ -921,7 +920,7 @@ void volumeEnvelopePlayback() {
 
         const auto plain = renderSplitPcm(fixture, width, placementFrames);
         const std::array<clip_volume::Point, 4> points{{
-            {0, -12, 0, {}}, {100, 0, 0, {}}, {200, 12, 0, {}}, {299, -6, 0, {}}}};
+            {17, -12, 0, {}}, {117, 0, 0, {}}, {217, 12, 0, {}}, {316, -6, 0, {}}}};
         const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
         if (!committed.ok || !fixture.session.refresh(*fixture.store))
             throw std::runtime_error(committed.ok ? fixture.session.error() : committed.error);
@@ -954,9 +953,38 @@ void volumeEnvelopePlayback() {
     }
 }
 
+void croppedVolumeEnvelopePlayback() {
+    constexpr auto placementFrames = 300;
+    constexpr auto cropFrames = 100;
+    Fixture fixture;
+    installVolumeEnvelopeTable(*fixture.store);
+    fixture.add(1, 0, placementFrames, 17, placementFrames);
+    const std::array<clip_volume::Point, 4> points{{
+        {17, -12, 0, {}}, {117, 0, 0, {}}, {217, 12, 0, {}}, {316, -6, 0, {}}}};
+    const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    fixture.load(1024);
+    const auto before = renderSplitPcm(fixture, Precision::Float32, placementFrames);
+    fixture.store->db().exec("UPDATE audio_clips SET src_start_frames=117,src_len_frames=200");
+    if (!fixture.session.refresh(*fixture.store)) throw std::runtime_error(fixture.session.error());
+    const auto cropped = renderSplitPcm(fixture, Precision::Float32, placementFrames);
+    bool exact = !before.empty() && !cropped.empty();
+    for (std::size_t channel = 0; exact && channel < 2; ++channel) {
+        const auto* original = before.data() + channel * placementFrames + cropFrames;
+        const auto* retained = cropped.data() + channel * placementFrames;
+        exact = std::equal(original, original + placementFrames - cropFrames, retained);
+    }
+    check(exact, "advancing the source-window offset keeps the retained envelope samples bit-exact");
+}
+
 void warpedVolumeEnvelopePlayback() {
     constexpr auto lapFrames = 14400;
-    for (const auto* mode : {"re-pitch", "complex"}) {
+    struct WarpCase { const char* mode; bool reversed; const char* witness; };
+    const std::array<WarpCase, 3> cases{{
+        {"re-pitch", false, "native Warp projects source volume knots through nonuniform markers and repeated loop laps"},
+        {"complex", false, "R3 Warp multiplies output PCM at source volume knots after compensation and loop wrapping"},
+        {"complex", true, "prepared reverse Warp retains original file-frame volume knots through every lap"}}};
+    for (const auto& item : cases) {
         Fixture fixture(48000, 2, 16000, -1);
         installVolumeEnvelopeTable(*fixture.store);
         fixture.add(1, 0, 2 * lapFrames, 19, 12000);
@@ -967,13 +995,14 @@ void warpedVolumeEnvelopePlayback() {
         const std::array<WarpMarker, 3> markers{{{0, 0}, {6000, 1153152}, {12000, 3459456}}};
         const auto markerMap = audio::writeWarpMap(markers, 12000);
         if (!markerMap) throw std::runtime_error("prepare clip volume Warp map");
-        SQLite::Statement setMap(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=1");
-        setMap.bind(1, mode);
+        SQLite::Statement setMap(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=?,reverse=? WHERE clip_id=1");
+        setMap.bind(1, item.mode);
         setMap.bind(2, markerMap.bytes.data(), static_cast<int>(markerMap.bytes.size()));
+        setMap.bind(3, item.reversed ? 1 : 0);
         setMap.exec();
         fixture.load(1024);
         const auto plain = renderSplitPcm(fixture, Precision::Float32, 2 * lapFrames);
-        const std::array<clip_volume::Point, 2> points{{{3000, -6, 0, {}}, {9000, 12, 0, {}}}};
+        const std::array<clip_volume::Point, 2> points{{{3019, -6, 0, {}}, {9019, 12, 0, {}}}};
         const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
         if (!committed.ok || !fixture.session.refresh(*fixture.store))
             throw std::runtime_error(committed.ok ? fixture.session.error() : committed.error);
@@ -983,11 +1012,11 @@ void warpedVolumeEnvelopePlayback() {
             return !plain.empty() && !shaped.empty() && std::abs(plain[frame]) > 0.1 &&
                 std::abs(shaped[frame] - plain[frame] * factor) < 2e-6;
         };
-        check(followsSource(2400, -6) && followsSource(9600, 12) &&
-                  followsSource(lapFrames + 2400, -6) && followsSource(lapFrames + 9600, 12),
-              std::string_view(mode) == "re-pitch"
-                  ? "native Warp projects source volume knots through nonuniform markers and repeated loop laps"
-                  : "R3 Warp multiplies output PCM at source volume knots after compensation and loop wrapping");
+        const std::size_t firstKnot = item.reversed ? lapFrames - 1 - 2400 : 2400;
+        const std::size_t lastKnot = item.reversed ? lapFrames - 1 - 9600 : 9600;
+        check(followsSource(firstKnot, -6) && followsSource(lastKnot, 12) &&
+                  followsSource(lapFrames + firstKnot, -6) && followsSource(lapFrames + lastKnot, 12),
+              item.witness);
     }
 }
 
@@ -2357,7 +2386,8 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="take-lanes")takeLanePlayback();
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="volume-envelope"){
-            volumeEnvelopePlayback();warpedVolumeEnvelopePlayback();offlineVolumeEnvelopePlayback();
+            volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();
+            offlineVolumeEnvelopePlayback();
         }
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="auto-fades")automaticFades();

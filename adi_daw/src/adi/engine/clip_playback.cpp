@@ -372,6 +372,7 @@ struct Clip {
     double gainWide = 1;   ///< the same gain unrounded, for a graph at 64
     clip_volume::Envelope volumeEnvelope;
     std::vector<audio::WarpAnchor> volumeWarpAnchors;
+    std::int64_t volumeSourceStart = 0;
     double constantVolumeGain = 1;
     fs::path path;
     std::unique_ptr<WarpClipPlayer> streamingWarp;
@@ -421,7 +422,7 @@ struct Clip {
         if (loopLength > 0 && n >= loopBegin) n = loopBegin+(n-loopBegin)%loopLength;
         return n < length ? n : -1;
     }
-    double volumeSourceFrame(std::int64_t time) const noexcept {
+    double volumeRelativeFrame(std::int64_t time) const noexcept {
         if (r3Warp) return r3Warp->sourceFrameAt(time);
         if (streamingWarp) {
             const auto frame = streamingWarp->sourceFrameAt(time);
@@ -461,7 +462,8 @@ struct Clip {
         if(fadeClock[2])gainValue*=shape(*fadeClock[3]-1-local,*fadeClock[3]-*fadeClock[2],outCurve,outTension);
         else if(fadeOut>0)gainValue*=clipFadeShape(static_cast<V>(end-1-time)/static_cast<V>(fadeOut),outCurve,outTension);
         if (!volumeEnvelope.empty())
-            gainValue *= static_cast<V>(clip_volume::gain(volumeEnvelope, volumeSourceFrame(time)));
+            gainValue *= static_cast<V>(clip_volume::gain(
+                volumeEnvelope, static_cast<double>(volumeSourceStart) + volumeRelativeFrame(time)));
         else if (constantVolumeGain != 1)
             gainValue *= static_cast<V>(constantVolumeGain);
         return gainValue;
@@ -1396,6 +1398,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(clip->channels>64 || clip->sourceRate<1 || clip->sourceRate>768000)throw std::runtime_error("source format outside supported bounds");
             if(a->srcStartFrames<0 || a->srcLenFrames<=0)
                 throw std::runtime_error("source window outside audio");
+            // The Warp and pitch cache readers may replace sourceStart with
+            // an offset into generated PCM. Knots still refer to the file.
+            clip->volumeSourceStart = a->srcStartFrames;
             clip->pageFrames=static_cast<std::int64_t>(std::ceil(8192.0*rate/48000.0));
             clip->sourceStart=static_cast<std::uint64_t>(a->srcStartFrames); clip->sourceLength=static_cast<std::uint64_t>(a->srcLenFrames);
             if(sourceFrames && (clip->sourceStart>*sourceFrames || clip->sourceLength>*sourceFrames-clip->sourceStart))
