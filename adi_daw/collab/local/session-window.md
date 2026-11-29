@@ -1,7 +1,9 @@
-# Session View, the window side: local round 1 (night of 28 to 29 November)
+# Session View, the window side: local rounds 1 and 2 (night of 28 to 29 November)
 
-Local branch `local/session-window`, made from `origin/held/session-window-chain` (`a3549f134`). GitHub was
-closed: nothing pushed, every commit stays on this local branch. The held chain's own log is
+Round 1: local branch `local/session-window`, made from `origin/held/session-window-chain` (`a3549f134`).
+Round 2: local branch `local/session-window-r2`, made from `local/session-window` (`9888bbecc`), because
+round 1's branch stays checked out in round 1's worktree. GitHub was closed: nothing pushed, every commit
+stays on these local branches. The held chain's own log is
 `origin/held/session-window-log:adi_daw/collab/held/session-window.md`; read it first, this file continues it.
 
 Mission: make the chain certain (merge `origin/main`, a full check, fix what fails), then build the view
@@ -12,22 +14,32 @@ repository).
 
 ## How to continue
 
-- `git switch local/session-window` in a worktree of this repository. Build place: slot 7,
-  `slot.sh local 7 <core|ui|all> [filter]` from the build tools (the mission prompt names them), then
-  `slot.sh wait 7`.
+- `git switch local/session-window-r2` in a worktree of this repository (it holds round 1 too). Build
+  place: slot 7, `slot.sh local 7 <core|ui|all> [filter]` from the build tools (the mission prompt names
+  them), then `slot.sh wait 7`.
 - Quick turns: core `adi_session_view_tests` (the layout); the window checks run inside
   `adi_ui_shell_tests` (the ui leg runs only four named suites: window state, seams, document, shell), and
-  alone with `adi_ui_shell_tests --session-view-only`.
-- What is new (all new files but three lines in shared ones):
+  alone with `adi_ui_shell_tests --session-view-only` (the panel and, since round 2, the shell).
+- What is new:
   - `src/adi/ui/session_view_layout.hpp/.cpp`: `session_view::Layout`, where every part of the sheet stands
     and what a point is (`hit`), free of drawing; in `adi_core` beside the model.
   - `src/juce/ui_session.hpp/.cpp`: `adi::ui::SessionViewPanel`, the view painted from the model through the
-    layout; clicks and keys become the commands' `Outcome` for `onOutcome`. In `adi_ui_shell`
-    (`ui_shell.cmake`, both lists).
-  - `tests/session_view_window_fixture.hpp`: the headless window checks, called from `test_ui_shell.cpp`
-    (one include, one `trace` in the full run, one `--session-view-only` mode).
+    layout; clicks and keys become the commands' `Outcome` for `onOutcome`. Round 2: `paintViewSwitch` and
+    `ViewSwitch` (the Arrangement's two-button switch), `onPlaced`, and a key whose command is the
+    shell's (`passToShell`) goes on to the shell.
+  - `src/juce/ui_shell_session.cpp` (round 2): the root's side; `ui_shell.hpp` declares it (the
+    `SessionViewPanel sessionView`, `ViewSwitch viewSwitch`, `SessionLauncher sessionLauncher`,
+    `mainView`, `setMainView`, `submitSessionOutcome`, `rebuildSessionView`). In `ui_shell.cpp` only six
+    small hooks: the constructor (`wireSessionView`), `resized` (the names bar narrower by the switch, the
+    view placed at the end, both hidden under the docked Mix View), `frame` (`sessionFrame`) and
+    `keyPressed` (Tab/F3, then the view's keys while it is shown).
+  - `src/juce/ui_mixer.hpp/.cpp` (round 2): `MixerPanel::placement` and `placedWheel`, the hook that stands
+    the vertical strips under another view's columns.
+  - `src/juce/ui_main.cpp` (round 2): the application hands the root the document's engine Session
+    (`launchIncarnation`, `readLaunchStatus`, `dispatchLaunchOperations`).
+  - `tests/session_view_window_fixture.hpp`, `tests/session_view_shell_fixture.hpp` (round 2): the headless
+    window checks, called from `test_ui_shell.cpp`.
   - `tests/test_session_view.cpp`: `sheetLayout()` and `layoutScrolls()` added.
-- Nothing is wired into `ui_shell.cpp` yet: see "Unfinished", item 1.
 
 ## Steps
 
