@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Overdrive
+
+**PR requested** · `basics/device-panels-chain` · [`ab008e69f3`](https://github.com/arieladi/Adi/commit/ab008e69f3f0c34fe38340d66239b6aeeb47a811)
+
+The Drive dial sits above the real filter response. Frequency and bandwidth can be reached by dragging the node or editing their fields. The fields replace the read-only values in the drawing.
+
+[Sheet 4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-4.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved overdrive](device-panels/overdrive-sheet.png) | ![Built overdrive](device-panels/overdrive.png) |
+
 ## Utility
 
 **PR requested** · `basics/device-panels-chain` · [`bf38a67bf1`](https://github.com/arieladi/Adi/commit/bf38a67bf144de732be9aab146f2e61f6041836c)
