@@ -17,6 +17,7 @@
 #include "builtin_cards/shaper.hpp"
 #include "builtin_cards/oneshot.hpp"
 #include "builtin_cards/sampler.hpp"
+#include "builtin_cards/chord_comb.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +54,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler};
+        &phaserFlanger, &shifter, &resonators, &vocoder, &shaper, &oneShot, &sampler, &chordComb};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
