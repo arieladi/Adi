@@ -59,6 +59,20 @@ Merged `origin/main` at `2c25924b5` into the chain. The merge preserves Session 
 
 The Linux Debug build used warnings as errors with JUCE and Pd. With `DISPLAY` unset, `ctest -LE performance` passed 382/382 in 530.19 seconds. The separate window run passed 18/18 in 61.75 seconds. The paced-driver fixture observed no offline device blocks during playback and all four jobs completed after Stop. Windows validation is with Win.
 
-Checking Export admission while a landed SC-377 audio import is between reading and committing is the next integration item. The production stem inference and Browser audition work, and in-process isolation within an individual SDK call, remain outside the verified path.
+The production stem inference and Browser audition work, and in-process isolation within an individual SDK call, remain outside the verified path.
 
 The active Debug build at `/workspace/g` is about 20 GiB. It remains available for headless verification and contains test evidence. Relocating future build output to a separate data drive would free the largest portion of the system drive.
+
+The one-time cleanup removed 621 reproducible build files and increased available space by 689,086,464 bytes (657 MiB). Repositories, worktrees, recordings, measurement files, build logs, and scratch sources were kept.
+
+## SC-377 · Export and a pending audio drop
+
+The headless app probe holds the owner callback after reading a WAV, then confirms a real Export destination. The test-only revision `f27394734` reproduced the failure. Export took the edit lock and the original drop failed to land. With `8a6b8b589`, Export reports that the import must finish, the first drop adds one clip, and retrying Export succeeds. The focused run passed the new probe and the existing Collect and Export quit test with `DISPLAY` unset.
+
+| Work | Chain head | Evidence | State |
+|---|---|---|---|
+| SC-377 · Complete an admitted drop before accepting Export | `93b320aca` | Linux Debug with `DISPLAY` unset. Full `ctest -LE performance` passed 383/383 in 501.24 seconds. | PR requested |
+
+The full run used `8a6b8b589`. The final merge from `origin/main` at `4cd64a9be` brought in documentation and export design proposals. Production and test inputs are identical between the tested revision and the pushed head.
+
+The full run covers Freeze disarming the track in the same Undo step and Undo restoring Arm. ADR-0271 d10's separate requirement to retain input files for the lifetime of a running job remains open. The verified snapshot and input-hash checks cover project revision and file identity.
