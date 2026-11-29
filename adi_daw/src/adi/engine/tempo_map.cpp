@@ -37,6 +37,34 @@ double tensionOf(const TempoEvent& event) noexcept {
     return event.curve == 2 && std::isfinite(event.tension) ? std::clamp(event.tension, -1.0, 1.0) : 0.0;
 }
 
+struct TempoBezierProgress {
+    long double parameter, remaining;
+};
+
+TempoBezierProgress bezierProgress(long double shape, long double x, long double remainingX) noexcept {
+    const auto edge = 1 + shape;
+    const auto opposite = 1 - shape;
+    const auto discriminant = shape > 0 ? opposite * opposite + 4 * shape * remainingX
+                                        : edge * edge - 4 * shape * x;
+    const auto root = std::sqrt(std::max(0.0L,discriminant));
+    return {2 * x / (edge + root), remainingX > 0 ? 2 * remainingX / (opposite + root) : 0};
+}
+
+long double tempoBpm(long double start, long double finish, long double shape,
+                     long double x, long double remainingX) noexcept {
+    if (x <= 0) return start;
+    if (remainingX <= 0) return finish;
+    if (finish < start / 2 && x > .5L) {
+        // Interpolate from the small endpoint so a falling curve stays
+        // positive even when its forward progress rounds to one.
+        const auto remainingS = shape == 0 ? remainingX : bezierProgress(shape,x,remainingX).remaining;
+        const auto remainingY = remainingS * (1 + shape - shape * remainingS);
+        return std::lerp(finish,start,remainingY);
+    }
+    return curveValue(static_cast<double>(start),static_cast<double>(finish),
+        static_cast<double>(x),static_cast<std::uint8_t>(CurveShape::Bezier),static_cast<double>(shape));
+}
+
 long double integral(long double start, long double finish, long double change,
                      long double shape, long double x, long double remainingX) noexcept {
     if (x <= 0) return 0;
@@ -52,11 +80,7 @@ long double integral(long double start, long double finish, long double change,
     // The complementary root preserves 1-s near the right endpoint.
     const auto edge = 1 + shape;
     const auto opposite = 1 - shape;
-    const auto discriminant = shape > 0 ? opposite * opposite + 4 * shape * remainingX
-                                        : edge * edge - 4 * shape * x;
-    const auto root = std::sqrt(std::max(0.0L,discriminant));
-    const auto s = 2 * x / (edge + root);
-    const auto remainingS = remainingX > 0 ? 2 * remainingX / (opposite + root) : 0;
+    const auto [s,remainingS] = bezierProgress(shape,x,remainingX);
 
     // P(s) is BPM. x'(s)/P(s) equals 2/P(s) - P'(s)/(change*P(s)).
     // Use both saved BPMs in the quadratic terms so positive P survives
@@ -109,9 +133,9 @@ double segmentSeconds(const TempoEvent& left, const TempoEvent& right, std::int6
 double segmentBpm(const TempoEvent& left, const TempoEvent& right, long double tick) noexcept {
     if (!isRamp(left, right)) return left.bpm;
     const auto span = spanFor(left, right);
-    const auto x = static_cast<double>(fraction(span, tick));
-    return curveValue(span.firstBpm, span.lastBpm, x, static_cast<std::uint8_t>(CurveShape::Bezier),
-                      tensionOf(left));
+    const auto remaining = (static_cast<long double>(span.lastTick) - tick) /
+        static_cast<long double>(span.lastTick - span.firstTick);
+    return static_cast<double>(tempoBpm(span.firstBpm,span.lastBpm,tensionOf(left),fraction(span,tick),remaining));
 }
 
 std::int64_t stepTick(const TempoEvent& left, double elapsed, double seconds) noexcept {
