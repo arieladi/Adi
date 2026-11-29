@@ -4122,10 +4122,10 @@ class AdiApplication final : public juce::JUCEApplication,
     // A grant revoked or renewed by another process reaches a streaming device within a second.
     // While no remote device holds a lease this reads nothing.
     void refreshPluginHosting() {
-        const auto now = juce::Time::getMillisecondCounter();
-        if (static_cast<juce::int32>(now - hostingRefreshAt_) < 0)
+        const auto now = std::chrono::steady_clock::now();
+        if (hostingRefreshAt_ && now < *hostingRefreshAt_)
             return;
-        hostingRefreshAt_ = now + 1000;
+        hostingRefreshAt_ = now + std::chrono::seconds(1);
         (void)hosting_.refresh();
     }
 
@@ -4277,7 +4277,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // DEV-27: plug-ins on another computer. Every project load and render takes its loader as the
     // remote half of loader_.fn; the timer re-reads the consent ledger for live streams once a second.
     net::PluginServerHosting hosting_;
-    juce::uint32 hostingRefreshAt_ = 0;
+    std::optional<std::chrono::steady_clock::time_point> hostingRefreshAt_;
     // The plug-in catalogue's service (DF-W34, N58), declared after the loader it drives so it goes
     // first, and the Settings' plug-in folders the last discovery searched.
     std::unique_ptr<PluginCatalogueService> catalogue_;

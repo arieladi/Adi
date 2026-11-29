@@ -10,7 +10,7 @@ from audiogridder_fixture import listener
 from native_plugin_fixture import ENVELOPE, receive, send
 
 
-def bridge(server, host):
+def bridge(server, host, forward_reply=None):
     with server.accept()[0] as peer:
         peer.settimeout(8)
         while True:
@@ -25,6 +25,8 @@ def bridge(server, host):
             assert (magic, version, reserved) == (b"ADPS", 1, 0)
             response = host.stdout.read(size)
             assert len(response) == size
+            if forward_reply is not None and not forward_reply(command):
+                break
             send(peer, command, response)
     host.stdin.close()
 

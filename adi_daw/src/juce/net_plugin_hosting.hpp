@@ -66,8 +66,8 @@ public:
     /// connection, and ends those leases at their next check. Returns how many ended.
     std::size_t revoke(std::string_view projectUuid, std::string_view connectionId);
     /// Re-reads the ledger for the live standing leases. A grant removed by any
-    /// process ends its leases; a renewed one moves their expiry. A ledger that
-    /// cannot be read changes nothing. Returns how many leases ended.
+    /// process ends its leases; a renewed one moves their expiry. An unavailable
+    /// ledger ends its standing leases. Returns how many leases ended.
     std::size_t refresh();
     /// Leases still held by a device and not ended.
     [[nodiscard]] std::size_t live() const;

@@ -1989,6 +1989,20 @@ if(ADI_WITH_JUCE)
         target_include_directories(adi_play_render_tests SYSTEM PRIVATE ${_adi_proc_incs})
     endif()
     add_test(NAME adi_play_render_tests COMMAND adi_play_render_tests)
+    if(TARGET adi_native_plugin_host_tests)
+        # Run the unmodified player against the real native CLAP fixture. Only
+        # the test helper seeds an isolated app profile's pairing and ledger.
+        add_executable(adi_play_plugin_server_seed tests/seed_play_plugin_server.cpp)
+        target_link_libraries(adi_play_plugin_server_seed PRIVATE adi_control adi_core adi_warnings)
+        set_target_properties(adi_play_plugin_server_seed PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-support")
+        add_dependencies(adi_play_plugin_server_seed adi_play adi_native_plugin_host_tests)
+        add_test(NAME adi_play_plugin_server_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_play_plugin_server.py"
+            "$<TARGET_FILE:adi_play_plugin_server_seed>" "$<TARGET_FILE:adi_play>"
+            "$<TARGET_FILE:adi_native_plugin_host_tests>" "$<TARGET_FILE:adi_native_host_clap_fixture>")
+        set_tests_properties(adi_play_plugin_server_tests PROPERTIES TIMEOUT 120)
+    endif()
     if(TARGET adi_test_vst3)
         add_dependencies(adi_play adi_test_vst3)
         target_compile_definitions(adi_play PRIVATE ADI_TEST_VST3="${_adi_fixture}")

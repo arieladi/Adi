@@ -22,6 +22,7 @@ namespace adi::control {
 namespace {
 
 constexpr int kLastKind = static_cast<int>(ConsentData::BrowserCatalogue);
+constexpr auto kForever = std::numeric_limits<std::int64_t>::max();
 
 bool local(const ConsentRequest& request) {
     return request.capability != ConsentCapability::PluginHosting &&
@@ -41,13 +42,15 @@ std::string fingerprint(const Json& value) {
 std::string scopeKey(const ConsentRequest& request) {
     const auto& destination = request.destination;
     if (request.projectUuid.empty() || request.projectUuid.size() > 128 ||
+        request.app.size() > 128 ||
         destination.connection.empty() || destination.connection.size() > 512 ||
         destination.endpoint.empty() || destination.endpoint.size() > 2048 ||
         request.fileBinding.size() > 128 ||
         (request.capability == ConsentCapability::PluginHosting && request.fileBinding.empty()))
         return {};
     return fingerprint(Json::array({
-        "ADI DAW", request.projectUuid, destination.connection, destination.endpoint, destination.externalMcp,
+        request.app.empty() ? "ADI DAW" : request.app,
+        request.projectUuid, destination.connection, destination.endpoint, destination.externalMcp,
         static_cast<int>(request.capability),
         request.capability == ConsentCapability::PluginHosting ? request.fileBinding : std::string{}}));
 }
@@ -141,26 +144,33 @@ ConsentLedger::ConsentLedger() : ConsentLedger(detail::consentFilePath()) {}
 ConsentLedger::ConsentLedger(std::filesystem::path file) : file_(std::move(file)) {}
 
 ConsentDecision ConsentLedger::authorize(const ConsentRequest& request, std::int64_t now) {
-    if (audio::onAudioThread || !validItems(request.data)) return ConsentDecision::Unavailable;
-    if (local(request)) return ConsentDecision::Allowed;
+    return authorizeWithStanding(request, now).decision;
+}
+
+ConsentAuthorization ConsentLedger::authorizeWithStanding(const ConsentRequest& request, std::int64_t now) {
+    if (audio::onAudioThread || !validItems(request.data)) return {};
+    if (local(request)) return {ConsentDecision::Allowed, kForever};
     const auto scope = scopeKey(request);
     const auto once = onceKey(request);
-    if (scope.empty() || once.empty() || now < 0) return ConsentDecision::Unavailable;
-    auto decision = ConsentDecision::Unavailable;
+    if (scope.empty() || once.empty() || now < 0) return {};
+    ConsentAuthorization result;
     const auto checked = detail::withConsentFileLock(file_, [&] {
         auto rows = load(file_);
         if (!rows) return;
         bool consume = false;
+        auto earliest = kForever;
         for (const auto& item : request.data) {
             const auto row = std::find_if(rows->begin(), rows->end(), [&](const Json& entry) {
                 return matches(entry, scope, item.kind) && !expired(entry, now) &&
                        (entry.at("once").is_null() || entry.at("once") == once);
             });
             if (row == rows->end()) {
-                decision = ConsentDecision::ConsentRequired;
+                result.decision = ConsentDecision::ConsentRequired;
                 return;
             }
             consume |= !row->at("once").is_null();
+            if (!row->at("expires").is_null())
+                earliest = std::min(earliest, row->at("expires").get<std::int64_t>());
         }
         if (consume) {
             for (auto row = rows->begin(); row != rows->end();) {
@@ -168,10 +178,12 @@ ConsentDecision ConsentLedger::authorize(const ConsentRequest& request, std::int
                 row = used ? rows->erase(row) : std::next(row);
             }
             if (!save(file_, std::move(*rows))) return;
+        } else {
+            result.standingUntil = earliest;
         }
-        decision = ConsentDecision::Allowed;
+        result.decision = ConsentDecision::Allowed;
     });
-    return checked ? decision : ConsentDecision::Unavailable;
+    return checked ? result : ConsentAuthorization{};
 }
 
 bool ConsentLedger::grant(const ConsentRequest& request, ConsentTerm term, std::int64_t now) {
@@ -232,7 +244,6 @@ bool ConsentLedger::revoke(const ConsentRequest& request) {
 }
 
 ConsentStanding ConsentLedger::standing(const ConsentRequest& request, std::int64_t now) {
-    constexpr auto kForever = std::numeric_limits<std::int64_t>::max();
     if (audio::onAudioThread || !validItems(request.data) || now < 0) return {};
     if (local(request)) return {ConsentDecision::Allowed, kForever};
     const auto scope = scopeKey(request);
