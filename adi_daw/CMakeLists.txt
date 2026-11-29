@@ -241,9 +241,6 @@ endif()
 # third_party/, and sqlite3.c is a 250k-line amalgamation that has never
 # promised to be warning-free under our flag set. Our code is what we gate.
 option(ADI_WERROR "Treat warnings in our own code as errors" OFF)
-if(WIN32 AND ADI_WITH_JUCE)
-    set(ADI_WERROR ON CACHE BOOL "Treat warnings in our own code as errors" FORCE)
-endif()
 
 add_library(adi_warnings INTERFACE)
 
@@ -2860,5 +2857,7 @@ if(ADI_WITH_JUCE)
 endif()
 include(tests/research_intake/df_e21/targets.cmake)
 if(WIN32 AND ADI_WITH_JUCE)
-    include(cmake/sc313_windows_verification.cmake)
+    # Verification-only build of the window-script seat's native probe.
+    add_executable(adi_sc313_foreground_probe EXCLUDE_FROM_ALL tests/ui_scripts/sc313_windows_foreground.cpp)
+    target_link_libraries(adi_sc313_foreground_probe PRIVATE adi_ui_shell adi_warnings user32)
 endif()

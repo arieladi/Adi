@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: SC-313 Windows verification
+
+on:
+  push:
+    branches: [verify/sc313-windows-repeat-1129]
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: Thirty native Windows shell runs
+    runs-on: windows-latest
+    timeout-minutes: 210
+    env:
+      SC313_SUBJECT: d6dfa7486fcb5f7a897e4e94e96e3dc7979ec835
+      SC313_BUILD: C:/b/sc313-repeat-${{ github.run_id }}
+      SC313_LOGS: ${{ runner.temp }}/sc313-repeat
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check that both real foreground states can be established
+        shell: pwsh
+        run: |
+          & ./adi_daw/tests/ui_scripts/sc313-windows-repeat.ps1 -Preflight -LogDirectory $env:SC313_LOGS
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SC313_SUBJECT }}
+          path: subject
+          persist-credentials: false
+      - name: Fetch pinned sources
+        working-directory: subject
+        shell: bash
+        run: bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build the exact candidate with MSVC warnings as errors
+        working-directory: subject
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SC313_SUBJECT) { throw 'Wrong SC-313 commit' }
+          cmake -S adi_daw -B $env:SC313_BUILD -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build $env:SC313_BUILD --target adi_ui_shell_tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Run the complete suite serially with measured desktop states
+        shell: pwsh
+        run: |
+          & ./adi_daw/tests/ui_scripts/sc313-windows-repeat.ps1 -BuildDirectory $env:SC313_BUILD -LogDirectory $env:SC313_LOGS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc313-repeat-${{ github.run_attempt }}
+          path: ${{ env.SC313_LOGS }}
+          if-no-files-found: warn
+
+  visible:
+    name: Windows visible z-order probe
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      SC313_PROBE_BUILD: C:/b/sc313-foreground-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned sources
+        shell: bash
+        run: bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build and run the opt-in real-window probe
+        shell: pwsh
+        run: |
+          cmake -S adi_daw -B $env:SC313_PROBE_BUILD -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build $env:SC313_PROBE_BUILD --target adi_sc313_foreground_probe --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          & ./adi_daw/tests/ui_scripts/sc313-windows-foreground.ps1 -Probe (Join-Path $env:SC313_PROBE_BUILD 'adi_sc313_foreground_probe.exe')
