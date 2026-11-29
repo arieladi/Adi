@@ -3,6 +3,7 @@
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/device_bridge.hpp"
+#include "../src/juce/pd_declarations.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_controls.hpp"
@@ -4061,6 +4062,136 @@ void mixerSendOverflow(AppCommands &commands, const std::filesystem::path &dir) 
           "horizontal scrolling back preserves the shared sends window");
     wheel({12.f, 8.f}, 0.f, -1.f);
     check(leftColumn() != leftmost, "vertical wheel outside Sends still scrolls the Mixer sideways");
+}
+int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
+                       const juce::File &output, bool opened) {
+    const auto failCapture = [](const std::string &reason) {
+        std::fprintf(stderr, "Cannot capture built-in card: %s\n", reason.c_str());
+        return 1;
+    };
+    try {
+        const auto *info = findBuiltin(uid);
+        if (!info || !info->available)
+            return failCapture("device is unknown or its backend is unavailable");
+        std::string error;
+        auto document = ProjectDocument::open(dir / "device-card.adi", true, device::withBuiltinDevices(), error);
+        const std::int64_t track = info->instrument ? 2 : 4;
+        if (!document || !document->insertBuiltin(uid, track, {}))
+            return failCapture(document ? document->error() : error);
+        const auto devices = document->parameterFeed().current();
+        const auto entry = std::ranges::find(*devices, uid, &DevicePanelData::uid);
+        if (entry == devices->end() || !entry->available)
+            return failCapture("device failed to load");
+        const auto deviceId = entry->id;
+
+        // A generated sample exercises the real waveform, DSP and analyser paths.
+        constexpr std::uint32_t rate = 48000;
+        constexpr int blockSize = 256;
+        const auto sample = dir / "Panel sample.wav";
+        {
+            std::array<float, rate / 2> samples{};
+            for (std::size_t index = 0; index < samples.size(); ++index) {
+                constexpr double tau = 6.283185307179586;
+                const auto seconds = static_cast<double>(index) / rate;
+                const auto fade = std::min(1., seconds * 100.) * std::min(1., (.5 - seconds) * 12.);
+                const auto dynamics = .75 + .23 * std::sin(tau * 6. * seconds);
+                samples[index] = static_cast<float>(fade * dynamics *
+                    (.32 * std::sin(tau * 130.8 * seconds) + .15 * std::sin(tau * 392.4 * seconds) +
+                     .08 * std::sin(tau * 1046.4 * seconds) + .03 * std::sin(tau * 3120. * seconds)));
+            }
+            audio::WavWriter writer(sample, rate, 1, audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            writer.close();
+        }
+        const auto declarations = device::parsePdDeclarations(builtinDeclarations(uid));
+        if (!declarations.samples.empty() &&
+            !document->assignSample(deviceId, declarations.samples.front().id, sample, 7))
+            return failCapture(document->error());
+        if (!info->instrument) {
+            AudioImport imported;
+            if (!document->prepareImport(media::pathUtf8(sample), 8, imported))
+                return failCapture(document->error());
+            auto drop = adi::ui::dropAudio(*document->view().current(), track, 0, {{"Panel sample", std::move(imported)}});
+            if (!drop.refusal.empty())
+                return failCapture(drop.refusal);
+            const auto committed = document->ops().submit(std::move(drop.ops));
+            if (!committed.ok || !document->synchronise())
+                return failCapture(committed.ok ? document->error() : committed.error);
+        }
+        document->prepare(rate, blockSize);
+
+        UiPeerRoot peer;
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "builtin-card-capture");
+        peer.setSize(1920, 1000);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setBounds(peer.getLocalBounds());
+        root.devices.publication = [&] { return document->parameterFeed().current(); };
+        root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+            document->setParameterDemand(owner, ids);
+        };
+        root.sharedAnalysis = document->analysis();
+        root.arrangement.waveforms = &document->waveforms();
+        root.input.now = [] { return std::int64_t{1000}; };
+        if (!root.setDetailViews(false, true))
+            return failCapture(root.error());
+        constexpr int cardHeight = 247;
+        root.resizeDevices(cardHeight + 2 * look::border);
+        root.arrangement.geometry.selection.track = track;
+        root.publishSelection();
+        const auto refresh = [&] {
+            document->tick(1000);
+            root.frame();
+        };
+        refresh();
+        refresh();
+        if (root.devices.panels.size() != 1 || root.devices.panels.front()->id != deviceId)
+            return failCapture("Device View did not present the requested device");
+        auto &panel = *root.devices.panels.front();
+        if (opened && !panel.setBuiltinCardOpened(true))
+            return failCapture("the device has no opened view");
+        refresh();
+
+        (void)document->mailbox().post(TransportMailbox::Command::Play);
+        if (info->instrument)
+            (void)document->session().previewMidiNote(track, 48, 105, true);
+        std::array<float, blockSize> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        engine::AudioIo block;
+        block.out = outputs;
+        block.numOut = 2;
+        block.frames = blockSize;
+        for (int index = 0; index < 72; ++index) {
+            document->process(block);
+            block.streamTimeSamples += blockSize;
+        }
+        document->analysis()->pump();
+        for (int step = 0; step < 100 && !document->waveforms().idle(); ++step)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        refresh();
+        const auto picture = panel.createComponentSnapshot(panel.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+        if (!picture.isValid() || picture.getWidth() == 0 || picture.getHeight() == 0)
+            return failCapture("the panel did not render");
+        if (output.getParentDirectory().createDirectory().failed())
+            return failCapture("could not create the output directory");
+        juce::TemporaryFile temporary(output);
+        {
+            auto file = temporary.getFile().createOutputStream();
+            if (!file || !juce::PNGImageFormat().writeImageToStream(picture, *file))
+                return failCapture("could not write the PNG");
+            file->flush();
+            if (file->getStatus().failed())
+                return failCapture("could not finish writing the PNG");
+        }
+        if (!temporary.overwriteTargetFileWithTemporary())
+            return failCapture("could not move the finished PNG into place");
+        std::printf("%s %d x %d\n", uid.c_str(), picture.getWidth(), picture.getHeight());
+        return 0;
+    } catch (const std::exception &exception) {
+        return failCapture(exception.what());
+    }
 }
 void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -31136,6 +31267,18 @@ int main(int argc, char **argv) {
     engine::Transport driver;
     settings::AppSettings settings(appdata::App::Daw, temp.path() / "settings.json");
     AppCommands commands(settings);
+    if (argc >= 2 && std::string_view(argv[1]) == "--builtin-card") {
+        if (argc < 4 || argc > 5 || (argc == 5 && std::string_view(argv[4]) != "opened")) {
+            std::fprintf(stderr, "Usage: adi_ui_shell_tests --builtin-card UID output.png [opened]\n");
+            return 2;
+        }
+        const auto output = juce::File::getCurrentWorkingDirectory().getChildFile(juce::String::fromUTF8(argv[3]));
+        const auto result = captureBuiltinCard(commands, temp.path(), argv[2], output, argc == 5);
+#if JUCE_LOG_ASSERTIONS
+        if (assertions.count() != 0) return 1;
+#endif
+        return result;
+    }
     const auto trace = [](const char *name, const auto &fixture) {
         std::fprintf(stderr, "[shell] begin %s\n", name);
         fixture();
