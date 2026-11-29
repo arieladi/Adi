@@ -1,6 +1,6 @@
 # Basics tracks
 
-**Newest branch** `basics/tracks-chain` at `43ca06c4f45adf684b03bb2b73b522586823099d`. **PR requested** after Export Safety #849. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
+**Newest branch** `basics/tracks-chain` at `ad7d31fc2a9c55667418d6906ceb8d39e8d98025` for the 29 November fades follow-up. Linux and MSVC verification are in progress. The preceding verified Export Safety merge was `43ca06c4f45adf684b03bb2b73b522586823099d`. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
 
 Merged `origin/main` at `be815bcd4753d0d2a3e54d769548be9f7524d39c` after #849 landed. All three document-test conflict resolutions retain both sets of checks. The lifecycle test refuses cached Bounce while playing, acknowledges Stop, undoes Freeze once, and checks manual Arm across Freeze Redo and Undo. It clears the temporary Arm before the later Bounce cases. The manual Arm and Export gate fixtures still run separately.
 
@@ -72,13 +72,22 @@ Read ADR-0273 d1–d9 and d20 on the landing branch for #853. I also read the di
 
 - A plain drag shares the same fade across the selection. Shift defaults to grading by start time and may use the same share, the pointer or the next clip. Every relation stays available in the menu. Alt bends the fade, and the drag has no single-clip modifier. Fades always play. Write Fades into Audio keeps the original and remains a separate command.
 - Audio clips in Arrangement and Session View have the same clip volume curve. The clip button and a keyboard action reveal it. Schema 1.29 and the names `clip.setVolumeEnvelope` and `arranger.setAutoFades` are reserved.
-- Reading, his to strike: preview the affected clips during a drag, show the count and let Escape cancel.
-- Reading, his to strike: say why a crossfade cannot be made when audio stops at an edge.
-- Reading, his to strike: mark an edited clip volume curve with a badge. Curve visibility has its own button and keyboard action.
+- **reading, his to strike**. preview the affected clips during a drag, show the count and let Escape cancel.
+- **reading, his to strike**. say why a crossfade cannot be made when audio stops at an edge.
+- **reading, his to strike**. mark an edited clip volume curve with a badge. Curve visibility has its own button and keyboard action.
+
+### Engine and window follow-up
+
+- The plain gesture uses equal lengths. The Shift policy can select grading, same share, the pointer or the next clip. Grading reverses when dragged left and keeps tied starts together. The Arrangement Fades menu offers every relation, 5 ms ready fades, a numeric length in beats or milliseconds, linked ends, the two crossfade laws, copy, paste, repeat and removal by side.
+- Authored multi-point fade shapes share one evaluator in playback, rendering and Write Fades into Audio. Tension bends the shape from the drag without moving its handles. Measured silent extensions and touching edges refuse a crossfade. Smooth Comp Edges and Punch author native fade sides, so the clip volume curve stays independent.
+- Arrangement has a curve button, an edited badge and waveform scaling from the source curve with a 0 dB reference. I chose Alt+Shift+V for the default shortcut and kept the action bindable. Session playback applies clip volume after Warp for resident and paged sources. Clip volume copy supports From Start and Fit to Clip, including reversed source windows.
+- The window seat can wire the same curve button, badge and shortcut into `SessionViewPanel::paintSlot` and the slot's command handling when the held Session window lands. The Session grid needs its audio clip ID and authored-curve state in `SlotFacts`. The fuller Arrangement curve editor still needs point drawing and selection, transient snapping and the copy-fit control. The fade editor needs the add/delete-point control over the stored shape and approved controls for Auto Fades, Smooth Comp Edges and writing the derived WAV. [Held Session window](https://github.com/arieladi/Adi/tree/held/session-window-chain)
+- The 1.29 migration is staged. Released project format remains at 1.23. Activating 1.29 requires the real 1.24 through 1.28 steps and the frozen 1.28 schema. The schema and operation validators pass. The earlier 383-test proof below is for the previous snapshot.
 
 ### For win
 
 - What registry name should the Shift fade relation setting use? I will keep the gesture policy separate from the settings registry until the name is assigned.
+- Please run the Windows two-job MSVC `/W4 /WX` build against the published feature head before landing.
 
 ## ADR-0272 d1 fades and clip volume
 
