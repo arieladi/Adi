@@ -531,6 +531,7 @@ schema. The snapshot reads null on older schemas and preserves native role text
 | `clip.setContentOffset` | e | S | sym | P1 |
 | `clip.setFade` | e | S | sym | P0 |
 | `clip.setFades` | e | S | cap | P0 |
+| `clip.setVolumeEnvelope` | e | S | cap | P1 |
 | `arranger.splice` | e | G | cap | P0 |
 | `arranger.setAutoFades` | e | G | cap | P1 |
 | `clip.setAlias` | e | S | sym | P2 |
@@ -620,6 +621,26 @@ Crossfade uses real overlap on one track and lane and aligns both ramps to the
 same available interval. It reports when clips only touch. Copy carries both
 fades and their curve settings. Paste, per-side removal, and Repeat each use
 one Undo step when they change stored fades.
+
+`clip.setVolumeEnvelope {id,points}` replaces the level curve on one audio
+clip. Each point has an absolute source `frame`, `db` from −150 to +12, and
+`tension` from −1 to +1 for the segment leaving it. A stored slice
+keeps the original segment when a split inserts a point. Frames increase
+strictly, a zero-point curve plays at unity, and −150 dB represents silence.
+Submit clip requests in one batch to make a single Undo step. The renderer
+evaluates the curve at the source position after Warp or reverse and applies
+it before the track's devices. Clip gain and authored fade ramps multiply
+the curve independently. Trims leave its stored points intact. A volume-only
+change marks a frozen cache stale until its source matches again or the
+user unfreezes. Renders that depend on a stale cache require a fresh freeze.
+
+Write Fades into Audio prepares a new owned WAV and swaps it into the clip
+in one journal transaction. The original media and authored ramps are
+available through Undo. For ordinary clips the native source geometry stays
+intact. Warp, Loop and active pitch transforms require an explicitly
+authorized derived render. A transformed clip with an authored level curve
+needs its source-frame coordinates preserved before that render can replace
+its source.
 
 The clip.split op and its captured inverse clip.join take {id,changes}:
 full typed before/after rows, never ambient ID allocation. One cut creates one
