@@ -95,7 +95,7 @@ void sustainedPitch()
     for (const auto& reading : readings) {
         Pitch pitch;
         check(pitch.prepare(48000), "Pitch preparation failed");
-        const float height = .5f + reading.semitones / 48.0f;
+        const float height = .5f + static_cast<float>(reading.semitones) / 48.0f;
         std::array<double, 4> real{}, imag{};
         for (int n = 0; n < 96000; ++n) {
             const double angle = tau * n / 48000;

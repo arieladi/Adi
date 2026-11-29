@@ -49,7 +49,7 @@ struct AdiShaperPitch::Tables {
                 const double x = age - 7.0 - static_cast<double>(phase) / phases;
                 const double weight = window(x);
                 for (std::size_t row = 0; row <= filters; ++row) {
-                    const double cutoff = 0.9 * std::exp2(-2.0 * row / filters);
+                    const double cutoff = 0.9 * std::exp2(-2.0 * static_cast<double>(row) / filters);
                     const double sinc = x == 0 ? cutoff : std::sin(pi * cutoff * x) / (pi * x);
                     kernel[row][phase][tap] = static_cast<float>(sinc * weight);
                 }
@@ -91,7 +91,7 @@ AdiShaperPitch::Stereo AdiShaperPitch::readHead(double offset) const noexcept
     const auto oldest = age + count - 1;
     const auto first = write_ >= oldest ? write_ - oldest : write_ + capacity_ - oldest;
     const Stereo* input = history_.data() + first;
-    const auto phase = static_cast<std::size_t>((offset - age) * phases + 0.5);
+    const auto phase = static_cast<std::size_t>((offset - static_cast<double>(age)) * phases + 0.5);
     const float* coeff = tables_->kernel[filterRow_][phase].data() + taps - count;
     Stereo result{};
     if (filterBlend_ == 0) {
@@ -118,7 +118,7 @@ void AdiShaperPitch::processStereo(float& left, float& right, float height, floa
     if (height != lastHeight_) {
         const double position = static_cast<double>(height) * steps;
         const auto i = static_cast<std::size_t>(position);
-        const double delta = (position - i) * (4.0 * std::numbers::ln2 / steps);
+        const double delta = (position - static_cast<double>(i)) * (4.0 * std::numbers::ln2 / steps);
         const double ratio = tables_->ratio[i] * (1 + delta * (1 + 0.5 * delta));
         step_ = static_cast<float>(1 - ratio);
         const float row = std::max(0.0f, (2 * height - 1) * filters);
