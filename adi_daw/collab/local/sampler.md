@@ -269,6 +269,18 @@ no look changed (parameters only, no surface).
 | 8a9a7922e | core, the same filter | 4 of 5 passed: `adi_sampler_tests` failed one check, the first Sync law's ("the first repeat on the song's sixteenth note"). Not chased: that law was replaced in the next commit, whose own Sync checks pass. |
 | 796a0b6aa | core, the same filter | **5 of 5 passed.** |
 | 796a0b6aa | **all** | core: **288 of 291 passed**, 3 failed: `adi_agent_log_tests` (its three child-process checks, as on the merge 217c5598d and in rounds 1 and 2), `adi_ui_document_tests` ("opening yields to the owner between slow plug-in loads", as on the merge and in round 2), `adi_app_control_tests` ("receive its WebSocket reply", a local socket's timing). ui: **4 of 4 passed**. Built clean in both (MSVC Debug, warnings as errors). |
+| 0d08cd793 (the Shaper, 454b2ecb0, and the log) | core, filter: the five Sampler suites and `adi_app_control_tests` | **The five Sampler suites passed**; `adi_app_control_tests` failed again, the same check. |
+| 2767e8dcb (round 2's head), 7da7675e1, 8a9a7922e | core, filter `adi_app_control_tests`, one run each | passed, passed, passed. |
+| 5c60d9212 (round 3's head) | core, filter `adi_app_control_tests` | failed (06:47 run, alone), then **passed** (07:12 run, alone). |
+
+**What remains, and why it is not this work's.** `adi_agent_log_tests` and
+`adi_ui_document_tests` failed on the merge 217c5598d before any change of this branch and
+fail the same way in every full check since. `adi_app_control_tests` is a flake under the
+build PC's load: it failed three times in a row on round 3's code and then passed alone on the
+same head, and it reaches nothing of the Sampler (a loopback WebSocket client with a
+three-second read timeout, an audio track, the Browser catalogue: `tests/test_app_control.cpp`).
+No full check was run after the Shaper (454b2ecb0): the five Sampler suites passed on it, and
+it touches only the Sampler's and OneShot's voice code that those suites cover.
 
 ## For the director
 
