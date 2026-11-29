@@ -164,7 +164,14 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         (!repairTick_ || std::abs(block.bpmAtTick(*repairTick_)-target)<1e-8) &&
         (!pendingStart_ || block.constantExternalTempo());
     if(!clockReady)request(target,pendingStart_);
-    else if(pending_ && prepared_.load(std::memory_order_acquire)==pending_.serial){pending_={};repairTick_.reset();}
+    else if(pending_) {
+        // Returning to the audible clock can supersede owner work without
+        // asking for another graph. Revoke that packet before it can publish.
+        if(prepared_.load(std::memory_order_acquire)!=pending_.serial)
+            requested_.fetch_add(1,std::memory_order_acq_rel);
+        pending_={};
+        repairTick_.reset();
+    }
     if(!result.valid){silence(io);return result;}
 
     std::int32_t cursor=0;
