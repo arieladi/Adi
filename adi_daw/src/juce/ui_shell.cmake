@@ -216,6 +216,13 @@ if(ADI_WITH_JUCE)
     target_link_libraries(adi_ui_script PRIVATE juce::juce_core)
     target_compile_definitions(adi_ui_script PRIVATE JUCE_USE_CURL=0 ADI_UI_SCRIPT_APP="$<TARGET_FILE:adi_app>")
     add_dependencies(adi_ui_script adi_app)
+    if(WIN32)
+        # This probe activates real windows and is run only on an isolated input desktop.
+        add_executable(adi_sc313_foreground_probe EXCLUDE_FROM_ALL tests/ui_scripts/sc313_windows_foreground.cpp)
+        target_link_libraries(adi_sc313_foreground_probe PRIVATE adi_ui_shell user32)
+        set_source_files_properties(tests/ui_scripts/sc313_windows_foreground.cpp PROPERTIES
+            COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
+    endif()
     # The three existing window CI legs build and select adi_ui_shell_tests.
     # CTest includes its fixtures even when that test is selected with -R.
     add_dependencies(adi_ui_shell_tests adi_ui_control_tests adi_ui_script)
