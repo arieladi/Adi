@@ -25,6 +25,8 @@
 #include <utility>
 #include <vector>
 namespace adi::ui {
+class ExportAdvanced;
+class ExportPresets;
 // How an export ended. `output` is a written file (the first of a batch), empty when none was written;
 // `message` the Status Bar's line. When files were written: how many, the first one's length and format,
 // all their bytes, and the first one's level where the renderer measured it (a loudness or peak target).
@@ -42,10 +44,18 @@ struct ExportCompletion {
     std::string warning;                // said beside the result, never in place of it
 };
 ExportCompletion exportCompletion(const std::vector<render::Entry> &, bool cancelled);
+// Sheet 2's "a text file listing what was exported, from which state of the song": each file written, its
+// source, its range and its rate, the state of the song it was rendered from (its journal's head), then the
+// run's whole report for a machine. Written beside the files under a name of its own (a number added when the
+// name is taken), whole or not at all; the path written, or empty with `error` saying why.
+std::string exportListText(const std::vector<render::Entry> &, const render::RunReport &, const std::filesystem::path &song);
+std::filesystem::path writeExportList(const std::filesystem::path &folder, const std::string &songName,
+                                      const std::string &text, std::string &error);
 // A line under "Before it starts", and whether it keeps Export back.
 struct ExportNotice {
     std::string text;
     bool blocks = true;
+    std::optional<std::int64_t> leavesOut; // on the advanced side: the source left out instead of blocking
 };
 // What the page shows besides the choices. Everything is optional: a page made without it offers Whole song
 // as the range it was given and leaves out the time, the size and the folder.
@@ -60,6 +70,10 @@ struct ExportSurroundings {
     // file will leave out (a plug-in that could not be loaded, bypassed as in playback).
     std::function<std::vector<ExportNotice>(const ExportChoices &)> beforeItStarts;
     std::function<double()> clock; // seconds, for the time left (a test's own clock)
+    // For the advanced side: the locators in time order (name, position), the song's name and its tempo.
+    std::vector<std::pair<std::string, std::int64_t>> locators;
+    std::string songName;
+    std::function<double(std::int64_t)> tempoAt; // bpm at a tick
 };
 // One of several, as the language sheet's part D: a group with the chosen one lit. Left and Right move the
 // choice when it has the keyboard.
@@ -135,6 +149,17 @@ class ExportPage final : public juce::Component {
     juce::String measureText() const { return measure_; }
     void resized() override;
     void paint(juce::Graphics &) override;
+    // The head strip (both sheets): Simple or Advanced; on the advanced side, the presets (sheet 2).
+    OneOfChoice side{{"Simple", "Advanced"}};
+    juce::ComboBox preset;
+    juce::TextButton savePreset{"Save"}, saveAsNew{"Save as new..."}, keepPreset{"Keep"};
+    juce::TextEditor presetName; // the name Save as new... asks for, in the strip
+    bool isAdvanced() const noexcept { return choices_.batch.advanced; }
+    void setAdvanced(bool);
+    ExportAdvanced &advanced() { return *advanced_; }
+    void setFolder(std::filesystem::path); // the advanced side's folder, from its Choose...
+    void setPresets(ExportPresets *);      // the user's presets, kept by the owner
+    std::function<void()> onChooseFolder, onPresetsChanged;
     // Set up's controls, in the sheet's order.
     juce::ComboBox renderedTrack, sampleRate, dither, loudness;
     OneOfChoice range{{"Loop", "Selection", "Whole song"}};
@@ -148,9 +173,12 @@ class ExportPage final : public juce::Component {
     // width of a value box, the gap after a section and after its head, a button's height.
     static constexpr int kWidth = 590, kPad = 18, kRow = 28, kControlWidth = 250, kControlHeight = 20,
                          kBoxWidth = 120, kSectionGap = 36, kHeadGap = 12, kButtonHeight = 30;
-    // The page's height: its content, room for four lines under "Before it starts", and its buttons. READING:
-    // the sheet draws the page 870 tall below its title, most of it empty.
-    static constexpr int kHeight = 700;
+    // The page's height: its head strip (the sheet's 30), its content, room for four lines under "Before it
+    // starts", and its buttons. READING: the sheet draws the page 870 tall below its title, most of it empty.
+    static constexpr int kHead = 30, kHeight = 730;
+    // The advanced side (sheet 2): 1872 wide, its head strip 34, its columns 560 tall from 58, its buttons
+    // under them (where the sheet draws the command line, which is not built).
+    static constexpr int kAdvancedWidth = 1872, kAdvancedHead = 34, kAdvancedHeight = 690;
 
   private:
     void read();  // the controls into `choices_`
@@ -161,6 +189,11 @@ class ExportPage final : public juce::Component {
     std::optional<ExportRange> rangeOf(int which) const;
     double seconds(std::int64_t start, std::int64_t length) const;
     void paintVeil(juce::Graphics &);
+    void seedBatch();
+    void fillPresets();
+    void showSide();
+    std::unique_ptr<ExportAdvanced> advanced_;
+    ExportPresets *presets_ = nullptr;
     ExportChoices choices_;
     std::vector<ExportTrack> tracks_;
     std::vector<textproj::Meter> meters_;

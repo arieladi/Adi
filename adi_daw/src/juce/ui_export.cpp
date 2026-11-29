@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_export.hpp"
+#include "adi/ui/export_presets.hpp"
+#include "ui_export_advanced.hpp"
 #include "adi/media/media_ops.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 namespace adi::ui {
 namespace {
 void fill(juce::ComboBox &box, const std::vector<juce::String> &items, int current) {
@@ -78,9 +81,9 @@ ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, boo
         if (entry.result.state == render::JobState::Completed && !entry.result.output.empty()) {
             ++succeeded;
             std::error_code error;
-            const auto size = std::filesystem::file_size(entry.result.output, error);
+            const auto onDisk = std::filesystem::file_size(entry.result.output, error);
             if (!error)
-                bytes += size;
+                bytes += onDisk;
         }
     if (!entries.empty() && succeeded == entries.size()) {
         const auto &first = entries.front();
@@ -118,6 +121,57 @@ ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, boo
     ExportCompletion ended;
     ended.message = std::move(message);
     return ended;
+}
+std::string exportListText(const std::vector<render::Entry> &entries, const render::RunReport &run,
+                           const std::filesystem::path &song) {
+    std::string text = "Exported from " + media::pathUtf8(song) + "\n";
+    for (const auto &entry : entries) {
+        if (entry.result.output.empty())
+            continue;
+        text += "\n" + media::pathUtf8(entry.result.output.filename());
+        if (const auto &snap = entry.result.snapshot) {
+            text += "\n  source: " + (snap->names.track.empty() ? std::string("track ") + std::to_string(snap->source.trackId)
+                                                                : snap->names.track);
+            text += snap->source.tap == engine::OfflineTap::PreFader ? " (before its fader)" : " (after its fader)";
+            text += "\n  samples " + std::to_string(snap->beginSample) + " to " + std::to_string(snap->endSample) + " at " +
+                    std::to_string(static_cast<long long>(snap->sampleRate)) + " Hz";
+            text += "\n  the song's state: journal head " + std::to_string(snap->journalHead);
+        }
+        text += "\n";
+    }
+    try {
+        text += "\nThe run, for a machine:\n" + render::serializeRunManifest(run) + "\n";
+    } catch (const std::exception &) {
+    }
+    return text;
+}
+std::filesystem::path writeExportList(const std::filesystem::path &folder, const std::string &songName,
+                                      const std::string &text, std::string &error) {
+    const auto base = (songName.empty() ? std::string("Export") : songName) + " - what was exported";
+    std::error_code taken;
+    auto file = folder / media::pathFromUtf8(base + ".txt");
+    for (int n = 2; std::filesystem::exists(file, taken) && n < 1000; ++n)
+        file = folder / media::pathFromUtf8(base + " (" + std::to_string(n) + ").txt");
+    auto temporary = file;
+    temporary += ".part";
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.flush();
+        if (!out) {
+            error = "The list of what was exported could not be written.";
+            std::filesystem::remove(temporary, taken);
+            return {};
+        }
+    }
+    std::error_code moved;
+    std::filesystem::rename(temporary, file, moved);
+    if (moved) {
+        error = "The list of what was exported could not be written: " + moved.message();
+        std::filesystem::remove(temporary, taken);
+        return {};
+    }
+    return file;
 }
 // --- OneOfChoice -------------------------------------------------------------------------------------------
 OneOfChoice::OneOfChoice(juce::StringArray labels)
@@ -277,7 +331,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
              {"Create a mono file too", &monoFileToo},
              {"Loudness", &loudness},
              {"True peak ceiling", &truePeak}};
-    int y = 22;
+    int y = kHead + 22;
     const auto head = [&](const char *title) {
         heads_.emplace_back(title, y);
         y += kHeadGap;
@@ -362,15 +416,205 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     veil.painter = [this](juce::Graphics &g) { paintVeil(g); };
     for (auto *button : {&choose, &exportButton})
         addAndMakeVisible(*button);
+    // The head strip: Simple or Advanced, and on the advanced side the presets.
+    side.setTitle("Simple or Advanced");
+    side.setChoice(choices_.batch.advanced ? 1 : 0);
+    side.onChange = [this] { setAdvanced(side.choice() == 1); };
+    addAndMakeVisible(side);
+    preset.setTitle("Preset");
+    preset.setTextWhenNothingSelected("No preset");
+    preset.onChange = [this] {
+        if (!presets_ || preset.getSelectedId() <= 0)
+            return;
+        const auto name = preset.getText().toStdString();
+        if (const auto *saved = presets_->find(name);
+            saved && ExportPresets::apply(*saved, choices_.batch, choices_, tracks_)) {
+            choices_.batch.preset = name;
+            includeTail.setToggleState(choices_.includeTail, juce::dontSendNotification);
+            renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
+            advanced_->setUp(&choices_.batch, tracks_, meters_, around_);
+            advanced_->tail.setToggleState(choices_.includeTail, juce::dontSendNotification);
+            advanced_->renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
+            problems_.clear();
+            judge();
+            repaint();
+        }
+    };
+    savePreset.onClick = [this] {
+        if (presets_ && !choices_.batch.preset.empty()) {
+            presets_->put(choices_.batch.preset, ExportPresets::toJson(choices_.batch, choices_, tracks_));
+            if (onPresetsChanged)
+                onPresetsChanged();
+        }
+    };
+    saveAsNew.onClick = [this] {
+        // The name is asked in the strip itself; Keep saves it.
+        presetName.setText({}, false);
+        presetName.setVisible(true);
+        keepPreset.setVisible(true);
+        if (presetName.isShowing())
+            presetName.grabKeyboardFocus();
+        resized();
+    };
+    const auto keep = [this] {
+        const auto name = presetName.getText().trim().toStdString();
+        presetName.setVisible(false);
+        keepPreset.setVisible(false);
+        if (presets_ && !name.empty()) {
+            choices_.batch.preset = name;
+            presets_->put(name, ExportPresets::toJson(choices_.batch, choices_, tracks_));
+            fillPresets();
+            if (onPresetsChanged)
+                onPresetsChanged();
+        }
+        resized();
+    };
+    keepPreset.onClick = keep;
+    presetName.onReturnKey = keep;
+    presetName.setTextToShowWhenEmpty("The preset's name", look::textFaint);
+    presetName.setTitle("Preset name");
+    for (auto *c : std::initializer_list<juce::Component *>{&preset, &savePreset, &saveAsNew, &presetName, &keepPreset})
+        addChildComponent(*c);
+    advanced_ = std::make_unique<ExportAdvanced>();
+    advanced_->onChange = [this] {
+        problems_.clear();
+        judge();
+        repaint();
+    };
+    advanced_->onChooseFolder = [this] {
+        if (state_ == State::SetUp && onChooseFolder)
+            onChooseFolder();
+    };
+    advanced_->tail.onClick = [this] {
+        choices_.includeTail = advanced_->tail.getToggleState();
+        includeTail.setToggleState(choices_.includeTail, juce::dontSendNotification);
+        advanced_->onChange();
+    };
+    advanced_->renderAsLoop.onClick = [this] {
+        choices_.renderAsLoop = advanced_->renderAsLoop.getToggleState();
+        renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
+        advanced_->onChange();
+    };
+    addChildComponent(*advanced_);
     addChildComponent(veil);
     addAndMakeVisible(cancelButton);
     addChildComponent(closeButton);
     read();
     showRangeChoice();
-    judge();
-    setSize(kWidth, kHeight);
+    seedBatch();
+    showSide();
 }
 ExportPage::~ExportPage() = default;
+void ExportPage::seedBatch() {
+    // The advanced side starts from the Simple side's choices: its source, its range ticked among the parts,
+    // its file as the one format card, its folder; what an earlier page or a preset held stays.
+    auto &b = choices_.batch;
+    b.projectRate = around_.projectRate > 0 ? around_.projectRate : choices_.sampleRate;
+    if (b.sources.empty()) {
+        if (choices_.tracks == ExportTracks::One)
+            b.sources.push_back(choices_.track);
+        else
+            b.sources = choices_.stemTracks;
+    }
+    std::vector<ExportPart> parts{{"Whole song", around_.song ? around_.song->start : 0, around_.song ? around_.song->length : 0, false},
+                                  {"The loop", around_.loop ? around_.loop->start : 0, around_.loop ? around_.loop->length : 0, false},
+                                  {"The time selection", around_.selection ? around_.selection->start : 0,
+                                   around_.selection ? around_.selection->length : 0, false}};
+    const std::int64_t songEnd = around_.song ? around_.song->start + around_.song->length : 0;
+    for (auto &part : partsBetweenLocators(around_.locators, songEnd))
+        parts.push_back(std::move(part));
+    // A part ticked before stays ticked where this song still has it by name.
+    bool any = false;
+    for (auto &part : parts) {
+        part.on = part.length > 0 && std::any_of(b.parts.begin(), b.parts.end(), [&](const ExportPart &old) {
+                      return old.on && old.name == part.name;
+                  });
+        any = any || part.on;
+    }
+    if (!any) {
+        for (auto &part : parts)
+            if (!any && part.length > 0 && part.start == choices_.startTicks && part.length == choices_.lengthTicks)
+                part.on = any = true;
+        if (!any && parts.front().length > 0)
+            parts.front().on = true;
+    }
+    b.parts = std::move(parts);
+    if (b.formats.empty()) {
+        ExportFormat f;
+        f.container = choices_.encodeMp3 && !choices_.encodePcm ? "MP3" : choices_.fileType;
+        f.sampleRate = choices_.sampleRate == b.projectRate ? 0 : choices_.sampleRate;
+        f.bitDepth = choices_.bitDepth;
+        f.dither = choices_.dither;
+        f.normalize = choices_.normalize;
+        f.normalization = choices_.normalization;
+        f.name = f.container + (f.container == "MP3" ? "" : " " + std::to_string(f.bitDepth) + " bit");
+        b.formats.push_back(std::move(f));
+    }
+    if (b.pattern.empty())
+        b.pattern = defaultExportPattern();
+    if (b.folder.empty())
+        b.folder = destination_.parent_path();
+    advanced_->setUp(&b, tracks_, meters_, around_);
+    advanced_->tail.setToggleState(choices_.includeTail, juce::dontSendNotification);
+    advanced_->renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
+}
+void ExportPage::setAdvanced(bool on) {
+    if (state_ != State::SetUp || on == choices_.batch.advanced) {
+        side.setChoice(choices_.batch.advanced ? 1 : 0);
+        return;
+    }
+    choices_.batch.advanced = on;
+    side.setChoice(on ? 1 : 0);
+    problems_.clear();
+    showSide();
+}
+void ExportPage::showSide() {
+    const bool on = choices_.batch.advanced;
+    for (const auto &row : rows_)
+        row.control->setVisible(!on);
+    length.setVisible(!on);
+    choose.setVisible(!on);
+    advanced_->setVisible(on);
+    for (auto *c : std::initializer_list<juce::Component *>{&preset, &savePreset, &saveAsNew})
+        c->setVisible(on);
+    if (!on) {
+        presetName.setVisible(false);
+        keepPreset.setVisible(false);
+    }
+    fillPresets();
+    read();
+    judge();
+    // The window follows the page's size (its content is resized to fit).
+    if (on)
+        setSize(kAdvancedWidth, kAdvancedHeight);
+    else
+        setSize(kWidth, kHeight);
+    resized();
+    repaint();
+}
+void ExportPage::setFolder(std::filesystem::path folder) {
+    choices_.batch.folder = std::move(folder);
+    problems_.clear();
+    judge();
+    repaint();
+    advanced_->repaint();
+}
+void ExportPage::setPresets(ExportPresets *presets) {
+    presets_ = presets;
+    fillPresets();
+}
+void ExportPage::fillPresets() {
+    preset.clear(juce::dontSendNotification);
+    if (!presets_)
+        return;
+    const auto names = presets_->names();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        preset.addItem(utf8(names[i]), static_cast<int>(i) + 1);
+        if (names[i] == choices_.batch.preset)
+            preset.setSelectedId(static_cast<int>(i) + 1, juce::dontSendNotification);
+    }
+    savePreset.setEnabled(!choices_.batch.preset.empty() && presets_->find(choices_.batch.preset) != nullptr);
+}
 std::optional<ExportRange> ExportPage::rangeOf(int which) const {
     const auto &r = which == 0 ? around_.loop : which == 1 ? around_.selection : around_.song;
     return r && r->length > 0 ? r : std::nullopt;
@@ -491,6 +735,35 @@ void ExportPage::judge() {
     // A control that cannot be used while the page is set up is dimmed (the veil covers them all otherwise).
     for (const auto &row : rows_)
         row.control->setAlpha(!setUp || row.control->isEnabled() ? 1.f : 0.45f);
+    if (choices_.batch.advanced) {
+        // The advanced side: a source that cannot be rendered is left out by name, and Export goes on with the
+        // rest (ADR-0270 d2; the sheet's "its 8 files are left out").
+        notes_.clear();
+        choices_.batch.leftOut.clear();
+        std::vector<std::string> blocking;
+        if (around_.beforeItStarts)
+            for (auto &notice : around_.beforeItStarts(choices_)) {
+                if (notice.leavesOut)
+                    choices_.batch.leftOut.push_back(*notice.leavesOut);
+                (notice.blocks && !notice.leavesOut ? blocking : notes_).push_back(std::move(notice.text));
+            }
+        refusals_ = exportBatchRefusals(choices_);
+        refusals_.insert(refusals_.end(), blocking.begin(), blocking.end());
+        notes_.insert(notes_.end(), problems_.begin(), problems_.end());
+        const auto files = exportFileCount(choices_.batch);
+        exportButton.setButtonText("Export " + juce::String(static_cast<int>(files)) + (files == 1 ? " file" : " files"));
+        exportButton.setEnabled(refusals_.empty() && setUp);
+        side.setEnabled(setUp);
+        advanced_->setEnabled(setUp);
+        for (auto *c : std::initializer_list<juce::Component *>{&preset, &saveAsNew})
+            c->setEnabled(setUp);
+        savePreset.setEnabled(setUp && presets_ && !choices_.batch.preset.empty() &&
+                              presets_->find(choices_.batch.preset) != nullptr);
+        advanced_->refresh(refusals_, notes_);
+        return;
+    }
+    exportButton.setButtonText("Export");
+    side.setEnabled(setUp);
     refusals_ = exportRefusals(choices_);
     if (loud && !peakOk_)
         refusals_.insert(refusals_.begin(), "The true peak ceiling is a level from -12 to 0 dBTP.");
@@ -562,9 +835,12 @@ void ExportPage::showPreparing(std::string message) {
     if (state_ != State::Running) {
         warnings_.clear();
         progress_ = startedAt_ = -1;
-        headline_ = "Exporting " + (choices_.tracks == ExportTracks::One || choices_.stemTracks.size() == 1
-                                        ? fileName(destination_)
-                                        : plural(static_cast<std::int64_t>(choices_.stemTracks.size()), "file"));
+        if (choices_.batch.advanced)
+            headline_ = "Exporting " + plural(static_cast<std::int64_t>(exportFileCount(choices_.batch)), "file");
+        else
+            headline_ = "Exporting " + (choices_.tracks == ExportTracks::One || choices_.stemTracks.size() == 1
+                                            ? fileName(destination_)
+                                            : plural(static_cast<std::int64_t>(choices_.stemTracks.size()), "file"));
         setState(State::Running);
     }
     progressLeft_ = utf8(message);
@@ -582,18 +858,21 @@ void ExportPage::showProgress(double fraction) {
     if (startedAt_ < 0)
         startedAt_ = now;
     // "Bar 15 of 24": the bar of the song being rendered, of the range's last; a batch says which file too.
-    const auto files = choices_.tracks == ExportTracks::One ? std::size_t{1} : std::max<std::size_t>(1, choices_.stemTracks.size());
+    const auto files = choices_.batch.advanced ? std::max<std::size_t>(1, exportFileCount(choices_.batch))
+                       : choices_.tracks == ExportTracks::One ? std::size_t{1}
+                                                              : std::max<std::size_t>(1, choices_.stemTracks.size());
     const double scaled = fraction * static_cast<double>(files);
     const auto file = std::min(files - 1, static_cast<std::size_t>(scaled));
     const double local = std::clamp(scaled - static_cast<double>(file), 0.0, 1.0);
     progressLeft_.clear();
-    if (choices_.lengthTicks > 0) {
+    if (choices_.lengthTicks > 0 && !choices_.batch.advanced) {
         const auto last = choices_.startTicks + choices_.lengthTicks - 1;
         const auto at = std::min(last, choices_.startTicks + static_cast<std::int64_t>(local * static_cast<double>(choices_.lengthTicks)));
         progressLeft_ = "Bar " + juce::String(barPosition(at, meters_).bar) + " of " + juce::String(barPosition(last, meters_).bar);
     }
     if (files > 1)
-        progressLeft_ = "File " + juce::String(static_cast<int>(file) + 1) + " of " + juce::String(static_cast<int>(files)) + juce::String::fromUTF8("  \xc2\xb7  ") + progressLeft_;
+        progressLeft_ = "File " + juce::String(static_cast<int>(file) + 1) + " of " + juce::String(static_cast<int>(files)) +
+                        (progressLeft_.isEmpty() ? juce::String() : juce::String::fromUTF8("  \xc2\xb7  ") + progressLeft_);
     progressRight_ = juce::String(static_cast<int>(fraction * 100)) + " %";
     // The time left once there is enough to go by.
     const double elapsed = now - startedAt_;
@@ -654,6 +933,30 @@ void ExportPage::showProblem(const std::string &message) {
     setState(State::SetUp);
 }
 void ExportPage::resized() {
+    const bool on = choices_.batch.advanced;
+    const int strip = on ? kAdvancedHead : kHead;
+    side.setBounds(130, (strip - 22) / 2, 150, 22);
+    if (on) {
+        // The sheet's strip: Preset at 470 from the right, its chooser 230 wide, Save 58, Save as new... 110.
+        const int px = getWidth() - 470;
+        preset.setBounds(px + 46, (strip - 22) / 2, 230, 22);
+        savePreset.setBounds(px + 282, (strip - 22) / 2, 58, 22);
+        saveAsNew.setBounds(px + 346, (strip - 22) / 2, 110, 22);
+        presetName.setBounds(px - 250, (strip - 22) / 2, 180, 22);
+        keepPreset.setBounds(px - 64, (strip - 22) / 2, 58, 22);
+        advanced_->setBounds(ExportAdvanced::kColumn1, ExportAdvanced::kTop, getWidth() - ExportAdvanced::kColumn1,
+                             ExportAdvanced::kHeight);
+        const int buttons = ExportAdvanced::kTop + ExportAdvanced::kHeight + 16;
+        exportButton.setBounds(getWidth() - ExportAdvanced::kGap - 14 - 120, buttons, 120, 32);
+        veil.setBounds(getLocalBounds());
+        const int cy = getHeight() / 2;
+        if (state_ == State::SetUp)
+            cancelButton.setBounds(exportButton.getX() - 8 - 96, buttons, 96, 32);
+        else
+            cancelButton.setBounds(getWidth() / 2 - 50, cy + 124, 100, kButtonHeight);
+        closeButton.setBounds(getWidth() / 2 - 80, cy + 84, 160, kButtonHeight);
+        return;
+    }
     const int x = kWidth - kPad - kControlWidth;
     for (const auto &row : rows_) {
         const int w = row.control == &start || row.control == &truePeak ? kBoxWidth : kControlWidth;
@@ -672,6 +975,23 @@ void ExportPage::resized() {
 }
 void ExportPage::paint(juce::Graphics &g) {
     g.fillAll(look::panel);
+    // The head strip (sheet 1's 30, sheet 2's 34): the page's name, then Simple or Advanced.
+    const bool on = choices_.batch.advanced;
+    const int strip = on ? kAdvancedHead : kHead;
+    g.setColour(look::field);
+    g.fillRect(0, 0, getWidth(), strip);
+    g.setColour(look::text);
+    g.setFont(look::font(on ? look::fontField : look::fontBody + 1.5f, true));
+    g.drawText("Export Audio", 14, 0, 110, strip, juce::Justification::centredLeft, false);
+    if (on) {
+        g.setColour(look::textDim);
+        g.setFont(look::font(look::fontLabel));
+        g.drawText("Preset", getWidth() - 470, 0, 44, strip, juce::Justification::centredLeft, false);
+        g.setColour(look::textFaint);
+        g.drawText("Playback stops while ADI exports.", ExportAdvanced::kColumn1 + 14,
+                   ExportAdvanced::kTop + ExportAdvanced::kHeight + 24, 400, 16, juce::Justification::centredLeft, false);
+        return;
+    }
     const int pw = getWidth() - 2 * kPad;
     g.setFont(headFont());
     g.setColour(look::textFaint);

@@ -41,6 +41,7 @@
 #include "ui_backup_trash.hpp"
 #include "ui_diagnostic_log.hpp"
 #include "ui_export.hpp"
+#include "adi/ui/export_presets.hpp"
 #include "ui_floating.hpp"
 #include "ui_project_media.hpp"
 #include "ui_settings.hpp"
@@ -58,6 +59,8 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stop_token>
@@ -805,12 +808,21 @@ class AdiApplication final : public juce::JUCEApplication,
         std::vector<ExportTrack> tracks;
         std::vector<textproj::Meter> meters;
         const auto selected = root_->arrangement.geometry.selectedTracks(root_->reader());
-        for (const auto &row : root_->arrangement.geometry.rows(root_->reader())) {
+        const auto rows = root_->arrangement.geometry.rows(root_->reader());
+        for (std::size_t at = 0; at < rows.size(); ++at) {
+            const auto &row = rows[at];
             const auto &track = *row.track;
-            if (track.kind != "vca")
-                tracks.push_back({track.kind == "master" ? 0 : track.id, displayName(track.name, row.number()),
-                                  std::find(selected.begin(), selected.end(), track.id) != selected.end(),
-                                  hasStemAudio(track, document_->session().model())});
+            if (track.kind == "vca")
+                continue;
+            ExportTrack line{track.kind == "master" ? 0 : track.id, displayName(track.name, row.number()),
+                             std::find(selected.begin(), selected.end(), track.id) != selected.end(),
+                             hasStemAudio(track, document_->session().model())};
+            // The advanced side's list: kind, depth under groups, the colour the Arrangement shows, frozen.
+            line.kind = track.kind;
+            line.depth = static_cast<int>(row.place.depth);
+            line.colour = root_->arrangement.colourFor(at).getARGB();
+            line.frozen = track.frozen;
+            tracks.push_back(std::move(line));
         }
         meters = root_->reader().meters();
         // The page's surroundings: the three ranges, the project's rate, the tempo for the time and size, the
@@ -829,18 +841,51 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto &song = document_->store().path();
         around.songFolder = song.parent_path();
         around.destination = defaultExportDestination(choices);
+        if (const auto current = document_->view().current()) {
+            for (const auto &locator : locatorsOf(*current))
+                around.locators.emplace_back(locator.name, locator.pos);
+            if (current->tempo)
+                around.tempoAt = [tempo = current->tempo](std::int64_t tick) { return tempo->bpmAt(tick); };
+        }
+        try {
+            around.songName = document_->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString();
+        } catch (const std::exception &) {
+        }
+        if (around.songName.empty())
+            around.songName = media::pathUtf8(song.stem());
         around.beforeItStarts = [this](const ExportChoices &c) {
             std::vector<ExportNotice> notices;
             if (!document_)
                 return notices;
+            if (c.batch.advanced) {
+                // Each source alone: one that cannot be rendered is left out, by name, with its files.
+                const auto files = exportPartsOn(c.batch).size() * exportFormatsOn(c.batch).size();
+                const auto &model = document_->session().model();
+                for (const auto id : c.batch.sources) {
+                    const render::Source source{id, engine::OfflineTap::PostFader};
+                    const auto why = render::offlineAdmissionError(model, std::span(&source, 1));
+                    if (why.empty())
+                        continue;
+                    auto first = why.substr(0, why.find('\n'));
+                    notices.push_back({first + (files == 1 ? " Its file is left out." : " Its " + std::to_string(files) + " files are left out."),
+                                       false, std::optional<std::int64_t>(id)});
+                }
+                std::vector<render::Source> sources;
+                for (const auto id : exportSourcesOn(c.batch))
+                    sources.push_back({id, engine::OfflineTap::PostFader});
+                for (const auto &name : render::unavailableForExport(document_->session(), sources))
+                    notices.push_back({"\"" + name + "\" could not be loaded and is left out of the files, as it is in playback.",
+                                       false, std::nullopt});
+                return notices;
+            }
             std::istringstream lines(exportAdmissionError(c));
             for (std::string line; std::getline(lines, line);)
                 if (!line.empty())
-                    notices.push_back({line, true});
+                    notices.push_back({line, true, std::nullopt});
             const auto sources = exportSources(c);
             for (const auto &name : render::unavailableForExport(document_->session(), sources))
                 notices.push_back({"\"" + name + "\" could not be loaded and is left out of the file, as it is in playback.",
-                                   false});
+                                   false, std::nullopt});
             return notices;
         };
         auto page = std::make_unique<ExportPage>(std::move(choices), std::move(tracks), std::move(meters),
@@ -861,9 +906,24 @@ class AdiApplication final : public juce::JUCEApplication,
             if (exportPage_)
                 chooseExportFile(exportPage_->choices());
         };
+        page->onChooseFolder = [this] { chooseExportFolder(); };
+        loadExportPresets();
+        page->setPresets(&exportPresets_);
+        page->onPresetsChanged = [this] { saveExportPresets(); };
         page->onExport = [this](const ExportChoices &c) {
             if (!exportPage_ || !document_ || chooser_ || exportReplacementPrompt_ || audioExport_)
                 return;
+            if (c.batch.advanced) {
+                // The advanced side writes many files into its folder, each named by the pattern; a name
+                // already there gets a number or stops the export, as "If a file exists" says.
+                std::error_code missing;
+                if (!std::filesystem::is_directory(c.batch.folder, missing)) {
+                    reportAudioExport("The folder " + media::pathUtf8(c.batch.folder) + " is not there. Choose another.");
+                    return;
+                }
+                beginAudioExport(c, c.batch.folder / "export.wav", std::nullopt);
+                return;
+            }
             const ExportPicker origin{installGeneration_, document_->store().path(), exportPage_};
             exportPage_->setDefaultDestination(defaultExportDestination(c), document_->store().path().parent_path());
             const auto file = juce::File(juce::String::fromUTF8(media::pathUtf8(exportPage_->destination()).c_str()));
@@ -911,6 +971,53 @@ class AdiApplication final : public juce::JUCEApplication,
             });
         });
     }
+    // Choose... on the advanced side: the folder its files go into.
+    void chooseExportFolder() {
+        if (chooser_ || exportReplacementPrompt_ || audioExport_ || !document_ || !exportPage_)
+            return;
+        const auto shown = juce::File(juce::String::fromUTF8(media::pathUtf8(exportPage_->choices().batch.folder).c_str()));
+        chooser_ = std::make_unique<juce::FileChooser>("Choose the Folder for the Exported Files", shown);
+        const ExportPicker origin{installGeneration_, document_->store().path(), exportPage_};
+        const int flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories;
+        chooser_->launchAsync(flags, [this, origin](const juce::FileChooser &chosen) {
+            const auto folder = chosen.getResult();
+            juce::MessageManager::callAsync([this, origin, folder, picker = &chosen] {
+                if (juce::JUCEApplicationBase::getInstance() != this || chooser_.get() != picker)
+                    return;
+                chooser_.reset();
+                if (folder != juce::File{} && folder.isDirectory() && ownsExportPicker(origin))
+                    exportPage_->setFolder(pathFromUtf8(folder.getFullPathName().toStdString()));
+            });
+        });
+    }
+    // The user's export presets: one file in the app's data (ADR-0205 d9), read when the page opens.
+    std::filesystem::path exportPresetsFile() const {
+        return appdata::pathsFor(appdata::App::Daw).data / "export-presets.json";
+    }
+    void loadExportPresets() {
+        std::ifstream in(exportPresetsFile(), std::ios::binary);
+        exportPresets_.load(std::string(std::istreambuf_iterator<char>(in), {}));
+    }
+    void saveExportPresets() {
+        // Written beside, then put in place, so a failed write leaves the presets as they were.
+        const auto file = exportPresetsFile();
+        std::error_code error;
+        std::filesystem::create_directories(file.parent_path(), error);
+        auto temporary = file;
+        temporary += ".new";
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            out << exportPresets_.dump();
+            if (!out) {
+                if (root_)
+                    root_->say("The export presets could not be saved.");
+                return;
+            }
+        }
+        std::filesystem::rename(temporary, file, error);
+        if (error && root_)
+            root_->say("The export presets could not be saved: " + error.message());
+    }
     static std::string exportSuffix(const ExportChoices &c) {
         if (c.encodeMp3 && !c.encodePcm)
             return ".mp3";
@@ -924,7 +1031,10 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     static std::vector<render::Source> exportSources(const ExportChoices &c) {
         std::vector<render::Source> sources;
-        if (c.tracks == ExportTracks::One)
+        if (c.batch.advanced)
+            for (const auto track : exportSourcesOn(c.batch))
+                sources.push_back({track, engine::OfflineTap::PostFader});
+        else if (c.tracks == ExportTracks::One)
             sources.push_back({c.track, engine::OfflineTap::PostFader});
         else
             for (const auto track : c.stemTracks)
@@ -1157,7 +1267,10 @@ class AdiApplication final : public juce::JUCEApplication,
         auto made = holdingOff(loader_.fn(), projectPlugins_.holdOff, {});
         render_ = std::thread([this, alive, completed, jobs = std::move(jobs), stateWarning = std::move(stateWarning),
                                made = std::move(made), control, stop = lease->stopToken(), pinned = std::move(pinned),
-                               folder = audioExport_->output.parent_path(), target = audioExport_->target]() mutable {
+                               folder = audioExport_->output.parent_path(), target = audioExport_->target,
+                               listFile = audioExport_->choices.batch.advanced && audioExport_->choices.batch.listFile,
+                               song = document_->store().path(),
+                               songName = media::pathUtf8(document_->store().path().stem())]() mutable {
             ExportCompletion completion;
             std::string delivered; // what only the delivery knows; the page has shown the rest as it came
             std::unique_ptr<ExportDestinationTransaction> delivery;
@@ -1185,6 +1298,14 @@ class AdiApplication final : public juce::JUCEApplication,
                     })) {
                     delivered = delivery->publish(entries, stop);
                     stateWarning = withWarning(std::move(stateWarning), delivered);
+                    if (listFile) {
+                        // Sheet 2: the list of what was exported, beside the files, once they are delivered.
+                        std::string listError;
+                        if (writeExportList(folder, songName, exportListText(entries, queue.lastRun(), song), listError).empty()) {
+                            delivered = withWarning(std::move(delivered), listError);
+                            stateWarning = withWarning(std::move(stateWarning), listError);
+                        }
+                    }
                 } else {
                     delivered = delivery->rollback();
                     stateWarning = withWarning(std::move(stateWarning), delivered);
@@ -4462,6 +4583,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::unique_ptr<AudioExportWindow> exportWindow_;
     ExportPage *exportPage_ = nullptr;
     std::filesystem::path exportChosen_, exportChosenFor_; // the file Choose... picked, and for which song
+    ExportPresets exportPresets_;
     ExportPreferences exportPreferences_;
     std::optional<AudioExport> audioExport_;
     std::weak_ptr<render::HeavyJobLease> backgroundRender_;

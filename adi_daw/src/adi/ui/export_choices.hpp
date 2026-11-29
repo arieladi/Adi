@@ -12,6 +12,7 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/ui/meters.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -28,7 +29,89 @@ struct ExportTrack {
     std::string name;
     bool selected = false;
     bool hasAudio = true;
+    // For the advanced side's list (sheet 2): the row's kind ("audio", "midi", "instrument", "group",
+    // "return", "master"), its depth under groups, its colour (ARGB), and whether it is frozen.
+    std::string kind = "audio";
+    int depth = 0;
+    std::uint32_t colour = 0xff8f8f8f;
+    bool frozen = false;
 };
+// --- The advanced side (sheet 2, collab/window/design/proposals/export-2) ------------------------------------
+// Many sources, many parts of the song and many formats in one run: one file for each ticked source, part
+// and format, named by a pattern. Each file is one render of the song (the renderer has no shared pass).
+struct ExportPart {
+    std::string name; // "Whole song", "The loop", "The time selection", or a locator's name
+    std::int64_t start = 0, length = 0;
+    bool on = false;
+    bool operator==(const ExportPart &) const = default;
+};
+struct ExportFormat {
+    std::string name;             // the card's own name ("WAV for mastering")
+    std::string container = "WAV"; // WAV, AIFF, FLAC, MP3
+    int sampleRate = 0;           // 0: the project's
+    int bitDepth = 24;            // 16, 24, 32 (float)
+    std::string dither = "No Dither";
+    bool normalize = false;       // Off, or Peak at 0 dB / a loudness target as `normalization` says
+    render::Normalization normalization{render::NormalizeMode::Peak, -14, -1};
+    bool on = true;
+    bool operator==(const ExportFormat &other) const {
+        return name == other.name && container == other.container && sampleRate == other.sampleRate &&
+               bitDepth == other.bitDepth && dither == other.dither && normalize == other.normalize &&
+               normalization.mode == other.normalization.mode &&
+               normalization.targetLufs == other.normalization.targetLufs &&
+               normalization.truePeakCeilingDb == other.normalization.truePeakCeilingDb && on == other.on;
+    }
+};
+// A part of the file name: one of the page's tokens, or text between them.
+struct ExportNamePart {
+    enum class Kind { Text, Song, Part, Track, Tempo, Number, Format, Date, Key, Preset } kind = Kind::Text;
+    std::string text; // for Text
+    bool operator==(const ExportNamePart &) const = default;
+};
+inline const char *exportTokenName(ExportNamePart::Kind kind) {
+    using K = ExportNamePart::Kind;
+    switch (kind) {
+    case K::Song: return "Song";
+    case K::Part: return "Part";
+    case K::Track: return "Track";
+    case K::Tempo: return "Tempo";
+    case K::Number: return "Number";
+    case K::Format: return "Format";
+    case K::Date: return "Date";
+    case K::Key: return "Key";
+    case K::Preset: return "Preset";
+    case K::Text: break;
+    }
+    return "";
+}
+struct ExportBatch {
+    bool advanced = false; // the page shows this side
+    // What to export: the ticked lines (0 is Main), how each is taken.
+    std::vector<std::int64_t> sources;
+    std::vector<std::int64_t> leftOut; // ticked, but named under "Before it starts" and left out (ADR-0270 d2)
+    bool throughMix = false;     // each track as it reaches the mix, with its sends, group and Main
+    bool dry = false;            // each track dry, before the fader
+    bool returnsPrinted = false; // returns printed into the tracks that feed them
+    bool frozenAsTheyAre = true; // frozen tracks as their freeze plays them
+    // Which parts of the song.
+    std::vector<ExportPart> parts;
+    bool countIn = false; // a bar of silence before each part
+    // In which formats, and what else is written.
+    std::vector<ExportFormat> formats;
+    bool monoBeside = false, listFile = false;
+    // Names and where.
+    std::vector<ExportNamePart> pattern;
+    bool addNumber = true; // if a file exists: add a number (else stop)
+    std::filesystem::path folder;
+    std::string preset; // the preset's name, for the Preset token
+    int projectRate = 48000;
+    bool operator==(const ExportBatch &) const = default;
+};
+// The sheet's pattern: Song_Part_Track.
+inline std::vector<ExportNamePart> defaultExportPattern() {
+    using K = ExportNamePart::Kind;
+    return {{K::Song, {}}, {K::Text, "_"}, {K::Part, {}}, {K::Text, "_"}, {K::Track, {}}};
+}
 struct ExportChoices {
     std::int64_t track = 0;                  // Rendered Track: 0 is Main, else the track's id
     ExportTracks tracks = ExportTracks::One;
@@ -51,6 +134,7 @@ struct ExportChoices {
     // Peak is Live's Normalize and ignores the ceiling; the ceiling is the sheet's -1 dBTP until a loudness
     // target uses it.
     render::Normalization normalization{render::NormalizeMode::Peak, -14, -1};
+    ExportBatch batch; // the advanced side's (sheet 2)
 };
 // The loudness targets the page offers besides Off and Live's Normalize (peak at 0 dB). READING: Live 12 has
 // no loudness target; these are the streaming services' (-14), the podcasts' (-16) and EBU R128's (-23).
@@ -201,8 +285,12 @@ inline render::Job exportJob(const ExportChoices &c, const std::filesystem::path
     job.collision = render::Collision::Fail;
     return job;
 }
+inline std::vector<render::Job> exportBatchJobs(const ExportChoices &, const std::filesystem::path &,
+                                                const engine::TempoMap &);
 inline std::vector<render::Job> exportJobs(const ExportChoices &c, const std::filesystem::path &project,
                                            const std::filesystem::path &file, const engine::TempoMap &tempo) {
+    if (c.batch.advanced)
+        return exportBatchJobs(c, project, tempo);
     auto job = exportJob(c, project, file, tempo);
     if (c.tracks == ExportTracks::One) {
         const auto filename = file.filename().u8string();
@@ -217,6 +305,167 @@ inline std::vector<render::Job> exportJobs(const ExportChoices &c, const std::fi
         job.source.trackId = track;
         jobs.push_back(job);
     }
+    return jobs;
+}
+// --- The advanced side's parts, refusals and jobs ------------------------------------------------------------
+// The parts between locators (sheet 2): each runs from its locator to the next, the last to the song's end.
+// `locators` in time order, as (name, position); time before the first is no part, and a part of no length is
+// left out. An unnamed locator is named by its number among them.
+inline std::vector<ExportPart> partsBetweenLocators(const std::vector<std::pair<std::string, std::int64_t>> &locators,
+                                                    std::int64_t songEnd) {
+    std::vector<ExportPart> parts;
+    for (std::size_t i = 0; i < locators.size(); ++i) {
+        const auto start = locators[i].second;
+        const auto end = i + 1 < locators.size() ? locators[i + 1].second : songEnd;
+        if (end <= start)
+            continue;
+        auto name = locators[i].first.empty() ? "Locator " + std::to_string(i + 1) : locators[i].first;
+        parts.push_back({std::move(name), start, end - start, false});
+    }
+    return parts;
+}
+// Why a format card cannot be written now; empty when the renderer takes it.
+inline std::string exportFormatRefusal(const ExportFormat &f) {
+    const auto name = "\"" + (f.name.empty() ? f.container : f.name) + "\": ";
+    if (f.container != "WAV" && f.container != "AIFF")
+        return name + f.container + " export is unavailable. Choose WAV or AIFF.";
+    if (f.bitDepth != 32 && f.dither.starts_with("Shaped "))
+        return name + "shaped dither is unavailable. Choose triangular, rectangular or no dither.";
+    return {};
+}
+inline std::vector<const ExportFormat *> exportFormatsOn(const ExportBatch &b) {
+    std::vector<const ExportFormat *> on;
+    for (const auto &f : b.formats)
+        if (f.on)
+            on.push_back(&f);
+    return on;
+}
+inline std::vector<const ExportPart *> exportPartsOn(const ExportBatch &b) {
+    std::vector<const ExportPart *> on;
+    for (const auto &p : b.parts)
+        if (p.on && p.length > 0)
+            on.push_back(&p);
+    return on;
+}
+inline std::vector<std::int64_t> exportSourcesOn(const ExportBatch &b) {
+    std::vector<std::int64_t> on;
+    for (const auto id : b.sources)
+        if (std::find(b.leftOut.begin(), b.leftOut.end(), id) == b.leftOut.end())
+            on.push_back(id);
+    return on;
+}
+// How many files the advanced side writes: each source, part and format ticked.
+inline std::size_t exportFileCount(const ExportBatch &b) {
+    return exportSourcesOn(b).size() * exportPartsOn(b).size() * exportFormatsOn(b).size();
+}
+inline bool exportPatternHas(const ExportBatch &b, ExportNamePart::Kind kind) {
+    return std::any_of(b.pattern.begin(), b.pattern.end(), [kind](const ExportNamePart &p) { return p.kind == kind; });
+}
+// Every reason the advanced side cannot render now, in the page's order: empty when Export can go.
+inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c) {
+    const auto &b = c.batch;
+    std::vector<std::string> out;
+    using K = ExportNamePart::Kind;
+    // What to export.
+    if (b.throughMix)
+        out.push_back("Each track as it reaches the mix cannot be rendered yet: the renderer takes a track's own "
+                      "signal. Turn it off.");
+    if (b.dry)
+        out.push_back("Each track dry cannot be rendered yet: the renderer takes a track after its effects. Turn it off.");
+    if (b.returnsPrinted)
+        out.push_back("Returns printed into the tracks that feed them cannot be rendered yet. Turn it off.");
+    if (!b.frozenAsTheyAre)
+        out.push_back("A frozen track renders as its freeze plays it. Unfreeze it to export its devices.");
+    if (b.sources.empty())
+        out.push_back("Tick at least one track, group or return, or Main.");
+    // Which parts.
+    for (const char *choice : {"includeTail", "renderAsLoop"})
+        if (auto why = unsupported(c, choice); !why.empty())
+            out.push_back(std::move(why));
+    if (b.countIn)
+        out.push_back("A bar of silence before each part cannot be rendered yet. Turn it off.");
+    if (exportPartsOn(b).empty())
+        out.push_back("Tick at least one part of the song.");
+    // Formats.
+    for (const auto *f : exportFormatsOn(b))
+        if (auto why = exportFormatRefusal(*f); !why.empty())
+            out.push_back(std::move(why));
+    if (b.monoBeside)
+        out.push_back("A mono file beside each cannot be written yet. Turn it off.");
+    if (exportFormatsOn(b).empty())
+        out.push_back("Tick at least one format.");
+    // Names: every file told apart, and only the tokens a name can hold now.
+    for (const auto kind : {K::Date, K::Key})
+        if (exportPatternHas(b, kind))
+            out.push_back(std::string(exportTokenName(kind)) + " cannot be part of a name yet. Take it out of the name.");
+    if (b.pattern.empty())
+        out.push_back("The name is empty. Add Song, Part or Track.");
+    if (exportSourcesOn(b).size() > 1 && !exportPatternHas(b, K::Track))
+        out.push_back("The name does not tell the tracks apart. Add Track to it.");
+    if (exportPartsOn(b).size() > 1 && !exportPatternHas(b, K::Part))
+        out.push_back("The name does not tell the parts apart. Add Part to it.");
+    if (exportFormatsOn(b).size() > 1 && !exportPatternHas(b, K::Format)) {
+        // Two formats in different files (WAV and AIFF) are told apart by their extension.
+        std::vector<std::string> containers;
+        for (const auto *f : exportFormatsOn(b))
+            if (std::find(containers.begin(), containers.end(), f->container) != containers.end()) {
+                out.push_back("The name does not tell the formats apart. Add Format to it.");
+                break;
+            } else
+                containers.push_back(f->container);
+    }
+    if (b.folder.empty())
+        out.push_back("Choose a folder for the files.");
+    return out;
+}
+// The file name's template for one file: the tokens the renderer fills ({project}, {track}, {bpm},
+// {counter}), and the part's, the format's and the preset's names as text.
+inline std::string exportNameTemplate(const ExportBatch &b, const ExportPart &part, const ExportFormat &format) {
+    using K = ExportNamePart::Kind;
+    std::string name;
+    for (const auto &p : b.pattern)
+        switch (p.kind) {
+        case K::Text: name += literalTemplate(p.text); break;
+        case K::Song: name += "{project}"; break;
+        case K::Track: name += "{track}"; break;
+        case K::Tempo: name += "{bpm}"; break;
+        case K::Number: name += "{counter}"; break;
+        case K::Part: name += literalTemplate(part.name); break;
+        case K::Format: name += literalTemplate(format.name.empty() ? format.container : format.name); break;
+        case K::Preset: name += literalTemplate(b.preset.empty() ? std::string("No preset") : b.preset); break;
+        case K::Date:
+        case K::Key: break; // refused before a job is made
+        }
+    return name;
+}
+// The advanced side's jobs: one for each source, part and format ticked, in that order, all into the folder.
+inline std::vector<render::Job> exportBatchJobs(const ExportChoices &c, const std::filesystem::path &project,
+                                                const engine::TempoMap &tempo) {
+    const auto &b = c.batch;
+    std::vector<render::Job> jobs;
+    const auto sources = exportSourcesOn(b);
+    const auto parts = exportPartsOn(b);
+    const auto formats = exportFormatsOn(b);
+    jobs.reserve(sources.size() * parts.size() * formats.size());
+    for (const auto source : sources)
+        for (const auto *part : parts)
+            for (const auto *format : formats) {
+                ExportChoices one = c;
+                one.track = source;
+                one.startTicks = part->start;
+                one.lengthTicks = part->length;
+                one.fileType = format->container;
+                one.sampleRate = format->sampleRate > 0 ? format->sampleRate : b.projectRate;
+                one.bitDepth = format->bitDepth;
+                one.dither = format->dither;
+                one.normalize = format->normalize;
+                one.normalization = format->normalization;
+                auto job = exportJob(one, project, b.folder / "x.wav", tempo);
+                job.directory = b.folder;
+                job.nameTemplate = exportNameTemplate(b, *part, *format);
+                job.collision = b.addNumber ? render::Collision::Increment : render::Collision::Fail;
+                jobs.push_back(std::move(job));
+            }
     return jobs;
 }
 } // namespace adi::ui

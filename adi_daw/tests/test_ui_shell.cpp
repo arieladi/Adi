@@ -5,6 +5,7 @@
 #include "../src/juce/device_bridge.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
+#include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
@@ -30,6 +31,7 @@
 #include "adi/ui/fade_edits.hpp"
 #include "adi/ui/audio_test_tone.hpp"
 #include "adi/ui/export_preferences.hpp"
+#include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/library_listing.hpp"
@@ -23613,7 +23615,7 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     {
         const int x = ExportPage::kWidth - ExportPage::kPad - ExportPage::kControlWidth;
         check(page.getWidth() == 590 && page.getHeight() == ExportPage::kHeight &&
-                  page.renderedTrack.getBounds() == juce::Rectangle<int>(x, 34, 250, 20) &&
+                  page.renderedTrack.getBounds() == juce::Rectangle<int>(x, ExportPage::kHead + 34, 250, 20) &&
                   page.range.getY() - page.renderedTrack.getY() == 28 &&
                   page.start.getBounds() == juce::Rectangle<int>(x, page.renderedTrack.getY() + 56, 120, 20) &&
                   page.length.getBounds() == page.start.getBounds().translated(130, 0) &&
@@ -23717,8 +23719,8 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     page.monoFileToo.setToggleState(false, juce::dontSendNotification);
     page.monoFileToo.onClick();
     // ADR-0270 d2: what would make the file differ from what plays is named before it starts.
-    blockers = {{"Keys sends MIDI to hardware and needs real-time rendering.", true},
-                {"\"Saturator X\" could not be loaded and is left out of the file, as it is in playback.", false}};
+    blockers = {{"Keys sends MIDI to hardware and needs real-time rendering.", true, std::nullopt},
+                {"\"Saturator X\" could not be loaded and is left out of the file, as it is in playback.", false, std::nullopt}};
     page.renderAsLoop.onClick();
     check(!page.exportButton.isEnabled() &&
               page.refusals() == std::vector<std::string>{"Keys sends MIDI to hardware and needs real-time rendering."} &&
@@ -24047,6 +24049,21 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
                   completion.sampleRate == 44100 && completion.bitDepth == 16 &&
                   std::abs(completion.seconds - static_cast<double>(result.framesWritten) / 44100.0) < 1e-9,
               "SC-471: the written file's length, rate, depth and bytes, as Done shows them");
+        {
+            // Sheet 2: the list of what was exported, beside the files, under a name of its own.
+            render::RunReport run;
+            const auto text = exportListText(entries, run, dir / "Norway.adi");
+            std::string listError;
+            const auto first = writeExportList(dir, "Norway", text, listError);
+            const auto second = writeExportList(dir, "Norway", text, listError);
+            std::ifstream in(first, std::ios::binary);
+            const std::string read((std::istreambuf_iterator<char>(in)), {});
+            check(first == dir / "Norway - what was exported.txt" && second == dir / "Norway - what was exported (2).txt" &&
+                      read == text && text.find("Song {mix}.wav") != std::string::npos &&
+                      text.find("the song's state: journal head") != std::string::npos && listError.empty() &&
+                      !std::filesystem::exists(dir / "Norway - what was exported.txt.part"),
+                  "sheet 2: a text file lists each file written and the state of the song, without taking another's name");
+        }
         root.status.finishExport(completion.message, completion.output);
         root.frame();
         const auto &showFile = root.status.showExportedFile;
@@ -24195,6 +24212,241 @@ void midiNoteMeter(AppCommands &commands, const std::filesystem::path &dir) {
     now = .51;
     root.frame();
     check(shows(look::display), "stopping playback clears the held note indication");
+}
+// Sheet 2, the advanced side (collab/window/design/proposals/export-2): many sources, parts and formats in one
+// run, named by a pattern, kept as presets. The command line the sheet draws is not built.
+void exportAdvanced(const std::filesystem::path &dir) {
+    const auto bar = textproj::kWhole; // a 4/4 bar
+    {
+        const auto parts = partsBetweenLocators({{"Intro", 0}, {"", 4 * bar}, {"Outro", 8 * bar}, {"End", 10 * bar}}, 10 * bar);
+        check(parts.size() == 3 && parts[0].name == "Intro" && parts[0].length == 4 * bar && parts[1].name == "Locator 2" &&
+                  parts[2].name == "Outro" && parts[2].start == 8 * bar && parts[2].length == 2 * bar,
+              "sheet 2: a part runs from its locator to the next, the last to the song's end; one of no length is "
+              "left out, an unnamed one is named by its number");
+    }
+    ExportChoices c;
+    c.startTicks = 0;
+    c.lengthTicks = 12 * bar;
+    c.sampleRate = 48000;
+    std::vector<ExportTrack> tracks;
+    tracks.push_back({7, "Drums", true, true, "group", 0, 0xfff08a5d, false});
+    tracks.push_back({8, "Kick", false, true, "audio", 1, 0xffff6f61, false});
+    tracks.push_back({9, "Bass", false, true, "midi", 0, 0xfff2e15a, false});
+    tracks.push_back({10, "Arp", false, false, "midi", 0, 0xff8f8cff, false});
+    tracks.push_back({11, "A Reverb", false, true, "return", 0, 0xffb7b7c2, false});
+    tracks.push_back({0, "Main", false, true, "master", 0, 0xffe8e8ee, false});
+    ExportSurroundings around;
+    around.song = ExportRange{0, 12 * bar};
+    around.loop = ExportRange{4 * bar, 4 * bar};
+    around.projectRate = 48000;
+    around.secondsAt = [bar](std::int64_t tick) { return 2.0 * static_cast<double>(tick) / static_cast<double>(bar); };
+    around.tempoAt = [](std::int64_t) { return 120.0; };
+    around.songName = "Norway";
+    around.songFolder = dir / "Norway";
+    around.destination = dir / "Norway" / "Norway.wav";
+    around.locators = {{"Intro", 0}, {"Verse", 4 * bar}, {"Outro", 8 * bar}};
+    std::vector<ExportNotice> notices;
+    around.beforeItStarts = [&](const ExportChoices &) { return notices; };
+    std::filesystem::create_directories(dir / "Norway");
+    ExportPage page(c, tracks, {}, around);
+    check(!page.isAdvanced() && page.side.choice() == 0 && page.getWidth() == ExportPage::kWidth &&
+              page.getHeight() == ExportPage::kHeight && page.side.getBounds() == juce::Rectangle<int>(130, 4, 150, 22),
+          "sheet 2: the page opens Simple, with Simple or Advanced in its head strip");
+    page.side.setChoice(1, juce::sendNotificationSync);
+    auto &side = page.advanced();
+    const auto &b = page.choices().batch;
+    check(page.isAdvanced() && page.getWidth() == 1872 && page.getHeight() == 690 && side.isVisible() &&
+              !page.renderedTrack.isVisible() && page.preset.isVisible() && page.saveAsNew.isVisible() &&
+              side.getBounds() == juce::Rectangle<int>(16, 58, 1872 - 16, 560),
+          "sheet 2: Advanced opens the four columns, 1872 wide, with the presets in the strip");
+    check(b.sources == std::vector<std::int64_t>{0} && b.parts.size() == 6 && b.parts[0].name == "Whole song" &&
+              b.parts[0].on && !b.parts[1].on && b.parts[2].length == 0 && b.parts[3].name == "Intro" &&
+              b.formats.size() == 1 && b.formats[0].name == "WAV 24 bit" && b.formats[0].sampleRate == 0 &&
+              b.pattern == defaultExportPattern() && b.folder == dir / "Norway" &&
+              page.exportButton.getButtonText() == "Export 1 file" && page.exportButton.isEnabled(),
+          "sheet 2: it starts from the Simple side: Main, the whole song, the file as the one format, its folder");
+    // What to export.
+    const auto &lines = side.sourceList.lines();
+    check(lines.size() == 6 && lines[1].depth == 1 && lines[0].note == "group" && lines[2].note == "MIDI" &&
+              lines[5].note == "the mix" && !lines[3].enabled && lines[4].note == "return" &&
+              lines[0].swatch == juce::Colour(0xfff08a5d),
+          "sheet 2: each line with its colour and kind, indented under its group; a line with no audio cannot be ticked");
+    side.all.onClick();
+    check(b.sources == std::vector<std::int64_t>{7, 8, 9, 11, 0}, "All ticks every line with audio");
+    side.groupsOnly.onClick();
+    check(b.sources == std::vector<std::int64_t>{7}, "Groups only ticks the groups");
+    side.selectedTracks.onClick();
+    check(b.sources == std::vector<std::int64_t>{7}, "Selected tracks ticks the selected ones");
+    side.none.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "Tick at least one track, group or return, or Main.") !=
+                  page.refusals().end(),
+          "None leaves nothing to export, and says so");
+    side.sourceList.onToggle(0, true);
+    side.sourceList.onToggle(2, true);
+    check(b.sources == std::vector<std::int64_t>{7, 9}, "a tick on a line exports it");
+    side.filter.setText("bass", false);
+    side.filter.onTextChange();
+    check(side.sourceList.lines().size() == 1 && side.sourceList.lines()[0].label == "Bass", "the filter keeps the lines it names");
+    side.filter.setText("group", false);
+    side.filter.onTextChange();
+    check(side.sourceList.lines().size() == 1 && side.sourceList.lines()[0].label == "Drums", "and filters by kind");
+    side.filter.setText({}, false);
+    side.filter.onTextChange();
+    for (auto *toggle : {&side.throughMix, &side.dry, &side.returnsPrinted}) {
+        toggle->setToggleState(true, juce::dontSendNotification);
+        toggle->onClick();
+        check(!page.exportButton.isEnabled() && page.refusals().size() == 1,
+              "a way of taking the tracks the renderer cannot do yet says why, and Export waits");
+        toggle->setToggleState(false, juce::dontSendNotification);
+        toggle->onClick();
+    }
+    side.frozenAsTheyAre.setToggleState(false, juce::dontSendNotification);
+    side.frozenAsTheyAre.onClick();
+    check(page.refusals() == std::vector<std::string>{"A frozen track renders as its freeze plays it. Unfreeze it to export its devices."},
+          "frozen tracks render as their freeze plays them");
+    side.frozenAsTheyAre.setToggleState(true, juce::dontSendNotification);
+    side.frozenAsTheyAre.onClick();
+    // Which parts.
+    const auto &partLines = side.partList.lines();
+    check(partLines.size() == 7 && partLines[2].label == "The time selection" && !partLines[2].enabled &&
+              partLines[2].start == juce::String(juce::CharPointer_UTF8("\xe2\x80\x94")) && partLines[3].heading &&
+              partLines[3].label == "Between locators" && partLines[4].label == "Intro" && partLines[4].note == "0:08",
+          "sheet 2: the song's ranges, then the parts between locators with their start and length; no selection, no tick");
+    side.partList.onToggle(0, false);
+    side.partList.onToggle(4, true);
+    side.partList.onToggle(6, true);
+    check(exportPartsOn(b).size() == 2 && exportPartsOn(b)[0]->name == "Intro" && exportPartsOn(b)[1]->name == "Outro",
+          "a tick on a part exports it");
+    side.countIn.setToggleState(true, juce::dontSendNotification);
+    side.countIn.onClick();
+    check(!page.exportButton.isEnabled(), "a bar of silence before each part cannot be rendered yet");
+    side.countIn.setToggleState(false, juce::dontSendNotification);
+    side.countIn.onClick();
+    // Names and what will be written.
+    check(page.exportButton.getButtonText() == "Export 4 files" && page.exportButton.isEnabled() &&
+              side.factorText() == juce::String::fromUTF8("2 sources \xc3\x97 2 parts \xc3\x97 1 format") &&
+              side.countText() == juce::String::fromUTF8("4 files  \xc2\xb7  about 9.2 MB") &&
+              side.folderText() == "Norway",
+          "sheet 2: 2 sources, 2 parts, 1 format: 4 files, their size, into the song's folder");
+    const auto files = side.preview(10);
+    check(files.size() == 4 && files[0].first == "Norway_Intro_Drums.wav" && files[1].first == "Norway_Outro_Drums.wav" &&
+              files[2].first == "Norway_Intro_Bass.wav" && files[0].second == "2.3 MB",
+          "sheet 2: what will be written, by name and size");
+    // In which formats.
+    side.addFormat.onClick();
+    check(side.editing() == 1 && side.cardName.isVisible() && !side.cardView.isVisible() && b.formats.size() == 2,
+          "+ Add a format adds a card and edits it in place");
+    side.cardName.setText("AIFF to send", false);
+    side.cardName.onTextChange();
+    side.cardType.setChoice(1, juce::sendNotificationSync);
+    side.cardDepth.setChoice(0, juce::sendNotificationSync);
+    side.cardLoudness.setSelectedId(3, juce::sendNotificationSync);
+    side.cardDone.onClick();
+    const auto &aiff = b.formats[1];
+    check(side.editing() == -1 && aiff.name == "AIFF to send" && aiff.container == "AIFF" && aiff.bitDepth == 16 &&
+              aiff.normalize && aiff.normalization.mode == render::NormalizeMode::Loudness && aiff.normalization.targetLufs == -14 &&
+              ExportFormatCards::firstLine(aiff, 48000) == juce::String::fromUTF8("the project's rate  \xc2\xb7  16 bit  \xc2\xb7  no dither") &&
+              ExportFormatCards::secondLine(aiff) == "loudness -14 LUFS, true peak -1.0 dBTP" &&
+              page.exportButton.getButtonText() == "Export 8 files" && page.exportButton.isEnabled(),
+          "sheet 2: a card's file type, depth and loudness, as its two lines say; WAV and AIFF are told apart by "
+          "their extension");
+    side.edit(1);
+    side.cardType.setChoice(0, juce::sendNotificationSync);
+    side.cardDone.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "The name does not tell the formats apart. Add Format to it.") !=
+                  page.refusals().end(),
+          "two cards of one file type need Format in the name");
+    side.name.clickAdd(4); // Format
+    check(page.exportButton.isEnabled() && side.preview(1)[0].first == "Norway_Intro_Drums_WAV 24 bit.wav",
+          "Format in the name tells them apart");
+    side.edit(1);
+    side.cardType.setChoice(3, juce::sendNotificationSync);
+    side.cardDone.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "\"AIFF to send\": MP3 export is unavailable. Choose WAV or AIFF.") !=
+                  page.refusals().end(),
+          "an MP3 card says it cannot be written yet, by its name");
+    side.cards.onToggle(1);
+    check(page.exportButton.isEnabled() && exportFormatsOn(b).size() == 1, "an unticked card is not written");
+    // The name: a token out, Date refused, a separator in turn.
+    side.name.clickAdd(0); // Date
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "Date cannot be part of a name yet. Take it out of the name.") !=
+                  page.refusals().end(),
+          "Date cannot be part of a name yet");
+    side.name.clickPart(side.name.pattern().size() - 1);
+    side.name.clickPart(side.name.pattern().size() - 1);
+    side.name.clickPart(1);
+    check(page.exportButton.isEnabled() && b.pattern[1].text == " - " &&
+              side.preview(1)[0].first == "Norway - Intro_Drums.wav",
+          "the text between two tokens changes in turn");
+    side.name.clickPart(4); // Track
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "The name does not tell the tracks apart. Add Track to it.") !=
+                  page.refusals().end(),
+          "a name without Track for two tracks is refused");
+    side.name.setPattern(defaultExportPattern());
+    side.name.onChange();
+    side.ifExists.setSelectedId(2, juce::sendNotificationSync);
+    // The jobs: one for each source, part and format, into the folder, named by the pattern.
+    const engine::TempoMap tempo{{{0, 120}}};
+    const auto jobs = exportJobs(page.choices(), dir / "Norway" / "Norway.adi", dir / "unused.wav", tempo);
+    check(jobs.size() == 4 && jobs[0].directory == dir / "Norway" && jobs[0].nameTemplate == "{project}_Intro_{track}" &&
+              jobs[0].source.trackId == 7 && jobs[1].nameTemplate == "{project}_Outro_{track}" &&
+              jobs[2].source.trackId == 9 && jobs[0].collision == render::Collision::Fail && !jobs[0].exactPcmFilename &&
+              jobs[0].session.sampleRate == 48000 && jobs[1].beginSample == exportSample(tempo, 8 * bar, 48000),
+          "sheet 2: one job for each source, part and format, into the folder; Stop when a file exists");
+    // ADR-0270 d2: a source that cannot be rendered is left out by name, and Export goes on.
+    notices = {{"Bass sends MIDI to hardware and needs real-time rendering. Its 2 files are left out.", false, 9}};
+    side.onChange();
+    check(page.exportButton.isEnabled() && page.exportButton.getButtonText() == "Export 2 files" &&
+              page.notes().size() == 1 && b.leftOut == std::vector<std::int64_t>{9} &&
+              exportJobs(page.choices(), dir / "x.adi", dir / "x.wav", tempo).size() == 2,
+          "ADR-0270 d2: a track through a hardware MIDI output is left out with its files, by name");
+    notices.clear();
+    side.onChange();
+    // Presets: Save as new... asks the name in the strip; a preset carries by name to another song.
+    ExportPresets presets;
+    int saved = 0;
+    page.setPresets(&presets);
+    page.onPresetsChanged = [&] { ++saved; };
+    page.saveAsNew.onClick();
+    check(page.presetName.isVisible() && page.keepPreset.isVisible(), "Save as new... asks for the preset's name");
+    page.presetName.setText("Stems for mastering", false);
+    page.keepPreset.onClick();
+    check(saved == 1 && presets.find("Stems for mastering") != nullptr && page.preset.getText() == "Stems for mastering" &&
+              page.choices().batch.preset == "Stems for mastering" && !page.presetName.isVisible(),
+          "sheet 2: a preset is kept by its name and shown in the chooser");
+    side.all.onClick();
+    page.preset.setSelectedId(0, juce::dontSendNotification);
+    page.preset.setSelectedId(1, juce::sendNotificationSync);
+    check(page.choices().batch.sources == std::vector<std::int64_t>{7, 9} && exportPartsOn(page.choices().batch).size() == 2 &&
+              page.choices().batch.formats.size() == 2 && !page.choices().batch.addNumber,
+          "choosing a preset puts back what it holds");
+    ExportPresets reread;
+    reread.load(presets.dump());
+    ExportBatch other = page.choices().batch;
+    ExportChoices otherChoices;
+    other.sources.clear();
+    for (auto &part : other.parts)
+        part.on = false;
+    const std::vector<ExportTrack> otherSong{{40, "Bass", false, true, "audio"}, {41, "Drums", false, true, "group"},
+                                             {0, "Main", false, true, "master"}};
+    check(reread.names() == std::vector<std::string>{"Stems for mastering"} &&
+              ExportPresets::apply(*reread.find("Stems for mastering"), other, otherChoices, otherSong) &&
+              other.sources == std::vector<std::int64_t>{41, 40} && exportPartsOn(other).size() == 2,
+          "sheet 2: the preset file is read back, and a preset ticks another song's lines by their names");
+    check(!ExportPresets::apply(nlohmann::json{{"version", 99}}, other, otherChoices, otherSong),
+          "a preset of another version is not applied");
+    reread.load("not a preset file");
+    check(reread.names().empty(), "a file that cannot be read gives no presets");
+    // Back to Simple: the sheet 1 page, as it was.
+    page.side.setChoice(0, juce::sendNotificationSync);
+    check(!page.isAdvanced() && page.getWidth() == ExportPage::kWidth && page.renderedTrack.isVisible() && !side.isVisible() &&
+              !page.preset.isVisible() && page.exportButton.getButtonText() == "Export",
+          "sheet 2: Simple gives the sheet 1 page back");
 }
 void exportPreferences(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "export-settings.json");
@@ -31393,6 +31645,7 @@ int main(int argc, char **argv) {
     };
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
+        exportAdvanced(temp.path());
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -35412,6 +35665,7 @@ int main(int argc, char **argv) {
     trace("midiTakePreview", [&] { midiTakePreview(commands, temp.path()); });
     trace("computerMidiKeyboard", [&] { computerMidiKeyboard(commands, temp.path()); });
     trace("exportPage", [&] { exportPage(commands, temp.path()); });
+    trace("exportAdvanced", [&] { exportAdvanced(temp.path()); });
     trace("exportPreferences", [&] { exportPreferences(temp.path()); });
     trace("midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
