@@ -1436,6 +1436,50 @@ void loopReusesOrderedLanes() {
     for(int pass=0;pass<4;++pass)check(history.redo().ok,"reuse pass redoes independently");
     check(digestProject(*fixture.store).text==after,"reuse Redo restores literal assigned lanes and source windows");
 }
+void loopNamesAcrossRecordings() {
+    Fixture fixture;
+    auto first=fixture.capture(false,Precision::Float32,true,256);
+    const auto firstIds=loopIds(first);
+    auto firstEdit=recording::prepareLoopCommit(*fixture.store,first,firstIds);
+    const auto firstCommit=recording::commit(*fixture.store,firstEdit);
+    check(firstCommit.ok && firstCommit.groupTxnIds.size()==2,"record the first two names on the track");
+    if(!firstCommit.ok)return;
+
+    auto& db=fixture.store->db();
+    // Reserve Take 1 only in raw material and Take 2 only in a lane header.
+    // A custom name resembling the default must remain untouched.
+    db.exec("UPDATE lanes SET name='Verse' WHERE id=100;"
+            "UPDATE clips SET name='Take 3 scratch' WHERE id=201");
+    auto second=fixture.capture(false,Precision::Float32,true,160);
+    auto secondIds=loopIds(second);
+    secondIds.front().media+=1000;
+    for(auto& pass:secondIds.front().passes) {
+        pass.lane+=1000;
+        pass.clip+=1000;
+    }
+    auto secondEdit=recording::prepareLoopCommit(*fixture.store,second,secondIds);
+    const auto secondCommit=recording::commit(*fixture.store,secondEdit);
+    check(secondCommit.ok && secondCommit.groupTxnIds.size()==2,"record another full and partial pass on the same track");
+    if(!secondCommit.ok)return;
+    const auto distinct=[&](Store& store) {
+        return store.db().execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON c.lane_id=l.id "
+                   "WHERE (c.id=1200 AND c.name='Take 3' AND l.name='Take 3') "
+                   "OR (c.id=1201 AND c.name='Take 4' AND l.name='Take 4')").getInt()==2 &&
+               store.db().execAndGet("SELECT name FROM lanes WHERE id=100").getString()=="Verse" &&
+               store.db().execAndGet("SELECT name FROM clips WHERE id=201").getString()=="Take 3 scratch";
+    };
+    check(distinct(*fixture.store),"the second recording skips existing exact take labels and preserves custom names");
+    const auto path=fixture.store->path();
+    check(History(*fixture.store).undo().ok && History(*fixture.store).undo().ok &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id IN (1200,1201)").getInt()==0,
+          "separate Undo steps remove the two newly named passes");
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store=Store::open(path,error);
+    if(!fixture.store)throw std::runtime_error(toString(error));
+    check(History(*fixture.store).redo().ok && History(*fixture.store).redo().ok && distinct(*fixture.store),
+          "Redo after reopen restores the captured names without renumbering");
+}
 void loopMixedReuseAndFallback() {
     Fixture fixture;auto recorded=fixture.capture(false,Precision::Float32,true,448,{},480);
     existingTake(*fixture.store,77,12);
@@ -1849,7 +1893,7 @@ int main(int argc,char** argv){try{
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
-    loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
+    loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
