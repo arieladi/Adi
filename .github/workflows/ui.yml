@@ -13,7 +13,7 @@ jobs:
       run:
         shell: bash
     env:
-      BENCHMARK_SHA: f0b9940f31dcb6d97289a5625bee1f4eb235d003
+      BENCHMARK_SHA: ac01dde8d861ef5ddc5ae7ba283e3cbb1c17f239
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,6 +58,13 @@ jobs:
           grep -Fx 'CMAKE_MSVC_DEBUG_INFORMATION_FORMAT:STRING=' "$build/CMakeCache.txt"
           grep -m 1 -F '/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' "$build/build.ninja"
           cmake --build "$build" --parallel 3 -- -k 0 2>&1 | tee "$RUNNER_TEMP/adi-build.log"
+      - name: Run guarded graph publication suite
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          export TEMP="$ADI_BENCH_TEMP" TMP="$ADI_BENCH_TEMP"
+          ctest --test-dir "$ADI_BENCH_BUILD" -R '^adi_gesture_graph_tests$' \
+            --timeout 45 --output-on-failure --output-log "$RUNNER_TEMP/adi-gesture-graph.log"
       - name: Run the exact ADI export smoke and calibration
         run: |
           set -euo pipefail
@@ -108,6 +115,7 @@ jobs:
           path: |
             ${{ runner.temp }}/adi-configure.log
             ${{ runner.temp }}/adi-build.log
+            ${{ runner.temp }}/adi-gesture-graph.log
             ${{ runner.temp }}/adi-ctest.log
             ${{ runner.temp }}/adi-ctest-inventory.json
             ${{ runner.temp }}/adi-ctest.xml
