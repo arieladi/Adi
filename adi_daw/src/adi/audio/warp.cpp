@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include "adi/audio/warp.hpp"
+#include "adi/audio/warp_render_cache.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/transients.hpp"
 #include <numbers>
@@ -36,9 +36,13 @@ constexpr std::size_t maxAnchors=1000000;
 struct Failure {WarpError code;const char* text;};
 void cancelled(std::stop_token stop){if(stop.stop_requested())throw Failure{WarpError::Cancelled,"warp cancelled"};}
 struct Decoded {
-    fs::path file;bool pinned=false;
-    Decoded(const fs::path& source,std::stop_token stop):file(playableFile(source,stop)),pinned(file!=source){}
-    ~Decoded(){if(pinned)try{defaultDecodeCache().release(file);}catch(...){}}
+    fs::path file;
+    DecodeCache* cache = nullptr;
+    Decoded(const fs::path& source,std::stop_token stop,DecodeCache* owner)
+        : file(playableFile(source,stop,owner)) {
+        if (file != source) cache = &(owner ? *owner : defaultDecodeCache());
+    }
+    ~Decoded(){if(cache)try{cache->release(file);}catch(...){}}
 };
 std::shared_ptr<PreparedWarp> stage(const WarpRenderPlan& plan,std::uint16_t channels) {
     if(plan.workFolder.empty())throw Failure{WarpError::InvalidPlan,"warp needs a private work folder"};
@@ -543,13 +547,13 @@ PreparedWarp::~PreparedWarp() {
 }
 static WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop,
                               std::optional<WarpInputChannel> selectedChannel,
-                              std::optional<media::FileRevision> expectedSource = {}) {
+                              std::optional<media::FileRevision> expectedSource = {},DecodeCache* cache = nullptr) {
     WarpResult result;
     if(onAudioThread){result.error=WarpError::Realtime;return result;}
     try {
         cancelled(stop);
 
-        Decoded decoded(plan.source,stop);std::shared_ptr<PreparedWarp> converted;
+        Decoded decoded(plan.source,stop,cache);std::shared_ptr<PreparedWarp> converted;
         std::optional<media::FileRevision> parsed;
         const bool direct = expectedSource && decoded.file==plan.source;
         auto reader = direct ? std::make_unique<WavReader>(decoded.file,parsed) :
@@ -642,9 +646,8 @@ std::vector<std::uint8_t> warpRecipe(const WarpRenderPlan& plan,std::optional<Wa
 }
 }
 
-class WarpRenderCache {
-public:
-    explicit WarpRenderCache(DecodeCache& cache)
+struct WarpRenderCache::Worker {
+    explicit Worker(DecodeCache& cache)
         : cache_(cache), worker_([this](std::stop_token stop) { work(stop); }) {}
 
     std::shared_ptr<const WarpTask> request(WarpRenderPlan plan,std::optional<WarpInputChannel> selectedChannel) {
@@ -744,7 +747,7 @@ private:
             }
         }
 
-        auto result = prepareWarp(plan,stop,job.selectedChannel,job.revision);
+        auto result = prepareWarp(plan,stop,job.selectedChannel,job.revision,&cache_);
         if (!result) return result;
         const auto after = media::blake3File(plan.source,job.revision,stop);
         cancelled(stop);
@@ -814,6 +817,15 @@ private:
     unsigned requests_ = 0;
     std::jthread worker_;
 };
+
+WarpRenderCache::WarpRenderCache(DecodeCache& cache) : worker_(std::make_unique<Worker>(cache)) {}
+WarpRenderCache::~WarpRenderCache() = default;
+
+std::shared_ptr<const WarpTask> WarpRenderCache::request(
+    WarpRenderPlan plan,std::optional<WarpInputChannel> selectedChannel) {
+    if (onAudioThread) return {};
+    return worker_->request(std::move(plan),selectedChannel);
+}
 
 std::shared_ptr<const WarpResult> WarpTask::result() const noexcept {
     if (!ready_.load(std::memory_order_acquire)) return {};
