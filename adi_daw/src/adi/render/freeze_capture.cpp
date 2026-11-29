@@ -34,8 +34,7 @@ struct FreezeAudioCapture::Data {
     std::stop_token stop;
     std::vector<FrozenStreamCapture> streams;
     std::shared_ptr<FreezeRecipeMemo> memo;
-    std::optional<FreezeRecipeKey> recipe;
-    std::string projectUuid;
+    std::optional<FreezeRecipeMemo::Key> recipe;
     bool reused = false;
     ~Data() {
         if (!directory.empty()) {
@@ -264,9 +263,12 @@ bool FreezeAudioCapture::reusedKeptWavs() const noexcept {
 void FreezeAudioCapture::rememberCommittedRecipe(Store &store) const noexcept {
     if (!ready() || !data_->memo || !data_->recipe) return;
     try {
-        if (identity(store) != data_->sourceFile || store.projectUuid() != data_->projectUuid) return;
-        FreezeRecipeMemo::Record record{*data_->recipe, data_->sourceFile, data_->projectUuid, {}};
-        record.taps.reserve(data_->streams.size());
+        const auto &recipe = *data_->recipe;
+        const auto *lease = store.boundFileLease();
+        if (!lease || lease->identity() != recipe.nativeFile || identity(store) != recipe.sourceFile ||
+            store.projectUuid() != recipe.projectUuid) return;
+        FreezeRecipeMemo::KeptTaps kept;
+        kept.reserve(data_->streams.size());
         for (const auto &stream : data_->streams) {
             const auto current = freeze::state(store.db(), stream.track).at("render");
             if (current.is_null() || current.at("fingerprint") != stream.fingerprint) return;
@@ -275,10 +277,10 @@ void FreezeAudioCapture::rememberCommittedRecipe(Store &store) const noexcept {
                 const auto id = current.at(point == 0 ? "pre_media_id" : "post_media_id").get<std::int64_t>();
                 taps[point] = {id, media::mediaRow(store.db(), id).at("hash_blake3").get<std::string>()};
             }
-            record.taps.push_back(std::move(taps));
+            kept.push_back(std::move(taps));
         }
         const std::scoped_lock lock(data_->memo->mutex_);
-        data_->memo->last_ = std::move(record);
+        data_->memo->records_.insert_or_assign(recipe, std::move(kept));
     } catch (...) {
         // The journal and kept PCM are authoritative. A missing memo is a miss.
     }
@@ -354,7 +356,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto snapshot = Store::open(captured, error, true);
         if (!snapshot)
             throw std::runtime_error("cannot open freeze project snapshot");
-        if (data->memo) data->projectUuid = snapshot->projectUuid();
+        const auto projectUuid = data->memo ? snapshot->projectUuid() : std::string{};
         if (spec.wholeGroups)
             for (const auto root : spec.tracks) {
                 const auto members = freeze::groupMembers(model, root);
@@ -493,15 +495,18 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             data->streams.push_back(std::move(stream));
             endpoints.push_back({*pre, *post});
         }
-        if (data->memo && !data->projectUuid.empty()) {
-            data->recipe = freezeRecipeKey(spec, data->streams);
-            std::optional<FreezeRecipeMemo::Record> entry;
+        // Bind reused media IDs to the original song, whose native identity is
+        // stable across requests, rather than to the private render snapshot.
+        const auto *lease = store.boundFileLease();
+        if (data->memo && lease && !projectUuid.empty()) {
+            data->recipe = FreezeRecipeMemo::Key{data->sourceFile, projectUuid, lease->identity(),
+                                                 freezeRecipeKey(spec, data->streams).hex};
+            std::optional<FreezeRecipeMemo::KeptTaps> entry;
             if (!spec.bypassRecipeLookup) {
                 const std::scoped_lock lock(data->memo->mutex_);
-                const auto &record = data->memo->last_;
-                if (record && record->key == *data->recipe && record->sourceFile == data->sourceFile &&
-                    record->projectUuid == data->projectUuid && record->taps.size() == data->streams.size())
-                    entry = *record;
+                if (const auto found = data->memo->records_.find(*data->recipe);
+                    found != data->memo->records_.end() && found->second.size() == data->streams.size())
+                    entry = found->second;
             }
             if (entry) {
                 try {
@@ -509,7 +514,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                         const auto &stream = data->streams[index];
                         for (std::size_t point = 0; point < 2; ++point) {
                             cancellation(control);
-                            const auto &tap = entry->taps[index][point];
+                            const auto &tap = (*entry)[index][point];
                             const auto row = media::mediaRow(snapshot->db(), tap.id);
                             if (row.at("hash_blake3") != tap.hash)
                                 throw std::runtime_error("cached freeze media row changed");

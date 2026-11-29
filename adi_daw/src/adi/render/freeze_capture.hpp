@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "adi/media/publish_file.hpp"
 #include "adi/render/queue.hpp"
 #include <array>
+#include <compare>
+#include <map>
 #include <mutex>
 namespace adi::render {
 struct FreezeCaptureSpec {
@@ -65,7 +68,7 @@ class FreezeAudioCapture {
 // project operation is committed and no public destination is replaced.
 [[nodiscard]] FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader = {},
                                                     Control = {});
-// Advisory reuse of the caller's most recent committed Freeze recipe. Each
+// Advisory reuse of the caller's committed Freeze recipes. Each
 // prospective hit is reverified and copied into normal private capture files.
 [[nodiscard]] FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader, Control,
                                                     std::shared_ptr<FreezeRecipeMemo>);
@@ -76,13 +79,16 @@ class FreezeRecipeMemo {
         std::int64_t id = 0;
         std::string hash;
     };
-    struct Record {
-        FreezeRecipeKey key;
+    struct Key {
         std::string sourceFile, projectUuid;
-        std::vector<std::array<KeptMedia, 2>> taps;
+        // A preserved copy can share the UUID, and later occupy the same path.
+        media::FileIdentity nativeFile;
+        std::string digest;
+        auto operator<=>(const Key&) const = default;
     };
+    using KeptTaps = std::vector<std::array<KeptMedia, 2>>;
     std::mutex mutex_;
-    std::optional<Record> last_;
+    std::map<Key, KeptTaps> records_;
     friend class FreezeAudioCapture;
     friend FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader, Control,
                                                  std::shared_ptr<FreezeRecipeMemo>);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/freeze_commands.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/media/retirement_ledger.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/ui/project_document.hpp"
 #include "freeze_fixture.hpp"
 #include <algorithm>
@@ -127,6 +129,82 @@ void documentFreezeRecipe() {
     const auto regular = freezeTrack();
     check(counts.frames == processedAgain && regular == fresh && regular != second && verifiedTaps(regular),
           "ordinary Freeze next reuses the newly committed recipe without processing DSP");
+
+    if (!document->unfreezeTrack(1))
+        throw std::runtime_error(document->error());
+    document->configureFreezeTail(0.03125);
+    const auto longer = freezeTrack();
+    const auto processedLonger = counts.frames;
+    check(processedLonger[2] > processedAgain[2] && longer != regular && ownsTaps(longer),
+          "a different capture range processes DSP and keeps its distinct pair of verified taps");
+
+    if (!document->unfreezeTrack(1))
+        throw std::runtime_error(document->error());
+    document->configureFreezeTail(0.015625);
+    check(freezeTrack() == regular && counts.frames == processedLonger && ownsTaps(regular) && ownsTaps(longer),
+          "after committing recipe B, recipe A reuses its original verified native taps without DSP");
+
+    if (!document->unfreezeTrack(1))
+        throw std::runtime_error(document->error());
+    document->configureFreezeTail(0.03125);
+    check(freezeTrack() == longer && counts.frames == processedLonger && ownsTaps(regular) && ownsTaps(longer) &&
+              ledger->load(document->store().db()).pending.empty(),
+          "switching back to recipe A leaves recipe B reusable without publishing or retiring a WAV");
+}
+
+void sharedMemoKeepsNativeSongsSeparate() {
+    Project fixture;
+    const auto original = fixture.store->path();
+    const auto preserved = original.parent_path() / "preserved.adi";
+    const auto parked = original.parent_path() / "parked.adi";
+    const auto uuid = fixture.store->projectUuid();
+    const auto originalIdentity = fixture.store->boundFileLease()->identity();
+    auto spec = fixture.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    const auto memo = std::make_shared<render::FreezeRecipeMemo>();
+    Counts counts;
+    const auto capture = [&] { return render::captureFreezeAudio(*fixture.store, spec, fixture.loader(counts), {}, memo); };
+    const auto commitAndUnfreeze = [&](const render::FreezeAudioCapture& prepared) {
+        if (!prepared.ready())
+            throw std::runtime_error(prepared.error());
+        auto edit = freeze::prepareFreeze(*fixture.store, prepared, 0, RowIds(fixture.store->db()).next("media_files"));
+        if (!edit.ready())
+            throw std::runtime_error(edit.error());
+        const auto result = freeze::commitFreeze(*fixture.store, edit, 0);
+        if (!result.ok)
+            throw std::runtime_error(result.error);
+        if (!freeze::unfreeze(*fixture.store, spec.tracks).ok)
+            throw std::runtime_error("could not unfreeze shared memo fixture");
+    };
+    const auto first = capture();
+    commitAndUnfreeze(first);
+    if (!fixture.store->saveCopy(preserved, StoreFileCollision::Fail, StoreCopyPolicy::preserve).ok)
+        throw std::runtime_error("could not preserve shared memo fixture");
+    fixture.store.reset();
+    fs::rename(original, parked);
+    fs::rename(preserved, original);
+    StoreError openError{};
+    fixture.store = Store::open(original, openError);
+    if (!fixture.store)
+        throw std::runtime_error(toString(openError));
+    const auto beforeCopy = counts.frames;
+    const auto copied = capture();
+    check(fixture.store->projectUuid() == uuid && fixture.store->boundFileLease()->identity() != originalIdentity &&
+              copied.ready() && render::freezeRecipeKey(spec, copied.streams()) == render::freezeRecipeKey(spec, first.streams()) &&
+              !copied.reusedKeptWavs() && counts.frames[2] > beforeCopy[2],
+          "a different native song at the same path with the same UUID and recipe processes DSP");
+    commitAndUnfreeze(copied);
+    fixture.store.reset();
+    fs::rename(original, preserved);
+    fs::rename(parked, original);
+    fixture.store = Store::open(original, openError);
+    if (!fixture.store)
+        throw std::runtime_error(toString(openError));
+    const auto beforeOriginal = counts.frames;
+    const auto originalAgain = capture();
+    check(originalAgain.ready() && originalAgain.reusedKeptWavs() && counts.frames == beforeOriginal,
+          "the original native song can still reuse its recipe after the preserved copy commits");
 }
 
 void documentBounceRetirement() {
@@ -168,6 +246,7 @@ void documentBounceRetirement() {
 int main() {
     try {
         documentFreezeRecipe();
+        sharedMemoKeepsNativeSongsSeparate();
         documentBounceRetirement();
     } catch (const std::exception& failure) {
         check(false, failure.what());
