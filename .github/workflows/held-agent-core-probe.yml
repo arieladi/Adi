@@ -13,13 +13,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: s
-          ref: 117b861ddbcb01e07cde26106df70750a8bdd90d
+          ref: 78e5a74d5cb2b005834d91b4413c7e943716e32c
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Fetch pinned dependencies and build the Node helper
         run: |
-          test "$(git -C s rev-parse HEAD)" = "117b861ddbcb01e07cde26106df70750a8bdd90d"
+          test "$(git -C s rev-parse HEAD)" = "78e5a74d5cb2b005834d91b4413c7e943716e32c"
           bash s/adi_daw/tools/fetch_external.sh --build-only
           npm --prefix s/adi_daw/agent ci
           npm --prefix s/adi_daw/agent run build
