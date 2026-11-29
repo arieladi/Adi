@@ -2265,7 +2265,9 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         const bool sameBroadcast = first.allRequest != 0 && first.allRequest == second.allRequest;
         if ((first.track && second.track) || sameBroadcast)
             attachPairedStopEndpoints(driver);
-        if (driver.tailCount_ != 0 || ranges_.front().tailCount != 0 || ranges_.back().tailCount != 0)
+        // Only a complete pair of candidates can supply the next Stop.
+        if (!stopEndpointToObserve_.front() || !stopEndpointToObserve_.back() ||
+            driver.tailCount_ != 0 || ranges_.front().tailCount != 0 || ranges_.back().tailCount != 0)
             stopEndpointToObserve_.fill(std::nullopt);
     } else if (tracks_.size() == 2) {
         const auto track = stopCaptureTrack();
