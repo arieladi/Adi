@@ -245,10 +245,11 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
         return false;
     }
     const auto guard=[&] {
-        if(requested_.load(std::memory_order_acquire)!=packet.serial)return false;
-        if(packet.captureClock!=CaptureClock::Link)return true;
-        const auto now=link_.clockMicros();
-        return now>=packet.capturedMicros && now-packet.capturedMicros<=maximumAge;
+        if(packet.captureClock==CaptureClock::Link) {
+            const auto now=link_.clockMicros();
+            if(now<packet.capturedMicros || now-packet.capturedMicros>maximumAge)return false;
+        }
+        return requested_.load(std::memory_order_acquire)==packet.serial;
     };
     if(packet.captureClock==CaptureClock::Link && !guard()) {
         retrySource_ = {};

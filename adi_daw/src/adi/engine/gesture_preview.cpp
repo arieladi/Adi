@@ -459,13 +459,21 @@ struct Prepared final:gesture::PreparedPresentation {
 }
 std::shared_ptr<GestureAudio> makeGestureAudio(){return std::make_shared<Audio>();}
 std::shared_ptr<const GestureControls> nativeGestureControls(Session& owner) {
+    return nativeGestureControls(owner, owner.stripAutomation_);
+}
+std::shared_ptr<const GestureControls> nativeGestureControls(Session& owner,
+    const std::shared_ptr<StripAutomation>& automation) {
     auto result=std::make_shared<Controls>();
     HearingFlags hearing;hearing.soloInPlace=owner.cueSettings_.soloInPlace;
     hearing.soloIsCue=owner.spec_.performanceState && owner.cueSettings_.cueMode;
     hearing.referenceTrack=owner.cueSettings_.projectReferenceTrack;
-    result->mixer=owner.strips_.prepareControls(owner.model_,&owner.transport_,owner.stripAutomation_,owner.spec_.delayCompensation,hearing);
+    result->mixer=owner.strips_.prepareControls(owner.model_,&owner.transport_,automation,owner.spec_.delayCompensation,hearing);
     result->summing=owner.summing_.prepareControls(owner.model_);
-    result->cue=owner.cueMonitor_.prepareControls(owner.model_,owner.cueSettings_,owner.stripAutomation_,owner.spec_.performanceState);
+    result->cue=owner.cueMonitor_.prepareControls(owner.model_,owner.cueSettings_,automation,owner.spec_.performanceState);
+    auto lanes = std::make_shared<StripLaneBindings>();
+    result->mixer->captureLanes(*lanes);
+    result->cue->captureLanes(*lanes);
+    result->lanes = std::move(lanes);
     for(const auto& [id,node]:owner.inputGains_) {
         const auto* strip=findValue(owner.model_.strips,id,[](const auto& row){return row.trackId;});
         result->input.emplace_back(node.get(),strip?strip->inputGainDb:0.0);

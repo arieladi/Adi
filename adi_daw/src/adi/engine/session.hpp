@@ -642,9 +642,18 @@ private:
     friend class LinkPlayback;
     friend struct TimedSceneOverlayTestAccess;
     friend std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
+    friend std::shared_ptr<const GestureControls> nativeGestureControls(Session&, const std::shared_ptr<StripAutomation>&);
     friend class gesture::EnginePresentation;
     struct TimingView;
     struct PendingLoad;
+    struct AuthoredPreimage {
+        AppliedSource source;
+        std::uint64_t sequence;
+        std::array<std::int64_t, 4> stamp;
+    };
+    [[nodiscard]] static std::optional<AuthoredPreimage> authoredPreimage(const Store&);
+    bool rebuildWithPreimage(std::optional<AuthoredPreimage>);
+    bool primeExternalSources(ClipPlayback&, const TimingView&, std::int64_t primeTick, bool followDriver);
     bool prepareLoad(const Store&, DeviceLoader, SessionSpec, bool staged);
     bool checkLoadRevision(const Store&);
     SourceFn playbackSources(ClipPlayback*, MidiClips*, std::shared_ptr<const TimingView>);
@@ -671,6 +680,10 @@ private:
         std::shared_ptr<ClipPlayback> clips;
     };
     [[nodiscard]] std::optional<LinkSourceRetry::Key> linkSourceRetryKey(const Store&) const;
+    bool stageExternalTempo(const Store&, std::optional<double>, std::vector<rows::TempoEvent>,
+                            std::optional<std::int64_t> authoredResume, std::int64_t primeTick, bool followDriver,
+                            const std::function<bool()>& publishGuard, LinkSourceRetry&,
+                            const ClipPlayback::RequestSnapshotProbeForTest*);
     bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
                             const std::function<bool()>& publishGuard, LinkSourceRetry*,
                             const ClipPlayback::RequestSnapshotProbeForTest*);
@@ -774,6 +787,7 @@ private:
         double sampleRate = 48000.0;
         double lastTickSeconds = 0.0;
         SessionSpec spec;
+        std::optional<AuthoredPreimage> authoredPreimage; // preparation owner only
         [[nodiscard]] std::int64_t sampleForTick(std::int64_t tick) const noexcept;
         void setBraceSamples(std::int64_t begin, std::int64_t end) noexcept;
         void prepareDeviceClockChanges();

@@ -524,12 +524,120 @@ void deviceHostPropagation() {
     check(devices.stats().rebuildsFailed == 1 && deviceProbe.prepared == 1,
           "coalescer shape change cannot bypass fixed-format preserve admission");
 }
+void publisherAdmissionOrder() {
+    int destroyed = 0, calls = 0;
+    SnapshotPublisher<Counted> publisher;
+    publisher.publish(std::make_unique<Counted>(destroyed,1));
+    const auto* original = publisher.peek();
+    auto next = std::make_unique<Counted>(destroyed,2);
+    const auto refused = [&] { ++calls; return false; };
+    failAllocation = 0;
+    bool failedBeforeAdmission = false;
+    try { (void)publisher.publishPreparedIf(next,refused); }
+    catch (const std::bad_alloc&) { failedBeforeAdmission = true; }
+    failAllocation = -1;
+    check(failedBeforeAdmission && calls==0 && next && next->seq==0 &&
+          publisher.peek()==original && publisher.publishedSeq()==1 && publisher.retainedCount()==0,
+          "retirement reserve fails before the final predicate and leaves every owner intact");
+    check(!publisher.publishPreparedIf(next,refused) && calls==1 && next && next->seq==0 &&
+          publisher.peek()==original && publisher.publishedSeq()==1 && publisher.retainedCount()==0 && destroyed==0,
+          "false late admission leaves the original snapshot and its sequence in service");
+    const auto accepted = [&] {
+        ++calls;
+        failAllocation = 0;
+        return true;
+    };
+    bool published = false;
+    try { published = publisher.publishPreparedIf(next,accepted); }
+    catch (const std::bad_alloc&) {}
+    failAllocation = -1;
+    check(published && !next && calls==2 && publisher.peek()->number==2 &&
+          publisher.publishedSeq()==2 && publisher.retainedCount()==1 && destroyed==0,
+          "late approval needs no subsequent allocation and retires the original exactly once");
+    publisher.announce(publisher.peek());
+    check(publisher.collect()==1 && destroyed==1,"driver advance allows ordinary collection after admission");
+}
+
+void preparedDeviceAdmission() {
+    Probe deviceProbe, firstProbe, nextProbe;
+    device::DeviceHost devices;
+    GraphHost graph;
+    graph.setLatencyHeadroom(0);
+    graph.setFadeFrames(0);
+    auto instance = std::make_unique<Instrument>(deviceProbe);
+    auto& node = devices.add(std::move(instance),"borrowed admission device",1);
+    const auto rows = model();
+    device::DeviceHost::RebuildSpec installed;
+    installed.model = [&rows] { return &rows; };
+    installed.maxFrames = 16;
+    installed.transportState = std::make_shared<State>(firstProbe);
+    installed.eventSourceFor = options(node,std::make_shared<Values>(firstProbe,.625,true)).eventSourceFor;
+    devices.attachHost(graph,installed);
+    check(devices.rebuildNow(),"prepared candidate control publishes the original DeviceHost graph");
+    render(graph,.625);
+    const auto* original = graph.currentGraph();
+    const auto format = graph.publishedFormat();
+    const auto* originalTiming = graph.currentTransportState();
+    const auto legacyRefusal = graph.prepare(rows,{},0.0,16);
+    check(!legacyRefusal.ok() && !graph.error().empty(),"legacy preparation reports an independent owner diagnostic");
+    const auto diagnostic = graph.error();
+    const auto problems = graph.problems();
+    const auto stats = graph.stats();
+    const auto deviceDiagnostic = devices.lastRebuildError();
+
+    auto draft = installed;
+    draft.transportState = std::make_shared<State>(nextProbe);
+    draft.eventSourceFor = options(node,std::make_shared<Values>(nextProbe,-.375,true)).eventSourceFor;
+    draft.nodePreparation = NodePreparePolicy::PreservePrepared;
+    auto badFormat = draft;
+    badFormat.maxFrames = 32;
+    const auto deniedFormat = devices.prepareCandidate(rows,badFormat);
+    check(!deniedFormat.ok() && graph.error()==diagnostic && graph.stats().refused==stats.refused &&
+          graph.currentGraph()==original && deviceProbe.prepared==1 && deviceProbe.handed==1,
+          "isolated candidate format refusal does not alter the borrowed device or attached diagnostics");
+    auto ready = devices.prepareCandidate(rows,draft);
+    check(ready.ok() && graph.currentGraph()==original && graph.currentTransportState()==originalTiming &&
+          devices.rebuildSpec().transportState==installed.transportState && graph.error()==diagnostic &&
+          deviceProbe.prepared==1 && deviceProbe.handed==1 && deviceProbe.released==0 &&
+          devices.lastRebuildError()==deviceDiagnostic,
+          "candidate realization leaves the attached bindings and active device preparation intact");
+    if (!ready.graph) return;
+
+    std::string error;
+    int calls = 0;
+    const auto admit = [&] { ++calls; return false; };
+    failAllocation = 0;
+    const bool allocated = graph.publishCandidate(*ready.graph,admit,error);
+    failAllocation = -1;
+    check(!allocated && calls==0 && ready.graph->valid() && graph.currentGraph()==original,
+          "GraphHost fails retirement preflight before invoking admission");
+    check(!graph.publishCandidate(*ready.graph,admit,error) && calls==1 && !error.empty() && ready.graph->valid() &&
+          graph.currentGraph()==original && graph.currentTransportState()==originalTiming &&
+          graph.publishedFormat()==format && graph.stats().published==stats.published &&
+          graph.stats().refused==stats.refused && graph.error()==diagnostic && graph.problems()==problems &&
+          devices.rebuildSpec().transportState==installed.transportState && devices.lastRebuildError()==deviceDiagnostic &&
+          deviceProbe.prepared==1 && deviceProbe.handed==1 && deviceProbe.released==0,
+          "late refusal preserves both publications, attached spec, prepared DSP and owner diagnostics");
+    render(graph,.625);
+    check(firstProbe.adopted==1 && firstProbe.emitted==2 && nextProbe.adopted==0 && nextProbe.emitted==0,
+          "the original signed PCM and event source keep running through refusal");
+    const auto allow = [&] { ++calls; return true; };
+    check(graph.publishCandidate(*ready.graph,allow,error) && calls==2 && !ready.graph->valid() && error.empty() &&
+          graph.stats().published==stats.published+1 && graph.publishedFormat()==format &&
+          graph.currentTransportState()==draft.transportState.get() && nextProbe.adopted==0,
+          "fresh admission consumes the same ready graph before driver adoption");
+    render(graph,-.375);
+    check(deviceProbe.prepared==1 && deviceProbe.handed==1 && deviceProbe.released==0 &&
+          nextProbe.adopted==1 && nextProbe.emitted==1 && !nextProbe.badOrder,
+          "the admitted candidate changes signed PCM without preparing the borrowed device again");
+}
 }
 int main() {
     try {
         isolation(Precision::Float32); isolation(Precision::Float64);
         sourceSnapshotsAndLifetime(); refusalsAndStaleness(); preparationPreflight();
         publisherFailureOwnership(); deviceHostPropagation();
+        publisherAdmissionOrder(); preparedDeviceAdmission();
     } catch (const std::exception& exception) {
         failAllocation = -1; inAudio.store(false, std::memory_order_relaxed);
         check(false, exception.what());

@@ -5,6 +5,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/digest.hpp"
 #include "adi/ops.hpp"
@@ -113,7 +114,7 @@ struct Instrument final : device::DeviceInstance {
     TransportInfo last{};
     DeviceTransport exact{};
     bool positionDevice = false;
-    unsigned stateLoads = 0;
+    unsigned stateLoads = 0, prepares = 0;
     std::int32_t delayFrames = 0;
     std::array<double, 256> delay{};
     std::size_t delayAt = 0;
@@ -124,6 +125,7 @@ struct Instrument final : device::DeviceInstance {
     EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
     std::int64_t tailSamples() const noexcept override { return kInfiniteTail; }
     std::int32_t latencySamples() const noexcept override { return delayFrames; }
+    void prepare(double,std::int32_t) override { ++prepares; }
     bool loadState(const std::string&, const std::vector<std::uint8_t>&) override {
         ++stateLoads; return true;
     }
@@ -681,7 +683,7 @@ void delayedPageAtLinkBoundary() {
                 std::abs(actual.pcm[0]-reference.pcm[0]));
 }
 
-enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace };
+enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore };
 
 struct ColdRetryPage {
     std::binary_semaphore entered{0}, resume{0}, finished{0};
@@ -810,6 +812,170 @@ void privateLinkSourceRetry(RetryAuthority authority) {
           project.session.spec().externalTempoBpm == 120 && heldMidi() && project.unchanged(),
           "a cold retry keeps the installed source, position, performed tempo, MIDI and authored Store");
 
+    if (authority == RetryAuthority::LateSerial) {
+        const auto oldPublished = project.session.graph().stats().published;
+        const auto oldSwaps = project.session.graph().stats().swaps;
+        const auto oldPrepares = instrument->prepares;
+        const auto& initialBinding = project.session.devices().rebuildSpec();
+        const auto* oldTiming = initialBinding.transportState.get();
+        const auto oldAudio = initialBinding.sourcesFor(1);
+        const auto oldMidi = initialBinding.sourcesFor(2);
+        const auto peerAt = [&](std::int64_t position) {
+            auto frame = captured(start+microsForFrames(position),true,160);
+            frame.beat = (static_cast<double>(held)*120+static_cast<double>(position-held)*160)/(60*rate);
+            return frame;
+        };
+        project.prime();
+        reference.prime();
+
+        bool visited = false, oldGraphStillSelected = false;
+        LinkPlayback::Result newest, newestReference;
+        project.session.setSourcesFor([&](std::int64_t track) -> std::vector<Node*> {
+            if (track != 1 || visited) return {};
+            visited = true;
+            oldGraphStillSelected = project.session.graph().currentGraph() == graph &&
+                project.session.graph().stats().published == oldPublished && !privateWorker.expired() &&
+                project.session.transport().position() == held;
+            // Normal realization asks for the source after the retained worker's prime.
+            std::thread driverCallback([&] {
+                const auto frame = peerAt(held);
+                newest = render(playback,buffer,frame);
+                newestReference = render(referencePlayback,expected,frame);
+            });
+            driverCallback.join();
+            return {};
+        });
+        const bool submitted = playback.prepare(*project.store,packet,stamp);
+        const auto rejection = project.session.error();
+        project.session.setSourcesFor({});
+        LinkPlaybackTestAccess::setRetryProbe(playback,nullptr);
+        check(visited && oldGraphStillSelected && cold.firstPageClaims.load() == 1,
+              "the warm retained worker reaches normal candidate realization under the old 120 graph");
+        const auto now = held+blockSize;
+        check(newest.valid && newestReference.valid && packet.serial == 3 && newest.preparation.serial == 4 &&
+              newest.preparation.tempo == 160 && newestReference.preparation.tempo == 160 &&
+              sameStereo() && heldMidi() && project.session.transport().position() == now &&
+              project.session.transport().revision() == before.revision,
+              "actual capture produces serial four while old signed stereo and held MIDI still play");
+        check(!submitted && rejection == "external tempo preparation became stale",
+              "the late superseded retained candidate refuses before exchange");
+        const auto& activeBinding = project.session.devices().rebuildSpec();
+        check(project.session.spec().externalTempoBpm == 120 && project.session.graph().currentGraph() == graph &&
+              project.session.graph().stats().published == oldPublished && project.session.clips() == clips &&
+              activeBinding.transportState.get() == oldTiming && activeBinding.sourcesFor(1) == oldAudio &&
+              activeBinding.sourcesFor(2) == oldMidi && instrument->prepares == oldPrepares &&
+              privateWorker.expired() && project.unchanged(),
+              "late refusal preserves audio and MIDI sources, graph, Store and prepared instrument");
+        if (!newest.preparation || !newestReference.preparation) return;
+
+        bool oldAudible = true;
+        const auto auditionEnd = held+2048+2*blockSize;
+        for (auto sample = now; sample < auditionEnd; sample += blockSize) {
+            project.prime();
+            reference.prime();
+            const auto frame = peerAt(sample);
+            const auto actual = render(playback,buffer,frame);
+            const auto control = render(referencePlayback,expected,frame);
+            oldAudible = oldAudible && actual.valid && control.valid && sameStereo() && heldMidi() &&
+                         instrument->last.bpm == 120 && project.session.graph().stats().swaps == oldSwaps;
+        }
+        check(oldAudible && project.session.transport().position() == auditionEnd,
+              "exact old stereo and MIDI continue past the stale edit's compensated aperture");
+
+        const auto wallTime = peerAt(auditionEnd).audibleMicros;
+        const bool actual160 = playback.prepare(*project.store,newest.preparation,wallTime);
+        const bool control160 = referencePlayback.prepare(*reference.store,newestReference.preparation,wallTime);
+        check(actual160 && control160 && project.session.spec().externalTempoBpm == 160,
+              "the newer genuine 160 packet prepares from the still-current live position");
+        if (!actual160 || !control160) return;
+        const auto cut = newest.preparation.boundaryTick;
+        {
+            auto view = project.session.beginRender();
+            const auto staleBpm = view.bpmAtTick(packet.boundaryTick);
+            const auto priorBpm = view.bpmAtTick(cut-1);
+            const auto newBpm = view.bpmAtTick(cut);
+            const auto cutSample = view.sampleAtTick(cut);
+            check(view.valid() && packet.boundaryTick < cut && staleBpm == 120 &&
+                  priorBpm == 120 && newBpm == 160 && cutSample == held,
+                  "the 160 prefix excludes the stale 140 shift and retains its physical cut");
+            std::printf("late Link %llu -> %llu, stale exchange %s, claims %u, old stereo %d, "
+                        "stale cut BPM %.9g, before 160 BPM %.9g, true cut %lld (expected %lld)\n",
+                        static_cast<unsigned long long>(packet.serial),
+                        static_cast<unsigned long long>(newest.preparation.serial),submitted ? "accepted" : "refused",
+                        cold.firstPageClaims.load(),oldAudible,staleBpm,priorBpm,
+                        static_cast<long long>(cutSample),static_cast<long long>(held));
+        }
+        project.prime();
+        reference.prime();
+        const auto rendered = render(playback,buffer,peerAt(auditionEnd));
+        const auto renderedReference = render(referencePlayback,expected,peerAt(auditionEnd));
+        check(rendered.valid && renderedReference.valid && sameStereo() && heldMidi() &&
+              instrument->last.bpm == 160 && project.session.clips()->underrunSamples() == 0,
+              "the first 160 callback matches exact reference signed stereo and the original voice");
+        return;
+    }
+    if (authority == RetryAuthority::LateStore) {
+        const auto oldPublished = project.session.graph().stats().published;
+        const auto oldPrepares = instrument->prepares;
+        auto& db = project.store->db();
+        const auto oldChanges = sqlite3_total_changes64(db.getHandle());
+        const auto oldVersion = db.execAndGet("PRAGMA data_version").getInt64();
+        const auto path = media::pathUtf8(project.directory.path()/"song.adi");
+        SQLite::Database writer(path, SQLite::OPEN_READWRITE);
+        bool wroteDuringRealization = false, oldGraphSelected = false;
+        project.session.setSourcesFor([&](std::int64_t track) -> std::vector<Node*> {
+            if (track != 1 || wroteDuringRealization) return {};
+            oldGraphSelected = project.session.graph().currentGraph() == graph &&
+                               project.session.graph().stats().published == oldPublished &&
+                               !privateWorker.expired();
+            writer.exec("UPDATE tracks SET name='Independent Link author' WHERE id=1");
+            wroteDuringRealization = true;
+            return {};
+        });
+        const bool submitted = playback.prepare(*project.store,packet,stamp);
+        const auto rejection = project.session.error();
+        project.session.setSourcesFor({});
+        LinkPlaybackTestAccess::setRetryProbe(playback,nullptr);
+        check(wroteDuringRealization && oldGraphSelected && cold.firstPageClaims.load() == 1 &&
+              sqlite3_total_changes64(db.getHandle()) == oldChanges &&
+              db.execAndGet("PRAGMA data_version").getInt64() != oldVersion &&
+              db.execAndGet("SELECT name FROM tracks WHERE id=1").getString() ==
+                  std::string_view("Independent Link author"),
+              "an independent durable Store writer changes the warm retained generation during realization");
+        check(!submitted && rejection == "authored Arrangement changed while preparing an external tempo" &&
+              project.session.spec().externalTempoBpm == 120 && project.session.graph().currentGraph() == graph &&
+              project.session.graph().stats().published == oldPublished && project.session.clips() == clips &&
+              privateWorker.expired() && instrument->prepares == oldPrepares,
+              "the late authored write refuses the old draft and preserves the installed source and DSP");
+        auto frame = captured(start+microsForFrames(held),true,140);
+        frame.beat = static_cast<double>(held)*120/(60*rate);
+        project.prime();
+        reference.prime();
+        const auto actual = render(playback,buffer,frame);
+        const auto control = render(referencePlayback,expected,frame);
+        check(actual.valid && control.valid && actual.preparation.serial == packet.serial &&
+              sameStereo() && heldMidi() && instrument->last.bpm == 120,
+              "the unchanged Link serial and installed exact stereo/MIDI survive the Store cancellation");
+        const bool refreshed = project.session.refresh(*project.store);
+        const bool admitted = refreshed && playback.prepare(*project.store,packet,frame.audibleMicros);
+        const bool refAdmitted = referencePlayback.prepare(*reference.store,referenceResult.preparation,frame.audibleMicros);
+        check(refreshed && admitted && refAdmitted &&
+              project.session.spec().externalTempoBpm == 140 && privateWorker.expired(),
+              "normal authored refresh makes the unchanged packet eligible on a fresh worker");
+        if (admitted && refAdmitted) {
+            const auto now = held+blockSize;
+            frame = captured(start+microsForFrames(now),true,140);
+            frame.beat = (static_cast<double>(change)*120+static_cast<double>(now-change)*140)/(60*rate);
+            const auto rendered = render(playback,buffer,frame);
+            const auto renderedReference = render(referencePlayback,expected,frame);
+            check(rendered.valid && renderedReference.valid && sameStereo() && heldMidi(),
+                  "the ordinary fresh 140 admission exactly matches independently prepared stereo and MIDI");
+        }
+        std::printf("late Store exchange %s, old private generation expired %d, requalified %d\n",
+                    submitted ? "accepted" : "refused",privateWorker.expired(),admitted);
+        return;
+    }
+
     const auto wantedTempo = authority == RetryAuthority::Superseded ? 160. : 140.;
     auto nextPacket = packet;
     auto nextReferencePacket = referenceResult.preparation;
@@ -904,7 +1070,8 @@ void privateLinkSourceRetry(RetryAuthority authority) {
 
 void privateLinkSourceRetries() {
     for (const auto authority : {RetryAuthority::Same, RetryAuthority::Expired, RetryAuthority::Superseded,
-                                 RetryAuthority::Store, RetryAuthority::Format, RetryAuthority::Rewrite})
+                                 RetryAuthority::Store, RetryAuthority::Format, RetryAuthority::Rewrite,
+                                 RetryAuthority::LateSerial, RetryAuthority::LateStore})
         privateLinkSourceRetry(authority);
 #ifndef _WIN32
     // The Windows CRT reader permits other reads and writes, but its open
@@ -1779,6 +1946,16 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--late-retained-store") {
+            privateLinkSourceRetry(RetryAuthority::LateStore);
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--late-retained-serial") {
+            privateLinkSourceRetry(RetryAuthority::LateSerial);
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--retry-worker") {
             privateLinkSourceRetries();
             std::printf("%d checks, %d failures\n", checks, failures);

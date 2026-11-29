@@ -106,26 +106,35 @@ bool DeviceHost::publishSources(const rows::Model& model, engine::SourceFn sourc
 bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolicy preparation) {
     lastError_.clear();
     if (!host_) { lastError_ = "no host attached"; return false; }
-    engine::RealizeOptions opts;
-    opts.monitors=spec_.monitors;
-    opts.channels = spec_.channels;
-    opts.devicesFor = spec_.devicesFor ? spec_.devicesFor : chainSupplier();
-    opts.sourcesFor = spec_.sourcesFor;
-    opts.tapFor = spec_.tapFor;
-    opts.keyTapFor = spec_.keyTapFor;
-    opts.keyDeviceFor = spec_.keyDeviceFor;
-    opts.sendFor = spec_.sendFor;
-    opts.sendTailFor = spec_.sendTailFor;
-    opts.feedbackFor = spec_.feedbackFor;
-    opts.eventSourceFor = spec_.eventSourceFor;
-    opts.fixedLatencyFor = spec_.fixedLatencyFor;
-
-    if (!host_->rebuild(model, opts, spec_.sampleRate, spec_.maxFrames, spec_.transformPlan,
+    if (!host_->rebuild(model, realizeOptions(spec_), spec_.sampleRate, spec_.maxFrames, spec_.transformPlan,
                         spec_.transportState, preparation)) {
         lastError_ = host_->error();
         return false;
     }
     return true;
+}
+
+engine::RealizeOptions DeviceHost::realizeOptions(const RebuildSpec& spec) {
+    engine::RealizeOptions opts;
+    opts.monitors = spec.monitors;
+    opts.channels = spec.channels;
+    opts.devicesFor = spec.devicesFor ? spec.devicesFor : chainSupplier();
+    opts.sourcesFor = spec.sourcesFor;
+    opts.tapFor = spec.tapFor;
+    opts.keyTapFor = spec.keyTapFor;
+    opts.keyDeviceFor = spec.keyDeviceFor;
+    opts.sendFor = spec.sendFor;
+    opts.sendTailFor = spec.sendTailFor;
+    opts.feedbackFor = spec.feedbackFor;
+    opts.eventSourceFor = spec.eventSourceFor;
+    opts.fixedLatencyFor = spec.fixedLatencyFor;
+    return opts;
+}
+
+engine::GraphHost::PrepareResult DeviceHost::prepareCandidate(const rows::Model& model, const RebuildSpec& spec) {
+    if (!host_) return {nullptr, "no host attached", {}};
+    return host_->prepareCandidate(model, realizeOptions(spec), spec.sampleRate, spec.maxFrames,
+                                   spec.transformPlan, spec.transportState, spec.nodePreparation);
 }
 
 void DeviceHost::watchClapGlue(ClapHostGlue& glue, std::string name) {

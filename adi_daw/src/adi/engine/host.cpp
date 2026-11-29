@@ -34,8 +34,19 @@ GraphHost::PrepareResult GraphHost::prepare(const rows::Model& model, const Real
         double sampleRate, std::int32_t maxFrames,
         const std::function<void(GraphPlan&)>& transformPlan,
         std::shared_ptr<const GraphTransportState> transportState, NodePreparePolicy policy) {
+    auto result = prepareCandidate(model, opts, sampleRate, maxFrames, transformPlan,
+                                   std::move(transportState), policy);
+    problems_ = result.problems;
+    error_ = result.error;
+    if (!result.graph) stats_.refused.fetch_add(1, std::memory_order_relaxed);
+    return result;
+}
+
+GraphHost::PrepareResult GraphHost::prepareCandidate(const rows::Model& model, const RealizeOptions& opts,
+        double sampleRate, std::int32_t maxFrames,
+        const std::function<void(GraphPlan&)>& transformPlan,
+        std::shared_ptr<const GraphTransportState> transportState, NodePreparePolicy policy) {
     PrepareResult result;
-    error_.clear();
     try {
         if (!std::isfinite(sampleRate) || sampleRate <= 0.0 || maxFrames <= 0 || opts.channels <= 0) {
             result.error = "invalid graph preparation format";
@@ -74,20 +85,25 @@ GraphHost::PrepareResult GraphHost::prepare(const rows::Model& model, const Real
         result.error = exception.what();
         result.graph.reset();
     }
-    problems_ = result.problems;
-    error_ = result.error;
-    if (!result.graph) stats_.refused.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 
 bool GraphHost::publish(PreparedGraph& ready) {
-    error_.clear();
+    std::string error;
+    if (publishCandidate(ready, {}, error)) return true;
+    error_ = std::move(error);
+    stats_.refused.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool GraphHost::publishCandidate(PreparedGraph& ready, const std::function<bool()>& admit, std::string& error) {
+    error.clear();
     if (!ready.value_ || ready.host_.lock() != identity_) {
-        error_ = "the ready graph is empty, expired or belongs to another host";
+        error = "the ready graph is empty, expired or belongs to another host";
     } else if (ready.configuration_ != configuration_ || ready.formatEpoch_ != formatEpoch_) {
-        error_ = "the ready graph belongs to an older host configuration";
+        error = "the ready graph belongs to an older host configuration";
     } else if (!ready.value_->graph().graph().preparationCurrent()) {
-        error_ = "a ready graph node changed preparation or shape";
+        error = "a ready graph node changed preparation or shape";
     } else if (const auto* existing = pub_.peek(); existing && [&] {
                    const auto cut = existing->cut.load(std::memory_order_acquire);
                    if (cut == PublishedGraph::Cut::Ordinary || cut == PublishedGraph::Cut::Committed) return false;
@@ -95,26 +111,32 @@ bool GraphHost::publish(PreparedGraph& ready) {
                    return cut != PublishedGraph::Cut::OwnerCanceled || !incoming ||
                        incoming->restoredTimedGeneration() != existing->seq;
                }()) {
-        error_ = "resolve the outstanding timed graph cut before publishing";
+        error = "resolve the outstanding timed graph cut before publishing";
     } else {
         auto* incoming = ready.value_.get();
-        if (incoming->cutSample >= 0 && !incoming->transportState()->mayPublishTimedAdoption()) {
+        const bool alreadyPerformed = incoming->cutSample >= 0 && !incoming->transportState()->mayPublishTimedAdoption();
+        if (alreadyPerformed) {
             const auto* current = pub_.peek();
             if (!current || current->transportState() != incoming->transportState()) {
-                error_ = "the ready timed graph cut was already performed";
-                stats_.refused.fetch_add(1, std::memory_order_relaxed);
+                error = "the ready timed graph cut was already performed";
                 return false;
             }
-            // The owner can rebuild devices on the TimingView that already
-            // performed this Scene. That publication carries no new offer.
-            incoming->cut.store(PublishedGraph::Cut::Ordinary, std::memory_order_relaxed);
         }
         try {
-            // Every throwing allocation precedes exchange. The preserving
-            // publisher leaves ready.value_ owned if retirement preflight fails.
-            problems_ = ready.value_->graph().problems();
+            auto problems = ready.value_->graph().problems();
             auto* realized = &ready.value_->graph();
-            pub_.publishPrepared(ready.value_);
+            if (!pub_.publishPreparedIf(ready.value_, [&] {
+                    if (admit && !admit()) return false;
+                    // A reprepare of a completed Scene carries no new offer.
+                    if (alreadyPerformed)
+                        incoming->cut.store(PublishedGraph::Cut::Ordinary, std::memory_order_relaxed);
+                    return true;
+                })) {
+                error = "the ready graph publication became stale";
+                return false;
+            }
+            problems_.swap(problems);
+            error_.clear();
             live_ = realized;
             if (publishedSampleRate_ != ready.sampleRate_ || publishedMaxFrames_ != ready.maxFrames_ ||
                 publishedChannels_ != ready.channels_) ++formatEpoch_;
@@ -124,10 +146,9 @@ bool GraphHost::publish(PreparedGraph& ready) {
             stats_.published.fetch_add(1, std::memory_order_relaxed);
             return true;
         } catch (const std::exception& exception) {
-            error_ = exception.what();
+            error = exception.what();
         }
     }
-    stats_.refused.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 

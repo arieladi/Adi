@@ -11,6 +11,7 @@ class ProjectView;
 class ClipPlayback;
 class MidiClips;
 class StripLaneBindings;
+struct StripAutomation;
 struct GestureRuntime;
 /// Owned raw-control images. Only the single audio owner calls apply; the
 /// publisher/generation keeps every lane and node owner alive through it.
@@ -37,6 +38,7 @@ public:
 };
 std::shared_ptr<GestureAudio> makeGestureAudio();
 std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
+std::shared_ptr<const GestureControls> nativeGestureControls(Session&, const std::shared_ptr<StripAutomation>&);
 std::vector<std::uint8_t> capturePresentationImage(const Store&);
 /// Existing refresh/tick integration. A handled refresh has adopted committed
 /// truth without overwriting a same-base preview; reapply uses the real tick.

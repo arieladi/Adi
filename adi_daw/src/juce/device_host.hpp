@@ -103,6 +103,7 @@ public:
     void attachHost(engine::GraphHost& host, RebuildSpec spec);
     /// Owner-only view of the attached graph's source and routing bindings.
     [[nodiscard]] const RebuildSpec& rebuildSpec() const noexcept { return spec_; }
+    [[nodiscard]] engine::GraphHost::PrepareResult prepareCandidate(const rows::Model&, const RebuildSpec&);
 
     /// Realise and publish a new graph from the current model, now. Returns
     /// false with `lastRebuildError()` set.
@@ -194,6 +195,7 @@ private:
     engine::GraphHost* host_ = nullptr;
     RebuildSpec spec_;
     bool rebuildModel(const rows::Model&, engine::NodePreparePolicy);
+    [[nodiscard]] engine::RealizeOptions realizeOptions(const RebuildSpec&);
     Stats stats_;
     std::string lastError_;
 };

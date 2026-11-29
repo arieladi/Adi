@@ -157,6 +157,13 @@ public:
     /// Consumes only on success. A stale/foreign handle or failed publication
     /// preflight leaves the ready value owned and the running graph unchanged.
     bool publish(PreparedGraph&);
+    // Prepare without updating the host diagnostics. Borrowed audible
+    // nodes require PreservePrepared.
+    [[nodiscard]] PrepareResult prepareCandidate(const rows::Model&, const RealizeOptions&,
+        double sampleRate, std::int32_t maxFrames,
+        const std::function<void(GraphPlan&)>& transformPlan,
+        std::shared_ptr<const GraphTransportState> transportState, NodePreparePolicy);
+    bool publishCandidate(PreparedGraph&, const std::function<bool()>& admit, std::string& error);
 
     /// Owner only. A timed offer cannot open a device format fence before its cut.
     [[nodiscard]] std::pair<double,std::int32_t> publishedFormat() const noexcept {
