@@ -14,14 +14,20 @@
 
 #include "juce/device_core.hpp"
 #include "adi/audio/floating_point_control.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/engine/render_workers.hpp"
+#include "adi/engine/session.hpp"
+#include "adi/store.hpp"
+#include "temp_directory.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
 #include <atomic>
 #include <cfenv>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -335,6 +341,94 @@ void testCallbackFlushesDenormals() {
     core.close();
 }
 
+class GrantProbe final : public adi::engine::Node {
+public:
+    void prepare(double, std::int32_t) override {
+        if (failPreparation) throw std::runtime_error("injected device graph preparation failure");
+    }
+    void process(const adi::engine::NodeIo& io) noexcept override {
+        lastRate = io.sampleRate;
+        ++blocks;
+        for (std::int32_t channel=0;channel<io.channels;++channel)
+            for (std::int32_t frame=0;frame<io.frames;++frame)
+                io.out[channel][io.blockOffset+frame] = channel == 0 ? .25f : -.125f;
+    }
+    bool failPreparation = false;
+    double lastRate = 0;
+    int blocks = 0;
+};
+
+bool readySession(const adi::engine::BlockProcessor& proc, double rate, std::int32_t capacity) noexcept {
+    return static_cast<const adi::engine::Session&>(proc).deviceFormatReady(rate,capacity);
+}
+
+enum class GrantLifecycle { Fresh, InPlace, Reopen };
+
+void testExactGraphGrant(GrantLifecycle lifecycle,double rate,std::int32_t capacity) {
+    adi::test::TempDirectory folder{"device-grant","project"};
+    adi::StoreError error{};
+    auto store = adi::Store::createEmpty(folder.path()/"grant.adi",error);
+    check(static_cast<bool>(store),"create the real parked Session fixture");
+    if (!store) return;
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Grant',48000);"
+                    "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source'),(9,'master','Main');");
+    GrantProbe probe;
+    adi::engine::Session session;
+    session.setSourcesFor([&](std::int64_t track) -> std::vector<adi::engine::Node*> {
+        return track == 1 ? std::vector<adi::engine::Node*>{&probe} : std::vector<adi::engine::Node*>{};
+    });
+    const auto loaded = session.load(*store,{},adi::engine::SessionSpec{2,48000.0,64});
+    check(loaded && session.deviceFormatReady(48000.0,64),"the real initial graph publishes its prepared rate and capacity");
+    if (!loaded) return;
+    DeviceCore core;
+    if (lifecycle != GrantLifecycle::Fresh) {
+        check(core.open(session,48000.0,128,64,readySession).opened,"open the exact prior graph");
+        if (lifecycle == GrantLifecycle::Reopen) {
+            core.close();
+            check(!session.deviceFormatReady(48000.0,64),"device release clears the grant stamp before releasing the graph");
+        }
+    }
+    probe.failPreparation = true;
+    const auto grant = lifecycle == GrantLifecycle::InPlace
+        ? core.changeBlockSize(rate,256,capacity) : core.open(session,rate,256,capacity,readySession);
+    check(grant.opened && core.sampleRate() == rate && core.granted() == capacity && !session.error().empty(),
+          "the device accepts its grant while its actual graph preparation fails");
+    check(!session.deviceFormatReady(rate,capacity),"a failed rebuild cannot publish the requested format as prepared");
+
+    session.transport().locate(127139);
+    session.transport().play();
+    constexpr auto frames = 32; // fits the previous capacity as well as the grant
+    Buffers blocked(2,frames,.875f);
+    const auto oldDeviceTime = core.streamTime();
+    const auto oldSessionBlocks = session.graph().stats().blocks;
+    const auto oldRevision = session.transport().revision();
+    const auto fileIo = adi::audio::callbackFileIo.load();
+    g_allocs.store(0);
+    g_counting.store(true);
+    { adi::audio::CallbackScope callback; core.process(blocked.out(),2,nullptr,0,frames); }
+    g_counting.store(false);
+    check(blocked.allZero(frames) && session.transport().position() == 127139 &&
+          session.transport().revision() == oldRevision && session.graph().stats().blocks == oldSessionBlocks,
+          "the accepted hardware block is silent before Session rendering or transport advance");
+    check(probe.blocks == 0 && core.streamTime() == oldDeviceTime+frames &&
+          g_allocs.load() == 0 && adi::audio::callbackFileIo.load() == fileIo,
+          "the device clock keeps counting without invoking the graph or creating callback work");
+
+    probe.failPreparation = false;
+    session.prepare(rate,capacity); // recover without reopening or reissuing the hardware grant
+    check(session.deviceFormatReady(rate,capacity) && !session.deviceFormatReady(rate,capacity+1),
+          "a same-grant retry publishes the real capacity and reopens admission");
+    Buffers recovered(2,frames,.875f);
+    core.process(recovered.out(),2,nullptr,0,frames);
+    check(!recovered.allZero(frames) && probe.lastRate == rate && probe.blocks > 0 &&
+          session.transport().position() == 127139+frames,
+          "the same device resumes only on the newly prepared rate at the held sample");
+    const auto rebuilds = session.stats().rebuilds;
+    check(core.changeBlockSize(rate,256,capacity).opened && session.stats().rebuilds == rebuilds,
+          "an unchanged successful grant keeps the prepared generation");
+    core.close();
+}
+
 }  // namespace
 
 int main() {
@@ -351,6 +445,10 @@ int main() {
     testLifecycle();
     testProcessDoesNotAllocate();
     testCallbackFlushesDenormals();
+    testExactGraphGrant(GrantLifecycle::Fresh,96000.0,64);
+    testExactGraphGrant(GrantLifecycle::InPlace,96000.0,64);
+    testExactGraphGrant(GrantLifecycle::Reopen,96000.0,64);
+    testExactGraphGrant(GrantLifecycle::InPlace,48000.0,128);
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

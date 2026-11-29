@@ -9,6 +9,11 @@ namespace adi::device {
 
 OpenResult DeviceCore::open(engine::BlockProcessor& proc, double sampleRate,
                             std::int32_t requested, std::int32_t granted) {
+    return open(proc,sampleRate,requested,granted,nullptr);
+}
+
+OpenResult DeviceCore::open(engine::BlockProcessor& proc, double sampleRate,
+                            std::int32_t requested, std::int32_t granted, FormatReady formatReady) {
     OpenResult r;
     r.requested = requested;
     r.granted = granted;
@@ -28,6 +33,7 @@ OpenResult DeviceCore::open(engine::BlockProcessor& proc, double sampleRate,
     if (open_) close();
 
     proc_ = &proc;
+    formatReady_ = formatReady;
     sampleRate_ = sampleRate;
     granted_ = granted;
     requested_ = requested;
@@ -89,6 +95,7 @@ void DeviceCore::close() {
     // different bug, and the counters in SilenceProcessor would show it.
     if (proc_ != nullptr) proc_->release();
     proc_ = nullptr;
+    formatReady_ = nullptr;
     open_ = false;
     granted_ = 0;
     requested_ = 0;
@@ -97,6 +104,7 @@ void DeviceCore::close() {
 
 bool DeviceCore::setProcessor(engine::BlockProcessor& next) {
     if (!open_) return false;
+    if (proc_ != &next) formatReady_ = nullptr;
     proc_ = &next;
     return true;
 }
@@ -129,17 +137,21 @@ void DeviceCore::process(float* const* out, std::int32_t numOut,
         return;
     }
 
-    engine::AudioIo io;
-    io.out = out;
-    io.in = in;
-    io.numOut = numOut;
-    io.numIn = numIn;
-    io.frames = frames;
-    io.streamTimeSamples = streamTime_;
-    io.outputChannels = outputs;
+    if (formatReady_ && !formatReady_(*proc_,sampleRate_,granted_)) {
+        silence();
+    } else {
+        engine::AudioIo io;
+        io.out = out;
+        io.in = in;
+        io.numOut = numOut;
+        io.numIn = numIn;
+        io.frames = frames;
+        io.streamTimeSamples = streamTime_;
+        io.outputChannels = outputs;
 
-    const audio::ScopedFlushDenormals flush;
-    proc_->process(io);
+        const audio::ScopedFlushDenormals flush;
+        proc_->process(io);
+    }
 
     streamTime_ += frames;
     ++callbacks_;

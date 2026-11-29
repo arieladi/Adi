@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace adi::engine {
 
@@ -136,6 +137,11 @@ public:
     /// Consumes only on success. A stale/foreign handle or failed publication
     /// preflight leaves the ready value owned and the running graph unchanged.
     bool publish(PreparedGraph&);
+
+    /// Owner only. The format of the last graph that completed publication.
+    [[nodiscard]] std::pair<double,std::int32_t> publishedFormat() const noexcept {
+        return {publishedSampleRate_,publishedMaxFrames_};
+    }
 
     /// Plan, realise, prepare and publish. Returns false with `error()` set
     /// when the model cannot be realised.

@@ -55,6 +55,7 @@ struct OpenResult {
 /// second one of either is a bug rather than a use case.
 class DeviceCore {
 public:
+    using FormatReady = bool (*)(const engine::BlockProcessor&, double, std::int32_t) noexcept;
     DeviceCore() = default;
     DeviceCore(const DeviceCore&) = delete;
     DeviceCore& operator=(const DeviceCore&) = delete;
@@ -67,6 +68,9 @@ public:
     /// never sized for.
     OpenResult open(engine::BlockProcessor& proc, double sampleRate,
                     std::int32_t requested, std::int32_t granted);
+    // The optional check runs before each callback with the complete grant.
+    OpenResult open(engine::BlockProcessor& proc, double sampleRate,
+                    std::int32_t requested, std::int32_t granted, FormatReady formatReady);
 
     /// ADR-0042 decision 5: change block size **without reloading the project**.
     ///
@@ -131,6 +135,7 @@ public:
 
 private:
     engine::BlockProcessor* proc_ = nullptr;
+    FormatReady formatReady_ = nullptr;
     bool         open_       = false;
     double       sampleRate_ = 0.0;
     std::int32_t granted_    = 0;

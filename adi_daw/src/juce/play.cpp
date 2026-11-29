@@ -81,6 +81,10 @@ private:
 class MeteredSession final : public adi::engine::BlockProcessor {
 public:
     explicit MeteredSession(adi::engine::Session& s) : s_(&s) {}
+    static bool deviceFormatReady(const adi::engine::BlockProcessor& proc, double sampleRate,
+                                  std::int32_t maxFrames) noexcept {
+        return static_cast<const MeteredSession&>(proc).s_->deviceFormatReady(sampleRate,maxFrames);
+    }
     void prepare(double sampleRate, std::int32_t maxFrames) override { s_->prepare(sampleRate, maxFrames); }
     void release() override { s_->release(); }
     void process(const adi::engine::AudioIo& io) noexcept override {
@@ -723,7 +727,7 @@ int main(int argc, char** argv) {
     // glue would take the one sink each device has (DeviceInstance::setParamSink).
     adi_play::EditWatch edits(session);
     MeteredSession metered(session);
-    adi::device::DeviceBridge bridge(metered);
+    adi::device::DeviceBridge bridge(metered, MeteredSession::deviceFormatReady);
     bridge.setRequestedBlockSize(o.block);
     adi_play::CallbackTimings timings(o.diagnostics.empty()?0:o.diagnosticCapacity);
     MeasuredCallback measured(bridge,session,timings);
