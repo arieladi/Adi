@@ -24,20 +24,34 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Enviro
 $exe = (Resolve-Path -LiteralPath $Probe).ProviderPath
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ("adi-sc313-" + [Guid]::NewGuid())
 $previousHome = $env:ADI_HOME
+$probeOutput = Join-Path $scratch 'probe.stdout.log'
+$probeErrors = Join-Path $scratch 'probe.stderr.log'
 $cover = $null
+$activeProbe = $null
 New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
     $env:ADI_HOME = $scratch
     $cover = Start-Process -FilePath $exe -ArgumentList '--cover' -NoNewWindow -PassThru
-    & $exe --cover-pid $cover.Id
-    $result = $LASTEXITCODE
+    $activeProbe = Start-Process -FilePath $exe -ArgumentList '--cover-pid', "$($cover.Id)" -NoNewWindow -PassThru `
+        -RedirectStandardOutput $probeOutput -RedirectStandardError $probeErrors
+    if (-not $activeProbe.WaitForExit(60000)) {
+        throw 'SC-313 did not complete in 60 seconds on the input desktop.'
+    }
+    $result = $activeProbe.ExitCode
 } finally {
-    if ($null -ne $cover) {
-        if (-not $cover.HasExited) {
-            Stop-Process -InputObject $cover -ErrorAction SilentlyContinue
-            [void]$cover.WaitForExit(5000)
+    foreach ($child in @($activeProbe, $cover)) {
+        if ($null -ne $child) {
+            if (-not $child.HasExited) {
+                Stop-Process -InputObject $child -ErrorAction SilentlyContinue
+                [void]$child.WaitForExit(5000)
+            }
+            $child.Dispose()
         }
-        $cover.Dispose()
+    }
+    foreach ($log in @($probeOutput, $probeErrors)) {
+        if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
+        }
     }
     $env:ADI_HOME = $previousHome
     Remove-Item -LiteralPath $scratch -Recurse -Force
