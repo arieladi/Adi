@@ -799,6 +799,8 @@ bool Store::close() {
 
 bool Store::closeFinalized() {
     if (closed_ || !db_) return true;
+    // Release the export's native admission before dropping its file lease.
+    endFileExport();
     closed_ = true;
 
     if (readOnly_ || synchronizedLocation_) {

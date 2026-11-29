@@ -5,6 +5,9 @@ project format — combining Ableton Live's device model and screen layout with
 Cubase's arrangement, editing and mixing depth, and an AI agent that can only act
 through the same undoable operations a human uses.
 
+In one sentence (ADR-0275 d12): **a DAW whose entire project state is understandable and
+editable by both humans and machines, without giving either one a hidden mutation path.**
+
 **Status:** format specified, reference implementation building.
 **15554 checks across 188 suites**, green on 7 ABIs. Nothing is frozen.
 **Language:** C++ with JUCE (ADR-0014) · **Licence:** AGPLv3, all of it (ADR-0203 d25, the
@@ -60,7 +63,7 @@ than frightening.
 | [`docs/AI-AGENT.md`](docs/AI-AGENT.md) | The agent's architecture, capability tiers and guardrails. |
 | [`docs/UI-ARCHITECTURE.md`](docs/UI-ARCHITECTURE.md) | The Ableton-shaped shell, the component tree, and how the graph carries a hybrid track. |
 | [`docs/OPS.md`](docs/OPS.md) | The op vocabulary: descriptor, scopes, engine impact, inverses, CBOR encoding, first tranche. |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 272 entries. |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 276 entries. |
 | [`docs/DEFERRED.md`](docs/DEFERRED.md) | Deferred work: every postponed item until it is done; the release gate (ADR-0239). |
 | [`docs/SETTINGS-CATALOGUE.md`](docs/SETTINGS-CATALOGUE.md) | Every setting the Settings Reference describes, generated from it by `tools/export_settings_catalogue.py`, for the settings registry to fill from. |
 | [`docs/AWAITING.md`](docs/AWAITING.md) | Tests only the director's own hardware can run: AVX-512 on his i9 laptop, ASIO on his interface. |

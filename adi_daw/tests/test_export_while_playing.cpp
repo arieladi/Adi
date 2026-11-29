@@ -97,10 +97,17 @@ struct Fixture {
         row.bind(2,hash);
         row.exec();
     }
+    void recordSourceHash() {
+        const auto hash = media::blake3File(dir.path()/"audio.wav");
+        if (!hash) throw std::runtime_error("fixture media hash");
+        SQLite::Statement update(store->db(), "UPDATE media_files SET hash_blake3=? WHERE id=1");
+        update.bind(1, hash.hex);
+        update.exec();
+    }
     bool clean() const {
         for (const auto& p : fs::directory_iterator(dir.path())) {
             const auto name = media::pathUtf8(p.path().filename());
-            if (name.starts_with(".adi-export-")) return false;
+            if (name.starts_with(".adi-export-") || name.starts_with(".adi-freeze-")) return false;
         }
         for (const auto& p : fs::directory_iterator(dir.path()/"out"))
             if (media::pathUtf8(p.path().filename()).starts_with(".adi-render-")) return false;
@@ -301,6 +308,54 @@ void secondInstance() {
     check(f.clean(), "refused exports leave no copy and no stage");
 }
 
+void stateRestoreOutOfMemory() {
+    Fixture f;
+    f.effect(1, 1, "Restored Sampler");
+    f.state(1, 32);
+    f.recordSourceHash();
+    struct StateFailure final : Delay {
+        int& attempts;
+        StateFailure(Probe& events, bool forExport, int& loads)
+            : Delay(events, forExport), attempts(loads) {}
+        bool loadState(const std::string& role, const std::vector<std::uint8_t>& data) override {
+            if (role != "state" || data.size() != 32)
+                throw std::runtime_error("unexpected fixture state");
+            ++attempts;
+            throw std::bad_alloc();
+        }
+    };
+    Probe probe;
+    int attempts = 0, progress = 0;
+    const DeviceLoader loader = [&](const DeviceRequest& request, std::string&) {
+        return std::make_unique<StateFailure>(probe, request.exporting, attempts);
+    };
+    Control control;
+    control.progress = [&](JobId, std::uint64_t, std::uint64_t) { ++progress; };
+    const auto named = [](const std::string& error) {
+        return error.find("Restored Sampler") != std::string::npos && error.find("memory") != std::string::npos &&
+               error.find("state") != std::string::npos;
+    };
+
+    auto job = f.job("state-restore-oom", f.store->path());
+    job.playingDevices = {1};
+    const auto exported = renderWav(job, loader, control);
+    check(exported.state == JobState::Failed && named(exported.error),
+          "Export names the plug-in that ran out of memory restoring its state");
+    check(attempts == 1 && probe.created == 1 && probe.destroyed == 1 && progress == 0 &&
+              exported.framesWritten == 0 && !fs::exists(job.directory/"state-restore-oom.wav") && f.clean(),
+          "failed export state restoration releases the plug-in before any audio is written");
+
+    FreezeCaptureSpec spec;
+    spec.tracks = {1};
+    spec.endSample = 1003;
+    spec.session = {2,48000,64};
+    const auto frozen = captureFreezeAudio(*f.store, spec, loader, control);
+    check(!frozen.ready() && !frozen.cancelled() && named(frozen.error()),
+          "Freeze names the plug-in that ran out of memory restoring its state");
+    check(attempts == 2 && probe.created == 2 && probe.destroyed == 2 && progress == 0 && f.clean(),
+          "failed freeze state restoration releases the plug-in and removes its private capture");
+}
+
 // Two engines on one project file: the playing one is not touched.
 std::vector<float> play(Session& session, int blocks, const std::function<void()>& between) {
     constexpr int frames = 64;
@@ -385,14 +440,7 @@ std::vector<float> wave(const fs::path& path) {
 }
 void freezeDuringExport() {
     Fixture f; f.effect();
-    {
-        // Freeze verifies each source file against its recorded hash; the export does not need it.
-        const auto hash = media::blake3File(f.dir.path()/"audio.wav");
-        if (!hash) throw std::runtime_error("fixture media hash");
-        SQLite::Statement update(f.store->db(), "UPDATE media_files SET hash_blake3=? WHERE id=1");
-        update.bind(1, hash.hex);
-        update.exec();
-    }
+    f.recordSourceHash();
     FreezeCaptureSpec spec;
     spec.tracks = {1};
     spec.endSample = 24000;
@@ -477,6 +525,7 @@ int main() {
         editDuringExport();
         staleCopies();
         secondInstance();
+        stateRestoreOutOfMemory();
         twoEngines();
         freezeDuringExport();
         secondSetMemory();

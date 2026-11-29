@@ -33,8 +33,8 @@ struct Source {
     engine::OfflineTap tap = engine::OfflineTap::PostFader;
 };
 enum class OfflineAdmission { Foreground, Background };
-// Describe live hardware dependencies in the requested output paths. A background
-// request also refuses input monitoring, since it cannot capture the live inputs.
+// Name live hardware outputs and monitored inputs that feed the requested taps.
+// The same dependency check applies to foreground and background renders.
 [[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground);
 struct Encoding {

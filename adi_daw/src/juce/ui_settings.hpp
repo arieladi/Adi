@@ -122,6 +122,11 @@ class SettingsPanel final : public juce::Component {
     juce::TextEditor search;
     SettingsPageList pageList{*this};
     juce::TextButton defaults{"Restore Defaults"};
+    // SC-162: Restore Defaults asks first, for it cannot be undone. The button calls `onAskRestoreDefaults`
+    // with the page and the reset to run on yes, when set (the tests' seam); otherwise it shows the question.
+    std::function<void(const std::string &page, std::function<void()> restore)> onAskRestoreDefaults;
+    // Puts every application setting on the page shown back to its default, at once, and saves.
+    void restoreDefaults();
     // Live's Rescan on the Plug-Ins page (DF-W34): scans the plug-in folders again in the background.
     // Shown on that page only, and only where the application can scan (`onRescanPlugins` set).
     juce::TextButton rescanPlugins{"Rescan"};
@@ -156,6 +161,7 @@ class SettingsPanel final : public juce::Component {
     juce::Component content_;
     std::vector<std::unique_ptr<SettingRow>> rows_;
     std::unique_ptr<juce::FileChooser> pathChooser_;
+    juce::ScopedMessageBox restorePrompt_;
     std::vector<std::unique_ptr<SettingsHeading>> headings_;
     std::vector<juce::Component *> order_; // the page, top to bottom
     bool testTone_ = false;

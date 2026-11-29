@@ -37,6 +37,8 @@ Checks, in order:
   8. The ADR reservation table in collab/README.md agrees with the log:
      no number written while still marked reserved, no burned number
      reused, no number claimed and never spent (ADR-0051).
+  8b. docs/DECIDED.md, the index of decisions by subject, cites every entry
+     from ADR-0274 on: an entry adds its line in the same change (ADR-0274 d2).
   9. Every older minor is frozen under docs/format/history/, each minor
      only ADDS objects except the 1.9 project-default rebuild, and migrating each frozen
      file yields this schema, ignoring order and comments (ADR-0144).
@@ -689,6 +691,28 @@ def main() -> int:
                     fail(f"{name} is marked used but is not in DECISIONS.md")
         if fail.count == before_8:  # type: ignore[attr-defined]
             ok(f"{len(rows)} reservation row(s), all consistent with the log")
+
+    # --- 8b. the index of decisions keeps up with the log (ADR-0274 d2) --------
+    # docs/DECIDED.md lists every decision by subject, so that nobody asks the
+    # director again about something he has ruled. An index that an entry may
+    # skip decays like any rule nothing checks. The entries before ADR-0274 were
+    # indexed by hand on 29 November 2026; from ADR-0274 on, an entry the index
+    # does not cite fails here. It cannot tell whether the line is right, only
+    # that one was written: the entry still wins over the index.
+    print("[8b] docs/DECIDED.md cites every entry from ADR-0274 on (ADR-0274 d2)")
+    decided = HERE.parent / "docs" / "DECIDED.md"
+    if not decided.exists():
+        fail("docs/DECIDED.md is missing; ADR-0274 d2 makes it the index of decisions")
+    else:
+        cited = set(re.findall(r"ADR-(\d{4})", decided.read_text(encoding="utf-8")))
+        late = [n for n in re.findall(r"^## ADR-(\d{4})R? ", decisions, re.M) if int(n) >= 274]
+        unindexed = sorted(n for n in late if n not in cited)
+        if unindexed:
+            fail("docs/DECIDED.md has no line citing "
+                 + ", ".join("ADR-" + n for n in unindexed)
+                 + ": an entry adds its line to the index in the same change (ADR-0274 d2)")
+        else:
+            ok(f"the index cites every entry from ADR-0274 on ({len(late)} so far)")
 
     # --- 9. older minors upgrade to this one (ADR-0144) ------------------------
     # Store::open upgrades an older 1.x file by creating, in order, the objects

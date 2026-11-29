@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <functional>
 #include <set>
 #include <thread>
@@ -36,6 +37,56 @@ namespace adi {
 namespace {
 namespace fs=std::filesystem;
 struct SaveCancelled {};
+
+constexpr auto kExportFileSaveRefusal = "Wait for the export to finish before saving or backing up this project.";
+struct ProjectFileActivity {
+    struct Entry {
+        std::size_t saves = 0;
+        bool exporting = false;
+    };
+    std::mutex mutex;
+    std::map<media::FileIdentity, Entry> byFile;
+};
+
+ProjectFileActivity& projectFileActivity() {
+    static ProjectFileActivity activity;
+    return activity;
+}
+
+// Export excludes file saves on the same native file, including other Store
+// connections. Saves can share admission, and hold it without holding the
+// registry mutex across database or filesystem work.
+class FileSaveAdmission {
+public:
+    explicit FileSaveAdmission(const std::shared_ptr<media::ProjectFileLease>& lease)
+        : FileSaveAdmission(lease ? std::optional{lease->identity()} : std::nullopt) {}
+    explicit FileSaveAdmission(std::optional<media::FileIdentity> identity) {
+        if (!identity) return;
+        auto& activity = projectFileActivity();
+        std::lock_guard lock(activity.mutex);
+        auto& entry = activity.byFile[*identity];
+        if (entry.exporting) {
+            admitted_ = false;
+            return;
+        }
+        ++entry.saves;
+        identity_ = identity;
+    }
+    FileSaveAdmission(const FileSaveAdmission&) = delete;
+    FileSaveAdmission& operator=(const FileSaveAdmission&) = delete;
+    ~FileSaveAdmission() {
+        if (!identity_) return;
+        auto& activity = projectFileActivity();
+        std::lock_guard lock(activity.mutex);
+        const auto entry = activity.byFile.find(*identity_);
+        if (--entry->second.saves == 0) activity.byFile.erase(entry);
+    }
+    explicit operator bool() const noexcept { return admitted_; }
+
+private:
+    std::optional<media::FileIdentity> identity_;
+    bool admitted_ = true;
+};
 
 void checkSaveCancellation(std::stop_token stop) {
     if (stop.stop_requested()) throw SaveCancelled{};
@@ -567,6 +618,23 @@ StoreFileSave::~StoreFileSave() = default;
 StoreFileSave::StoreFileSave(StoreFileSave&&) noexcept = default;
 StoreFileSave& StoreFileSave::operator=(StoreFileSave&&) noexcept = default;
 
+bool Store::beginFileExport() {
+    if (!fileLease_ || exportInProgress_) return false;
+    auto& activity = projectFileActivity();
+    std::lock_guard lock(activity.mutex);
+    const bool inserted = activity.byFile.try_emplace(fileLease_->identity(), ProjectFileActivity::Entry{0, true}).second;
+    exportInProgress_ = inserted;
+    return inserted;
+}
+
+void Store::endFileExport() noexcept {
+    if (!exportInProgress_) return;
+    auto& activity = projectFileActivity();
+    std::lock_guard lock(activity.mutex);
+    activity.byFile.erase(fileLease_->identity());
+    exportInProgress_ = false;
+}
+
 StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kind, StoreFileSave& job,
                                        StoreFileCollision collision, const media::FileIdentity* expectedTarget,
                                        StoreCopyPolicy copyPolicy) {
@@ -574,6 +642,8 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
     if (job.data_) return {false, "save job was already prepared", {}};
     if (closed_ || !db_) return {false, "project is closed", {}};
     try {
+        const FileSaveAdmission admission(fileLease_);
+        if (!admission) return {false, kExportFileSaveRefusal, {}};
         if (kind != StoreSaveKind::copy && kind != StoreSaveKind::saveAs &&
             kind != StoreSaveKind::firstSave && kind != StoreSaveKind::sessionCopy)
             throw std::runtime_error("unknown save kind");
@@ -651,8 +721,10 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
 StoreFileResult StoreFileSave::write(std::stop_token stop, const Progress& progress) {
     if (audio::onAudioThread || !data_ || !data_->reader) return {false, "save job has no pinned source", {}};
     auto& state = *data_;
-    auto reader = std::move(state.reader);
     try {
+        const FileSaveAdmission admission(state.sourceLease);
+        if (!admission) return {false, kExportFileSaveRefusal, {}};
+        auto reader = std::move(state.reader);
         int totalPages = 0, copiedPages = 0;
         const Progress phaseProgress = progress ? Progress{[&](StoreSaveProgress step) {
             progress({step.phase, copiedPages, totalPages});
@@ -805,8 +877,18 @@ void clearBackupMarkers(SQLite::Database& database) {
                   "('backup_origin','backup_created_utc','backup_source','backup_utc','backup_collision')");
 }
 
-void verifyBackupImage(SQLite::Database& database) {
-    SQLite::Statement check(database, "PRAGMA quick_check(1)");
+void verifyBackupImage(const fs::path& staged, std::stop_token stop) {
+    SQLite::Database database(media::pathUtf8(staged), SQLite::OPEN_READONLY);
+    sqlite3_progress_handler(database.getHandle(), 10000, [](void* token) {
+        return static_cast<const std::stop_token*>(token)->stop_requested() ? 1 : 0;
+    }, &stop);
+    // Full checks also compare secondary index entries with their tables.
+    // Stay below the measured scan cost on dense journals and locator tables.
+    constexpr std::int64_t kFullBackupCheckBytes = 4 * 1024 * 1024;
+    const auto pageSize = database.execAndGet("PRAGMA page_size").getInt64();
+    const auto pageCount = database.execAndGet("PRAGMA page_count").getInt64();
+    const bool checkIndices = pageSize > 0 && pageCount <= kFullBackupCheckBytes / pageSize;
+    SQLite::Statement check(database, checkIndices ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)");
     if (!check.executeStep() || check.getColumn(0).getString() != "ok" || check.executeStep())
         throw std::runtime_error("the project copy failed its SQLite integrity check");
 }
@@ -823,7 +905,6 @@ void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metada
     stamp.bind(5, std::to_string(metadata.collisionIndex.value_or(0)));
     stamp.exec();
     finish.commit();
-    verifyBackupImage(database);
 }
 
 std::optional<BackupImageStamp> readBackupStamp(SQLite::Database& database) {
@@ -917,11 +998,19 @@ std::optional<unsigned> ownedBackupCollision(const fs::path& file, const BackupI
 } // namespace
 
 StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t createdUtc, std::stop_token stop) {
+    if (audio::onAudioThread) return {false, {}, {}};
     try {
         checkSaveCancellation(stop);
+        std::error_code identityError;
+        const auto identity = media::readFileIdentity(project, identityError);
+        if (!identity) return {false, toString(StoreError::CannotOpen), {}};
+        const FileSaveAdmission admission(identity);
+        if (!admission) return {false, kExportFileSaveRefusal, {}};
         StoreError error{};
         auto source = open(project, error, true);
         if (!source) return {false, toString(error), {}};
+        if (!source->fileLease_ || source->fileLease_->identity() != *identity)
+            return {false, "the project file changed before its backup could open", {}};
         if (source->major_ != kSchemaMajor) return {false, "this project version cannot be backed up", {}};
         if (source->db().execAndGet("SELECT EXISTS(SELECT 1 FROM main.adi_meta "
                                     "WHERE key IN ('backup_origin','backup_source'))").getInt() != 0)
@@ -940,7 +1029,7 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
                 [&](SQLite::Database& destination) {
                     backUpDatabase(destination, source->db(), stop);
                     stampBackupImage(destination, {media::pathUtf8(project.filename()), createdUtc, number - 1});
-                }, stop);
+                }, stop, {}, nullptr, StoreCopyPolicy::preserve, true);
             if (copied.ok || fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
         }
         return {false, "could not reserve a name for the project backup", {}};
@@ -1028,8 +1117,7 @@ StoreFileResult Store::restoreProjectBackup(const fs::path& project, const fs::p
                 StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
                     backUpDatabase(destination, source->db(), stop);
                     clearBackupMarkers(destination);
-                    verifyBackupImage(destination);
-                }, stop);
+                }, stop, {}, nullptr, StoreCopyPolicy::preserve, true);
             if (copied.ok) restored = target;
             if (copied.ok || fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
         }
@@ -1064,6 +1152,8 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
         return {false, "backups need an open supported project", {}};
     if (job.file.data_) return {false, "backup was already prepared", {}};
     try {
+        const FileSaveAdmission admission(store.fileLease_);
+        if (!admission) return {false, kExportFileSaveRefusal, {}};
         if (isBackup(store)) return {false, "this file is already a backup", {}};
         if (store.synchronizedLocation()) return {false, "synced projects use the incremental file backup", {}};
         const auto source = fs::canonical(store.path());
@@ -1156,8 +1246,10 @@ Store::CopyState Store::saveCopyImpl(const std::filesystem::path& output, StoreF
 Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& sourceFolder,
     const std::shared_ptr<media::ProjectFileLease>& sourceLease, int major, StoreFileCollision collision, StoreSaveKind kind,
     const std::function<void(SQLite::Database&)>& snapshot, std::stop_token stop, const StoreFileSave::Progress& progress,
-    const StoreFileSave* pending, StoreCopyPolicy copyPolicy) {
+    const StoreFileSave* pending, StoreCopyPolicy copyPolicy, bool verifyBackup) {
     try {
+        const FileSaveAdmission admission(sourceLease);
+        if (!admission) return {false, kExportFileSaveRefusal, {}};
         checkSaveCancellation(stop);
         const auto target = saveDestination(output, sourceLease, collision);
         const bool firstSave = pending && pending->data_->kind == StoreSaveKind::firstSave;
@@ -1205,8 +1297,6 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                     stampBackupImage(destination, *pending->data_->backup);
                 else if (pending || sharing || kind == StoreSaveKind::sessionCopy)
                     clearBackupMarkers(destination);
-                if (pending && pending->data_->recoveringBackup)
-                    verifyBackupImage(destination);
             }
             if (copyPolicy == StoreCopyPolicy::share) {
                 Store stagedStore(std::move(database), staged, false, {});
@@ -1230,6 +1320,10 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 destination.exec("PRAGMA wal_checkpoint(TRUNCATE)");
                 destination.exec("PRAGMA journal_mode=DELETE");
             }
+        }
+        if (verifyBackup || (pending && (pending->data_->backup || pending->data_->recoveringBackup))) {
+            checkSaveCancellation(stop);
+            verifyBackupImage(staged, stop);
         }
         if (progress) progress({StoreSavePhase::publishing});
         checkSaveCancellation(stop);
@@ -1285,6 +1379,9 @@ StoreFileResult Store::saveUntitledAs(const std::filesystem::path& output,StoreF
 }
 StoreFileResult Store::saveAsImpl(const std::filesystem::path& output,StoreFileCollision collision,StoreSaveKind kind,
                                   const media::FileIdentity* expectedTarget) {
+    if (audio::onAudioThread) return {false, {}, {}};
+    const FileSaveAdmission admission(fileLease_);
+    if (!admission) return {false, kExportFileSaveRefusal, {}};
     StoreFileSave job;
     auto prepared = prepareFileSave(output, kind, job, collision, expectedTarget);
     if (!prepared.ok) return prepared;
@@ -1302,6 +1399,8 @@ StoreFileResult Store::adoptFileSave(StoreFileSave& job) {
         return {false, "save job has no published replacement", {}};
     if (closed_ || !db_ || detail::appliedSourceStore(job.data_->owner) != this || detail::appliedDispatchActive(*this))
         return {false, "copy saved but the original project is no longer active", job.data_->copy->warning};
+    const FileSaveAdmission admission(fileLease_);
+    if (!admission) return {false, kExportFileSaveRefusal, "copy saved; original project remains active"};
     if (!sqlite3_get_autocommit(db_->getHandle()) || sqlite3_next_stmt(db_->getHandle(), nullptr))
         return {false, "copy saved but database transactions or statements are still open", job.data_->copy->warning};
     auto change = gesture::detail::beginSourceChange(*this);

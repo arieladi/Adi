@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // All publication platform code lives here (ADR-0109).
 #include "publish_file.hpp"
+#include "publication_receipt.hpp"
 #include "blake3.hpp"
 #include "adi/audio/io_audit.hpp"
 #include <algorithm>
@@ -848,6 +849,183 @@ std::error_code removePublishedFile(const fs::path& path,const FileIdentity& exp
     return std::make_error_code(std::errc::operation_not_supported);
 #endif
 }
+
+struct PublicationReceipt::Impl {
+    explicit Impl(fs::path recoveryPath) : recovery(std::move(recoveryPath)) {}
+    fs::path target, recovery;
+    NativeOwner file;
+    std::optional<FileRevision> revision;
+    bool visible = false, retained = false;
+#if defined(_WIN32)
+    std::vector<unsigned char> forward, reverse;
+
+    static std::vector<unsigned char> renameInfo(const fs::path& path) {
+        const auto absolute = fs::absolute(path);
+        const auto& name = absolute.native();
+        if (name.size() > (std::numeric_limits<DWORD>::max() - sizeof(FILE_RENAME_INFO)) / sizeof(wchar_t))
+            throw fs::filesystem_error("prepare export rename", path, std::make_error_code(std::errc::filename_too_long));
+        const auto bytes = name.size() * sizeof(wchar_t);
+        std::vector<unsigned char> buffer(sizeof(FILE_RENAME_INFO) + bytes);
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+        info->ReplaceIfExists = FALSE;
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(bytes);
+        std::memcpy(info->FileName, name.data(), bytes);
+        return buffer;
+    }
+
+    std::error_code rename(std::vector<unsigned char>& buffer) noexcept {
+        if (SetFileInformationByHandle(file.value, FileRenameInfo, buffer.data(), static_cast<DWORD>(buffer.size())))
+            return {};
+        const auto code = GetLastError();
+        if (code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS)
+            return std::make_error_code(std::errc::file_exists);
+        return {static_cast<int>(code), std::system_category()};
+    }
+#endif
+};
+
+PublicationReceipt::PublicationReceipt(fs::path recoveryPath) : impl_(std::make_unique<Impl>(std::move(recoveryPath))) {}
+PublicationReceipt::~PublicationReceipt() = default;
+PublicationReceipt::PublicationReceipt(PublicationReceipt&&) noexcept = default;
+PublicationReceipt& PublicationReceipt::operator=(PublicationReceipt&&) noexcept = default;
+
+PublicationReceipt::Result PublicationReceipt::publish(const fs::path& source, const fs::path& target,
+                                                        PublicationReceiptHooks hooks) {
+    if (audio::onAudioThread || impl_->file.value != invalidFile)
+        return {std::make_error_code(std::errc::operation_not_permitted), {}};
+    std::error_code error;
+    const auto initial = readFileRevision(source, error);
+    if (!initial)
+        return {error, {}};
+    impl_->target = target;
+#if defined(_WIN32)
+    impl_->forward = Impl::renameInfo(impl_->target);
+    // The retained handle already identifies our file. Send it back to its
+    // job directory so the abandoned-render sweep can finish private cleanup.
+    impl_->reverse = Impl::renameInfo(source);
+#endif
+    unsigned retries = 0;
+    const auto retry = [&](const std::error_code& problem) {
+        if (!transientRename(problem) || retries == 7)
+            return false;
+        const unsigned delay = std::min(200u, 10u << retries++);
+        std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<std::int64_t>(delay)));
+        return true;
+    };
+    do {
+        error = syncStaged(source);
+    } while (error && retry(error));
+    if (error)
+        return {error, {}};
+    do {
+#if defined(_WIN32)
+        // Acquired after write sync. Readers must share DELETE. New writers
+        // and independent renames cannot interfere with this handle's moves.
+        impl_->file.value = CreateFileW(source.c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+#else
+        impl_->file.value = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+#endif
+        if (impl_->file.value != invalidFile)
+            break;
+        error = nativeError();
+    } while (retry(error));
+    if (impl_->file.value == invalidFile)
+        return {error, {}};
+    const auto staged = revisionOf(impl_->file.value, error);
+    if (staged != initial)
+        return {error ? error : std::make_error_code(std::errc::state_not_recoverable), {}};
+    do {
+        if (hooks.beforeRename && (error = hooks.beforeRename(source, target)))
+            return {error, {}};
+        if (readFileRevision(source, error) != staged)
+            return {error ? error : std::make_error_code(std::errc::state_not_recoverable), {}};
+#if defined(_WIN32)
+        error = impl_->rename(impl_->forward);
+#else
+        error = renameExclusive(source, target);
+#endif
+    } while (error && retry(error));
+    if (error)
+        return {error, {}};
+
+    impl_->visible = true; // record the rename before any observer or allocation
+    impl_->revision = revisionOf(impl_->file.value, error);
+    try {
+        const auto directory = target.parent_path();
+        error = hooks.syncDirectory ? hooks.syncDirectory(directory) : syncFolder(directory);
+    } catch (...) {
+        error = std::make_error_code(std::errc::io_error);
+    }
+    return {{}, error};
+}
+
+std::error_code PublicationReceipt::inspect() const noexcept {
+    std::error_code error;
+    if (!impl_->visible || !impl_->revision)
+        return std::make_error_code(std::errc::state_not_recoverable);
+    const auto current = readFileRevision(impl_->target, error);
+    if (current != impl_->revision)
+        return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+    return {};
+}
+
+std::error_code PublicationReceipt::rollback() noexcept {
+    if (!impl_->visible)
+        return {};
+    auto error = inspect();
+    if (error == std::errc::no_such_file_or_directory)
+        return {};
+    if (error)
+        return error;
+#if defined(_WIN32)
+    error = impl_->rename(impl_->reverse);
+    if (!error) {
+        impl_->visible = false;
+        // Unlink the private name when the receipt closes even if a reader
+        // that shares delete still has the file open. Older filesystems leave
+        // it in its private job folder for ordinary cleanup or a later sweep.
+        DWORD flags = 0x1u /* FILE_DISPOSITION_FLAG_DELETE */ | 0x2u /* FILE_DISPOSITION_FLAG_POSIX_SEMANTICS */;
+        constexpr auto dispositionEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+        (void)SetFileInformationByHandle(impl_->file.value, dispositionEx, &flags, sizeof(flags));
+    }
+    return error;
+#else
+    const auto held = revisionOf(impl_->file.value, error);
+    if (held != impl_->revision)
+        return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+    error = renameExclusive(impl_->target, impl_->recovery);
+    if (error)
+        return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+    // The pathname can have changed between inspection and rename. Moving
+    // it aside first makes verification possible without destroying bytes.
+    impl_->retained = true;
+    const auto moved = readFileRevision(impl_->recovery, error);
+    if (moved && moved->identity == held->identity && moved->size == held->size && moved->modified == held->modified) {
+        impl_->visible = false;
+        try {
+            (void)fs::remove(impl_->recovery, error);
+            impl_->retained = bool(error);
+        } catch (...) {
+            // Leave the private file visible to recovery if disposal failed.
+        }
+        return {};
+    }
+    impl_->retained = bool(renameExclusive(impl_->recovery, impl_->target));
+    return std::make_error_code(std::errc::state_not_recoverable);
+#endif
+}
+
+bool PublicationReceipt::retainsDisplacedFile() const noexcept {
+    return impl_->retained;
+}
+
+void PublicationReceipt::release() noexcept {
+    closeNative(impl_->file.value);
+    impl_->file.value = invalidFile;
+}
+
 PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,PublishPolicy policy) noexcept {
     if(audio::onAudioThread)return {};
     bool copying = false;
