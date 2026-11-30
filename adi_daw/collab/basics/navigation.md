@@ -39,9 +39,15 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 
 ## Second-part verification
 
-- The final Linux Debug GCC/Werror source passed 372 headless CTests and 6,221 shell checks. The first shell attempt caught JUCE cursor warping on a software peer. The shared slider now requires a native peer handle before warping. The Clip Gain keyboard test then passed with its software host visible. Full Linux window suites are running on this exact source.
+- The final Linux Debug GCC/Werror source passed 372 headless CTests and 6,221 shell checks. The first shell attempt caught JUCE cursor warping on a software peer. The shared slider now requires a native peer handle before warping. The Clip Gain keyboard test then passed with its software host visible. All 28 Linux peerless window suites and four real-process Export probes also passed on this exact source.
 - The Windows MSVC headless build passed compilation and is running all CTests with Debug and `ADI_WERROR=ON`. Its pinned source `fa95e8b0` differs from the final source in two JUCE-only changes, the cursor-warp guard and the Clip Gain test host visibility. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46496605786)
-- The full Step 7 UI workflow is running at `bdb5ab599821c0476e700aff7bcb8a9f8a994956`. [Final window run](https://github.com/arieladi/Adi/actions/runs/46500361271)
+- The full Step 7 UI workflow at `bdb5ab599821c0476e700aff7bcb8a9f8a994956` passed on Linux and macOS. The Windows MSVC job is running. [Final window run](https://github.com/arieladi/Adi/actions/runs/46500361271)
+
+## Third part
+
+| Item | Code commit | Change | Verification | State |
+|---|---|---|---|---|
+| C | `68e8b1a8` | Note Editor themes use dedicated white, darker black and octave-line colours. Highlight Scale defaults off. The Scale and Highlight header targets and their keyboard actions follow the clip's Scale Mode. | Software paint and synthesized input checks across all four themes. | Window verification running |
 
 ## For win
 
