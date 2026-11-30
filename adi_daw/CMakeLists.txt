@@ -2787,6 +2787,19 @@ add_test(NAME adi_undo_walk_budget_tests COMMAND adi_undo_sequence_tests budget)
 set_tests_properties(adi_undo_sequence_tests adi_undo_walk_tests adi_undo_walk_budget_tests
     PROPERTIES TIMEOUT 600)
 
+add_executable(adi_undo_declared_reads_tests tests/test_undo_declared_reads.cpp)
+target_link_libraries(adi_undo_declared_reads_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_undo_declared_reads_tests COMMAND adi_undo_declared_reads_tests)
+# Declared reads (ADR-0272 d5). Un-invert each witness as its cause is fixed.
+# Each case exits nonzero only when its specific defect is reproduced.
+foreach(probe IN ITEMS insert-session-access delete-session-access insert-legacy-loop-replay
+                       delete-legacy-loop-replay drag-loop drag-metronome drag-punch)
+    string(REPLACE "-" "_" test_suffix "${probe}")
+    set(test_name "adi_undo_declared_reads_pending_${test_suffix}")
+    add_test(NAME "${test_name}" COMMAND adi_undo_declared_reads_tests --pending "${probe}")
+    set_tests_properties("${test_name}" PROPERTIES WILL_FAIL TRUE LABELS pending)
+endforeach()
+
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_track_bounce_tests COMMAND adi_track_bounce_tests)
