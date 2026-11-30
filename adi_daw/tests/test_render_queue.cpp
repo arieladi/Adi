@@ -631,6 +631,114 @@ void queueEdits() {
     check(entries.back().result.output.filename()=="job-6.wav" && entries.back().result.state==JobState::Completed &&
           fs::exists(j.directory/"job-1.wav"),"removing a completed entry preserves its file and never reuses its counter");
 }
+void queueStopsBeforeBatchCommit() {
+    Fixture f;
+    Queue queue;
+    auto first = f.job("first-before-cancel");
+    const auto firstId = queue.add(first);
+    const auto secondId = queue.add(f.job("second-before-cancel"));
+    const auto deferredId = queue.add(f.job("unstarted-after-cancel"));
+
+    std::stop_source stop;
+    Control control;
+    control.stop = stop.get_token();
+    bool reachedSecond = false;
+    control.progress = [&](JobId id, std::uint64_t written, std::uint64_t) {
+        if (id == secondId && written > 0 && !reachedSecond) {
+            reachedSecond = true;
+            stop.request_stop();
+        }
+    };
+    queue.run({}, control);
+
+    const auto entries = queue.snapshot();
+    check(reachedSecond && entries.at(0).id == firstId && entries.at(0).result.framesWritten == 866 &&
+          entries.at(1).result.state == JobState::Cancelled &&
+          entries.at(2).id == deferredId && entries.at(2).result.state == JobState::Pending,
+          "the first job rendered, cancellation reached the second job and the third is still pending");
+    check(!fs::exists(first.directory / "first-before-cancel.wav") &&
+          !fs::exists(first.directory / "second-before-cancel.wav") && f.noStage(),
+          "a run-wide cancellation clears the whole attempted Queue delivery");
+    const auto& earlier = queue.lastRun().members.at(0);
+    check(earlier.state == JobState::Cancelled && earlier.result && !earlier.result->publication &&
+          !entries.at(0).result.publication,
+          "Queue report and snapshot do not claim a delivered file from a cancelled run");
+}
+
+void cancellationAtFinalPublication() {
+    Fixture f;
+    const auto job = f.job("stop-before-native-rename");
+    std::stop_source stop;
+    static thread_local std::stop_source* stopAtSync = nullptr;
+    stopAtSync = &stop;
+    Control control;
+    control.stop = stop.get_token();
+    control.publicationHooks.syncFile = [](const fs::path&) {
+        stopAtSync->request_stop();
+        return std::error_code{};
+    };
+
+    const auto result = renderWav(job, {}, control);
+    stopAtSync = nullptr;
+    check(stop.stop_requested() && result.framesWritten == 866,
+          "the closed stage reaches native sync and requests cancellation before rename");
+    check(result.state == JobState::Cancelled && !result.publication &&
+          !fs::exists(job.directory / "stop-before-native-rename.wav") && f.noStage(),
+          "cancellation during the final file sync prevents direct WAV publication");
+}
+
+void queueCancelDeliveryBoundary() {
+    {
+        Fixture f;
+        auto replacement = f.job("preexisting-output");
+        replacement.collision = Collision::Replace;
+        const auto prior = replacement.directory / "preexisting-output.wav";
+        {
+            std::ofstream file(prior, std::ios::binary);
+            file << "former output";
+        }
+        std::error_code error;
+        const auto oldRevision = media::readFileRevision(prior, error);
+        check(oldRevision.has_value(), "the replacement fixture binds the original output");
+        Queue queue;
+        queue.add(replacement);
+        const auto second = queue.add(f.job("cancelled-second"));
+        std::stop_source stop;
+        Control control;
+        control.stop = stop.get_token();
+        control.progress = [&](JobId id, std::uint64_t written, std::uint64_t) {
+            if (id == second && written > 0)
+                stop.request_stop();
+        };
+        queue.run({}, control);
+        std::ifstream input(prior, std::ios::binary);
+        const std::string actual{std::istreambuf_iterator<char>(input), {}};
+        check(stop.stop_requested() && actual == "former output" && media::readFileRevision(prior, error) == oldRevision &&
+              !fs::exists(replacement.directory / "cancelled-second.wav") && f.noStage(),
+              "cancelling before batch delivery preserves the original replacement bytes and identity");
+    }
+    {
+        Fixture f;
+        auto job = f.job("late-stop");
+        job.collision = Collision::Increment;
+        Queue queue;
+        const auto first = queue.add(job);
+        queue.add(job);
+        std::stop_source stop;
+        Control control;
+        control.stop = stop.get_token();
+        control.wavProgress = [&](JobId id, double fraction) {
+            if (id == first && fraction == 1.0 && fs::exists(job.directory / "late-stop.wav"))
+                stop.request_stop();
+        };
+        queue.run({}, control);
+        const auto entries = queue.snapshot();
+        check(stop.stop_requested() && entries.at(0).result.state == JobState::Completed &&
+              entries.at(1).result.state == JobState::Completed && fs::exists(job.directory / "late-stop (2).wav") &&
+              f.noStage(), "a run stop after the first native publish preserves the completed delivery");
+    }
+}
+
 void latencyChanges() {
     for (const int when : {64,1080}) {
         Fixture f; f.effect();
@@ -2158,9 +2266,13 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "--offline-admission-only") {
             missingSources();
             offlineRouteAdmission();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--queue-cancel-only") {
+            queueStopsBeforeBatchCommit();
+            cancellationAtFinalPublication();
+            queueCancelDeliveryBoundary();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

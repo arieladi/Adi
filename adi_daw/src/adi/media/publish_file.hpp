@@ -17,7 +17,7 @@ namespace adi::media {
 // replacement bytes. This must never publish authoritative user media/settings.
 [[nodiscard]] std::error_code replaceCacheFile(const std::filesystem::path& source,
                                               const std::filesystem::path& target) noexcept;
-enum class PublishStatus { published, exists, failed };
+enum class PublishStatus { published, exists, failed, cancelled };
 enum class FileIdentityScheme { Posix, Windows128, WindowsLegacy64 };
 struct FileIdentity {
     // Windows FileIdInfo: full 64-bit volume and both little-endian halves of
@@ -107,6 +107,7 @@ struct PublishHooks {
     std::error_code (*syncDirectory)(const std::filesystem::path&) = nullptr;
     std::error_code (*syncFile)(const std::filesystem::path&) = nullptr;
     void (*retryWait)(unsigned milliseconds) = nullptr;
+    std::stop_token stop{}; // last chance to cancel before the native publication
 };
 // Source is a private, closed staging file on the destination filesystem.
 // Never replaces a destination. Fallback flushes, closes and verifies a private
@@ -133,6 +134,7 @@ struct ReplaceHooks {
     std::optional<FileIdentity> expectedTarget{};
     // Optional settings revision check immediately before a portable rename.
     std::function<std::error_code(const std::filesystem::path&)> validateFallback;
+    std::stop_token stop{};
 };
 enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle };
 // The replacing rename replaceFile uses (test hooks reuse it). On Windows it

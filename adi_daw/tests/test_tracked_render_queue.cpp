@@ -153,6 +153,36 @@ void run() {
             freshResult && freshResult->snapshot && freshResult->snapshot->names.project == "After start" &&
             std::filesystem::exists(output / "After start-fresh.wav"), "a fresh worker delivers the new revision");
 
+    const auto earlier = queue.enqueue("alice", project, job("before-batch-cancel"));
+    const auto interrupted = queue.enqueue("alice", project, job("during-batch-cancel"));
+    require(earlier && interrupted, "enqueue two members of a globally cancelled run");
+    const auto interruptedId = queue.snapshot().back().id;
+    std::stop_source stopBatch;
+    render::Control batchControl;
+    batchControl.stop = stopBatch.get_token();
+    bool stoppedAtSecond = false;
+    batchControl.progress = [&](render::JobId id, std::uint64_t written, std::uint64_t) {
+        if (id == interruptedId && written > 0 && !stoppedAtSecond) {
+            stoppedAtSecond = true;
+            stopBatch.request_stop();
+        }
+    };
+    std::async(std::launch::async, [&] {
+        require(render::lowerCurrentWorkerPriority(), "lower priority for the tracked batch cancellation fixture");
+        queue.run({}, std::move(batchControl));
+    }).get();
+    const auto retained = book.get("alice", earlier->id);
+    const auto cancelledMember = book.get("alice", interrupted->id);
+    require(stoppedAtSecond && cancelledMember && cancelledMember->state == control::JobState::Cancelled &&
+            queue.lastRun().members.at(0).result && queue.lastRun().members.at(0).result->framesWritten == 1024,
+            "tracked cancellation reaches the second member after the first rendered");
+    require(!std::filesystem::exists(output / "before-batch-cancel.wav") &&
+            !std::filesystem::exists(output / "during-batch-cancel.wav") &&
+            std::filesystem::exists(output / "After start-fresh.wav"),
+            "a tracked run-wide cancellation clears its batch and keeps earlier runs");
+    require(retained && retained->state == control::JobState::Cancelled,
+            "JobBook does not report a cancelled batch member as delivered");
+
     store->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.room','Tape Room','effect');"
                      "INSERT INTO device_chains(id,track_id) VALUES(1,9);"
                      "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'');");

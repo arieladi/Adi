@@ -159,6 +159,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         renderControl.publicationHooks = {}; // internal WAVs are private staging outputs
         renderControl.revisionCurrent = {};
         renderControl.wavProgress = {};
+        renderControl.deferredDelivery = nullptr;
         renderControl.progress = [&](JobId current, std::uint64_t done, std::uint64_t total) {
             if (total > 999990ULL * 1024)
                 throw std::runtime_error("NI export exceeds AAC packet limit");
@@ -170,7 +171,8 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                 result.snapshot=prepared.snapshot;
                 result.output=stage.path.parent_path()/prepared.output.filename();
                 result.output.replace_extension(".stem.mp4");
-                detail::prepareOutput(result,collision,".stem.mp4","NI Stems destination already exists");
+                detail::prepareOutput(result,collision,".stem.mp4","NI Stems destination already exists",
+                                      control.deferredDelivery);
             });
         if (rendered.state == JobState::Cancelled)
             throw Cancelled{};
@@ -245,7 +247,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         service();
         audio::writeAacMovie(output, tracks, audio::makeStemManifest(labels), service);
         service();
-        detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists", id);
+        detail::deliverStagedOutput(output, stage.path, result, control, "NI Stems destination already exists", id);
     } catch (const Cancelled &) {
         result.state = JobState::Cancelled;
     } catch (const detail::BackgroundDiskRefusal& error) {

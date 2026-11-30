@@ -216,6 +216,7 @@ struct RunReport {
 // resolveName's escaping and the actual output format's complete suffix.
 // Does not rename, truncate or otherwise change the resolved component.
 void validateOutputName(const std::filesystem::path&);
+namespace detail { struct DeferredDelivery; }
 struct Control {
     std::stop_token stop;
     // Work in sample frames; NI Stems spans five encoded streams.
@@ -243,6 +244,7 @@ struct Control {
     std::shared_ptr<HeavyJobLease> heavyJob{};
     // Optional background result admission before the final file publication.
     std::function<bool(JobId, const RenderSnapshot&)> revisionCurrent{};
+    detail::DeferredDelivery* deferredDelivery{}; // internal Queue run ownership
 };
 [[nodiscard]] Result renderMasterWav(Job, engine::DeviceLoader,
                                     Control = {}, JobId = 0,
@@ -271,8 +273,8 @@ Result renderWavPrepared(Job, engine::DeviceLoader, Control, JobId, std::uint64_
                         const std::function<void(const Result&)>&);
 void discardStage(std::filesystem::path&&, std::optional<StageCleanupFailure>&) noexcept;
 void retainIntermediateMedia(Result& delivery, Result& intermediate);
-void publishVerifiedOutput(const std::filesystem::path& stage, Result&, const Control&,
-                           const char* collisionMessage, JobId = 0);
+void deliverStagedOutput(const std::filesystem::path& source, std::filesystem::path& stage,
+                         Result&, const Control&, const char* collisionMessage, JobId, bool wav = false);
 // Select once before rendering/encoding the final delivery. Increment inserts
 // " (2)", " (3)", ... before the complete suffix. Never renumbers at publication.
 // Compare complete filenames with pinned Unicode composition/case folding,
@@ -280,7 +282,8 @@ void publishVerifiedOutput(const std::filesystem::path& stage, Result&, const Co
 // The caller sets result.output to its original complete filename first.
 // Replace separately binds the requested ordinary file and collision spellings;
 // absent targets retain no-clobber behavior, fold-only alternate names refuse.
-void prepareOutput(Result&, Collision, const char* suffix, const char* collisionMessage);
+void prepareOutput(Result&, Collision, const char* suffix, const char* collisionMessage,
+                   const DeferredDelivery* = nullptr);
 // Shared WAV/NI commit point. Allocate warning storage before publication;
 // recheck folded collisions first. Replace also checks its preflight identity
 // and contents under the exclusive lease. No cross-process namespace CAS or
@@ -298,6 +301,7 @@ struct QueueObserver {
     // the producer cancelled the pending job, so it is removed without rendering.
     std::function<std::optional<std::stop_token>(JobId)> start;
     // The renderer has settled and any successful publication already happened.
+    // In cancellable multi-job runs successful renders settle at batch delivery.
     // Observers run on the queue owner and may not mutate the queue.
     std::function<void(JobId, const Result&)> finished;
     // Resolve an already captured batch snapshot, or fail this member.
