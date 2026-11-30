@@ -35,10 +35,14 @@ jobs:
         id: build
         run: |
           set -euo pipefail
+          df -h /c
           export CXXFLAGS=/bigobj
           export MSYS2_ENV_CONV_EXCL=CXXFLAGS
           cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON \
+            '-DCMAKE_EXE_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO' \
+            '-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO' \
+            '-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO'
           cmake --build "$ADI_BUILD" --parallel 2 --target \
             adi_app adi_ui_param_capture_tests adi_ui_seams_tests adi_ui_analysis_comparison_tests \
             adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_shared_analysis_tests \
@@ -74,7 +78,10 @@ jobs:
       - name: Build the remaining targets
         id: build_full
         if: always() && steps.build.outcome == 'success' && !cancelled()
-        run: cmake --build "$ADI_BUILD" --parallel 2
+        run: |
+          set -euo pipefail
+          df -h /c
+          cmake --build "$ADI_BUILD" --parallel 2
       - name: Run the full headless set
         if: always() && steps.build_full.outcome == 'success' && !cancelled()
         run: |
