@@ -366,7 +366,8 @@ void collectionRefusals() {
           read(f.temp.path()/"audio"/"b (2).bin")=="second", "reuse matching content and suffix the name of the other sample");
     const auto collected=digestProject(*f.store).text;
     check(f.store->collectAllAndSave().ok && digestProject(*f.store).text==collected &&
-          std::distance(fs::directory_iterator(f.temp.path()/"audio"),fs::directory_iterator{})==3,
+          read(unrelated)=="already in the project" &&
+          std::distance(fs::directory_iterator(audioFolder),fs::directory_iterator{})==4,
           "a second collection reuses the suffixed destination");
     {
         SQLite::Transaction transaction(f.store->db());
