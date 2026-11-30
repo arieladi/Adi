@@ -2211,7 +2211,11 @@ in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`
 independently of those positions and stay outside Undo. The default brace spans
 four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
 accepts a combined change outside Undo. Omitted bounds keep the current brace.
-`transport.setMetronome {on}` also stays outside Undo. A failed batch rolls back
+`transport.setMetronome {on}` and `transport.setMetronomeOptions {recordingOnly?,
+eighthNotes?, sound?, levelDb?}` stay outside Undo. `transport.setMetronomeLevel
+{levelDb}` captures the previous click level for Undo. Both level writers accept
+-70 to +12 dB, with 0 dB as the default. Each beat latches the click's sound,
+gain and decay. A failed batch rolls back
 session metadata along with its ops. The Snapshot impact refreshes ProjectView
 and Session. Session applies loop changes on the driver at the next callback
 and renders the metronome only while playing, aligned to the graph's actual

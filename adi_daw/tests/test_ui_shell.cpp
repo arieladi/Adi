@@ -22162,8 +22162,13 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     bar.onMetronomeValueEntry = [&](std::unique_ptr<juce::TextEditor> editor) { levelEntry = std::move(editor); };
     const auto volumeMenu = bar.metronomeMenu();
     auto *slider = volumeSlider(volumeMenu, "Cue Volume");
+    auto *clickLevel = volumeSlider(volumeMenu, "Metronome");
     check(slider && sameLevel(slider->getValue(), readCueSettings(document->store()).volumeDb),
           "SC-246: the menu slider shows the project's Cue Volume");
+    check(clickLevel && clickLevel->getMinimum() == -70. && clickLevel->getMaximum() == 12. &&
+              sameLevel(clickLevel->getValue(), 0.) && menuItem(volumeMenu, "Metronome").itemID <
+                  menuItem(volumeMenu, "Cue Volume").itemID,
+          "the click has its own level row above Cue Volume");
     if (slider) {
         constexpr double newVolumeDb = -12.0;
         slider->setValue(newVolumeDb, juce::sendNotificationSync);
@@ -22176,8 +22181,22 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                   root.undoTitle(false) == undoTitle,
               "SC-246: the slider changes shared Cue Volume and reopening reads it back without an undo step");
     }
-    if (slider) {
+    if (clickLevel && slider) {
+        const auto clickRow = menuItem(volumeMenu, "Metronome").customComponent;
         const auto cueRow = menuItem(volumeMenu, "Cue Volume").customComponent;
+        check(clickRow && clickRow->keyPressed(juce::KeyPress('-', {}, '-')) && levelEntry && levelEntry->getText() == "-",
+              "typing a metronome value opens the keyboard entry panel outside the menu");
+        if (levelEntry) {
+            levelEntry->setText("-5.5 dB", false);
+            levelEntry->onReturnKey();
+            check(sameLevel(stored().metronomeOptions.levelDb, -5.5) &&
+                      sameLevel(readCueSettings(document->store()).volumeDb, -12.) &&
+                      root.undoTitle(false) == "Undo Change Metronome Level",
+                  "typing changes the click level independently in one undo step");
+            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                  "one Undo restores the metronome level");
+        }
+        levelEntry.reset();
         check(cueRow && cueRow->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && levelEntry,
               "Enter opens typed Cue Volume in the keyboard panel");
         if (levelEntry) {

@@ -14,15 +14,17 @@
 namespace adi::ui {
 namespace {
 using G = BarItem::Glyph;
+enum class VolumeTarget { Metronome, Cue };
 using OpenVolumeEditor = std::function<void(std::unique_ptr<juce::TextEditor>)>;
 
 class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
   public:
-    MetronomeVolumeRow(AdiRootComponent &root, double level, OpenVolumeEditor openEditor)
+    MetronomeVolumeRow(AdiRootComponent &root, VolumeTarget target, double level, OpenVolumeEditor openEditor)
         : CustomComponent(false), shown_(level) {
-        const char *title = "Cue Volume";
-        const double floor = kCueFloorDb;
-        const double ceiling = kCueTopDb;
+        const bool cue = target == VolumeTarget::Cue;
+        const char *title = cue ? "Cue Volume" : "Metronome";
+        const double floor = cue ? kCueFloorDb : kMetronomeMinLevelDb;
+        const double ceiling = cue ? kCueTopDb : kMetronomeMaxLevelDb;
         label_.setText(title, juce::dontSendNotification);
         label_.setColour(juce::Label::textColourId, look::text);
         slider_.setTitle(title);
@@ -35,14 +37,14 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         slider_.setTypedEntryOnClick(true);
         slider_.setAllowsFocuslessClickEntry(true);
         slider_.applyInputSettings(root.commandSettings());
-        slider_.textFromValueFunction = [](double db) {
-            return db <= kCueFloorDb ? juce::String("-inf") : juce::String(db, 1) + " dB";
+        slider_.textFromValueFunction = [cue](double db) {
+            return cue && db <= kCueFloorDb ? juce::String("-inf") : juce::String(db, 1) + " dB";
         };
         slider_.setValue(std::max(floor, level), juce::dontSendNotification);
         shown_ = slider_.getValue();
         const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root);
-        const auto write = [safe](double db, bool undoable) {
-            return safe && safe->setCueVolume(db, undoable);
+        const auto write = [safe, cue](double db, bool undoable) {
+            return safe && (cue ? safe->setCueVolume(db, undoable) : safe->setMetronomeLevel(db));
         };
         const auto commit = [this, write] {
             const double db = slider_.getValue();
@@ -58,7 +60,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
             if (!slider_.isValueDragging() && !slider_.isDiscreteEdit())
                 commit();
         };
-        slider_.onValueEntry = [this, title, floor, ceiling, write, openEditor = std::move(openEditor)](juce::juce_wchar first) {
+        slider_.onValueEntry = [this, title, cue, floor, ceiling, write, openEditor = std::move(openEditor)](juce::juce_wchar first) {
             auto editor = std::make_unique<juce::TextEditor>();
             auto *field = editor.get();
             field->setTitle(title);
@@ -75,11 +77,11 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
                     field->setVisible(false);
             };
             field->onEscapeKey = dismiss;
-            field->onReturnKey = [field, dismiss, floor, ceiling, write] {
+            field->onReturnKey = [field, dismiss, cue, floor, ceiling, write] {
                 auto input = field->getText().trim();
                 if (input.endsWithIgnoreCase("dB"))
                     input = input.dropLastCharacters(2).trim();
-                const auto db = input.equalsIgnoreCase("-inf") ? std::optional{floor} : valueNumber(input);
+                const auto db = cue && input.equalsIgnoreCase("-inf") ? std::optional{floor} : valueNumber(input);
                 if (db && write(std::clamp(*db, floor, ceiling), true))
                     dismiss();
                 else
@@ -505,7 +507,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&nudgeUp, "Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
-        {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In and Cue Volume."},
+        {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In, Metronome level and Cue Volume."},
         {&quantize, "Launch Quantization", "Unavailable until Session View can launch clips.", false},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
                             "sideways scroll or a click on the ruler pauses it. Ctrl+Shift+F "
@@ -838,7 +840,9 @@ juce::PopupMenu TransportBar::metronomeMenu() const {
                 }
             }
         };
-        menu.addCustomItem(100, std::make_unique<MetronomeVolumeRow>(root_, current->cue.volumeDb, openEditor),
+        menu.addCustomItem(100, std::make_unique<MetronomeVolumeRow>(root_, VolumeTarget::Metronome, options.levelDb, openEditor),
+                           nullptr, "Metronome");
+        menu.addCustomItem(101, std::make_unique<MetronomeVolumeRow>(root_, VolumeTarget::Cue, current->cue.volumeDb, openEditor),
                            nullptr, "Cue Volume");
     }
     return menu;

@@ -1099,6 +1099,7 @@ class AdiRootComponent final : public juce::Component,
     bool toggleMetronomeWhileRecording();
     bool setMetronomeEighthNotes(bool eighthNotes);
     bool setMetronomeSound(MetronomeSound sound);
+    bool setMetronomeLevel(double db);
     bool setCountIn(int bars);
     bool togglePunch(bool start);
     // Live's Arrangement Loop (manual 6.6). The switches stay outside Undo, while brace changes
