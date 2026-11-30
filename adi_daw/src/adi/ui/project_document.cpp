@@ -4051,7 +4051,8 @@ void ProjectDocument::landTake() {
         landing_ = false;
         TakeLanded outcome;
         std::vector<std::int64_t> lastPassClips;
-        std::size_t heardPasses = 0;
+        std::vector<bool> heardPasses(audio->passes().size());
+        bool unplacedTrack = false;
         const auto refuse = [&](const std::string &reason) {
             landed_ = TakeLanded{false, {}, attachmentFailure(*audio, reason)};
         };
@@ -4059,10 +4060,13 @@ void ProjectDocument::landTake() {
         // round trip holds nothing that was heard in it, and lands no take.
         const auto lastHeardPass = [&](const engine::RecordedTrack &track) -> std::optional<std::size_t> {
             const auto offset = track.placementOffsetSamples.value_or(audio->placementOffsetSamples);
-            for (auto pass = audio->passes().size(); pass > 0; --pass)
-                if (engine::loopPassPlacement(audio->passes()[pass - 1], audio->frames, offset))
-                    return pass - 1;
-            return std::nullopt;
+            std::optional<std::size_t> last;
+            for (std::size_t pass = 0; pass < audio->passes().size(); ++pass)
+                if (engine::loopPassPlacement(audio->passes()[pass], audio->frames, offset)) {
+                    heardPasses[pass] = true;
+                    last = pass;
+                }
+            return last;
         };
         try {
             RowIds rows(store_->db());
@@ -4077,10 +4081,8 @@ void ProjectDocument::landTake() {
                 target.passes.reserve(audio->passes().size());
                 for (std::size_t pass = 0; pass < audio->passes().size(); ++pass)
                     target.passes.push_back({rows.next("lanes"), rows.next("clips"), clipName});
-                if (const auto last = lastHeardPass(track)) {
+                if (const auto last = lastHeardPass(track))
                     lastPassClips.push_back(target.passes[*last].clip);
-                    heardPasses = std::max(heardPasses, *last + 1);
-                }
                 loopIds.push_back(std::move(target));
             }
             auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds);
@@ -4088,6 +4090,7 @@ void ProjectDocument::landTake() {
                 refuse(edit.error);
                 return;
             }
+            unplacedTrack = edit.audioOutsidePunch;
             const auto committed = ops_.commitPrepared(edit.requests, [&](Store &store, Actor actor) {
                 return recording::commit(store, edit, actor);
             });
@@ -4106,7 +4109,8 @@ void ProjectDocument::landTake() {
             SQLite::Statement main(store_->db(),
                                    "SELECT c.id FROM clips p JOIN audio_clips pa ON pa.clip_id=p.id "
                                    "JOIN clips c ON c.track_id=p.track_id AND c.lane_id IS NULL "
-                                   "AND c.pos_ticks=p.pos_ticks AND c.length_ticks=p.length_ticks "
+                                   "AND c.time_base=p.time_base AND c.pos_ticks IS p.pos_ticks AND c.length_ticks IS p.length_ticks "
+                                   "AND c.pos_ns IS p.pos_ns AND c.length_ns IS p.length_ns "
                                    "JOIN audio_clips a ON a.clip_id=c.id AND a.media_id=pa.media_id "
                                    "AND a.src_start_frames=pa.src_start_frames WHERE p.id=?");
             for (const auto id : lastPassClips) {
@@ -4126,10 +4130,12 @@ void ProjectDocument::landTake() {
             }
         }
         outcome.ok = true;
-        const auto passes = heardPasses;
+        const auto passes = std::count(heardPasses.begin(), heardPasses.end(), true);
         outcome.message = passes == 1 ? "Recorded one pass of the loop."
                                       : "Recorded " + std::to_string(passes) + " passes of the loop, a take each.";
         if (audio->recovered()) outcome.message = "Recovered the interrupted loop recording.";
+        if (unplacedTrack)
+            outcome.message += " Some tracks had no audio in a corrected pass." + retainedCaptureLocation(*audio);
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
