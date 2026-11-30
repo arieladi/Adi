@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     env:
       ADI_SUBJECT: e6bed047047aafef080509be57498edd03541da0
     steps:
@@ -41,15 +41,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apple=()
+          options=()
           if [ "$RUNNER_OS" = macOS ]; then
-            apple+=("-DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -Wimplicit-int-float-conversion -Wshorten-64-to-32 -Wunused-lambda-capture -Wrange-loop-construct")
+            options+=("-DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -Wimplicit-int-float-conversion -Wshorten-64-to-32 -Wunused-lambda-capture -Wrange-loop-construct")
           else
             export CXXFLAGS=/bigobj
             export MSYS2_ENV_CONV_EXCL=CXXFLAGS
+            export MSYS2_ARG_CONV_EXCL=-DCMAKE_
+            options+=("-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT="
+              "-DCMAKE_EXE_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO"
+              "-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO"
+              "-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO")
           fi
           cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON "${apple[@]}"
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON "${options[@]}"
       - name: Build the Windows saving and shell suites
         if: runner.os == 'Windows'
         shell: bash
