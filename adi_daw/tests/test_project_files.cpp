@@ -95,7 +95,7 @@ void projectBackups() {
     check(backups.size() == 3 && backups[0].createdUtc == later && backups[1].createdUtc == later &&
           backups[2].createdUtc == earlier && backups[0].path != backups[1].path &&
           Store::projectBackups(sibling).size() == 1,
-          "SC-157: the list sorts UTC metadata and matches the exact source project");
+          "SC-157: the list sorts by UTC when edits tie and matches the exact source project");
     if (backups.size() != 3) return;
     const auto &retired = backups.back();
     check(retired.leaseForTrash() != nullptr, "SC-157: the verified closed backup can be rotated");
@@ -423,6 +423,30 @@ void rotationFollowsProjectEditsAcrossClockChanges() {
     check(ordered.size() > 2 && ordered[0].path == thirdBehind.path && ordered[1].createdUtc == stamp - hour &&
               ordered[2].path == legacyPath,
           "3c: the backup list follows edit count ahead of clock time, including legacy copies");
+    fs::remove(futureBackups[2]);
+
+    History history(store);
+    const auto beforeUndo = history.head();
+    check(history.undo().ok && history.head() != beforeUndo, "3c: Undo moves the active head back");
+    const auto undone = makeTimedBackup(store, stamp - 3 * hour / 2);
+    const auto afterUndo = Store::projectBackups(fixture.source, true);
+    check(afterUndo.size() > 1 && afterUndo[0].path == undone.path && afterUndo[1].path == thirdBehind.path &&
+              undone.expired.size() == 1 && undone.expired.front().path == futureBackups[3],
+          "3c: Undo keeps the edit rank, with UTC breaking the tie between the two copies");
+    fs::remove(futureBackups[3]);
+
+    const auto preCompactionCount = OpJournal(store).count();
+    UndoRetentionPolicy retained;
+    retained.maxTransactions = 2;
+    check(history.setUndoRetentionPolicy(retained).ok && OpJournal(store).count() < preCompactionCount,
+          "3c: compact the history to fewer journal rows");
+    edit("Edit after compacting the journal");
+    const auto compacted = makeTimedBackup(store, stamp - 3 * hour);
+    const auto afterCompaction = Store::projectBackups(fixture.source, true);
+    check(afterCompaction.size() > 1 && afterCompaction[0].path == compacted.path &&
+              afterCompaction[1].path == undone.path && compacted.expired.size() == 1 &&
+              compacted.expired.front().path == futureBackups[4],
+          "3c: edits after history compaction outrank older copies with more retained rows");
 }
 
 // ADR-0271 ("to check in the code first"): a timed backup of an open project must be a true copy. A plain

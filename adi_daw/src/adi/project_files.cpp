@@ -569,6 +569,7 @@ struct BackupImageStamp {
     std::string sourceName;
     std::int64_t utcMicros = 0;
     std::optional<unsigned> collisionIndex;
+    std::optional<std::int64_t> editSequence{};
 };
 }
 
@@ -791,6 +792,7 @@ StoreFileResult Store::saveSessionCopy(const std::filesystem::path& output) cons
 namespace {
 constexpr auto backupOrigin = "backup_origin";
 constexpr auto backupCreated = "backup_created_utc";
+constexpr auto backupEditCount = "backup_edit_count";
 
 std::string backupBaseName(const fs::path& project) {
     return media::detail::portableFilename(media::pathUtf8(project.stem()), "Project");
@@ -842,19 +844,30 @@ BackupGeneration sourceBackupGeneration(const fs::path& project) {
 
 void clearBackupMarkers(SQLite::Database& database) {
     database.exec("DELETE FROM main.adi_meta WHERE key IN "
-                  "('backup_origin','backup_created_utc','backup_source','backup_utc','backup_collision')");
+                  "('backup_origin','backup_created_utc','backup_source','backup_utc','backup_collision',"
+                  "'backup_edit_count')");
+}
+
+std::int64_t backupEditSequence(SQLite::Database& database) {
+    // The latest committed edit, including edits still available for Redo. Counting retained rows
+    // would move backward when Undo history compacts. Session gestures and synthetic roots are not edits.
+    return database.execAndGet("SELECT COALESCE(MAX(seq),0) FROM main.ops WHERE tags<>'ephemeral' "
+                               "AND op_type<>'history.root'").getInt64();
 }
 
 void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metadata) {
     SQLite::Transaction finish(database);
     database.exec("DELETE FROM main.session_lock");
     clearBackupMarkers(database);
-    SQLite::Statement stamp(database, "INSERT OR REPLACE INTO main.adi_meta(key,value) VALUES(?,?),(?,?),('backup_collision',?)");
+    SQLite::Statement stamp(database, "INSERT OR REPLACE INTO main.adi_meta(key,value) "
+                                     "VALUES(?,?),(?,?),('backup_collision',?),(?,?)");
     stamp.bind(1, backupOrigin);
     stamp.bind(2, metadata.sourceName);
     stamp.bind(3, backupCreated);
     stamp.bind(4, std::to_string(metadata.utcMicros));
     stamp.bind(5, std::to_string(metadata.collisionIndex.value_or(0)));
+    stamp.bind(6, backupEditCount);
+    stamp.bind(7, std::to_string(backupEditSequence(database)));
     stamp.exec();
     finish.commit();
     // The integrity check runs in writeFileCopy, after the media paths are rebased (verifyBackupCopy).
@@ -916,9 +929,11 @@ std::optional<BackupImageStamp> readBackupStamp(SQLite::Database& database) {
         "(SELECT value FROM main.adi_meta WHERE key='backup_source')),"
         "COALESCE((SELECT value FROM main.adi_meta WHERE key=?),"
         "(SELECT value FROM main.adi_meta WHERE key='backup_utc')),"
-        "(SELECT value FROM main.adi_meta WHERE key='backup_collision')");
+        "(SELECT value FROM main.adi_meta WHERE key='backup_collision'),"
+        "(SELECT value FROM main.adi_meta WHERE key=?)");
     marker.bind(1, backupOrigin);
     marker.bind(2, backupCreated);
+    marker.bind(3, backupEditCount);
     if (!marker.executeStep()) return {};
     BackupImageStamp result;
     result.sourceName = marker.getColumn(0).getString();
@@ -934,6 +949,13 @@ std::optional<BackupImageStamp> readBackupStamp(SQLite::Database& database) {
         if (parsedCollision.ec != std::errc{} || parsedCollision.ptr != collision.data() + collision.size() || ordinal >= 1000)
             return {};
         result.collisionIndex = ordinal;
+    }
+    if (!marker.getColumn(3).isNull()) {
+        const auto sequence = marker.getColumn(3).getString();
+        std::int64_t editSequence = 0;
+        const auto parsedSequence = std::from_chars(sequence.data(), sequence.data() + sequence.size(), editSequence);
+        if (parsedSequence.ec == std::errc{} && parsedSequence.ptr == sequence.data() + sequence.size() && editSequence >= 0)
+            result.editSequence = editSequence;
     }
     return result;
 }
@@ -1063,17 +1085,19 @@ std::vector<ProjectBackup> Store::projectBackups(const fs::path& project, bool r
             {
                 SQLite::Database reader(media::pathUtf8(path), SQLite::OPEN_READONLY);
                 stamp = readOwnedBackup(reader, project, generation);
+                // Legacy backups already contain the journal from which the new stamp is derived.
+                if (stamp && !stamp->editSequence) stamp->editSequence = backupEditSequence(reader);
             }
             const auto collision = stamp ? ownedBackupCollision(path, *stamp) : std::nullopt;
             if (collision && media::readFileRevision(path, entryError) == revision)
-                files.push_back({path, stamp->utcMicros, *revision, *collision});
+                files.push_back({path, stamp->utcMicros, *revision, *collision, *stamp->editSequence});
         } catch (const std::exception&) {
             // An incomplete or unreadable file is not offered or rotated.
         }
     }
     std::ranges::sort(files, [](const auto& left, const auto& right) {
-        return std::tie(left.createdUtc, left.collisionIndex, left.path) >
-               std::tie(right.createdUtc, right.collisionIndex, right.path);
+        return std::tie(left.editSequence, left.createdUtc, left.collisionIndex, left.path) >
+               std::tie(right.editSequence, right.createdUtc, right.collisionIndex, right.path);
     });
     return files;
 }

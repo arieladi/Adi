@@ -27,7 +27,7 @@ struct Result {
 // which takes only a short source read lock per copy step.
 [[nodiscard]] StoreFileResult prepare(Store&, std::int64_t utcMicros, Job&);
 [[nodiscard]] Result write(Job&, std::stop_token = {});
-// The owned backups past the ten kept, newest first by stored time (ADR-0213 d4).
+// The owned backups past the ten kept, ordered by project edits first, stored UTC second.
 // The exact file just written counts as one of the ten, even when the clock goes back.
 [[nodiscard]] std::vector<ProjectBackup> expiredBackups(const std::filesystem::path& project,
                                                         const std::filesystem::path& writtenPath = {});

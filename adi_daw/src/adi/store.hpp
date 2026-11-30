@@ -82,6 +82,7 @@ struct ProjectBackup {
     std::int64_t createdUtc = 0; // microseconds
     media::FileRevision revision{};
     unsigned collisionIndex = 0;
+    std::int64_t editSequence = 0; // latest committed project edit in the saved image
     [[nodiscard]] std::shared_ptr<media::ProjectFileLease> leaseForTrash() const;
 };
 
@@ -209,7 +210,8 @@ public:
     [[nodiscard]] static StoreFileResult writeProjectBackup(const std::filesystem::path& project,
                                                            std::int64_t createdUtc, std::stop_token = {},
                                                            std::filesystem::path* writtenPath = nullptr);
-    /// Managed copies for this project, newest first. Missing folders have no copies.
+    /// Managed copies for this project, by edit progress then UTC, newest first.
+    /// Missing folders have no copies.
     [[nodiscard]] static std::vector<ProjectBackup> projectBackups(const std::filesystem::path& project,
                                                                    bool requireSourceIdentity = false);
     [[nodiscard]] static StoreFileResult restoreProjectBackup(const std::filesystem::path& project,
