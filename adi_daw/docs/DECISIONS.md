@@ -1906,6 +1906,12 @@ which the host sets on inputs and the plugin sets on outputs, and
    skipped**, and that is the correct handling of a feedback delay or a plugin
    that does not know its own tail.
 
+   **30 November hosted plug-in correction.** VST3 and CLAP tail reports are
+   minimums. After the declared tail and compensated input drain, the renderer
+   waits for 30 seconds of measured output below −120 dBFS on every channel.
+   An open editor or an armed or selected instrument holds processing awake.
+   ADI's native devices retain their declared-tail policy.
+
 3. **Events are not silence.** A node with a pending MIDI event, an active note,
    or a live sidechain input is processed, whatever its main audio input says.
    This is the bug every implementation of this feature ships once: an

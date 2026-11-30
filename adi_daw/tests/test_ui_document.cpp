@@ -928,6 +928,111 @@ void reportedDeviceLatency(const std::filesystem::path &dir) {
           "removed and unavailable devices leave no measured row");
 }
 
+void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
+    struct IdleProbe final : SurfaceKnobs {
+        explicit IdleProbe(engine::EventFlow flow) : SurfaceKnobs(0, flow) {}
+        std::int64_t tailSamples() const noexcept override { return 0; }
+        void process(const engine::NodeIo &io) noexcept override {
+            ++calls;
+            device::passThrough(io);
+        }
+        int calls = 0;
+    };
+    const auto file = dir / "instrument-awake.adi";
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        if (!request.ref)
+            return {};
+        return std::make_unique<IdleProbe>(request.ref->subtype == "instrument" ? engine::EventFlow::Consume
+                                                                               : engine::EventFlow::Through);
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(file, true, loader, error);
+    check(doc != nullptr, "idle instrument: open the document");
+    if (!doc)
+        return;
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                          "(20,'clap','idle.instrument','Idle synth','instrument'),"
+                          "(21,'clap','idle.effect','Idle effect','effect')");
+    const auto request = [](const char *operation, Payload payload) {
+        OpRequest edit;
+        edit.opType = operation;
+        edit.payload = std::move(payload);
+        return edit;
+    };
+    const bool made = doc->ops().submit(std::vector<OpRequest>{
+        request("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}),
+        request("chain.create", {{"id", 21}, {"track", 3}, {"ord", 0}, {"name", "Devices"}}),
+        request("device.insert", {{"id", 20}, {"chain", 20}, {"ord", 0}, {"ref", 20}, {"name", "Synth A"}, {"latency", 0}}),
+        request("device.insert", {{"id", 21}, {"chain", 21}, {"ord", 0}, {"ref", 20}, {"name", "Synth B"}, {"latency", 0}}),
+        request("device.insert", {{"id", 22}, {"chain", 20}, {"ord", 1}, {"ref", 21}, {"name", "Effect"}, {"latency", 0}}),
+    }).ok && doc->synchronise();
+    check(made, "idle instrument: load two synths and an audio effect");
+    if (!made)
+        return;
+
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    auto *first = dynamic_cast<IdleProbe *>(doc->session().instanceFor(20));
+    auto *second = dynamic_cast<IdleProbe *>(doc->session().instanceFor(21));
+    auto *effect = dynamic_cast<IdleProbe *>(doc->session().instanceFor(22));
+    check(first && second && effect, "idle instrument: all three plugin instances are present");
+    if (!first || !second || !effect) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto block = [&] {
+        const std::array was{first->calls, second->calls, effect->calls};
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        return std::array{first->calls - was[0], second->calls - was[1], effect->calls - was[2]};
+    };
+    check(block() == std::array{0, 0, 0}, "idle instrument: unselected and unarmed zero-tail devices sleep");
+    const auto published = doc->session().graph().stats().published;
+    const auto ops = OpJournal(doc->store()).count();
+    auto selection = doc->sessionState().selection();
+    selection.track = 2;
+    check(doc->sessionState().select(selection, error) && block() == std::array{1, 0, 0},
+          "idle instrument: selection wakes a silent synth without waking its effect");
+    check(doc->session().graph().stats().published == published && OpJournal(doc->store()).count() == ops &&
+              !doc->recordStates().at(2).armed,
+          "idle instrument: selection does not rebuild, arm or write an Undo step");
+
+    const auto armSecond = [&](bool armed) {
+        return doc->ops().submit(request("session.setTrackArm", {{"id", 3}, {"armed", armed}})).ok && doc->synchronise();
+    };
+    check(armSecond(true) && block() == std::array{1, 1, 0},
+          "idle instrument: an explicitly armed synth runs even when a different track is selected");
+    selection.track = 0;
+    check(doc->sessionState().select(selection, error) && block() == std::array{0, 1, 0},
+          "idle instrument: deselection lets the unarmed synth sleep");
+    check(armSecond(false) && block() == std::array{0, 0, 0},
+          "idle instrument: releasing the last protection lets both synths sleep");
+    doc->sessionState().restore({{"selection", {{"track", 2}}}});
+    check(block() == std::array{1, 0, 0} &&
+              doc->store().db().execAndGet("SELECT SUM(always_process) FROM devices").getInt() == 0,
+          "idle instrument: an Undo selection restore wakes the synth without changing authored always-process flags");
+    doc->release();
+    doc.reset();
+    doc = ui::ProjectDocument::open(file, false, loader, error);
+    check(doc != nullptr, "idle instrument: reopen with the saved track selection");
+    if (!doc)
+        return;
+    doc->prepare(48000, frames);
+    first = dynamic_cast<IdleProbe *>(doc->session().instanceFor(20));
+    second = dynamic_cast<IdleProbe *>(doc->session().instanceFor(21));
+    effect = dynamic_cast<IdleProbe *>(doc->session().instanceFor(22));
+    io.streamTimeSamples = 0;
+    check(first && second && effect && block() == std::array{1, 0, 0},
+          "idle instrument: the restored track is awake from the first callback");
+    doc->release();
+}
+
 void refusedBeginOwnership(const std::filesystem::path &dir) {
     using engine::ParamEventKind;
     for (const bool guarded : {false, true}) for (const bool configuration : {false, true}) {
@@ -7454,6 +7559,11 @@ int main(int argc, char **argv) {
         manyDeviceTickSpeed(speedDir.path());
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--instrument-awake-only") {
+        test::TempDirectory awakeDir("ui_document", "instrument-awake");
+        selectedOrArmedInstrumentStaysAwake(awakeDir.path());
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--many-track-memory-only") {
         test::TempDirectory memoryDir("ui_document", "many-track-memory");
         manyTrackMemory(memoryDir.path());
@@ -8618,6 +8728,7 @@ int main(int argc, char **argv) {
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     reportedDeviceLatency(temp.path());
+    selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());
     manyDeviceTickSpeed(temp.path());
     std::printf("%d checks, %d failures\n", checks, failures);

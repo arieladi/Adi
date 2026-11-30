@@ -2,8 +2,9 @@
 #include "juce/editor_host_component.hpp"
 
 namespace adi::device {
-PluginEditorComponent::PluginEditorComponent(std::shared_ptr<DeviceEditor> editor):editor_(std::move(editor)) {
-    if(!editor_ || !editor_->valid())return;
+PluginEditorComponent::PluginEditorComponent(std::shared_ptr<DeviceEditor> editor, DeviceInstance::EditorAwakeLease awake)
+    : awake_(std::move(awake)), editor_(std::move(editor)) {
+    if(!editor_ || !editor_->valid()){awake_.reset();return;}
     content_=editor_->component();
     if(content_) {addAndMakeVisible(content_.getComponent());content_->addComponentListener(this);}
     const auto size=editor_->size();setSize(size.width,size.height);
@@ -53,7 +54,7 @@ void PluginEditorComponent::attachNative() {
 void PluginEditorComponent::frame() {
     if(!editor_)return;
     editor_->poll();
-    if(!editor_->valid()){nativeParent_.setVisible(false);setVisible(false);return;}
+    if(!editor_->valid()){awake_.reset();nativeParent_.setVisible(false);setVisible(false);return;}
     auto size=editor_->size();
     if(!content_) {size.width=juce::roundToInt(size.width/nativeScale_);size.height=juce::roundToInt(size.height/nativeScale_);}
     if(size.width!=getWidth() || size.height!=getHeight()) {
@@ -88,9 +89,10 @@ void PluginEditorComponent::componentMovedOrResized(juce::Component& component,b
     adjusting_=true;setSize(component.getWidth(),component.getHeight());adjusting_=false;
 }
 std::unique_ptr<PluginEditorComponent> createEditorComponent(DeviceInstance& device,std::string& error) {
+    auto awake=device.keepAwakeForHostedEditor();
     auto editor=device.createEditor(EditorMode::Hosted,error);
     if(!editor)return {};
     if(!editor->claimHostContent()){error="This editor already has floating host content";return {};}
-    return std::unique_ptr<PluginEditorComponent>(new PluginEditorComponent(std::move(editor)));
+    return std::unique_ptr<PluginEditorComponent>(new PluginEditorComponent(std::move(editor),std::move(awake)));
 }
 } // namespace adi::device

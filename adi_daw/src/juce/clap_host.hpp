@@ -268,6 +268,7 @@ public:
     [[nodiscard]] bool processesDouble() const noexcept override { return double64_; }
     [[nodiscard]] std::int32_t sidechainInputChannels() const noexcept override { return keyChannels_; }
     [[nodiscard]] bool wantsDeviceTransport() const noexcept override { return true; }
+    [[nodiscard]] std::uint64_t processWakeRevision() const noexcept override;
     [[nodiscard]] bool canProcessOnWorker() const noexcept override { return true; }
     void release() override;
     void process(const engine::NodeIo& io) noexcept override;

@@ -607,6 +607,9 @@ public:
                                                 std::optional<std::int64_t> playingSample) const noexcept;
     bool startRecording(const AudioRecordingSpec&,std::string& error);
     [[nodiscard]] AudioInputRecorder& recording() noexcept;
+    // Owner-only track focus. Wake the affected instruments without changing
+    // record arming or publishing a graph.
+    void setSelectedTrack(std::int64_t track) noexcept;
     // Selection arming is a live session choice; manual arms are stored performance state.
     bool setSelectionArmedTrack(std::int64_t track);
     [[nodiscard]] bool recordArmed(const rows::Track& track) const noexcept {
@@ -688,6 +691,7 @@ private:
                     std::unique_ptr<device::DeviceInstance> preloaded = nullptr);
     void retireDepartedRows();
     void syncFlags();
+    void syncInstrumentAwake(std::int64_t track) noexcept;
     void syncRoute(Entry& e, device::DeviceInstance& inst);
     [[nodiscard]] const rows::PluginRef* refFor(const rows::Device& row) const noexcept;
     [[nodiscard]] const rows::DeviceChain* chainOf(std::int64_t chainId) const noexcept;
@@ -920,6 +924,7 @@ private:
     DeviceLoader loader_;
     SourceFn sources_;
     SessionSpec spec_;
+    std::int64_t selectedTrack_ = 0;
     std::int64_t selectionArmedTrack_ = 0;
     ManualTrackArms manualTrackArms_;
     Stats stats_;

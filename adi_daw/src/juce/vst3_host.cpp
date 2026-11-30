@@ -758,6 +758,7 @@ void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
     // and a change of width alone (ADR-0207 d2) would have left it set up at
     // the old sample size. Releasing an instance that is not active does
     // nothing.
+    invalidateMeasuredSilence();
     prepared_=false;
     inst_->releaseResources();
     const auto refuseKey=[&]() {
@@ -851,6 +852,7 @@ bool Vst3Device::pushEvent(const engine::Event& e) noexcept {
 
 void Vst3Device::release() {
     const ReactivationGate::Hold hold(gate_);   // as in `prepare`
+    if (prepared_) invalidateMeasuredSilence();
     prepared_ = false;
     if (inst_ != nullptr) inst_->releaseResources();
 }
@@ -1217,6 +1219,7 @@ bool Vst3Device::loadState(const std::string& role, const std::vector<std::uint8
     HostMutationScope mute(*this);
     if(!mute.admitted)return false;
     inst_->setStateInformation(b.data(), static_cast<int>(b.size()));
+    invalidateMeasuredSilence();
     if (const auto streams = vst3StateStreams(b.data(), b.size()))
         stateStreams_ = *streams;
     return true;
@@ -1247,6 +1250,7 @@ bool Vst3Device::selectProgram(std::int32_t index) {
     std::vector<float> before(handles_.size());
     for (std::size_t i = 0; i < handles_.size(); ++i) before[i] = handles_[i] != nullptr ? handles_[i]->getValue() : 0.0f;
     inst_->setCurrentProgram(index);
+    invalidateMeasuredSilence();
     for (std::size_t i = 0; i < handles_.size(); ++i)
         if (handles_[i] != nullptr && handles_[i]->getValue() != before[i])
             postToProcessor(i, static_cast<double>(handles_[i]->getValue()));
@@ -1271,6 +1275,7 @@ bool Vst3Device::loadPresetFile(const std::string& path, std::string& error) {
         return false;
     }
     // The state went to the component and the controller directly; the processor is the component.
+    invalidateMeasuredSilence();
     auto signal = beginStateSignal();
     stateEpoch_.fetch_add(1, std::memory_order_release);
     return true;

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -657,6 +658,270 @@ Event heldNote(EventType type, std::uint64_t id, std::uint16_t key) {
     e.dim = key;
     e.value = 0.8;
     return e;
+}
+
+enum class ReleaseKind { zeroTailEffect, shortTailEffect, instrument };
+constexpr int releaseRate = 48000, releaseBlock = 4093, releaseChannels = 3;
+constexpr int echoFrames = 31, instrumentRelease = 3 * releaseRate + 13;
+constexpr int echoGap = 2394 * releaseRate / 100; // maximum dotted Echo gap at 20 BPM and +33% offset
+constexpr int quietHold = 30 * releaseRate, quietBound = 34 * releaseRate;
+constexpr double releaseLevel = 0.125, idleResidual = 0.000000125;
+
+bool releaseIsAudible(ReleaseKind kind, int frame) {
+    if (kind == ReleaseKind::instrument)
+        return frame < instrumentRelease;
+    return frame < echoFrames || (frame >= echoFrames + echoGap && frame < 2 * echoFrames + echoGap);
+}
+
+class StopSignal final : public Node {
+public:
+    void process(const NodeIo& io) noexcept override {
+        for (int c = 0; c < io.channels; ++c) {
+            const bool signal = c == io.channels - 1 && io.transport && io.transport->playing;
+            if (io.wide()) std::fill_n(io.out64[c] + io.blockOffset, io.frames, signal ? 1.0 : 0.0);
+            else std::fill_n(io.out[c] + io.blockOffset, io.frames, signal ? 1.0f : 0.0f);
+        }
+    }
+    [[nodiscard]] bool processesDouble() const noexcept override { return true; }
+};
+
+// A hosted-device stand-in which keeps producing after its declared tail.
+// Its last channel never becomes an exact zero, even after the release ends.
+class MeasuredRelease final : public Node {
+public:
+    explicit MeasuredRelease(ReleaseKind kind) : kind_(kind) {}
+
+    void process(const NodeIo& io) noexcept override {
+        ++calls;
+        if (std::this_thread::get_id() != caller_) ++workerCalls;
+        if (io.wide()) write(io, io.in64, io.out64);
+        else write(io, io.in, io.out);
+    }
+    [[nodiscard]] bool processesDouble() const noexcept override { return true; }
+    [[nodiscard]] bool canProcessOnWorker() const noexcept override { return true; }
+    [[nodiscard]] bool needsMeasuredTail() const noexcept override { return true; }
+    [[nodiscard]] std::uint64_t processWakeRevision() const noexcept override { return wakeRevision; }
+    [[nodiscard]] EventFlow eventFlow() const noexcept override {
+        return kind_ == ReleaseKind::instrument ? EventFlow::Consume : EventFlow::Through;
+    }
+    [[nodiscard]] std::int64_t tailSamples() const noexcept override {
+        return kind_ == ReleaseKind::shortTailEffect ? 512 : 0;
+    }
+    void didSuspend() noexcept override { ++sleeps; }
+
+    int calls = 0, workerCalls = 0, sleeps = 0;
+    std::uint64_t wakeRevision = 0;
+
+private:
+    template <typename Sample>
+    void write(const NodeIo& io, const Sample* const* in, Sample* const* out) noexcept {
+        const auto lastChannel = io.channels - 1;
+        const bool instrument = kind_ == ReleaseKind::instrument;
+        const auto events = instrument ? io.events : EventSpan{};
+        int nextEvent = 0;
+        for (int i = 0; i < io.frames; ++i) {
+            const auto index = io.blockOffset + i;
+            // The graph coalesces nearby splits but keeps each event's original frame.
+            while (nextEvent < events.count && events.first[nextEvent].frame <= index) {
+                const auto type = events.first[nextEvent++].type;
+                if (type == EventType::NoteOn) held_ = true;
+                if (type == EventType::NoteOff) held_ = false;
+            }
+            const bool driven = instrument ? held_ : in && in[lastChannel][index] != 0;
+            double value = idleResidual;
+            if (driven) {
+                next_ = 0;
+                armed_ = true;
+                value = releaseLevel;
+            } else if (armed_) {
+                if (releaseIsAudible(kind_, next_++)) value = releaseLevel;
+                if (next_ >= (instrument ? instrumentRelease : echoGap + 2 * echoFrames))
+                    armed_ = false;
+            }
+            for (int c = 0; c < io.channels; ++c)
+                out[c][index] = c == lastChannel ? static_cast<Sample>(value) : Sample{};
+        }
+    }
+
+    ReleaseKind kind_;
+    std::thread::id caller_ = std::this_thread::get_id();
+    int next_ = 0;
+    bool held_ = false, armed_ = false;
+};
+
+void testMeasuredTailAfterStop() {
+    section("ADR-0043 -- observed tails survive Stop and wake on the first block");
+    for (const auto kind : {ReleaseKind::zeroTailEffect, ReleaseKind::shortTailEffect, ReleaseKind::instrument})
+        for (const auto precision : {Precision::Float32, Precision::Float64})
+            for (const bool parallel : {false, true}) {
+                const bool instrument = kind == ReleaseKind::instrument;
+                const auto name = std::string(instrument ? "instrument release" :
+                    kind == ReleaseKind::zeroTailEffect ? "zero-tail echo" : "short-tail echo") +
+                    (precision == Precision::Float32 ? " float" : " double") + (parallel ? " workers" : " serial");
+                StopSignal source;
+                MeasuredRelease first(kind), second(kind);
+                SumNode sum;
+                Graph graph;
+                graph.setChannels(releaseChannels);
+                graph.setPrecision(precision);
+                check(graph.setParallelRendering(parallel ? 1U : 0U, 1, 2), name + " configures the traversal");
+                const auto a = graph.addNode(first), b = graph.addNode(second), out = graph.addNode(sum);
+                graph.connect(a, out);
+                graph.connect(b, out);
+                if (!instrument) {
+                    const auto src = graph.addNode(source);
+                    graph.connect(src, a);
+                    graph.connect(src, b);
+                }
+                graph.setOutput(out);
+                graph.prepare(releaseRate, releaseBlock);
+                if (!graph.ok()) {
+                    check(false, graph.error());
+                    continue;
+                }
+
+                std::array<std::array<float, releaseBlock>, releaseChannels> narrow{};
+                std::array<std::array<double, releaseBlock>, releaseChannels> wide{};
+                std::array<float*, releaseChannels> f{narrow[0].data(), narrow[1].data(), narrow[2].data()};
+                std::array<double*, releaseChannels> d{wide[0].data(), wide[1].data(), wide[2].data()};
+                TransportInfo transport;
+                AudioIo io;
+                io.numOut = releaseChannels;
+                io.out = f.data();
+                io.out64 = d.data();
+                io.transport = &transport;
+                const auto process = [&](int frames) {
+                    io.frames = frames;
+                    graph.process(io);
+                    io.streamTimeSamples += frames;
+                    if (transport.playing) transport.timelineSample += frames;
+                };
+                const auto push = [&](EventType type, std::uint64_t id, int frame = 0) {
+                    auto note = heldNote(type, id, 60);
+                    note.frame = frame;
+                    graph.pushInputEvent(a, note);
+                    graph.pushInputEvent(b, note);
+                };
+                const auto samples = [&](int frames, const auto& audible) {
+                    for (int c = 0; c < releaseChannels; ++c)
+                        for (int i = 0; i < frames; ++i) {
+                            const auto expected = c == releaseChannels - 1 && audible(i) ? 2 * releaseLevel : 0.0;
+                            const auto index = static_cast<std::size_t>(i), channel = static_cast<std::size_t>(c);
+                            if (std::abs(wide[channel][index] - expected) >= 1e-6 ||
+                                std::abs(narrow[channel][index] - expected) >= 1e-6)
+                                return false;
+                        }
+                    return true;
+                };
+
+                transport.playing = true;
+                if (instrument) push(EventType::NoteOn, 1);
+                process(releaseBlock);
+                check(samples(releaseBlock, [](int) { return true; }), name + " starts with audible last-channel PCM");
+                if (parallel)
+                    check(first.workerCalls + second.workerCalls > 0 && graph.stats().workerNodeBlocks > 0,
+                          name + " really processes a test device on a worker");
+
+                transport.playing = false;
+                ++transport.transportRevision;
+                if (instrument) push(EventType::NoteOff, 1);
+                const int release = instrument ? instrumentRelease : echoGap + 2 * echoFrames;
+                bool preserved = true;
+                for (int start = 0; start < release; start += releaseBlock) {
+                    const int frames = (std::min)(release - start, releaseBlock);
+                    process(frames);
+                    preserved = samples(frames, [&](int i) { return releaseIsAudible(kind, start + i); }) && preserved;
+                }
+                check(preserved, name + " keeps every expected release sample after Stop");
+
+                const auto waitForSleep = [&](int firstBefore, int secondBefore) {
+                    int waited = 0;
+                    while (waited < quietBound && (first.sleeps == firstBefore || second.sleeps == secondBefore)) {
+                        const int frames = (std::min)(quietBound - waited, releaseBlock);
+                        process(frames);
+                        waited += frames;
+                    }
+                    return waited;
+                };
+                const int waited = waitForSleep(0, 0);
+                const bool suspended = first.sleeps && second.sleeps;
+                const auto calls = first.calls + second.calls;
+                process(releaseBlock);
+                check(suspended && waited >= quietHold - releaseBlock && first.calls + second.calls == calls &&
+                      wide.back().back() == 0.0 && narrow.back().back() == 0.0f,
+                      name + " suspends after the quiet hold despite residual output (" + std::to_string(waited) + " frames)");
+
+                if (kind == ReleaseKind::zeroTailEffect && precision == Precision::Float64 && parallel) {
+                    const int firstCalls = first.calls, secondCalls = second.calls;
+                    ++first.wakeRevision;
+                    process(releaseBlock);
+                    check(first.calls == firstCalls + 1 && second.calls == secondCalls,
+                          "request_process wakes only the requested device on the first silent block");
+                    process(releaseBlock);
+                    check(first.calls == firstCalls + 2 && second.calls == secondCalls,
+                          "request_process rearms the quiet hold without new input or MIDI");
+
+                    const int firstSleeps = first.sleeps, secondSleeps = second.sleeps;
+                    ++transport.transportRevision; // seek/discontinuity at the same stopped position
+                    process(releaseBlock);
+                    check(first.calls == firstCalls + 3 && second.calls == secondCalls + 1,
+                          "a transport revision wakes a sleeping measured device without audio or MIDI");
+                    const int waitedAgain = waitForSleep(firstSleeps, secondSleeps);
+                    check(first.sleeps > firstSleeps && second.sleeps > secondSleeps &&
+                          waitedAgain >= quietHold - 2 * releaseBlock,
+                          "the transport revision rearms the hold once and both devices sleep again");
+                }
+
+                if (instrument) push(EventType::NoteOn, 2, 17);
+                else transport.playing = true;
+                process(releaseBlock);
+                check(samples(releaseBlock, [instrument](int i) { return !instrument || i >= 17; }),
+                      name + " wakes immediately on the first input or note-on block");
+            }
+}
+
+void testMeasuredSleepAcrossRebuild() {
+    section("ADR-0043 -- a compatible graph keeps a measured device asleep");
+    class QuietHostedDevice final : public Node {
+    public:
+        void process(const NodeIo& io) noexcept override {
+            ++calls;
+            std::fill_n(io.out[0] + io.blockOffset, io.frames, 0.0f);
+        }
+        bool needsMeasuredTail() const noexcept override { return true; }
+        std::int64_t tailSamples() const noexcept override { return 0; }
+        std::uint64_t processingRevision() const noexcept override { return revision; }
+        std::uint64_t revision = 1;
+        int calls = 0;
+    } node;
+    constexpr int frames = 1024;
+    std::array<float, frames> output{};
+    float* planes[]{output.data()};
+    AudioIo io;
+    io.frames = frames;
+    io.out = planes;
+    io.numOut = 1;
+    const auto prepare = [&](Graph& graph) {
+        graph.setChannels(1);
+        graph.setOutput(graph.addNode(node));
+        graph.prepare(releaseRate, frames);
+    };
+    Graph before, compatible, reactivated;
+    prepare(before);
+    for (int rendered = 0; rendered < quietHold + 2 * frames; rendered += frames) before.process(io);
+    const int asleep = node.calls;
+    before.process(io);
+    check(asleep > 0 && node.calls == asleep, "the first graph measured this device asleep");
+    prepare(compatible);
+    (void)compatible.adoptNodeHistory(before);
+    compatible.process(io);
+    check(node.calls == asleep, "a compatible graph publication leaves the unchanged processor asleep");
+    const auto beforeActivation = node.calls;
+    ++node.revision;
+    prepare(reactivated);
+    (void)reactivated.adoptNodeHistory(compatible);
+    reactivated.process(io);
+    check(node.calls == beforeActivation + 1, "a fresh SDK activation measures silence again");
 }
 
 void testAHeldNoteIsNotSilence() {
@@ -2490,11 +2755,17 @@ void testATailIsAskedOnceABlock() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     // Unbuffered: a crash must not take its own diagnosis with it.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_graph_tests -- the audio graph\n\n");
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--measured-tail-only") {
+            testMeasuredTailAfterStop();
+            testMeasuredSleepAcrossRebuild();
+            std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
+            return g_failures != 0;
+        }
         testTopologicalOrder();
         testSinkNodeRunsWithoutFeedingTheOutput();
         testCycleIsRefused();
@@ -2509,6 +2780,8 @@ int main() {
         testATailIsAskedOnceABlock();
         testEventsAreNotSilence();
         testAHeldNoteIsNotSilence();
+        testMeasuredTailAfterStop();
+        testMeasuredSleepAcrossRebuild();
         testAStopNodePassesNoNote();
         testHeldNotesTable();
         testTailKeepsRunning();

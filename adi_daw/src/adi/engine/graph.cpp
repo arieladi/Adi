@@ -16,6 +16,13 @@
 
 namespace adi::engine {
 
+namespace {
+// The longest measured gap before a loud repeat was 23.94 seconds at the
+// slow dotted Echo setting. Thirty seconds gives that gap room to complete.
+constexpr double kHostedQuietHoldSeconds = 30.0;
+constexpr double kHostedQuietLevel = 1e-6; // -120 dBFS peak amplitude
+}
+
 Graph::Graph() = default;
 Graph::~Graph() {workers_.reset();}
 bool Graph::setParallelRendering(std::uint32_t count,std::int32_t minimumFrames,std::uint32_t minimumNodes,RenderWorkers::Initializer initialize,void* context) noexcept {
@@ -1026,6 +1033,7 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
     }
 
     sampleRate_ = sampleRate;
+    hostedQuietHoldFrames_ = std::ceil(sampleRate * kHostedQuietHoldSeconds);
     maxFrames_ = maxFrames;
     controllerSources_.clear();
     controllerSources_.reserve(slots_.size());
@@ -1128,6 +1136,11 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
         // ran and four tests that looked like fixture errors.
         const std::int64_t t = s.node != nullptr ? s.node->tailSamples() : 0;
         s.tailRemaining = (t == kInfiniteTail) ? 0 : t;
+        s.measuredTail = s.node != nullptr && s.node->needsMeasuredTail();
+        s.quietOutputFrames = 0;
+        s.processWakeRevision = 0;
+        s.transportWakeRevision = 0;
+        s.transportPlaying = false;
         s.silent = true;
         s.zeroed = true;                 // `assign` above filled it with zeros
         s.dozeGlides = kLinesUnchecked;
@@ -1150,8 +1163,11 @@ void Graph::prepare(double sampleRate, std::int32_t maxFrames) {
             }
         }
     }
-    for (auto& slot : slots_)
-        if (slot.node != nullptr) slot.preparationRevision = slot.node->preparation_.revision;
+    for (auto& slot : slots_) {
+        if (slot.node == nullptr) continue;
+        slot.preparationRevision = slot.node->preparation_.revision;
+        if (slot.measuredTail) slot.processingRevision = slot.node->processingRevision();
+    }
 
     std::sort(bypassNodes_.begin(), bypassNodes_.end(), [](const auto& a, const auto& b) {
         return std::less<Node*>{}(a.first, b.first);
@@ -1264,8 +1280,9 @@ std::int32_t Graph::adoptBypassHistory(const Graph& old) noexcept {
     return carried;
 }
 
-std::int32_t Graph::adoptEventHistory(const Graph& old) noexcept {
+std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
     if(sampleRate_!=old.sampleRate_)return 0;
+    const bool sameFormat = precision_ == old.precision_ && channels_ == old.channels_ && maxFrames_ == old.maxFrames_;
     std::size_t i=0,j=0;
     std::int32_t carried=0;
     while(i<eventNodes_.size() && j<old.eventNodes_.size()) {
@@ -1278,6 +1295,18 @@ std::int32_t Graph::adoptEventHistory(const Graph& old) noexcept {
         if(nextI==i+1 && nextJ==j+1) {
             auto& dst=slots_[static_cast<std::size_t>(a.second)];
             const auto& src=old.slots_[static_cast<std::size_t>(b.second)];
+            const bool sameProcessor = dst.processingRevision != 0
+                ? dst.processingRevision == src.processingRevision
+                : dst.preparationRevision == src.preparationRevision;
+            if (sameFormat && sameProcessor && dst.measuredTail && src.measuredTail && src.zeroed &&
+                static_cast<double>(src.quietOutputFrames) >= hostedQuietHoldFrames_) {
+                // New inputs, events or a later wake revision still run the
+                // first block. Only an already sleeping processor carries over.
+                dst.quietOutputFrames = src.quietOutputFrames;
+                dst.processWakeRevision = src.processWakeRevision;
+                dst.transportWakeRevision = src.transportWakeRevision;
+                dst.transportPlaying = src.transportPlaying;
+            }
             const auto arrival=pdcActiveArrival_[static_cast<std::size_t>(a.second)];
             const auto oldArrival=old.pdcActiveArrival_[static_cast<std::size_t>(b.second)];
             if(arrival==oldArrival)for(std::int32_t n=0;n<src.pendingCount;++n) {
@@ -1713,6 +1742,30 @@ void Graph::narrow(const std::vector<double*>& from, std::vector<float*>& to,
     }
 }
 
+namespace {
+struct OutputSilence {
+    bool zero;
+    bool quiet;
+};
+
+template<class Sample>
+OutputSilence measureOutputSilence(const std::vector<Sample*>& planes, std::int32_t frames,
+                                   bool checkQuiet) noexcept {
+    bool zero = true;
+    for (const Sample* samples : planes) {
+        for (std::int32_t i = 0; i < frames; ++i) {
+            const auto sample = samples[i];
+            if (sample == Sample{0}) continue;
+            // This comparison also keeps a node producing nonfinite samples awake.
+            if (!checkQuiet || !(std::abs(sample) < static_cast<Sample>(kHostedQuietLevel)))
+                return {false, false};
+            zero = false;
+        }
+    }
+    return {zero, true};
+}
+}
+
 void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t nsplit,
                     const TransportInfo* transport) noexcept {
     const auto ch = static_cast<std::size_t>(channels_);
@@ -1764,6 +1817,22 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     if (hasEvents) s.node->heldNotes().take(s.events, s.eventFlowForBlock == EventFlow::Consume);
     const bool holding = s.node->heldNotes().any();
 
+    const bool measuredTail = s.measuredTail && !bypass;
+    const bool inhibited = !bypass && s.node->suspensionInhibited();
+    bool wakeRequested = false;
+    if (measuredTail) {
+        const auto request = s.node->processWakeRevision();
+        wakeRequested = request != s.processWakeRevision ||
+            (transport && (advancing != s.transportPlaying || transportRevision != s.transportWakeRevision));
+        s.processWakeRevision = request;
+        s.transportWakeRevision = transportRevision;
+        s.transportPlaying = advancing;
+    } else if (s.measuredTail) {
+        // Re-enabling the plug-in starts a new measured hold.
+        s.quietOutputFrames = 0;
+    }
+    const bool active = !inputSilent || hasEvents || holding || inhibited || wakeRequested;
+
     // An infinite tail is a SEPARATE FLAG, not a sentinel in the counter.
     // Storing kInfiniteTail and decrementing it works -- INT64_MAX takes some
     // quadrillions of blocks to reach zero -- but it makes the never-suspend
@@ -1782,7 +1851,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         : declaredTail;
     const bool infinite = tail == kInfiniteTail;
 
-    if (!inputSilent || hasEvents || holding) {
+    if (active) {
         // RE-ARMED WITH WHAT IS STILL IN FLIGHT, not only the node's own tail.
         //
         // A compensated input delays its audio on the way in (ADR-0058). When
@@ -1807,9 +1876,9 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // less was never heard at all, and every longer one lost its final partial
     // block -- up to 85 ms at the 4096-frame blocks this engine is built for.
     // The old test accepted "3 to 6 blocks" for a tail that is exactly 4.
-    bool suspend = !infinite && !s.node->alwaysProcess() && !serviceBypass &&
-                   inputSilent && !hasEvents && !holding && s.tailRemaining == 0;
-    if (suspend && s.hasBypass && s.dryDelay.due()) suspend = false;
+    bool canSuspend = !infinite && !s.node->alwaysProcess() && !serviceBypass && !active &&
+        s.tailRemaining == 0 && !(measuredTail && exporting_);
+    if (canSuspend && s.hasBypass && s.dryDelay.due()) canSuspend = false;
     // AND NOTHING IS STILL DUE ON AN INPUT LINE (`DelayLine::due`). The tail
     // above is armed on the last loud block, with the reach of that moment.
     // A glide that reaches further, asked for during the drain, or a
@@ -1822,17 +1891,17 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // since it last did: they cannot come due otherwise (`Slot::dozeGlides`),
     // and reading every sleeping node's lines every block was what a silent
     // project paid for this check.
-    if (suspend) {
+    if (canSuspend) {
         const std::uint64_t glides = glides_.load(std::memory_order_acquire);
         if (s.dozeGlides != glides) {
             for (const DelayLine& d : s.inDelays)
-                if (d.due()) suspend = false;
+                if (d.due()) canSuspend = false;
             for (const DelayLine& d : s.sideDelays)
-                if (d.due()) suspend = false;
-            if (suspend) s.dozeGlides = glides;
+                if (d.due()) canSuspend = false;
+            if (canSuspend) s.dozeGlides = glides;
         }
     }
-    if (suspend) {
+    if (canSuspend && (!measuredTail || static_cast<double>(s.quietOutputFrames) >= hostedQuietHoldFrames_)) {
         if (inputTap)
             inputTap->write(static_cast<const float*>(nullptr), nullptr, frames, firstSample - arrival, advancing, transportRevision);
         if (outputTap)
@@ -1883,7 +1952,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     s.dozeGlides = kLinesUnchecked;
 
     // Only a block that actually runs on silence spends tail.
-    if (inputSilent && !hasEvents && !holding && !infinite) {
+    if (!active && !infinite) {
         s.tailRemaining -= frames;
         if (s.tailRemaining < 0) s.tailRemaining = 0;
     }
@@ -2043,17 +2112,14 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // Is this node's output silent? Measured rather than declared: a node that
     // claims silence and writes samples is a bug the next node inherits, and
     // the check is one pass over a buffer just written and therefore in cache.
-    bool allZero = true;
-    for (std::size_t c = 0; c < ch && allZero; ++c) {
-        if (wide) {
-            for (std::int32_t i = 0; i < frames; ++i)
-                if (s.widePtrs[c][i] != 0.0) { allZero = false; break; }
-        } else {
-            for (std::int32_t i = 0; i < frames; ++i)
-                if (s.chanPtrs[c][i] != 0.0f) { allZero = false; break; }
-        }
-    }
-    s.silent = allZero;
+    // Spend the hold on measured quiet only after activity, the declared
+    // tail and compensated input have drained. Routing still uses exact zero.
+    const bool countQuiet = measuredTail && canSuspend;
+    const auto silence = wide ? measureOutputSilence(s.widePtrs, frames, countQuiet)
+                              : measureOutputSilence(s.chanPtrs, frames, countQuiet);
+    s.silent = silence.zero;
+    if (measuredTail)
+        s.quietOutputFrames = countQuiet && silence.quiet ? s.quietOutputFrames + frames : 0;
 }
 
 void Graph::runPartition(const Dispatch& job,std::size_t partition,RenderState& state) noexcept {

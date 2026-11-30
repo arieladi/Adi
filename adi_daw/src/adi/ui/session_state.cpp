@@ -44,11 +44,19 @@ SessionState::SessionState(Store &store) : store_(store) {
         selection_ = {}; // a malformed row is a lost selection, never a failed open
     }
 }
+void SessionState::followSelectedTrack(std::function<void(std::int64_t)> change) {
+    trackChanged_ = std::move(change);
+    if (trackChanged_)
+        trackChanged_(selection_.track);
+}
 bool SessionState::select(const Selection &s, std::string &error) {
     if (s == selection_)
         return true;
+    const bool trackChanged = s.track != selection_.track;
     selection_ = s;
     ++generation_;
+    if (trackChanged && trackChanged_)
+        trackChanged_(selection_.track);
     if (store_.readOnly())
         return true;
     try {
