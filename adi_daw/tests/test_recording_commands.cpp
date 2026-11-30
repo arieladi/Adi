@@ -1388,7 +1388,7 @@ void loopSinglePassBoundaries() {
 }
 void loopEmptyCorrectedTrack() {
     Fixture fixture;
-    auto previous=fixture.capture(false,Precision::Float32,false,128);
+    auto previous=fixture.capture(false,Precision::Float32,false,100);
     const std::array<recording::ClipIds,1> previousIds={{{7,8,"Original"}}};
     auto original=recording::prepareCommit(*fixture.store,previous,previousIds);
     if(!original.ok || !recording::commit(*fixture.store,original).ok)
@@ -1408,7 +1408,8 @@ void loopEmptyCorrectedTrack() {
     if(!prepared.ok)throw std::runtime_error(prepared.error);
     const auto committed=recording::commit(*fixture.store,prepared);
     auto& db=fixture.store->db();
-    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND track_id=21 AND lane_id IS NULL").getInt()==1 &&
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+          "WHERE c.id=7 AND c.track_id=21 AND c.lane_id IS NULL AND a.src_start_frames=0 AND a.src_len_frames=100").getInt()==1 &&
           db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id IS NOT NULL").getInt()==1,
           "F3: the track with an audible pass lands while the empty track keeps its existing comp");
     check(committed.ok && db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 &&
