@@ -842,6 +842,34 @@ void arrangementRulerNavigation(AppCommands &commands, const std::filesystem::pa
     ruler.mouseDrag(dragAt(ruler, at, at, primary));
     check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.x(anchor) - at.x) < 1e-6,
           "dragging back up zooms out around the same point");
+
+    auto &canvas = arrangement.canvas;
+    const juce::Point<float> lane{192.f, 25.f};
+#if JUCE_MAC
+    constexpr auto handModifier = juce::ModifierKeys::commandModifier;
+#else
+    constexpr auto handModifier = juce::ModifierKeys::ctrlModifier;
+#endif
+    constexpr auto hand = primary | handModifier | juce::ModifierKeys::altModifier;
+    geometry.left = 4.;
+    arrangement.followPaused = true;
+    canvas.mouseDown(pressAt(canvas, lane, hand));
+    canvas.mouseUp(pressAt(canvas, lane));
+    check(arrangement.followPaused, "pressing the hand tool keeps Follow paused");
+
+    arrangement.followPaused = false;
+    canvas.mouseDown(pressAt(canvas, lane, hand));
+    const auto vertical = lane.translated(0.f, -8.f);
+    canvas.mouseDrag(dragAt(canvas, lane, vertical, hand));
+    check(!arrangement.followPaused && geometry.left == 4., "vertical hand panning leaves Follow on");
+    const auto sideways = vertical.translated(-64.f, 0.f);
+    canvas.mouseDrag(dragAt(canvas, lane, sideways, hand));
+    canvas.mouseUp(pressAt(canvas, sideways));
+    check(arrangement.followPaused && std::abs(geometry.left - 5.) < 1e-6,
+          "sideways hand panning scrolls the timeline and pauses Follow");
+    canvas.mouseDown(pressAt(canvas, lane, primary));
+    canvas.mouseUp(pressAt(canvas, lane));
+    check(!arrangement.followPaused, "a normal lane click resumes Follow");
 }
 void selectedTrackScrollsIntoView(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};

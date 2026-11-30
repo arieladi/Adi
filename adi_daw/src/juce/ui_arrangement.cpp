@@ -6410,7 +6410,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     keyboardAutomationFocus_.reset();
     keyboardAutomationDraft_.reset();
     contextMenuPress_ = e.mods.isPopupMenu();
-    if (!contextMenuPress_)
+    if (!contextMenuPress_ && !panning)
         view.followPaused = false; // a primary press in the Arrangement starts Follow again (§6.2)
     if (const auto take = view.geometry.takeLaneAt(view.reader(), e.y); take && !panning) {
         clearAutomationSelection();
@@ -6930,7 +6930,10 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (panning) {
-        view.geometry.pan(last.x - e.position.x);
+        if (const auto sideways = last.x - e.position.x; sideways != 0.f) {
+            view.geometry.pan(sideways);
+            view.followPaused = true;
+        }
         view.geometry.scrollY = std::clamp(view.geometry.scrollY + static_cast<int>(last.y - e.position.y), 0,
                                            view.geometry.maxScroll(view.reader()));
         last = e.position;
