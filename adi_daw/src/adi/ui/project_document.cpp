@@ -1537,7 +1537,10 @@ bool ProjectDocument::beginExport() {
         error_ = "Wait for the project save or backup before exporting.";
         return false;
     }
-    if (mailbox_.desiredPlaying() && !mailbox_.post(TransportMailbox::Command::Stop)) {
+    // A native Play may already own the driver even if its mailbox state
+    // has not reached the owner yet.
+    if ((playbackActivity_.active() || mailbox_.desiredPlaying()) &&
+        !mailbox_.post(TransportMailbox::Command::Stop)) {
         store_->endFileExport();
         error_ = "The transport command queue is full. Try exporting again.";
         return false;

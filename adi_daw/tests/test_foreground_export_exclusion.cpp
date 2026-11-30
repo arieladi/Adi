@@ -191,14 +191,49 @@ void checkCompetingRenders(ui::ProjectDocument &document, const fs::path &otherP
           "the real export worker can carry its own lease through Queue into the renderer");
 }
 
-void run(const fs::path &folder) {
+fs::path writeFixtureAudio(const fs::path &folder) {
     const auto wav = folder / "source.wav";
-    {
-        audio::WavWriter writer(wav, rate, 1, audio::WavFormat::Float32);
-        std::array<float, 3200> source{};
-        source.fill(.25f);
-        writer.write(source.data(), static_cast<std::uint32_t>(source.size()));
+    audio::WavWriter writer(wav, rate, 1, audio::WavFormat::Float32);
+    std::array<float, 3200> source{};
+    source.fill(.25f);
+    writer.write(source.data(), static_cast<std::uint32_t>(source.size()));
+    writer.close();
+    return wav;
+}
+
+void nativePlayMailboxLag(const fs::path &folder) {
+    auto document = makeDocument(folder / "native-play.adi", writeFixtureAudio(folder));
+    if (!document->session().clips()->prime()) throw std::runtime_error("prime the native Play fixture");
+    auto &transport = document->session().transport();
+    transport.play();
+    Driver driver;
+    bool audible = false;
+    for (int i = 0; i < 100 && !audible; ++i) {
+        driver.block(*document);
+        audible = std::ranges::any_of(driver.left, [](float sample) { return sample > .01f; });
+        if (!audible) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    const bool reserved = !render::tryStartHeavyJob("Playback reservation probe", render::HeavyJobPlayback::stoppedOnly);
+    check(transport.playing() && document->mailbox().playing() && audible && reserved,
+          "real native Play sounds and owns the callback reservation before Export");
+
+    // Represent the driver's reservation becoming visible before its Play
+    // publication. The native transport and real reservation stay rolling.
+    engine::Transport previousClock;
+    document->mailbox().publish(previousClock);
+    check(transport.playing() && document->mailbox().settled() && !document->mailbox().desiredPlaying(),
+          "the previous mailbox publication says stopped while native Play is rolling");
+    if (!document->beginExport()) throw std::runtime_error(document->error());
+    check(!document->exportReady(), "native Play still holds Export before the stopping callback");
+    driver.block(*document);
+    check(!transport.playing() && document->mailbox().settled() && document->exportReady(),
+          "the next real callback stops native Play and releases Export despite the lagging mailbox");
+    document->endExport();
+    document->release();
+}
+
+void run(const fs::path &folder) {
+    const auto wav = writeFixtureAudio(folder);
     const auto out = folder / "output";
     fs::create_directory(out);
     auto document = makeDocument(folder / "exporting.adi", wav);
@@ -287,10 +322,15 @@ void run(const fs::path &folder) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
-        test::TempDirectory temporary("foreground_export_exclusion", "projects");
-        run(temporary.path());
+        const bool onlyLag = argc == 2 && std::string_view(argv[1]) == "--native-play-mailbox-lag-only";
+        if (!onlyLag) {
+            test::TempDirectory temporary("foreground_export_exclusion", "projects");
+            run(temporary.path());
+        }
+        test::TempDirectory lag("foreground_export_exclusion", "native-play-mailbox-lag");
+        nativePlayMailboxLag(lag.path());
     } catch (const std::exception &error) {
         check(false, error.what());
     }
