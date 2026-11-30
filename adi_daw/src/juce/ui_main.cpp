@@ -1140,7 +1140,7 @@ class AdiApplication final : public juce::JUCEApplication,
                               (render::JobId id, double current) mutable {
             const double fraction = (static_cast<double>(id - 1) + current) / static_cast<double>(count);
             const auto percent = static_cast<int>(fraction * 100);
-            if (percent == lastPercent)
+            if (percent <= lastPercent)
                 return;
             lastPercent = percent;
             juce::MessageManager::callAsync([this, alive, active, fraction] {
