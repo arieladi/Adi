@@ -1258,6 +1258,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         clip_edit::CopyIds allocated(store.db());
         std::set<std::int64_t> lanes,clips,tracks;
         std::vector<ClipIds> sources;std::vector<std::int64_t> trackIds;
+        std::vector<std::size_t> sourceIndices;
         std::vector<std::vector<std::int64_t>> laneOrders(ids.size());
         std::vector<std::vector<ReusableLane>> reusable(ids.size());
         std::vector<std::size_t> newLaneCounts(ids.size());
@@ -1271,7 +1272,13 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     throw std::runtime_error("loop materialization needs unoccupied distinct positive lane and clip ids");
                 allocated.reserve("clips",pass.clip);
             }
-            sources.push_back({wanted.passes.front().clip,wanted.media,{},wanted.trackName});trackIds.push_back(trackId);
+            sources.push_back({wanted.passes.front().clip,wanted.media,{},wanted.trackName});
+            const auto offset=recorded.tracks[track].placementOffsetSamples.value_or(recorded.placementOffsetSamples);
+            if(std::none_of(passes.begin(),passes.end(),[&](const auto& pass) {
+                return engine::loopPassPlacement(pass,recorded.frames,offset).has_value();
+            }))continue;
+            sourceIndices.push_back(track);
+            trackIds.push_back(trackId);
             SQLite::Statement existing(store.db(),"SELECT id FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
             existing.bind(1,trackId);
             while(existing.executeStep()) {
@@ -1290,9 +1297,15 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             (void)tickAt(tempo,pass.timelineStartSample,recorded.sampleRate);
             (void)tickAt(tempo,pass.timelineEndSample,recorded.sampleRate);
         }
-        auto sourceEdits=RecordingEdit::prepareSources(store,recorded,sources,result);
-        for(auto& source:sourceEdits)
+        if(sourceIndices.empty())throw std::runtime_error("the take ended before its latency-corrected start");
+        result.audioOutsidePunch=sourceIndices.size()!=ids.size();
+        auto sourceEdits=RecordingEdit::prepareSources(store,recorded,sources,result,sourceIndices);
+        std::vector<std::int64_t> mediaByTrack(ids.size());
+        for(std::size_t ordinal=0;ordinal<sourceEdits.size();++ordinal) {
+            auto& source=sourceEdits[ordinal];
+            mediaByTrack[sourceIndices[ordinal]]=source.mediaId;
             if(source.mediaEdit)result.requests.push_back(std::move(*source.mediaEdit));
+        }
         std::vector<std::vector<RecordedPiece>> main(ids.size());Payload previous=Payload::array();
         // Plain values, not optionals: GCC's -Wmaybe-uninitialized misreads a dereferenced
         // optional filled in a loop, and the CI legs build with warnings as errors.
@@ -1304,7 +1317,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         for(std::size_t pass=0;pass<passes.size();++pass) {
             // Each track's pass as it was heard: the round-trip correction reads the file later.
             std::vector<std::optional<engine::RecordedPass>> heard(ids.size());
-            for(std::size_t track=0;track<ids.size();++track) {
+            for(const auto track:sourceIndices) {
                 const auto offset=recorded.tracks[track].placementOffsetSamples.value_or(recorded.placementOffsetSamples);
                 heard[track]=engine::loopPassPlacement(passes[pass],recorded.frames,offset);
                 if(!heard[track])continue;
@@ -1320,7 +1333,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             const auto first=tickAt(tempo,earliest,recorded.sampleRate),last=tickAt(tempo,latest,recorded.sampleRate);
             auto scope=edit_plan::materialScope(trackIds,edit_plan::PlacementClock::Ticks,{first,last});
             scope.domains=edit_plan::Domains::Clips;
-            for(std::size_t track=0;track<ids.size();++track) {
+            for(const auto track:sourceIndices) {
                 const auto trackId=recorded.tracks[track].trackId;
                 if(const auto& captured=heard[track]) {
                     const auto& wanted=ids[track].passes[pass];
@@ -1342,14 +1355,15 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     }
                     RecordedPiece take{wanted.clip,captured->timelineStartSample,captured->timelineEndSample,captured->sourceStartFrame,name};
                     edit::RowEdits takeRows(store.db());
-                    clip_edit::createImage(takeRows,recordedImage(store,tempo,take,trackId,sourceEdits[track].mediaId,recorded.sampleRate,laneId));
+                    clip_edit::createImage(takeRows,recordedImage(store,tempo,take,trackId,mediaByTrack[track],recorded.sampleRate,laneId));
                     OpRequest clip;clip.opType="clip.duplicate";clip.payload={{"id",wanted.clip},{"changes",takeRows.changes()}};
                     clip.targetKind="clip";clip.targetId=wanted.clip;result.requests.push_back(std::move(clip));
                     take.id=allocated.next("clips");replaceRecordedSpan(main[track],std::move(take),allocated);
                 }
-                // A track with nothing heard in this pass keeps its main-lane image in the batch.
-                for(const auto& piece:main[track])batch.incoming.push_back(recordedImage(store,tempo,piece,trackId,sourceEdits[track].mediaId,recorded.sampleRate));
-                batch.clear.push_back({{trackId,std::nullopt},{first,last}});
+                // The incoming pieces clear only the corrected ranges of this
+                // track. A missing pass must not erase previously placed or
+                // pre-existing audio on either side of those ranges.
+                for(const auto& piece:main[track])batch.incoming.push_back(recordedImage(store,tempo,piece,trackId,mediaByTrack[track],recorded.sampleRate));
             }
             auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record");
             if(!prepared.ok)throw std::runtime_error(prepared.error);
