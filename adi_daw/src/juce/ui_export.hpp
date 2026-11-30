@@ -9,8 +9,8 @@
 //   - Running: the page dimmed under the file's name, a bar, the bar of the song being rendered, the percent
 //     and the time left, and Cancel. Playback is stopped and the song cannot be edited (ADR-0270 d1).
 //   - Done: the file is written, its length, rate, depth and size, its level where it was measured, and Close.
-//     The one "Show in folder" is the Status Bar's, on the line that stays after the page closes (SC-470;
-//     the director's word, 29 November).
+//     The one button after an export is the Status Bar's "Show in Browser", on the line that stays after the
+//     page closes (SC-470; ADR-0275 d3).
 // What the renderer cannot do yet stays on the page and says why under "Before it starts"; Export is offered
 // once nothing stands in the way.
 #pragma once

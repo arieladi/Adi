@@ -440,10 +440,12 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     void setExportProgress(std::optional<int> percent);
     const juce::String &exportProgressText() const noexcept { return exportProgressText_; }
     void finishExport(std::string message, std::filesystem::path output = {});
-    // SC-470: the one "Show in folder" (the Export sheet's, export-1; the director's word, 29 November), on
-    // the line that names the exported file; 98 points wide, as the sheet draws it.
-    juce::TextButton showExportedFile{"Show in folder"};
-    static constexpr int kShowInFolderWidth = 98;
+    // SC-470: the one button after an export, on the line that names the file: it shows the file in ADI's own
+    // Browser (ADR-0275 d3; the director: "if there is shown in browser ... no need twice the same"). The
+    // computer's folder is the Browser row's own right-click. As wide as its words need, as the sheet's
+    // button was (98 for "Show in folder").
+    juce::TextButton showExportedFile{"Show in Browser"};
+    static constexpr int kShowInBrowserWidth = 104;
     std::function<void(const std::filesystem::path &)> revealExportedFile;
     void setTrackRenderProgress(juce::String text, bool canCancel);
     juce::TextButton cancelTrackRender{"Cancel"};
@@ -645,6 +647,8 @@ class AdiRootComponent final : public juce::Component,
     ExportChoices exportDefaults() const;
     // The Export page's Range: the loop's brace and the time selection where they are set, and the song.
     ExportRanges exportRanges() const;
+    // SC-470 (ADR-0275 d3): an exported file in ADI's own Browser, the Browser shown if it is hidden.
+    void showInBrowser(const std::filesystem::path &);
     // A mixer drag heard while it moves (MX-23, SRF-02): the document's live gesture. The strip begins it
     // on the control's drag start with its kind and its track or send, and the selected tracks go with
     // it when the dragged one is among them; each value goes to `mixerDrag`; the release commits one undo

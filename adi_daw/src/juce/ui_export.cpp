@@ -1127,7 +1127,7 @@ void ExportPage::paintVeil(juce::Graphics &g) {
         if (measure_.isNotEmpty())
             centred(measure_, cy + 56, look::fontBody, look::textDim);
         if (written_)
-            centred("The Status Bar keeps this line, with Show in folder.", cy + 140, look::fontCaption, look::textFaint);
+            centred("The Status Bar keeps this line, with Show in Browser.", cy + 140, look::fontCaption, look::textFaint);
         warningsAt = cy + 164;
     }
     for (std::size_t i = 0; i < warnings_.size() && i < 3; ++i)

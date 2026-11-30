@@ -1437,7 +1437,7 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
             root_.showPlaybackProblems();
     };
     addChildComponent(showExportedFile);
-    showExportedFile.setTitle("Show in folder");
+    showExportedFile.setTitle("Show in Browser");
     showExportedFile.onClick = [this] {
         if (exportedFile_.empty())
             return;
@@ -1449,7 +1449,7 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
         if (revealExportedFile)
             revealExportedFile(exportedFile_);
         else
-            file.revealToUser();
+            root_.showInBrowser(exportedFile_);
     };
     addChildComponent(cancelTrackRender);
     cancelTrackRender.setTitle("Cancel Track Render");
@@ -1512,7 +1512,7 @@ void StatusBar::resized() {
     mixerOptions.setBounds(w - 49, 11, 8, 16);
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
     if (showExportedFile.isVisible()) {
-        showExportedFile.setBounds(actions.removeFromRight(kShowInFolderWidth));
+        showExportedFile.setBounds(actions.removeFromRight(kShowInBrowserWidth));
         actions.removeFromRight(4);
     }
     if (cancelTrackRender.isVisible()) {
@@ -1606,7 +1606,7 @@ void StatusBar::setExportedFile(std::filesystem::path output) {
     showExportedFile.setVisible(!exportedFile_.empty());
     if (showExportedFile.isVisible()) {
         const auto filename = juce::String::fromUTF8(media::pathUtf8(exportedFile_.filename()).c_str());
-        showExportedFile.setTooltip("Show " + filename + " in its folder.");
+        showExportedFile.setTooltip("Show " + filename + " in the Browser.");
     }
     resized();
     repaint();
@@ -5097,6 +5097,11 @@ ExportChoices AdiRootComponent::exportDefaults() const {
     if (current && current->sampleRate > 0)
         c.sampleRate = static_cast<int>(current->sampleRate);
     return c;
+}
+void AdiRootComponent::showInBrowser(const std::filesystem::path &file) {
+    if (state_.panels.find(Panel::Browser)->collapsed && !toggle(Panel::Browser))
+        return;
+    browser.revealExported(file);
 }
 ExportRanges AdiRootComponent::exportRanges() const {
     ExportRanges ranges;

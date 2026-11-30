@@ -479,6 +479,8 @@ void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapsh
         selectRevealedSampleLabel();
     const bool sameLabel = labelKey(selected_) == priorLabel;
     refill(-1, hotSwap_ || sameLabel || revealedSample_.has_value());
+    if (pendingExported_ && !hotSwap_ && selectExported(*pendingExported_))
+        pendingExported_.reset();
     if (!hotSwap_ && !sameLabel && !revealedSample_)
         setPreviewRowShown(false);
     repaint();
@@ -547,6 +549,60 @@ void BrowserPanel::revealSample(std::filesystem::path path) {
     if (found != rows_.end())
         list.selectRow(static_cast<int>(found - rows_.begin()));
     repaint();
+}
+bool BrowserPanel::selectExported(const std::filesystem::path &file) {
+    const auto want = file.lexically_normal();
+    const auto found = std::ranges::find_if(rows_, [&](const Row &row) {
+        return row.file && row.file->path.lexically_normal() == want;
+    });
+    if (found == rows_.end())
+        return false;
+    list.selectRow(static_cast<int>(found - rows_.begin()));
+    list.scrollToEnsureRowIsOnscreen(static_cast<int>(found - rows_.begin()));
+    return true;
+}
+void BrowserPanel::revealExported(std::filesystem::path file) {
+    const SafePointer<BrowserPanel> alive(this);
+    cancelHotSwap();
+    if (!alive || hotSwap_ || file.empty())
+        return;
+    pendingExported_.reset();
+    file = file.lexically_normal();
+    if (library_)
+        for (const auto &place : listing().places) {
+            if (place.starterDrums || place.root.empty())
+                continue;
+            const auto inside = file.lexically_relative(place.root.lexically_normal());
+            if (inside.empty() || inside.is_absolute() || *inside.begin() == "..")
+                continue;
+            int label = -1;
+            for (int i = 0; i < static_cast<int>(sidebar_.size()) && label < 0; ++i)
+                if (!sidebar_[static_cast<std::size_t>(i)].heading && sidebar_[static_cast<std::size_t>(i)].place == place.volumeId)
+                    label = i;
+            if (label < 0)
+                continue;
+            // The folders down to the file, open; then the Place chosen as a click on it chooses it.
+            auto &open = openFolders_[place.volumeId];
+            for (auto folder = inside.parent_path(); !folder.empty(); folder = folder.parent_path())
+                open.insert(folder);
+            search.setText({}, false);
+            syncSearchClearButton();
+            choose(label);
+            refill();
+            if (selectExported(file))
+                return repaint();
+            // Not indexed yet: its folder selected, and the file when the rescan comes in.
+            const auto folder = std::ranges::find_if(rows_, [&](const Row &row) {
+                return row.folder && row.folder->path == inside.parent_path();
+            });
+            if (folder != rows_.end())
+                list.selectRow(static_cast<int>(folder - rows_.begin()));
+            pendingExported_ = file;
+            if (requestLibraryRescan)
+                requestLibraryRescan();
+            return repaint();
+        }
+    revealSample(std::move(file));
 }
 void BrowserPanel::setCurrentProjectSnapshot(std::shared_ptr<const BrowserLibrarySnapshot> library) {
     if (projectLibrary_ == library)

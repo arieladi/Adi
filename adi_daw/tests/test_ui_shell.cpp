@@ -24044,7 +24044,8 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         bool pageShowsFolder = false;
         for (auto *child : sheet.getChildren())
             if (auto *button = dynamic_cast<juce::Button *>(child))
-                pageShowsFolder = pageShowsFolder || button->getButtonText().containsIgnoreCase("folder");
+                pageShowsFolder = pageShowsFolder || button->getButtonText().containsIgnoreCase("folder") ||
+                                  button->getButtonText().containsIgnoreCase("browser");
         const auto dot = juce::String::fromUTF8("  \xc2\xb7  ");
         check(sheet.state() == ExportPage::State::Done && sheet.headlineText() == "Norway.wav is written" &&
                   sheet.detailText() == "0:32" + dot + "48 kHz" + dot + "24 bit" + dot + "9.2 MB" &&
@@ -24052,7 +24053,7 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
                   sheet.closeButton.isVisible() && !sheet.cancelButton.isVisible() && !pageShowsFolder &&
                   index(sheet.closeButton) > index(sheet.veil),
               "SC-470, SC-471: Done names the file, its length, format, size and level, with Close and no second "
-              "Show in folder");
+              "Show in Browser");
         sheet.closeButton.onClick();
         check(cancels == 2, "Close hands the page back to its owner");
         written.files = 3;
@@ -24164,13 +24165,60 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         const auto &showFile = root.status.showExportedFile;
         const auto box = showFile.getBounds();
         check(root.status.messageText() == "Exported Song {mix}.wav." && showFile.isVisible() &&
-                  box.getWidth() == StatusBar::kShowInFolderWidth && box.getHeight() == 16 &&
-                  showFile.getButtonText() == "Show in folder" && root.status.messageField().contains(box) &&
+                  box.getWidth() == StatusBar::kShowInBrowserWidth && box.getHeight() == 16 &&
+                  showFile.getButtonText() == "Show in Browser" && root.status.messageField().contains(box) &&
+                  juce::GlyphArrangement::getStringWidth(
+                      showFile.getLookAndFeel().getTextButtonFont(root.status.showExportedFile, box.getHeight()), "Show in Browser") <=
+                      static_cast<float>(box.getWidth() - 4) &&
                   !box.intersects(root.status.secondField()),
-              "SC-470: the Status Bar names the completed export and places the one Show in folder in the message field");
+              "SC-470: the Status Bar names the completed export and places the one Show in Browser in the message field");
         showFile.onClick();
         check(reveals == 1 && revealed == result.output,
-              "SC-470: Show File hands the exact existing output path to the file-manager action");
+              "SC-470: Show in Browser hands the exact existing output path to its action");
+        {
+            // ADR-0275 d3: Show in Browser opens ADI's Browser at the file's folder, the file selected.
+            const auto lib = dir / "Lib";
+            std::filesystem::create_directories(lib / "Exports");
+            const auto exported = lib / "Exports" / "Norway.wav";
+            const auto later = lib / "Exports" / "Norway 2.wav";
+            const auto elsewhere = dir / "Elsewhere.wav";
+            for (const auto &made : {exported, later, elsewhere})
+                std::ofstream(made, std::ios::binary) << "RIFF";
+            LibraryListing listing;
+            listing.places.push_back({"Lib", lib, "vol-lib", false, {}, {"Exports"}});
+            listing.files.push_back({"Norway.wav", exported, "vol-lib"});
+            root.browser.setLibrarySnapshot(std::make_shared<const BrowserLibrarySnapshot>(listing));
+            const auto hook = std::exchange(root.status.revealExportedFile, nullptr);
+            int rescans = 0;
+            root.browser.requestLibraryRescan = [&] { ++rescans; };
+            const auto selectedFile = [&]() -> std::filesystem::path {
+                const int row = root.browser.list.getSelectedRow();
+                if (row < 0 || row >= static_cast<int>(root.browser.rows().size()))
+                    return {};
+                const auto *file = root.browser.rows()[static_cast<std::size_t>(row)].file;
+                return file ? file->path : std::filesystem::path{};
+            };
+            if (!root.state().panels.find(Panel::Browser)->collapsed)
+                root.command(AppCommands::ToggleBrowser);
+            root.status.finishExport("Exported Norway.wav.", exported);
+            root.status.showExportedFile.onClick();
+            check(!root.state().panels.find(Panel::Browser)->collapsed && selectedFile() == exported &&
+                      root.browser.rows()[static_cast<std::size_t>(root.browser.list.getSelectedRow())].depth == 1 &&
+                      rescans == 0,
+                  "ADR-0275 d3: Show in Browser shows the Browser, at the Place's folder, the file selected");
+            root.status.finishExport("Exported Norway 2.wav.", later);
+            root.status.showExportedFile.onClick();
+            check(rescans == 1 && selectedFile().empty(), "a file the index has not reached yet asks for a rescan");
+            listing.files.push_back({"Norway 2.wav", later, "vol-lib"});
+            root.browser.setLibrarySnapshot(std::make_shared<const BrowserLibrarySnapshot>(listing));
+            check(selectedFile() == later, "and is selected when the rescan comes in");
+            root.status.finishExport("Exported Elsewhere.wav.", elsewhere);
+            root.status.showExportedFile.onClick();
+            check(selectedFile() == elsewhere, "a file outside every Place is shown as an unindexed source is, selected");
+            root.status.revealExportedFile = hook;
+            root.browser.requestLibraryRescan = nullptr;
+            root.status.finishExport(completion.message, completion.output);
+        }
 
         entries.push_back(entries.front());
         entries.back().result.output = dir / "Second stem.wav";
