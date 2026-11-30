@@ -22252,8 +22252,9 @@ of the Grid is built while new features pause (ADR-0278 d14).
    module's help, and probes on cables. Every cable drawn is one step of Undo, and an agent can make the
    same edits through the same operations. Underneath, the window writes the same Pd patch the device
    runs: there is one graph, never a copy beside it. Pd's own editor stays as the expert's back door.
-   This reopens ADR-0215 d1 and ADR-0145 d8 for the Grid only. Every other Pd device keeps Pd's own
-   editor, and plugdata's canvas inside ADI is still not taken.
+   This reopens ADR-0215 d1 and ADR-0145 d8 for the Grid only. Every other Pd device keeps ADR-0215 d1
+   whole: Pd's own editor, and no plugdata canvas inside ADI. What the Grid window is built on is not
+   ruled.
 2. **Thru on every Grid device (his "i want it all in adi").** A switch for each of notes, controller
    messages and audio passes that input on through the device.
 3. **Ready-made connections (his word).** A module has a toggle that joins it to the note's gate, the
@@ -22292,7 +22293,7 @@ of the Grid is built while new features pause (ADR-0278 d14).
 | Entry | What this entry does to it |
 |---|---|
 | ADR-0215 d1 | for the Grid only, ADI's own window edits the patch; Edit in Pd stays beside it (d1) |
-| ADR-0145 d8 | an editor inside ADI again, for the Grid only, drawn by ADI and not on plugdata (d1) |
+| ADR-0145 d8 | an editor inside ADI again, for the Grid only (d1) |
 | ADR-0245 d5 | stands: cables appear only in the Grid, which now has a window of its own (d1) |
 | PLAN DEV-15 | an editor is no longer among what is not taken; the window is DEV-38 (d1) |
 | `collab/README.md` | ADR 0279 used |
