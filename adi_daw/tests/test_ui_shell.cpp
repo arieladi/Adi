@@ -3,6 +3,7 @@
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/device_bridge.hpp"
+#include "../src/juce/ui_backup_trash.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_controls.hpp"
@@ -29137,6 +29138,65 @@ void discardUneditedUntitled(const std::filesystem::path &dir) {
     check(!discardUntouchedProject(snapshotted, *snapshotIdentity) && std::filesystem::exists(snapshotted),
           "an Untitled project with a named snapshot is kept");
 }
+void unicodeProjectRetention(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto projects = dir / fs::path(u8"Projects \u97f3\u697d");
+    const auto privateFolder = projects / "Untitled";
+    fs::create_directories(privateFolder);
+    const auto untitled = privateFolder / "Untitled.adi";
+    StoreError result{};
+    auto edited = Store::createNewProject(untitled, result);
+    std::error_code filesystemError;
+    const auto identity = media::readFileIdentity(untitled, filesystemError);
+    check(edited && identity, "an Untitled project with a Unicode parent opens for editing");
+    if (!edited || !identity)
+        return;
+    OpRequest request;
+    request.opType = "track.rename";
+    request.payload = {{"id", 2}, {"name", "Retained track"}};
+    const bool renamed = OpJournal(*edited).commit(request).ok;
+    check(renamed, "an edit is committed before the Untitled project closes");
+    if (!renamed)
+        return;
+    edited.reset();
+
+    settings::AppSettings settings(appdata::App::Daw, dir / "unicode-recent" / "settings.json");
+    AppCommands commands(settings);
+    finishClosingUntitledProject(untitled, *identity, privateFolder, true, &commands);
+    AppCommands restarted(settings);
+    const auto remembered = restarted.recentProjects().getFile(0);
+    check(restarted.recentProjects().getNumFiles() == 1 && remembered.existsAsFile() &&
+              fs::equivalent(media::pathFromUtf8(remembered.getFullPathName().toStdString()), untitled, filesystemError),
+          "closing a modified Untitled under a Unicode path remembers the existing file across restart");
+
+    const auto song = projects / fs::path(u8"Song \u97f3\u697d.adi");
+    auto source = Store::createNewProject(song, result);
+    check(source != nullptr, "a Unicode-named project opens for backup");
+    if (!source)
+        return;
+    constexpr std::int64_t writtenUtc = 1'700'000'000'000'000;
+    const auto written = Store::writeProjectBackup(song, writtenUtc);
+    const auto list = Store::projectBackups(song);
+    check(written.ok && list.size() == 1, "the backup of the Unicode-named project is listed");
+    if (!written.ok || list.size() != 1)
+        return;
+    const auto &obsolete = list.front();
+    int calls = 0;
+    bool originalPath = false, exclusive = false;
+    const auto recycle = [&](const juce::File &file) {
+        ++calls;
+        originalPath = file.existsAsFile() &&
+            fs::equivalent(media::pathFromUtf8(file.getFullPathName().toStdString()), obsolete.path, filesystemError);
+        StoreError openResult{};
+        exclusive = !Store::open(obsolete.path, openResult, true);
+        return true;
+    };
+    check(backup::trashExpiredBackup(obsolete, recycle) && calls == 1 && originalPath && exclusive,
+          "backup rotation dispatches the actual Unicode path while its exclusive lease blocks an open");
+    auto reader = Store::open(obsolete.path, result, true);
+    check(reader && !backup::trashExpiredBackup(obsolete, recycle) && calls == 1,
+          "the trash dispatch releases its lease on return and refuses to recycle an open backup");
+}
 int main(int argc, char **argv) {
     // WTS-02: suppress Windows dialogs and fail on unexpected logged JUCE assertions.
     adi::uitest::noDialogs();
@@ -33219,6 +33279,7 @@ int main(int argc, char **argv) {
     trace("diagnosticLogFollowsPrivacy", [&] { diagnosticLogFollowsPrivacy(temp.path()); });
     trace("untitledProjects", [&] { untitledProjects(temp.path()); });
     trace("discardUneditedUntitled", [&] { discardUneditedUntitled(temp.path()); });
+    trace("unicodeProjectRetention", [&] { unicodeProjectRetention(temp.path()); });
     trace("windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
     trace("paintHygiene", [&] { paintHygiene(commands, temp.path()); });
 #if JUCE_LOG_ASSERTIONS
