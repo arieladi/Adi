@@ -2217,8 +2217,9 @@ in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`
 independently of those positions and stay outside Undo. The default brace spans
 four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
 accepts a combined change outside Undo. Omitted bounds keep the current brace.
-Time-edit replay keeps a later explicit legacy brace placement even when its bounds
-match the recorded position. Switch-only operations leave placement ownership alone.
+Redo of a time edit keeps a later explicit legacy placement at the pre-edit
+position when the placement sets a bound moved by the time edit. Undo still
+restores the brace after a legacy Loop switch resends the current bounds.
 `transport.setMetronome {on}` also stays outside Undo. A failed batch rolls back
 session metadata along with its ops. The Snapshot impact refreshes ProjectView
 and Session. Session applies loop changes on the driver at the next callback

@@ -330,7 +330,7 @@ bool splitInverse(OpContext& context,const Payload& payload,Payload& inverse,std
     try{validSplit(payload,Joining);return edit::inverseRows(context,payload,inverse,error);}
     catch(const std::exception& exception){error=exception.what();return false;}
 }
-bool laterLoopPlacement(const OpContext &context, const Payload &current) {
+bool laterLoopPlacement(const OpContext &context, const Payload &current, const Payload &forward) {
     if (!context.replay->liveSeq) return false;
     SQLite::Statement rows(context.db, "SELECT payload FROM ops WHERE seq>? AND op_type='transport.setLoop' "
                                        "AND tags='ephemeral' ORDER BY seq DESC");
@@ -341,17 +341,21 @@ bool laterLoopPlacement(const OpContext &context, const Payload &current) {
         const auto *data = static_cast<const std::byte *>(bytes.getBlob());
         std::string error;
         const auto request = decodeFromLog({data, static_cast<std::size_t>(bytes.getBytes())}, error);
-        if (!request || (!request->contains("start") && !request->contains("end"))) continue;
-        // An omitted bound keeps its live value. A switch-only command never
-        // supersedes the last explicit placement.
-        return (!request->contains("start") || request->at("start") == current.at("start")) &&
-               (!request->contains("end") || request->at("end") == current.at("end"));
+        if (!request) continue;
+        const auto start = request->find("start"), end = request->find("end");
+        const bool setsStart = start != request->end(), setsEnd = end != request->end();
+        // An omitted bound keeps its live value. A matching request only
+        // establishes placement when it supplies a bound changed by the splice.
+        if ((setsStart && *start != current.at("start")) || (setsEnd && *end != current.at("end")))
+            return false;
+        if ((setsStart && *start != forward.at("start")) || (setsEnd && *end != forward.at("end")))
+            return true;
     }
     return false;
 }
 
-// Matching coordinates are insufficient when the user placed the same brace
-// after this edit. Preserve that placement and always keep the live switch.
+// On Redo, pre-edit coordinates can be a later placement instead of the
+// result of an Undo. Keep that placement and preserve the live switch.
 std::optional<Payload> replayedLoop(const OpContext &context, const Payload& stored,const Payload& expected,
                                    const Payload& after,const Payload& region) {
     if (stored.is_null() && expected.is_null()) return after;
@@ -363,7 +367,10 @@ std::optional<Payload> replayedLoop(const OpContext &context, const Payload& sto
            detail::signedInteger(now.at("start"))!=detail::signedInteger(left.at("start")) ||
            detail::signedInteger(now.at("end"))!=detail::signedInteger(left.at("end")))
             return std::nullopt;
-        if (laterLoopPlacement(context, now)) return std::nullopt;
+        if (!context.replay->asInverse &&
+            (now.at("start") != region.at("start") || now.at("end") != region.at("end")) &&
+            laterLoopPlacement(context, now, region))
+            return std::nullopt;
         if (after.is_null() || region.at("on") == now.at("on")) return after;
         auto value=region;value["on"]=now.at("on");
         return Payload(value.dump());
