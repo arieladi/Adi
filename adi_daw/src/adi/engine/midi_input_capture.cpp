@@ -187,17 +187,20 @@ bool MidiInputCapture::nextSpan() noexcept {
 void MidiInputCapture::record(std::int64_t scheduledSample, std::int64_t inputSample, const Event& event,
                               std::uint64_t port) noexcept {
     if (!transport_ || scheduledSample < epochStart_) return;
-    if (event.frame < lastEventFrame_ || event.frame >= sliceFrames_) {
+    if (event.frame < 0 || event.frame < lastEventFrame_ || event.frame >= sliceFrames_) {
         finish(MidiCaptureState::Discontinuity);
         return;
     }
     lastEventFrame_ = event.frame;
     while (event.frame >= spanEnd_)
         if (!nextSpan()) return;
+    const auto streamSample = sliceStream_ + event.frame;
+    // The preceding packet can span several slices while the owner is stalled.
+    const auto& span = ring_[lastSpan_ % capacity];
     auto captured = event;
-    captured.frame -= spanBegin_;
-    (void)append({MidiCapturePacket::Kind::Event, driverEpoch_, pass_, sliceStream_ + event.frame,
-                  spanTimeline_ + captured.frame, inputSample, 0, captured, port});
+    captured.frame = static_cast<std::int32_t>(streamSample - span.streamSample);
+    (void)append({MidiCapturePacket::Kind::Event, driverEpoch_, pass_, streamSample,
+                  span.timelineSample + captured.frame, inputSample, 0, captured, port});
 }
 void MidiInputCapture::endSlice() noexcept {
     if (!transport_) return;
