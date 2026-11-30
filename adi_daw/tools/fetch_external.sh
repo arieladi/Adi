@@ -171,8 +171,76 @@ repo_url() {
     esac
 }
 
+# --- one download: three tries, a time limit, and git's own error ------------
+#
+# A download can fail on a passing network fault, and it can hang. Before
+# 30 November only the fetch by commit was tried again; a failed clone or tag
+# fetch was thrown away ("2>/dev/null || true") and showed up later as "not at
+# its pinned commit", with no word about why. And no download had a time limit:
+# a stalled one held its runner until the job's own limit, six hours on a job
+# that had none.
+#
+# ADI_FETCH_TIME_LIMIT is the limit for ONE try, in seconds. Ten minutes: on a
+# runner the whole --with-juce fetch, every row of it, takes under one.
+FETCH_TIME_LIMIT="${ADI_FETCH_TIME_LIMIT:-600}"
+
+# run_limited <seconds> <command...>: the command's own exit code, or 124 when
+# it was still running at the limit and was stopped. Written out here because
+# macOS has no `timeout` program.
+run_limited() {
+    local limit=$1 pid ticks=0
+    shift
+    "$@" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$ticks" -ge $((limit * 5)) ]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.2
+        ticks=$((ticks + 1))
+    done
+    wait "$pid"
+}
+
+# net_git <what it is, for the message> <git arguments...>
+# Runs git up to three times, five seconds apart, each try under the time
+# limit. Returns 0 as soon as a try passes. When all three fail it prints
+# git's error from the last try to stderr and returns 1; the caller decides
+# whether that stops the script. A caller that clones sets net_clean to the
+# folder a failed try leaves behind, so the next try starts clean.
+net_git() {
+    local what=$1 try rc log
+    shift
+    log="$(mktemp)"
+    for try in 1 2 3; do
+        rc=0
+        run_limited "$FETCH_TIME_LIMIT" git "$@" >"$log" 2>&1 || rc=$?
+        if [ "$rc" = 0 ]; then
+            rm -f "$log"
+            return 0
+        fi
+        if [ "$try" != 3 ]; then
+            if [ -n "${net_clean:-}" ]; then rm -rf "$net_clean" 2>/dev/null || true; fi
+            sleep 5
+        fi
+    done
+    {
+        if [ "$rc" = 124 ]; then
+            printf '\n  %s failed three times; the last try passed its time limit of %s seconds:\n' "$what" "$FETCH_TIME_LIMIT"
+        else
+            printf '\n  %s failed three times (git exit %s):\n' "$what" "$rc"
+        fi
+        cat "$log"
+        echo
+    } >&2
+    rm -f "$log"
+    return 1
+}
+
 fetch_pinned() {
-    local repo dir lic tag want role sub path
+    local repo dir lic tag want role sub path net_clean=""
     read -r repo dir lic tag want role sub <<<"$1"
     path="third_party/$dir"
 
@@ -200,53 +268,52 @@ fetch_pinned() {
         printf '  %-18s by commit...  ' "$dir"
         if [ "$(git -C "$path" rev-parse HEAD 2>/dev/null || echo none)" != "$want" ]; then
             [ -d "$path/.git" ] || { git init -q "$path" && git -C "$path" remote add origin "$(repo_url "$repo")"; }
-            # A fetch by commit can fail on a passing network fault; try it
-            # three times, and say why when all three fail, so the mismatch
-            # reported below is not the only trace of a failed download.
-            fetched=0
-            for attempt in 1 2 3; do
-                if fetch_error=$(git -C "$path" fetch --depth 1 -q origin "$want" 2>&1); then
-                    fetched=1
-                    break
-                fi
-                [ "$attempt" = 3 ] || sleep 5
-            done
-            if [ "$fetched" = 1 ]; then
+            # A failed download is not fatal here: net_git has printed why, and
+            # the mismatch check below then stops the script, so its message
+            # is not the only trace of a failed download.
+            if net_git "fetch of $repo at $want" -C "$path" fetch --depth 1 -q origin "$want"; then
                 git -C "$path" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD 2>/dev/null || true
-            else
-                printf '\n  fetch of %s at %s failed three times:\n%s\n' "$repo" "$want" "$fetch_error" >&2
             fi
         fi
     elif [ -d "$path/.git" ]; then
         printf '  %-18s checking...   ' "$dir"
         if [ "$(git -C "$path" rev-parse HEAD 2>/dev/null || echo none)" != "$want" ]; then
-            git -C "$path" fetch --depth 1 -q --force origin \
-                "refs/tags/$tag:refs/tags/$tag" 2>/dev/null || true
-            git -C "$path" -c advice.detachedHead=false \
-                checkout -q --detach "refs/tags/$tag" 2>/dev/null || true
+            if net_git "fetch of $repo at tag $tag" -C "$path" fetch --depth 1 -q --force origin \
+                    "refs/tags/$tag:refs/tags/$tag"; then
+                git -C "$path" -c advice.detachedHead=false \
+                    checkout -q --detach "refs/tags/$tag" 2>/dev/null || true
+            fi
         fi
     else
         printf '  %-18s cloning...    ' "$dir"
+        # Only a folder this clone made is removed between tries: one that was
+        # here before, with no .git in it, is somebody's and stays.
+        [ -e "$path" ] || net_clean="$path"
         if [ "$sub" = headers ]; then
-            git clone --filter=blob:none --sparse --depth 1 --branch "$tag" \
-                -c advice.detachedHead=false -q "$(repo_url "$repo")" "$path" 2>/dev/null || true
+            net_git "clone of $repo at tag $tag" clone --filter=blob:none --sparse --depth 1 --branch "$tag" \
+                -c advice.detachedHead=false -q "$(repo_url "$repo")" "$path" || true
         else
-            git clone --depth 1 --branch "$tag" -c advice.detachedHead=false -q \
-                "$(repo_url "$repo")" "$path" 2>/dev/null || true
+            net_git "clone of $repo at tag $tag" clone --depth 1 --branch "$tag" -c advice.detachedHead=false -q \
+                "$(repo_url "$repo")" "$path" || true
         fi
+        net_clean=""
     fi
 
+    # Choosing the header folders downloads their files, so it is a download
+    # like the others. A failure here stops the script: the pin line below
+    # would otherwise read OK over folders that are not there.
     if [ "$sub" = headers ] && [ -d "$path/.git" ]; then
-        git -C "$path" sparse-checkout set --no-cone '/libavcodec/*.h' '/libavutil/*.h' /COPYING.LGPLv2.1 /LICENSE.md
+        net_git "header download of $repo" -C "$path" sparse-checkout set --no-cone \
+            '/libavcodec/*.h' '/libavutil/*.h' /COPYING.LGPLv2.1 /LICENSE.md || exit 1
     fi
 
     # A submodule is fetched only where the table asks. Shallow, like the parent:
     # the gitlink in the parent's tree names the exact commit, so depth 1 still
     # lands on it.
-    # A failed update must stop the script (set -e), not leave a stale or
-    # missing submodule behind a pin line that reads OK.
+    # A failed update must stop the script, not leave a stale or missing
+    # submodule behind a pin line that reads OK.
     if [ "$sub" = submodules ] && [ -d "$path/.git" ]; then
-        git -C "$path" submodule update --init --depth 1 --recursive -q
+        net_git "submodule download of $repo" -C "$path" submodule update --init --depth 1 --recursive -q || exit 1
     fi
 
     # A tag is a mutable ref. Matching the tag name proves nothing about the
