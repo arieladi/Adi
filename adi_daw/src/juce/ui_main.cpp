@@ -2017,6 +2017,8 @@ class AdiApplication final : public juce::JUCEApplication,
         live_.reset();
     }
     void auditionSample(std::filesystem::path path, double fraction) {
+        if (audioExport_)
+            return;
         if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
         previewError_.clear();
@@ -3960,9 +3962,23 @@ class AdiApplication final : public juce::JUCEApplication,
                 pollProjectBackups();
             }
 
+            const auto sample = exportDoorsProbe_.getSiblingFile("Audition.wav");
+            const auto samplePath = pathFromUtf8(sample.getFullPathName().toStdString());
+            {
+                std::vector<float> samples(4800, .2f);
+                audio::WavWriter wave(samplePath, 48000, 1, audio::WavFormat::Pcm16);
+                wave.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            }
+            auditionSample(samplePath, 0.);
+            const bool auditionRequested = samplePreview_.active();
             accept();
             check(audioExport_ && document_->exporting(), "Audio Export is admitted when the file jobs finish");
             if (audioExport_) {
+                check(auditionRequested && !samplePreview_.active(), "Audio Export stops the Browser audition");
+                samplePreview_.stop();
+                auditionSample(samplePath, 0.);
+                check(!samplePreview_.active(), "an audition cannot start during Audio Export");
+                samplePreview_.stop();
                 const auto newFolder = exportDoorsProbe_.getSiblingFile("Refused Song");
                 const auto newSong = newFolder.getChildFile("Refused Song.adi");
                 int folderAttempts = 0;
