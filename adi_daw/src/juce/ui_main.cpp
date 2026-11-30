@@ -3336,7 +3336,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return true;
         }
         const bool firstSave = root_ && root_->needsFirstSave;
-        if (id == AppCommands::TakeSnapshot && !firstSave) {
+        if (id == AppCommands::TakeSnapshot && !firstSave && document_ && !document_->store().readOnly()) {
             promptSnapshot();
             return true;
         }
