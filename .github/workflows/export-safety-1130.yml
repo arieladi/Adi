@@ -17,7 +17,7 @@ jobs:
       run:
         shell: bash
     env:
-      ADI_SUBJECT: cd27b97ede2f71faeb2b8d8bec56c429fc196c29
+      ADI_SUBJECT: cab5e7d5f8a3c1b8b8b89df46d712884f1aa8b12
       ADI_BUILD: C:/b/adi-export-safety
     steps:
       - uses: actions/checkout@v4
