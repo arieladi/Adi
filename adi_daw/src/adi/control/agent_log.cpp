@@ -11,10 +11,21 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <span>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#endif
 
 namespace adi::control {
 namespace {
@@ -64,17 +75,61 @@ bool valid(const AgentLogEvent& event) {
            event.actor.size() <= kMaxFieldBytes && event.source.size() <= kMaxFieldBytes;
 }
 
-std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& file, bool create) {
+// The system's last error, as text for a diagnostic reason. A step can fail on
+// a check of its own after calls that succeeded (a folder another writer made
+// first leaves "file exists"), so the code may be left over; the text says so.
+std::string systemError() {
+#if defined(_WIN32)
+    const auto code = static_cast<int>(GetLastError());
+    const auto message = std::system_category().message(code);
+#else
+    const int code = errno;
+    const auto message = std::generic_category().message(code);
+#endif
+    return "last system error " + std::to_string(code) + " (" + message +
+           "), possibly left by an earlier step that succeeded";
+}
+
+// A reason is built only when the caller asked for one. A refusal on the audio
+// thread must not allocate, and append must not throw.
+void explain(std::string* why, const char* reason) noexcept {
+    if (!why) return;
+    try {
+        *why = reason;
+    } catch (...) {
+    }
+}
+
+void explainWithError(std::string* why, const char* step) noexcept {
+    if (!why) return;
+    try {
+        const auto error = systemError();
+        *why = std::string(step) + ": " + error;
+    } catch (...) {
+    }
+}
+
+std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& file, bool create,
+                                                  std::string* why = nullptr) {
     constexpr auto timeout = 10s;
 #if defined(_WIN32)
-    return detail::waitForPrivateFileLock(file, create, timeout);
+    auto lock = detail::waitForPrivateFileLock(file, create, timeout);
+    if (!lock) explainWithError(why, "the lock was not taken within 10 s or could not be opened");
+    return lock;
 #else
     // Retry only a known busy native lock while another process may be writing.
     const auto until = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         auto tried = detail::lockPrivateFile(file, create);
-        if (tried.lock || !tried.busy) return std::move(tried.lock);
-        if (std::chrono::steady_clock::now() >= until) return {};
+        if (tried.lock) return std::move(tried.lock);
+        if (!tried.busy) {
+            explainWithError(why, "the lock could not be opened or taken");
+            return {};
+        }
+        if (std::chrono::steady_clock::now() >= until) {
+            explain(why, "the lock stayed busy for 10 s");
+            return {};
+        }
         std::this_thread::sleep_for(5ms);
     }
 #endif
@@ -114,21 +169,40 @@ std::filesystem::path AgentLog::fileFor(std::string_view projectUuid) const {
     return hash ? directory_ / (hash.hex + ".sqlite") : std::filesystem::path{};
 }
 
-bool AgentLog::append(std::string_view projectUuid, const AgentLogEvent& event) const {
-    if (audio::onAudioThread || !valid(event)) return false;
+bool AgentLog::append(std::string_view projectUuid, const AgentLogEvent& event, std::string* why) const {
+    if (audio::onAudioThread) {
+        explain(why, "refused on the audio thread");
+        return false;
+    }
+    if (!valid(event)) {
+        explain(why, "refused: the event is too large or of an unknown kind");
+        return false;
+    }
     try {
         const auto file = fileFor(projectUuid);
-        if (file.empty()) return false;
-        const auto locked = lockFile(file, true);
+        if (file.empty()) {
+            explain(why, "refused: no log file for this project identity");
+            return false;
+        }
+        const auto locked = lockFile(file, true, why);
         if (!locked) return false;
         const auto status = detail::privateFileStatus(file);
-        if (status == PrivateFileStatus::Unavailable) return false;
-        if (status == PrivateFileStatus::Missing && !detail::writeConsentFile(file, {})) return false;
+        if (status == PrivateFileStatus::Unavailable) {
+            explainWithError(why, "the log file or its folder could not be checked or is not owner-only");
+            return false;
+        }
+        if (status == PrivateFileStatus::Missing && !detail::writeConsentFile(file, {})) {
+            explainWithError(why, "the empty log file could not be created");
+            return false;
+        }
 
         SQLite::Database db(pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_NOFOLLOW);
         db.exec("PRAGMA synchronous=FULL");
         SQLite::Transaction transaction(db);
-        if (!prepare(db)) return false;
+        if (!prepare(db)) {
+            explain(why, "the log file holds data of another format");
+            return false;
+        }
         SQLite::Statement insert(db, "INSERT INTO events(at_utc,kind,id,text,state,actor,source) VALUES(?,?,?,?,?,?,?)");
         insert.bind(1, utcMicros());
         insert.bind(2, static_cast<int>(event.kind));
@@ -140,7 +214,22 @@ bool AgentLog::append(std::string_view projectUuid, const AgentLogEvent& event) 
         insert.exec();
         transaction.commit();
         return true;
+    } catch (const SQLite::Exception& error) {
+        try {
+            if (why)
+                *why = "SQLite error " + std::to_string(error.getErrorCode()) + "/" +
+                       std::to_string(error.getExtendedErrorCode()) + ": " + error.what();
+        } catch (...) {
+        }
+        return false;
+    } catch (const std::exception& error) {
+        try {
+            if (why) *why = std::string("exception: ") + error.what();
+        } catch (...) {
+        }
+        return false;
     } catch (...) {
+        explain(why, "unknown exception");
         return false;
     }
 }
