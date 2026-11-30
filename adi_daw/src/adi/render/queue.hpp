@@ -273,6 +273,8 @@ Result renderWavPrepared(Job, engine::DeviceLoader, Control, JobId, std::uint64_
                         const std::function<void(const Result&)>&);
 void discardStage(std::filesystem::path&&, std::optional<StageCleanupFailure>&) noexcept;
 void retainIntermediateMedia(Result& delivery, Result& intermediate);
+void publishVerifiedOutput(const std::filesystem::path& stage, Result&, const Control&,
+                           const char* collisionMessage, JobId = 0);
 void deliverStagedOutput(const std::filesystem::path& source, std::filesystem::path& stage,
                          Result&, const Control&, const char* collisionMessage, JobId, bool wav = false);
 // Select once before rendering/encoding the final delivery. Increment inserts

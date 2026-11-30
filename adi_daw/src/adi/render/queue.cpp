@@ -731,9 +731,8 @@ void detail::retainIntermediateMedia(Result& delivery, Result& intermediate) {
         throw std::runtime_error("NI Stems input media changed between renders");
 }
 
-namespace {
-void publishVerifiedOutput(const fs::path& stage, Result& result, const Control& control,
-                           const char* collisionMessage, JobId id) {
+void detail::publishVerifiedOutput(const fs::path& stage, Result& result, const Control& control,
+                                   const char* collisionMessage, JobId id) {
     cancellation(control);
     if (!result.mediaVerification || !result.mediaVerification->startComplete)
         throw std::runtime_error("export has no complete input media capture");
@@ -753,6 +752,7 @@ void publishVerifiedOutput(const fs::path& stage, Result& result, const Control&
     detail::publishOutput(stage, result, std::move(hooks), collisionMessage, checkRevision);
 }
 
+namespace {
 void reportPublishedWav(const Control& control, JobId id) noexcept {
     if (control.wavProgress) {
         // A display update cannot change the state of the published file.
@@ -1642,7 +1642,7 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
             if (committing)
                 active.stop = {};
             withMemberStop(active, delivery.memberStop, [&] {
-                publishVerifiedOutput(delivery.source, result, active, delivery.collisionMessage, id);
+                detail::publishVerifiedOutput(delivery.source, result, active, delivery.collisionMessage, id);
             });
             // A late run stop cannot turn an irreversible delivery into a
             // cancelled batch. Member-specific tokens remain effective.
