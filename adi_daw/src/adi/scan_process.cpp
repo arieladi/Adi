@@ -302,8 +302,10 @@ ProcessResult launch(const std::filesystem::path& executable,
             // is inside fork() or posix_spawn() when the group is signalled
             // still finishes that call, and the process it makes joins the
             // group unsignalled: macOS does not show a process to kill() until
-            // it is fully made (seen on macOS CI as "timeout terminates child
-            // descendants", where an 80 ms deadline met the child's fork).
+            // it is fully made. That is read from the kernel's source and fits
+            // the macOS CI failures of "timeout terminates child descendants",
+            // whose 80 ms deadline lands near the child's fork; it was not
+            // reproduced on a Mac.
             // Linux needs none of this: there a fatal signal that is pending
             // makes fork() fail, and both sides hold one lock.
             //
