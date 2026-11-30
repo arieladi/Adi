@@ -107,6 +107,7 @@ void validateNiStems(const Job &job) {
 Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobId id, std::uint64_t counter) {
     Result result;
     try {
+        detail::admitHeavyRender(control, "NI Stems render");
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         BackgroundBudget budget;
         const auto service = [&] {

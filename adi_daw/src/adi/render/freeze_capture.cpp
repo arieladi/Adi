@@ -229,6 +229,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
     try {
         if (audio::onAudioThread)
             throw std::runtime_error("freeze capture requires the document worker");
+        detail::admitHeavyRender(control, "Freeze Track");
         cancellation(control);
         const auto rate = spec.session.sampleRate;
         if (spec.tracks.empty() || spec.tracks.size() > 128 || spec.endSample <= 0 ||

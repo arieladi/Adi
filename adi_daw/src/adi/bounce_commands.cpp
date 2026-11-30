@@ -92,6 +92,7 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                                     engine::DeviceLoader loader, render::Control control) {
     TrackBounce result;
     try {
+        render::detail::admitHeavyRender(control, "Bounce to New Track");
         if (options.sourceTrack <= 0 || options.newTrack <= 0 || options.clipId <= 0 ||
             options.mediaId <= 0 || options.sourceTrack == options.newTrack)
             throw std::invalid_argument(
@@ -241,6 +242,7 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                                  engine::DeviceLoader loader, render::Control control) {
     TrackBounce result;
     try {
+        render::detail::admitHeavyRender(control, "Bounce Track in Place");
         const auto rate = options.job.session.sampleRate;
         if (options.sourceTrack <= 0 || options.clipId <= 0 || options.mediaId <= 0 ||
             options.job.beginSample != 0 || options.job.endSample <= 0 ||

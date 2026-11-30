@@ -256,6 +256,9 @@ struct Control {
 void validateNiStems(const Job&);
 namespace detail {
 struct Cancelled {};
+// Acquire a single managed render, or continue an already admitted job.
+// Call before opening source/destination files or handing work to the host.
+void admitHeavyRender(Control&, const char* label);
 // Offline cleanup runs on the owner even after cancellation.
 void destroyOfflineSession(engine::Session*, const Control&);
 // The caller pins the read-only store through every owner turn. The model

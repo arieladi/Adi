@@ -776,6 +776,23 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publica
         result.publication->warning.clear();
 }
 
+void detail::admitHeavyRender(Control& control, const char* label) {
+    if (control.heavyJob) {
+        if (control.heavyJob != currentHeavyJobLease().lock())
+            throw std::runtime_error("The render's job admission has ended.");
+    } else {
+        const auto playback = control.offlineAdmission == OfflineAdmission::Background
+            ? HeavyJobPlayback::stoppedOnly : HeavyJobPlayback::unrestricted;
+        control.heavyJob = tryStartHeavyJob(label, playback);
+        if (!control.heavyJob) {
+            if (const auto running = currentHeavyJob())
+                throw std::runtime_error("Wait for " + running->label + " before starting another render.");
+            throw std::runtime_error("Stop playback and recording before rendering.");
+        }
+    }
+    if (!control.stop.stop_possible()) control.stop = control.heavyJob->stopToken();
+}
+
 void detail::destroyOfflineSession(engine::Session* session, const Control& control) {
     if (!control.onHost) {
         delete session;
@@ -834,6 +851,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                        JobId id, std::uint64_t counter,const std::function<void(const Result&)>& prepared) {
     Result result;
     try {
+        admitHeavyRender(control, "Audio render");
         cancellation(control);
         validate(job);
         if (job.niStems) throw std::invalid_argument("renderWav requires a WAV job; use renderNiStems for NI Stems");
@@ -1368,6 +1386,7 @@ std::string serializeRunManifest(const RunReport& run) {
 
 void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserver& observer) {
     if (running_) throw std::logic_error("export queue is already running");
+    detail::admitHeavyRender(control, "Export queue");
     running_ = true;
     struct Reset { bool& value; ~Reset() {value=false;} } reset{running_};
     // Freeze the run's membership/order. Reentrant callbacks may add jobs for

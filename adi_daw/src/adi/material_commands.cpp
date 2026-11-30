@@ -459,6 +459,7 @@ media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const 
 MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::DeviceLoader loader,render::Control control) {
     MaterialEdit result;
     try {
+        render::detail::admitHeavyRender(control, "Bounce");
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
         auto job=options.job;
