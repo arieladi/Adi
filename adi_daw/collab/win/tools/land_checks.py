@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""What land_top.sh does next with a pull request, read from its checks.
+"""What land_top.sh does next with a pull request, read from its checks; and
+the other judgements the landing makes, kept here because they can be tested
+without GitHub: whether main's own run is green, which paths start a run,
+and which tests a failed job's log names.
 
-    { gh pr view N --repo arieladi/Adi --json statusCheckRollup,baseRefName,headRefOid
+    { gh pr view N --repo arieladi/Adi \\
+          --json statusCheckRollup,baseRefName,headRefOid,files,changedFiles
       gh run view ID --repo arieladi/Adi --json databaseId,headSha,status,conclusion,url,jobs
     } | python -I land_checks.py
 
@@ -11,34 +15,49 @@ land_top.sh looks up with `gh run list --workflow ui.yml --event
 workflow_dispatch --commit <head>` (see "A STACK TOP" below). A bare rollup
 list, or an object without baseRefName, is read as a pull request into main.
 
-Prints one tab-separated line, the verdict first:
+Prints one tab-separated line, the verdict first, and after it one line for
+each check that counted, so land_top.sh can name a leg and not only its URL:
 
     VERDICT  pending  bad-urls  cancelled-urls  legacy-ok  gate  gate-url
+    HEAD     the pull request's head commit, as this same JSON gave it
+    MISSING  a heavy macOS leg the newest adi_daw run does not have (HEAVY)
+    LEG      state  workflow  name  url
 
     WAIT       something still runs, or nothing decisive has arrived yet
     FAILED     a check failed; bad-urls are its job URLs, so land_top.sh can read
-               each log for a runner fault and rerun once
+               each log for the failing tests or a runner fault
     CANCELLED  nothing failed and nothing runs, but a check was cancelled;
                land_top.sh reruns it once
     GATE       adi_daw's "gate" concluded without SUCCESS and no other check
                says why: land_top.sh stops and names it
-    LAND       "gate" is SUCCESS, nothing runs, nothing failed, and Step 7 UI
-               either never ran or shows its whole answer: all three
-               "GUI shell / ..." checks SUCCESS or SKIPPED, or the one skipped
-               placeholder of a Markdown-only change ("ui: which jobs run"
-               SUCCESS beside it)
+    HEAVY      the newest adi_daw run built code without the two heavy macOS
+               legs (HEAVY_LEGS): land_top.sh stops and says what to do
+    LAND       "gate" is SUCCESS, nothing runs, nothing failed, the heavy macOS
+               legs passed (or the run built no code), and Step 7 UI shows its
+               whole answer: all three "GUI shell / ..." checks SUCCESS or
+               SKIPPED, or the one skipped placeholder of a Markdown-only
+               change ("ui: which jobs run" SUCCESS beside it), or it never ran
+               and no changed file is one ui.yml watches
     LEGACY     the newest adi_daw run has no "gate" check (a run from before
                the gate existed): the old rule, nothing runs, nothing failed and
                at least 20 checks passed, and the GUI shell's answer is whole
                by the same rule LAND uses; land_top.sh wants it twice in a row
-    UI         it would be LAND or LEGACY, but the pull request is a stack top
-               (base not main) and its head commit has no Step 7 UI run at
-               all: land_top.sh dispatches ui.yml on the head branch, once per
-               head commit, and waits for that run's whole answer
+    UI         it would be LAND or LEGACY, but the head commit has no Step 7 UI
+               run at all and should have one: the pull request is a stack top
+               (base not main), or a file it changes is in ui.yml's paths, or
+               its file list could not be read whole. land_top.sh dispatches
+               ui.yml on the head branch, once per head commit, and waits for
+               that run's whole answer
+    UNWATCHED  a pull request into main with no adi_daw and no Step 7 UI check,
+               and every file it changes is outside both workflows' paths: no
+               run will come. land_top.sh says so loudly and wants it twice in
+               a row before it lands a change nothing built
 
 Pure stdlib and no network, so test_land_checks.py runs it on sample rollups
 without GitHub. It was a jq expression inside land_top.sh until 19 November;
-it moved here so the decision can be tested.
+it moved here so the decision can be tested. land_read.py beside this file
+makes the reads of GitHub that take more than one call, and brings what it
+read here to be judged.
 
 How the checks are read:
   - ONLY EACH WORKFLOW'S NEWEST RUN COUNTS. A pull request closed and reopened
@@ -67,6 +86,13 @@ How the checks are read:
     placeholder too, but with "ui: which jobs run" SKIPPED, and it is not
     accepted: it says nothing about the ready pull request's run, which may
     simply not have been created yet.
+  - A MISSING STEP 7 UI RUN IS NOT A PASS (30 November). "Step 7 UI never
+    ran" used to land any pull request into main. It is an answer only when
+    the paths filter of ui.yml is the reason: no file the pull request changes
+    is one ui.yml watches (UI_PR_PATHS, which test_land_checks.py holds
+    against ui.yml). When a changed file is watched, or the file list is not whole
+    (gh lists the first 100 files), a missing run is a missing build, and the
+    verdict is UI, as for a stack top.
   - A STACK TOP CAN CARRY GUI CODE NO RUN BUILT. ui.yml's pull_request `paths`
     filter sees only the top's own diff against the pull request below it, so
     a top that changes only what ui.yml does not watch (adi_daw/collab/**, a
@@ -83,6 +109,23 @@ How the checks are read:
     land_top.sh reads that run with `gh run list` and `gh run view` and passes
     it on stdin; its jobs join the rollup as Step 7 UI checks, and its run id,
     newer than any pull_request run before it, makes it the newest.
+  - THE HEAVY macOS LEGS ARE COUNTED TOO (30 November). ci.yml's `plan` runs
+    two heavy macOS legs only on a push to main, on a dispatch, or for a pull
+    request that carries the label full-ci. #856 landed without them and
+    main's own run then failed in both. So a run that built code must have
+    both HEAVY_LEGS, SUCCESS. "Built code" is the workflow's own answer: a
+    Markdown-only run leaves its build and strict matrices unexpanded, one
+    skipped check named "matrix.name", and only that excuses the heavy legs.
+    The verdict HEAVY comes as soon as a light leg of the same matrices
+    (LIGHT_LEGS) is there and a heavy one is not, because the matrix expands
+    once: a leg absent then never arrives in that run.
+
+How main is read (main_run_state): a leg is green when it concluded
+success, or when it was skipped and the run's own gate succeeded (in ci.yml
+every skip is a decision of `plan`, and the gate is what says so). A failed,
+cancelled, timed out or never started leg is not green, and neither is a run
+that ended with no gate, without a heavy macOS leg, or without the GUI
+shell's whole answer.
 """
 
 from __future__ import annotations
@@ -104,10 +147,123 @@ FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR", "ACTION_REQUIRED"}
 PASSED = {"SUCCESS", "SKIPPED"}
 RUN_ID = re.compile(r"/runs/(\d+)")
 
+# The legs ci.yml's `plan` job writes into its build and strict matrices: the
+# heavy ones, which a pull request gets only with the label full-ci, and the
+# others. test_land_checks.py reads the plan job and fails if either list and
+# the workflow disagree, so a renamed or added leg cannot pass unseen.
+HEAVY_LEGS = (
+    "macos arm64+x86_64 · apple clang · libc++",
+    "zero warnings + hardened libc++ (apple clang)",
+)
+LIGHT_LEGS = (
+    "ubuntu x86_64 · gcc · libstdc++",
+    "ubuntu x86_64 · clang · libstdc++",
+    "ubuntu arm64 · gcc · libstdc++",
+    "windows x86_64 · msvc · ms stl",
+    "zero warnings + hardened libstdc++ (gcc)",
+    "zero warnings + hardened libstdc++ (clang)",
+)
+# What a skipped, unexpanded build or strict matrix is called in the rollup.
+MATRIX_PLACEHOLDER = "matrix.name"
+
+# Each workflow's `paths` filter, the same list for pull_request and for push.
+# test_land_checks.py reads both events of both files and fails on a difference.
+CI_PATHS = (
+    "adi_daw/**",
+    "!adi_daw/collab/**",
+    "adi_daw/collab/README.md",
+    ".github/workflows/ci.yml",
+    ".github/scripts/check_spec_layout.py",
+    ".github/scripts/markdown_only.sh",
+    ".github/scripts/test_markdown_only.sh",
+)
+UI_PATHS = (
+    "adi_daw/**",
+    "!adi_daw/collab/**",
+    ".github/workflows/ui.yml",
+    ".github/scripts/markdown_only.sh",
+)
+# By event, because the two need not stay the same: a pull request's checks are
+# judged by the PR lists, main's own runs by the push lists. None means the
+# event has no paths filter at all, so every change starts a run. The day a
+# workflow drops or changes one, test_land_checks.py fails until the line
+# below says the same.
+CI_PR_PATHS, CI_PUSH_PATHS = CI_PATHS, CI_PATHS
+UI_PR_PATHS, UI_PUSH_PATHS = UI_PATHS, UI_PATHS
+# gh pr view lists at most this many files; changedFiles says how many there are.
+# The compare API lists at most COMPARE_FILES_MAX.
+COMPARE_FILES_MAX = 300
+
 
 def placeholder(name: str) -> bool:
     return name == "matrix.name" or "matrix." in name or "${{" in name
 
+
+# ---------------------------------------------------------------------------
+# Paths filters
+# ---------------------------------------------------------------------------
+
+def _pattern_regex(pattern: str) -> re.Pattern:
+    """A workflow `paths` pattern as a regular expression. Only what the two
+    workflows use is understood, `**`, `*` and plain text; anything else
+    raises, so a new kind of pattern is a failing test and not a wrong answer."""
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch in "?+[]!\\":
+            raise ValueError(f"paths pattern {pattern!r}: {ch!r} is not understood here")
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def watched(path: str, patterns) -> bool:
+    """Whether a changed file is one the paths filter watches. GitHub reads the
+    patterns in order and the last one that matches decides: a `!` pattern
+    takes the file out, a later plain one puts it back. No filter at all
+    (None) watches everything."""
+    if patterns is None:
+        return True
+    hit = False
+    for p in patterns:
+        negative = p.startswith("!")
+        if _pattern_regex(p[1:] if negative else p).match(path):
+            hit = not negative
+    return hit
+
+
+def starts_run(files, patterns) -> bool:
+    """Whether a change to these files starts the workflow: one watched file
+    is enough, and with no filter at all (None) any change does."""
+    return patterns is None or any(watched(f, patterns) for f in files)
+
+
+def changed_files(data) -> list[str] | None:
+    """The pull request's changed files from `gh pr view --json
+    files,changedFiles`, or None when they are not all there: gh lists the
+    first 100, and a list cut short proves nothing about the rest."""
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        return None
+    files = [f.get("path") for f in data["files"] if isinstance(f, dict) and f.get("path")]
+    total = data.get("changedFiles")
+    if not isinstance(total, int) or total != len(files):
+        return None
+    return files
+
+
+# ---------------------------------------------------------------------------
+# A pull request's checks
+# ---------------------------------------------------------------------------
 
 def normalise(c: dict) -> dict:
     """One rollup entry as name, conclusion (None while it runs), workflow, run, when."""
@@ -137,21 +293,20 @@ def ui_checks(rows: list[dict]) -> list[dict]:
             or c["name"].startswith(GUI_PREFIX) or c["name"] == GUI_PLAN]
 
 
-def dispatched_checks(run: dict) -> list[dict]:
-    """A dispatched Step 7 UI run's jobs (`gh run view --json jobs`), shaped as
-    rollup entries. gh writes status and conclusion in lower case; normalise()
-    reads either."""
+def dispatched_checks(run: dict, workflow: str = GUI_WORKFLOW) -> list[dict]:
+    """A run's jobs (`gh run view --json jobs`), shaped as rollup entries. gh
+    writes status and conclusion in lower case; normalise() reads either."""
     return [{"__typename": "CheckRun", "name": j.get("name") or "",
              "status": j.get("status") or "", "conclusion": j.get("conclusion") or "",
              "startedAt": j.get("startedAt"), "completedAt": j.get("completedAt"),
-             "detailsUrl": j.get("url") or "", "workflowName": GUI_WORKFLOW}
+             "detailsUrl": j.get("url") or "", "workflowName": workflow}
             for j in run.get("jobs") or [] if isinstance(j, dict)]
 
 
 def gui_shell_ok(rows: list[dict]) -> bool:
     """Whether Step 7 UI, in its newest run, has given its whole answer and it
-    is a pass. True when Step 7 UI never ran (its paths filter left it out);
-    decide() does not take that for a stack top."""
+    is a pass. True when Step 7 UI never ran; judge() takes that only when the
+    paths filter of ui.yml explains it."""
     ui = ui_checks(rows)
     if not ui:
         return True
@@ -167,10 +322,26 @@ def gui_shell_ok(rows: list[dict]) -> bool:
             and len(plan) == 1 and plan[0]["conclusion"] == "SUCCESS")
 
 
-def decide(rollup: list[dict], base: str = "main", head_sha: str = "",
-           ui_run: dict | None = None) -> list[str]:
+def heavy_missing(rows: list[dict]) -> list[str]:
+    """The heavy macOS legs the adi_daw rows do not show as SUCCESS."""
+    adi = {c["name"]: c for c in rows if c["workflow"] == GATE_WORKFLOW}
+    return [n for n in HEAVY_LEGS if n not in adi or adi[n]["conclusion"] != "SUCCESS"]
+
+
+def built_no_code(rows: list[dict]) -> bool:
+    """Whether the adi_daw rows are a Markdown-only run's: `plan` answered
+    code=false, so the build and strict matrices were skipped unexpanded."""
+    return any(c["workflow"] == GATE_WORKFLOW and c["name"] == MATRIX_PLACEHOLDER
+               and c["conclusion"] == "SKIPPED" for c in rows)
+
+
+def judge(rollup: list[dict], base: str = "main", head_sha: str = "",
+          ui_run: dict | None = None, files: list[str] | None = None):
     """base: the pull request's base branch. head_sha: its head commit.
-    ui_run: the newest dispatched Step 7 UI run on that commit, or None."""
+    ui_run: the newest dispatched Step 7 UI run on that commit, or None.
+    files: every file the pull request changes, or None when that is not known.
+    Returns the seven fields of the verdict line, the checks that counted, and
+    the heavy legs a HEAVY verdict misses."""
     stack_top = bool(base) and base != "main"
     ui_pending = 0
     ui_bad: list[str] = []
@@ -218,7 +389,18 @@ def decide(rollup: list[dict], base: str = "main", head_sha: str = "",
         cancelled.append(gate["url"])  # the whole run was cancelled: rerun it
     gui_ok = gui_shell_ok(rows)
 
-    if pending:
+    adi_names = {c["name"] for c in rows if c["workflow"] == GATE_WORKFLOW}
+    missing = heavy_missing(rows)
+    # The matrices expand once. A light leg present and a heavy one absent
+    # means this run will never have it, whatever else is still running.
+    heavy_never = [n for n in HEAVY_LEGS if n not in adi_names] \
+        if any(n in adi_names for n in LIGHT_LEGS) else []
+
+    if heavy_never:
+        # First of all: nothing this run can still say makes it landable, so
+        # there is no reason to wait hours for the rest of it.
+        verdict = "HEAVY"
+    elif pending:
         verdict = "WAIT"
     elif bad:
         verdict = "FAILED"
@@ -240,14 +422,187 @@ def decide(rollup: list[dict], base: str = "main", head_sha: str = "",
     else:
         verdict = "GATE"
 
-    if verdict in ("LAND", "LEGACY") and stack_top and not ui_checks(rows):
-        # A stack top whose own diff started no Step 7 UI run: what it carries
-        # from below was never built by the GUI shell. Build it on the head.
-        verdict = "UI"
+    if verdict in ("LAND", "LEGACY") and missing and not built_no_code(rows):
+        # Code was built, and not on the heavy macOS legs: main's own run
+        # would be the first to try them.
+        verdict = "HEAVY"
+    if verdict in ("LAND", "LEGACY") and not ui_checks(rows):
+        # No Step 7 UI run at all. For a stack top its own diff says nothing
+        # about what it carries from below; for a pull request into main the
+        # paths filter must be the reason, and the file list must prove it.
+        if stack_top or files is None or starts_run(files, UI_PR_PATHS):
+            verdict = "UI"
+    if (verdict == "WAIT" and not pending and not cancelled and not stack_top
+            and files is not None and not ui_checks(rows) and not adi_names
+            and not starts_run(files, CI_PR_PATHS) and not starts_run(files, UI_PR_PATHS)):
+        # Nothing ran because nothing it changes is watched. Other workflows'
+        # checks, if any, have all concluded without a failure.
+        verdict = "UNWATCHED"
+    missing = (heavy_never or missing) if verdict == "HEAVY" else []
 
-    return [verdict, str(pending), " ".join(bad), " ".join(cancelled),
-            str(legacy_ok), gate_state, gate_url]
+    fields = [verdict, str(pending), " ".join(bad), " ".join(cancelled),
+              str(legacy_ok), gate_state, gate_url]
+    return fields, rows, missing
 
+
+def decide(rollup: list[dict], base: str = "main", head_sha: str = "",
+           ui_run: dict | None = None, files: list[str] | None = None) -> list[str]:
+    """judge()'s verdict line alone."""
+    return judge(rollup, base, head_sha, ui_run, files)[0]
+
+
+# ---------------------------------------------------------------------------
+# Main's own run
+# ---------------------------------------------------------------------------
+
+def main_run_state(run: dict, workflow: str) -> dict:
+    """One push run on main (`gh run view --json
+    databaseId,headSha,status,conclusion,url,attempt,jobs`) as a verdict and
+    its legs.
+
+        verdict   GREEN, RED or WAIT. RED as soon as one leg is not green,
+                  even while others still run: `running` says how many.
+        legs      (state, name, url) for every job, in the run's order; state
+                  is the job's conclusion, or its status while it runs
+        red       the (state, name, url) that are not green
+        problems  what is wrong with the run as a whole, in words
+    """
+    jobs = [j for j in run.get("jobs") or [] if isinstance(j, dict)]
+    done = (run.get("status") or "").lower() == "completed"
+    legs, red, running = [], [], 0
+    for j in jobs:
+        finished = (j.get("status") or "").lower() == "completed"
+        state = (j.get("conclusion") or "none").lower() if finished \
+            else (j.get("status") or "unknown").lower()
+        leg = (state, j.get("name") or "", j.get("url") or "")
+        legs.append(leg)
+        if not finished:
+            running += 1
+        elif state not in ("success", "skipped"):
+            red.append(leg)
+    problems: list[str] = []
+    rows = [normalise(c) for c in dispatched_checks(run, workflow)]
+    if done and not jobs:
+        problems.append("the run ended with no job at all")
+    elif done and not red:
+        if (run.get("conclusion") or "").lower() != "success":
+            problems.append(f"the run concluded {run.get('conclusion') or 'nothing'}")
+        if workflow == GATE_WORKFLOW:
+            gate = next((c for c in rows if c["name"] == GATE), None)
+            if gate is None:
+                problems.append("no gate leg: it never started")
+            elif gate["conclusion"] != "SUCCESS":
+                problems.append(f"the gate concluded {gate['conclusion']}")
+            # A push builds code whatever it changes (markdown_only.sh answers
+            # code=true for anything but a pull request), so both are owed.
+            for n in heavy_missing(rows):
+                problems.append(f"no green {n!r}: a push to main owes it")
+        elif workflow == GUI_WORKFLOW:
+            if not ui_checks(rows) or not gui_shell_ok(rows):
+                problems.append(f"the GUI shell's answer is not whole "
+                                f"({GUI_SHELLS} shells, each success)")
+    if red or problems:
+        verdict = "RED"
+    elif not done or running:
+        verdict = "WAIT"
+    else:
+        verdict = "GREEN"
+    return {"verdict": verdict, "legs": legs, "red": red, "running": running,
+            "problems": problems}
+
+
+def red_names(state: dict) -> list[str]:
+    """The legs that are not green, the gate left out: it is red because one
+    of them is."""
+    return [name for _, name, _ in state["red"] if name != GATE]
+
+
+# ---------------------------------------------------------------------------
+# A failed job's log
+# ---------------------------------------------------------------------------
+
+_TIMESTAMP = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ?")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_FAILED_HEAD = "The following tests FAILED:"
+_FAILED_ROW = re.compile(r"^\s+\d+ - (\S+) \((.+)\)\s*$")
+_FAILED_END = re.compile(r"^(?:##\[|The following tests did not run:|Post job cleanup)")
+_FAILED_REACH = 200   # lines after the heading that may still hold a row
+_NOT_A_FAILURE = ("Skipped", "Disabled")
+_RESULT_ROW = re.compile(r"^\s*\d+/\d+ Test\s+#\d+: (\S+)")
+_FAIL_LINE = re.compile(r"^\s*(?:FAIL\b|\[\s*FAILED\s*\]|not ok\b)")
+_FAIL_TOTAL = re.compile(r"^\s*FAIL -- \d+ checks")
+# What a runner that died, or was taken away, leaves in a job's last lines or
+# in its annotations. Not a verdict on the change.
+RUNNER_FAULTS = (
+    "received a shutdown signal",
+    "exit code 143",
+    "lost communication with the server",
+    "The operation was canceled",
+    "was not acquired by Runner",
+)
+CHECK_LINES_MAX = 3
+LOG_TAIL = 40
+
+
+def log_lines(log: str) -> list[str]:
+    """A job log's lines without GitHub's timestamps and colour codes."""
+    return [_ANSI.sub("", _TIMESTAMP.sub("", l)).rstrip("\r") for l in log.splitlines()]
+
+
+def failing_tests(log: str) -> list[dict]:
+    """The tests ctest says failed, from a job's log: each as name, why (ctest's
+    word: Failed, Timeout, ...) and the first few FAIL lines the test itself
+    printed (ctest --output-on-failure puts them after its result line).
+
+        The following tests FAILED:
+        \t228 - adi_warp_playback_tests (Failed)
+        Errors while running CTest
+
+    A job can run ctest more than once; every list counts, a name once. The
+    list is ctest's standard output and "Errors while running CTest" its
+    standard error, and the runner can put that line between the heading and
+    the rows (main's run of 30 November did), so the rows are looked for up to
+    the step's end and not only on the lines right under the heading."""
+    lines = log_lines(log)
+    found: dict[str, dict] = {}
+    for i, line in enumerate(lines):
+        if _FAILED_HEAD not in line:
+            continue
+        for row in lines[i + 1:i + 1 + _FAILED_REACH]:
+            if _FAILED_END.match(row) or _FAILED_HEAD in row:
+                break
+            m = _FAILED_ROW.match(row)
+            if m and m.group(2) not in _NOT_A_FAILURE:
+                found.setdefault(m.group(1), {"name": m.group(1), "why": m.group(2), "lines": []})
+    for i, line in enumerate(lines):
+        m = _RESULT_ROW.match(line)
+        if not m or m.group(1) not in found or "***" not in line:
+            continue
+        said = found[m.group(1)]["lines"]
+        for row in lines[i + 1:]:
+            if _RESULT_ROW.match(row) or len(said) >= CHECK_LINES_MAX:
+                break
+            row = row.strip()
+            if _FAIL_LINE.match(row) and not _FAIL_TOTAL.match(row) and row not in said:
+                said.append(row[:200])
+    return list(found.values())
+
+
+def runner_fault(log: str, annotations=()) -> str:
+    """The runner fault a job's last lines or its annotations show, or ''. A
+    job whose log names a failing test never counts as one: the test failed,
+    whatever happened to the runner afterwards."""
+    if failing_tests(log):
+        return ""
+    tail = "\n".join(log_lines(log)[-LOG_TAIL:])
+    for where in [tail, *annotations]:
+        for phrase in RUNNER_FAULTS:
+            if phrase in (where or ""):
+                return phrase
+    return ""
+
+
+# ---------------------------------------------------------------------------
 
 def json_documents(raw: str) -> list:
     """Every JSON document in raw, one after another (ValueError if any is bad)."""
@@ -262,8 +617,19 @@ def json_documents(raw: str) -> list:
         docs.append(doc)
 
 
+def utf8_stdout() -> None:
+    """Leg names hold a middle dot, and Python on Windows would write it in the
+    console's code page, or fail to."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main() -> int:
-    raw = sys.stdin.read()
+    utf8_stdout()
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     try:
         docs = json_documents(raw)
     except ValueError:
@@ -282,7 +648,13 @@ def main() -> int:
         return 2
     base = (data.get("baseRefName") if isinstance(data, dict) else None) or "main"
     head_sha = (data.get("headRefOid") if isinstance(data, dict) else None) or ""
-    print("\t".join(decide(rollup, base, head_sha, ui_run)))
+    fields, rows, missing = judge(rollup, base, head_sha, ui_run, changed_files(data))
+    print("\t".join(fields))
+    print(f"HEAD\t{head_sha}")
+    for name in missing:
+        print(f"MISSING\t{name}")
+    for c in sorted(rows, key=lambda c: (c["workflow"], c["name"])):
+        print("\t".join(["LEG", c["conclusion"] or "PENDING", c["workflow"], c["name"], c["url"]]))
     return 0
 
 

@@ -9,7 +9,9 @@ while [ "$(date +%s)" -lt "$end" ]; do
   n=$(gh pr list --repo $R --state open --json number,headRefName --jq '[.[] | select((.headRefName|startswith("window/")) and .headRefName!="window/log") | .number] | sort | .[0] // empty')
   if [ -n "$n" ]; then
     echo "$(date +%H:%M) landing #$n"
-    sh "$SP/land_top.sh" "$n" || echo "$(date +%H:%M) #$n did not land (see above); continuing"
+    # Non-zero is "did not land" or "landed and main's own run on it is not green". On a red main
+    # land_top.sh stops at once, so wait longer before asking again than after a landing.
+    sh "$SP/land_top.sh" "$n" || { echo "$(date +%H:%M) #$n did not land, or main is not green (see above); asking again in ten minutes"; sleep 540; }
     sleep 60
   else
     sleep 300

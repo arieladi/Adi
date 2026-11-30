@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""land_checks.py on sample rollups, no GitHub involved.
+"""land_checks.py and land_read.py on sample answers, no GitHub involved.
 
     python -I adi_daw/collab/win/tools/test_land_checks.py
 
 Each case is a rollup shaped like `gh pr view N --json statusCheckRollup`
-prints it, and the verdict land_top.sh must reach from it.
+prints it, and the verdict land_top.sh must reach from it. After them: the
+names and paths land_checks.py holds against ci.yml and ui.yml, main's own run
+judged leg by leg, the failing tests read from a job's log, and land_read.py
+run on canned `gh` answers. test_land_top.py beside this file drives the two
+shell scripts themselves.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import re
@@ -18,9 +24,12 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import land_checks  # noqa: E402
+import land_read  # noqa: E402
 
 ADI = "adi_daw"
 UI = "Step 7 UI"
+HEAVY = list(land_checks.HEAVY_LEGS)
+# A pull request's run without the label full-ci: every leg but the heavy two.
 LEGS = [
     "which legs run",
     "validators (py3.9 · ubuntu-24.04)", "validators (py3.11 · ubuntu-latest)",
@@ -35,6 +44,8 @@ LEGS = [
 ]
 GUI = ["GUI shell / windows-latest", "GUI shell / macos-latest", "GUI shell / ubuntu-latest"]
 UI_PLAN = "ui: which jobs run"
+CODE = ["adi_daw/src/adi/core/store.cpp"]          # a file both workflows watch
+COLLAB = ["adi_daw/collab/win.md"]                 # a file neither watches
 _job = [1000]
 
 
@@ -52,11 +63,13 @@ def check(name, conclusion="SUCCESS", workflow=ADI, run=500, started="2026-11-19
     }
 
 
-def full_run(run=500, ui_run=600, gate="SUCCESS", ui=True, **over):
-    """Every leg of a pull request run, the gate, and Step 7 UI's run: its
-    'ui: which jobs run' and the three GUI shell checks (ui=False: Step 7 UI
-    never ran, its paths filter left it out)."""
-    out = [check(n, over.get(n, "SUCCESS"), ADI, run) for n in LEGS]
+def full_run(run=500, ui_run=600, gate="SUCCESS", ui=True, heavy=True, **over):
+    """Every leg of a pull request run that carries the label full-ci, the
+    gate, and Step 7 UI's run: its 'ui: which jobs run' and the three GUI shell
+    checks. heavy=False: no label, so no heavy macOS leg. ui=False: Step 7 UI
+    never ran."""
+    names = LEGS + (HEAVY if heavy else [])
+    out = [check(n, over.get(n, "SUCCESS"), ADI, run) for n in names]
     if gate is not False:
         out.append(check("gate", gate, ADI, run, "2026-11-19T11:00:00Z"))
     if ui:
@@ -91,9 +104,10 @@ def draft_run(run=400, ui_run=450):
             check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
 
 
-def legacy_run(n_ok=21, run=300):
-    """A run of the workflow before the gate existed: no gate check at all."""
-    out = [check(n, "SUCCESS", ADI, run) for n in LEGS]
+def legacy_run(n_ok=23, run=300, heavy=True):
+    """A run of the workflow before the gate existed: no gate check at all.
+    The heavy legs come first, so a shorter run still has them."""
+    out = [check(n, "SUCCESS", ADI, run) for n in (HEAVY if heavy else []) + LEGS]
     out += [check(n, "SUCCESS", UI, run + 1) for n in GUI]
     return out[:n_ok]
 
@@ -103,8 +117,8 @@ HEAD = "5" * 40                # the pull request's head commit
 
 
 def ui_job(name, conclusion="success", run=900):
-    """One job of a dispatched Step 7 UI run, as `gh run view --json jobs`
-    prints it: lower case, and a job still running has an empty conclusion."""
+    """One job of a run, as `gh run view --json jobs` prints it: lower case,
+    and a job still running has an empty conclusion."""
     _job[0] += 1
     return {"name": name, "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion or "", "startedAt": "2026-11-19T12:00:00Z",
@@ -113,10 +127,10 @@ def ui_job(name, conclusion="success", run=900):
 
 
 def dispatched(jobs, status="completed", conclusion="success", run=900, sha=HEAD):
-    """The newest workflow_dispatch run of ui.yml on the head commit, as
-    land_top.sh passes it after the pull request's JSON."""
+    """A run as `gh run view` prints it: the newest workflow_dispatch run of
+    ui.yml on the head commit, or a push run on main."""
     return {"databaseId": run, "headSha": sha, "status": status, "conclusion": conclusion,
-            "url": f"https://github.com/arieladi/Adi/actions/runs/{run}", "jobs": jobs}
+            "attempt": 1, "url": f"https://github.com/arieladi/Adi/actions/runs/{run}", "jobs": jobs}
 
 
 def stack_cases():
@@ -124,12 +138,15 @@ def stack_cases():
     not watch starts no Step 7 UI run, the runs below it are cancelled, and
     "never ran" landed the stack with its GUI code unbuilt."""
     top = {"base": STACK, "head_sha": HEAD}
-    yield "into main, Step 7 UI never ran", full_run(ui=False), "LAND", {"base": "main"}
     yield "stack top, Step 7 UI never ran: dispatch it", full_run(ui=False), "UI", top
-    legacy = [check(n, "SUCCESS", ADI, 300) for n in LEGS + ["extra leg 1", "extra leg 2", "extra leg 3"]]
+    yield "stack top, Step 7 UI never ran, its own files unwatched: dispatch all the same", \
+        full_run(ui=False), "UI", dict(top, files=COLLAB)
+    legacy = [check(n, "SUCCESS", ADI, 300) for n in HEAVY + LEGS + ["extra leg 1", "extra leg 2", "extra leg 3"]]
     yield "stack top, old run without a gate, Step 7 UI never ran", legacy, "UI", top
     yield "stack top, its own Step 7 UI run green", full_run(), "LAND", top
     yield "stack top, the gate still running: no dispatch yet", full_run(gate=None, ui=False), "WAIT", top
+    yield "stack top without the label: the heavy legs are owed before anything else", \
+        full_run(heavy=False, ui=False), "HEAVY", top
 
     every = [ui_job(UI_PLAN)] + [ui_job(n) for n in GUI]
     yield "stack top, dispatched, no job created yet", full_run(ui=False), "WAIT", \
@@ -150,6 +167,70 @@ def stack_cases():
         dict(top, ui_run=dispatched(every, sha="6" * 40))
 
 
+def heavy_cases():
+    """30 November: #856 landed on a run without the two heavy macOS legs (no
+    full-ci label), and main's own run was the first to try them: both red."""
+    yield "code built, no heavy macOS leg (no full-ci label)", full_run(heavy=False), "HEAVY"
+    yield "the same while the gate still runs: said at once", full_run(heavy=False, gate=None), "HEAVY"
+    yield "the same while a light leg still runs", \
+        full_run(heavy=False, gate=False, **{LEGS[14]: None}), "HEAVY"
+    yield "the same with a light leg failed: still the heavy legs first", \
+        full_run(heavy=False, gate="FAILURE", **{LEGS[13]: "FAILURE"}), "HEAVY"
+    yield "one heavy leg of the two", without(full_run(), HEAVY[1]), "HEAVY"
+    yield "the other heavy leg of the two", without(full_run(), HEAVY[0]), "HEAVY"
+    yield "a heavy leg still running", full_run(gate=None, **{HEAVY[0]: None}), "WAIT"
+    yield "a heavy leg failed: a failure like any other", \
+        full_run(gate="FAILURE", **{HEAVY[1]: "FAILURE"}), "FAILED"
+    yield "a heavy leg cancelled: rerun it", full_run(gate="FAILURE", **{HEAVY[0]: "CANCELLED"}), "CANCELLED"
+    yield "a heavy leg there but skipped, the gate green: not a pass", \
+        full_run(**{HEAVY[0]: "SKIPPED"}), "HEAVY"
+    yield "Markdown only: no heavy leg is owed", markdown_only_run(), "LAND"
+    r = markdown_only_run()
+    yield "Markdown only whose plan has not skipped the matrices yet", \
+        without(r, "matrix.name", "gate"), "WAIT"
+    # The plan succeeded, the matrices never appeared and the gate is green:
+    # no run looks like this, and nothing says the code was not built.
+    yield "a green gate with no matrix leg and no skipped matrix either", \
+        without(markdown_only_run(), "matrix.name"), "HEAVY"
+    yield "an old run without a gate and without the heavy legs", legacy_run(21, heavy=False), "HEAVY"
+    # The newest run alone counts: an older labelled run's heavy legs are not this run's.
+    yield "an older run had the heavy legs, the newest has not", \
+        full_run(run=500) + full_run(run=700, ui_run=701, heavy=False), "HEAVY"
+    yield "an older run lacked them, the newest has them", \
+        full_run(run=500, heavy=False) + full_run(run=700, ui_run=701), "LAND"
+
+
+def missing_ui_cases():
+    """30 November: "Step 7 UI never ran" landed any pull request into main.
+    It is a pass only when ui.yml's paths filter is the reason."""
+    none = full_run(ui=False)
+    yield "into main, no Step 7 UI run, files unknown: build it", none, "UI", {}
+    yield "into main, no Step 7 UI run, a file ui.yml watches: build it", none, "UI", {"files": CODE}
+    yield "into main, no Step 7 UI run, only ci.yml changed: the filter explains it", none, "LAND", \
+        {"files": [".github/workflows/ci.yml"]}
+    yield "into main, no Step 7 UI run, collab/README.md (ci.yml watches it, ui.yml does not)", \
+        none, "LAND", {"files": ["adi_daw/collab/README.md"]}
+    yield "into main, no Step 7 UI run, ci.yml and a source file", none, "UI", \
+        {"files": [".github/workflows/ci.yml"] + CODE}
+    yield "into main, Step 7 UI green: the files do not matter", full_run(), "LAND", {"files": CODE}
+
+    # A pull request no workflow watches gets no check at all.
+    yield "no check, every file unwatched", [], "UNWATCHED", {"files": COLLAB}
+    yield "no check, files unknown", [], "WAIT", {}
+    yield "no check, a watched file: the run has not been created yet", [], "WAIT", {"files": CODE}
+    yield "no check, a watched and an unwatched file", [], "WAIT", {"files": COLLAB + CODE}
+    yield "no check, unwatched files, a stack top: what it carries is unknown", [], "WAIT", \
+        {"files": COLLAB, "base": STACK}
+    other = [check("build (windows-latest)", "SUCCESS", "console-plugin", 800)]
+    yield "only another workflow's check, passed, files unwatched", other, "UNWATCHED", {"files": COLLAB}
+    other = [check("build (windows-latest)", "FAILURE", "console-plugin", 800)]
+    yield "only another workflow's check, failed", other, "FAILED", {"files": COLLAB}
+    other = [check("build (windows-latest)", None, "console-plugin", 800)]
+    yield "only another workflow's check, still running", other, "WAIT", {"files": COLLAB}
+    other = [check("build (windows-latest)", "CANCELLED", "console-plugin", 800)]
+    yield "only another workflow's check, cancelled", other, "CANCELLED", {"files": COLLAB}
+
+
 def cases():
     yield "all green", full_run(), "LAND"
     yield "Markdown only: validators and the gate", markdown_only_run(), "LAND"
@@ -167,7 +248,6 @@ def cases():
     yield "gate green, a GUI shell failed", full_run(**{GUI[0]: "FAILURE"}), "FAILED"
     yield "gate green, a GUI shell cancelled", full_run(**{GUI[2]: "CANCELLED"}), "CANCELLED"
     yield "gate green, a GUI shell neutral", full_run(**{GUI[2]: "NEUTRAL"}), "WAIT"
-    yield "gate green, Step 7 UI never ran", full_run(ui=False), "LAND"
 
     # Review of 19 November: Step 7 UI has no gate, and a check GitHub has not
     # created yet is absent, not pending. "Every GUI shell check passed" is
@@ -237,24 +317,63 @@ def cases():
     r = full_run() + [check("matrix.name", "CANCELLED", ADI, 500, "2026-11-19T09:00:00Z")]
     yield "an unexpanded name is not a cancellation", r, "LAND"
 
-    yield "an old run without a gate, 21 passed", legacy_run(21), "LEGACY"
+    yield "an old run without a gate, 23 passed", legacy_run(23), "LEGACY"
     yield "an old run without a gate, 18 passed", legacy_run(18), "WAIT"
-    r = legacy_run(21)
-    r[3]["conclusion"] = "FAILURE"
+    r = legacy_run(23)
+    r[5]["conclusion"] = "FAILURE"
     yield "an old run without a gate, one failed", r, "FAILED"
     # Review of 19 November: the old count is no answer about the GUI shell.
-    # 21 passed legs, Step 7 UI planned, and not one GUI shell check created
+    # 23 passed legs, Step 7 UI planned, and not one GUI shell check created
     # yet: LEGACY landed it with the shell unbuilt.
-    r = [check(n, "SUCCESS", ADI, 300) for n in LEGS + ["extra leg 1", "extra leg 2", "extra leg 3"]]
+    r = [check(n, "SUCCESS", ADI, 300) for n in HEAVY + LEGS + ["extra leg 1", "extra leg 2", "extra leg 3"]]
     r.append(check(UI_PLAN, "SUCCESS", UI, 301))
-    yield "an old run without a gate, 21 passed, Step 7 UI planned, no GUI shell yet", r, "WAIT"
+    yield "an old run without a gate, 23 passed, Step 7 UI planned, no GUI shell yet", r, "WAIT"
     yield "no checks at all", [], "WAIT"
+
+
+# ---------------------------------------------------------------------------
+# The workflow files
+# ---------------------------------------------------------------------------
+
+def event_block(txt: str, event: str) -> str:
+    """The lines under `  <event>:` in a workflow's `on:`."""
+    m = re.search(rf"^  {event}:[ \t]*\n((?:    .*\n|[ \t]*\n)*)", txt, re.M)
+    return m.group(1) if m else ""
+
+
+def event_paths(txt: str, event: str) -> list[str] | None:
+    """An event's `paths` list, written on one line or as a block."""
+    block = event_block(txt, event)
+    m = re.search(r"^    paths:[ \t]*(\[.*\])?[ \t]*\n((?:      .*\n|[ \t]*\n)*)", block, re.M)
+    if not m:
+        return None
+    if m.group(1):
+        return [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(1))]
+    return [a or b or c for a, b, c in
+            re.findall(r"^      - (?:'([^']*)'|\"([^\"]*)\"|(\S+))[ \t]*$", m.group(2), re.M)]
+
+
+def event_types(txt: str, event: str) -> list[str]:
+    m = re.search(r"^    types:[ \t]*\[([^\]]*)\]", event_block(txt, event), re.M)
+    return [s.strip() for s in m.group(1).split(",")] if m else []
+
+
+def plan_legs(ci: str) -> dict[str, bool]:
+    """Every leg the plan job writes into its matrices, and whether it is heavy."""
+    m = re.search(r"^ {10}build = \[\n(.*?)^ {10}def keep", ci, re.M | re.S)
+    legs = {}
+    for d in re.findall(r"\{[^{}]*\}", m.group(1) if m else ""):
+        name = re.search(r'"name":\s*"([^"]+)"', d)
+        if name:
+            legs[name.group(1)] = bool(re.search(r'"heavy":\s*True', d))
+    return legs
 
 
 def workflow_names() -> list[tuple[str, bool]]:
     """land_checks.py's names against the workflow files that produce them. A
-    renamed workflow or job, or a fourth GUI shell, would otherwise make every
-    landing WAIT forever, or worse, stop looking."""
+    renamed workflow or job, a fourth GUI shell, a new heavy leg or a changed
+    paths filter would otherwise make every landing WAIT forever, or worse,
+    stop looking."""
     root = HERE.parents[3]
     ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     ui = (root / ".github/workflows/ui.yml").read_text(encoding="utf-8")
@@ -268,6 +387,12 @@ def workflow_names() -> list[tuple[str, bool]]:
 
     shell = re.search(r"^  shell:\n(?:    .*\n|\s*\n)*?\s+os:\s*\[([^\]]*)\]", ui, re.M)
     oses = [s.strip() for s in shell.group(1).split(",") if s.strip()] if shell else []
+    legs = plan_legs(ci)
+    heavy = [n for n, h in legs.items() if h]
+    light = [n for n, h in legs.items() if not h]
+    full = re.search(r"^\s+FULL: \$\{\{(.*)\}\}\s*$", ci, re.M)
+    types = [event_types(ci, "pull_request"), event_types(ui, "pull_request")]
+    matrix_jobs = re.findall(r"^  (build|strict):\n    name: '?\$\{\{ matrix\.name \}\}'?\s*$", ci, re.M)
     return [
         (f"ci.yml is the workflow {land_checks.GATE_WORKFLOW!r}",
          top_name(ci) == land_checks.GATE_WORKFLOW),
@@ -279,52 +404,577 @@ def workflow_names() -> list[tuple[str, bool]]:
          any(n.startswith(land_checks.GUI_PREFIX) for n in job_names(ui))),
         (f"ui.yml's shell matrix has GUI_SHELLS = {land_checks.GUI_SHELLS} systems "
          f"(found {oses})", len(oses) == land_checks.GUI_SHELLS),
+        (f"ci.yml's plan job marks as heavy exactly HEAVY_LEGS (found {heavy})",
+         len(heavy) == 2 and sorted(heavy) == sorted(land_checks.HEAVY_LEGS)),
+        (f"ci.yml's plan job writes exactly LIGHT_LEGS as its other legs (found {len(light)})",
+         bool(light) and sorted(light) == sorted(land_checks.LIGHT_LEGS)),
+        ("ci.yml's plan runs the heavy legs off a pull request, or for the label full-ci",
+         bool(full) and "github.event_name != 'pull_request'" in full.group(1)
+         and "contains(github.event.pull_request.labels.*.name, 'full-ci')" in full.group(1)),
+        ("ci.yml's build and strict jobs are named by their matrix alone, so a skipped one "
+         f"is the check {land_checks.MATRIX_PLACEHOLDER!r}",
+         sorted(matrix_jobs) == ["build", "strict"]),
+        # land_top.sh says "a label alone starts no run", and merge_stack.sh
+        # says a retarget starts none: true while neither event type is listed.
+        (f"neither workflow runs on a label or on a changed base (types {types[0]})",
+         all(t and "labeled" not in t and "edited" not in t for t in types)),
+        ("ci.yml's paths for a pull request are CI_PR_PATHS (None: no filter)",
+         event_paths(ci, "pull_request") == as_list(land_checks.CI_PR_PATHS)),
+        ("ci.yml's paths for a push are CI_PUSH_PATHS",
+         event_paths(ci, "push") == as_list(land_checks.CI_PUSH_PATHS)),
+        ("ui.yml's paths for a pull request are UI_PR_PATHS",
+         event_paths(ui, "pull_request") == as_list(land_checks.UI_PR_PATHS)),
+        ("ui.yml's paths for a push are UI_PUSH_PATHS",
+         event_paths(ui, "push") == as_list(land_checks.UI_PUSH_PATHS)),
+        ("both workflows still run on a pull request and on a push to main",
+         all(event_block(w, e) for w in (ci, ui) for e in ("pull_request", "push"))),
     ]
 
 
+def as_list(paths):
+    return None if paths is None else list(paths)
+
+
+def path_checks() -> list[tuple[str, bool]]:
+    ci, ui = land_checks.CI_PATHS, land_checks.UI_PATHS
+    w = land_checks.watched
+    table = [
+        ("adi_daw/src/adi/core/store.cpp", True, True),
+        ("adi_daw/CMakeLists.txt", True, True),
+        ("adi_daw/docs/PLAN.md", True, True),
+        ("adi_daw/collab/win.md", False, False),
+        ("adi_daw/collab/win/tools/land_top.sh", False, False),
+        ("adi_daw/collab/README.md", True, False),     # put back after the exclusion, in ci.yml only
+        (".github/workflows/ci.yml", True, False),
+        (".github/workflows/ui.yml", False, True),
+        (".github/scripts/markdown_only.sh", True, True),
+        (".github/scripts/test_markdown_only.sh", True, False),
+        (".github/workflows/console-plugin.yml", False, False),
+        ("adi_daw", False, False),                     # the folder's name alone is not a file in it
+        ("adi_daw_other/x.cpp", False, False),
+        ("README.md", False, False),
+    ]
+    out = [(f"paths: {p} is {'watched' if a else 'not watched'} by ci.yml, "
+            f"{'watched' if b else 'not watched'} by ui.yml", w(p, ci) == a and w(p, ui) == b)
+           for p, a, b in table]
+    out.append(("paths: one watched file among unwatched ones starts the run",
+                land_checks.starts_run(COLLAB + CODE, ci) and not land_checks.starts_run(COLLAB, ci)
+                and not land_checks.starts_run([], ci)))
+    try:
+        land_checks.watched("a.cpp", ["src/[ab]*.cpp"])
+        refused = False
+    except ValueError:
+        refused = True
+    out.append(("paths: a pattern this does not understand raises, never guesses", refused))
+    out.append(("paths: no filter at all (None) watches every file and starts on any change",
+                w("README.md", None) and land_checks.starts_run([], None)
+                and land_checks.starts_run(COLLAB, None)))
+    cf = land_checks.changed_files
+    out.append(("files: a whole list is read", cf({"files": [{"path": "a"}, {"path": "b"}],
+                                                   "changedFiles": 2}) == ["a", "b"]))
+    out.append(("files: a list cut short (gh lists 100) is unknown, not short",
+                cf({"files": [{"path": "a"}], "changedFiles": 143}) is None))
+    out.append(("files: no list, or no count, is unknown",
+                cf({"statusCheckRollup": []}) is None and cf({"files": [{"path": "a"}]}) is None
+                and cf([]) is None))
+    out.append(("files: no file at all is a whole, empty list", cf({"files": [], "changedFiles": 0}) == []))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Main's own run
+# ---------------------------------------------------------------------------
+
+MAIN_LEGS = LEGS + HEAVY + ["Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc", "gate"]
+SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
+
+
+def main_run(run=7000, sha=SHA_B, status="completed", conclusion="success", drop=(), **over):
+    """A push run of ci.yml on main as `gh run view` prints it. over: a leg's
+    conclusion; None for one still running."""
+    jobs = [ui_job(n, over.get(n, "success"), run) for n in MAIN_LEGS if n not in drop]
+    return dispatched(jobs, status, conclusion, run, sha)
+
+
+def main_ui_run(run=7001, sha=SHA_B, status="completed", conclusion="success", drop=(), **over):
+    jobs = [ui_job(n, over.get(n, "success"), run) for n in [UI_PLAN] + GUI if n not in drop]
+    return dispatched(jobs, status, conclusion, run, sha)
+
+
+def main_state_cases():
+    st = land_checks.main_run_state
+    yield "main: every leg success", st(main_run(), ADI), "GREEN", []
+    yield "main: a leg failed", \
+        st(main_run(conclusion="failure", gate="failure", **{HEAVY[0]: "failure"}), ADI), "RED", \
+        [HEAVY[0], "gate"]
+    yield "main: a leg failed while others still run: red at once", \
+        st(main_run(status="in_progress", conclusion="", drop=("gate",),
+                    **{LEGS[17]: "failure", HEAVY[0]: None, HEAVY[1]: None}), ADI), "RED", [LEGS[17]]
+    yield "main: nothing red, legs still running", \
+        st(main_run(status="in_progress", conclusion="", drop=("gate",), **{HEAVY[0]: None}), ADI), \
+        "WAIT", []
+    yield "main: every leg finished, the gate not created yet", \
+        st(main_run(status="in_progress", conclusion="", drop=("gate",)), ADI), "WAIT", []
+    yield "main: a leg cancelled is not green", \
+        st(main_run(conclusion="failure", gate="failure", **{LEGS[15]: "cancelled"}), ADI), "RED", \
+        [LEGS[15], "gate"]
+    yield "main: a leg timed out is not green", \
+        st(main_run(conclusion="failure", gate="failure", **{LEGS[12]: "timed_out"}), ADI), "RED", \
+        [LEGS[12], "gate"]
+    yield "main: a leg skipped, vouched for by a green gate", \
+        st(main_run(**{MAIN_LEGS[-2]: "skipped"}), ADI), "GREEN", []
+    yield "main: ended with no gate leg", st(main_run(drop=("gate",)), ADI), "RED", []
+    yield "main: ended without a heavy macOS leg (never started)", \
+        st(main_run(drop=(HEAVY[1],)), ADI), "RED", []
+    yield "main: a heavy macOS leg skipped", st(main_run(**{HEAVY[0]: "skipped"}), ADI), "RED", []
+    yield "main: every leg green but the run concluded cancelled", \
+        st(main_run(conclusion="cancelled"), ADI), "RED", []
+    yield "main: the run ended with no job", st(dispatched([], "completed", "failure", 7000, SHA_B), ADI), \
+        "RED", []
+    yield "main: queued, no job yet", st(dispatched([], "queued", "", 7000, SHA_B), ADI), "WAIT", []
+    yield "main: Step 7 UI, three shells green", st(main_ui_run(), UI), "GREEN", []
+    yield "main: Step 7 UI, a shell failed", \
+        st(main_ui_run(conclusion="failure", **{GUI[0]: "failure"}), UI), "RED", [GUI[0]]
+    yield "main: Step 7 UI ended with two shells of three", st(main_ui_run(drop=(GUI[2],)), UI), "RED", []
+    yield "main: Step 7 UI, a shell still running", \
+        st(main_ui_run(status="in_progress", conclusion="", **{GUI[1]: None}), UI), "WAIT", []
+    yield "main: Step 7 UI, a shell cancelled", \
+        st(main_ui_run(conclusion="cancelled", **{GUI[1]: "cancelled"}), UI), "RED", [GUI[1]]
+
+
+# ---------------------------------------------------------------------------
+# A failed job's log
+# ---------------------------------------------------------------------------
+
+def stamped(text: str) -> str:
+    """Lines as a job log has them: GitHub's timestamp before each."""
+    return "".join(f"2026-11-30T09:08:{i % 60:02d}.0928124Z {line}\n"
+                   for i, line in enumerate(text.splitlines()))
+
+
+LOG_ONE = stamped("""\
+ 3/12 Test #228: adi_warp_playback_tests ..........***Failed   33.03 sec
+[warp cache]
+FAIL a reopened project reuses the complete prepared warp
+FAIL -- 41 checks, 1 failure(s)
+
+ 4/12 Test #229: adi_other_tests ..................   Passed    0.10 sec
+
+92% tests passed, 1 tests failed out of 12
+
+The following tests FAILED:
+\t228 - adi_warp_playback_tests (Failed)
+Errors while running CTest
+##[error]Process completed with exit code 8.
+Post job cleanup.
+""")
+# Main's run of 30 November: standard error's line landed between the heading and the row.
+LOG_INTERLEAVED = stamped("""\
+133/370 Test #128: adi_param_live_replay_tests ...............***Failed    3.12 sec
+  FAIL  a replayed gesture lands on the same block
+294/370 Test #299: adi_loudness_ffmpeg_tests .................***Skipped   0.01 sec
+
+99% tests passed, 1 tests failed out of 370
+
+The following tests did not run:
+\t299 - adi_loudness_ffmpeg_tests (Skipped)
+
+The following tests FAILED:
+Errors while running CTest
+\t128 - adi_param_live_replay_tests (Failed)
+##[error]Process completed with exit code 8.
+\t999 - not_a_test_row_after_the_step_ended (Failed)
+""")
+LOG_TWO_LISTS = stamped("""\
+The following tests FAILED:
+\t 12 - adi_history_tests (Timeout)
+\t335 - adi_ui_shell_tests (Failed)
+Errors while running CTest
+\x1b[36;1mctest --test-dir build -R shell\x1b[0m
+22/27 Test #335: adi_ui_shell_tests .................***Failed  166.84 sec
+JUCE Assertion failure in test_ui_shell.cpp:30826
+FAIL SC-313: the hidden editor starts unowned and desktop-wide topmost
+FAIL SC-313: a peerless owner leaves the native state intact for the fallback
+FAIL a third line
+FAIL a fourth line, more than is kept
+The following tests FAILED:
+\t335 - adi_ui_shell_tests (Failed)
+\t 40 - adi_new_tests (Not Run)
+Errors while running CTest
+""")
+LOG_RUNNER = stamped("""\
+[ 52%] Building CXX object CMakeFiles/adi_core.dir/src/adi/core/store.cpp.o
+##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped.
+##[error]Process completed with exit code 143.
+""")
+LOG_TESTS_THEN_RUNNER = LOG_ONE + stamped("##[error]The operation was canceled.\n")
+LOG_COMPILE = stamped("""\
+/home/runner/work/Adi/Adi/adi_daw/src/adi/core/store.cpp:12:5: error: unused variable 'x' [-Werror]
+ninja: build stopped: subcommand failed.
+##[error]Process completed with exit code 1.
+""")
+LOST = ("The hosted runner lost communication with the server. Anything in your workflow that "
+        "terminates the runner process, starves it for CPU/Memory, or blocks its network access "
+        "can cause this error.")
+
+
+def log_checks() -> list[tuple[str, bool]]:
+    ft, rf = land_checks.failing_tests, land_checks.runner_fault
+    one, inter, two = ft(LOG_ONE), ft(LOG_INTERLEAVED), ft(LOG_TWO_LISTS)
+    return [
+        ("log: ctest's list names the failing test and its reason",
+         [(t["name"], t["why"]) for t in one] == [("adi_warp_playback_tests", "Failed")]),
+        ("log: the test's own FAIL lines follow, without the total",
+         bool(one) and one[0]["lines"] == ["FAIL a reopened project reuses the complete prepared warp"]),
+        ("log: a row after 'Errors while running CTest' is still read",
+         [t["name"] for t in inter] == ["adi_param_live_replay_tests"]),
+        ("log: an indented FAIL line is read",
+         bool(inter) and inter[0]["lines"] == ["FAIL  a replayed gesture lands on the same block"]),
+        ("log: a skipped test is not a failing one, nor a row after the step ended",
+         all(t["name"] not in ("adi_loudness_ffmpeg_tests", "not_a_test_row_after_the_step_ended")
+             for t in inter)),
+        ("log: two ctest lists, each name once, in order",
+         [(t["name"], t["why"]) for t in two] == [("adi_history_tests", "Timeout"),
+                                                  ("adi_ui_shell_tests", "Failed"),
+                                                  ("adi_new_tests", "Not Run")]),
+        (f"log: at most {land_checks.CHECK_LINES_MAX} FAIL lines of a test are kept",
+         len(two) > 1 and len(two[1]["lines"]) == land_checks.CHECK_LINES_MAX
+         and two[1]["lines"][0].startswith("FAIL SC-313: the hidden editor")),
+        ("log: no ctest list, no failing test", ft(LOG_RUNNER) == [] and ft(LOG_COMPILE) == [] and ft("") == []),
+        ("log: a runner shut down is a runner fault", rf(LOG_RUNNER) == "received a shutdown signal"),
+        ("log: a compile error is not a runner fault", rf(LOG_COMPILE) == ""),
+        ("log: no log, and an annotation that the runner was lost",
+         rf("", [LOST]) == "lost communication with the server"),
+        ("log: no log and no annotation is not a runner fault", rf("", []) == ""),
+        ("log: a failing test is never excused as a runner fault",
+         rf(LOG_TESTS_THEN_RUNNER, [LOST]) == ""),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# land_read.py on canned gh answers
+# ---------------------------------------------------------------------------
+
+R = "arieladi/Adi"
+
+
+class FakeGh:
+    """Answers `gh` from tables, and keeps every call made."""
+
+    def __init__(self, head=SHA_B):
+        self.head = head
+        self.runs = {"ci.yml": [], "ui.yml": []}   # newest first, as gh lists them
+        self.compare = {}                          # "base...head" -> answer
+        self.jobs, self.logs, self.annotations = {}, {}, {}
+        self.calls = []
+
+    def add(self, wf, run):
+        self.runs[wf].append(run)
+        return self
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        a = list(args)
+        if a[:2] == ["run", "list"]:
+            runs = self.runs[a[a.index("--workflow") + 1]]
+            if "--commit" in a:
+                runs = [r for r in runs if r["headSha"] == a[a.index("--commit") + 1]]
+            limit = int(a[a.index("--limit") + 1])
+            return 0, json.dumps([{k: r.get(k) for k in ("databaseId", "headSha", "status", "conclusion")}
+                                  for r in runs[:limit]])
+        if a[:2] == ["run", "view"]:
+            for runs in self.runs.values():
+                for r in runs:
+                    if str(r["databaseId"]) == a[2]:
+                        return 0, json.dumps(r)
+            return 1, ""
+        if a[0] == "api":
+            path = a[-1]
+            if path == f"repos/{R}/commits/main":
+                return 0, json.dumps({"sha": self.head, "commit": {"message": "Merge pull request #1\n\nbody"}})
+            if "/compare/" in path:
+                key = path.split("/compare/")[1]
+                return (0, json.dumps(self.compare[key])) if key in self.compare else (1, "")
+            m = re.search(r"/actions/jobs/(\d+)(/logs)?$", path)
+            if m and m.group(2):
+                return (0, self.logs[m.group(1)]) if m.group(1) in self.logs else (1, "")
+            if m:
+                return (0, json.dumps(self.jobs[m.group(1)])) if m.group(1) in self.jobs else (1, "")
+            m = re.search(r"/check-runs/(\d+)/annotations$", path)
+            if m:
+                return 0, json.dumps(self.annotations.get(m.group(1), []))
+        return 1, ""
+
+    def job_of(self, run, name, log="", annotations=(), steps=()):
+        """Make the named job of a run readable: its record, log and annotations."""
+        job = next(j for j in run["jobs"] if j["name"] == name)
+        jid = job["url"].rsplit("/", 1)[1]
+        self.jobs[jid] = {"name": name, "conclusion": job["conclusion"],
+                          "steps": [{"name": s, "conclusion": "failure"} for s in steps]}
+        if log:
+            self.logs[jid] = log
+        self.annotations[jid] = [{"annotation_level": "failure", "message": m} for m in annotations]
+        return job["url"]
+
+
+def only_reads(calls) -> bool:
+    """Every call a GET: gh api with no method, field or input; gh run list or view."""
+    for a in calls:
+        if a[0] == "api":
+            if any(x in ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input") for x in a):
+                return False
+        elif a[:2] not in (["run", "list"], ["run", "view"]):
+            return False
+    return True
+
+
+def read_checks() -> list[tuple[str, bool]]:
+    out = []
+
+    def main_of(gh, commit=None):
+        res = land_read.read_main(gh, R, commit)
+        return res, "\n".join(land_read.main_lines(res))
+
+    # Both runs on main's head, green.
+    gh = FakeGh().add("ci.yml", main_run()).add("ui.yml", main_ui_run())
+    res, text = main_of(gh)
+    out.append(("read main: both runs on the head commit, green", res["verdict"] == "GREEN"
+                and text.splitlines()[0] == f"MAIN\tGREEN\t{SHA_B}\t0"))
+    out.append(("read main: every leg is printed by name with its conclusion",
+                all(re.search(rf"^    success +{re.escape(n)}$", text, re.M) for n in MAIN_LEGS + GUI)))
+
+    # The newest run is green but belongs to the commit before: by SHA, never by "newest".
+    gh = FakeGh().add("ci.yml", main_run(sha=SHA_A)).add("ui.yml", main_ui_run(sha=SHA_A))
+    gh.compare[f"{SHA_A}...{SHA_B}"] = {"status": "ahead", "ahead_by": 2,
+                                        "files": [{"filename": "adi_daw/src/a.cpp"}]}
+    res, text = main_of(gh)
+    out.append(("read main: a green run on an older commit is not the head's run",
+                res["verdict"] == "MISSING" and "is owed one: adi_daw/src/a.cpp" in text))
+
+    # The head changed only files neither workflow watches: the older run stands for it.
+    gh.compare[f"{SHA_A}...{SHA_B}"] = {"status": "ahead", "ahead_by": 1,
+                                        "files": [{"filename": "adi_daw/collab/win.md"}]}
+    res, text = main_of(gh)
+    out.append(("read main: a head that changed only unwatched files is stood for by the run before",
+                res["verdict"] == "GREEN" and "stands for it" in text))
+    gh.compare[f"{SHA_A}...{SHA_B}"] = {"status": "ahead", "ahead_by": 1, "files": [
+        {"filename": "adi_daw/collab/notes.md", "previous_filename": "adi_daw/docs/notes.md"}]}
+    out.append(("read main: a file renamed out of a watched folder still owes a run",
+                main_of(gh)[0]["verdict"] == "MISSING"))
+    gh.compare[f"{SHA_A}...{SHA_B}"] = {"status": "ahead", "ahead_by": 9, "files": [
+        {"filename": f"adi_daw/collab/{i}.md"} for i in range(land_checks.COMPARE_FILES_MAX)]}
+    out.append(("read main: a comparison too long to list owes a run",
+                main_of(gh)[0]["verdict"] == "MISSING"))
+    gh.compare[f"{SHA_A}...{SHA_B}"] = {"status": "diverged", "files": []}
+    out.append(("read main: a run on another line of history is not the head's",
+                main_of(gh)[0]["verdict"] == "MISSING"))
+    out.append(("read main: no push run at all", main_of(FakeGh())[0]["verdict"] == "MISSING"))
+
+    # Still running, then red while running, then red with what is new.
+    gh = FakeGh().add("ci.yml", main_run(status="in_progress", conclusion="", drop=("gate",),
+                                         **{HEAVY[0]: None, HEAVY[1]: None}))
+    gh.add("ui.yml", main_ui_run())
+    res, text = main_of(gh)
+    out.append(("read main: nothing red and two legs running is WAIT",
+                text.splitlines()[0] == f"MAIN\tWAIT\t{SHA_B}\t2"
+                and re.search(rf"^    IN_PROGRESS +{re.escape(HEAVY[0])}$", text, re.M) is not None))
+
+    now = main_run(conclusion="failure", gate="failure", **{HEAVY[0]: "failure", LEGS[17]: "failure"})
+    before = main_run(run=6000, sha=SHA_A, conclusion="failure", gate="failure",
+                      **{HEAVY[0]: "failure", HEAVY[1]: "failure"})
+    cancelled_whole = main_run(run=6500, sha=SHA_C, conclusion="cancelled")
+    gh = FakeGh().add("ci.yml", now).add("ci.yml", cancelled_whole).add("ci.yml", before)
+    gh.add("ui.yml", main_ui_run())
+    gh.job_of(now, HEAVY[0], LOG_ONE, steps=["adi_tests"])
+    gh.job_of(now, LEGS[17], "", annotations=[LOST])
+    res, text = main_of(gh)
+    out.append(("read main: red is said with every leg that is not green, by name",
+                res["verdict"] == "RED"
+                and f"NOT GREEN (3): {LEGS[17]} (failure); {HEAVY[0]} (failure); gate (failure)" in text
+                and re.search(rf"^    FAILURE +{re.escape(HEAVY[0])}$", text, re.M) is not None))
+    out.append(("read main: the legs newly red since the run before are named apart (row 31)",
+                f"NEW since run 6000 on {SHA_A[:9]}: {LEGS[17]}" in text
+                and f"red there too: {HEAVY[0]}" in text
+                and f"red there, green here: {HEAVY[1]}" in text))
+    out.append(("read main: a red leg's failing test and a lost runner are read from the job",
+                "failing test: adi_warp_playback_tests (Failed)" in text
+                and "FAIL a reopened project reuses the complete prepared warp" in text
+                and 'runner fault: "lost communication with the server"' in text))
+    out.append(("read main: one red workflow makes main red though the other is green",
+                [w["verdict"] for w in res["workflows"]] == ["RED", "GREEN"]))
+    going = main_run(status="in_progress", conclusion="", drop=("gate", LEGS[16]),
+                     **{LEGS[17]: "failure", HEAVY[1]: None})
+    earlier = main_run(run=6000, sha=SHA_A, conclusion="failure", gate="failure",
+                       **{HEAVY[0]: "failure", HEAVY[1]: "failure", LEGS[16]: "failure"})
+    gh2 = FakeGh().add("ci.yml", going).add("ci.yml", earlier).add("ui.yml", main_ui_run())
+    gh2.job_of(going, LEGS[17], LOG_ONE)
+    said = main_of(gh2)[1]
+    out.append(("read main: a leg red before and still running, or absent, is not called green",
+                f"red there, green here: {HEAVY[0]}" in said
+                and f"red there, still running here: {HEAVY[1]}" in said
+                and f"red there, absent here: {LEGS[16]}" in said))
+
+    # After a merge: the merge commit's run was replaced by a newer push while it waited.
+    replaced = dispatched([], "completed", "cancelled", 7000, SHA_B)
+    gh = FakeGh(head=SHA_C).add("ci.yml", main_run(run=7100, sha=SHA_C)).add("ci.yml", replaced)
+    gh.add("ui.yml", main_ui_run(run=7101, sha=SHA_C)).add("ui.yml", main_ui_run(sha=SHA_B))
+    gh.compare[f"{SHA_B}...{SHA_C}"] = {"status": "ahead", "ahead_by": 1, "files": []}
+    res, text = main_of(gh, SHA_B)
+    out.append(("read main: a merge's run replaced by a newer push is read on main's head",
+                res["verdict"] == "GREEN" and "replaced by a newer push" in text
+                and "run 7100" in text))
+    # The same run, cancelled, with main still on that commit: nothing stands for it.
+    gh = FakeGh(head=SHA_B).add("ci.yml", replaced).add("ui.yml", main_ui_run())
+    out.append(("read main: a cancelled run on main's own head is red, not waited for",
+                main_of(gh, SHA_B)[0]["verdict"] == "RED"))
+    # A cancelled run whose legs had run was cancelled by hand: red, and not followed.
+    half = main_run(conclusion="cancelled", gate="cancelled", **{HEAVY[0]: "cancelled"})
+    gh = FakeGh(head=SHA_C).add("ci.yml", main_run(run=7100, sha=SHA_C)).add("ci.yml", half)
+    gh.add("ui.yml", main_ui_run(sha=SHA_B))
+    gh.compare[f"{SHA_B}...{SHA_C}"] = {"status": "ahead", "ahead_by": 1, "files": []}
+    gh.job_of(half, HEAVY[0], "", annotations=["The run was canceled by the lead."])
+    res, text = main_of(gh, SHA_B)
+    out.append(("read main: a run cancelled after its legs ran is red on its own commit",
+                res["workflows"][0]["verdict"] == "RED" and "run 7000" in text))
+    out.append(("land_read.py main made only reads", only_reads(gh.calls)))
+
+    # why
+    run = main_run(run=8000, conclusion="failure", gate="failure",
+                   **{LEGS[15]: "failure", HEAVY[1]: "failure"})
+    gh = FakeGh()
+    u_test = gh.job_of(run, HEAVY[1], LOG_TWO_LISTS, steps=["adi_tests"])
+    u_lost = gh.job_of(run, LEGS[15], "", annotations=[LOST])
+    lines, faults = land_read.why(gh, R, "#857", [u_lost], "2026-11-30")
+    out.append(("why: one job, its runner lost: a runner fault, and its run to rerun",
+                faults and lines[0] == "WHY\t1\t8000"))
+    out.append(("why: the row for RERUNS.md names the date, the pull request, the run and the leg",
+                lines[-1] == f"ROW\t| 2026-11-30 | #857 | 8000 | {LEGS[15]} | none (runner fault: "
+                             f"lost communication with the server) | WHAT WAS DONE |"))
+    lines, faults = land_read.why(gh, R, "#857", [u_lost, u_test], "2026-11-30")
+    text = "\n".join(lines)
+    out.append(("why: a failing test beside a runner fault is not rerun by the tool",
+                not faults and lines[0] == "WHY\t0\t8000"))
+    out.append(("why: the failing tests are named, with the step and what each printed",
+                "step: adi_tests" in text and "failing test: adi_history_tests (Timeout)" in text
+                and "FAIL SC-313: the hidden editor starts unowned" in text))
+    out.append(("why: the row names every failing test of the leg",
+                f"| {HEAVY[1]} | adi_history_tests, adi_ui_shell_tests, adi_new_tests | WHAT WAS DONE |" in text))
+    u_none = gh.job_of(run, LEGS[0], LOG_COMPILE)
+    lines, faults = land_read.why(gh, R, "main", [u_none], "2026-11-30")
+    out.append(("why: a failure with no test named says so, and is not a runner fault",
+                not faults and "no failing test could be read" in "\n".join(lines)
+                and "| none read |" in lines[-1]))
+    lines, faults = land_read.why(gh, R, "#1", ["https://github.com/arieladi/Adi/actions/runs/900"],
+                                  "2026-11-30")
+    out.append(("why: a run that ended with no job is not a runner fault",
+                not faults and lines[0] == "WHY\t0\t900"))
+    out.append(("why: no job given is not a runner fault", land_read.why(gh, R, "#1", [], "x")[0][0] == "WHY\t0\t"))
+    out.append(("land_read.py why made only reads", only_reads(gh.calls)))
+
+    # Through its command line, as land_top.sh calls it.
+    gh = FakeGh().add("ci.yml", main_run()).add("ui.yml", main_ui_run())
+    with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()):
+        rc_ok = land_read.main(["main", "--repo", R], gh=gh)
+        rc_bad = land_read.main(["main", "--repo", R], gh=lambda a: (1, ""))
+    out.append(("land_read.py main exits 0 on an answer and 2 when GitHub cannot be read",
+                rc_ok == 0 and rc_bad == 2 and said.getvalue().startswith(f"MAIN\tGREEN\t{SHA_B}\t0\n")))
+    return out
+
+
+# ---------------------------------------------------------------------------
+
 def main() -> int:
-    fails = 0
-    for label, good in workflow_names():
+    land_checks.utf8_stdout()
+    fails = ran = 0
+    for label, good in [*workflow_names(), *path_checks(), *log_checks()]:
+        ran += 1
         fails += not good
         print(f"  {'ok  ' if good else 'FAIL'}  {label}")
-    for label, rollup, want, *kw in [*cases(), *stack_cases()]:
+    for label, rollup, want, *kw in [*cases(), *stack_cases(), *heavy_cases(), *missing_ui_cases()]:
+        kwargs = dict(kw[0]) if kw else {}
+        # The sample rollups say nothing about files; the cases that are about
+        # them pass their own. The rest change code, as most pull requests do.
+        if "files" not in kwargs and label not in NO_FILES:
+            kwargs["files"] = CODE
         try:
-            got = land_checks.decide(rollup, **(kw[0] if kw else {}))[0]
-        except TypeError as e:  # a decide() that takes no base or dispatched run
+            got = land_checks.decide(rollup, **kwargs)[0]
+        except TypeError as e:  # a decide() that takes no base, dispatched run or files
             got = f"error: {e}"
         mark = "ok  " if got == want else "FAIL"
+        ran += 1
         fails += got != want
         print(f"  {mark}  {label}: {got}" + ("" if got == want else f" (wanted {want})"))
+    for label, state, want, red in main_state_cases():
+        got = state["verdict"]
+        good = got == want and [n for _, n, _ in state["red"]] == red \
+            and (want != "RED" or bool(state["red"] or state["problems"]))
+        ran += 1
+        fails += not good
+        print(f"  {'ok  ' if good else 'FAIL'}  {label}: {got}"
+              + ("" if good else f" (wanted {want}, red {red}; got red {state['red']}, {state['problems']})"))
+    for label, good in read_checks():
+        ran += 1
+        fails += not good
+        print(f"  {'ok  ' if good else 'FAIL'}  {label}")
 
     # And through stdin, exactly as land_top.sh calls it: the pull request's
     # JSON, then (a stack top's) dispatched Step 7 UI run, if there is one.
-    pr_into_main = json.dumps({"statusCheckRollup": full_run()})
+    files = {"files": [{"path": p} for p in CODE], "changedFiles": len(CODE)}
+    pr_into_main = json.dumps({"statusCheckRollup": full_run(), "headRefOid": HEAD, **files})
     pr_stack_top = json.dumps({"statusCheckRollup": full_run(ui=False),
-                               "baseRefName": STACK, "headRefOid": HEAD}, indent=1)
+                               "baseRefName": STACK, "headRefOid": HEAD, **files}, indent=1)
+    pr_no_label = json.dumps({"statusCheckRollup": full_run(heavy=False), "headRefOid": HEAD, **files})
+    pr_cut_short = json.dumps({"statusCheckRollup": full_run(ui=False), "headRefOid": HEAD,
+                               "files": [{"path": ".github/workflows/ci.yml"}], "changedFiles": 143})
     run_green = json.dumps(dispatched([ui_job(UI_PLAN)] + [ui_job(n) for n in GUI]), indent=1)
-    for label, stdin, want in [
-            ("into main", pr_into_main, "LAND"),
-            ("stack top, Step 7 UI never ran", pr_stack_top, "UI"),
-            ("stack top, then its dispatched run", pr_stack_top + "\n" + run_green + "\n", "LAND")]:
+    for label, stdin, want, legs, missing in [
+            ("into main", pr_into_main, "LAND", 25, 0),
+            ("stack top, Step 7 UI never ran", pr_stack_top, "UI", 21, 0),
+            ("stack top, then its dispatched run", pr_stack_top + "\n" + run_green + "\n", "LAND", 25, 0),
+            ("no full-ci label", pr_no_label, "HEAVY", 23, 2),
+            ("no Step 7 UI run and a file list cut short", pr_cut_short, "UI", 21, 0)]:
         out = subprocess.run([sys.executable, "-I", str(HERE / "land_checks.py")],
-                             input=stdin, capture_output=True, text=True, encoding="utf-8")
-        fields = out.stdout.rstrip("\n").split("\t")
-        if out.returncode != 0 or len(fields) != 7 or fields[0] != want or fields[5] != "SUCCESS":
+                             input=stdin.encode("utf-8"), capture_output=True)
+        lines = out.stdout.decode("utf-8").replace("\r", "").rstrip("\n").split("\n")
+        fields = lines[0].split("\t")
+        rest = [l.split("\t") for l in lines[1:]]
+        good = (out.returncode == 0 and len(fields) == 7 and fields[0] == want
+                and fields[5] == "SUCCESS" and rest[:1] == [["HEAD", HEAD]]
+                and sum(1 for r in rest if r[0] == "LEG" and len(r) == 5) == legs
+                and [r[1] for r in rest if r[0] == "MISSING"] == HEAVY[:missing]
+                and all(r[0] in ("HEAD", "LEG", "MISSING") for r in rest))
+        ran += 1
+        if not good:
             print(f"  FAIL  stdin round trip, {label}: rc={out.returncode} {fields!r} "
-                  f"{out.stderr.strip()} (wanted {want})")
+                  f"{out.stderr.decode('utf-8', 'replace').strip()} (wanted {want}, {legs} legs)")
             fails += 1
         else:
-            print(f"  ok    stdin round trip, {label}: seven tab-separated fields, {want} first")
+            print(f"  ok    stdin round trip, {label}: seven tab-separated fields, {want} first, "
+                  f"then the head and {legs} legs")
     bad = subprocess.run([sys.executable, "-I", str(HERE / "land_checks.py")],
                          input="", capture_output=True, text=True)
+    ran += 1
     if bad.returncode == 0:
         print("  FAIL  empty input (gh failed) must exit non-zero so land_top.sh retries")
         fails += 1
     else:
         print("  ok    empty input exits non-zero")
 
-    print(f"\n{'FAILED' if fails else 'PASS'} -- {fails} problem(s)")
+    # Counted, so a run that silently checks less than it did is seen.
+    if ran < CHECKS_AT_LEAST:
+        print(f"  FAIL  only {ran} checks ran; there were {CHECKS_AT_LEAST} on 30 November")
+        fails += 1
+    print(f"\n{'FAILED' if fails else 'PASS'} -- {ran} checks, {fails} problem(s)")
     return 1 if fails else 0
+
+
+CHECKS_AT_LEAST = 185
+# Cases whose point is that the file list is NOT known.
+NO_FILES = {
+    "into main, no Step 7 UI run, files unknown: build it",
+    "no check, files unknown",
+    "stack top, Step 7 UI never ran: dispatch it",
+}
 
 
 if __name__ == "__main__":
