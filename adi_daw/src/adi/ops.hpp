@@ -124,6 +124,9 @@ struct OpReplayMetadata {
     std::span<const std::byte> inverse;
     bool hasInverse = false;
     bool asInverse = false;
+    // The original journal sequence when replaying over live state. Rebuilding
+    // from a stored root has already replaced any newer session-only placement.
+    std::optional<std::int64_t> liveSeq = std::nullopt;
 };
 
 /// What a handler is allowed to touch: the store, and the open database inside

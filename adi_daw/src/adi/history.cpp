@@ -107,7 +107,7 @@ std::optional<std::int64_t> childOf(SQLite::Database& db,
 }
 
 bool applyOne(OpContext& ctx, const ChainOp& recorded, bool asInverse, std::string& err,
-              detail::AppliedBatchBuilder* applied = nullptr) {
+              detail::AppliedBatchBuilder* applied = nullptr, bool fromStoredRoot = false) {
     const auto& opType = recorded.opType;
     const auto& cbor = asInverse ? recorded.inverse : recorded.payload;
     const auto* d = OpRegistry::instance().find(opType);
@@ -128,7 +128,8 @@ bool applyOne(OpContext& ctx, const ChainOp& recorded, bool asInverse, std::stri
     if (!payload) { err = "cannot decode payload for " + opType + ": " + err; return false; }
     OpContext replayContext{ctx.store, ctx.db};
     replayContext.replay = OpReplayMetadata{recorded.opType, recorded.inverse,
-                                           recorded.hasInverse, asInverse};
+                                           recorded.hasInverse, asInverse,
+                                           fromStoredRoot ? std::nullopt : std::optional{recorded.seq}};
     if (!target->apply(replayContext, *payload, err)) return false;
     return applied == nullptr || applied->append(ctx.store, opType, targetName, *payload,
         recorded.seq, recorded.txnId, asInverse, err);
@@ -270,7 +271,7 @@ bool moveBetween(OpContext& ctx, std::optional<std::int64_t> from,
             }
             // ReplayBaseReset invalidates the old runtime; do not invent an op
             // sequence for the full-state transition or its reconstruction.
-            if (!applyOne(ctx, up[i], false, err, nullptr))
+            if (!applyOne(ctx, up[i], false, err, nullptr, /*fromStoredRoot=*/true))
                 return false;
             ++applied;
         }

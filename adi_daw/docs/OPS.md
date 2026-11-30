@@ -420,6 +420,10 @@ The existing-row gesture producer requires an exactly round-trippable
 canonical typed row and preserves every tempo-event field except BPM. See
 `ENGINE-GESTURES.md`.
 
+`project.insertTimeSignature` accepts `{pos,num,den,id?}`.
+`project.removeTimeSignature` captures the row ID in its insert inverse so
+Undo restores the same event for earlier Arrangement edits.
+
 Native key changes and ADR-0178 tuning definitions use the explicit-ID
 payloads in `ENGINE-TUNING-EDITS.md`. Inserts never upsert. Replacing a tuning
 validates all existing selected degrees; deleting a referenced tuning refuses.
@@ -2209,6 +2213,8 @@ in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`
 independently of those positions and stay outside Undo. The default brace spans
 four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
 accepts a combined change outside Undo. Omitted bounds keep the current brace.
+Time-edit replay keeps a later explicit legacy brace placement even when its bounds
+match the recorded position. Switch-only operations leave placement ownership alone.
 `transport.setMetronome {on}` also stays outside Undo. A failed batch rolls back
 session metadata along with its ops. The Snapshot impact refreshes ProjectView
 and Session. Session applies loop changes on the driver at the next callback

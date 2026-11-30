@@ -330,11 +330,31 @@ bool splitInverse(OpContext& context,const Payload& payload,Payload& inverse,std
     try{validSplit(payload,Joining);return edit::inverseRows(context,payload,inverse,error);}
     catch(const std::exception& exception){error=exception.what();return false;}
 }
-// History moves the brace only when it still has the captured position. This
-// lets old sessions keep any brace placed later by a legacy transport command.
-// Replay also keeps the live legacy switch instead of writing an old flag.
-std::optional<Payload> replayedLoop(const Payload& stored,const Payload& expected,const Payload& after,
-                                   const Payload& region) {
+bool laterLoopPlacement(const OpContext &context, const Payload &current) {
+    if (!context.replay->liveSeq) return false;
+    SQLite::Statement rows(context.db, "SELECT payload FROM ops WHERE seq>? AND op_type='transport.setLoop' "
+                                       "AND tags='ephemeral' ORDER BY seq DESC");
+    rows.bind(1, *context.replay->liveSeq);
+    while (rows.executeStep()) {
+        const auto bytes = rows.getColumn(0);
+        if (bytes.getBytes() <= 0) continue;
+        const auto *data = static_cast<const std::byte *>(bytes.getBlob());
+        std::string error;
+        const auto request = decodeFromLog({data, static_cast<std::size_t>(bytes.getBytes())}, error);
+        if (!request || (!request->contains("start") && !request->contains("end"))) continue;
+        // An omitted bound keeps its live value. A switch-only command never
+        // supersedes the last explicit placement.
+        return (!request->contains("start") || request->at("start") == current.at("start")) &&
+               (!request->contains("end") || request->at("end") == current.at("end"));
+    }
+    return false;
+}
+
+// Matching coordinates are insufficient when the user placed the same brace
+// after this edit. Preserve that placement and always keep the live switch.
+std::optional<Payload> replayedLoop(const OpContext &context, const Payload& stored,const Payload& expected,
+                                   const Payload& after,const Payload& region) {
+    if (stored.is_null() && expected.is_null()) return after;
     try {
         if(!stored.is_string() || !expected.is_string())return std::nullopt;
         const auto now=Payload::parse(stored.get_ref<const std::string&>());
@@ -343,6 +363,7 @@ std::optional<Payload> replayedLoop(const Payload& stored,const Payload& expecte
            detail::signedInteger(now.at("start"))!=detail::signedInteger(left.at("start")) ||
            detail::signedInteger(now.at("end"))!=detail::signedInteger(left.at("end")))
             return std::nullopt;
+        if (laterLoopPlacement(context, now)) return std::nullopt;
         if (after.is_null() || region.at("on") == now.at("on")) return after;
         auto value=region;value["on"]=now.at("on");
         return Payload(value.dump());
@@ -367,15 +388,15 @@ bool arrangerApply(OpContext& context,const Payload& payload,std::string& error)
                 throw std::runtime_error("captured loop must retain its stored value");
             }
             if (context.replay) {
-                loop = replayedLoop(before, expected, after, region);
+                loop = replayedLoop(context, before, expected, after, region);
             } else {
                 if (before != expected) throw std::runtime_error("loop changed after edit preparation");
                 const bool storedSwitch = before.is_string() &&
                     Payload::parse(before.get_ref<const std::string&>()).at("on").get<bool>();
                 if (region.at("on").get<bool>() != storedSwitch)
                     throw std::runtime_error("A time edit cannot change the Loop switch. Use transport.setLoopEnabled.");
+                loop = after;
             }
-            if (!loop && before == expected) loop = after;
         }
         if(!payload.at("changes").empty() && !edit::applyRows(context,payload,error))return false;
         if(payload.at("changes").empty() && !payload.contains("loop"))throw std::runtime_error("arrangement edit is empty");

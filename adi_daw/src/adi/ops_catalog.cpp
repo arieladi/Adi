@@ -889,12 +889,14 @@ bool tempoRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::strin
 
 bool sigInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
-        SQLite::Statement st(c.db,
-            "INSERT INTO time_signature_map(pos_ticks, numerator, denominator) "
-            "VALUES (?,?,?)");
+        const bool explicitId = p.contains("id");
+        SQLite::Statement st(c.db, explicitId
+            ? "INSERT INTO time_signature_map(pos_ticks, numerator, denominator, id) VALUES (?,?,?,?)"
+            : "INSERT INTO time_signature_map(pos_ticks, numerator, denominator) VALUES (?,?,?)");
         st.bind(1, p.at("pos").get<std::int64_t>());
         st.bind(2, p.at("num").get<std::int64_t>());
         st.bind(3, p.at("den").get<std::int64_t>());
+        if (explicitId) st.bind(4, p.at("id").get<std::int64_t>());
         st.exec();
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
@@ -916,13 +918,14 @@ bool sigRemoveApply(OpContext& c, const Payload& p, std::string& err) {
 bool sigRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
     try {
         SQLite::Statement st(c.db,
-            "SELECT numerator, denominator FROM time_signature_map WHERE pos_ticks = ?");
+            "SELECT numerator, denominator, id FROM time_signature_map WHERE pos_ticks = ?");
         st.bind(1, p.at("pos").get<std::int64_t>());
         if (!st.executeStep()) { err = "no signature to capture"; return false; }
         inv = Payload::object();
         inv["pos"] = p.at("pos");
         inv["num"] = st.getColumn(0).getInt64();
         inv["den"] = st.getColumn(1).getInt64();
+        inv["id"] = st.getColumn(2).getInt64();
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -1423,7 +1426,8 @@ constexpr Field kFTempoIns[] = {{"pos", FieldType::Int, true},
 constexpr Field kFPos[] = {{"pos", FieldType::Int, true}};
 constexpr Field kFSigIns[] = {{"pos", FieldType::Int, true},
                               {"num", FieldType::Int, true},
-                              {"den", FieldType::Int, true}};
+                              {"den", FieldType::Int, true},
+                              {"id", FieldType::Int, false}};
 // CTL-02: the `routing` table's CHECK lists.
 constexpr std::string_view kRoutingEnds[] = {"track", "device", "hw_in", "hw_out"};
 constexpr std::string_view kRoutingKinds[] = {"main", "send", "sidechain", "vca", "cue"};
