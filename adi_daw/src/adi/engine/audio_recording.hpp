@@ -195,6 +195,7 @@ public:
     AudioInputRecorder& operator=(const AudioInputRecorder&)=delete;
     bool start(const AudioRecordingSpec&,std::string& error,AudioRecordingSinkFactory={});
     void stop(bool cancel=false);
+    void reportRefusedInput(std::int32_t frames) noexcept;
     /// Returns a result once the callback has moved past the stopped capture
     /// and the worker has drained/finalized it. A result is returned once.
     /// deviceStopped=true requires the driver already quiescent.

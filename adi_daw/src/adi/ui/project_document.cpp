@@ -3468,6 +3468,11 @@ void ProjectDocument::cancelMixerDrag() {
     (void)drag->cancel();
     synchronise();
 }
+void ProjectDocument::processDropout(std::int64_t, std::int32_t frames) noexcept {
+    if (captureReady_.load(std::memory_order_acquire))
+        session_.recording().reportRefusedInput(frames);
+}
+
 void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     externalInputMeter_->measure(io);
     // One render handle for the callback, so a Record start (`startPlayback`, which applies the saved

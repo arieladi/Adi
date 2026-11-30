@@ -869,6 +869,15 @@ void AudioInputRecorder::stop(bool cancel) {
     if(cancel){impl_->job->discardRequested=true;impl_->job->fail(RecordingFailure::Cancelled);}
     if(impl_->stoppedSeq==0){impl_->published->publish(std::make_unique<State>());impl_->stoppedSeq=impl_->published->publishedSeq();}
 }
+void AudioInputRecorder::reportRefusedInput(std::int32_t frames) noexcept {
+    SnapshotPublisher<State>::AudioRead state(*impl_->published);
+    if(!state.valid() || !state->job || frames<=0)return;
+    auto& job=*state->job;
+    if(job.failure.load(std::memory_order_relaxed)!=RecordingFailure::None ||
+       job.transportEnded.load(std::memory_order_relaxed))return;
+    job.skippedInput=static_cast<std::uint64_t>(frames);
+    job.fail(RecordingFailure::Discontinuity);
+}
 std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped) {
     auto& job=impl_->job;if(!job)return {};
     if(job->failure.load(std::memory_order_acquire)!=RecordingFailure::None || job->transportEnded.load(std::memory_order_acquire))stop();

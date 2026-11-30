@@ -122,6 +122,7 @@ public:
     /// and this makes it a `std::terminate` at the boundary that caused it
     /// instead of a corruption somewhere else.
     virtual void process(const AudioIo& io) noexcept = 0;
+    virtual void processDropout(std::int64_t, std::int32_t) noexcept {}
 
     /// Message thread, after the stream stops. Paired with `prepare`, and may
     /// be called without a preceding `prepare` when a device fails to open.

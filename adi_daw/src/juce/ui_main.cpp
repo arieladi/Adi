@@ -130,6 +130,10 @@ class LiveMidiProcessor final : public engine::BlockProcessor {
         if (load > 1.f)
             cpuEvents_.fetch_or(kMissedDeadline, std::memory_order_release);
     }
+    void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override {
+        if (document_)
+            document_->processDropout(streamStart, frames);
+    }
     void release() override {
         resetCpuLoad();
         if (output_)
