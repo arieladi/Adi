@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     env:
-      NAVIGATION_SOURCE: 'fa95e8b0656ef40024071da220fd3fd97f7d92bd'
+      NAVIGATION_SOURCE: '3efb9a84c48131d6c573b9c49ce6927e4e94725c'
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     steps:
