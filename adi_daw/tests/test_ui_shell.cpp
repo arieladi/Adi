@@ -8433,12 +8433,12 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto snapshot = document->view().current();
     const auto *track = snapshot ? snapshot->findTrack(2) : nullptr;
     const auto placed = root.midiClipForExport();
-    const auto hasSpan = [&](std::int64_t start, std::int64_t length) {
-        return track != nullptr && std::any_of(track->clips.begin(), track->clips.end(), [&](const auto &clip) {
+    const auto hasSpan = [](const engine::TrackNode *lane, std::int64_t start, std::int64_t length) {
+        return lane != nullptr && std::any_of(lane->clips.begin(), lane->clips.end(), [&](const auto &clip) {
             return clip != nullptr && clip->posTicks == start && clip->lengthTicks == length;
         });
     };
-    check(count() == 3 && hasSpan(0, beat) && hasSpan(beat, beat) && hasSpan(2 * beat, 2 * beat) &&
+    check(count() == 3 && hasSpan(track, 0, beat) && hasSpan(track, beat, beat) && hasSpan(track, 2 * beat, 2 * beat) &&
               placed != 0 && placed != original,
           "only the landed interval is replaced, with the before and after fragments retained");
     check(root.command(AppCommands::Undo) && count() == 1 &&
@@ -8464,7 +8464,13 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto clipsNamed = [&](const char *query) { return document->store().db().execAndGet(query).getInt(); };
     const auto tracksBeforeMixed = root.reader().tracks().size();
     const juce::String audioPath = juce::String::fromUTF8(media::pathUtf8(wave).c_str());
-    arrangement.canvas.filesDropped({drop[0], audioPath}, x, laneTop(root, 2) + 10);
+    {
+        // Start inside the long clip. The default adaptive grid at this zoom snaps the first beat to zero.
+        const juce::ScopedValueSetter<ArrangementGeometry::Grid> quarterGrid(
+            arrangement.geometry.grid, ArrangementGeometry::Grid{true, true, false, 0, 1.});
+        const auto mixedX = static_cast<int>(std::lround(arrangement.geometry.x(beat)));
+        arrangement.canvas.filesDropped({drop[0], audioPath}, mixedX, laneTop(root, 2) + 10);
+    }
     check(audioReady && History(document->store()).head() == beforeMixed && count() == 1,
           "a mixed Arrangement drop waits for audio capture before changing the MIDI track");
     AudioImport captured;
@@ -8479,9 +8485,11 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     root.captureAudio = {};
     root.frame();
     const auto bothLanded = [&] {
+        const auto *midiLane = root.reader().findTrack(2);
         return clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio' AND kind='audio' AND track_id<>2") == 1 &&
                clipsNamed("SELECT count(*) FROM clips WHERE name='Scale' AND kind='midi' AND track_id=2") == 1 &&
-               count() == 3 && root.reader().tracks().size() == tracksBeforeMixed + 1;
+               count() == 3 && hasSpan(midiLane, 0, beat) && hasSpan(midiLane, beat, beat) &&
+               hasSpan(midiLane, 2 * beat, 2 * beat) && root.reader().tracks().size() == tracksBeforeMixed + 1;
     };
     check(bothLanded(), "the mixed drop lands both kinds and preserves the two MIDI overlap survivors");
     check(root.command(AppCommands::Undo), "undo the mixed drop once");
