@@ -3470,13 +3470,21 @@ class AdiApplication final : public juce::JUCEApplication,
 
     // Save As uses the chosen song folder. Keep the existing project in use
     // until the owner has successfully switched its Store to the finished copy.
+    using CreateSaveFolder = std::function<bool(const std::filesystem::path &, std::error_code &)>;
     void saveAs(const juce::File &file, StoreFileCollision collision = StoreFileCollision::Fail,
-                const media::FileIdentity *expectedTarget = nullptr) {
+                const media::FileIdentity *expectedTarget = nullptr,
+                const CreateSaveFolder &createFolder = [](const std::filesystem::path &folder, std::error_code &error) {
+                    return std::filesystem::create_directory(folder, error);
+                }) {
         if (!document_ || !root_ || !window_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
+        if (audioExport_ || document_->exporting()) {
+            root_->say(kExportEditRefusal);
+            return;
+        }
         const auto path = pathFromUtf8(file.getFullPathName().toStdString());
         std::error_code folderError;
-        const bool created = std::filesystem::create_directory(path.parent_path(), folderError);
+        const bool created = createFolder(path.parent_path(), folderError);
         if (folderError) {
             root_->say("Cannot create the project folder: " + folderError.message());
             return;
@@ -3871,6 +3879,24 @@ class AdiApplication final : public juce::JUCEApplication,
             cancelAttempt();
             chooser_.reset();
 
+            std::vector<OpRequest> midiFixture(3);
+            midiFixture[0].opType = "track.create";
+            midiFixture[0].payload = {{"id", 815}, {"kind", "midi"}, {"name", "Chooser MIDI"}, {"index", 20}};
+            midiFixture[1].opType = "clip.create";
+            midiFixture[1].payload = {{"id", 816}, {"track", 815}, {"kind", "midi"},
+                                      {"pos", 0}, {"length", textproj::kWhole}};
+            midiFixture[2].opType = "note.insert";
+            midiFixture[2].payload = {{"clip", 816}, {"note", 1}, {"start", 0},
+                                      {"dur", textproj::kWhole / 2}, {"key", 60}};
+            const bool preparedMidi = root_->submitEdits(std::move(midiFixture)) && document_->synchronise();
+            root_->frame();
+            root_->arrangement.geometry.selection.clip = 816;
+            const bool midiChooser = preparedMidi && chooseMidiFile(true, false);
+            accept();
+            check(midiChooser && refused("dialog"), "an open Export MIDI Clip dialog excludes Audio Export");
+            cancelAttempt();
+            chooser_.reset();
+
             std::promise<BackupJobResult> backup;
             backupJob_ = backup.get_future();
             accept();
@@ -3905,6 +3931,17 @@ class AdiApplication final : public juce::JUCEApplication,
             accept();
             check(audioExport_ && document_->exporting(), "Audio Export is admitted when the file jobs finish");
             if (audioExport_) {
+                const auto newFolder = exportDoorsProbe_.getSiblingFile("Refused Song");
+                const auto newSong = newFolder.getChildFile("Refused Song.adi");
+                int folderAttempts = 0;
+                saveAs(newSong, StoreFileCollision::Fail, nullptr,
+                       [&](const std::filesystem::path &path, std::error_code &error) {
+                           ++folderAttempts;
+                           return std::filesystem::create_directory(path, error);
+                       });
+                check(folderAttempts == 0 && !newFolder.exists() && !projectSave_ &&
+                          root_->error().find("export") != std::string::npos,
+                      "Save As refuses before trying to create its destination folder");
                 collectAndExport(exportDoorsProbe_.getSiblingFile("Refused.zip"));
                 check(!export_.joinable(), "Audio Export refuses a new Collect and Export");
                 pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
@@ -4071,7 +4108,7 @@ class AdiApplication final : public juce::JUCEApplication,
         check(!chooser_ && !exportBatchProbe_.existsAsFile(), "the probe never opens a chooser or delivers audio");
         finish();
     }
-    bool chooseMidiFile(bool exporting) {
+    bool chooseMidiFile(bool exporting, bool showDialog = true) {
         if (chooser_ || !document_ || !root_)
             return false;
         const auto current = juce::File(juce::String::fromUTF8(reinterpret_cast<const char *>(
@@ -4100,6 +4137,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const juce::Component::SafePointer<AdiRootComponent> root(root_);
         chooser_ = std::make_unique<juce::FileChooser>(exporting ? "Export MIDI Clip" : "Import MIDI File",
                                                       suggested, exporting ? "*.mid" : "*.mid;*.smf");
+        if (!showDialog)
+            return true;
         const auto mode = exporting ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
                                     : juce::FileBrowserComponent::openMode;
         chooser_->launchAsync(mode | juce::FileBrowserComponent::canSelectFiles,
