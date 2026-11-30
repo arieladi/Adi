@@ -6197,6 +6197,17 @@ bool AdiRootComponent::setMetronomeSound(MetronomeSound sound) {
     return current->transport.metronomeOptions.sound == sound ||
            submitTransport(::adi::ui::setMetronomeOptions({{"sound", static_cast<int>(sound)}}));
 }
+bool AdiRootComponent::setMetronomeLevel(double db) {
+    const auto current = view_.current();
+    if (!current)
+        return fail("The metronome needs an open project.");
+    if (std::abs(current->transport.metronomeOptions.levelDb - db) < 1e-9)
+        return true;
+    auto edit = ::adi::ui::setMetronomeOptions({{"levelDb", db}});
+    edit.ops.front().opType = "transport.setMetronomeLevel";
+    edit.ops.front().label = "Change Metronome Level";
+    return submitTransport(std::move(edit));
+}
 bool AdiRootComponent::setCountIn(int bars) {
     const auto current = view_.current();
     if (!current)

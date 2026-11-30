@@ -584,12 +584,15 @@ struct CountInRun {
 };
 enum class Interrupt { none, restart, locate, deviceStop };
 CountInRun runCountIn(Precision width, std::int32_t latency, bool metronome, int frames,
-                      int callback = 128, Interrupt interrupt = Interrupt::none, int breakAt = 0) {
+                      int callback = 128, Interrupt interrupt = Interrupt::none, int breakAt = 0, double levelDb = 0.) {
     CountInRun run;
     Fixture f;
     check(f.op("transport.setCountIn", {{"bars", 1}}).ok &&
               f.op("transport.setMetronome", {{"on", metronome}}).ok,
           "latent count-in fixture saves its controls");
+    if (levelDb != 0.)
+        check(f.op("transport.setMetronomeOptions", {{"levelDb", levelDb}}).ok,
+              "the latent count-in fixture saves its click level");
     LatentSilence late(latency);
     Session session;
     session.setSourcesFor([&](std::int64_t id) {
@@ -703,6 +706,25 @@ void countInCompensated() {
               "the last count-in click's decay continues across the start of the roll");
         check(silent(run.audio, 119900, 50) && audible(run.audio, 119950, 80),
               "bar one's accent follows the near-beat latency exactly one beat later");
+
+        const auto loud = runCountIn(width, 23950, true, 96000 + 23950 + 24000, 128, Interrupt::none, 0, 12.);
+        const auto peak = [](const CountInRun& click, std::size_t start) {
+            constexpr std::size_t count = 128;
+            if (click.audio.size() < start + count)
+                return 0.f;
+            float maximum = 0.f;
+            for (const auto sample : std::span{click.audio}.subspan(start, count))
+                maximum = std::max(maximum, std::abs(sample));
+            return maximum;
+        };
+        check(loud.started && peak(run, 23950) > .75f && peak(run, 95950) > .7f && peak(run, 119950) > .75f,
+              "the raised nominal amplitude reaches the count-in, its tail and the rolling click");
+        for (const auto onset : {std::size_t{23950}, std::size_t{95950}, std::size_t{119950}})
+            check(peak(loud, onset) > .98f && peak(loud, onset) < 1.f,
+                  "the count-in, its tail and the rolling click use the soft ceiling at maximum level");
+        check(peak(loud, 96950) > .05f && peak(loud, 96950) > 5.f * peak(run, 96950) &&
+                  peak(loud, 96950) == peak(loud, 48950),
+              "the lengthened click decay crosses the roll start without a discontinuity");
 
         // Part (b) is the director's: above one beat the count-in keeps
         // today's immediate grid, and bar one is heard after the latency.

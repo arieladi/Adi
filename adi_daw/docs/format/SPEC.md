@@ -1239,7 +1239,8 @@ Loop switch. When that key is absent, the reader uses `transport.loop.on` from
 older files.
 `transport.metronomeOptions` is JSON with Boolean `recordingOnly` and
 `eighthNotes` fields, both off by default. Its integer `sound` selects
-Classic (0, default), Wood (1), or Bell (2).
+Classic (0, default), Wood (1), or Bell (2). The click-only `levelDb` accepts
+numbers from -70 to +12 dB, with a default of 0 dB for older projects.
 `transport.countIn` is a JSON integer in `0,1,2,4` bars (`0` is None).
 `transport.punch` is JSON `{"in": bool, "out": bool}`. Punch-In excludes audio
 before the loop brace. Punch-Out ends a linear recording at the other edge.
