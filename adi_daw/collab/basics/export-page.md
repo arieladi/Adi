@@ -1,31 +1,86 @@
 # The Export page, from its three sheets
 
-29 November 2026. The window seat builds the Export page from the three agreed sheets
-(`collab/window/design/proposals/export-1`, `export-2`, `export-3`), by ADR-0270 and ADR-0272. The order is the
-director's: sheet 1 whole first, with one "Show in folder" only, in the Status Bar line. Then sheet 2's four
-columns and presets, without the command line. Sheet 3 and the command line wait for the engine. The work
-started when #849 (the export seat's engine side: an export stops the song and blocks editing) merged.
+The window seat builds the Export page from the three agreed sheets
+(`collab/window/design/proposals/export-1`, `export-2`, `export-3`), by ADR-0270 and ADR-0272, and after an
+export the file in ADI's own Browser (ADR-0275 d3). The order is the director's: sheet 1 whole, then sheet 2's
+four columns and presets without the command line. Sheet 3 and the command line wait for the engine.
 
 Chain: `basics/export-page-chain`. This log: `basics/export-page-log`.
 
 | SC | Branch and head | What changed | How it was proved | State |
 |---|---|---|---|---|
-| SC-471, SC-470, SC-469 | `basics/export-page-chain` @ `e2c3e7a59` (the item: `c99f49a94`, then `land/basics-1129c` merged) | **Sheet 1, whole.** The Export page in its three states. **Set up:** What (Source; Range as Loop, Selection or Whole song; start and length; the tail; Render as Loop), File (WAV, AIFF, FLAC or MP3; the rate marked "(the project's)"; 16, 24 or 32 float; dither; a mono file too), Level (Off, Live's Normalize, or a LUFS target under a true-peak ceiling), Where (the file, and Choose...). "Before it starts" lists what keeps Export back (a choice the renderer cannot take; a track through a hardware MIDI output) and what the file will leave out (a plug-in that could not be loaded, bypassed as in playback: ADR-0270 d2). A line gives the length, time and size. Cancel and Export. **Running:** the page dimmed under the file's name, the bar, "Bar N of M", the percent with the time left, and Cancel. **Done:** the tick, "Norway.wav is written", its length, rate, depth, size and level, and Close only. **The one Show in folder** is the Status Bar's button on the line naming the file (renamed from "Show File", 98 wide as the sheet draws it). Export writes the file the page shows and asks before replacing one. A cancelled export closes the page. A failure before rendering keeps Set up with the problem listed. A file picked with Choose... is kept for the song when the page reopens. The default file follows the song after Save As. A shaped dither no longer blocks Export at 32-bit float, where no dither is applied. `render::unavailableForExport` (the engine seat's `render/queue.cpp`) names the unavailable plug-ins by the render's own filter. | `adi_ui_shell_tests` in Debug with no display (`env -u DISPLAY`): every row, its order and the sheet's measures; Range, File, Level and Where; "Before it starts"; the summary line; Running and Done; the Status Bar's one button; the ranges from the window; the written file's figures from a real render. CI's 27 UI suites, Debug, no display: all pass. `adi_ui_quit_export_tests` and `adi_ui_export_drop_tests`: pass. `adi_render_queue_tests` (a new check of `unavailableForExport`) and the other render and export suites: pass. `ctest -L acceptance`: `adi_acceptance_wts01_vst3` passes; `adi_acceptance_wts01` fails only check 6b ("Utility is not available through this built-in loader"), exactly as it does on main without this change, in a build with `ADI_WITH_PD=OFF` (the UI job's setting). A three-way review (correctness, fidelity to the sheet, tests and CI) ran before the commit; its 15 confirmed findings are fixed or listed below. | PR requested |
+| SC-471, SC-470, SC-469 | `basics/export-page-chain` @ `c99f49a94` (first pushed at `e2c3e7a59`) | **Sheet 1, whole.** Set up (What, File, Level, Where; "Before it starts"; the length, time and size; Cancel and Export), Running (the page dimmed, the bar, the bar of the song, the percent and time left, Cancel) and Done (the file written, its length, format, size and level, Close). | `adi_ui_shell_tests` in Debug with no display; CI's 27 UI suites; the export probes; a three-way review before the commit. | PR requested |
+| SC-471 | `basics/export-page-chain` @ `62f6386a4` (sheet 2 `7cfff7b91`, its review's fixes `a85fae851`) | **Sheet 2, the advanced side.** Simple or Advanced in the page's head strip; four columns (what to export, which parts, in which formats, names and what will be written); presets kept in the user's app data. One file for each source, part and format ticked, named as the list shows them and resolved by the renderer's own `resolveName`; two files that would take one name are refused by that name. A source that cannot be rendered is left out by its name with its files (ADR-0270 d2); "a text file listing what was exported" is written beside the files after their delivery is settled. | `exportAdvanced` in `adi_ui_shell_tests` (the four columns, the jobs, the refusals, the names, presets, the sheet's measures); the app's batch probe through the advanced side's admission; a second three-way review (28 findings confirmed, all fixed or listed below). | PR requested |
+| SC-470 | `basics/export-page-chain` @ `62f6386a4` (`f02378f2f`) | **Show in Browser (ADR-0275 d3).** The Status Bar's one button after an export opens ADI's Browser at the file's folder with the file selected (several files: the first). In a Place: the Place chosen, its folders opened, the file selected; a file not yet indexed asks for a rescan and is selected when it comes in. Outside every Place: under Current Project, selected. The Done note says the same. | `adi_ui_shell_tests`: a file in a Place, one not yet indexed, one outside every Place; the button's words fit its width. | PR requested |
+| — | `basics/export-page-chain` @ `11c0bfb9a`, `62f6386a4` | **Merges of main**: #853 (the export-safety follow-ups) and main at `787c4ebe3` (#854 to #857). The page keeps the safety work: the owner's admission check given to the page and first under "Before it starts", every track a batch asks for admitted (`batchAdmissionTracks`), Selected Tracks Only for a hardware-MIDI-only track, the doors closed to edits and saves while an export runs, delivery settled only after the cancellation and rollback checks. | The full headless suite and the window suites (below). | PR requested |
 
-Files of other seats touched: `src/adi/render/queue.cpp` and `queue.hpp` (engine: the shared filter for unavailable plug-ins), `src/adi/ui/export_choices.hpp` (export).
+Files of other seats touched: `src/adi/render/queue.cpp` and `queue.hpp` (engine: `unavailableForExport`, the
+render's own filter for unavailable plug-ins), `src/adi/ui/export_choices.hpp` and `export_preferences.hpp`
+(export), `src/juce/ui_browser.cpp` and `.hpp` (the Browser: `revealExported`).
 
-## For the director
+## Proof at `62f6386a4`
 
-Each is built as recommended, with the choice in one named place, unless you say otherwise.
+Linux, Debug, `ADI_WERROR=ON`, `ADI_WITH_JUCE=ON`, `ADI_WITH_PD=OFF`, `ADI_ACCEPTANCE=ON`, the whole tree built.
+With `DISPLAY` unset, `ctest -LE performance` passed **361 of 362** in 585 s, including all **21 window suites**
+(`adi_ui_*`) and the export-safety suites (render queue, tracked render queue, background budget, export while
+playing, export destination, jobs, separated stems, the export probes and the batch-MIDI probe). The one failure
+is the session suite's check 6b, the test's own fault in a build without Pd (win's ruling of 30 November).
+MSVC with warnings as errors: asked of the Windows checker at `62f6386a4` (see "For win").
 
-1. **The tail of reverbs and delays.** The sheet draws it on. The renderer stops at the range's end and cannot render a tail yet. The switch is on the page, starts off (as Live renders: no tail outside Render as Loop), and says why Export waits if it is turned on. *Recommendation: keep it off until the engine renders tails, then default it on as the sheet draws.*
-2. **A track through a hardware MIDI output keeps Export back.** The sheet draws Export lit beside that line. The engine refuses such an export (ADR-0270 d2: "it refuses or warns, by name"), so the page does not offer a button that would fail. *Recommendation: as built.*
-3. **The wording of that line** is the engine's ("Keys sends MIDI to hardware and needs real-time rendering."), not the sheet's ("'Keys' plays through a hardware MIDI output and cannot be exported."). *Recommendation: take the sheet's words in the engine's foreground message when the export seat next touches it.*
-4. **Loudness targets.** Live 12 has none. The page offers Off, Peak at 0 dB (Live's Normalize), and -14, -16 and -23 LUFS (streaming, podcasts, EBU R128), plus a target set in Settings. `kExportLoudnessTargets`. *Recommendation: as built.*
-5. **The level on Done.** The renderer measures only when a target is set, so the line appears only then. The peak it measures is true peak, so the unit is dBTP where the sheet says dBFS. *Recommendation: ask the engine for a measure-only pass on every export, so the line always shows, as the sheet draws.*
-6. **Dither at 32-bit float** is greyed, as Live greys it; the sheet does not say.
-7. **The page's height** is 700, to its content. The sheet draws it 870 tall below its title, mostly empty. Its title is the window's own title bar ("Export Audio"), not a strip drawn on the page. *Recommendation: as built.*
-8. **The default folder** is the song's folder, or the render folder set in Settings, as before. The sheet's example shows an "Exports" folder inside the song. *Recommendation: as built; an "Exports" folder would be a new Settings default.*
-9. **Sizes before the export** are estimates: PCM exactly, MP3 at 320 kbps, FLAC at about 60 % of PCM.
-10. **Done's note** reads "The Status Bar keeps this line, with Show in folder." in place of the sheet's drawing of that line with its own button, so the page shows no second Show in folder.
-11. **Live's choices the sheet leaves out** are no longer on the page: Include Return and Main Effects (sheet 2's "Each track as it reaches the mix" takes its place), Create Analysis File, Export Video, and Encode PCM and Encode MP3 (folded into the File type). They stay off.
+## Where the built page departs from the agreed sheets
+
+Win shows the director the built page beside the sheets. Nothing further departs from them until then.
+
+**Sheet 1 (export-1)**
+
+1. **The tail of reverbs and delays starts off;** the sheet draws it on. The renderer stops at the range's end
+   and cannot render a tail yet, so on it would keep Export back (it says why when turned on).
+2. **A track through a hardware MIDI output keeps Export back;** the sheet draws Export lit beside that line.
+   The engine refuses such an export (ADR-0270 d2).
+3. **That line is the engine's words** ("Keys sends MIDI to hardware and needs real-time rendering."), not the
+   sheet's ("'Keys' plays through a hardware MIDI output and cannot be exported.").
+4. **Loudness offers -14, -16 and -23 LUFS** besides Off and Peak at 0 dB (Live's Normalize). The sheet draws
+   only the chooser at "Off (as it plays)"; Live has no loudness target. `kExportLoudnessTargets`.
+5. **The level on Done shows only where the renderer measured it** (a loudness or peak target), and as true peak
+   in dBTP; the sheet draws "Peak -1.4 dBFS · -13.8 LUFS integrated" for every export.
+6. **Dither is greyed at 32-bit float,** as Live's is; the sheet does not say.
+7. **The page is 730 tall** (its head strip 30, its content, room for four lines under "Before it starts");
+   the sheet draws it 900 tall, mostly empty below "Before it starts".
+8. **Where starts at the song's folder** (or the render folder set in Settings), as before; the sheet's example
+   shows an "Exports" folder inside the song.
+9. **Sizes before the export are estimates:** PCM exactly, MP3 at 320 kbps, FLAC at about 60 % of PCM.
+10. **Done has no button of its own and its note reads "The Status Bar keeps this line, with Show in Browser."**
+    The sheet drew Show in folder on the page and in the Status Bar; the director's word and ADR-0275 d3 leave
+    one, in the Status Bar, showing the file in ADI's Browser.
+
+**Sheet 2 (export-2)**
+
+11. **No time estimate** after the count and size ("about 2 minutes"): the render's speed is not known before a
+    render runs, and a guess would be shown as a fact.
+12. **What the renderer cannot do yet is shown and refused by its reason,** where the sheet draws it working:
+    "Each track as it reaches the mix" (on in the sheet), "Each track dry, before the fader", "Returns printed
+    into the tracks that feed them", the count-in bar, a mono file beside each, the FLAC and MP3 cards ("MP3 to
+    listen" is ticked in the sheet), shaped dither, and the Date and Key tokens. Frozen tracks always render as
+    their freeze plays them.
+13. **With the two mix switches off (the default), each file is the track's own signal after its fader,**
+    without its sends, group or Main; the page does not say so in words.
+14. **A left-out line reads "Main is left out (2 files): Keys sends MIDI to hardware ..."**, naming the line
+    left out and why; the sheet's reads "'Keys' plays through a hardware MIDI output: its 8 files are left out."
+15. **The card editor is not on the sheet:** Edit and "+ Add a format" open the card in the column's place, its
+    rows as the Simple page's (28 apart, controls 230 wide), with Done and Remove.
+16. **The name's text between tokens changes in turn on a click** ("_", " - ", " ", "."), and a click on a token
+    takes it out; the sheet draws the chips but not how they are edited.
+17. **Presets are the user's only** (one file in the app's data); ADR-0205 d9 also names presets per project.
+18. **The page is 1872 wide and 690 tall on the advanced side,** with its buttons under the columns where the
+    sheet draws the command line (not built, by order). The window centres again on ADI's and stays on its screen.
+
+## For win
+
+- **The Browser's right-click reaches the computer's folder already:** "Show in File Manager" on a file row and
+  on a Place (`BrowserPanel::addRevealItem`). Live's is named "Show in Explorer" / "Show in Finder"; nothing was
+  built or renamed here.
+- **The session suite's check 6b** ("Utility is not available through this built-in loader") fails in a build
+  without Pd, as on main: recorded by win as the test's, not fixed on this chain.
+- **The Windows checker:** MSVC with warnings as errors at `62f6386a4` is asked of it; its row is in
+  `basics/wincheck-log`. Locally, clang's `-Wshadow-all` found no local hiding another local, a parameter, a
+  member or a namespace name in the new code, and no variable is named small, near, far, min or max.
