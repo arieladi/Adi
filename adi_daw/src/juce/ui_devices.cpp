@@ -7,6 +7,7 @@
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/media/media_ops.hpp"
+#include "juce/builtin_samples.hpp"
 #include "juce/pd_declarations.hpp"
 #include "mix_eq_host.hpp"
 #include "adi/mix/eq/Preview.hpp"
@@ -20,6 +21,18 @@ constexpr int kLoadIssueHeight = 48;
 constexpr const char *kPluginUnavailable = "Plug-in unavailable";
 constexpr const char *kPlaybackProblemDescription =
     "This device has a playback problem. See Playback Problems in the Status Bar.";
+bool isColorCab(const DevicePanelData &data) noexcept {
+    return data.format == "internal" && data.uid == "org.adidaw.builtin.color-cab";
+}
+const char *deviceParameterHelp(const DevicePanelData &device, const panel::Record &parameter) noexcept {
+    if (device.format == "internal" && device.uid == "org.adidaw.builtin.chord-comb") {
+        if (parameter.id == "4")
+            return "Darkens the ringing sound and makes its higher harmonics fade sooner.";
+        if (parameter.id == "2")
+            return "Saw rings on every harmonic. Square rings on the odd harmonics only.";
+    }
+    return nullptr;
+}
 }
 ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const panel::Record &r,
                                    double defaultNormalized)
@@ -84,13 +97,20 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
 ParameterControl::~ParameterControl() = default;
 bool ParameterControl::gesture(engine::ParamEventKind kind, double v) {
     if (kind != engine::ParamEventKind::End && !isEnabled()) return false;
-    return parameterGesture ? parameterGesture(parameter, kind, v) : strip.edit(device, parameter, kind, v);
+    const SafePointer<ParameterControl> alive(this);
+    const bool accepted = parameterGesture ? parameterGesture(parameter, kind, v) : strip.edit(device, parameter, kind, v);
+    if (alive && accepted && kind == engine::ParamEventKind::Begin)
+        strip.root.followDeviceAutomation(device, parameter);
+    if (alive && accepted && kind == engine::ParamEventKind::End)
+        chooseCardControl();
+    return accepted;
 }
 bool ParameterControl::keyPressed(const juce::KeyPress &k) {
-    // Live 12 manual 41.6: Return to Default is Delete. Backspace with it, as the device's own
-    // Delete takes both. Handled here, a Delete on a clicked knob never removes the device.
+    // Live's Configure edits the panel. Outside Configure these are the knob's Return to Default.
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) {
-        returnToDefault();
+        auto *owner = findParentComponentOfClass<DevicePanelView>();
+        if (!owner || !owner->deleteConfigureParameter(parameter))
+            returnToDefault();
         return true; // A refused reset must not bubble into deleting the device or its track.
     }
     if (!record || record->shape != panel::Shape::Continuous || k.getModifiers().isAnyModifierKeyDown())
@@ -131,16 +151,31 @@ bool ParameterControl::setOnce(double normalized) {
     const bool applied = gesture(engine::ParamEventKind::Value, normalized);
     return alive && gesture(engine::ParamEventKind::End, normalized) && applied;
 }
-void ParameterControl::present(const panel::Record &r, double defaultNormalized) {
+void ParameterControl::present(const panel::Record &r, double defaultNormalized, const char *authoredHelp) {
     record = &r;
     defaultValue = std::isfinite(defaultNormalized) ? std::clamp(defaultNormalized, 0.0, 1.0) : 0.0;
     setEnabled(!r.missing);
     const juce::String label = r.name + (r.missing ? " (missing)" : "");
-    if (name.getText() != label) {
+    const bool labelChanged = name.getText() != label;
+    if (labelChanged) {
         name.setText(label, juce::dontSendNotification);
         setTitle(label);
-        setTooltip(r.missing ? "This parameter is missing from the plug-in."
-                             : "A parameter of the plug-in, in its own words.");
+    }
+    if (labelChanged || authoredHelp_ != authoredHelp) {
+        const auto *help = r.missing ? "This parameter is missing from the plug-in." : authoredHelp;
+        setTooltip(help ? juce::String(help)
+                        : format == "internal" ? label : juce::String("A parameter of the plug-in, in its own words."));
+        // The Info View takes the nearest tooltip client, including the actual control.
+        if (authoredHelp || authoredHelp_) {
+            const auto update = [&](auto &control) {
+                control.setTitle(authoredHelp ? label : juce::String());
+                control.setTooltip(authoredHelp ? help : "");
+            };
+            update(slider);
+            update(toggle);
+            update(menu);
+        }
+        authoredHelp_ = authoredHelp;
     }
     const juce::String text = r.text.empty() ? juce::String(r.playing, 3) : juce::String(r.text);
     if (value.getText() != text)
@@ -169,16 +204,38 @@ void ParameterControl::present(const panel::Record &r, double defaultNormalized)
     }
 }
 void ParameterControl::mouseDown(const juce::MouseEvent &e) {
+    if (e.eventComponent == this) {
+        if (auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent())) {
+            panel->parameterReorder_.reset();
+            if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && name.getBounds().contains(e.getPosition())) {
+                const auto safe = SafePointer<ParameterControl>(this);
+                if (panel->beginParameterReorder(parameter) || !safe)
+                    return;
+            }
+        }
+    }
     if (e.mods.isPopupMenu()) {
         if (e.eventComponent == this || e.eventComponent == &slider || e.eventComponent == &toggle ||
-            e.eventComponent == &menu || menu.isParentOf(e.eventComponent))
+            e.eventComponent == &menu || menu.isParentOf(e.eventComponent) ||
+            (cardControl_ && isParentOf(e.eventComponent)))
             showMenu();
-    } else if (e.mods.isLeftButtonDown() && strip.root.automationMode() && record && !record->missing) {
-        if (const auto target = strip.root.deviceAutomationTarget(device, parameter))
-            strip.root.showAutomation(target->first, target->second);
+    } else if (e.mods.isLeftButtonDown() && isEnabled() && record && !record->missing)
+        strip.root.followDeviceAutomation(device, parameter);
+}
+void ParameterControl::mouseUp(const juce::MouseEvent &e) {
+    if (e.eventComponent == this) {
+        if (auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent())) {
+            const bool labelClick = name.getBounds().contains(e.getPosition()) &&
+                                    !e.source.hasMovedSignificantlySincePressed();
+            panel->endParameterReorder(parameter, e.getEventRelativeTo(panel).getPosition(),
+                                       e.getDistanceFromDragStart(), labelClick);
+        }
     }
 }
 void ParameterControl::mouseDoubleClick(const juce::MouseEvent &e) {
+    if (e.eventComponent == this && name.getBounds().contains(e.getPosition()))
+        if (const auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent()); panel && panel->configureSession_)
+            return;
     if (!e.mods.isPopupMenu() && record && record->shape == panel::Shape::Continuous)
         returnToDefault();
 }
@@ -206,6 +263,7 @@ void ParameterControl::showMenu() {
         m.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this));
 }
 void ParameterControl::resized() {
+    if (layoutCardControl()) return;
     if (getHeight() < 48) {
         const int half = getHeight() / 2;
         const int side = std::min(24, getHeight());
@@ -231,6 +289,7 @@ void ParameterControl::resized() {
 void ParameterControl::paint(juce::Graphics &g) {
     if (!record)
         return;
+    paintCardControl(g);
     // The automation LED (Live 12 manual 25.4): lit red while the control follows its lane, and off
     // when its automation is overridden, so an unlit LED is what says "overridden" until the
     // side-by-side measurement (parity-7.4 row 11). Dim, not absent, so the control still reads as
@@ -250,6 +309,11 @@ void ActivatorButton::paintButton(juce::Graphics &g, bool over, bool) {
     g.fillEllipse(r);
     g.setColour(over ? look::text : look::outline);
     g.drawEllipse(r.reduced(0.5f), 1.f);
+}
+void ActivatorButton::mouseUp(const juce::MouseEvent &e) {
+    if (isDown() && isOver() && deferMouseClick && deferMouseClick(e))
+        setState(buttonNormal);
+    juce::ToggleButton::mouseUp(e);
 }
 void WrenchButton::paintButton(juce::Graphics &g, bool over, bool) {
     // A wrench: a handle across the box, an open jaw at its head.
@@ -367,6 +431,8 @@ void SampleTile::choose(const DeclaredSlot &choice) {
     clear.setTooltip("Empties the " + slotName + " slot: one undo step.");
     refresh();
     repaint();
+    if (cardCompact_)
+        if (auto *panel = getParentComponent()) panel->repaint();
 }
 void SampleTile::refresh() {
     const auto next = sampleSlot(strip_.root.reader().get(), device, slot);
@@ -402,21 +468,125 @@ void SampleTile::refresh() {
         repaint(waveformBounds());
     }
 }
+void SampleTile::setCardPresentation(bool compact, std::optional<CardPlayback> playback) {
+    compact = compact && !playback;
+    const bool layoutChanged = cardCompact_ != compact;
+    if (!layoutChanged && cardPlayback_ == playback) return;
+    cardCompact_ = compact;
+    cardPlayback_ = playback;
+    if (!cardPlayback_) {
+        trimDrag_.reset();
+        cardTrimGesture = {};
+    }
+    if (layoutChanged) resized();
+    repaint();
+}
+int SampleTile::cardSideWidth() const noexcept {
+    return slots_.size() > 1 ? 180 : 83;
+}
+std::size_t SampleTile::colorCabSize() const noexcept {
+    return presented_ && presented_->colorCabSize ? presented_->colorCabSize : device::kColorCabDefaultSize;
+}
 void SampleTile::resized() {
+    if (cardCompact_) {
+        const int centre = getHeight() / 2;
+        const int actions = slots_.size() > 1 ? 100 : 4;
+        slotChooser.setBounds(4, std::max(2, centre - 9), 91, 18);
+        hotSwapButton.setBounds(actions, std::max(2, centre - 8), 17, 15);
+        reveal.setBounds(actions + 19, std::max(2, centre - 8), 17, 15);
+        clear.setBounds(actions + 39, std::max(3, centre - 7), 36, 13);
+        return;
+    }
     slotChooser.setBounds(3, 2, getWidth() - 6, 17);
     hotSwapButton.setBounds(4, getHeight() - 18, 17, 15);
     reveal.setBounds(26, getHeight() - 18, 17, 15);
     clear.setBounds(getWidth() - 40, getHeight() - 17, 36, 13);
 }
 juce::Rectangle<int> SampleTile::fileNameBounds() const noexcept {
+    if (cardPlayback_)
+        return getLocalBounds().withTrimmedLeft(49).withTrimmedRight(41).removeFromBottom(17);
+    if (cardCompact_) {
+        const auto caption = getLocalBounds().withTrimmedLeft(cardSideWidth() + 3).withTrimmedRight(6);
+        if (getHeight() < 38) return caption.withWidth(std::min(101, caption.getWidth()));
+        return caption.withY(caption.getBottom() - 14).withHeight(14);
+    }
     return getLocalBounds().reduced(6, 0).withTrimmedTop(20).withHeight(14);
 }
 juce::Rectangle<int> SampleTile::waveformBounds() const noexcept {
+    if (cardPlayback_)
+        return getLocalBounds().reduced(6, 0).withTrimmedTop(5).withTrimmedBottom(19);
+    if (cardCompact_) {
+        const bool sideCaption = getHeight() < 38 && state_ == State::Loaded;
+        return getLocalBounds().withTrimmedLeft(cardSideWidth() + (sideCaption ? 106 : 0)).withTrimmedRight(5)
+                               .withTrimmedTop(3).withTrimmedBottom(getHeight() >= 38 ? 14 : 3);
+    }
     return getLocalBounds().reduced(6, 0).withTrimmedTop(35).withTrimmedBottom(20);
 }
 void SampleTile::mouseDown(const juce::MouseEvent &event) {
-    if (event.mods.isLeftButtonDown())
-        focusIfShowing(*this);
+    if (!event.mods.isLeftButtonDown()) return;
+    focusIfShowing(*this);
+    const auto waveform = waveformBounds();
+    if (!cardPlayback_ || !cardTrimGesture || state_ != State::Loaded || waveform.getWidth() < 2 ||
+        !waveform.expanded(4, 2).contains(event.getPosition())) return;
+    const double pixelSpan = static_cast<double>(waveform.getWidth() - 1);
+    const double position = static_cast<double>(event.x - waveform.getX());
+    const double startDistance = std::abs(position - pixelSpan * cardPlayback_->start);
+    const double endDistance = std::abs(position - pixelSpan * cardPlayback_->end);
+    if (std::min(startDistance, endDistance) > 8.) return;
+    const bool start = startDistance == endDistance ? event.y < waveform.getCentreY() : startDistance < endDistance;
+    TrimDrag drag{start ? "2" : "3", start ? cardPlayback_->start : cardPlayback_->end, event.x};
+    const auto edit = cardTrimGesture;
+    const auto alive = SafePointer<SampleTile>(this);
+    if (edit(drag.parameter, engine::ParamEventKind::Begin, drag.initial) && alive)
+        trimDrag_ = std::move(drag);
+}
+void SampleTile::mouseDrag(const juce::MouseEvent &event) {
+    if (!trimDrag_ || !cardTrimGesture || !cardPlayback_) return;
+    const auto drag = *trimDrag_;
+    const double width = static_cast<double>(std::max(1, waveformBounds().getWidth() - 1));
+    const double normalized = std::clamp(drag.initial + static_cast<double>(event.x - drag.origin) / width, 0., 1.);
+    const auto edit = cardTrimGesture;
+    const auto alive = SafePointer<SampleTile>(this);
+    if (!edit(drag.parameter, engine::ParamEventKind::Value, normalized) && alive) trimDrag_.reset();
+}
+void SampleTile::mouseUp(const juce::MouseEvent &) {
+    if (!trimDrag_) return;
+    const auto drag = std::move(*trimDrag_);
+    trimDrag_.reset();
+    const auto edit = cardTrimGesture;
+    if (edit) edit(drag.parameter, engine::ParamEventKind::End, drag.initial);
+}
+void SampleTile::paintCardPlayback(juce::Graphics &graphics) const {
+    const auto waveform = waveformBounds().toFloat();
+    if (!cardPlayback_ || waveform.getWidth() < 2.f || waveform.isEmpty()) return;
+    const auto xAt = [&](double normalized) {
+        return waveform.getX() + (waveform.getWidth() - 1.f) * static_cast<float>(std::clamp(normalized, 0., 1.));
+    };
+    const float start = xAt(cardPlayback_->start);
+    const float end = xAt(cardPlayback_->end);
+    const auto colour = juce::Colour(0xffffaa38);
+    const float top = waveform.getY();
+    graphics.saveState();
+    graphics.reduceClipRegion(waveform.toNearestInt());
+    if (cardPlayback_->loop) {
+        const double effectiveEnd = std::lerp(cardPlayback_->start, std::max(cardPlayback_->start, cardPlayback_->end),
+                                              cardPlayback_->length);
+        const double loopStart = std::lerp(effectiveEnd, cardPlayback_->start, cardPlayback_->loopLength);
+        const float left = xAt(loopStart);
+        const float width = xAt(effectiveEnd) - left;
+        graphics.setColour(colour.withAlpha(.12f));
+        graphics.fillRect(left, top, width, waveform.getHeight());
+        graphics.setColour(colour.withAlpha(.85f));
+        graphics.fillRoundedRectangle(left, top, width, 3.f, 1.5f);
+    }
+    graphics.setColour(colour);
+    for (const float marker : {start, end})
+        graphics.drawLine(marker + .5f, top, marker + .5f, waveform.getBottom(), 1.f);
+    juce::Path markerFlags;
+    markerFlags.addTriangle(start, top, start + 7.f, top, start, top + 7.f);
+    markerFlags.addTriangle(end + 1.f, top, end - 6.f, top, end + 1.f, top + 7.f);
+    graphics.fillPath(markerFlags);
+    graphics.restoreState();
 }
 void SampleTile::paint(juce::Graphics &g) {
     // A drop well, as Live's sample tiles: the slot's name, then its state.
@@ -440,17 +610,19 @@ void SampleTile::paint(juce::Graphics &g) {
     // Light text on the dark display, as a device's display draws it.
     g.setColour(look::textOnBand);
     g.setFont(look::font(11.5f, true));
-    if (!slotChooser.isVisible())
+    if (!slotChooser.isVisible() && !cardPlayback_ && (!cardCompact_ || getHeight() >= 43))
         g.drawText(slotName, 6, 3, getWidth() - 12, 14, juce::Justification::centredLeft);
     g.setFont(look::font(11.f));
     if (state_ != State::Loaded) {
         const bool missing = state_ == State::Missing;
         g.setColour(missing ? juce::Colour(0xffe5352b) : juce::Colour(0xff8a8a8a));
-        g.drawFittedText(missing ? "File missing" : "Drop a sample", 6, 18, getWidth() - 12,
-                         std::max(14, getHeight() - 38), juce::Justification::centred, 2);
+        const auto emptyMessage = cardCompact_ || cardPlayback_ ? waveformBounds()
+            : juce::Rectangle<int>(6, 18, getWidth() - 12, std::max(14, getHeight() - 38));
+        g.drawFittedText(missing ? "File missing" : "Drop a sample", emptyMessage, juce::Justification::centred, 2);
         return;
     }
     g.drawText(fileName_, fileNameBounds(), juce::Justification::centredLeft, true);
+    paintCardPlayback(g);
     const auto area = waveformBounds();
     if (!peaks_ || peaks_->channels == 0 || area.isEmpty()) return;
     const auto channels = std::min(peaks_->channels, 2u);
@@ -1051,6 +1223,70 @@ void DevicePanelView::finishEqEdit(bool cancel) {
     }
 }
 
+struct DevicePanelView::ColorCabControls {
+    juce::ComboBox size;
+    juce::Label status;
+};
+
+juce::ComboBox *DevicePanelView::colorCabSizeControl() noexcept {
+    return colorCab_ ? &colorCab_->size : nullptr;
+}
+const juce::Label *DevicePanelView::colorCabBuildStatus() const noexcept {
+    return colorCab_ ? &colorCab_->status : nullptr;
+}
+void DevicePanelView::makeColorCabControls() {
+    colorCab_ = std::make_unique<ColorCabControls>();
+    auto &size = colorCab_->size;
+    size.setTitle("Size");
+    size.setTooltip("A longer filter follows the sample's colour more closely. "
+                    "Each choice shows its convolution work relative to 64 taps.");
+    const auto separator = juce::String::fromUTF8(" · ");
+    const auto work = juce::String::fromUTF8("× work");
+    for (const auto taps : device::kColorCabSizes)
+        size.addItem("Size " + juce::String(static_cast<int>(taps)) + separator +
+                         juce::String(static_cast<int>(taps / device::kColorCabSizes.front())) + work,
+                     static_cast<int>(taps));
+    addAndMakeVisible(size);
+    size.onChange = [this] {
+        const auto safe = SafePointer<DevicePanelView>(this);
+        const auto taps = static_cast<std::size_t>(colorCab_->size.getSelectedId());
+        if (taps != 0 && sample && taps != sample->colorCabSize() &&
+            data && validTarget() && strip.validExpected(*data) && strip.resizeColorCab)
+            strip.resizeColorCab(*data, taps);
+        if (safe) safe->refreshColorCabControls();
+    };
+    auto &status = colorCab_->status;
+    status.setText(juce::String::fromUTF8("Building new colour…"), juce::dontSendNotification);
+    status.setTitle("Building new colour");
+    status.setFont(look::font(11.f));
+    status.setColour(juce::Label::textColourId, look::text);
+    status.setInterceptsMouseClicks(false, false);
+    status.setJustificationType(juce::Justification::centredLeft);
+    addChildComponent(status);
+    refreshColorCabControls();
+}
+void DevicePanelView::placeColorCabControls(juce::Rectangle<int> size, juce::Rectangle<int> status) {
+    if (!colorCab_)
+        return;
+    colorCab_->size.setBounds(size);
+    colorCab_->status.setBounds(status);
+}
+void DevicePanelView::refreshColorCabControls() {
+    if (!colorCab_ || !sample)
+        return;
+    const bool building = strip.colorCabBuilding && strip.colorCabBuilding(id);
+    auto &size = colorCab_->size;
+    const auto taps = static_cast<int>(sample->colorCabSize());
+    if (size.getSelectedId() != taps)
+        size.setSelectedId(taps, juce::dontSendNotification);
+    const bool editable = data && data->available && static_cast<bool>(strip.resizeColorCab) && !building;
+    if (size.isEnabled() != editable)
+        size.setEnabled(editable);
+    const bool statusVisible = building && !strip.folded(id);
+    if (colorCab_->status.isVisible() != statusVisible)
+        colorCab_->status.setVisible(statusVisible);
+}
+
 DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, bool mixCard)
     : id(d.id), mixCard_(mixCard), strip(s) {
     // The title is the bar's text, not a box (Live's device title).
@@ -1063,6 +1299,8 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
         // Take focus after handling the title press. A Shift click needs the old anchor.
         setMouseClickGrabsKeyboardFocus(false);
         title.setMouseClickGrabsKeyboardFocus(false);
+        enabled.addMouseListener(this, false);
+        enabled.deferMouseClick = [this](const juce::MouseEvent &e) { return deferFoldedActivator(e); };
     }
     addAndMakeVisible(title);
     addAndMakeVisible(enabled);
@@ -1114,6 +1352,8 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
         if (!validTarget()) return;
         if (nativeFunction()) cancelInteractions();
         if (!safe || !safe->validTarget() || !safe->data) return;
+        safe->strip.root.followDeviceAutomation(safe->id, std::string(kDeviceActivatorParamRef));
+        if (!safe || !safe->data) return;
         const bool requested = safe->nativeFunction() ? !safe->data->enabled : safe->enabled.getToggleState();
         if (!safe->strip.setEnabledExpected(*safe->data, requested) && safe && safe->data)
             safe->enabled.setToggleState(safe->data->enabledNow(), juce::dontSendNotification);
@@ -1129,6 +1369,7 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
     present(d);
 }
 DevicePanelView::~DevicePanelView() {
+    endBuiltinGraph(true);
     finishEqEdit(true);
     endFunctionParameter();
     endInteraction(Interaction::Text);
@@ -1163,7 +1404,9 @@ void DevicePanelView::cancelInteractions() {
     selectOnRelease_ = false;
     startedDeviceDrag_ = false;
     const auto safe = SafePointer<DevicePanelView>(this);
-    if (configureSession_) closeConfigure();
+    if (configuring && data && data->plugin) closeConfigure();
+    if (!safe) return;
+    endBuiltinGraph(true);
     if (!safe) return;
     if (eqPreview_) eqPreview_->hovered = -1;
     finishEqEdit(true);
@@ -1423,6 +1666,8 @@ bool DevicePanelView::setParameterPageEnabled(const std::string &page, bool on) 
     const double before = record->playing, desired = on ? 1. : 0.;
     const auto safe = SafePointer<DevicePanelView>(this);
     if (!editFunctionParameter(parameter, engine::ParamEventKind::Begin, before) || !safe) return false;
+    safe->strip.root.followDeviceAutomation(safe->id, parameter);
+    if (!safe) return false;
     const bool accepted = editFunctionParameter(parameter, engine::ParamEventKind::Value, desired);
     if (!safe) return accepted;
     editFunctionParameter(parameter, engine::ParamEventKind::End, desired);
@@ -1453,9 +1698,9 @@ bool DevicePanelView::presentParameterPages(const DevicePanelData &next) {
             pages.push_back({"eq", "EQ", {}});
     }
     const bool eqFamily = eqPresentation(next);
-    const auto order = [eqFamily](const std::string &id) {
-        return eqFamily ? (id == "eq" ? 0 : id == "carve" ? 1 : id == "focus" ? 2 : 3)
-                        : (id == "clip" ? 0 : id == "limiter" ? 1 : 2);
+    const auto order = [eqFamily](const std::string &pageId) {
+        return eqFamily ? (pageId == "eq" ? 0 : pageId == "carve" ? 1 : pageId == "focus" ? 2 : 3)
+                        : (pageId == "clip" ? 0 : pageId == "limiter" ? 1 : 2);
     };
     std::stable_sort(pages.begin(), pages.end(), [&](const auto &a, const auto &b) { return order(a.id) < order(b.id); });
     bool same = pages.size() == parameterPages.size();
@@ -1506,7 +1751,12 @@ bool DevicePanelView::presentParameterPages(const DevicePanelData &next) {
 void DevicePanelView::visibilityChanged() {
     if (isShowing()) return;
     const auto safe = SafePointer<DevicePanelView>(this);
-    if (configureSession_) closeConfigure();
+    endBuiltinGraph(true);
+    if (!safe) return;
+    if (builtinCard_) endFunctionParameter();
+    if (!safe) return;
+    frameBuiltinCard({});
+    if (configuring && data && data->plugin) closeConfigure();
     if (!safe) return;
     releaseEqSpectrum();
     if (!safe) return;
@@ -1537,9 +1787,11 @@ void DevicePanelView::updateTitleTooltip() {
     if (!data)
         return;
     const auto &d = *data;
-    auto hint = juce::String("Double-click to fold; right-click for device commands.\n") +
-                      (d.available ? "Latency: " + juce::String(d.latency) + " samples."
-                                   : juce::String("This device is unavailable."));
+    auto hint = juce::String("Double-click to fold; right-click for device commands.");
+    if (!d.available)
+        hint += "\nThis device is unavailable.";
+    else if (!isColorCab(d))
+        hint += "\nLatency: " + juce::String(d.latency) + " samples.";
     if (nativeFunction()) hint += "\nNative Mix View function; drag the name to move it within this channel.";
     if (mixCard_ && eqPresentation(d))
         hint += "\nSelect a band, then drag its frequency or gain handle.";
@@ -1559,9 +1811,12 @@ void DevicePanelView::present(const DevicePanelData &d) {
     updateEqPreview(d);
     const bool bypassChanged = data != nullptr && data->enabledNow() != d.enabledNow();
     data = &d;
-    if (configureSession_) {
+    if (configuring) {
         const auto safe = SafePointer<DevicePanelView>(this);
-        queueConfigureTouch(d);
+        if (!allowsConfigure())
+            closeConfigure();
+        else if (configureSession_)
+            queueConfigureTouch(d);
         if (!safe) return;
     }
     if (bypassChanged)
@@ -1589,7 +1844,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
         std::vector<SampleTile::DeclaredSlot> slots;
         for (const auto &declared : device::parsePdDeclarations(builtinDeclarations(d.uid)).samples)
             slots.push_back({declared.id, juce::String(declared.name)});
-        if (slots.empty() && d.uid == "org.adidaw.builtin.color-cab")
+        if (slots.empty() && isColorCab(d))
             slots.push_back({1, "Impulse"});
         if (!slots.empty()) {
             sample = std::make_unique<SampleTile>(strip, id, std::move(slots));
@@ -1598,17 +1853,16 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 if (data && sample) requestHotSwap(*data, sample->slot, menuEpoch_);
             };
             addAndMakeVisible(*sample);
+            if (isColorCab(d)) makeColorCabControls();
             resized();
         }
     }
-    const bool swapVisible = !strip.folded(id) && canHotSwap();
-    if (hotSwapButton.isVisible() != swapVisible)
-        resized();
     // Only a plug-in has a window of its own (parity-7.5 row 1).
-    if (wrench.isVisible() != (d.plugin && !strip.folded(id))) {
-        wrench.setVisible(d.plugin && !strip.folded(id));
+    const bool isFolded = strip.folded(id);
+    if (hotSwapButton.isVisible() != (!isFolded && canHotSwap()) ||
+        wrench.isVisible() != (!isFolded && d.plugin) ||
+        configureButton.isVisible() != (!isFolded && !mixCard_ && allowsConfigure()))
         resized();
-    }
     // Native EQ uses its declared stable band/section metadata, not the ordinary
     // plug-in Configure cap. Construct only this small visible control set.
     std::vector<panel::Entry> eqEntries;
@@ -1631,6 +1885,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
         return found == d.defaultValues().end() ? 0.0 : found->second;
     };
     if (!same) {
+        parameterReorder_.reset();
         const auto safe = SafePointer<DevicePanelView>(this);
         endFunctionParameter();
         if (!safe) return;
@@ -1664,7 +1919,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
     for (auto &c : controls)
         for (const auto &r : d.parameters())
             if (c->parameter == r.id) {
-                c->present(r, defaultOf(r.id));
+                c->present(r, defaultOf(r.id), deviceParameterHelp(d, r));
                 const auto declared = std::find_if(d.declarations().begin(), d.declarations().end(), [&](const auto &p) {
                     return p.id == r.id;
                 });
@@ -1678,11 +1933,16 @@ void DevicePanelView::present(const DevicePanelData &d) {
         page.enabled->setEnabled(record && validTarget());
         page.enabled->setToggleState(record && record->playing >= .5, juce::dontSendNotification);
     }
-    if (loadStateChanged || !parameterPages.empty() || mixCard_) resized();
+    const bool hadBuiltinCard = static_cast<bool>(builtinCard_);
+    const SafePointer<DevicePanelView> cardSafe(this);
+    presentBuiltinCard();
+    if (cardSafe && (loadStateChanged || !parameterPages.empty() || mixCard_ || hadBuiltinCard || builtinCard_)) resized();
 }
 int DevicePanelView::widthFor(int height) const noexcept {
     if (strip.folded(id))
         return kFoldedWidth;
+    if (const auto cardWidth = builtinCardWidth(height); cardWidth > 0)
+        return cardWidth;
     const int top = kTitleHeight + (configuring ? 26 : 2) + (parameterPages.empty() ? 0 : kPageHeight) +
                     (data && !data->loadIssue.empty() ? kLoadIssueHeight : 0) +
                     (eqPresentation() && parameterPageUnavailableReason().empty() &&
@@ -1726,14 +1986,15 @@ void DevicePanelView::layoutCompactControls(int top) {
 void DevicePanelView::layoutTitle(bool isFolded) {
     const int markSpace = playbackProblemPresented_ ? static_cast<int>(kPlaybackProblemMarkSize) + 2 : 0;
     enabled.setBounds(2, 1, 16, 15);
+    enabled.setAlpha(!isFolded && builtinCardView() ? 0.f : 1.f);
     title.setVisible(!isFolded);
-    configureButton.setVisible(!mixCard_ && !isFolded && !eqPresentation());
+    configureButton.setVisible(!mixCard_ && !isFolded && allowsConfigure());
     wrench.setVisible(!isFolded && data != nullptr && data->plugin);
     hotSwapButton.setVisible(!isFolded && canHotSwap());
     // Live's order (manual 23.3's figure): the activator, the fold switch, the wrench, the name.
-    const int nameLeft = wrench.isVisible() ? 50 : 32;
+    const int nameLeft = wrench.isVisible() ? 50 : builtinCardView() ? 22 : 32;
     wrench.setBounds(32, 1, 16, 15);
-    const int titleRight = getWidth() - (eqPresentation() || mixCard_ ? 4 : 58);
+    const int titleRight = getWidth() - (configureButton.isVisible() ? 58 : 4);
     const int swapWidth = hotSwapButton.isVisible() ? 17 : 0;
     hotSwapButton.setBounds(titleRight - swapWidth, 1, swapWidth, 15);
     title.setBounds(nameLeft, 1, std::max(0, titleRight - swapWidth - nameLeft - markSpace), 15);
@@ -1753,8 +2014,18 @@ void DevicePanelView::resized() {
         sample->setVisible(!isFolded);
         sample->hotSwapButton.setVisible(hotSwapButton.isVisible());
         const int tileTop = kTitleHeight + (configuring ? 26 : 4) + (parameterPages.empty() ? 0 : kPageHeight);
-        sample->setBounds(getWidth() - kTileWidth, tileTop, kTileWidth - 6, std::min(84, std::max(0, getHeight() - tileTop - 4)));
+        const int sizeArea = colorCab_ ? 38 : 0;
+        sample->setBounds(getWidth() - kTileWidth, tileTop, kTileWidth - 6,
+                          std::min(84, std::max(0, getHeight() - tileTop - sizeArea - 4)));
+        if (colorCab_) {
+            colorCab_->size.setVisible(!isFolded);
+            colorCab_->size.setBounds(6, sample->getBottom() + 4, std::max(0, getWidth() - 12), 17);
+            colorCab_->status.setBounds(6, colorCab_->size.getBottom() + 1, std::max(0, getWidth() - 12), 16);
+            refreshColorCabControls();
+        }
     }
+    if (layoutBuiltinCard(isFolded)) return;
+    if (sample) sample->setCardPresentation(false);
     search.setVisible(!isFolded && configuring);
     parameterList.setVisible(search.isVisible() && data && data->plugin && !mixCard_);
     auto searchRow = juce::Rectangle<int>{4, kTitleHeight + 2, std::max(0, getWidth() - 8), 22};
@@ -1818,6 +2089,7 @@ void DevicePanelView::resized() {
     }
 }
 void DevicePanelView::paint(juce::Graphics &g) {
+    if (paintBuiltinCard(g)) return;
     // Live's device: grey, its title bar and a 2 pt edge lighter; blue-grey when the
     // device has the focus, as Live marks the selected device.
     const bool range = !mixCard_ && strip.selectionActsOn(id);
@@ -1825,9 +2097,10 @@ void DevicePanelView::paint(juce::Graphics &g) {
     if (nativeFunction() && !range)
         edge = look::accent;
     const bool loadFailed = data && !data->loadIssue.empty();
+    const bool isFolded = strip.folded(id);
     g.fillAll(look::panel);
     g.setColour(edge);
-    if (!mixCard_) g.fillRect(0, 0, getWidth(), kTitleHeight);
+    if (!mixCard_) g.fillRect(0, 0, getWidth(), isFolded ? getHeight() : kTitleHeight);
     if (loadFailed) g.setColour(look::error);
     g.drawRect(getLocalBounds().toFloat(), mixCard_ ? look::hairline : look::heavyLine);
     if (mixCard_ && eqPreview_) {
@@ -1867,18 +2140,19 @@ void DevicePanelView::paint(juce::Graphics &g) {
         g.setColour(look::text);
         g.drawEllipse(fold.reduced(0.5f), 1.f);
         look::triangle(g, fold.reduced(3.f).translated(0.5f, 0),
-                       strip.folded(id) ? 0.f : juce::MathConstants<float>::halfPi, look::text);
+                       isFolded ? 0.f : juce::MathConstants<float>::halfPi, look::text);
     }
-    if (strip.folded(id) && data) {
+    if (isFolded && data) {
         // A folded device is a narrow bar with its name running up it, as Live's.
         g.setColour(loadFailed ? look::error : look::text);
         g.setFont(look::font(11.5f));
         juce::Graphics::ScopedSaveState saved(g);
-        g.addTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi, 0,
-                                                       static_cast<float>(getHeight())));
-        g.drawText(title.getButtonText(), kTitleHeight + 2, getHeight() + 4,
-                   std::max(0, getHeight() - kTitleHeight - 4), kFoldedWidth - 8,
-                   juce::Justification::centredLeft);
+        g.addTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi)
+                           .translated(0.f, static_cast<float>(getHeight())));
+        const int foot = hasPlaybackProblem() ? static_cast<int>(kPlaybackProblemMarkSize) + 6 : 4;
+        g.drawFittedText(title.getButtonText(), foot, 4,
+                         std::max(0, getHeight() - kTitleHeight - foot - 2), std::max(0, getWidth() - 8),
+                         juce::Justification::centredLeft, 1, .1f);
     } else if (loadFailed) {
         const int statusTop = kTitleHeight + (configuring ? 28 : 4);
         g.setColour(look::error);
@@ -1895,7 +2169,7 @@ void DevicePanelView::paint(juce::Graphics &g) {
         g.drawFittedText(juce::String(parameterPageUnavailableReason().data(), parameterPageUnavailableReason().size()),
                         10, kTitleHeight + kPageHeight + 8, std::max(0, getWidth() - 20),
                         std::max(0, getHeight() - kTitleHeight - kPageHeight - 16), juce::Justification::centred, 5);
-    } else if (data && data->resolved.showsConfigureHint && !eqPresentation()) {
+    } else if (allowsConfigure() && data->resolved.showsConfigureHint) {
         g.setColour(look::text);
         g.drawFittedText("Choose parameters with Configure", 8, kTitleHeight + 6, getWidth() - 16,
                          36, juce::Justification::centred, 2);
@@ -1938,6 +2212,10 @@ bool DevicePanelView::requestHotSwap(DevicePanelData expected, std::optional<std
     return true;
 }
 bool DevicePanelView::keyPressed(const juce::KeyPress &k) {
+    if (k == juce::KeyPress::escapeKey && parameterReorder_) {
+        parameterReorder_.reset();
+        return true;
+    }
     if (!validTarget())
         return k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey;
     if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey)
@@ -1966,6 +2244,16 @@ void DevicePanelView::focusOfChildComponentChanged(FocusChangeType) {
     repaint();
 }
 void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
+    parameterReorder_.reset();
+    if (!e.mods.isPopupMenu() && e.mods.isLeftButtonDown()) {
+        // JUCE measures double clicks from the presses. Cancel the pending single
+        // on the second press, even if its release comes after the timeout.
+        if (e.getNumberOfClicks() == 1)
+            foldSwitchClick_ = false;
+        else
+            ++activatorClick_;
+    }
+    if (e.eventComponent == &enabled) return;
     dragTarget_.reset();
     draggedDevices_.clear();
     selectOnRelease_ = false;
@@ -1985,15 +2273,19 @@ void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
         if (!selectOnRelease_) strip.selectTitle(*this, e.mods.isShiftDown());
         focusIfShowing(*this);
     } else if (e.eventComponent == this && foldSwitch().contains(e.getPosition())) {
-        focusIfShowing(*this);
-        strip.fold(id);
+        if (e.mods.isLeftButtonDown() && e.getNumberOfClicks() == 1) {
+            foldSwitchClick_ = true;
+            focusIfShowing(*this);
+            strip.fold(id);
+        }
     } else if (e.eventComponent == this && e.mods.isLeftButtonDown()) {
         focusIfShowing(*this);
-        pressEqGraph(e.position);
+        if (!pressBuiltinGraph(e.position)) pressEqGraph(e.position);
     }
 }
 juce::Rectangle<int> DevicePanelView::foldSwitch() const noexcept {
-    return mixCard_ ? juce::Rectangle<int>{} : juce::Rectangle<int>{19, 3, 11, 11};
+    return mixCard_ || (builtinCardView() && !strip.folded(id))
+        ? juce::Rectangle<int>{} : juce::Rectangle<int>{19, 3, 11, 11};
 }
 void DevicePanelView::mouseMove(const juce::MouseEvent &e) {
     if (!eqPreview_ || eqPreview_->edit) return;
@@ -2010,11 +2302,17 @@ void DevicePanelView::mouseExit(const juce::MouseEvent &) {
     }
 }
 void DevicePanelView::mouseUp(const juce::MouseEvent &event) {
+    if (event.eventComponent == &enabled) return;
+    const SafePointer<DevicePanelView> safe(this);
+    endBuiltinGraph();
+    if (!safe) return;
     if (std::exchange(selectOnRelease_, false) && !startedDeviceDrag_ && event.getDistanceFromDragStart() < 4)
         strip.selectTitle(*this, false);
     releaseEqHandle();
 }
 void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
+    if (e.eventComponent == &enabled) return;
+    if (dragBuiltinGraph(e.position)) return;
     if (eqPreview_ && eqPreview_->edit) { dragEqHandle(e.position); return; }
     const auto pressed = e.getMouseDownPosition();
     const bool panelTitle = e.eventComponent == this && !foldSwitch().contains(pressed) &&
@@ -2033,8 +2331,11 @@ void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
                                  juce::ScaledImage{}, function, nullptr, &e.source);
 }
 void DevicePanelView::mouseDoubleClick(const juce::MouseEvent &e) {
-    if (!validTarget()) return;
-    if (e.eventComponent == &title || e.y < kTitleHeight)
+    // The fold switch already handled the first press of a double click.
+    if (e.mods.isPopupMenu() || !e.mods.isLeftButtonDown() || foldSwitchClick_ || !validTarget()) return;
+    const bool isFolded = strip.folded(id);
+    if (e.eventComponent == &title || (isFolded && e.eventComponent == &enabled) ||
+        (e.eventComponent == this && (isFolded || e.y < kTitleHeight)))
         strip.fold(id);
 }
 namespace {
@@ -2064,16 +2365,34 @@ bool showsParameter(const DevicePanelData &device, const std::string &id) {
     return std::any_of(device.resolved.entries.begin(), device.resolved.entries.end(),
                        [&](const auto &entry) { return entry.id == id; });
 }
-std::vector<std::string> panelParameterIds(const DevicePanelData &device) {
+std::vector<std::string> panelParameterIds(const panel::Resolved &resolved) {
     std::vector<std::string> ids;
-    ids.reserve(device.resolved.entries.size());
-    for (const auto &entry : device.resolved.entries)
+    ids.reserve(resolved.entries.size());
+    for (const auto &entry : resolved.entries)
         ids.push_back(entry.id);
     return ids;
 }
+bool samePanelLayout(const panel::Resolved &a, const panel::Resolved &b) {
+    return a.configured == b.configured &&
+           std::equal(a.entries.begin(), a.entries.end(), b.entries.begin(), b.entries.end(),
+                      [](const auto &left, const auto &right) { return left.id == right.id; });
+}
+bool hasAuthoredParameterAutomation(const engine::Snapshot &snapshot, const DevicePanelData &device,
+                                    const std::string &parameter) {
+    const auto ref = engine::automationParamRef(device.format, parameter);
+    if (!ref) return false;
+    for (const auto &lane : snapshot.automationLanes)
+        if (lane && lane->ownerKind == "device" && lane->ownerId == device.id &&
+            automation_override_detail::sameParam(lane->ownerKind, lane->paramRef, *ref) &&
+            std::any_of(lane->envelopes.begin(), lane->envelopes.end(), [](const auto &envelope) {
+                return envelope && !envelope->points.empty();
+            }))
+            return true;
+    return false;
+}
 bool addPanelParameters(DeviceChainStrip &strip, const DevicePanelData &device,
                         std::span<const std::string> additions) {
-    auto ids = panelParameterIds(device);
+    auto ids = panelParameterIds(device.resolved);
     const auto before = ids.size();
     for (const auto &parameter : additions)
         if (configurableParameter(device, parameter) && std::find(ids.begin(), ids.end(), parameter) == ids.end())
@@ -2081,6 +2400,73 @@ bool addPanelParameters(DeviceChainStrip &strip, const DevicePanelData &device,
     return ids.size() == before || strip.action("device.setPanel", {{"dev", device.id}, {"params", ids}});
 }
 } // namespace
+bool DevicePanelView::beginParameterReorder(const std::string &parameter) {
+    if (!configureSession_ || !configuring || mixCard_ || menuInteraction_ || strip.folded(id))
+        return false;
+    const auto expected = configureSession_->expected;
+    const auto menuEpoch = menuEpoch_, controlsEpoch = controlsEpoch_;
+    const auto source = parameter;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    if (!panelTargetCurrent(expected) || !safe)
+        return false;
+    const auto feed = strip.latestPublication();
+    if (!safe || !configureSession_ || menuEpoch_ != menuEpoch || controlsEpoch_ != controlsEpoch)
+        return false;
+    const auto *current = findPanelDevice(feed, expected);
+    if (!current || !current->plugin || !current->available || !controlsMatch(*current) ||
+        !configurableParameter(*current, source))
+        return false;
+    parameterReorder_ = ParameterReorder{source, panelParameterIds(current->resolved), current->resolved.configured,
+                                         menuEpoch, controlsEpoch};
+    return true;
+}
+void DevicePanelView::endParameterReorder(const std::string &parameter, juce::Point<int> position, int distance,
+                                          bool labelClick) {
+    auto drag = std::exchange(parameterReorder_, std::nullopt);
+    const bool click = distance < 4;
+    if (!drag || (click && !labelClick) || drag->parameter != parameter || !configureSession_ || !configuring ||
+        menuInteraction_ || menuEpoch_ != drag->menuEpoch || controlsEpoch_ != drag->controlsEpoch ||
+        strip.folded(id) || !reallyContains(position, true))
+        return;
+    const auto target = std::find_if(controls.begin(), controls.end(), [&](const auto &control) {
+        return control->isShowing() && control->getBounds().contains(position);
+    });
+    if (target == controls.end())
+        return;
+    const auto destination = (*target)->parameter;
+    if (click ? destination != drag->parameter : destination == drag->parameter)
+        return;
+    const auto expected = configureSession_->expected;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    if (!panelTargetCurrent(expected) || !safe)
+        return;
+    const auto feed = strip.latestPublication();
+    if (!safe || !configureSession_ || menuEpoch_ != drag->menuEpoch || controlsEpoch_ != drag->controlsEpoch)
+        return;
+    const auto *current = findPanelDevice(feed, expected);
+    if (!current || !current->plugin || !current->available || !configurableParameter(*current, drag->parameter) ||
+        current->resolved.configured != drag->configured ||
+        !std::equal(current->resolved.entries.begin(), current->resolved.entries.end(),
+                    drag->order.begin(), drag->order.end(),
+                    [](const panel::Entry &entry, const auto &parameterId) { return entry.id == parameterId; }))
+        return;
+    if (click) {
+        if (strip.root.automationMode())
+            if (const auto lane = strip.root.deviceAutomationTarget(id, drag->parameter))
+                strip.root.showAutomation(lane->first, lane->second);
+        return;
+    }
+    auto &order = drag->order;
+    const auto from = std::find(order.begin(), order.end(), drag->parameter);
+    const auto to = std::find(order.begin(), order.end(), destination);
+    if (from == order.end() || to == order.end())
+        return;
+    if (from < to)
+        std::rotate(from, std::next(from), std::next(to));
+    else
+        std::rotate(to, from, std::next(from));
+    strip.action("device.setPanel", {{"dev", id}, {"params", order}});
+}
 juce::PopupMenu DevicePanelView::commands() {
     // Live 12's order (manual 23.2.1, its figure of a device's menu): Cut, Copy and Duplicate; Rename;
     // Delete and Fold; then the device's own. Paste is not in it: the Edit menu's and Ctrl/Cmd+V.
@@ -2197,6 +2583,42 @@ juce::PopupMenu DevicePanelView::commands() {
             m.addSubMenu("Last Touched: " + juce::String(parameter->name.empty() ? parameter->id : parameter->name), touch);
         }
     }
+    if (data && data->plugin && data->available) {
+        // SC-329: the plug-in's own programs, where it declares them, and a preset file of its own format
+        // (a VST3's .vstpreset, a CLAP's own file). Each is one undo step; saving is Save Preset's ADI file.
+        const auto expected = *data;
+        if (strip.programsOf) {
+            const auto [names, current] = strip.programsOf(expected);
+            if (!names.empty()) {
+                juce::PopupMenu programs;
+                for (std::size_t i = 0; i < names.size(); ++i) {
+                    const auto index = static_cast<std::int32_t>(i);
+                    juce::PopupMenu::Item item(names[i].empty() ? juce::String(index + 1)
+                                                                : juce::String::fromUTF8(names[i].c_str()));
+                    item.isTicked = index == current;
+                    item.action = [safe, epoch, expected, index] {
+                        if (!safe || safe->menuEpoch_ != epoch) return;
+                        safe->endInteraction(Interaction::Menu);
+                        if (safe && safe->validTarget() && safe->strip.validExpected(expected) && safe->strip.selectProgram)
+                            safe->strip.selectProgram(expected, index);
+                    };
+                    programs.addItem(std::move(item));
+                }
+                m.addSeparator();
+                m.addSubMenu("Programs", programs);
+            }
+        }
+        if (strip.loadPresetFile && strip.loadsPresetFiles && strip.loadsPresetFiles(expected)) {
+            juce::PopupMenu::Item item(juce::String::fromUTF8("Load Preset File\xe2\x80\xa6"));
+            item.action = [safe, epoch, expected] {
+                if (!safe || safe->menuEpoch_ != epoch) return;
+                safe->endInteraction(Interaction::Menu);
+                if (safe && safe->validTarget() && safe->strip.validExpected(expected) && safe->strip.loadPresetFile)
+                    safe->strip.loadPresetFile(expected);
+            };
+            m.addItem(std::move(item));
+        }
+    }
     juce::PopupMenu automation;
     if (data && data->activatorAvailable) {
         DevicePanelData expected;
@@ -2276,7 +2698,7 @@ juce::PopupMenu DevicePanelView::commands() {
         m.addSeparator();
         m.addSubMenu("MPE", routes);
     }
-    if (!eqPresentation()) {
+    if (allowsConfigure()) {
         m.addSeparator();
         m.addItem("Configure", [safe, epoch] {
             if (!safe || safe->menuEpoch_ != epoch) return;
@@ -2327,6 +2749,18 @@ bool DevicePanelView::panelTargetCurrent(const DevicePanelData &expected) {
     const auto safe = SafePointer<DevicePanelView>(this);
     return validTarget() && safe && safe->strip.validExpected(expected) && safe;
 }
+bool DevicePanelView::deferFoldedActivator(const juce::MouseEvent &e) {
+    if (!strip.folded(id)) return false;
+    if (!data || e.mods.isPopupMenu() || !e.mods.isLeftButtonDown() || e.getNumberOfClicks() != 1 ||
+        !enabled.getLocalBounds().contains(e.getPosition())) return true;
+    const auto click = ++activatorClick_;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    juce::Timer::callAfterDelay(juce::MouseEvent::getDoubleClickTimeout(), [safe, click, expected = *data] {
+        if (safe && safe->activatorClick_ == click && safe->enabled.isEnabled() && safe->panelTargetCurrent(expected))
+            safe->enabled.setToggleState(!safe->enabled.getToggleState(), juce::sendNotificationSync);
+    });
+    return true;
+}
 void DevicePanelView::queueConfigureTouch(const DevicePanelData &next) {
     if (!configureSession_) return;
     if (!next.plugin || !next.available || !samePanelDevice(configureSession_->expected, next)) {
@@ -2376,17 +2810,23 @@ void DevicePanelView::chooseLastTouch(const DevicePanelData &expected, bool show
         safe->strip.root.showDeviceAutomation(expected.id, paramId);
 }
 void DevicePanelView::closeConfigure() {
+    parameterReorder_.reset();
     configureSession_.reset();
     if (!std::exchange(configuring, false)) return;
     ++menuEpoch_;
     const auto safe = SafePointer<DevicePanelView>(this);
+    panelRemovalWarning_.close();
+    if (!safe) return;
     endInteraction(Interaction::Menu);
     if (!safe) return;
     configureButton.setToggleState(false, juce::dontSendNotification);
     resized();
 }
+bool DevicePanelView::allowsConfigure() const noexcept {
+    return data && !(data->format == "internal" && findBuiltin(data->uid)) && !eqPresentation();
+}
 void DevicePanelView::configure() {
-    if (!data || !validTarget() || eqPresentation() || strip.folded(id))
+    if (!allowsConfigure() || !validTarget() || strip.folded(id))
         return;
     const bool plugin = !mixCard_ && data->plugin;
     const auto safe = SafePointer<DevicePanelView>(this);
@@ -2418,14 +2858,43 @@ void DevicePanelView::configure() {
     resized();
     if (!safe) return;
     strip.resized();
-    if (safe && configureSession_)
-        strip.root.openPluginWindow(id);
+    if (safe && configureSession_) {
+        const auto epoch = menuEpoch_;
+        const bool opened = strip.root.openPluginWindow(id);
+        if (opened && safe && safe->configureSession_ && safe->menuEpoch_ == epoch)
+            safe->configureSession_->openedEditor = true;
+    }
+}
+bool DevicePanelView::deleteConfigureParameter(std::string parameter) {
+    if (mixCard_ || !configuring || !data || !data->plugin)
+        return false;
+    if (menuInteraction_)
+        return true;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    const auto expected = *data;
+    const auto epoch = ++menuEpoch_;
+    if (!panelTargetCurrent(expected) || !safe || safe->menuEpoch_ != epoch)
+        return true;
+    const auto feed = strip.latestPublication();
+    if (!safe || safe->menuEpoch_ != epoch)
+        return true;
+    const auto *current = findPanelDevice(feed, expected);
+    if (!current || !samePanelLayout(current->resolved, expected.resolved))
+        return true;
+    auto ids = panelParameterIds(current->resolved);
+    const auto found = std::find(ids.begin(), ids.end(), parameter);
+    if (found != ids.end()) {
+        ids.erase(found);
+        safe->changeParameterPanel(*current, epoch, std::move(ids));
+    }
+    return true;
 }
 void DevicePanelView::showParameterList() {
-    if (!data || !configuring || !validTarget()) return;
+    const auto safe = SafePointer<DevicePanelView>(this);
+    if (!data || !configuring || menuInteraction_ || !validTarget() || !safe) return;
 
     endInteraction(Interaction::Text);
-    if (!beginInteraction(Interaction::Menu)) return;
+    if (!safe || !data || !configuring || !beginInteraction(Interaction::Menu) || !safe) return;
     juce::PopupMenu m;
     m.addItem(1, "Use default panel");
     m.addItem(2, "Clear panel");
@@ -2440,44 +2909,116 @@ void DevicePanelView::showParameterList() {
         m.addItem(static_cast<int>(candidates.size()) + 3, parameter.name, true,
                   showsParameter(*data, parameter.id));
     }
-    const auto safe = SafePointer<DevicePanelView>(this);
     const auto epoch = menuEpoch_;
     const auto expected = *data;
-    auto &button = parameterList.isVisible() ? parameterList : configureButton;
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&button),
-                    [safe, expected, candidates = std::move(candidates), epoch](int chosen) {
-                        if (!safe || safe->menuEpoch_ != epoch) return;
-                        safe->endInteraction(Interaction::Menu);
-                        if (!safe || chosen == 0 || safe->menuEpoch_ != epoch || !safe->panelTargetCurrent(expected) || !safe)
-                            return;
-                        if (chosen == 3) {
-                            safe->closeConfigure();
-                            if (safe) safe->strip.resized();
-                            return;
-                        }
-                        if (chosen == 1) {
-                            safe->strip.action("device.setPanel", {{"dev", safe->id}, {"params", nullptr}});
-                            return;
-                        }
-                        const auto feed = safe->strip.latestPublication();
-                        if (!safe) return;
-                        const auto *current = findPanelDevice(feed, expected);
-                        if (!current) return;
-                        auto ids = panelParameterIds(*current);
-                        if (chosen == 2) {
-                            ids.clear();
-                        } else {
-                            const auto index = static_cast<std::size_t>(chosen - 4);
-                            if (index >= candidates.size() || !configurableParameter(*current, candidates[index]))
-                                return;
-                            const auto &paramId = candidates[index];
-                            if (const auto found = std::find(ids.begin(), ids.end(), paramId); found != ids.end())
-                                ids.erase(found);
-                            else
-                                ids.push_back(paramId);
-                        }
-                        safe->strip.action("device.setPanel", {{"dev", safe->id}, {"params", ids}});
-                    });
+    auto choose = [safe, expected, candidates = std::move(candidates), epoch](int chosen) {
+        if (!safe || safe->menuEpoch_ != epoch || !safe->menuInteraction_) return;
+        safe->endInteraction(Interaction::Menu);
+        if (!safe || chosen == 0 || safe->menuEpoch_ != epoch || !safe->panelTargetCurrent(expected) || !safe)
+            return;
+        if (chosen == 3) {
+            safe->closeConfigure();
+            if (safe) safe->strip.resized();
+            return;
+        }
+        const auto feed = safe->strip.latestPublication();
+        if (!safe || safe->menuEpoch_ != epoch) return;
+        const auto *current = findPanelDevice(feed, expected);
+        if (!current || (expected.plugin && !samePanelLayout(current->resolved, expected.resolved)))
+            return;
+        if (chosen == 1) {
+            safe->changeParameterPanel(*current, epoch, std::nullopt);
+            return;
+        }
+        std::vector<std::string> ids;
+        if (chosen != 2) {
+            const auto index = static_cast<std::size_t>(chosen - 4);
+            if (index >= candidates.size() || !configurableParameter(*current, candidates[index]))
+                return;
+            const auto &paramId = candidates[index];
+            ids = panelParameterIds(current->resolved);
+            if (const auto found = std::find(ids.begin(), ids.end(), paramId); found != ids.end())
+                ids.erase(found);
+            else
+                ids.push_back(paramId);
+        }
+        safe->changeParameterPanel(*current, epoch, std::move(ids));
+    };
+    if (onParameterListMenu) {
+        onParameterListMenu(std::move(m), std::move(choose));
+    } else {
+        auto &button = parameterList.isVisible() ? parameterList : configureButton;
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&button), std::move(choose));
+    }
+}
+void DevicePanelView::changeParameterPanel(const DevicePanelData &current, std::uint64_t epoch,
+                                          std::optional<std::vector<std::string>> params) {
+    const auto safe = SafePointer<DevicePanelView>(this);
+    const Payload edit{{"dev", current.id}, {"params", params ? Payload(*params) : Payload(nullptr)}};
+    if (!current.plugin) {
+        strip.action("device.setPanel", edit);
+        return;
+    }
+    const auto before = panelParameterIds(current.resolved);
+    // An explicit empty panel persists even when the automatic panel is already empty.
+    if (params ? current.resolved.configured && *params == before : !current.resolved.configured)
+        return;
+    const auto after = params ? *params : panelParameterIds(panel::resolve({}, current.id, current.declarations()));
+    const auto hides = [&](const auto &parameter) {
+        return std::find(after.begin(), after.end(), parameter) == after.end();
+    };
+    const bool reduces = std::any_of(before.begin(), before.end(), hides);
+    if (reduces) {
+        // ADR-0203 d8: a hosted plug-in needs its own window to remove a panel control.
+        if (configureSession_ && strip.root.pluginWindowOpen(current.id))
+            configureSession_->openedEditor = true;
+        if (!configureSession_ || !configureSession_->openedEditor) {
+            strip.root.say("This plug-in needs its own editor to remove panel controls.");
+            return;
+        }
+    }
+    const auto snapshot = reduces ? strip.root.current() : nullptr;
+    const bool hidesAutomation = snapshot && std::any_of(before.begin(), before.end(), [&](const auto &parameter) {
+        return hides(parameter) && hasAuthoredParameterAutomation(*snapshot, current, parameter);
+    });
+    if (!hidesAutomation) {
+        strip.action("device.setPanel", edit);
+        return;
+    }
+
+    // AWAITING #11: the provisional Configure choice hides controls and keeps their automation.
+    const auto options = juce::MessageBoxOptions{}
+                             .withIconType(juce::MessageBoxIconType::WarningIcon)
+                             .withTitle("Hide automated controls?")
+                             .withMessage("This will hide controls with automation. Their automation will stay in the project.")
+                             .withButton(juce::MessageBoxButtonOptions("Cancel", 0)
+                                             .withRole(juce::MessageBoxButtonRole::cancel)
+                                             .withPreferredAction())
+                             .withButton("Hide Controls", 1)
+                             .withAssociatedComponent(this);
+    auto answer = [safe, expected = current, epoch, edit, after](bool confirm) {
+        if (!safe || safe->menuEpoch_ != epoch)
+            return;
+        const auto answeredEpoch = ++safe->menuEpoch_;
+        if (!confirm || !safe->panelTargetCurrent(expected) || !safe)
+            return;
+        const auto feed = safe->strip.latestPublication();
+        if (!safe || safe->menuEpoch_ != answeredEpoch) return;
+        const auto *latest = findPanelDevice(feed, expected);
+        if (!latest || !samePanelLayout(latest->resolved, expected.resolved))
+            return;
+        if (edit.at("params").is_null() &&
+            panelParameterIds(panel::resolve({}, latest->id, latest->declarations())) != after)
+            return;
+        safe->strip.action("device.setPanel", edit);
+    };
+    if (onPanelRemovalWarning) {
+        onPanelRemovalWarning(options, std::move(answer));
+    } else {
+        panelRemovalWarning_ = juce::AlertWindow::showScopedAsync(options, [answer](int result) {
+            answer(result == 1);
+        });
+    }
 }
 struct DeviceChainStrip::OutputMeter {
     engine::ScopeSource source;
@@ -2701,8 +3242,8 @@ juce::PopupMenu DeviceChainStrip::functionMenuFor(std::int64_t track,
                 if (!current()) { refuse(); return; }
                 const auto latest = safe->publication ? safe->publication() : safe->presented;
                 if (!safe || present(latest) || !current()) { refuse(); return; }
-                const auto availability = safe->functionAvailability(kind);
-                if (!safe || !availability.ready || !current()) { refuse(); return; }
+                const auto currentAvailability = safe->functionAvailability(kind);
+                if (!safe || !currentAvailability.ready || !current()) { refuse(); return; }
                 safe->addFunction(kind, track);
             };
         }
@@ -2961,17 +3502,26 @@ bool DeviceChainStrip::clipboard(Clip c, std::optional<std::int64_t> device, boo
     includeSelection = includeSelection || !device;
     if (!device)
         device = focusedDevice();
-    if (c != Clip::Paste && includeSelection && device && selectionActsOn(*device))
-        return clipboardSelection(c);
+    const bool useSelection = includeSelection && device && selectionActsOn(*device);
     const auto *data = device ? dataOf(*device) : nullptr;
     switch (c) {
     case Clip::Cut:
-    case Clip::Copy:
-        return data != nullptr && copy && copy(*device, c == Clip::Cut);
+    case Clip::Copy: {
+        const SafePointer<DeviceChainStrip> alive(this);
+        const bool copied = useSelection ? clipboardSelection(c) : data && copy && copy(*device, c == Clip::Cut);
+        if (copied && alive) {
+            auto &commands = alive->root.commands();
+            commands.clipboardWritten(AppCommands::ClipboardSource::Device);
+            commands.manager.commandStatusChanged();
+        }
+        return copied;
+    }
     case Clip::Paste:
         return data ? pasteAt(data->track, *device)
                     : endChosen() && selectedTrack >= 0 && pasteAt(selectedTrack, std::nullopt);
     case Clip::Duplicate: {
+        if (useSelection)
+            return clipboardSelection(c);
         if (data == nullptr || !duplicate || (!data->plugin && mix::functionForUid(data->uid)))
             return false;
         // In front of the next device in its chain, else at the chain's end.
@@ -2992,7 +3542,10 @@ bool DeviceChainStrip::clipboard(Clip c, std::optional<std::int64_t> device, boo
 }
 void DeviceChainStrip::showSamples() {
     for (auto &p : panels)
-        if (p->sample) p->sample->refresh();
+        if (p->sample) {
+            p->sample->refresh();
+            p->refreshColorCabControls();
+        }
 }
 void DeviceChainStrip::setPlaybackProblemIds(std::vector<std::int64_t> ids) {
     if (playbackProblemIds_ == ids)
@@ -3126,6 +3679,9 @@ void DeviceChainStrip::releaseOutputMeters() {
 }
 void DeviceChainStrip::frameOutputMeters() {
     const auto broker = root.sharedAnalysis;
+    const auto viewport = scroll.getViewArea();
+    for (auto &panel : panels)
+        panel->frameBuiltinCard(parametersSuspended_ || !panel->getBounds().intersects(viewport) ? nullptr : broker);
     if (!broker || parametersSuspended_ || !isShowing() || panels.size() < 2) {
         releaseOutputMeters();
         return;
@@ -3264,7 +3820,9 @@ void DeviceChainStrip::paintOverChildren(juce::Graphics &g) {
 }
 void DeviceChainStrip::fold(std::int64_t id) {
     for (auto &panel : panels)
-        if (panel->id == id && (!panel->parameterPages.empty() || panel->configureSession_)) panel->cancelInteractions();
+        if (panel->id == id && (panel->builtinCard_ || !panel->parameterPages.empty() ||
+                               (panel->configuring && panel->data && panel->data->plugin)))
+            panel->cancelInteractions();
     auto &set = root.state().foldedDevices;
     if (!set.erase(id))
         set.insert(id);

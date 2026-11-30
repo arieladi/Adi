@@ -172,11 +172,11 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
     control->setEnabled(s.scope == Scope::App && available_);
     control->setTitle(getTitle());
     addAndMakeVisible(*control);
-    if (s.key == "library.userLibrary" || s.key == "library.contentFolders") {
-        folderPicker_ = std::make_unique<juce::TextButton>(s.type == Type::PathList ? "Add Folder..." : "Browse...");
-        folderPicker_->setColour(juce::TextButton::buttonColourId, look::button);
-        folderPicker_->onClick = [this] { panel_.chooseLibraryFolder(setting); };
-        addAndMakeVisible(*folderPicker_);
+    if (s.key == "library.userLibrary" || s.key == "library.contentFolders" || s.key == "files.startTemplate") {
+        pathPicker_ = std::make_unique<juce::TextButton>(s.type == Type::PathList ? "Add Folder..." : "Browse...");
+        pathPicker_->setColour(juce::TextButton::buttonColourId, look::button);
+        pathPicker_->onClick = [this] { panel_.choosePath(setting); };
+        addAndMakeVisible(*pathPicker_);
     }
     addMouseListener(this, true);
     refresh();
@@ -229,8 +229,8 @@ void SettingRow::resized() {
     }
     width = std::min(width, std::max(40, getWidth() - kControlX - (available_ ? 8 : 152)));
     juce::Rectangle<int> field(kControlX, 3, width, kHeight - 6);
-    if (folderPicker_)
-        folderPicker_->setBounds(field.removeFromRight(std::min(88, width / 2)).withTrimmedLeft(4));
+    if (pathPicker_)
+        pathPicker_->setBounds(field.removeFromRight(std::min(88, width / 2)).withTrimmedLeft(4));
     control->setBounds(field);
 }
 void SettingRow::focusOfChildComponentChanged(FocusChangeType cause) {
@@ -416,27 +416,37 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
         if (onClose)
             onClose();
     };
-    defaults.setTooltip("Puts every setting on this tab back to its default.");
+    defaults.setTooltip("Puts every setting on this tab back to its default, after asking.");
     defaults.setColour(juce::TextButton::buttonColourId, look::button);
     defaults.onClick = [this] {
-        // The tab's own settings, the application's (a project's are its ops', a device's its own).
-        const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
-        if (const auto *tab = settingsTab(page_))
-            for (const auto &group : tab->groups)
-                for (const auto *setting : group.settings)
-                    if (setting->scope == settings::Scope::App && settingAvailable(setting->key)) {
-                        std::string ignored;
-                        store.reset(setting->key, who, ignored);
-                    }
-        if (page_ == "Audio")
-            testTone_ = false;
-        if (onChange)
-            onChange();
-        std::string why;
-        if (!store.save(why))
-            setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
-        for (auto &row : rows_)
-            row->refresh();
+        if (page_.empty() || settingsTab(page_) == nullptr)
+            return;
+        juce::Component::SafePointer<SettingsPanel> panel(this);
+        const auto shown = page_;
+        auto restore = [panel, shown] {
+            if (panel != nullptr && panel->page_ == shown)
+                panel->restoreDefaults();
+        };
+        if (onAskRestoreDefaults) {
+            onAskRestoreDefaults(shown, std::move(restore));
+            return;
+        }
+        const auto options =
+            juce::MessageBoxOptions()
+                .withIconType(juce::MessageBoxIconType::QuestionIcon)
+                .withTitle("Restore Defaults")
+                .withMessage("Put every setting on the " + juce::String::fromUTF8(shown.c_str()) +
+                             " tab back to its default? This cannot be undone.")
+                .withButton(juce::MessageBoxButtonOptions("Cancel", 0)
+                                .withRole(juce::MessageBoxButtonRole::cancel)
+                                .withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions("Restore Defaults", 1)
+                                .withRole(juce::MessageBoxButtonRole::destroy))
+                .withAssociatedComponent(this);
+        restorePrompt_ = juce::AlertWindow::showScopedAsync(options, [restore = std::move(restore)](int answer) {
+            if (answer == 1)
+                restore();
+        });
     };
     rescanPlugins.setTooltip("Scans the plug-in folders again, in the background.");
     rescanPlugins.setColour(juce::TextButton::buttonColourId, look::button);
@@ -456,6 +466,26 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
         showPage(pageNames_.front());
 }
 SettingsPanel::~SettingsPanel() { setLookAndFeel(nullptr); }
+void SettingsPanel::restoreDefaults() {
+    // The tab's own settings, the application's (a project's are its ops', a device's its own).
+    const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
+    if (const auto *tab = settingsTab(page_))
+        for (const auto &group : tab->groups)
+            for (const auto *setting : group.settings)
+                if (setting->scope == settings::Scope::App && settingAvailable(setting->key)) {
+                    std::string ignored;
+                    store.reset(setting->key, who, ignored);
+                }
+    if (page_ == "Audio")
+        testTone_ = false;
+    if (onChange)
+        onChange();
+    std::string why;
+    if (!store.save(why))
+        setHelp("Not saved: " + juce::String::fromUTF8(why.c_str()));
+    for (auto &row : rows_)
+        row->refresh();
+}
 void SettingsPanel::showPage(const std::string &name) {
     if (search.getText().isNotEmpty())
         search.clear();
@@ -599,32 +629,44 @@ void SettingsPanel::setHelp(const juce::String &text) {
     help_ = text;
     repaint(pageArea().withTrimmedTop(std::max(0, pageArea().getHeight() - kHelpHeight)));
 }
-void SettingsPanel::chooseLibraryFolder(const settings::Setting &setting) {
-    if (folderChooser_)
+void SettingsPanel::choosePath(const settings::Setting &setting) {
+    if (pathChooser_)
         return;
+    const bool choosingTemplate = setting.key == "files.startTemplate";
     const auto value = store.get(setting.key);
     const auto last = value.is_array() && !value.empty() ? value.back() : value;
     auto start = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
     if (last.is_string() && !last.get_ref<const std::string &>().empty()) {
         const auto previous = juce::File::getCurrentWorkingDirectory().getChildFile(
             juce::String::fromUTF8(last.get_ref<const std::string &>().c_str()));
-        if (previous.isDirectory())
+        if (choosingTemplate ? previous.existsAsFile() : previous.isDirectory())
             start = previous;
     }
-    folderChooser_ = std::make_unique<juce::FileChooser>(
-        setting.type == Type::PathList ? "Add a sample folder" : "Choose the User Library", start);
+    const char *title = choosingTemplate ? "Choose the default project template"
+                      : setting.type == Type::PathList ? "Add a sample folder"
+                                                       : "Choose the User Library";
+    pathChooser_ = std::make_unique<juce::FileChooser>(title, start, choosingTemplate ? "*.adi" : "*");
     juce::Component::SafePointer<SettingsPanel> safe(this);
-    const int chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories;
-    folderChooser_->launchAsync(chooserFlags, [safe, key = setting.key](const juce::FileChooser &chooser) {
+    const int chooserFlags = juce::FileBrowserComponent::openMode |
+        (choosingTemplate ? juce::FileBrowserComponent::canSelectFiles : juce::FileBrowserComponent::canSelectDirectories);
+    pathChooser_->launchAsync(chooserFlags, [safe, key = setting.key, choosingTemplate](const juce::FileChooser &chooser) {
         if (!safe)
             return;
-        if (const auto *chosen = settings::find(key); chosen && chooser.getResult() != juce::File{}) {
-            safe->acceptLibraryFolder(*chosen, chooser.getResult());
+        const auto selected = chooser.getResult();
+        if (const auto *chosen = settings::find(key); chosen && selected != juce::File{}) {
+            if (choosingTemplate) {
+                if (selected.existsAsFile())
+                    safe->change(*chosen, selected.getFullPathName().toStdString());
+                else
+                    safe->setHelp("Choose an existing project file.");
+            } else {
+                safe->acceptLibraryFolder(*chosen, selected);
+            }
             safe->refreshValues();
         }
         juce::MessageManager::callAsync([safe] {
             if (safe)
-                safe->folderChooser_.reset();
+                safe->pathChooser_.reset();
         });
     });
 }

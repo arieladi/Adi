@@ -142,6 +142,38 @@ void externalPreset() {
     check(refuses([&] { (void)preset::read(wrongFolder); }),
           "SC-85 a preset listed under a different device is refused on open");
 }
+void renamedBuiltinPreset() {
+    const adi::test::TempDirectory temp("device_presets", "legacy-eq");
+    const auto library = temp.path() / "User Library";
+    const preset::Identity eq{"internal", "org.adidaw.builtin.eq-eight", {}};
+    const auto key = preset::deviceKey(eq);
+    const auto folder = library / "Presets" / key;
+    fs::create_directories(folder);
+    const auto path = folder / "EQ Eight.adipreset";
+    const Json old{{"format", "adi.device-preset"}, {"version", 1}, {"name", "EQ Eight"}, {"deviceKey", key},
+                   {"device", {{"format", eq.format}, {"uid", eq.uid}, {"shellId", nullptr}, {"name", "EQ Eight"}}},
+                   {"parameters", Json::array({{{"id", "4"}, {"norm", .75}}})}, {"state", Json::array()}};
+    copyJson(path, old);
+    const auto loaded = preset::read(path);
+    const auto paths = preset::list(library);
+    check(loaded.device == eq && loaded.name == "EQ" && loaded.deviceName == "EQ" && loaded.parameters.at("4") == .75,
+          "DEV-36: a legacy preset shows EQ and keeps its identity and parameter values");
+    check(paths.size() == 1 && paths.front().deviceKey == key && paths.front().name == "EQ" && paths.front().path == path,
+          "DEV-36: the Browser shows EQ while keeping the old preset path");
+
+    auto custom = old;
+    custom["name"] = "Bass repair";
+    const auto customPath = folder / "Bass repair.adipreset";
+    copyJson(customPath, custom);
+    check(preset::read(customPath).name == "Bass repair", "DEV-36: the built-in's custom preset name is preserved");
+    auto hosted = loaded;
+    hosted.device.format = "clap";
+    hosted.name = "EQ Eight";
+    hosted.deviceName = "EQ Eight";
+    const auto hostedRead = preset::read(preset::write(library, hosted));
+    check(hostedRead.name == hosted.name && hostedRead.deviceName == hosted.deviceName,
+          "DEV-36: a hosted plug-in with the same name and UID keeps its own labels");
+}
 void defaultPreset() {
     const adi::test::TempDirectory temp("device_presets", "defaults");
     const auto library = temp.path() / "User Library";
@@ -200,6 +232,7 @@ int main() {
     try {
         portablePreset();
         externalPreset();
+        renamedBuiltinPreset();
         defaultPreset();
     } catch (const std::exception &error) {
         check(false, error.what());

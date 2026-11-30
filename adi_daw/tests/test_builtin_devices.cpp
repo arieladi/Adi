@@ -924,6 +924,55 @@ void instrumentSession() {
     hybridSession();  // DEV-22
     samplerSession();  // DEV-21
 }
+void structuralExclusiveArm() {
+    Project project;
+    auto &store = *project.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES "
+                    "(2,'midi','Keys',1),(3,'audio','Microphone',0),(4,'audio','Line Input',1),"
+                    "(5,'audio','Guitar',1)");
+    OpJournal journal(store);
+    const auto arm = [&](std::int64_t id, bool armed) {
+        OpRequest request;
+        request.opType = "session.setTrackArm";
+        request.payload = {{"id", id}, {"armed", armed}};
+        return journal.commit(request).ok;
+    };
+    const auto arms = [&] {
+        const auto view = SnapshotBuilder::fromStore(store);
+        return std::array{view->findTrack(2)->recordArmed, view->findTrack(3)->recordArmed,
+                          view->findTrack(4)->recordArmed, view->findTrack(5)->recordArmed};
+    };
+    const auto initialHead = journal.headSeq();
+    check(arm(2, false) && arm(4, false), "manual disarming overrides saved authored arms");
+
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = "test.exclusive-instrument";
+    plugin.name = "Instrument";
+    plugin.subtype = "instrument";
+    PluginInsertOptions options;
+    options.exclusiveArm = true;
+    const auto prepared = preparePluginInsert(store, plugin, 2, {}, options);
+    check(prepared.ok && arm(3, true) && journal.headSeq() == initialHead && arms() == std::array{false, true, false, true},
+          "manual Arm changes after first instrument preparation leave its structural edit valid");
+
+    auto failed = prepared;
+    OpRequest invalid;
+    invalid.opType = "transport.setLoopRange";
+    invalid.payload = {{"start", 1}, {"end", 1}};
+    failed.requests.push_back(std::move(invalid));
+    check(!commitBuiltinInsert(store, failed).ok && journal.headSeq() == initialHead &&
+              arms() == std::array{false, true, false, true},
+          "refusing the insertion also rolls back its Arm changes");
+    check(commitBuiltinInsert(store, prepared).ok && arms() == std::array{true, false, false, false},
+          "first instrument Exclusive Arm applies to effective Arm switches");
+
+    History history(store);
+    check(history.undo().ok && journal.headSeq() == initialHead && arms() == std::array{true, false, false, true},
+          "undo restores authored arms and does not recreate cleared live overrides");
+    check(arm(3, true) && history.redo().ok && arms() == std::array{true, true, false, false},
+          "redo restores the insertion and leaves a newer manual Arm choice alone");
+}
 // Walk-A A7 (DF-W48): a built-in instrument loaded from the Browser (or the Mix View's menu, or a
 // drop) goes where Live puts an instrument: onto a MIDI track only, in front of the audio effects,
 // and in place of the track's instrument, each one undo step.
@@ -960,4 +1009,4 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{catalogueAndHost();paramsAndState();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

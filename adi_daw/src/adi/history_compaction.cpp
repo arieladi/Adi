@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_compaction.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/digest.hpp"
 #include "adi/history_policy.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/track_recording.hpp"
+#include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <limits>
@@ -103,6 +108,47 @@ void bindCell(SQLite::Statement &insert, int index, const Payload &value) {
     } else
         throw std::runtime_error("invalid checkpoint cell type");
 }
+
+Payload checkpointLoopRange(SQLite::Database &db) {
+    SQLite::Statement row(db, "SELECT value FROM session_state WHERE key='transport.loop'");
+    if (!row.executeStep())
+        return {};
+    try {
+        const auto value = Payload::parse(row.getColumn(0).getString());
+        const auto start = detail::signedInteger(value.at("start"));
+        const auto end = detail::signedInteger(value.at("end"));
+        if (value.at("on").is_boolean() && start >= 0 && end > start)
+            return {{"start", start}, {"end", end}};
+    } catch (const std::exception &) {
+        // The transport treats invalid legacy session metadata as an unset range.
+    }
+    return {};
+}
+
+void installLoopRange(Store &target, const Payload &range) {
+    auto &db = target.db();
+    const auto transport = readTransportSettings(target);
+    // Preserve the effective switch independently of the row the history is replacing.
+    if (transport.hasLoop || !range.is_null()) {
+        SQLite::Statement keep(db, "INSERT INTO session_state(key,value) VALUES('transport.loopEnabled',?) "
+                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        keep.bind(1, transport.loopEnabled ? "true" : "false");
+        keep.exec();
+    }
+    if (range.is_null()) {
+        db.exec("DELETE FROM session_state WHERE key='transport.loop'");
+        return;
+    }
+    const auto start = detail::signedInteger(range.at("start"));
+    const auto end = detail::signedInteger(range.at("end"));
+    if (start < 0 || end <= start)
+        throw std::runtime_error("invalid checkpoint loop range");
+    const Payload value = {{"start", start}, {"end", end}, {"on", transport.loopEnabled}};
+    SQLite::Statement set(db, "INSERT INTO session_state(key,value) VALUES('transport.loop',?) "
+                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+    set.bind(1, value.dump());
+    set.exec();
+}
 } // namespace
 UndoRetentionPolicy undoPolicy(SQLite::Database &db) {
     UndoRetentionPolicy policy;
@@ -133,6 +179,7 @@ Payload checkpointState(Store &store) {
     Payload result = {{"format", 1},
                       {"schema_major", store.schemaMajor()},
                       {"schema_minor", store.schemaMinor()},
+                      {"loop_range", checkpointLoopRange(store.db())},
                       {"tables", Payload::array()}};
     for (const auto &table : digestedTables(store)) {
         const auto names = columns(store.db(), table);
@@ -158,7 +205,17 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     for (const auto &table : allowed)
         if (!preserveContentPools || table != "state_blobs")
             target.db().exec("DELETE FROM " + sqlName(table));
-    for (const auto &table : state.at("tables")) {
+    std::vector<const Payload*> ordered;
+    for (const auto& table : state.at("tables"))
+        ordered.push_back(&table);
+    // Restore the original extension marker and its chosen identity before
+    // inserting envelopes, whose trigger supplies a marker only if absent.
+    std::stable_partition(ordered.begin(), ordered.end(), [](const Payload* table) {
+        const auto& name = table->at("name");
+        return name != clip_volume::kTable && name != clip_fade_shapes::kTable;
+    });
+    for (const auto* entry : ordered) {
+        const auto& table = *entry;
         const auto name = table.at("name").get<std::string>();
         if (std::find(allowed.begin(), allowed.end(), name) == allowed.end() || !seen.insert(name).second)
             throw std::runtime_error("invalid checkpoint table");
@@ -209,9 +266,15 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     // All tables from the writer's schema are captured, even when empty.
     if (state.at("schema_minor").get<int>() == target.schemaMinor() && seen.size() != allowed.size())
         throw std::runtime_error("checkpoint omits project tables");
+    // Old checkpoints did not record positions. The current switches always stay live.
+    if (const auto range = state.find("loop_range"); range != state.end())
+        installLoopRange(target, *range);
     SQLite::Statement foreignKeys(target.db(), "PRAGMA foreign_key_check");
     if (foreignKeys.executeStep())
         throw std::runtime_error("checkpoint has dangling foreign keys");
+    // A checkpoint can replace a track with a different allocation of the
+    // same ID. Only the captured authored arm bits belong to the restored rows.
+    discardManualTrackArms(target.db());
 }
 void copyCheckpointPools(const Store &source, Store &target) {
     auto &db = const_cast<SQLite::Database &>(source.db());
@@ -242,7 +305,11 @@ UndoCompactionResult tryCompactUndo(Store& store) {
     bool active=false;
     try{
         db.exec("SAVEPOINT adi_optional_compaction");active=true;
-        result=compactUndo(store,undoPolicy(db));
+        const auto policy = undoPolicy(db);
+        if (undoDefinitelyWithinBudget(db, policy))
+            result.ok = true;
+        else
+            result = compactUndo(store, policy);
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;
     }catch(const std::exception& error){

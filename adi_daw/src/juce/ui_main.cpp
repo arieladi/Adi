@@ -2,11 +2,13 @@
 #include "adi/appdata.hpp"
 #include "adi/plugin_registry.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/engine/sample_preview.hpp"
 #include "adi/history.hpp"
 #include "adi/interchange/midi_clip_file.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/queue.hpp"
@@ -16,6 +18,8 @@
 #include "adi/ui/audio_test_tone.hpp"
 #include "adi/ui/export_preferences.hpp"
 #include "adi/ui/export_interruption.hpp"
+#include "adi/ui/export_destination.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/starter_drums.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -69,6 +73,28 @@ std::string withWarning(std::string message, const std::string &warning) {
         message += warning;
     }
     return message;
+}
+
+std::string renderStage(const render::HeavyJobStatus &status) {
+    using Phase = render::HeavyJobPhase;
+    if (status.cancelling)
+        return "Cancelling…";
+    switch (status.phase) {
+    case Phase::preparing: return "Preparing…";
+    case Phase::loadingDevices: {
+        auto text = "Loading devices " + std::to_string(status.completedDevices) + " of " +
+                    std::to_string(status.totalDevices);
+        if (!status.device.empty())
+            text += " · " + status.device;
+        return text;
+    }
+    case Phase::buildingGraph: return "Building the render graph…";
+    case Phase::rendering:
+        return status.fraction < 0.0 ? "Rendering…" :
+               "Rendering " + std::to_string(static_cast<int>(std::clamp(status.fraction, 0.0, 1.0) * 100)) + "%";
+    case Phase::finalizing: return "Finishing…";
+    }
+    return {};
 }
 
 // The document's process with the keyboard in front of it (N60's window half): in the device callback
@@ -347,6 +373,19 @@ class AdiApplication final : public juce::JUCEApplication,
         std::shared_ptr<LoadingGuard> guard = std::make_shared<LoadingGuard>(loadingMarkerFile());
         std::shared_ptr<PluginHoldOff> holdOff = std::make_shared<PluginHoldOff>();
     };
+    struct ExportPicker {
+        std::uint64_t generation;
+        std::filesystem::path project;
+        juce::Component::SafePointer<ExportPage> page;
+    };
+    struct AudioExport {
+        ExportChoices choices;
+        std::filesystem::path output;
+        std::optional<ConfirmedExportDestination> target;
+        std::shared_ptr<render::HeavyJobLease> lease;
+        std::chrono::steady_clock::time_point stopDeadline;
+        bool documentLocked;
+    };
 
   public:
     const juce::String getApplicationName() override { return "ADI"; }
@@ -369,6 +408,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 controlTest_ = true; // WTS-01: a test drives this instance (its API is WTS-05's)
             else if (a == "--quit-export-probe" && i + 1 < args.size())
                 quitExportProbe_ = std::make_shared<QuitExportProbe>(juce::File(args[++i].unquoted()));
+            else if (a == "--export-drop-probe" && i + 1 < args.size())
+                exportDropProbe_ = juce::File(args[++i].unquoted());
+            else if (a == "--export-doors-probe" && i + 1 < args.size())
+                exportDoorsProbe_ = juce::File(args[++i].unquoted());
+            else if (a == "--export-batch-probe" && i + 1 < args.size())
+                exportBatchProbe_ = juce::File(args[++i].unquoted());
             else if (a.startsWithChar('-')) {
                 setApplicationReturnValue(2);
                 quit();
@@ -382,8 +427,8 @@ class AdiApplication final : public juce::JUCEApplication,
             quit();
             return;
         }
-        if (quitExportProbe_ && (!controlTest_ || !noAudio_ || project == juce::File{} || smokeOutput_ != juce::File{})) {
-            std::fprintf(stderr, "ADI: --quit-export-probe needs --control-test, --no-audio and a project file\n");
+        if (headlessProbe() && (!controlTest_ || !noAudio_ || project == juce::File{} || smokeOutput_ != juce::File{})) {
+            std::fprintf(stderr, "ADI: a headless probe needs --control-test, --no-audio and a project file\n");
             setApplicationReturnValue(2);
             quit();
             return;
@@ -425,11 +470,12 @@ class AdiApplication final : public juce::JUCEApplication,
         configurePluginSources();
         pluginSourcesKey_ = pluginSourcesKey();
         // The plug-in catalogue's service (DF-W34, N58); its first job starts once the window is open.
-        if (smokeOutput_ == juce::File{} && !quitExportProbe_)
+        if (smokeOutput_ == juce::File{} && !headlessProbe())
             startPluginCatalogue();
         manager_.addChangeListener(this);
         startTimer(20);
-        if (testLaunch() || juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown()) {
+        if (testLaunch() || juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown() ||
+            !engine::recording_recovery::hasLaunchRegistry()) {
             openStartupProject(project);
         } else {
             startupProject_ = project;
@@ -459,7 +505,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void startAfterFirstOpen() {
-        if (quitExportProbe_)
+        if (headlessProbe())
             return;
         startLibrary();
         // The catalogue the first project read is listed at once; an Incremental discovery then finds
@@ -584,9 +630,28 @@ class AdiApplication final : public juce::JUCEApplication,
         if (settingsWindow_) settingsWindow_->panel().refreshValues();
         if (!settings_->save(error)) report(error);
     }
-    void chooseBrowserFolder() {
+    // SC-142: a Place that has gone is located again; its entry in the settings takes the new folder.
+    void relocateBrowserFolder(const std::filesystem::path &gone, const std::filesystem::path &found) {
+        const auto current = settings_->get(kContentFolders);
+        const auto updated = relocateContentFolder(current, gone, found);
+        if (current == updated) {
+            // A restored drive can put the Place back at its original path.
+            startLibrary();
+            return;
+        }
+        std::string error;
+        if (!settings_->set(kContentFolders, updated, {settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000}, error)) {
+            report(error);
+            return;
+        }
+        startLibrary();
+        if (settingsWindow_) settingsWindow_->panel().refreshValues();
+        if (!settings_->save(error)) report(error);
+    }
+    void chooseBrowserFolder(std::optional<std::filesystem::path> gone = std::nullopt) {
         if (chooser_) {
-            report("Close the current file chooser before adding a folder.");
+            report(gone ? "Close the current file chooser before locating a folder."
+                        : "Close the current file chooser before adding a folder.");
             return;
         }
         auto start = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
@@ -598,16 +663,24 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (previous.isDirectory()) start = previous;
             }
         }
-        chooser_ = std::make_unique<juce::FileChooser>("Add a sample folder", start);
+        // Locating starts beside where the folder was, when that still exists.
+        if (gone) {
+            if (const auto beside = fileFromPath(gone->parent_path()); beside.isDirectory())
+                start = beside;
+        }
+        chooser_ = std::make_unique<juce::FileChooser>(gone ? "Locate the sample folder" : "Add a sample folder", start);
         const int flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories;
-        chooser_->launchAsync(flags, [this](const juce::FileChooser &chooser) {
+        chooser_->launchAsync(flags, [this, gone](const juce::FileChooser &chooser) {
             const auto picked = chooser.getResult();
-            juce::MessageManager::callAsync([this, picked] {
+            juce::MessageManager::callAsync([this, picked, gone] {
                 if (juce::JUCEApplicationBase::getInstance() != this) return;
                 chooser_.reset();
                 if (!picked.isDirectory()) return;
                 const auto path = pathFromUtf8(picked.getFullPathName().toStdString());
-                editBrowserFolders(std::span{&path, 1}, ContentFolderEdit::Add);
+                if (gone)
+                    relocateBrowserFolder(*gone, path);
+                else
+                    editBrowserFolders(std::span{&path, 1}, ContentFolderEdit::Add);
             });
         });
     }
@@ -746,21 +819,19 @@ class AdiApplication final : public juce::JUCEApplication,
             }
         });
     }
-    // Live's Export Audio/Video (EX-11; manual 5.2.1): the page with the choices, Export asks for a file,
-    // and the render runs on a worker of its own while the window works on. The renderer (render::renderWav)
-    // opens the project's file read-only on its own connection, so it reads the project as committed.
-    // The render Session owns its plug-ins on the message thread and processes on the worker.
+    // The options remain editable until a destination is confirmed. During
+    // the export this window owns input, and its Cancel remains available.
     void openExport(const ExportChoices &initial) {
         if (exportWindow_) {
             // A visible or rendering page keeps its state. Reopen a hidden page with the current range.
-            if (exportWindow_->isVisible() || render_.joinable()) {
+            if (exportWindow_->isVisible() || audioExport_) {
                 exportWindow_->setVisible(true);
                 exportWindow_->toFront(true);
                 return;
             }
             closeExport();
         }
-        if (!document_ || !root_)
+        if (!document_ || !root_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
         // Rendered Track: the tracks in the lanes' order, as the Arrangement shows them.
         std::vector<ExportTrack> tracks;
@@ -771,38 +842,42 @@ class AdiApplication final : public juce::JUCEApplication,
             if (track.kind != "vca")
                 tracks.push_back({track.kind == "master" ? 0 : track.id, displayName(track.name, row.number()),
                                   std::find(selected.begin(), selected.end(), track.id) != selected.end(),
-                                  hasStemAudio(track, document_->session().model())});
+                                  hasStemAudio(track, document_->session().model()), track.midiOutput.has_value()});
         }
         meters = root_->reader().meters();
         auto page = std::make_unique<ExportPage>(exportPreferences_.open(initial, *settings_), std::move(tracks),
-                                                 std::move(meters));
+                                                 std::move(meters),
+                                                 [this](const ExportChoices &choices) { return exportAdmissionError(choices); });
         exportPage_ = page.get();
         page->onCancel = [this] {
-            if (render_.joinable()) {
-                renderStop_.request_stop();
+            if (audioExport_) {
+                requestAudioExportCancel();
                 return;
             }
-            closeExport();
+            exportWindow_->setVisible(false);
         };
         page->onExport = [this](const ExportChoices &c) { chooseExportFile(c); };
-        juce::DialogWindow::LaunchOptions options;
-        options.dialogTitle = "Export Audio/Video";
-        options.content.setOwned(page.release());
-        options.escapeKeyTriggersCloseButton = true;
-        options.useNativeTitleBar = true;
-        options.resizable = false;
-        exportWindow_.reset(options.create());
+        exportWindow_ = std::make_unique<AudioExportWindow>(std::move(page), window_.get(), !headlessProbe());
+        exportWindow_->onClose = [this] {
+            if (exportPage_ && exportPage_->onCancel)
+                exportPage_->onCancel();
+        };
         exportWindow_->setVisible(true);
     }
     void closeExport() {
+        exportReplacementPrompt_.reset();
         if (exportPage_)
             exportPreferences_.remember(exportPage_->choices());
         exportPage_ = nullptr;
         exportWindow_.reset();
     }
     void chooseExportFile(const ExportChoices &c) {
-        if (chooser_ || render_.joinable() || !document_)
+        if (chooser_ || exportReplacementPrompt_ || audioExport_ || !document_)
             return;
+        if (const auto error = exportAdmissionError(c); !error.empty()) {
+            reportAudioExport(error);
+            return;
+        }
         const auto project = juce::File(juce::String::fromUTF8(media::pathUtf8(document_->store().path()).c_str()));
         const auto folder = exportPreferences_.folder(*settings_, document_->store().path().parent_path());
         const auto destination = juce::File(juce::String::fromUTF8(media::pathUtf8(folder).c_str()));
@@ -811,85 +886,268 @@ class AdiApplication final : public juce::JUCEApplication,
         chooser_ = std::make_unique<juce::FileChooser>(batch ? "Name the Exported Tracks" : "Export Audio",
                                                        destination.getChildFile(project.getFileNameWithoutExtension() + suffix),
                                                        juce::String("*") + suffix);
-        const int flags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles |
-                          (batch ? 0 : juce::FileBrowserComponent::warnAboutOverwriting);
-        chooser_->launchAsync(flags, [this, c, batch, suffix](const juce::FileChooser &chosen) {
-            auto file = chosen.getResult();
-            juce::MessageManager::callAsync([this] {
-                if (juce::JUCEApplicationBase::getInstance() == this)
-                    chooser_.reset();
+        const ExportPicker origin{installGeneration_, document_->store().path(), exportPage_};
+        const int flags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles;
+        chooser_->launchAsync(flags, [this, c, batch, suffix, origin](const juce::FileChooser &chosen) {
+            const auto file = chosen.getResult();
+            juce::MessageManager::callAsync([this, c, batch, suffix, origin, file, picker = &chosen] {
+                if (juce::JUCEApplicationBase::getInstance() != this || chooser_.get() != picker)
+                    return;
+                chooser_.reset();
+                if (file != juce::File{} && ownsExportPicker(origin))
+                    acceptExportDestination(c, withExtension(file, suffix + 1), batch, origin);
             });
-            if (file == juce::File{} || !document_ || quitAfterExport_ || pluginStateQuit_.pending())
-                return;
-            // Append the selected extension when needed. A file the chooser did not ask about is never replaced.
-            const auto chosenFile = file;
-            file = withExtension(file, suffix + 1);
-            if (!batch && file != chosenFile && file.exists()) {
-                if (exportPage_)
-                    exportPage_->showDone(file.getFileName().toStdString() + " already exists; choose it to replace it.");
-                return;
-            }
+        });
+    }
+    bool ownsExportPicker(const ExportPicker &origin) const {
+        return document_ && !projectOpen_ && !projectSave_ && !installingDocument_ && !audioExport_ &&
+               !quitAfterExport_ && !pluginStateQuit_.pending() && origin.generation == installGeneration_ &&
+               origin.project == document_->store().path() && origin.page && origin.page.getComponent() == exportPage_ &&
+               exportWindow_->isVisible();
+    }
+    std::string exportAdmissionError(const ExportChoices &c) {
+        std::vector<render::Source> sources;
+        if (c.tracks == ExportTracks::One) {
+            sources.push_back({c.track, engine::OfflineTap::PostFader});
+        } else {
+            sources.reserve(c.batchAdmissionTracks.size());
+            for (const auto track : c.batchAdmissionTracks)
+                sources.push_back({track, engine::OfflineTap::PostFader});
+        }
+        auto error = render::offlineAdmissionError(document_->session().model(), sources);
+        if (error.empty() && c.tracks != ExportTracks::One && c.stemTracks.empty())
+            return kExportNoAudioTracks;
+        return error;
+    }
+    void reportAudioExport(const std::string &message) {
+        if (exportPage_)
+            exportPage_->showDone(message);
+        if (root_)
+            root_->say(message);
+    }
+    void acceptExportDestination(const ExportChoices &c, const juce::File &file, bool batch, const ExportPicker &origin) {
+        try {
             const auto output = pathFromUtf8(file.getFullPathName().toStdString());
-            // The renderer takes the exact filename, including the case of its extension.
             const auto stem = file.getFileNameWithoutExtension().toStdString();
-            bool validName = false;
-            try {
-                render::validateOutputName(output);
-                validName = render::resolveName(literalTemplate(stem), {}) == stem;
-            } catch (const std::exception &) {
-            }
-            if (!validName) {
-                if (exportPage_)
-                    exportPage_->showDone("The export file cannot be named \"" + stem + "\". Choose another name.");
+            render::validateOutputName(output);
+            if (render::resolveName(literalTemplate(stem), {}) != stem) {
+                reportAudioExport("The export file cannot be named \"" + stem + "\". Choose another name.");
                 return;
             }
-            if (!document_->capturePluginState()) {
-                if (exportPage_)
-                    exportPage_->showDone(document_->error());
+            const auto target = batch ? std::nullopt : std::optional{confirmExportDestination(output)};
+            if (!target || !target->existing) {
+                beginAudioExport(c, output, target);
                 return;
             }
-            // The user chose to replace it: the old file goes to the trash, so a failed render loses nothing.
-            if (!batch && file.existsAsFile() && !file.moveToTrash()) {
-                if (exportPage_)
-                    exportPage_->showDone("The existing file could not be moved to the trash; choose another name.");
+            const auto options = juce::MessageBoxOptions()
+                                     .withIconType(juce::MessageBoxIconType::WarningIcon)
+                                     .withTitle("Replace the exported file?")
+                                     .withMessage(file.getFileName() + " already exists. Replace it with this export?")
+                                     .withButton(juce::MessageBoxButtonOptions("Cancel", 0)
+                                                     .withRole(juce::MessageBoxButtonRole::cancel))
+                                     .withButton(juce::MessageBoxButtonOptions("Replace", 1)
+                                                     .withRole(juce::MessageBoxButtonRole::destroy))
+                                     .withAssociatedComponent(exportWindow_.get());
+            exportReplacementPrompt_.emplace(juce::AlertWindow::showScopedAsync(options, [this, c, origin, target](int answer) {
+                juce::MessageManager::callAsync([this, c, origin, target, answer] {
+                    if (juce::JUCEApplicationBase::getInstance() != this || !origin.page ||
+                        origin.generation != installGeneration_ || origin.page.getComponent() != exportPage_)
+                        return;
+                    exportReplacementPrompt_.reset();
+                    if (answer == 1 && ownsExportPicker(origin))
+                        beginAudioExport(c, target->path, target);
+                });
+            }));
+        } catch (const std::exception &e) {
+            reportAudioExport(std::string("The export could not start: ") + e.what());
+        }
+    }
+    void beginAudioExport(const ExportChoices &c, const std::filesystem::path &output,
+                          const std::optional<ConfirmedExportDestination> &target) {
+        if (audioExport_ || !document_ || !root_ || !exportPage_)
+            return;
+        if (root_->capturing()) {
+            reportAudioExport("Wait for the audio import to finish before exporting.");
+            return;
+        }
+        if (chooser_ || chooserHistory_ || replaceProjectPrompt_) {
+            reportAudioExport("Close the open file dialog before exporting.");
+            return;
+        }
+        if (export_.joinable()) {
+            reportAudioExport("Wait for Collect and Export to finish before exporting audio.");
+            return;
+        }
+        if (backupJob_.valid()) {
+            reportAudioExport("Wait for the project backup to finish before exporting.");
+            return;
+        }
+        try {
+            if (const auto error = exportAdmissionError(c); !error.empty()) {
+                reportAudioExport(error);
+                return;
+            }
+            auto lease = render::tryStartHeavyJob("Audio export");
+            if (!lease) {
+                const auto running = render::currentHeavyJob();
+                reportAudioExport((running ? running->label : std::string("Another render")) + " is already running.");
+                return;
+            }
+            audioExport_.emplace(AudioExport{c, output, target, std::move(lease), {}, false});
+            if (!document_->beginExport()) {
+                finishAudioExport({document_->error(), {}});
+                return;
+            }
+            audioExport_->documentLocked = true;
+            audioExport_->stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            root_->releaseComputerMidiKeys();
+            if (root_->stopSamplePreview)
+                root_->stopSamplePreview();
+            if (root_->stopMidiPreview)
+                root_->stopMidiPreview();
+            root_->setEnabled(false);
+            commands_->manager.commandStatusChanged();
+            exportPage_->showPreparing("Stopping playback…");
+            root_->status.setExportProgress(0);
+            exportWindow_->enterModalState(exportWindow_->getPeer() != nullptr);
+        } catch (const std::exception &e) {
+            finishAudioExport({std::string("The export could not start: ") + e.what(), {}});
+        }
+    }
+    bool renderCompletionReady() const {
+        return renderDone_.valid() &&
+               renderDone_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+    void requestAudioExportCancel() {
+        if (!audioExport_ || renderCompletionReady())
+            return;
+        audioExport_->lease->requestStop();
+        if (exportPage_)
+            exportPage_->showCancelling();
+    }
+    void pollBackgroundRender() {
+        backgroundRender_.reset();
+        if (!root_)
+            return;
+        if (!audioExport_) {
+            backgroundRender_ = render::currentHeavyJobLease();
+            if (const auto lease = backgroundRender_.lock()) {
+                const auto status = lease->status();
+                const auto message = status.label + " · " + renderStage(status);
+                root_->status.setTrackRenderProgress(juce::String::fromUTF8(message.c_str()), !status.cancelling);
+                return;
+            }
+        }
+        root_->status.setTrackRenderProgress({}, false);
+    }
+    void pollAudioExport() {
+        if (!audioExport_ || !audioExport_->documentLocked)
+            return;
+        if (render_.joinable()) {
+            if (renderCompletionReady()) {
+                finishSettledAudioExport();
+                return;
+            }
+            const auto status = audioExport_->lease->status();
+            if (!status.cancelling && (status.phase != render::HeavyJobPhase::rendering || status.fraction < 0.0))
+                exportPage_->showPreparing(renderStage(status));
+            return;
+        }
+        if (audioExport_->lease->stopToken().stop_requested()) {
+            finishAudioExport({"The export was cancelled.", {}});
+            return;
+        }
+        if (!document_->exportReady()) {
+            if (std::chrono::steady_clock::now() >= audioExport_->stopDeadline)
+                finishAudioExport({"Playback did not stop. Try exporting again.", {}});
+            return;
+        }
+        try {
+            exportPage_->showPreparing("Preparing the export…");
+            if (!document_->captureExportState()) {
+                finishAudioExport({document_->error(), {}});
+                return;
+            }
+            if (audioExport_->lease->stopToken().stop_requested()) {
+                finishAudioExport({"The export was cancelled.", {}});
                 return;
             }
             const auto current = document_->view().current();
             if (!current || !current->tempo)
-                return;
+                throw std::runtime_error("the export has no project tempo");
+            const auto &output = audioExport_->output;
+            auto jobs = exportJobs(audioExport_->choices, document_->store().path(), output, *current->tempo);
+            if (jobs.empty())
+                throw std::runtime_error("no tracks were selected");
             exportPreferences_.rememberFolder(*settings_, output.parent_path());
-            startRender(exportJobs(c, document_->store().path(), output, *current->tempo), document_->pluginStateWarning());
-        });
+            startRender(std::move(jobs));
+        } catch (const std::exception &e) {
+            finishAudioExport({std::string("The export could not start: ") + e.what(), {}});
+        }
     }
-    void startRender(std::vector<render::Job> jobs, std::string stateWarning) {
-        renderStop_ = std::stop_source{};
+    static bool moveConfirmedExportReplacement(const std::filesystem::path &path,
+                                                const std::optional<ConfirmedExportDestination> &target,
+                                                std::stop_token stop, const std::function<bool()> &moveToTrash) {
+        std::error_code error;
+        return !stop.stop_requested() && target && target->existing &&
+               media::readFileRevision(path, error) == target->existing && !stop.stop_requested() && moveToTrash();
+    }
+    void startRender(std::vector<render::Job> jobs) {
+        // The transport has stopped and plug-in state has been captured. Each
+        // file in the batch uses that same read-only copy of the song.
+        auto pinned = render::PinnedProject::capture(document_->store());
+        if (!pinned)
+            throw std::runtime_error("the project could not be captured");
+        std::vector<std::int64_t> playing;
+        auto &session = document_->session();
+        for (std::size_t i = 0; i < session.entryCount(); ++i) {
+            const auto &entry = session.entryAt(i);
+            if (!entry.placeholder && !entry.retired && !entry.parked)
+                playing.push_back(entry.deviceId);
+        }
+        for (auto &job : jobs) {
+            job.playingDevices = playing;
+            job.session.precision = session.graph().precision();
+            job.session.delayCompensation = session.graph().delayCompensation();
+        }
+        auto stateWarning = document_->pluginStateWarning();
         auto alive = renderAlive_;
-        if (exportPage_)
-            exportPage_->showProgress(0);
-        if (root_) {
-            root_->status.setExportProgress(0);
-            if (!stateWarning.empty())
-                root_->say(stateWarning);
+        auto lease = audioExport_->lease;
+        if (!stateWarning.empty()) {
+            root_->say(stateWarning);
+            exportPage_->showWarning(stateWarning);
         }
         auto host = std::make_shared<render::HostDispatch>();
         renderHost_ = host;
-        auto completed = std::make_shared<std::promise<void>>();
-        renderDone_ = completed->get_future();
         render::Control control;
-        control.stop = renderStop_.get_token();
+        control.stop = lease->stopToken();
+        control.heavyJob = lease;
+        control.pinnedProject = pinned;
         control.onHost = [host](std::function<void()> action) {
             host->invoke(std::move(action), [host] {
                 juce::MessageManager::callAsync([host] { (void)host->service(); });
             });
         };
-        control.wavProgress = [this, alive, count = jobs.size(), lastPercent = 0](render::JobId id, double current) mutable {
+        control.onWarning = [this, alive, owner = control.onHost](const std::string &message) {
+            owner([this, alive, &message] {
+                if (!alive->load())
+                    return;
+                if (exportPage_)
+                    exportPage_->showWarning(message);
+                if (root_)
+                    root_->say(message);
+            });
+        };
+        control.wavProgress = [this, alive, active = std::weak_ptr(lease), count = jobs.size(), lastPercent = 0]
+                              (render::JobId id, double current) mutable {
             const double fraction = (static_cast<double>(id - 1) + current) / static_cast<double>(count);
             const auto percent = static_cast<int>(fraction * 100);
             if (percent == lastPercent)
                 return;
             lastPercent = percent;
-            juce::MessageManager::callAsync([this, alive, fraction] {
-                if (!alive->load())
+            juce::MessageManager::callAsync([this, alive, active, fraction] {
+                if (!alive->load() || !audioExport_ || audioExport_->lease != active.lock() ||
+                    audioExport_->lease->stopToken().stop_requested())
                     return;
                 if (exportPage_)
                     exportPage_->showProgress(fraction);
@@ -897,70 +1155,127 @@ class AdiApplication final : public juce::JUCEApplication,
                     root_->status.setExportProgress(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100));
             });
         };
-        render_ = std::thread([this, alive, completed, jobs = std::move(jobs), stateWarning = std::move(stateWarning),
-                               made = loader_.fn(), control, stop = renderStop_.get_token()]() mutable {
-            std::string message;
+        auto made = holdingOff(loader_.fn(), projectPlugins_.holdOff, {});
+        auto renderAudio = [jobs = std::move(jobs), stateWarning = std::move(stateWarning),
+                            made = std::move(made), control, stop = lease->stopToken(),
+                            folder = audioExport_->output.parent_path(), target = audioExport_->target]() mutable {
+            std::unique_ptr<ExportDestinationTransaction> delivery;
             try {
+                delivery = std::make_unique<ExportDestinationTransaction>(folder);
+                delivery->prepare(jobs, target, [&control, &target](const std::filesystem::path &path) {
+                    bool moved = false;
+                    control.onHost([&] {
+                        moved = moveConfirmedExportReplacement(path, target, control.stop, [&] {
+                            return juce::File(juce::String::fromUTF8(media::pathUtf8(path).c_str())).moveToTrash();
+                        });
+                    });
+                    return moved;
+                }, stop);
                 render::Queue queue;
                 for (auto &job : jobs)
                     queue.add(std::move(job));
                 queue.run(std::move(made), std::move(control));
-                const auto entries = queue.snapshot();
-                const auto succeeded = std::count_if(entries.begin(), entries.end(), [](const render::Entry &entry) {
+                auto entries = queue.snapshot();
+                std::set<std::string> warnings;
+                for (const auto &entry : entries)
+                    warnings.insert(entry.result.warnings.begin(), entry.result.warnings.end());
+                const bool complete = std::all_of(entries.begin(), entries.end(), [](const render::Entry &entry) {
                     return entry.result.state == render::JobState::Completed;
                 });
-                const auto failed = std::find_if(entries.begin(), entries.end(), [](const render::Entry &entry) {
-                    return entry.result.state == render::JobState::Failed;
-                });
-                if (entries.size() == 1 && succeeded == 1)
-                    message = "Exported " + media::pathUtf8(entries.front().result.output.filename()) + ".";
-                else if (static_cast<std::size_t>(succeeded) == entries.size())
-                    message = "Exported " + std::to_string(succeeded) + " tracks.";
-                else if (stop.stop_requested())
-                    message = "The export was cancelled.";
-                else
-                    message = "The export failed: " + (failed == entries.end() ? std::string("unknown error") : failed->result.error);
-                if (succeeded > 0 && static_cast<std::size_t>(succeeded) < entries.size())
-                    message += " " + std::to_string(succeeded) + " tracks were exported.";
-            } catch (const std::exception &e) {
-                message = "The export failed: " + std::string(e.what());
-            }
-            message = withWarning(std::move(message), stateWarning);
-            completed->set_value();
-            juce::MessageManager::callAsync([this, alive, message = std::move(message)] {
-                if (!alive->load())
-                    return;
-                if (render_.joinable())
-                    render_.join();
-                renderHost_.reset();
-                if (exportPage_)
-                    exportPage_->showDone(message);
-                if (root_) {
-                    root_->status.setExportProgress(std::nullopt);
-                    root_->say(message);
+                const auto deliveryWarning = complete ? delivery->publish(entries, stop) : delivery->rollback();
+                stateWarning = withWarning(std::move(stateWarning), deliveryWarning);
+                if (!complete) {
+                    for (auto &entry : entries)
+                        entry.result.output.clear(); // staged files were not delivered
                 }
-            });
-        });
+                auto completion = exportCompletion(entries, stop.stop_requested());
+                for (const auto &warning : warnings)
+                    stateWarning = withWarning(std::move(stateWarning), warning);
+                completion.message = withWarning(std::move(completion.message), stateWarning);
+                if (complete) {
+                    std::error_code cleanup;
+                    if (!delivery->commit(stop, &cleanup))
+                        throw std::runtime_error("The export was cancelled.");
+                    if (cleanup) {
+                        try {
+                            completion.message += " Temporary export files could not be removed.";
+                        } catch (...) {}
+                    }
+                }
+                return completion;
+            } catch (const std::exception &e) {
+                if (delivery) {
+                    const auto rollbackWarning = delivery->rollback();
+                    stateWarning = withWarning(std::move(stateWarning), rollbackWarning);
+                }
+                const auto message = stop.stop_requested()
+                                         ? "The export was cancelled."
+                                         : "The export failed: " + std::string(e.what());
+                return ExportCompletion{withWarning(message, stateWarning), {}};
+            }
+        };
+        std::packaged_task<ExportCompletion()> producer(std::move(renderAudio));
+        renderDone_ = producer.get_future();
+        render_ = std::thread(std::move(producer));
+    }
+    void finishSettledAudioExport() {
+        ExportCompletion completion;
+        try {
+            completion = renderDone_.get();
+        } catch (const std::exception &e) {
+            completion.message = "The export failed: " + std::string(e.what());
+        } catch (...) {
+            completion.message = "The export failed while delivering audio.";
+        }
+        finishAudioExport(std::move(completion));
+    }
+    void finishAudioExport(ExportCompletion completion) {
+        if (render_.joinable())
+            render_.join();
+        renderHost_.reset();
+        renderDone_ = {};
+        if (audioExport_) {
+            const bool hide = !completion.output.empty() || audioExport_->lease->stopToken().stop_requested();
+            if (audioExport_->documentLocked) {
+                document_->endExport();
+                exportWindow_->exitModalState(0);
+            }
+            if (hide)
+                exportWindow_->setVisible(false);
+            if (audioExport_->documentLocked) {
+                root_->setEnabled(true);
+                commands_->manager.commandStatusChanged();
+            }
+            audioExport_.reset();
+        }
+        if (exportPage_)
+            exportPage_->showDone(completion.message);
+        if (root_)
+            root_->status.finishExport(std::move(completion.message), std::move(completion.output));
+        if (auto proceed = std::exchange(afterAudioExport_, {}))
+            proceed();
     }
     void stopRender() {
-        renderStop_.request_stop();
+        requestAudioExportCancel();
+        afterAudioExport_ = {};
         renderAlive_->store(false);
         if (render_.joinable()) {
             renderHost_->wait(renderDone_);
-            render_.join();
+            finishSettledAudioExport();
+        } else if (audioExport_) {
+            finishAudioExport({"The export was cancelled.", {}});
         }
-        renderHost_.reset();
         renderAlive_ = std::make_shared<std::atomic<bool>>(true);
-        if (root_)
-            root_->status.setExportProgress(std::nullopt);
     }
     void confirmExportInterruption(const juce::String &action, std::function<void()> proceed) {
-        const bool exporting = render_.joinable() &&
-                               renderDone_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-        const auto interruptedRender = renderStop_.get_token();
-        if (!exportInterruption_.request(exporting, [this, exporting, interruptedRender, proceed = std::move(proceed)] {
-                if (exporting && interruptedRender == renderStop_.get_token()) renderStop_.request_stop();
-                proceed();
+        const std::weak_ptr<render::HeavyJobLease> interrupted = audioExport_ ? audioExport_->lease : nullptr;
+        if (!exportInterruption_.request(audioExport_.has_value(), [this, interrupted, proceed = std::move(proceed)]() mutable {
+                if (audioExport_ && audioExport_->lease == interrupted.lock()) {
+                    afterAudioExport_ = std::move(proceed);
+                    requestAudioExportCancel();
+                } else {
+                    proceed();
+                }
             }))
             return;
         const auto options = juce::MessageBoxOptions()
@@ -972,7 +1287,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                  .withPreferredAction())
                                  .withButton(juce::MessageBoxButtonOptions("Cancel Export and Continue", 1)
                                                  .withRole(juce::MessageBoxButtonRole::destroy))
-                                 .withAssociatedComponent(window_.get());
+                                 .withAssociatedComponent(exportWindow_.get());
         exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
             if (juce::JUCEApplicationBase::getInstance() == this)
                 exportInterruption_.answer(answer == 1);
@@ -1116,7 +1431,7 @@ class AdiApplication final : public juce::JUCEApplication,
     void pollProjectBackups() {
         using namespace std::chrono_literals;
         // Keep listed backups available while a person chooses one or recovery opens it.
-        if (backupPrompt_ || chooser_ || restoreJob_.valid())
+        if (backupPrompt_ || chooser_ || restoreJob_.valid() || audioExport_)
             return;
         if (backupJob_.valid() && backupJob_.wait_for(0ms) == std::future_status::ready) {
             const auto backup = backupJob_.get();
@@ -1305,7 +1620,7 @@ class AdiApplication final : public juce::JUCEApplication,
             openProject(project, false);
             return;
         }
-        // ADI opens a new Untitled when there is no requested or recovered project.
+        // Open the default Untitled song directly when there is no requested or recovered project.
         if (!installNew(nextUntitledProject(*settings_))) {
             setApplicationReturnValue(1);
             quit();
@@ -1384,7 +1699,7 @@ class AdiApplication final : public juce::JUCEApplication,
             open.path = pathFromUtf8(file.getFullPathName().toStdString());
             if (!testLaunch()) {
                 openProgress_ = std::make_unique<ProjectProgressWindow>("Open ADI Project", file, window_.get());
-                openProgress_->showStage("Reading the project…");
+                openProgress_->showStage("Reading the project...");
             }
             std::string catalogueError;
             (void)loader_.hydrateCatalogue(catalogueError);
@@ -1456,13 +1771,13 @@ class AdiApplication final : public juce::JUCEApplication,
             if (openProgress_) {
                 const auto complete = job->completedDevices(), total = job->totalDevices();
                 const auto count = "Loading devices " + juce::String(static_cast<juce::int64>(complete)) +
-                                   " of " + juce::String(static_cast<juce::int64>(total)) + "…";
+                                   " of " + juce::String(static_cast<juce::int64>(total)) + "...";
                 openProgress_->showStage(count, total ? static_cast<double>(complete) / static_cast<double>(total) : -1.0);
             }
             break;
         case Phase::buildingGraph:
             if (openProgress_)
-                openProgress_->showStage("Building the playback graph…");
+                openProgress_->showStage("Building the playback graph...");
             break;
         case Phase::failed:
             openFailed(job->error());
@@ -1513,7 +1828,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void wakeDiscoveredPlugins() {
         // A scan can finish between device loads. Wait for the project that will own the result.
-        if (!discoverWakePending_ || !document_ || projectOpen_ || installingDocument_ || quitAfterExport_)
+        if (!discoverWakePending_ || !document_ || projectOpen_ || installingDocument_ || quitAfterExport_ || audioExport_)
             return;
         discoverWakePending_ = false;
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
@@ -1583,6 +1898,8 @@ class AdiApplication final : public juce::JUCEApplication,
             delete presetPrompt_.getComponent();
         manager_.removeChangeListener(this);
         detachAudio();
+        if (colorCabEdit_)
+            colorCabEdit_->result.wait();
         // A take still recording or landing goes into its project before the project closes (MX-09).
         const bool takeSettled = !document_ || document_->settleRecording(); // Quit: nothing is left to tell
         mainMeterSource_.reset();
@@ -1694,7 +2011,7 @@ class AdiApplication final : public juce::JUCEApplication,
         live_.reset();
     }
     void auditionSample(std::filesystem::path path, double fraction) {
-        if (!document_ && !bridge_ && !noAudio_)
+        if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
         previewError_.clear();
         samplePreview_.play(std::move(path), fraction);
@@ -1747,6 +2064,7 @@ class AdiApplication final : public juce::JUCEApplication,
         std::string catalogueError;
         (void)loader_.hydrateCatalogue(catalogueError); // no scanner child or root enumeration
         const auto projectPath = pathFromUtf8(file.getFullPathName().toStdString());
+        const auto templatePath = media::pathFromUtf8(settings_->get("files.startTemplate").get<std::string>());
         ProjectPluginLoad plugins;
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         std::unique_ptr<ProjectDocument> next;
@@ -1754,7 +2072,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const ScopedLoadingMarker marker(plugins.guard.get(), projectPath);
             next = ProjectDocument::open(projectPath, true,
                                          holdingOff(loader_.fn(), plugins.holdOff, plugins.guard), error,
-                                         &commands_->recordingDefaults());
+                                         &commands_->recordingDefaults(), templatePath);
         }
         if (!next) {
             if (diagnosticLog_)
@@ -1763,6 +2081,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return false;
         }
         const bool installed = install(file, true, std::move(next), std::move(plugins));
+        if (installed && !error.empty() && root_)
+            root_->say(withWarning(root_->error(), error));
         if (!installed) {
             std::error_code ignored;
             if (std::filesystem::is_empty(projectPath.parent_path(), ignored))
@@ -1864,6 +2184,10 @@ class AdiApplication final : public juce::JUCEApplication,
         if (diagnosticLog_)
             root->onStatusMessage = [this](const std::string &message) { diagnosticLog_->write("Status Bar", message); };
         root->attachTrackRendering(*document_);
+        root->status.cancelTrackRender.onClick = [this] {
+            if (const auto lease = backgroundRender_.lock())
+                lease->requestStop();
+        };
         document_->configureTrackRenderDispatch([](std::function<void()> action) {
             juce::MessageManager::callAsync(std::move(action));
         });
@@ -1888,6 +2212,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root->browser.removeFolder = [this](const std::filesystem::path &folder) {
             editBrowserFolders(std::span{&folder, 1}, ContentFolderEdit::Remove);
         };
+        root->browser.locateFolder = [this](const std::filesystem::path &folder) { chooseBrowserFolder(folder); };
         refreshDevicePresets();
         root->browser.loadDevicePreset = [this](const std::filesystem::path &path) {
             return loadDevicePreset(path);
@@ -2070,6 +2395,65 @@ class AdiApplication final : public juce::JUCEApplication,
             if ((!registry || !registry->remember(target.format, target.uid, route, now, why)) && root_)
                 root_->say("The choice is kept in this project, not for the plug-in's next instance: " + why);
         };
+        // SC-329: a plug-in's own programs and preset files, from its device menu. The plug-in's state change
+        // is a capture boundary: the parameter glue records it as one undo step at its next drain.
+        const auto pluginOf = [this](const DevicePanelData &target) -> device::DeviceInstance * {
+            if (!document_)
+                return nullptr;
+            auto *instance = document_->session().instanceFor(target.id);
+            return instance != nullptr && instance->loaded() ? instance : nullptr;
+        };
+        root->devices.programsOf = [pluginOf](const DevicePanelData &target) {
+            std::pair<std::vector<std::string>, std::int32_t> out{{}, -1};
+            if (auto *instance = pluginOf(target)) {
+                out.first = instance->programNames();
+                out.second = instance->currentProgram();
+            }
+            return out;
+        };
+        root->devices.selectProgram = [this, pluginOf](const DevicePanelData &target, std::int32_t index) {
+            auto *instance = pluginOf(target);
+            const bool ok = instance != nullptr && instance->selectProgram(index);
+            if (!ok && root_)
+                root_->say("The plug-in did not change its program.");
+            return ok;
+        };
+        root->devices.loadsPresetFiles = [pluginOf](const DevicePanelData &target) {
+            auto *instance = pluginOf(target);
+            return instance != nullptr && instance->loadsPresetFiles();
+        };
+        root->devices.loadPresetFile = [this, pluginOf](const DevicePanelData &target) {
+            auto *instance = pluginOf(target);
+            if (instance == nullptr)
+                return;
+            const auto pattern = juce::String::fromUTF8(instance->presetFilePattern().c_str());
+            presetChooser_ = std::make_unique<juce::FileChooser>("Load Preset File", juce::File(), pattern);
+            const auto installed = installGeneration_;
+            presetChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                        [this, target, installed](const juce::FileChooser &chooser) {
+                const auto presetFile = chooser.getResult();
+                auto *presetDocument = document_.get();
+                if (presetFile == juce::File() || installGeneration_ != installed || !presetDocument)
+                    return;
+                const bool targetCurrent = presetDocument->deviceTargetCurrent(target.id, target.runtime, target.instance);
+                if (installGeneration_ != installed || document_.get() != presetDocument)
+                    return;
+                if (!targetCurrent) {
+                    if (root_)
+                        root_->say("That device changed. Open its menu again.");
+                    return;
+                }
+                auto *plugin = presetDocument->session().resolveDevice(target.runtime);
+                std::string why;
+                if (plugin == nullptr || !plugin->loaded() ||
+                    !plugin->loadPresetFile(presetFile.getFullPathName().toStdString(), why)) {
+                    if (root_)
+                        root_->say(why.empty() ? std::string("The preset file was not loaded.") : why);
+                } else if (root_) {
+                    root_->say("Loaded " + presetFile.getFileName().toStdString() + ".");
+                }
+            });
+        };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
@@ -2088,7 +2472,10 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())
                                  .count();
-            const bool ok = document_->assignSample(device, slot, pathFromUtf8(path), now);
+            const auto samplePath = pathFromUtf8(path);
+            if (isColorCabDevice(device))
+                return startColorCabEdit(device, [&] { return document_->sampleEditJob(device, slot, samplePath, now); });
+            const bool ok = document_->assignSample(device, slot, samplePath, now);
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
@@ -2098,6 +2485,14 @@ class AdiApplication final : public juce::JUCEApplication,
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
+        };
+        root->devices.resizeColorCab = [this](const DevicePanelData &target, std::size_t taps) {
+            if (!document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
+                return false;
+            return startColorCabEdit(target.id, [&] { return document_->colorCabSizeJob(target.id, taps); });
+        };
+        root->devices.colorCabBuilding = [this](std::int64_t device) {
+            return colorCabEdit_ && colorCabEdit_->device == device && colorCabEditCurrent(*colorCabEdit_);
         };
         root->loadSampleInstrument = [this](std::int64_t track, const std::filesystem::path &samplePath,
                                             std::string &why) {
@@ -2244,6 +2639,9 @@ class AdiApplication final : public juce::JUCEApplication,
             if (applicationCommand(AppCommands::Settings))
                 settingsWindow_->panel().showPage("Audio");
         };
+        root->prepareRecordingInput = [this](std::function<void(bool)> complete) {
+            return prepareAudioRecording(std::move(complete));
+        };
         root->startRecording = [this](std::int64_t insertTick, bool playing, bool overdub) {
             auto *audioDevice = manager_.getCurrentAudioDevice();
             if (audioDevice == nullptr) {
@@ -2375,6 +2773,63 @@ class AdiApplication final : public juce::JUCEApplication,
             });
             return true;
         };
+        // SC-377: a plain drop's files read on the import worker (a connection of its own), each
+        // file's name said as it is read; Esc stops it. Back on the message thread, to the same document only.
+        root->captureAudio = [this](std::vector<std::string> paths, AdiRootComponent::CaptureDone done) {
+            if (importing_ && importing_->load())
+                return false;
+            if (import_.joinable())
+                import_.join(); // the last one has finished
+            importing_ = std::make_shared<std::atomic<bool>>(true);
+            importStop_ = std::stop_source{};
+            const auto installed = installGeneration_;
+            const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
+            const auto project = document_->projectPath();
+            const auto defaultsIndex = appdata::libraryIndexFile();
+            const auto now = juce::Time::currentTimeMillis() * 1000;
+            import_ = std::thread([this, paths = std::move(paths), finished = std::move(done), installed, asker,
+                                   project, defaultsIndex, now, running = importing_, stop = importStop_.get_token()] {
+                std::vector<AdiRootComponent::CapturedFile> captured;
+                std::string why;
+                std::int64_t nextId = 0;
+                for (std::size_t i = 0; i < paths.size() && why.empty(); ++i) {
+                    const auto name = pathFromUtf8(paths[i]).filename().u8string();
+                    juce::MessageManager::callAsync([this, asker, installed, line = "Reading “" +
+                                                         std::string(name.begin(), name.end()) + "”" +
+                                                         (paths.size() > 1 ? " (" + std::to_string(i + 1) + " of " +
+                                                                                 std::to_string(paths.size()) + ")"
+                                                                           : std::string()) +
+                                                         "… Esc cancels."] {
+                        if (asker != nullptr && asker.getComponent() == root_ && installGeneration_ == installed &&
+                            root_->capturing())
+                            root_->say(line);
+                    });
+                    AudioImport one;
+                    one.firstFreeId = nextId;
+                    std::string bad;
+                    if (!ProjectDocument::captureImport(project, paths[i], now, one, bad, stop, defaultsIndex)) {
+                        if (stop.stop_requested()) {
+                            why = "Cancelled.";
+                            break;
+                        }
+                        captured.push_back({std::nullopt, bad}); // SC-389: named, and the others go on
+                        continue;
+                    }
+                    if (!one.media.opType.empty())
+                        nextId = std::max(nextId, one.mediaId + 1);
+                    captured.push_back({std::move(one), {}});
+                }
+                running->store(false);
+                juce::MessageManager::callAsync([this, finished, installed, asker, captured = std::move(captured), why] {
+                    if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
+                        asker == nullptr || asker.getComponent() != root_ || !document_)
+                        return;
+                    finished(captured, why);
+                });
+            });
+            return true;
+        };
+        root->cancelCapture = [this] { importStop_.request_stop(); };
         root->chooseAudioFile = [this](AdiRootComponent::ChosenAudioFile chosen) {
             if (chooser_)
                 return false;
@@ -2408,6 +2863,7 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         // Undo and Redo commit the knob edits still held first (DF-W29).
         root->editsHeld = [this] { return !document_->pendingParameterGestures().empty(); };
+        root->pluginEditorStateHeld = [this] { return document_->hasPluginEditorState(); };
         root->beforeDeleteTrack = [this](std::string &reason) {
             if (document_->requirePluginState())
                 return true;
@@ -2452,18 +2908,18 @@ class AdiApplication final : public juce::JUCEApplication,
         // The Undo History's first action, as Live's "Open Live Set" row names the file.
         root->undoHistory.rootLabel = std::string(create ? "New Project: \u201c" : "Open Project: \u201c") +
                                       file.getFileName().toStdString() + "\u201d";
-        window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !quitExportProbe_);
+        window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !headlessProbe());
         window_->onClose = [this] { systemRequestedQuit(); };
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
         // Where it was when the application last stood (window.places, WIN-02), at first run centred; full
         // screen again once it shows, so JUCE keeps the rectangle it goes back to.
-        if (quitExportProbe_)
+        if (headlessProbe())
             window_->setSize(1200, 720);
         else if (standingAt)
             window_->setBounds(fromPlace(*standingAt));
         else
             fullScreen = restorePlace(*window_, *settings_, "main", 1200, 720);
-        if (!quitExportProbe_)
+        if (!headlessProbe())
             window_->place.save = [this] {
                 std::string why;
                 if (window_ && !keepPlace(*window_, *settings_, "main", why))
@@ -2494,10 +2950,41 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root_->pluginEditor = [this](std::int64_t id, std::string &why) {
             AdiRootComponent::PluginEditorView out;
-            auto *instance = document_->session().instanceFor(id);
+            auto *owner = document_.get();
+            const auto generation = installGeneration_;
+            auto *instance = owner->session().instanceFor(id);
             if (instance == nullptr || !instance->loaded()) {
                 why = "The plug-in is not loaded, so it has no window.";
                 return out;
+            }
+            if (!owner->store().readOnly()) {
+                const auto openingInstance = owner->session().deviceRuntimeToken(id);
+                const bool alreadyTracked = owner->hasPluginEditorState(id);
+                if (!owner->beginPluginEditorState(id)) {
+                    why = owner->error();
+                    return out;
+                }
+                if (document_.get() != owner || generation != installGeneration_)
+                    return out;
+                if (!openingInstance.sameInstance(owner->session().deviceRuntimeToken(id))) {
+                    if (!alreadyTracked)
+                        owner->abandonPluginEditorState(id);
+                    why = "The plug-in changed before its window could open.";
+                    return out;
+                }
+                out.onClose = [this, owner, generation, id, openingInstance, alreadyTracked](bool opened) {
+                    if (document_.get() != owner)
+                        return;
+                    const auto current = owner->session().deviceRuntimeToken(id);
+                    if (generation != installGeneration_ || !openingInstance.sameInstance(current) ||
+                        (!opened && !alreadyTracked)) {
+                        owner->abandonPluginEditorState(id);
+                    } else if (opened && !owner->endPluginEditorState(id) && root_) {
+                        root_->say(owner->error());
+                    }
+                    if (commands_)
+                        commands_->manager.commandStatusChanged();
+                };
             }
             auto editor = device::createEditorComponent(*instance, why);
             if (!editor)
@@ -2522,11 +3009,11 @@ class AdiApplication final : public juce::JUCEApplication,
         if (auto *peer = window_->getPeer())
             peer->setIcon(icon);
 #endif
-        if (fullScreen && !quitExportProbe_)
+        if (fullScreen && !headlessProbe())
             window_->setFullScreen(true);
         // A Mix View kept open in its own window opens there again.
         syncMixView(*floating_, *root_, true);
-        if (!noAudio_)
+        if (!noAudio_ && !audioEngineOff_) // SC-385: an engine switched off stays off for the next project
             attachAudio();
         auto openNotice = document_->warning();
         if (const auto from = document_->store().upgradedFromMinor()) {
@@ -2561,7 +3048,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto asked = installGeneration_;
         prompt->enterModalState(
             true, juce::ModalCallbackFunction::create([this, asked, crashed](int chosen) {
-                if (chosen == 0 || !document_ || installGeneration_ != asked || projectOpen_ || installingDocument_)
+                if (chosen == 0 || !document_ || installGeneration_ != asked || projectOpen_ || installingDocument_ || audioExport_)
                     return;
                 const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
                 auto &plugins = projectPlugins_;
@@ -2577,19 +3064,65 @@ class AdiApplication final : public juce::JUCEApplication,
             }),
             true);
     }
+    AdiRootComponent::RecordingInput prepareAudioRecording(std::function<void(bool)> complete) {
+        using RecordingInput = AdiRootComponent::RecordingInput;
+        if (!manager_.getCurrentAudioDevice() ||
+            settings_->get("audio.inputDevice").get<std::string>() == kNoInputDevice)
+            return RecordingInput::ready;
+        const auto snapshot = document_->view().current();
+        if (!snapshot)
+            return RecordingInput::ready;
+        const auto armed = armedTracks(snapshot->tracks, document_->recordStates());
+        const bool needsInput = std::ranges::any_of(armed.audio, [&](std::int64_t id) {
+            const auto *track = snapshot->findTrack(id);
+            return track && track->inputRef != kResamplingInput;
+        });
+        if (!needsInput)
+            return RecordingInput::ready;
+        const auto permission = audioInputPermission();
+        if (permission == AudioInputPermission::denied) {
+            root_->say("Microphone access is off. Allow ADI in your system privacy settings to record audio.");
+            return RecordingInput::unavailable;
+        }
+        if (permission == AudioInputPermission::notDetermined) {
+            afterAudioPermission_ = std::move(complete);
+            if (!audioPermissionPending_) {
+                audioPermissionPending_ = true;
+                requestAudioInputPermission([this](bool granted) {
+                    if (juce::JUCEApplicationBase::getInstance() != this)
+                        return;
+                    audioPermissionPending_ = false;
+                    if (auto continuation = std::exchange(afterAudioPermission_, {}))
+                        continuation(granted);
+                });
+            }
+            return RecordingInput::waiting;
+        }
+        systemRecordingInput_ = settings_->get("audio.inputDevice").get<std::string>().empty();
+        if (const auto why = openRecordingInput(manager_, *settings_); why.isNotEmpty()) {
+            root_->say(why.toStdString());
+            return RecordingInput::unavailable;
+        }
+        return RecordingInput::ready;
+    }
     void attachAudio() {
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
-        setup.inputDeviceName = settings_->get("audio.inputDevice").get<std::string>();
-        setup.outputDeviceName = settings_->get("audio.outputDevice").get<std::string>();
-        setup.sampleRate = settings_->get("audio.sampleRate").get<double>();
-        setup.bufferSize = settings_->get("audio.bufferSize").get<int>();
+        const auto setup = audioStartupSetup(*settings_);
+        const auto audioProblem = [this](std::string message) {
+            if (!root_) {
+                report(message);
+                return;
+            }
+            if (diagnosticLog_)
+                diagnosticLog_->write("Audio device", message);
+            root_->status.setAudioDeviceProblem(juce::String::fromUTF8(message.c_str()));
+            root_->say(std::move(message));
+        };
         const auto requested = settings_->get("audio.driverType").get<std::string>();
         bool matched = requested.empty();
         if (!requested.empty())
             for (auto *type : manager_.getAvailableDeviceTypes()) {
                 const auto name = type->getTypeName();
-                if (name == juce::String(requested) ||
-                    (requested == "WASAPI" && name.startsWith("Windows Audio"))) {
+                if (settings::driverSettingNames(requested, name.toStdString())) { // SC-379: the mode too
                     matched = true;
                     manager_.setCurrentAudioDeviceType(name, true);
                     break;
@@ -2600,11 +3133,13 @@ class AdiApplication final : public juce::JUCEApplication,
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
         // silent, Play not moving, until the project was opened again.
         if (!matched)
-            report("The audio driver \"" + requested + "\" is not available. Choose one in Settings > Audio.");
+            audioProblem("The audio driver \"" + requested + "\" is not available. Choose one in Settings > Audio.");
         // The devices named, an empty one the system's, then the channels each device's record keeps
         // in use: Live's 1, 2 and 1/2 in and out where none is kept (N20; Live 12 manual 17.2).
-        else if (const auto error = openAudioDevice(manager_, setup, *settings_); error.isNotEmpty())
-            report(error.toStdString());
+        else if (const auto error = openAudioDevice(manager_, setup, *settings_,
+                                                    audioInputPermission() == AudioInputPermission::granted);
+                 error.isNotEmpty())
+            audioProblem(error.toStdString());
         if (document_)
             document_->configureGraphWorkers([this](std::int32_t granted) -> std::uint32_t {
                 if (!settings::graphWorkersEnabled(settings_->get(settings::kGraphWorkersKey), granted))
@@ -2750,6 +3285,74 @@ class AdiApplication final : public juce::JUCEApplication,
         return {};
     }
 
+    bool isColorCabDevice(std::int64_t id) const {
+        const auto *entry = document_ ? document_->session().entryFor(id) : nullptr;
+        return entry && entry->resolvedFormat == "internal" && entry->resolvedUid == "org.adidaw.builtin.color-cab";
+    }
+
+    struct ColorCabEdit {
+        ProjectDocument::SampleEditJob job;
+        std::future<PreparedSampleAssignment> result;
+        engine::DeviceRuntimeToken runtime;
+        std::uint64_t generation = 0;
+        std::int64_t device = 0;
+        bool hotSwap = false;
+    };
+
+    bool colorCabEditCurrent(const ColorCabEdit &edit) const {
+        if (!document_ || edit.generation != installGeneration_)
+            return false;
+        const auto *entry = document_->session().entryFor(edit.device);
+        const auto expected = edit.runtime.claimIdentity();
+        return entry && !entry->retired && !expected.expired() &&
+               !expected.owner_before(entry->runtimeIdentity) && !entry->runtimeIdentity.owner_before(expected);
+    }
+
+    bool startColorCabEdit(std::int64_t id, const auto &makeJob, bool hotSwap = false) {
+        if (!root_ || !document_) return false;
+        if (colorCabEdit_) {
+            root_->say("A Color Cab colour is already being built.");
+            return false;
+        }
+        try {
+            auto job = makeJob();
+            auto result = std::async(std::launch::async, [job] { return ProjectDocument::captureSampleEdit(job); });
+            colorCabEdit_.emplace(ColorCabEdit{std::move(job), std::move(result),
+                document_->session().deviceRuntimeToken(id), installGeneration_, id, hotSwap});
+            return true;
+        } catch (const std::exception &error) {
+            root_->say(error.what());
+            return false;
+        }
+    }
+
+    void pollColorCabEdit() {
+        if (!colorCabEdit_ || colorCabEdit_->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+        auto edit = std::move(*colorCabEdit_);
+        colorCabEdit_.reset();
+        if (!root_ || !document_ || edit.generation != installGeneration_)
+            return;
+        if (!colorCabEditCurrent(edit)) {
+            root_->say("The Color Cab changed while its colour was being built.");
+            return;
+        }
+        try {
+            if (!document_->applySampleEdit(edit.result.get(), edit.job)) {
+                root_->say(document_->error());
+                return;
+            }
+            if (edit.hotSwap && hotSwap_ && hotSwap_->expected.id == edit.device &&
+                edit.runtime.sameInstance(hotSwap_->expected.runtime)) {
+                leaveHotSwap();
+                root_->devices.chose(edit.device);
+            }
+            root_->say({});
+        } catch (const std::exception &error) {
+            root_->say(error.what());
+        }
+    }
+
     void leaveHotSwap() {
         hotSwap_.reset();
         if (root_)
@@ -2807,6 +3410,11 @@ class AdiApplication final : public juce::JUCEApplication,
                 break;
             }
             case Kind::Sample:
+                if (hotSwap_->slot && isColorCabDevice(target.id)) {
+                    const auto slot = *hotSwap_->slot;
+                    const auto now = juce::Time::currentTimeMillis() * 1000;
+                    return startColorCabEdit(target.id, [&] { return document_->sampleEditJob(target.id, slot, choice.path, now); }, true);
+                }
                 if (hotSwap_->slot && document_->hotSwapSample(target, *hotSwap_->slot, choice.path,
                                                                juce::Time::currentTimeMillis() * 1000))
                     device = target.id;
@@ -3148,6 +3756,323 @@ class AdiApplication final : public juce::JUCEApplication,
             setApplicationReturnValue(1);
         }
     }
+    void runExportDropProbe() {
+        const auto finish = [this](bool passed, const std::string &detail) {
+            std::fprintf(stderr, "SC-377 Export %s: %s\n", passed ? "PASS" : "FAIL", detail.c_str());
+            setApplicationReturnValue(passed ? 0 : 1);
+            stopTimer();
+            quit();
+        };
+        try {
+            const auto source = pathFromUtf8(exportDropProbe_.getSiblingFile("Dropped.wav").getFullPathName().toStdString());
+            {
+                std::vector<float> samples(2400, .2f);
+                audio::WavWriter writer(source, 48000, 1, audio::WavFormat::Pcm16);
+                writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            }
+            std::string why;
+            if (!settings_->set("editing.importOptions", std::string("never"), {}, why) ||
+                !keepImportChoices(*settings_, ImportChoices{}, why)) {
+                finish(false, why);
+                return;
+            }
+            root_->frame();
+            std::int64_t track = 0;
+            for (const auto &candidate : root_->reader().tracks())
+                if (candidate->kind == "audio") {
+                    track = candidate->id;
+                    break;
+                }
+            const auto clipsOnTrack = [&] { return root_->reader().findTrack(track)->clips.size(); };
+            AudioImport captured;
+            if (!track || !ProjectDocument::captureImport(document_->projectPath(), media::pathUtf8(source),
+                                                           juce::Time::currentTimeMillis() * 1000, captured, why)) {
+                finish(false, "could not capture the fixture: " + why);
+                return;
+            }
+            AdiRootComponent::CaptureDone delivered;
+            auto capture = std::exchange(root_->captureAudio, [&](std::vector<std::string>, AdiRootComponent::CaptureDone done) {
+                delivered = std::move(done); // the read is ready, its owner callback has not run
+                return true;
+            });
+            const auto before = clipsOnTrack();
+            const bool dropped = root_->dropAudio(media::pathUtf8(source), track, 0, "Dropped");
+            root_->captureAudio = std::move(capture);
+            if (!dropped || !delivered || !root_->capturing()) {
+                finish(false, "the plain drop did not hold its owner callback");
+                return;
+            }
+            ExportChoices choices;
+            choices.lengthTicks = textproj::kWhole;
+            openExport(choices);
+            if (!exportPage_ || exportWindow_->getPeer() || window_->getPeer()) {
+                finish(false, "the Export options must open without a native peer");
+                return;
+            }
+            const ExportPicker origin{installGeneration_, document_->store().path(), exportPage_};
+            const auto accept = [&] { acceptExportDestination(exportPage_->choices(), exportDropProbe_, false, origin); };
+            accept();
+            const bool refused = !audioExport_ && !document_->exporting() && !render::currentHeavyJob() &&
+                                 root_->error().find("import") != std::string::npos;
+            const auto refusal = root_->error();
+            delivered({{std::move(captured), {}}}, {});
+            root_->frame();
+            const bool landed = !root_->capturing() && clipsOnTrack() == before + 1;
+            if (audioExport_) {
+                requestAudioExportCancel();
+                pollAudioExport();
+            }
+            bool retried = false;
+            if (refused && landed) {
+                accept();
+                retried = audioExport_.has_value() && document_->exporting();
+                requestAudioExportCancel();
+                pollAudioExport();
+            }
+            finish(refused && landed && retried && !exportDropProbe_.existsAsFile(),
+                   "pending admission refused " + std::string(refused ? "yes" : "no") +
+                   ", first drop landed " + (landed ? "yes" : "no") +
+                   ", admitted after landing " + (retried ? "yes" : "no") + ". " + refusal);
+        } catch (const std::exception &e) {
+            finish(false, e.what());
+        }
+    }
+    void runExportDoorsProbe() {
+        int failed = 0;
+        const auto check = [&](bool ok, std::string_view name) {
+            std::fprintf(stderr, "Export admission %s: %.*s\n", ok ? "PASS" : "FAIL",
+                         static_cast<int>(name.size()), name.data());
+            if (!ok)
+                ++failed;
+        };
+        ExportChoices choices;
+        choices.lengthTicks = textproj::kWhole;
+        const auto accept = [&] {
+            if (!exportWindow_ || !exportWindow_->isVisible())
+                openExport(choices);
+            const ExportPicker picker{installGeneration_, document_->store().path(), exportPage_};
+            acceptExportDestination(exportPage_->choices(), exportDoorsProbe_, false, picker);
+        };
+        const auto refused = [&](std::string_view reason) {
+            return !audioExport_ && !document_->exporting() && !render::currentHeavyJob() &&
+                   root_->error().find(reason) != std::string::npos;
+        };
+        const auto cancelAttempt = [&] {
+            requestAudioExportCancel();
+            pollAudioExport();
+        };
+
+        openExport(choices);
+        if (!exportPage_ || exportWindow_->getPeer() || window_->getPeer()) {
+            check(false, "the Export page must have no native peer");
+        } else {
+            // Exercise the same owner state a Save As chooser holds without launching a native dialog.
+            chooser_ = std::make_unique<juce::FileChooser>("Save fixture", exportDoorsProbe_, "*.adi", false);
+            accept();
+            check(refused("dialog"), "an open Save dialog excludes Audio Export");
+            cancelAttempt();
+            chooser_.reset();
+
+            std::promise<BackupJobResult> backup;
+            backupJob_ = backup.get_future();
+            accept();
+            check(refused("backup"), "a timed backup already in flight excludes Audio Export");
+            cancelAttempt();
+            backup.set_value({});
+            (void)backupJob_.get();
+
+            // The real archive worker waits at its first ZIP checkpoint until admission is tested.
+            const auto archive = std::make_shared<QuitExportProbe>(exportDoorsProbe_.getSiblingFile("Held.zip"));
+            collectAndExport(archive->zip, {{}, [archive](media::ArchiveProgress progress) {
+                if (progress.phase == media::ArchivePhase::WriteArchive && !archive->checkpoint.exchange(true))
+                    archive->watchdog.store(!archive->resume.try_acquire_for(std::chrono::seconds(3)));
+            }});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (exportResult_.valid() && !archive->checkpoint.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool held = archive->checkpoint.load();
+            check(held, "Collect and Export is held in the archive worker");
+            if (held) {
+                accept();
+                check(refused("Collect and Export"), "an active Collect and Export excludes Audio Export");
+                cancelAttempt();
+            }
+            archive->resume.release();
+            if (exportResult_.valid()) {
+                exportResult_.wait_for(std::chrono::seconds(2));
+                pollCollectAndExport();
+            }
+            check(!export_.joinable(), "the held archive finishes after release");
+
+            accept();
+            check(audioExport_ && document_->exporting(), "Audio Export is admitted when the file jobs finish");
+            if (audioExport_) {
+                collectAndExport(exportDoorsProbe_.getSiblingFile("Refused.zip"));
+                check(!export_.joinable(), "Audio Export refuses a new Collect and Export");
+                pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
+                pollProjectBackups();
+                check(!backupJob_.valid() && pendingProjectBackups_.size() == 1,
+                      "Audio Export keeps a due timed backup queued");
+                pendingProjectBackups_.clear();
+            }
+            cancelAttempt();
+
+            const auto existing = exportDoorsProbe_.getSiblingFile("Former.wav");
+            const auto formerPath = pathFromUtf8(existing.getFullPathName().toStdString());
+            if (existing.replaceWithText("previous export")) {
+                const auto target = std::optional{confirmExportDestination(formerPath)};
+                std::stop_source stop;
+                stop.request_stop(); // Cancel arrives before the pending action reaches the owner.
+                int trashCalls = 0;
+                const auto move = [&] {
+                    ++trashCalls;
+                    return existing.moveFileTo(exportDoorsProbe_.getSiblingFile("Simulated Trash.wav"));
+                };
+                const bool moved = moveConfirmedExportReplacement(formerPath, target, stop.get_token(), move);
+                check(!moved && trashCalls == 0 && existing.loadFileAsString() == "previous export",
+                      "Cancel before the owner action leaves the former export in place");
+            } else {
+                check(false, "the former output can be created");
+            }
+
+            accept();
+            pollAudioExport();
+            if (render_.joinable()) {
+                // The worker and its publication finish while the owner still holds this turn.
+                renderHost_->wait(renderDone_);
+                const bool published = exportDoorsProbe_.existsAsFile();
+                stopRender();
+                check(published && exportDoorsProbe_.existsAsFile() &&
+                          root_->status.showExportedFile.isVisible() &&
+                          root_->error().find(exportDoorsProbe_.getFileName().toStdString()) != std::string::npos,
+                      "stopping after publication settles reports the delivered file");
+            } else {
+                check(false, "the final Export fixture started its worker");
+            }
+        }
+        setApplicationReturnValue(failed == 0 ? 0 : 1);
+        stopTimer();
+        quit();
+    }
+    void runExportBatchProbe() {
+        int failed = 0;
+        const auto check = [&](bool ok, std::string_view test) {
+            std::fprintf(stderr, "Batch MIDI admission %s: %.*s\n", ok ? "PASS" : "FAIL",
+                         static_cast<int>(test.size()), test.data());
+            if (!ok)
+                ++failed;
+            return ok;
+        };
+        const auto finish = [&] {
+            setApplicationReturnValue(failed == 0 ? 0 : 1);
+            stopTimer();
+            quit();
+        };
+        constexpr std::int64_t outboard = 801, mutedMidi = 802, audioTrack = 803, hardwareRoute = 804;
+        const Payload hardware{{"id", hardwareRoute}, {"srcKind", "track"}, {"src", outboard},
+                               {"dstKind", "hw_out"}, {"dst", 0}, {"kind", "main"},
+                               {"midiPort", "out:fixture"}, {"midiChannel", 1}};
+        std::vector<OpRequest> setup;
+        const auto add = [&](std::string op, Payload payload) {
+            OpRequest request;
+            request.opType = std::move(op);
+            request.payload = std::move(payload);
+            setup.push_back(std::move(request));
+        };
+        add("track.create", {{"id", outboard}, {"kind", "midi"}, {"name", "Outboard Synth"}, {"index", 20}});
+        add("track.create", {{"id", mutedMidi}, {"kind", "midi"}, {"name", "Muted MIDI"}, {"index", 21}});
+        add("track.create", {{"id", audioTrack}, {"kind", "audio"}, {"name", "Independent Audio"}, {"index", 22}});
+        add("track.setMute", {{"id", mutedMidi}, {"muted", true}});
+        // The local signal cannot reach Main through the muted track. Outboard still sends to hardware.
+        add("routing.connect", {{"id", 805}, {"srcKind", "track"}, {"src", outboard}, {"dstKind", "track"},
+                                {"dst", mutedMidi}, {"kind", "main"}});
+        add("routing.connect", hardware);
+        add("clip.create", {{"id", 806}, {"track", outboard}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}});
+        add("note.insert", {{"clip", 806}, {"note", 1}, {"start", 0}, {"dur", textproj::kWhole / 2}, {"key", 60}});
+        if (!check(root_->submitEdits(std::move(setup)) && document_->synchronise(), "the fixture edits land")) {
+            std::fprintf(stderr, "%s\n", root_->error().c_str());
+            finish();
+            return;
+        }
+        root_->frame();
+        const auto *track = root_->reader().findTrack(outboard);
+        const auto named = [](const std::string &message) {
+            return message.find("Outboard Synth") != std::string::npos && message.find("hardware") != std::string::npos;
+        };
+        ExportChoices initial;
+        initial.lengthTicks = textproj::kWhole;
+        const std::array outboardSource{render::Source{outboard, engine::OfflineTap::PostFader}};
+        if (!check(track && track->midiOutput && named(render::offlineAdmissionError(document_->session().model(), outboardSource)) &&
+                      exportAdmissionError(initial).empty(), "outboard requires real time and is outside the local Main signal")) {
+            finish();
+            return;
+        }
+        const auto openPage = [&, this](std::int64_t selected, std::vector<std::int64_t> alsoSelected = {}) {
+            closeExport();
+            auto &selection = root_->arrangement.geometry.selection;
+            selection.track = selected;
+            selection.toTrack = 0;
+            selection.picked = std::move(alsoSelected);
+            openExport(initial);
+            return check(exportPage_ && exportWindow_->getPeer() == nullptr && window_->getPeer() == nullptr,
+                         "Export options are peerless");
+        };
+        const auto accept = [&, this](const ExportChoices &choices) {
+            const ExportPicker picker{installGeneration_, document_->store().path(), exportPage_};
+            acceptExportDestination(choices, exportBatchProbe_, true, picker);
+        };
+        const auto finalRefusal = [&](const ExportChoices &choices, std::string_view test) {
+            accept(choices);
+            check(!audioExport_ && !document_->exporting() && !render::currentHeavyJob() && named(root_->error()), test);
+            if (audioExport_) {
+                requestAudioExportCancel();
+                pollAudioExport();
+            }
+        };
+        if (openPage(audioTrack)) {
+            exportPage_->renderedTrack.setSelectedId(2, juce::sendNotificationSync);
+            const auto all = exportPage_->choices();
+            check(all.tracks == ExportTracks::All && !all.stemTracks.empty() &&
+                      std::find(all.stemTracks.begin(), all.stemTracks.end(), outboard) == all.stemTracks.end(),
+                  "All schedules audio stems only");
+            check(named(exportAdmissionError(all)), "All preflight names its MIDI-only hardware track");
+            finalRefusal(all, "All final admission names the hardware track");
+        }
+        if (openPage(audioTrack, {outboard})) {
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            const auto mixed = exportPage_->choices();
+            check(mixed.tracks == ExportTracks::Selected && mixed.stemTracks == std::vector<std::int64_t>{audioTrack},
+                  "mixed selection schedules only its audio stem");
+            check(named(exportAdmissionError(mixed)), "mixed Selected preflight names its MIDI-only hardware track");
+            finalRefusal(mixed, "mixed Selected final admission names the hardware track");
+        }
+        if (openPage(outboard)) {
+            const bool enabled = exportPage_->renderedTrack.isItemEnabled(3);
+            check(enabled, "Chosen hardware-only track enables Selected Tracks Only");
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            check(enabled && exportPage_->choices().tracks == ExportTracks::Selected && exportPage_->choices().stemTracks.empty() &&
+                      !exportPage_->exportButton.isEnabled() && std::any_of(exportPage_->refusals().begin(), exportPage_->refusals().end(), named) && !chooser_,
+                  "hardware-only Selected names the reason before any chooser or PCM job");
+        }
+        if (openPage(audioTrack)) {
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            const auto audio = exportPage_->choices();
+            check(audio.tracks == ExportTracks::Selected && audio.stemTracks == std::vector<std::int64_t>{audioTrack} &&
+                      exportAdmissionError(audio).empty() && exportPage_->exportButton.isEnabled(),
+                  "independent audio-only Selected stays eligible");
+        }
+        if (check(root_->submitEdit("routing.disconnect", {{"id", hardwareRoute}}, "Disconnect hardware") && document_->synchronise(),
+                  "the route can be absent when the Export choices are made") && openPage(audioTrack, {outboard})) {
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            const auto chosen = exportPage_->choices();
+            if (check(exportPage_->exportButton.isEnabled() && exportAdmissionError(chosen).empty() &&
+                          root_->submitEdit("routing.connect", hardware, "Connect hardware") && document_->synchronise(),
+                      "the route changes after choices leave the Export page"))
+                finalRefusal(chosen, "final admission rechecks a new hardware route in the original batch");
+        }
+        check(!chooser_ && !exportBatchProbe_.existsAsFile(), "the probe never opens a chooser or delivers audio");
+        finish();
+    }
     bool chooseMidiFile(bool exporting) {
         if (chooser_ || !document_ || !root_)
             return false;
@@ -3308,6 +4233,25 @@ class AdiApplication final : public juce::JUCEApplication,
         return true;
     }
     bool applicationCommand(int id) {
+        if (audioExport_ && id != AppCommands::Quit)
+            return false;
+        if (id == AppCommands::AudioEngine) {
+            // SC-385: Live's audio engine switch. Off closes the device, freeing the interface for another
+            // program (or stopping a howl); on opens it again as the settings name it.
+            if (noAudio_ || !document_)
+                return false;
+            audioEngineOff_ = !audioEngineOff_;
+            if (audioEngineOff_) {
+                detachAudio();
+                if (root_)
+                    root_->say("The audio engine is off: the audio interface is free. Ctrl+Alt+Shift+E turns it on.");
+            } else {
+                attachAudio();
+                if (root_ && manager_.getCurrentAudioDevice() != nullptr)
+                    root_->say("The audio engine is on.");
+            }
+            return true;
+        }
         if (id == AppCommands::ManageProjectFiles)
             return showProjectMedia();
         if (id == AppCommands::ImportMidiFile || id == AppCommands::ExportMidiClip)
@@ -3428,6 +4372,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     devices = [this]() -> std::unique_ptr<juce::Component> {
                         auto page = std::make_unique<AudioDevicePage>(manager_, *settings_);
                         page->onSetupChanged = [this](bool applied) {
+                            userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
+                            systemRecordingInput_ = false; // An input chosen there is the user's.
                             if (applied) {
                                 if (bridge_)
                                     bridge_->acknowledgeDeviceSetup();
@@ -3543,13 +4489,69 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto setup = manager_.getAudioDeviceSetup();
         if (!manager_.getCurrentAudioDevice())
             return;
+        const bool inputPermitted = audioInputPermission() == AudioInputPermission::granted;
+        // SC-378: an interface unplugged opens the system's device in its place, and plugged back nothing
+        // returned to it, the system's device saved over the user's choice. The choice is kept: while its
+        // device is missing nothing is saved over it and the Status Bar says what plays; when it is back,
+        // it is reopened. A change made on the Audio page is the user's, and saved as before.
+        {
+            settings::DeviceWatch watch;
+            watch.userChose = std::exchange(userChoseDevice_, false);
+            watch.chosenOutput = settings_->get("audio.outputDevice").get<std::string>();
+            watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
+            if (!inputPermitted || watch.chosenInput == kNoInputDevice)
+                watch.chosenInput.clear(); // SC-383: No Device holds nothing to come back to
+            watch.openOutput = setup.outputDeviceName.toStdString();
+            watch.openInput = setup.inputDeviceName.toStdString();
+            if (auto *kind = manager_.getCurrentDeviceTypeObject()) {
+                for (const auto &n : kind->getDeviceNames(false)) watch.outputs.push_back(n.toStdString());
+                for (const auto &n : kind->getDeviceNames(true)) watch.inputs.push_back(n.toStdString());
+            }
+            const auto missing = [&watch] {
+                const bool out = !watch.chosenOutput.empty() && watch.chosenOutput != watch.openOutput;
+                return "“" + (out ? watch.chosenOutput : watch.chosenInput) + "”";
+            };
+            switch (settings::deviceChange(watch)) {
+            case settings::DeviceChange::Hold:
+                if (!holdingDevice_ && root_) {
+                    const auto playing = watch.openOutput.empty() ? std::string("no output")
+                                                                  : "“" + watch.openOutput + "”";
+                    root_->status.setAudioDeviceProblem(juce::String::fromUTF8(
+                        (missing() + " is not connected. ADI plays through " + playing + " until it is back.").c_str()));
+                }
+                holdingDevice_ = true;
+                if (settingsWindow_)
+                    settingsWindow_->panel().refreshValues();
+                return;
+            case settings::DeviceChange::Return: {
+                auto back = setup;
+                back.outputDeviceName = juce::String::fromUTF8(watch.chosenOutput.c_str());
+                back.inputDeviceName = juce::String::fromUTF8(watch.chosenInput.c_str());
+                const auto said = missing();
+                holdingDevice_ = false;
+                if (const auto error = manager_.setAudioDeviceSetup(back, true); error.isNotEmpty())
+                    report("The audio device " + said + " is back but did not open: " + error.toStdString());
+                else if (root_) {
+                    root_->status.setAudioDeviceProblem({});
+                    root_->say(said + " is back.");
+                }
+                return; // the reopen's own change message saves its grant
+            }
+            case settings::DeviceChange::Keep:
+                holdingDevice_ = false;
+                break;
+            }
+        }
         // A grant the setting does not offer (WASAPI's 480) keeps the request; the page shows the grant.
-        auto type = manager_.getCurrentAudioDeviceType();
-        if (type.startsWith("Windows Audio"))
-            type = "WASAPI";
+        // SC-379: Windows Audio's mode is kept, not folded into shared mode.
+        const auto type = juce::String(settings::driverSettingFor(manager_.getCurrentAudioDeviceType().toStdString()));
         std::string why;
+        // Keep deferred input choices and leave the system's recording input unnamed.
+        const auto keptInput = settings_->get("audio.inputDevice").get<std::string>();
+        const bool keepInputChoice = !inputPermitted || (systemRecordingInput_ && keptInput.empty()) ||
+                                     (keptInput == kNoInputDevice && setup.inputDeviceName.isEmpty());
         if (!settings::keepGrant(*settings_,
-                                 {type.toStdString(), setup.inputDeviceName.toStdString(),
+                                 {type.toStdString(), keepInputChoice ? keptInput : setup.inputDeviceName.toStdString(),
                                   setup.outputDeviceName.toStdString(), static_cast<int>(setup.sampleRate),
                                   setup.bufferSize},
                                  {}, why))
@@ -3655,7 +4657,7 @@ class AdiApplication final : public juce::JUCEApplication,
             window_->setEnabled(true);
             if (historyWindow_)
                 historyWindow_->setEnabled(true);
-            if (!noAudio_)
+            if (!noAudio_ && !audioEngineOff_)
                 attachAudio();
             root_->undoHistory.refresh();
             root_->say(result.error.empty() ? "Restored project version." : result.error);
@@ -3687,12 +4689,15 @@ class AdiApplication final : public juce::JUCEApplication,
         reloadStoredHistory();
         if (std::exchange(quitAfterHistoryReload_, false))
             systemRequestedQuit();
+        pollColorCabEdit();
         if (!document_) {
+            pollBackgroundRender();
             pollCollectAndExport();
             return;
         }
         requestProjectSaveCancellation();
         document_->tick(static_cast<std::int64_t>(juce::Time::getMillisecondCounter()));
+        pollAudioExport();
         if (appControl_) appControl_->tick(document_.get());
         if (root_) {
             root_->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
@@ -3701,12 +4706,16 @@ class AdiApplication final : public juce::JUCEApplication,
             if (bridge_)
                 if (auto problem = bridge_->takeDeviceProblem(); problem.isNotEmpty())
                     root_->status.setAudioDeviceProblem(std::move(problem));
+            // SC-384: a rate or buffer the engine cannot use, said; cleared when a usable one runs again.
+            if (auto format = document_->takeFormatProblem())
+                root_->status.setAudioDeviceProblem(juce::String::fromUTF8(format->c_str()));
             if (hotSwap_ && (!root_->browser.isShowing() ||
                              root_->arrangement.geometry.selection.track != hotSwap_->expected.track ||
                              !root_->devices.validExpected(hotSwap_->expected)))
                 leaveHotSwap();
             root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt);
-            root_->setRecordStates(document_->recordStates());
+            const auto states = document_->recordStates();
+            root_->setRecordStates(states);
             refreshRecordingPreview();
             refreshSamplePreview();
             root_->transport.capture.setEnabled(document_->canCaptureMidi());
@@ -3721,6 +4730,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (auto rendered = document_->takeTrackRenderStatus())
                 root_->say(std::move(*rendered));
         }
+        pollBackgroundRender();
         updateProjectSave();
         if (midiPorts_ && root_) {
             // The ports' events go to the session from the device callback (N60); a message arriving
@@ -3744,6 +4754,18 @@ class AdiApplication final : public juce::JUCEApplication,
         pollCollectAndExport();
         if (quitExportProbe_)
             advanceQuitExportProbe();
+        if (exportDropProbe_ != juce::File{}) {
+            runExportDropProbe();
+            return;
+        }
+        if (exportDoorsProbe_ != juce::File{}) {
+            runExportDoorsProbe();
+            return;
+        }
+        if (exportBatchProbe_ != juce::File{}) {
+            runExportBatchProbe();
+            return;
+        }
         if (smokeOutput_ != juce::File{}) {
             // Native-window smoke: software screenshot only, never an audio device.
             if (!window_->isShowing() || window_->getPeer() == nullptr) {
@@ -3772,8 +4794,12 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     bool noAudio_ = false, smokeSettings_ = false;
-    juce::File smokeOutput_;
+    juce::File smokeOutput_, exportDropProbe_, exportDoorsProbe_, exportBatchProbe_;
     std::shared_ptr<QuitExportProbe> quitExportProbe_;
+    bool headlessProbe() const {
+        return quitExportProbe_ || exportDropProbe_ != juce::File{} || exportDoorsProbe_ != juce::File{} ||
+               exportBatchProbe_ != juce::File{};
+    }
     bool controlTest_ = false;
     bool testLaunch() const { return smokeOutput_ != juce::File{} || controlTest_; }
     std::unique_ptr<settings::AppSettings> settings_;
@@ -3849,6 +4875,11 @@ class AdiApplication final : public juce::JUCEApplication,
     // loader holds off.
     ProjectPluginLoad projectPlugins_;
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
+    std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
+    bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
+    bool systemRecordingInput_ = false, audioPermissionPending_ = false;
+    std::function<void(bool)> afterAudioPermission_;
+    bool audioEngineOff_ = false;                           // SC-385
     std::optional<media::FileIdentity> untitledIdentity_;
     std::filesystem::path untitledFolder_;
     std::shared_ptr<const MainMeterSource> mainMeterSource_;
@@ -3880,6 +4911,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::thread import_;
     std::shared_ptr<std::atomic<bool>> importing_;
     std::stop_source importStop_;
+    std::optional<ColorCabEdit> colorCabEdit_;
     // Moves with every install, so a worker's result finds the document it was for, or nothing.
     std::uint64_t installGeneration_ = 0;
     // Live's device clipboard (manual 23.2.1): the app's, so a copy outlives the document it came
@@ -3895,17 +4927,20 @@ class AdiApplication final : public juce::JUCEApplication,
     std::unique_ptr<SettingsWindow> settingsWindow_;
     // The Export page (EX-11) and its render: the worker, its stop, and the job counter the renderer
     // names files by.
-    std::unique_ptr<juce::DialogWindow> exportWindow_;
+    std::unique_ptr<AudioExportWindow> exportWindow_;
     ExportPage *exportPage_ = nullptr;
     ExportPreferences exportPreferences_;
+    std::optional<AudioExport> audioExport_;
+    std::weak_ptr<render::HeavyJobLease> backgroundRender_;
+    std::optional<juce::ScopedMessageBox> exportReplacementPrompt_;
     ExportInterruption exportInterruption_;
     juce::ScopedMessageBox exportInterruptionPrompt_;
+    std::function<void()> afterAudioExport_;
     PluginStateQuit pluginStateQuit_;
     juce::ScopedMessageBox pluginStateQuitPrompt_;
     std::thread render_;
-    std::stop_source renderStop_;
     std::shared_ptr<render::HostDispatch> renderHost_;
-    std::future<void> renderDone_;
+    std::future<ExportCompletion> renderDone_;
     std::shared_ptr<std::atomic<bool>> renderAlive_ = std::make_shared<std::atomic<bool>>(true);
     std::unique_ptr<UndoHistoryWindow> historyWindow_; // shows the main root's list; goes before it
 };

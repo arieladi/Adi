@@ -65,6 +65,16 @@ struct ParameterImage {
     std::map<std::string,device::ParamDescriptor> declarations;
     std::map<std::string,std::vector<std::byte>> roles;
 };
+std::map<std::string, double> editorParameters(const ParameterImage& image) {
+    std::map<std::string, double> result;
+    for (const auto& [parameter, value] : image.parameters) {
+        const auto declared = image.declarations.find(parameter);
+        if (declared != image.declarations.end() && !declared->second.missing &&
+            (declared->second.automatable || declared->second.configurable))
+            result.emplace(parameter, value);
+    }
+    return result;
+}
 struct ParameterOrigin final : gesture::Origin {
     Payload deviceRow;
     std::optional<Payload> pluginRef;
@@ -136,8 +146,10 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     std::size_t drain(std::int64_t, std::vector<OpRequest>&);
     std::size_t snapshot(std::int64_t, std::int64_t, std::vector<OpRequest>&);
     SnapshotAllResult snapshotAll(std::int64_t nowMs, SnapshotGestures, SnapshotPolicy,
-                                  std::optional<std::int64_t> onlyDevice = {});
-    std::optional<DevicePresetState> readDevicePresetState(std::int64_t, std::string&);
+                                  std::optional<std::int64_t> onlyDevice, EditorCapture, const EditorClone&);
+    std::vector<std::int64_t> openPluginEditors() const;
+    void abandonPluginEditor(std::int64_t) noexcept;
+    std::optional<DevicePresetState> readDeviceState(std::int64_t, std::string&, bool clipboard);
     std::vector<StateBlob> takeBlobs();
     bool writeBlobs(Store&, std::string&);
     bool applied(const Payload&, std::int64_t);
@@ -160,7 +172,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     void advanceGestures(std::int64_t);
     std::size_t offerOne(std::vector<OpRequest>&);
     std::shared_ptr<Gesture> beginGesture(std::int64_t,const std::string&,ParameterImage,bool,bool unchanged=false,
-                                          const std::string& pairedParameter={});
+                                          const std::string& pairedParameter={}, const ParameterImage* editorOpening=nullptr);
     enum class ImagePurpose { Snapshot, Preset };
     bool readImage(Attached&,ParameterImage&,ImagePurpose = ImagePurpose::Snapshot);
     gesture::Status readSnapshotImage(Attached&, ParameterImage&);
@@ -210,6 +222,11 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
         std::shared_ptr<gesture::detail::ProducerFence> parameterFence;
         std::shared_ptr<gesture::detail::StateProducerFence> stateFence;
         ParameterImage committed;
+        struct Editor {
+            ParameterImage opening;
+            std::map<std::string, double> authored;
+        };
+        std::optional<Editor> editor;
         std::uint64_t latestInputOrdinal=0;
         std::vector<ParamActivity> activities;
         std::vector<ParamEdit> activityEdits;
@@ -233,7 +250,8 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     std::size_t flushUi(std::int64_t id, Attached&, std::int64_t nowMs, std::vector<OpRequest>& out);
     void cancelUi(std::int64_t id, Attached&, std::int32_t index);
     bool appliedImpl(const Payload&, std::int64_t nowMs, bool fromUi,bool fromReceipt=false);
-    bool appliedStateBytes(const Payload&, std::span<const std::byte>, bool hasBytes, std::int64_t nowMs);
+    bool appliedStateBytes(const Payload&, std::span<const std::byte>, bool hasBytes, std::int64_t nowMs,
+                           bool playLiveHash = false);
     void discardExpiredSessions();
     void followApplied(Session&);
     void stampOwnGroup(std::int64_t,Attached&,std::vector<OpRequest>&,std::size_t first,bool state,std::uint64_t ordinal=0);
@@ -241,6 +259,8 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     void settleStateAcknowledgement(Attached&);
     std::size_t snapshotOne(std::int64_t id, Attached& a, std::vector<OpRequest>& out, bool save);
     void rereadParams(std::int64_t id, Attached& a);
+    std::pair<ParameterImage, bool> rebaseEditorOpening(const Attached::Editor&, const ParameterImage&,
+                                                       const ParameterImage&, const SessionSpec&, const EditorClone&) const;
     [[nodiscard]] static std::string hashOf(const std::vector<std::uint8_t>& bytes);
     [[nodiscard]] static std::int32_t indexOf(const device::DeviceInstance& inst,
                                               const std::string& paramId) noexcept;
@@ -263,10 +283,12 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
     ParameterImage baseline;
     std::string parameter, pairedParameter;
     bool wholeState=false;
+    bool editorState=false;
     double pairTolerance=0.0;
-    DeviceProducer(ParameterImage image,std::string endpoint,bool state,std::string pairedEndpoint,double tolerance)
+    DeviceProducer(ParameterImage image,std::string endpoint,bool state,std::string pairedEndpoint,double tolerance,
+                   bool editor)
         :baseline(std::move(image)),parameter(std::move(endpoint)),pairedParameter(std::move(pairedEndpoint)),
-         wholeState(state),pairTolerance(tolerance) {}
+         wholeState(state),editorState(editor),pairTolerance(tolerance) {}
     gesture::OriginResult captureOrigin(const Store& store,const gesture::Base&) override {
         try {
             auto origin=std::make_unique<ParameterOrigin>();
@@ -353,13 +375,28 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 for(const auto& [role,bytes]:value->image.roles) {
                     const auto existing=std::find_if(states.begin(),states.end(),[&wantRole=role](const auto& row){return row.at("stream_role")==wantRole;});
                     const auto hash=bytesHash(bytes);
+                    if(editorState) {
+                        const auto& openingBytes = baseline.roles.at(role);
+                        if(openingBytes == bytes) continue;
+                        appendState(role, bytes);
+                        const auto openingHash = bytesHash(openingBytes);
+                        if(existing == states.end() || existing->at("state_hash") != openingHash) {
+                            proposal.requests.back().payload["undoLiveHash"] = openingHash;
+                            resources.emplace(openingHash, openingBytes);
+                        }
+                        continue;
+                    }
                     if(existing!=states.end() && existing->at("state_hash")==hash)continue;
                     if(existing==states.end() && bytesHash(baseline.roles.at(role))!=hash)appendState(role,baseline.roles.at(role));
                     appendState(role,bytes);
                 }
-                if(value->image.roles.empty()) {
-                    for(const auto& [id,wanted]:value->image.parameters) {
+                const bool writeUnauthoredParameters = value->image.roles.empty() || (editorState && proposal.requests.empty());
+                if(writeUnauthoredParameters) {
+                    const auto values = editorState ? editorParameters(value->image) : value->image.parameters;
+                    for(const auto& [id,wanted]:values) {
                         const auto existing=std::find_if(parameters.begin(),parameters.end(),[&wantId=id](const auto& row){return row.at("param_id")==wantId;});
+                        if (editorState && !value->image.roles.empty() && existing != parameters.end())
+                            continue;
                         const auto before=existing==parameters.end()?baseline.parameters.at(id):existing->at("normalized_value").template get<double>();
                         if(wanted==before)continue;
                         if(existing==parameters.end())appendParameter(id,before);
@@ -841,6 +878,10 @@ void ParamOps::Runtime::acknowledgeState(Attached& attached,std::uint64_t epoch)
         auto hash=hashOf(bytes);
         observed.push_back({&recorded,std::move(hash),std::move(bytes)});
     }
+    // A project state recall (including window Undo/Redo or an in-place
+    // preset Hot-Swap) is the new opening image for a still-open editor.
+    ParameterImage recalled;
+    const bool rebaseEditor = attached.editor && readSnapshotImage(attached, recalled).ok();
     // Do not absorb a new preset that arrived while its opaque bytes were
     // being read. Leave seenEpoch unchanged so the next drain captures it.
     if(attached.inst->stateEpoch()!=epoch) {attached.stateAcknowledgement.reset();return;}
@@ -849,6 +890,7 @@ void ParamOps::Runtime::acknowledgeState(Attached& attached,std::uint64_t epoch)
         if(!item.role->recorded)item.role->baseline=std::move(item.bytes);
     }
     attached.seenEpoch=epoch;
+    if (rebaseEditor) attached.editor = Attached::Editor{std::move(recalled), attached.committed.parameters};
     attached.stateAcknowledgement.reset();
 }
 
@@ -1256,7 +1298,7 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                         matches=matches && (std::fabs(attached.inst->getParam(parameter).normalized-value)<=tolerance_ ||
                             (attached.inst->hasPendingParamChanges() && intended));
                     }
-                    if(task->state)for(const auto& [role,bytes]:task->input.roles)
+                    if(task->state && !task->captureForSave)for(const auto& [role,bytes]:task->input.roles)
                         matches=matches && hashOf(attached.inst->saveState(role))==bytesHash(bytes);
                     if(!matches && !newer && !task->captureForSave)return false;
                     // An explicit save records the sampled image. Its own
@@ -1366,12 +1408,15 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                     if(!deliverParameter(op.payload))return replay.status;
                 } else {
                     const AppliedStateBlob* state=nullptr;
-                    const bool clear=!op.payload.contains("hash") || op.payload.at("hash").is_null();
-                    if(!clear)state=batch.stateBlob(op.payload.at("hash").get<std::string>());
-                    if(!clear && !state)throw std::runtime_error("committed state receipt has no owned state bytes");
+                    const bool playLiveHash = op.inverse && op.payload.contains("liveHash");
+                    const auto field = playLiveHash ? "liveHash" : "hash";
+                    const bool hasState = op.payload.contains(field) && !op.payload.at(field).is_null();
+                    if(hasState)state=batch.stateBlob(op.payload.at(field).get_ref<const std::string&>());
+                    if(hasState && !state)throw std::runtime_error("committed state receipt has no owned state bytes");
                     if(coordinator_ && !capturePending(nowMs)) {stop(AppliedDeliveryState::Pending,"new state capture precedes runtime state load");return replay.status;}
                     const auto refused=stats_.statesRefused;
-                    (void)appliedStateBytes(op.payload,state?std::span<const std::byte>(state->bytes):std::span<const std::byte>{},state!=nullptr,nowMs);
+                    (void)appliedStateBytes(op.payload,state?std::span<const std::byte>(state->bytes):std::span<const std::byte>{},
+                                            state!=nullptr,nowMs,playLiveHash);
                     if(stats_.statesRefused!=refused) {stop(AppliedDeliveryState::Refused,"the device refused a committed state chunk");return replay.status;}
                 }
                 ++receipt.op;
@@ -1735,8 +1780,91 @@ std::size_t ParamOps::Runtime::snapshot(std::int64_t deviceId, std::int64_t nowM
     return appended;
 }
 
+std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor,
+    const ParameterImage& committed, const ParameterImage& current, const SessionSpec& spec,
+    const EditorClone& makeClone) const {
+    auto opening = editor.opening;
+    std::vector<std::pair<std::string, double>> changed;
+    for (const auto& [parameter, value] : committed.parameters) {
+        const auto authored = editor.authored.find(parameter);
+        const auto original = opening.parameters.find(parameter);
+        if (original == opening.parameters.end() || (authored != editor.authored.end() && authored->second == value) ||
+            original->second == value) continue;
+        original->second = value;
+        changed.emplace_back(parameter, value);
+    }
+    // A host gesture can change the very same bytes as an opaque editor edit.
+    // Replay just the authored controls on an isolated instance so a previous
+    // private edit cannot be absorbed into the scalar's separate history step.
+    const bool sameRawRoles = opening.roles == current.roles;
+    if (changed.empty() || opening.roles.empty() || sameRawRoles)
+        return {std::move(opening), sameRawRoles};
+    std::string error;
+    auto clone = makeClone ? makeClone(current.deviceId, error) : nullptr;
+    if (!clone || !clone->loaded())
+        throw std::runtime_error(error.empty() ? "Could not separate the plug-in's parameter and window edits." : error);
+    const bool needsProcess = clone->identity().format == "vst3";
+    if (needsProcess) clone->prepare(spec.sampleRate, spec.maxFrames);
+    const auto channelCount = needsProcess ? static_cast<std::size_t>(spec.channels) : std::size_t{0};
+    std::vector<float> samples(channelCount);
+    std::vector<float*> outputs;
+    outputs.reserve(channelCount);
+    for (auto& sample : samples) outputs.push_back(&sample);
+    // Stateful processors such as VST3 can receive a controller write on the
+    // next process call. Flush it through one silent frame on the clone.
+    NodeIo io;
+    io.out = outputs.data();
+    io.channels = spec.channels;
+    io.frames = 1;
+    io.inputSilent = true;
+    const auto normalize = [&](auto& roles) {
+        for (const auto& [role, bytes] : roles)
+            if (!clone->loadState(role, toU8(bytes)))
+                throw std::runtime_error("The plug-in could not restore state in an isolated instance.");
+        for (const auto& [parameter, value] : changed)
+            if (!clone->setParam(parameter, device::ParamValue::fromNormalized(value)))
+                throw std::runtime_error("The plug-in could not replay one of its exposed parameters.");
+        if (needsProcess) clone->process(io);
+        for (auto& [role, bytes] : roles) {
+            const auto saved = clone->saveState(role);
+            if (saved.empty())
+                throw std::runtime_error("The plug-in did not return its parameter-adjusted state.");
+            const auto span = std::as_bytes(std::span(saved));
+            bytes.assign(span.begin(), span.end());
+        }
+    };
+    normalize(opening.roles);
+    bool sameRoles = opening.roles == current.roles;
+    if (!sameRoles && std::ranges::all_of(changed, [&](const auto& edit) {
+            const auto observed = current.parameters.find(edit.first);
+            return observed != current.parameters.end() && std::fabs(edit.second - observed->second) <= tolerance_;
+        })) {
+        // VST3 can store the controller's double while JUCE reports a float.
+        // Normalize both through the same exposed controls before treating
+        // that representation difference as a private editor change.
+        auto closing = current.roles;
+        normalize(closing);
+        sameRoles = opening.roles == closing;
+    }
+    if (needsProcess) clone->release();
+    return {std::move(opening), sameRoles};
+}
+
+std::vector<std::int64_t> ParamOps::Runtime::openPluginEditors() const {
+    std::vector<std::int64_t> result;
+    for (const auto& [id, attached] : devices_)
+        if (attached.active && attached.editor) result.push_back(id);
+    return result;
+}
+
+void ParamOps::Runtime::abandonPluginEditor(std::int64_t id) noexcept {
+    const auto attached = devices_.find(id);
+    if (attached != devices_.end()) attached->second.editor.reset();
+}
+
 ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, SnapshotGestures gestures,
-                                                          SnapshotPolicy policy, std::optional<std::int64_t> onlyDevice) {
+                                                          SnapshotPolicy policy, std::optional<std::int64_t> onlyDevice,
+                                                          EditorCapture editorCapture, const EditorClone& makeClone) {
     SnapshotAllResult result;
     const auto refuse = [&](gesture::Status status, std::optional<std::int64_t> id = {}) {
         result.status = std::move(status);
@@ -1813,9 +1941,12 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
         auto& session = *replay_->session;
         for (std::size_t i = 0; i < session.entryCount(); ++i) {
             const auto& entry = session.entryAt(i);
-            if (entry.placeholder || entry.parked || entry.retired ||
-                (onlyDevice && entry.deviceId != *onlyDevice)) continue;
+            if (entry.parked || entry.retired || (onlyDevice && entry.deviceId != *onlyDevice)) continue;
             const auto id = entry.deviceId;
+            if (entry.placeholder) {
+                if (bestEffort && entry.resolvedRemoteHost) markSnapshotStale(id);
+                continue;
+            }
             if (std::find(result.staleDevices.begin(), result.staleDevices.end(), id) != result.staleDevices.end())
                 continue; // A failed signalled read already left this device's state stale.
             device = id;
@@ -1826,6 +1957,9 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                 session.resolveDevice(found->second.runtimeToken) != instance)
                 return refuse({gesture::Error::TargetConflict, "live device is not attached for state capture"}, id);
             auto& attached = found->second;
+            if ((editorCapture == EditorCapture::Open && attached.editor) ||
+                (editorCapture == EditorCapture::Close && !attached.editor))
+                continue;
             const auto epoch = instance->stateEpoch();
             const auto marks = attached.stateFence->watermarks();
             const auto inputPending = [&] {
@@ -1846,7 +1980,51 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                 after.fault || after.closed || inputPending())
                 return refuse({gesture::Error::Busy, "device input changed during state capture"}, id);
 
-            auto task = beginGesture(id, {}, std::move(image), true);
+            if (editorCapture == EditorCapture::Open) {
+                attached.editor = Attached::Editor{std::move(image), attached.committed.parameters};
+                continue;
+            }
+            std::optional<ParameterImage> opening;
+            if (attached.editor) {
+                const auto source = replay_->source;
+                const auto sequence = source.sequence();
+                const auto token = attached.runtimeToken;
+                const auto fence = attached.stateFence;
+                const auto origin = *attached.editor;
+                const auto committed = attached.committed;
+                auto [adjustedOpening, sameRoles] = rebaseEditorOpening(origin, committed, image, session.spec(), makeClone);
+                opening = std::move(adjustedOpening);
+                const auto current = devices_.find(id);
+                const auto currentMarks = fence->watermarks();
+                if (!source.alive() || !source.sameConnection(replay_->source) || source.sequence() != sequence ||
+                    current == devices_.end() || &current->second != &attached || !attached.active || !attached.editor ||
+                    session.resolveDevice(token) != instance || instance->stateEpoch() != epoch ||
+                    currentMarks.reserved != marks.reserved || currentMarks.fault || currentMarks.closed || inputPending())
+                    return refuse({gesture::Error::Busy, "device input changed during editor capture"}, id);
+                auto openingParameters = editorParameters(*opening);
+                auto currentParameters = editorParameters(image);
+                for (auto& [parameter, value] : openingParameters) {
+                    const auto currentValue = currentParameters.find(parameter);
+                    if (currentValue != currentParameters.end() && std::fabs(value - currentValue->second) <= tolerance_)
+                        value = currentValue->second;
+                }
+                const bool changed = !sameRoles || openingParameters != currentParameters;
+                if (editorCapture == EditorCapture::Save) {
+                    if (!changed) opening->roles = image.roles;
+                    result.openEditors.push_back({id, {std::move(openingParameters), std::move(opening->roles)},
+                                                      {std::move(currentParameters), std::move(image.roles)}});
+                    continue;
+                }
+                if (!changed) {
+                    if (editorCapture == EditorCapture::Close) attached.editor.reset();
+                    continue;
+                }
+            }
+
+            const auto imageToken = image.token;
+            auto nextOpening = opening && editorCapture != EditorCapture::Close
+                ? std::optional<ParameterImage>{image} : std::nullopt;
+            auto task = beginGesture(id, {}, std::move(image), true, false, {}, opening ? &*opening : nullptr);
             if (!task)
                 return refuse({gesture::Error::CaptureFailed, "could not retain the device state capture"}, id);
             task->captureForSave = true;
@@ -1854,6 +2032,13 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
             advanceGestures(nowMs);
             const auto status = commit(task);
             if (!status.ok()) return refuse(status, id);
+            if (opening) {
+                const auto current = devices_.find(id);
+                if (current != devices_.end() && current->second.runtimeToken.sameInstance(imageToken)) {
+                    if (editorCapture == EditorCapture::Close) current->second.editor.reset();
+                    else current->second.editor = Attached::Editor{std::move(*nextOpening), current->second.committed.parameters};
+                }
+            }
         }
         return result;
     } catch (const std::exception& error) {
@@ -1861,14 +2046,15 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
     }
 }
 
-std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDevicePresetState(std::int64_t id, std::string& error) {
+std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(std::int64_t id, std::string& error,
+                                                                           bool clipboard) {
     error.clear();
     const auto refuse = [&](const char* reason) -> std::optional<DevicePresetState> {
         error = reason;
         return std::nullopt;
     };
     if (audio::onAudioThread || snapshottingDevices_ || pumpingGestures_)
-        return refuse("Device preset capture needs an idle document owner.");
+        return refuse("Device state capture needs an idle document owner.");
     struct Reset { bool& flag; ~Reset() { flag = false; } };
     snapshottingDevices_ = true;
     const Reset reset{snapshottingDevices_};
@@ -1876,13 +2062,13 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDevicePresetSt
         auto* session = replay_->session;
         const auto source = replay_->source;
         const auto sequence = source.sequence();
-        // Do not pump or commit queued device edits on behalf of a file save.
+        // Do not pump or commit queued device edits on behalf of preset export or Copy.
         if (!session || replay_->life.expired() || !source.alive() || replay_->blocked ||
             replay_->sequence != sequence || !replay_->pending.empty())
-            return refuse("Device updates are pending before preset capture.");
+            return refuse("Device updates are pending before state capture.");
         const auto found = devices_.find(id);
         if (found == devices_.end())
-            return refuse("The device is not available for preset capture.");
+            return refuse("The device is not available for state capture.");
         auto& attached = found->second;
         const auto token = attached.runtimeToken;
         auto* instance = attached.inst;
@@ -1890,36 +2076,39 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDevicePresetSt
         const auto capture = attached.capture;
         if (!instance || !attached.active || attached.session != session || attached.sessionLife.expired() ||
             !fence || !attached.fenceSource.sameConnection(source) || session->resolveDevice(token) != instance)
-            return refuse("The device is not available for preset capture.");
+            return refuse("The device is not available for state capture.");
         const auto pendingInput = [&] {
-            return attached.captureBlocked || capture->hasPendingEvents() || !instance->captureCallbacksQuiescent() ||
-                   instance->hasPendingParamChanges() || std::any_of(gestures_.begin(), gestures_.end(), [&](const auto& task) {
-                       return task->deviceId == id && !task->terminal();
-                   });
+            if (attached.captureBlocked || !instance->captureCallbacksQuiescent() || instance->hasPendingParamChanges())
+                return true;
+            const auto activeGesture = [id](const auto& task) { return task->deviceId == id && !task->terminal(); };
+            return !clipboard && (capture->hasPendingEvents() ||
+                                  std::any_of(gestures_.begin(), gestures_.end(), activeGesture));
         };
         const auto epoch = instance->stateEpoch();
         const auto marks = fence->watermarks();
         const auto input = capture->stats();
-        if (epoch != attached.seenEpoch || marks.fault || marks.closed ||
-            marks.reserved != marks.consumed || input.dropped != attached.recoveredDrops || pendingInput())
-            return refuse("Finish the pending device edit before saving its preset.");
+        const auto requiredPrefix = clipboard ? marks.published : marks.consumed;
+        if ((!clipboard && epoch != attached.seenEpoch) || marks.fault || marks.closed ||
+            marks.reserved != requiredPrefix || input.dropped != attached.recoveredDrops || pendingInput())
+            return refuse("Finish the pending device edit before capturing its state.");
         ParameterImage image;
         if (!readImage(attached, image, ImagePurpose::Preset))
-            return refuse("The device did not return a complete preset state.");
+            return refuse("The device did not return a complete state image.");
         if (replay_->life.expired() || !attached.active || session->resolveDevice(token) != instance)
-            return refuse("The device changed while its preset was being captured.");
+            return refuse("The device changed while its state was being captured.");
         for (const auto& [parameter, value] : image.parameters)
             if (instance->getParam(parameter).normalized != value)
-                return refuse("The device changed while its preset was being captured.");
+                return refuse("The device changed while its state was being captured.");
         // Check for a callback that ran entirely during saveState(), as well
         // as one that is still announcing or publishing input now.
         const auto after = fence->watermarks();
         const auto inputAfter = capture->stats();
         if (!source.alive() || source.sequence() != sequence || !replay_->source.sameConnection(source) ||
             replay_->life.expired() || !attached.active || session->resolveDevice(token) != instance ||
-            instance->stateEpoch() != epoch || after.reserved != marks.reserved || after.fault || after.closed ||
+            instance->stateEpoch() != epoch || after.reserved != marks.reserved || after.published != marks.published ||
+            after.fault || after.closed ||
             inputAfter.pushed != input.pushed || inputAfter.dropped != input.dropped || pendingInput())
-            return refuse("The device changed while its preset was being captured.");
+            return refuse("The device changed while its state was being captured.");
         return DevicePresetState{std::move(image.parameters), std::move(image.roles)};
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -2171,7 +2360,8 @@ bool ParamOps::Runtime::appliedState(const Store& store, const Payload& payload,
     } catch(const std::exception&) {return false;}
 }
 
-bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const std::byte> bytes,bool hasBytes,std::int64_t nowMs) {
+bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const std::byte> bytes,bool hasBytes,
+                                          std::int64_t nowMs, bool playLiveHash) {
     discardExpiredSessions();
     std::int64_t deviceId = 0;
     std::string role;
@@ -2181,7 +2371,8 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
         deviceId = payload.at("dev").get<std::int64_t>();
         role = payload.at("role").get<std::string>();
         if (!payload.contains("hash") || payload.at("hash").is_null()) cleared = true;
-        else hash = payload.at("hash").get<std::string>();
+        if (playLiveHash) hash = payload.at("liveHash").get<std::string>();
+        else if (!cleared) hash = payload.at("hash").get<std::string>();
     } catch (const std::exception&) {
         return false;
     }
@@ -2193,7 +2384,7 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
     Attached& a = it->second;
     Role& r = a.roles[role];
 
-    if (cleared) {
+    if (cleared && hash.empty()) {
         // The row is gone again: the inverse of decision 6's opener. It runs
         // AFTER the opener's chunk was loaded back, so the plugin holds the
         // chunk the project had none of, and the next snapshot must write it
@@ -2209,7 +2400,8 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
     // can also have a newer intent waiting behind an unchanged chunk. Neither
     // is an equal state recall just because the cached reference hash matches.
     if (hash == r.hash && !a.inst->hasPendingParamChanges() && hashOf(a.inst->saveState(role)) == hash) {
-        r.recorded=true;r.baseline.clear();
+        r.recorded = !cleared;
+        r.baseline = cleared ? toU8(bytes) : std::vector<std::uint8_t>{};
         if(hasBytes)a.committed.roles[role]=std::vector<std::byte>(bytes.begin(),bytes.end());
         a.stateAcknowledgement.reset();
         a.uiCapture = std::make_unique<ParamEditCapture>(1);
@@ -2223,13 +2415,14 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
         ++stats_.statesRefused;
         return false;
     }
-    r.recorded=true;r.baseline.clear();
+    r.recorded = !cleared;
     a.committed.roles[role]=std::vector<std::byte>(bytes.begin(),bytes.end());
     a.stateAcknowledgement.reset();
     // Decision 8's reference is what the plugin REPORTS now, which a plugin
     // that re-serialises differently may not have been handed byte for byte.
     const std::vector<std::uint8_t> now = a.inst->saveState(role);
     r.hash = now.empty() ? hash : hashOf(now);
+    r.baseline = cleared ? (now.empty() ? stateBytes : now) : std::vector<std::uint8_t>{};
     // The chunk put every parameter somewhere; the capture and the mirror
     // follow it, and a signal the device could not mute -- it arrived on this
     // thread, during this call -- is ours, not the user's.
@@ -2271,6 +2464,10 @@ bool ParamOps::Runtime::readImage(Attached& attached,ParameterImage& image,Image
 gesture::Status ParamOps::Runtime::readSnapshotImage(Attached& attached, ParameterImage& image) {
     try {
         if (readImage(attached, image)) return {};
+        if (attached.inst && !attached.sessionLife.expired()) {
+            const auto issue = attached.inst->stateCaptureIssue();
+            if (!issue.empty()) return {gesture::Error::CaptureFailed, std::string(issue)};
+        }
         return {gesture::Error::CaptureFailed, "device returned an incomplete state image"};
     } catch (const std::exception& error) {
         return captureFailure(error);
@@ -2283,7 +2480,8 @@ void ParamOps::Runtime::markSnapshotStale(std::int64_t id) {
 }
 
 std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std::int64_t id,const std::string& parameter,ParameterImage input,bool state,bool unchanged,
-                                                                        const std::string& pairedParameter) {
+                                                                        const std::string& pairedParameter,
+                                                                        const ParameterImage* editorOpening) {
     if(!coordinator_ || replay_->blocked)return {};
     auto found=devices_.find(id);if(found==devices_.end())return {};
     auto& attached=found->second;
@@ -2292,8 +2490,9 @@ std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std:
     task->pairedParameter=pairedParameter;
     task->ordinal=++nextInputOrdinal_;task->input=std::move(input);
     task->presentation=std::make_shared<DevicePresentation>();task->presentation->runtime=shared_from_this();task->presentation->gestureOwner=task;
-    auto producer=std::make_unique<DeviceProducer>(attached.committed,parameter,state,pairedParameter,
-                                                   pairedParameter.empty()?0.0:tolerance_);
+    auto producer=std::make_unique<DeviceProducer>(editorOpening ? *editorOpening : attached.committed,
+                                                   parameter,state,pairedParameter,
+                                                   pairedParameter.empty()?0.0:tolerance_,editorOpening != nullptr);
     auto value=std::make_unique<ParameterInput>();value->image=task->input;value->ordinal=task->ordinal;value->unchangedState=task->unchangedState;
     gesture::Spec spec;spec.strategy=gesture::Strategy::LiveValues;
     if(state)spec.label=attached.name.empty()?std::string("Plugin state"):attached.name+": state";
@@ -2432,7 +2631,27 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
                 }
                 ++attached.activityCursor;
             }
-            if(signalled) {
+            if (signalled && attached.editor) {
+                // Explicit gestures above still get their scalar owners. The
+                // remaining implicit callbacks and bulk-state signal belong
+                // to the open editor's checkpoint. Acknowledge this prefix
+                // so the editor never fences unrelated project commands.
+                for (auto& activity : attached.activities) {
+                    if (!activity.fence) continue;
+                    const auto discarded = activity.fence->discardUnchanged(1);
+                    if (!discarded.ok()) throw std::runtime_error(discarded.message);
+                    activity.fence = nullptr;
+                }
+                const auto discarded = attached.stateFence->discardStalePrefix(marks.published);
+                if (!discarded.ok()) throw std::runtime_error(discarded.message);
+                for (std::int32_t index = 0; index < attached.inst->paramCount(); ++index) {
+                    if (const auto* descriptor = attached.inst->paramAt(index);
+                        descriptor && static_cast<std::size_t>(index) < attached.mirror.size())
+                        attached.mirror[static_cast<std::size_t>(index)] = attached.inst->getParam(descriptor->id).normalized;
+                }
+                attached.seenEpoch = epoch;
+                ++stats_.stateSignals;
+            } else if(signalled) {
                 if(!attached.pendingState) {
                     ParameterImage image;
                     const auto captured = readSnapshotImage(attached, image);
@@ -2689,15 +2908,31 @@ AppliedDeliveryStatus ParamOps::retryApplied(std::int64_t now) { return runtime_
 const AppliedDeliveryStatus& ParamOps::appliedDeliveryStatus() const noexcept { return runtime_->appliedDeliveryStatus(); }
 std::size_t ParamOps::drain(std::int64_t now,std::vector<OpRequest>& out) { return runtime_->drain(now,out); }
 std::size_t ParamOps::snapshot(std::int64_t id,std::int64_t now,std::vector<OpRequest>& out) { return runtime_->snapshot(id,now,out); }
-ParamOps::SnapshotAllResult ParamOps::snapshotAll(std::int64_t now, SnapshotGestures gestures, SnapshotPolicy policy) {
-    return runtime_->snapshotAll(now, gestures, policy);
+ParamOps::SnapshotAllResult ParamOps::snapshotAll(std::int64_t now, SnapshotGestures gestures, SnapshotPolicy policy,
+                                                const EditorClone& makeClone) {
+    return runtime_->snapshotAll(now, gestures, policy, {}, EditorCapture::Save, makeClone);
 }
 ParamOps::SnapshotAllResult ParamOps::snapshotDeviceState(std::int64_t deviceId, std::int64_t now,
-                                                         SnapshotGestures gestures) {
-    return runtime_->snapshotAll(now, gestures, SnapshotPolicy::RequireAll, deviceId);
+                                                         SnapshotGestures gestures, EditorCapture editorCapture,
+                                                         const EditorClone& makeClone) {
+    return runtime_->snapshotAll(now, gestures, SnapshotPolicy::RequireAll, deviceId, editorCapture, makeClone);
 }
+std::vector<std::int64_t> ParamOps::openPluginEditors() const { return runtime_->openPluginEditors(); }
+bool ParamOps::hasPluginEditorState(std::optional<std::int64_t> deviceId) const noexcept {
+    if (deviceId) {
+        const auto entry = runtime_->devices_.find(*deviceId);
+        return entry != runtime_->devices_.end() && entry->second.active && entry->second.editor.has_value();
+    }
+    return std::any_of(runtime_->devices_.begin(), runtime_->devices_.end(), [](const auto& entry) {
+        return entry.second.active && entry.second.editor.has_value();
+    });
+}
+void ParamOps::abandonPluginEditor(std::int64_t id) noexcept { runtime_->abandonPluginEditor(id); }
 std::optional<ParamOps::DevicePresetState> ParamOps::readDevicePresetState(std::int64_t id, std::string& error) {
-    return runtime_->readDevicePresetState(id, error);
+    return runtime_->readDeviceState(id, error, false);
+}
+std::optional<ParamOps::DevicePresetState> ParamOps::readDeviceCopyState(std::int64_t id, std::string& error) {
+    return runtime_->readDeviceState(id, error, true);
 }
 std::vector<StateBlob> ParamOps::takeBlobs() { return runtime_->takeBlobs(); }
 bool ParamOps::writeBlobs(Store& store,std::string& error) { return runtime_->writeBlobs(store,error); }

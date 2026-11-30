@@ -71,9 +71,17 @@ inline constexpr int kGraphWorkersMinimumFrames = 1024;
 [[nodiscard]] bool graphWorkersEnabled(const Value& setting, int grantedFrames) noexcept;
 
 inline constexpr char kNewMidiInputTrackKey[] = "midi.trackOnForNewInputs";
+inline constexpr char kEmptyArrangementTrackKey[] = "editing.emptyArrangementTrack";
 inline constexpr char kBrowserFavoriteMarksKey[] = "browser.favoriteMarks";
 inline constexpr char kBrowserPreviewEnabledKey[] = "browser.previewEnabled";
 inline constexpr bool kBrowserPreviewStartsEnabled = false;
+/// SC-145: the width of the Browser's left list, kept with the program as Live keeps its Browser.
+inline constexpr char kBrowserSidebarWidthKey[] = "browser.sidebarWidth";
+inline constexpr int kBrowserSidebarWidthDefault = 113, kBrowserSidebarWidthMin = 60, kBrowserSidebarWidthMax = 2000;
+/// SC-138: the Browser list's columns beside Name ("date", "size", "kind", comma-separated) and
+/// whether its file names show their extension, both chosen from the list header's menu.
+inline constexpr char kBrowserColumnsKey[] = "browser.columns";
+inline constexpr char kBrowserShowExtensionsKey[] = "browser.showExtensions";
 inline constexpr char kStandalonePreviewLevelKey[] = "audio.standalonePreviewLevelDb";
 inline constexpr double kStandalonePreviewLevelDb = -12.;
 

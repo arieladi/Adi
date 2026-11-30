@@ -49,6 +49,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace adi::device {
@@ -101,7 +102,7 @@ public:
     std::unique_ptr<DeviceInstance> makeDevice(const juce::PluginDescription& desc,
                                                const juce::PluginDescription& module,
                                                double sampleRate, int blockSize,
-                                               std::string& error);
+                                               std::string& error, std::string_view stableClassId = {});
 
     [[nodiscard]] juce::AudioPluginFormatManager& formats() noexcept { return formats_; }
 
@@ -201,6 +202,13 @@ public:
     [[nodiscard]] std::vector<std::string> stateRoles() const override;
     [[nodiscard]] std::vector<std::uint8_t> saveState(const std::string& role) const override;
     bool loadState(const std::string& role, const std::vector<std::uint8_t>& b) override;
+    // SC-329: the plug-in's programs and `.vstpreset` files.
+    [[nodiscard]] std::vector<std::string> programNames() const override;
+    [[nodiscard]] std::int32_t currentProgram() const override;
+    bool selectProgram(std::int32_t index) override;
+    [[nodiscard]] bool loadsPresetFiles() const noexcept override { return inst_ != nullptr; }
+    [[nodiscard]] std::string presetFilePattern() const override { return "*.vstpreset"; }
+    bool loadPresetFile(const std::string& path, std::string& error) override;
 
     // --- ADR-0066: a latency change is REPORTED and nothing else ------------
 

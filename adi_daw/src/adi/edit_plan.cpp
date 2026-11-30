@@ -3,6 +3,7 @@
 #include "adi/automation_clipboard.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -181,11 +182,19 @@ EditScope materialScope(std::span<const std::int64_t> tracks,PlacementClock cloc
 
 clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& scope,PlacementBatch batch,
     const Options& options,clip_edit::CopyIds& ids,const char* label) {
+    return prepareCaptured(store, scope, std::move(batch), options, ids, label, nullptr);
+}
+
+clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& scope,PlacementBatch batch,
+    const Options& options,clip_edit::CopyIds& ids,const char* label,const edit::TimeMap* prospectiveClock) {
     clip_edit::PreparedEdit result;
     try {
         Read read(store.db());validateScope(store,scope,options);const auto base=clockBase(scope.clock);
         result.sourceFile=filename(store);result.options.expectHead.emplace(OpJournal(store).headSeq());
-        edit::TimeMap time(store.db());OpContext context{store,store.db()};
+        std::optional<edit::TimeMap> storedClock;
+        if (!prospectiveClock) storedClock.emplace(store.db());
+        const auto& time=prospectiveClock?*prospectiveClock:*storedClock;
+        OpContext context{store,store.db()};
         // Physical nanoseconds are this resolver request's single declared
         // clock. Public literal scope and descriptions retain their explicit
         // input clock; rounded tick projections cannot hide physical overlap.
@@ -215,7 +224,8 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
         for(const auto& placed:input.incoming)masks.push_back({placed.lane,placed.span});
         const std::set<std::int64_t> relocated(batch.relocated.begin(),batch.relocated.end());
         for(const auto& lane:scope.targets) {
-            SQLite::Statement query(store.db(),"SELECT id FROM clips WHERE track_id=? AND lane_id IS ? ORDER BY id");
+            SQLite::Statement query(store.db(),"SELECT id FROM clips WHERE track_id=? AND lane_id IS ?" +
+                engine::excludeSlotClips(store.db(), "clips.id") + " ORDER BY id");
             query.bind(1,lane.track);
             if(lane.lane)query.bind(2,*lane.lane);else query.bind(2);
             while(query.executeStep()) {
@@ -265,7 +275,8 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                     const auto end=span.end==original.original.end?native.end:
                         (nativeClock==1?span.end:directedTick(span.end,native,false,time));
                     if(begin>=end)throw std::runtime_error("placement survivor collapses in its native clock");
-                    auto survivor=index==0?image:clip_edit::cloneImage(image,ids.next("clips"),ids);
+                    auto survivor=index==0?image:clip_edit::cloneImage(image,ids.next("clips"),ids,
+                        clip_edit::ClonePurpose::SplitPiece);
                     detail::trimFrozenImage(survivor,begin,end,time,options.referenceRate);
                     const auto actual=interval(survivor,1,time);
                     // Checked native-clock conversion may leave a harmless gap.
@@ -375,7 +386,8 @@ clip_edit::PreparedEdit prepareResizeEnd(Store& store,const EditScope& scope,Res
         Read read(store.db());validateScope(store,scope,options);edit::TimeMap time(store.db());
         OpContext context{store,store.db()};auto image=clip_edit::captureImage(context,resize.id);
         if(resize.end.base!=clockBase(scope.clock))throw std::runtime_error("resize end must use the declared operation clock");
-        const auto end=convert(resize.end.value,resize.end.base,nativeBase(image),time);
+        auto end=convert(resize.end.value,resize.end.base,nativeBase(image),time);
+        if(const auto limit=clip_edit::audioResizeLimit(store,resize.id,time))end=std::min(end,limit->value);
         if(end!=nativeSpan(image).end) {
             detail::freezeImage(store,image,time,options.referenceRate);
             detail::resizeFrozenEnd(image,end,time,options.referenceRate);
@@ -474,6 +486,57 @@ clip_edit::PreparedEdit prepareDelete(Store& store,std::span<const std::int64_t>
         scope.targets.assign(lanes.begin(),lanes.end());
         return prepareDelete(store,scope,clips,options);
     } catch(const std::exception& error) {clip_edit::PreparedEdit result;result.error=error.what();return result;}
+}
+
+clip_edit::PreparedEdit prepareCompTake(Store& store, const EditScope& scope,
+                                        std::int64_t takeClip, const Options& options) {
+    try {
+        Read read(store.db());
+        if (scope.domains != Domains::Clips)
+            throw std::runtime_error("comp scope can change only clips");
+        auto compOptions = options;
+        compOptions.policy.automationFollowsClips = false;
+        validateScope(store, scope, compOptions);
+        const auto base = clockBase(scope.clock);
+        const edit::TimeMap time(store.db(),edit::TimeMap::Prelude::Playback);
+        OpContext context{store, store.db()};
+        auto image = clip_edit::captureDeleted(context, takeClip);
+        const auto source = laneOf(image);
+        const PlacementLane main{source.track, std::nullopt};
+        if (!source.lane || scope.targets.size() != 2 ||
+            std::find(scope.targets.begin(), scope.targets.end(), source) == scope.targets.end() ||
+            std::find(scope.targets.begin(), scope.targets.end(), main) == scope.targets.end())
+            throw std::runtime_error("comp requires the owning take and main lane of one track");
+        const auto& row = image.at("row");
+        if ((row.at("kind") != "audio" && row.at("kind") != "midi") || !row.at("alias_of").is_null())
+            throw std::runtime_error("comp requires an ordinary audio or MIDI take");
+        const PlacementSpan selection{convert(scope.bounds.begin, base, 1, time),
+                                      convert(scope.bounds.end, base, 1, time)};
+        const auto physical = interval(image, 1, time);
+        if (selection.begin < physical.begin || selection.end > physical.end || selection.begin >= selection.end)
+            throw std::runtime_error("comp range must be fully covered by this take");
+
+        const auto native = nativeSpan(image);
+        const auto begin = nativeBase(image) == 1 ? selection.begin :
+            directedTick(selection.begin, native, true, time);
+        const auto end = nativeBase(image) == 1 ? selection.end :
+            directedTick(selection.end, native, false, time);
+        detail::freezeImage(store, image, time, options.referenceRate);
+        detail::trimFrozenImage(image, begin, end, time, options.referenceRate);
+        if (interval(image, 1, time) != selection)
+            throw std::runtime_error("comp range must align to the take's native clock");
+
+        clip_edit::CopyIds ids(store.db());
+        auto copy = clip_edit::cloneImage(image, ids.next("clips"), ids);
+        copy["row"]["lane_id"] = nullptr;
+        detail::PlacementBatch batch;
+        batch.incoming.push_back(std::move(copy));
+        return detail::prepareCaptured(store, scope, std::move(batch), compOptions, ids, "Comp Take",&time);
+    } catch (const std::exception& error) {
+        clip_edit::PreparedEdit result;
+        result.error = error.what();
+        return result;
+    }
 }
 
 Description describe(const clip_edit::PreparedEdit& prepared) {

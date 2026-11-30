@@ -6,6 +6,7 @@
 #include "adi/ui/library_query.hpp"
 #include "adi/ui/plugin_scan.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -72,6 +73,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    void mouseMove(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void filesDropped(const juce::StringArray &, int, int) override;
@@ -90,6 +94,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         bool heading = false;
         bool samples = false; // the Samples label
         std::string place;    // a Place's volume id, matched by identity: two folders may share a name
+        bool missing = false; // SC-142: a Place whose folder could not be read, drawn dim
     };
     const std::vector<Entry> &sidebar() const noexcept { return sidebar_; }
     int selected() const noexcept { return selected_; }
@@ -97,11 +102,39 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     // The logical row before clipping to the scrolling sidebar pane.
     juce::Rectangle<int> sidebarRowBounds(int row) const noexcept;
     juce::Rectangle<int> contentArea() const noexcept { return contentArea_; }
+    bool hasInfoAt(juce::Point<int>) const;
     juce::Rectangle<int> nameHeaderArea() const noexcept { return contentArea_.withHeight(kRowHeight); }
     static juce::Rectangle<int> hideButtonArea() noexcept { return {0, 0, 19, 20}; }
     // Live 11's browser at 100 %: the round buttons' column, the sidebar, a row, the
     // search and preview rows, the dark edge.
     static constexpr int kStripWidth = 20, kSidebarWidth = 113, kRowHeight = 19, kBarHeight = 27;
+    // SC-146: the list's one line when a typed search finds nothing. Live's own words are not read
+    // yet: these are ADI's until they are.
+    static constexpr const char *kNoMatchesIn = "No matches in ";
+    static constexpr const char *kNoMatchesWhileIndexing = "No matches yet: the library is still being indexed";
+    // SC-145: the line between the left list and the content pane drags, as Live's does. The grip
+    // takes the gap between the panes and the left list's last pixels; the content pane keeps a
+    // least width. Live's own limits are not read yet: these are named guesses.
+    static constexpr int kDividerGrip = 3, kContentMinWidth = 80;
+    juce::Rectangle<int> sidebarDividerArea() const noexcept;
+    // Sets the left list's width, kept inside its limits; `keep` saves it with the program.
+    void setSidebarWidth(int, bool keep = false);
+    // SC-138: Live's list columns. Name is always shown; Date Modified, Size and Kind are chosen from
+    // the header's right-click menu, as is whether file names show their extension, and both are kept
+    // with the program. A click on a column's header sorts by it; a second click turns the order round.
+    // The extra columns sit right of Name in that order; one that would leave Name narrower than its
+    // least width is not drawn. Live's own widths are not read: these are named guesses.
+    enum class Column { Name, DateModified, Size, Kind };
+    static constexpr int kColumnCount = 4;
+    static constexpr int kDateColumnWidth = 96, kSizeColumnWidth = 52, kKindColumnWidth = 48, kNameColumnMinWidth = 60;
+    static constexpr bool kShowExtensionsByDefault = true;
+    bool columnShown(Column) const noexcept;
+    void showColumn(Column, bool shown);
+    bool showExtensions() const noexcept { return showExtensions_; }
+    void setShowExtensions(bool);
+    Column sortColumn() const noexcept { return sortColumn_; }
+    // The header's part for a column, in this panel's coordinates; empty when it is not drawn.
+    juce::Rectangle<int> columnHeaderArea(Column) const;
     juce::TextEditor search;
     BrowserList list;
     class PreviewToggle final : public juce::Button {
@@ -133,11 +166,21 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::function<void()> requestAddFolder;
     std::function<void(std::span<const std::filesystem::path>)> addFolders;
     std::function<void(const std::filesystem::path &)> removeFolder;
+    // SC-142: asks for the folder a Place that has gone now lives in; the app replaces its path.
+    std::function<void(const std::filesystem::path &)> locateFolder;
     std::function<void()> requestLibraryRescan;
     // The app's file-manager action and the popup can be captured without a native peer.
     std::function<void(const std::filesystem::path &)> revealInFileManager;
     std::function<void(juce::PopupMenu, juce::Point<int>)> onContextMenu;
     void searchAll();
+    // SC-139: Live's Browser history. A label chosen, or a search taken into the list, is a visit;
+    // Back and Forward (Ctrl+[ and Ctrl+]) return to the label and the search of the one before or
+    // after. A label that has gone since returns to All. Hot-Swap keeps no history.
+    static constexpr std::size_t kHistoryLimit = 100;
+    bool canGoBack() const;
+    bool canGoForward() const;
+    bool goBack();
+    bool goForward();
     // The files the list shows now, in its order.
     const std::vector<const LibraryFile *> &shown() const noexcept { return shown_; }
     // A row of the list: a library file or folder, a heading, a device or a saved preset.
@@ -151,9 +194,16 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
         juce::String tooltip{};
         const BrowserLibrarySnapshot::Folder *folder = nullptr;
         bool folderOpen = false;
+        // SC-147: a heading of Audio Effects or Plug-Ins (a group, a format, a maker) that folds, as
+        // Live's folders do: its key, and `heading` its name. Empty for a fixed heading or notice.
+        std::string group{};
+        bool selectable() const noexcept { return heading.isEmpty() || !group.empty(); }
+        bool folds() const noexcept { return folder != nullptr || !group.empty(); }
     };
     std::function<void(juce::PopupMenu &, const Row &)> appendFavoritesToMenu;
     const std::vector<Row> &rows() const noexcept { return rows_; }
+    // SC-138: what a row shows in a column (Name without its extension when they are hidden).
+    juce::String columnText(const Row &, Column) const;
     bool canMarkSelection() const noexcept;
     bool toggleSelectionMark(unsigned slot);
 
@@ -201,6 +251,17 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     juce::KeyListener &searchKeys() noexcept { return searchKeys_; }
 
   private:
+    struct Visit {
+        std::string label;
+        juce::String search;
+        bool operator==(const Visit &) const = default;
+    };
+    Visit currentVisit() const;
+    void recordVisit();
+    bool revisit(std::size_t);
+    std::vector<Visit> history_;
+    std::size_t historyAt_ = 0;
+    bool walkingHistory_ = false;
     void setSidebarScroll(double);
     void revealSidebarSelection();
     bool setCurrentProjectLabelVisible(bool);
@@ -230,6 +291,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void refill(int selectRow = -1, bool keepListPosition = false);
     void refillRows();
     void sortRows();
+    void noteEmptySearch();
     // The rows are borrowed only while constructing a menu. Actions own the identity.
     void appendContextFavorites(juce::PopupMenu &, const Row &);
     void refillFavorites(const LibraryQuery &);
@@ -262,7 +324,15 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::optional<double> previewPosition_;
     bool previewRowShown_ = false;
     bool canRepeatPreview_ = false;
-    std::optional<bool> nameSortAscending_;
+    // Empty: the order the rows were made in, which is by name (SC-136, SC-138).
+    std::optional<bool> sortAscending_;
+    Column sortColumn_ = Column::Name;
+    std::array<bool, kColumnCount> columnsShown_{true, false, false, false};
+    bool showExtensions_ = kShowExtensionsByDefault;
+    // Each column's span across a row of this width; an empty range is a column not drawn.
+    std::array<juce::Range<int>, kColumnCount> columnSpans(int width) const;
+    void keepColumns();
+    void headerClick(const juce::MouseEvent &);
     int firstItem() const;
     int lastSelected_ = -1;
     bool restoringListSelection_ = false;
@@ -279,6 +349,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const BrowserLibrarySnapshot> projectLibrary_;
     std::optional<LibraryFile> revealedSample_;
     std::map<std::string, std::set<std::filesystem::path>> openFolders_;
+    std::set<std::string, std::less<>> openGroups_;
     bool ready_ = false;
     PluginScan pluginScan_;
     bool pluginsShown() const;
@@ -298,6 +369,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     settings::AppSettings *labelSettings_ = nullptr;
     std::string pendingLabel_;
     double sidebarScroll_ = 0.;
+    int sidebarWidth_ = kSidebarWidth;
+    std::optional<int> dividerDragFrom_;
     bool addFolderFocused_ = false;
     bool ring_ = false;
     juce::Rectangle<int> sidebarArea_, contentArea_;

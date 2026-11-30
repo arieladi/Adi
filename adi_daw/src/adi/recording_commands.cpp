@@ -6,20 +6,25 @@
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/note_stream_detail.hpp"
+#include "adi/row_capture.hpp"
+#include "adi/smooth_comp_edges.hpp"
 #include "adi/take_lane_ops.hpp"
 #include <algorithm>
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -92,6 +97,7 @@ struct RecordingEdit::Files {
     std::shared_ptr<media::detail::PublishedRollback> publications;
     ~Files(){if(!publicationDirectory.empty()){std::error_code ignored;fs::remove_all(publicationDirectory,ignored);}}
     bool committed=false,keepPrivate=false;
+    bool slotPlacement = false;
 };
 struct RecordingEdit::PreparedSource {
     std::int64_t mediaId;
@@ -266,15 +272,16 @@ fs::path reservePublication(const fs::path& parent) {
     throw std::runtime_error("cannot reserve recording publication staging");
 }
 engine::TempoMap tempoOf(Store& store, bool addDefaultLeadIn = true) {
-    engine::TempoMap result;SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve FROM tempo_map ORDER BY pos_ticks,id");
+    std::vector<rows::TempoEvent> events;
+    SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while(points.executeStep()) {
         const auto at=points.getColumn(0).getInt64();const auto bpm=points.getColumn(1).getDouble();
         if(at<0 || !std::isfinite(bpm) || bpm<=0 || bpm>=1000)throw std::runtime_error("recording placement needs a valid tempo map");
-        result.events.push_back({at,bpm,points.getColumn(2).getInt()});
+        events.push_back({at,bpm,points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
     }
-    if(result.events.empty() || (addDefaultLeadIn && result.events.front().posTicks!=0))
-        result.events.insert(result.events.begin(),{0,120,0});
-    return result;
+    if(addDefaultLeadIn && !events.empty() && events.front().posTicks!=0)
+        events.insert(events.begin(),{0,120,0,0});
+    return engine::TempoMap::fromRows(events);
 }
 std::optional<std::int64_t> exactRecordingTick(const engine::TempoMap& tempo,std::int64_t sample,std::uint32_t rate) {
     if(sample<0 || sample>(std::int64_t{1}<<50))throw std::runtime_error("recording exceeds supported timeline sample precision");
@@ -356,11 +363,8 @@ Payload recordedImage(Store& store,const engine::TempoMap& tempo,const RecordedP
         if(last<=first)throw std::runtime_error("recorded pass has no representable musical extent");
         cells.update({{"time_base",0},{"pos_ticks",first},{"length_ticks",last-first}});
     } else {
-        // Latency can cut a valid pass between ticks. Its exact samples and
-        // the other passes still belong in the project.
-        // Use the same boundary as a neighboring musical piece where a tick
-        // can already represent the sample. The two intervals then meet in
-        // the placement planner's nanosecond clock as well as in PCM.
+        // A corrected pass can meet a neighboring musical piece at one exact
+        // sample even if its other boundary cannot be placed on the tick grid.
         const auto boundary=[&](std::int64_t sample,std::optional<std::int64_t> tick) {
             return tick?std::optional{edit::nanosFromSeconds(tempo.ticksToSeconds(*tick))}:captureStartNanos(sample,rate);
         };
@@ -373,10 +377,10 @@ Payload recordedImage(Store& store,const engine::TempoMap& tempo,const RecordedP
         {"src_start_frames",static_cast<std::int64_t>(piece.source)},{"src_len_frames",piece.end-piece.begin}});
     if(ticks) {
         const auto [first,last]=*ticks;
-        if (const auto markers = recordingWarpMap(tempo, first, last, piece.end - piece.begin, rate); !markers.empty()) {
-            audio["warp_enabled"] = 1;
-            audio["warp_mode"] = "beats";
-            audio["warp_markers"] = binary(markers);
+        if(const auto markers=recordingWarpMap(tempo,first,last,piece.end-piece.begin,rate);!markers.empty()) {
+            audio["warp_enabled"]=1;
+            audio["warp_mode"]="beats";
+            audio["warp_markers"]=binary(markers);
         }
     }
     return {{"id",piece.id},{"row",std::move(row)},
@@ -554,29 +558,31 @@ std::optional<std::vector<OpRequest>> prepareControllerOverdub(Store& store, con
     return requests;
 }
 
-// An in-place overdub needs the recorded span to map to one unique source interval. On a
-// repeating, linked, or partially overlapping clip, preserve the take on a new lane.
-bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, clip_edit::CopyIds& ids,
-                    RecordingEdit& result, MidiLinearLanding& landing, const char* label) {
+struct OverdubSite {
+    std::optional<std::int64_t> clip;
+    std::optional<std::int64_t> sourceStart;
+};
+// An in-place overdub needs the recorded span to map to one unique source interval.
+OverdubSite findOverdubSite(Store& store,const MidiLinearTake& take,bool needsNotes) {
     const auto end = take.start + take.length;
     const edit::TimeMap time(store.db());
     SQLite::Statement overlaps(store.db(),
         "SELECT id,time_base,alias_of,muted,EXISTS(SELECT 1 FROM clips AS linked WHERE linked.alias_of=clip.id) "
         "FROM clips AS clip WHERE track_id=? AND lane_id IS NULL AND "
         "((time_base=0 AND pos_ticks<? AND pos_ticks+length_ticks>?) OR "
-        "(time_base=1 AND pos_ns<? AND pos_ns+length_ns>?)) ORDER BY id");
+        "(time_base=1 AND pos_ns<? AND pos_ns+length_ns>?))" +
+        engine::excludeSlotClips(store.db(), "clip.id") + " ORDER BY id");
     overlaps.bind(1, take.track);
     overlaps.bind(2, end);
     overlaps.bind(3, take.start);
     overlaps.bind(4, time.nanos(end));
     overlaps.bind(5, time.nanos(take.start));
-    if (!overlaps.executeStep())
-        return false; // a gap is an ordinary new recording
-
     for (const auto& [root, members] : freeze::groups(store.db()))
         if (root == take.track || std::any_of(members.begin(), members.end(),
                 [&](const auto& member) { return member.id == take.track; }))
             throw std::runtime_error("cannot overdub inside a frozen group");
+    if (!overlaps.executeStep())
+        return {}; // a gap is an ordinary new recording
 
     const auto clipId = overlaps.getColumn(0).getInt64();
     const bool independent = overlaps.getColumn(1).getInt() == 0 && overlaps.getColumn(2).isNull() &&
@@ -595,9 +601,21 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
                 clip->loopStartTicks >= 0 && clip->loopStartTicks <= tickLimit &&
                 clip->contentOffsetTicks + *clip->lengthTicks <= clip->loopStartTicks + *clip->loopLengthTicks :
             !clip->endMarkerTicks || sourceEnd <= *clip->endMarkerTicks;
-        const bool editable = visible &&
-            (take.notes.empty() || clip->notesRecordSize == 0 || clip->notesRecordSize == sizeof(NoteRecord));
-        auto controllerOps = editable ? prepareControllerOverdub(store, take, clipId, sourceStart, ids, label) : std::nullopt;
+        if (visible && (!needsNotes || clip->notesRecordSize == 0 || clip->notesRecordSize == sizeof(NoteRecord)))
+            return {clipId,sourceStart};
+    }
+    return {clipId,std::nullopt};
+}
+
+// A repeating, linked, or partially overlapping clip keeps its take on a new lane.
+bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, clip_edit::CopyIds& ids,
+                    RecordingEdit& result, MidiLinearLanding& landing, const char* label) {
+    const auto site=findOverdubSite(store,take,!take.notes.empty());
+    if(!site.clip)return false;
+    const auto clipId=*site.clip;
+    if(site.sourceStart) {
+        const auto sourceStart=*site.sourceStart;
+        auto controllerOps = prepareControllerOverdub(store, take, clipId, sourceStart, ids, label);
         if (controllerOps) {
             const auto appendControllers = [&] {
                 result.requests.insert(result.requests.end(), std::make_move_iterator(controllerOps->begin()),
@@ -681,6 +699,206 @@ bool prepareOverdub(Store& store, const MidiLinearTake& take, Payload& image, cl
     result.requests.push_back(recordingRows(rows, take.clip, label));
     landing.inTakeLane = true;
     return true;
+}
+
+struct LoopMidiController {
+    std::optional<std::int64_t> stream;
+    std::uint64_t highest = 0;
+    std::size_t incoming = 0;
+};
+struct LoopMidiTrack {
+    const MidiLinearTake* destination = nullptr;
+    std::size_t noteCount = 0;
+    std::uint64_t highestNote = 0;
+    std::map<std::pair<int,int>,LoopMidiController> controllers;
+    MidiLinearLanding landing;
+    notes::Snapshot notes;
+};
+constexpr auto midiRecordLabel = "Record MIDI";
+
+bool captureLoopMidiSource(Store& store,const OverdubSite& site,LoopMidiTrack& track,clip_edit::CopyIds& ids) {
+    if(!site.clip || !site.sourceStart)return false;
+    const auto clip=*site.clip;
+    if(track.noteCount) {
+        track.notes=notes::captureNotes(store,clip);
+        if(track.notes.ok && !track.notes.hasStream())
+            track.notes=notes::captureNotes(store,clip,ids.next("event_streams"));
+        if(!track.notes.ok)return false;
+        std::string error;
+        for(const auto& record:track.notes.records()) {
+            const auto note=notes::values(record,error);
+            if(!note)throw std::runtime_error(error);
+            track.highestNote=std::max(track.highestNote,note->id);
+        }
+        const auto& captured=notes::detail::SnapshotAccess::get(track.notes)->captured;
+        for(const auto& row:captured.expressionRows)
+            track.highestNote=std::max(track.highestNote,notes::detail::expressionNoteId(row.at("note_id").get<std::int64_t>()));
+        if(track.highestNote>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())-track.noteCount)
+            return false;
+    }
+    if(!track.controllers.empty()) {
+        const auto existing=controllers::readLanes(store,clip);
+        if(!existing.ok)return false;
+        for(const auto& lane:existing.lanes) {
+            if(!lane.channel || !lane.controller || *lane.channel<0 || *lane.channel>=16 ||
+               !controllers::validController(*lane.controller))continue;
+            const auto found=track.controllers.find({static_cast<int>(*lane.channel),static_cast<int>(*lane.controller)});
+            if(found==track.controllers.end())continue;
+            auto& state=found->second;
+            const StreamReader<AutomationPoint> stream(lane.data,FourCC::Controller);
+            if(state.stream || !lane.error.empty() || !stream.ok() || stream.header().rec_size!=sizeof(AutomationPoint) ||
+               lane.points.size()>StreamReader<AutomationPoint>::kMaxRecordsAtOnce-state.incoming)
+                return false;
+            state.stream=lane.id;
+            for(const auto& point:lane.points)state.highest=std::max(state.highest,point.id);
+            if(state.highest>std::numeric_limits<std::uint64_t>::max()-state.incoming)return false;
+        }
+    }
+    track.landing={clip,*site.sourceStart,{},false,track.destination->track};
+    return true;
+}
+
+void createLoopMidiDestination(Store& store,LoopMidiTrack& track,const OverdubSite& site,Payload image,
+                               clip_edit::CopyIds& ids,std::vector<OpRequest>& requests) {
+    const auto& take=*track.destination;
+    track.landing={take.clip,0,{},site.clip.has_value(),take.track};
+    track.highestNote=0;
+    for(auto& [address,state]:track.controllers) {
+        (void)address;
+        state.stream.reset();
+        state.highest=0;
+    }
+    if(track.noteCount) {
+        track.notes=notes::captureNotesForNewClip(store,take.clip,ids.next("event_streams"));
+        if(!track.notes.ok)throw std::runtime_error(track.notes.error);
+    }
+    if(track.landing.inTakeLane) {
+        const auto lane=ids.next("lanes");
+        auto create=createTakeLane(store,lane,take.track,"Overdub Take");
+        create.label=midiRecordLabel;
+        requests.push_back(std::move(create));
+        image.at("row")["lane_id"]=lane;
+    }
+    image["children"]=Payload::object();
+    edit::RowEdits rows(store.db());
+    clip_edit::createImage(rows,image);
+    requests.push_back(recordingRows(rows,take.clip,midiRecordLabel));
+}
+
+void addLoopMidiNotes(Store& store,LoopMidiTrack& track,const MidiLinearTake& take,const Payload& image,
+                      std::vector<OpRequest>& requests) {
+    if(take.notes.empty())return;
+    auto& landing=track.landing;
+    const auto& children=image.at("children");
+    std::map<std::uint64_t,std::uint64_t> expressionIds;
+    if(children.contains("note_expression"))
+        for(const auto& row:children.at("note_expression"))expressionIds.emplace(row.at("note_id").get<std::uint64_t>(),0);
+    notes::Diff diff;
+    diff.added.reserve(take.notes.size());
+    std::string error;
+    for(auto note:take.notes) {
+        const auto expression=expressionIds.find(note.id);
+        note.id=++track.highestNote;
+        note.start+=landing.sourceStart;
+        note.flags&=~static_cast<std::uint32_t>(NoteFlags::HasExpression);
+        if(expression!=expressionIds.end()) {
+            expression->second=note.id;
+            note.flags|=NoteFlags::HasExpression;
+        }
+        auto record=notes::makeRecord(note,{},error);
+        if(!record)throw std::runtime_error(error);
+        diff.added.push_back(std::move(*record));
+        landing.noteIds.push_back(note.id);
+    }
+    const auto& baseline=*notes::detail::SnapshotAccess::get(track.notes);
+    const auto planned=notes::detail::planRecords(baseline.baseline,diff);
+    if(!planned.ok)throw std::runtime_error(planned.error);
+    OpRequest notesRequest;
+    if(!notes::detail::makeForwardRequest(baseline,planned,notesRequest,error))throw std::runtime_error(error);
+    notesRequest.label=midiRecordLabel;
+    requests.push_back(std::move(notesRequest));
+    auto next=baseline.captured;
+    if(next.creationRow)next.streamRow=std::exchange(next.creationRow,std::nullopt);
+    next.streamRow->at("data")=binary(planned.bytes);
+    if(!expressionIds.empty()) {
+        edit::RowEdits expressions(store.db());
+        for(auto row:children.at("note_expression")) {
+            const auto id=row.at("id").get<std::int64_t>();
+            row["clip_id"]=landing.clip;
+            row["note_id"]=expressionIds.at(row.at("note_id").get<std::uint64_t>());
+            next.expressionRows.push_back(row);
+            expressions.set("note_expression",id,std::move(row));
+        }
+        requests.push_back(recordingRows(expressions,landing.clip,midiRecordLabel));
+    }
+    // Capture the exact image that the next pass will read, without changing SQL.
+    track.notes=notes::detail::makeSnapshot(std::move(next));
+    if(!track.notes.ok)throw std::runtime_error(track.notes.error);
+}
+
+void addLoopMidiControllers(LoopMidiTrack& track,const MidiLinearTake& take,clip_edit::CopyIds& ids,
+                            std::vector<OpRequest>& requests) {
+    for(const auto& lane:take.controllers) {
+        auto& state=track.controllers.at({lane.channel,lane.controller});
+        if(!state.stream)state.stream=ids.next("event_streams");
+        std::vector<controllers::Point> points(lane.points.begin(),lane.points.end());
+        for(auto& point:points) {
+            point.id=++state.highest;
+            point.timeTicks+=track.landing.sourceStart;
+        }
+        auto request=controllers::writeRequest({*state.stream,track.landing.clip,lane.channel,lane.controller},points);
+        request.label=midiRecordLabel;
+        request.targetKind="clip";
+        request.targetId=track.landing.clip;
+        requests.push_back(std::move(request));
+    }
+}
+
+std::vector<std::vector<OpRequest>> prepareMidiLoopPasses(Store& store,std::span<const MidiLoopOverdubPass> passes,
+    clip_edit::CopyIds& ids,std::vector<MidiLinearLanding>& landed,std::set<std::int64_t> reservedClips={}) {
+    std::map<std::int64_t,std::size_t> trackIndices;
+    std::vector<LoopMidiTrack> tracks;
+    for(const auto& pass:passes) {
+        std::set<std::int64_t> passTracks;
+        for(const auto& take:pass.takes) {
+            if(!passTracks.insert(take.track).second)throw std::runtime_error("MIDI loop track occurs twice in one pass");
+            const auto [position,added]=trackIndices.try_emplace(take.track,tracks.size());
+            if(added) {
+                if(take.clip<=0 || !reservedClips.insert(take.clip).second || edit::row(store.db(),"clips",take.clip))
+                    throw std::runtime_error("MIDI loop clip identity is occupied");
+                ids.reserve("clips",take.clip);
+                tracks.emplace_back().destination=&take;
+            }
+            auto& track=tracks[position->second];
+            const auto& start=*track.destination;
+            if(start.clip!=take.clip || start.start!=take.start || start.length!=take.length)
+                throw std::runtime_error("MIDI loop passes must use one destination span and clip identity per track");
+            if(take.notes.size()>static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())-track.noteCount)
+                throw std::runtime_error("MIDI loop has too many notes");
+            track.noteCount+=take.notes.size();
+            for(const auto& lane:take.controllers) {
+                auto& state=track.controllers[{lane.channel,lane.controller}];
+                if(lane.points.size()>StreamReader<AutomationPoint>::kMaxRecordsAtOnce-state.incoming)
+                    throw std::runtime_error("MIDI loop has too many controller points");
+                state.incoming+=lane.points.size();
+            }
+        }
+    }
+    std::vector<std::vector<OpRequest>> groups(passes.size());
+    for(std::size_t pass=0;pass<passes.size();++pass)for(const auto& take:passes[pass].takes) {
+        if(take.notes.empty() && take.expression.empty() && take.controllers.empty())continue;
+        auto& track=tracks[trackIndices.at(take.track)];
+        auto& requests=groups[pass];
+        const auto image=recordedMidiImage(store,take,ids);
+        if(track.landing.track==0) {
+            const auto site=findOverdubSite(store,take,track.noteCount!=0);
+            if(!captureLoopMidiSource(store,site,track,ids))createLoopMidiDestination(store,track,site,image,ids,requests);
+        }
+        addLoopMidiNotes(store,track,take,image,requests);
+        addLoopMidiControllers(track,take,ids,requests);
+    }
+    for(auto& track:tracks)if(track.landing.track!=0)landed.push_back(std::move(track.landing));
+    return groups;
 }
 }
 StagedTake stageTake(const engine::AudioRecordingResult& recorded,const fs::path& projectFolder,std::stop_token stop) {
@@ -1002,6 +1220,201 @@ RecordingEdit prepareMidiLinearCommit(Store& store, std::span<const MidiLinearTa
     return RecordingEdit::prepareLinear(store, nullptr, {}, midi, sampleRate, 0);
 }
 
+std::vector<std::int64_t> RecordingEdit::prepareSlotFiles(Store& store, std::string_view sourceProject,
+    const engine::AudioRecordingResult* audio, std::span<const ClipIds> ids, RecordingEdit& result,
+    const StagedTake* staged) {
+    const auto project = identity(store);
+    if (sourceProject.empty() || sourceProject != project)
+        throw std::runtime_error("slot recording belongs to a different project");
+    std::vector<std::int64_t> media;
+    if (audio) {
+        if (staged && (!staged->ok || !staged->data_ || staged->data_->recorded.directory() != audio->directory()))
+            throw std::runtime_error("staged audio does not belong to this recorded slot take");
+        auto sources = prepareSources(store, *audio, ids, result, {}, staged);
+        media.reserve(sources.size());
+        for (auto& source : sources) {
+            media.push_back(source.mediaId);
+            if (source.mediaEdit) result.requests.push_back(std::move(*source.mediaEdit));
+        }
+    } else {
+        if (staged) throw std::runtime_error("MIDI-only slot recording has no staged media");
+        result.sourceProject = project;
+        result.owner_ = &store;
+        result.client_ = store.clientId();
+        result.options.expectHead.emplace(OpJournal(store).headSeq());
+        result.files_ = std::make_shared<Files>();
+    }
+    result.files_->slotPlacement = true;
+    return media;
+}
+
+std::int64_t RecordingEdit::slotTickAt(const engine::TempoMap& clock, std::int64_t sample, std::uint32_t rate) {
+    return tickAt(clock, sample, rate);
+}
+
+Payload RecordingEdit::slotAudioImage(Store& store, const engine::TempoMap& clock, const ClipIds& ids,
+    std::int64_t track, std::int64_t media, std::int64_t frames, std::int64_t ticks, std::uint32_t rate) {
+    const RecordedPiece piece{ids.clip, 0, frames, 0, ids.name.empty() ? "Recording" : ids.name,
+                              std::pair<std::int64_t, std::int64_t>{0, ticks}};
+    auto image = recordedImage(store, clock, piece, track, media, rate);
+    if (image.at("children").at("audio_clips").front().at("warp_enabled") == 1) {
+        auto& row = image.at("row");
+        row["loop_enabled"] = 1;
+        row["loop_start_ticks"] = 0;
+        row["loop_len_ticks"] = ticks;
+    }
+    return image;
+}
+
+Payload RecordingEdit::slotMidiImage(Store& store, const MidiLinearTake& take, clip_edit::CopyIds& allocated) {
+    return recordedMidiImage(store, take, allocated);
+}
+
+namespace {
+struct PunchEdge {
+    std::int64_t track, take, boundary, inside;
+    bool entering;
+};
+
+const Payload* firstChild(const Payload& image, const char* table) {
+    const auto& children = image.at("children");
+    const auto child = children.find(table);
+    return child == children.end() || child->empty() ? nullptr : &child->front();
+}
+
+bool preservesOldFade(const Payload& image, const edit_plan::MaterialState& original,
+                      const edit::TimeMap& time, const PunchEdge& edge) {
+    const auto& clip = image.at("row");
+    const auto* audio = firstChild(image, "audio_clips");
+    if (audio == nullptr) return false;
+    const auto origin = original.span.begin;
+    if (audio->at("warp_enabled") != 0) {
+        const auto* clock = firstChild(image, "clip_warp_fade_domains");
+        const auto* field = edge.entering ? "out_begin_ticks" : "in_end_ticks";
+        if (clock == nullptr || clock->at(field).is_null()) return true;
+        const auto offset = adi::detail::signedInteger(clip.at("content_offset_ticks"));
+        const auto bound = edit::addTime(origin, adi::detail::signedInteger(clock->at(field)) - offset);
+        return edge.entering ? bound >= edge.boundary : bound <= edge.boundary;
+    }
+    const auto* clock = firstChild(image, "clip_playback_details");
+    const auto* field = edge.entering ? "out_begin_ns" : "in_end_ns";
+    if (clock == nullptr || clock->at(field).is_null()) return true;
+    const auto offset = adi::detail::signedInteger(clock->at("content_offset_ns"));
+    const auto bound = edit::addTime(original.physicalSpan.begin, adi::detail::signedInteger(clock->at(field)) - offset);
+    const auto edgeNanos = time.nanos(edge.boundary);
+    return edge.entering ? bound >= edgeNanos : bound <= edgeNanos;
+}
+
+struct PunchBlend {
+    std::int64_t neighbor, take, ticks;
+    bool entering;
+    Payload image;
+};
+
+std::optional<PunchBlend> capturePunchBlend(Store& store, const rows::Model& model, const edit::TimeMap& time,
+    const edit_plan::Description& description, const PunchEdge& edge, double rate) {
+    const auto seam = time.nanos(edge.boundary);
+    const auto inner = time.nanos(edge.inside);
+    const edit_plan::MaterialState* original = nullptr;
+    const edit_plan::MaterialState* survivor = nullptr;
+    std::int64_t otherSide = 0;
+    for (const auto& effect : description.effects) {
+        if (!effect.before || effect.before->lane.track != edge.track || effect.before->lane.lane ||
+            effect.before->physicalSpan.begin >= seam || effect.before->physicalSpan.end <= seam)
+            continue;
+        const auto audible = clip_edit::detail::playableCompSpan(store, model, effect.before->id, time);
+        if (!audible || audible->first >= seam || audible->second <= seam) continue;
+        const auto retained = std::ranges::find_if(effect.after, [&](const auto& piece) {
+            return (edge.entering ? piece.physicalSpan.end : piece.physicalSpan.begin) == seam;
+        });
+        if (retained == effect.after.end() || survivor != nullptr) return {};
+        original = &*effect.before;
+        survivor = &*retained;
+        otherSide = edge.entering ? std::min(inner, audible->second) : std::max(inner, audible->first);
+    }
+    if (original == nullptr || survivor == nullptr) return {};
+
+    // Choose a musical inner edge that stays inside both audible spans and the
+    // captured take. Warp uses these same ticks for its source-domain fade.
+    auto otherTick = time.ticks(otherSide);
+    if (!edge.entering && time.nanos(otherTick) < otherSide)
+        otherTick = edit::addTime(otherTick, 1);
+    const auto width = edge.entering ? otherTick - edge.boundary : edge.boundary - otherTick;
+    if (width <= 0) return {};
+    try {
+        OpContext context{store, store.db()};
+        auto image = clip_edit::captureImage(context, original->id);
+        edit_plan::detail::freezeImage(store, image, time, rate);
+        if (!preservesOldFade(image, *original, time, edge)) return {};
+        const auto native = survivor->nativeClock == edit_plan::PlacementClock::Ticks ? otherTick : time.nanos(otherTick);
+        const auto nativeBegin = edge.entering ? survivor->nativeSpan.begin : native;
+        const auto nativeEnd = edge.entering ? native : survivor->nativeSpan.end;
+        edit_plan::detail::trimFrozenImage(image, nativeBegin, nativeEnd, time, rate);
+        return PunchBlend{survivor->id, edge.take, width, edge.entering, std::move(image)};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+void keepPunchOverlap(Store& store, Payload& changes, const PunchBlend& blend) {
+    const auto delta = [&](const char* table) -> Payload* {
+        for (auto& entry : changes) {
+            if (entry.at("table") == table && entry.at("id") == blend.neighbor) return &entry;
+        }
+        return nullptr;
+    };
+    auto* retained = delta("clips");
+    if (retained == nullptr || retained->at("after").is_null())
+        throw std::runtime_error("the punch neighbor lost its captured placement");
+    auto& row = retained->at("after");
+    for (const char* key : {"pos_ticks", "length_ticks", "pos_ns", "length_ns", "content_offset_ticks"})
+        row[key] = blend.image.at("row").at(key);
+
+    if (const auto* captured = firstChild(blend.image, "clip_playback_details")) {
+        if (auto* change = delta("clip_playback_details")) {
+            change->at("after")["content_offset_ns"] = captured->at("content_offset_ns");
+        } else {
+            const auto saved = edit::row(store.db(), "clip_playback_details", blend.neighbor);
+            auto clock = saved ? *saved : *captured;
+            clock["clip_id"] = blend.neighbor;
+            clock["content_offset_ns"] = captured->at("content_offset_ns");
+            if (!saved || clock != *saved)
+                changes.push_back({{"table", "clip_playback_details"}, {"id", blend.neighbor},
+                                   {"before", saved.value_or(Payload{})}, {"after", std::move(clock)}});
+        }
+    }
+}
+
+void addPunchOverlaps(Store& store, clip_edit::PreparedEdit& placement, const edit_plan::Description& description,
+                      std::span<const PunchEdge> edges, double rate, const char* label) {
+    if (edges.empty()) return;
+    const auto model = rows::readModel(store);
+    const edit::TimeMap time(store.db());
+    if (placement.requests.size() != 1 || placement.requests.front().opType != "arranger.splice")
+        throw std::runtime_error("unexpected recording placement for a punch transition");
+    auto& changes = placement.requests.front().payload.at("changes");
+    std::vector<OpRequest> fades;
+    for (const auto& edge : edges) {
+        const auto blend = capturePunchBlend(store, model, time, description, edge, rate);
+        if (!blend) continue;
+        keepPunchOverlap(store, changes, *blend);
+        const auto addFade = [&](std::int64_t id, bool incoming) {
+            OpRequest request;
+            request.opType = "clip.setFades";
+            request.payload = {{"id", id}, {incoming ? "in" : "out",
+                {{"ticks", blend->ticks}, {"curve", 3}, {"tension", nullptr}, {"shape", Payload::array()}}}};
+            request.label = label;
+            request.targetKind = "clip";
+            request.targetId = id;
+            fades.push_back(std::move(request));
+        };
+        addFade(blend->neighbor, !blend->entering);
+        addFade(blend->take, blend->entering);
+    }
+    for (auto& fade : fades) placement.requests.push_back(std::move(fade));
+}
+} // namespace
+
 RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioRecordingResult* audioTake,
                                            std::span<const ClipIds> ids, std::span<const MidiLinearTake> midi,
                                            double sampleRate, std::int64_t placementOffsetSamples, const StagedTake* staged) {
@@ -1017,6 +1430,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
         const char* label = midi.empty() ? "Record Audio" : audioTake ? "Record" : "Record MIDI";
         clip_edit::CopyIds allocated(store.db());
         std::vector<std::int64_t> trackIds;
+        std::vector<PunchEdge> punchEdges;
         edit_plan::detail::PlacementBatch batch;
         auto first = std::numeric_limits<std::int64_t>::max();
         std::int64_t last = 0;
@@ -1095,6 +1509,14 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                     std::pair{beginTick, endTick}};
                 place(recordedImage(store, tempo, take, target.trackId, source.mediaId, recorded.sampleRate),
                       target.trackId, beginTick, endTick);
+                const auto width = std::min<std::int64_t>((recorded.sampleRate + 50) / 100,
+                    (range.timelineEndSample - range.timelineStartSample) / 2);
+                if (width > 0 && punch.in && range.timelineStartSample == punch.in->sample)
+                    punchEdges.push_back({target.trackId, wanted.clip, beginTick,
+                        tickAt(tempo, range.timelineStartSample + width, recorded.sampleRate), true});
+                if (width > 0 && punch.out && range.timelineEndSample == punch.out->sample)
+                    punchEdges.push_back({target.trackId, wanted.clip, endTick,
+                        tickAt(tempo, range.timelineEndSample - width, recorded.sampleRate), false});
                 result.placedAudioClips.push_back(wanted.clip);
             }
         } else {
@@ -1132,6 +1554,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
         const auto changes = edit_plan::describe(prepared);
         if (!changes.ok)
             throw std::runtime_error(changes.error);
+        addPunchOverlaps(store, prepared, changes, punchEdges, sampleRate, label);
         for (auto& request : prepared.requests)
             result.requests.push_back(std::move(request));
 
@@ -1263,7 +1686,8 @@ void replaceRecordedSpan(std::vector<RecordedPiece>& pieces,RecordedPiece incomi
 }
 }
 RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult& recorded,
-    std::span<const LoopTrackIds> ids,std::span<const std::optional<Payload>> selections) {
+    std::span<const LoopTrackIds> ids,std::span<const std::optional<Payload>> selections,
+    std::span<const MidiLoopOverdubPass> midi) {
     RecordingEdit result;
     try {
         if(audio::onAudioThread)throw std::runtime_error("prepare recording off callback");
@@ -1292,6 +1716,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         std::vector<std::vector<std::int64_t>> laneOrders(ids.size());
         std::vector<std::vector<ReusableLane>> reusable(ids.size());
         std::vector<std::size_t> newLaneCounts(ids.size());
+        std::vector<std::set<std::string>> takeNames(ids.size());
+        std::vector<std::size_t> nextTakeNumbers(ids.size(),1);
         for(std::size_t track=0;track<ids.size();++track) {
             const auto& wanted=ids[track];const auto trackId=recorded.tracks[track].trackId;
             if(wanted.passes.size()!=passes.size() || !tracks.insert(trackId).second)
@@ -1301,6 +1727,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                    edit::row(store.db(),"lanes",pass.lane) || edit::row(store.db(),"clips",pass.clip))
                     throw std::runtime_error("loop materialization needs unoccupied distinct positive lane and clip ids");
                 allocated.reserve("clips",pass.clip);
+                allocated.reserve("lanes",pass.lane);
+                if(!pass.name.empty())takeNames[track].insert(pass.name);
             }
             sources.push_back({wanted.passes.front().clip,wanted.media,{},wanted.trackName});
             const auto offset=recorded.tracks[track].placementOffsetSamples.value_or(recorded.placementOffsetSamples);
@@ -1309,13 +1737,19 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             }))continue;
             sourceIndices.push_back(track);
             trackIds.push_back(trackId);
-            SQLite::Statement existing(store.db(),"SELECT id FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
+            SQLite::Statement existing(store.db(),"SELECT id,muted,name FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
             existing.bind(1,trackId);
             while(existing.executeStep()) {
                 const auto id=existing.getColumn(0).getInt64();
                 laneOrders[track].push_back(id);
-                reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
+                takeNames[track].insert(existing.getColumn(2).getString());
+                if (existing.getColumn(1).getInt() == 0)
+                    reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
             }
+            SQLite::Statement named(store.db(),"SELECT c.name FROM clips c JOIN lanes l ON l.id=c.lane_id "
+                "WHERE l.kind='take' AND l.track_id=c.track_id AND c.track_id=? AND c.name GLOB 'Take [1-9]*'");
+            named.bind(1,trackId);
+            while(named.executeStep())takeNames[track].insert(named.getColumn(0).getString());
         }
         // Legacy direct recorder callers use the playback convention even
         // when the first authored tempo event occurs after song start.
@@ -1323,20 +1757,37 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         if(loop->tempo && loop->tempo->events!=authoredTempo.events)
             throw std::runtime_error("the project tempo changed after the loop recording started");
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
-        const edit::TimeMap placementClock(store.db());
-        if(sourceIndices.empty())throw std::runtime_error("the take ended before its latency-corrected start");
+        const edit::TimeMap placementClock(tempo);
+        for(const auto& pass:midi)for(const auto& take:pass.takes)
+            if(tracks.contains(take.track))throw std::runtime_error("a loop track cannot record audio and MIDI in the same take");
         result.audioOutsidePunch=sourceIndices.size()!=ids.size();
+        if(sourceIndices.empty()) {
+            if(!midi.empty()) {
+                auto midiOnly=prepareMidiLoopOverdub(store,midi,recorded.sampleRate);
+                if(!midiOnly.ok || !midiOnly.requests.empty()) {
+                    midiOnly.audioOutsidePunch=true;
+                    return midiOnly;
+                }
+            }
+            throw std::runtime_error("the take ended before its latency-corrected start");
+        }
         auto sourceEdits=RecordingEdit::prepareSources(store,recorded,sources,result,sourceIndices);
         std::vector<std::int64_t> mediaByTrack(ids.size());
+        std::map<std::int64_t,OpRequest> mediaEdits;
         for(std::size_t ordinal=0;ordinal<sourceEdits.size();++ordinal) {
             auto& source=sourceEdits[ordinal];
             mediaByTrack[sourceIndices[ordinal]]=source.mediaId;
-            if(source.mediaEdit)result.requests.push_back(std::move(*source.mediaEdit));
+            if(source.mediaEdit)mediaEdits.emplace(source.mediaId,std::move(*source.mediaEdit));
         }
+        auto midiGroups=prepareMidiLoopPasses(store,midi,allocated,result.midiLandings,std::move(clips));
+        const auto appendMidi=[&](std::size_t pass) {
+            if(pass>=midiGroups.size())return;
+            auto& group=midiGroups[pass];
+            result.requests.insert(result.requests.end(),std::make_move_iterator(group.begin()),std::make_move_iterator(group.end()));
+        };
         std::vector<std::vector<RecordedPiece>> main(ids.size());Payload previous=Payload::array();
         edit_plan::Options placement{static_cast<double>(recorded.sampleRate),{}};
         placement.policy.automationFollowsClips=false; // Audio recording does not rewrite authored automation.
-        bool firstGroup=true;
         for(std::size_t pass=0;pass<passes.size();++pass) {
             // Each track's pass as it was heard: the round-trip correction reads the file later.
             std::vector<std::optional<engine::RecordedPass>> heard(ids.size());
@@ -1345,21 +1796,34 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 heard[track]=engine::loopPassPlacement(passes[pass],recorded.frames,offset);
             }
             // A last pass shorter than the correction holds nothing that was heard in it.
-            if(std::none_of(heard.begin(),heard.end(),[](const auto& item){return item.has_value();}))continue;
-            const auto groupStart=firstGroup?std::size_t{0}:result.requests.size();firstGroup=false;
+            if(std::none_of(heard.begin(),heard.end(),[](const auto& item){return item.has_value();})) {
+                if(pass<midiGroups.size() && !midiGroups[pass].empty()) {
+                    const auto groupStart=result.requests.size();
+                    appendMidi(pass);
+                    if(!selections.empty())result.requests[groupStart].selBefore=selections[pass];
+                    result.groupEnds_.push_back(result.requests.size());
+                }
+                continue;
+            }
+            const auto groupStart=result.requests.size();
             edit_plan::detail::PlacementBatch batch;
             edit_plan::PlacementSpan bounds{std::numeric_limits<std::int64_t>::max(),0};
             for(const auto track:sourceIndices) {
                 const auto trackId=recorded.tracks[track].trackId;
                 if(const auto& captured=heard[track]) {
+                    if(auto media=mediaEdits.extract(mediaByTrack[track]);!media.empty())
+                        result.requests.push_back(std::move(media.mapped()));
                     const auto& wanted=ids[track].passes[pass];
                     const auto startTick=tempo.secondsToTicks(static_cast<double>(captured->timelineStartSample)/recorded.sampleRate);
                     const auto startNanos=captureStartNanos(captured->timelineStartSample,recorded.sampleRate);
-                    const auto name=wanted.name.empty()?(pass==0?std::string("Audio"):"Audio "+std::to_string(pass+1)):wanted.name;
+                    std::string passName;
+                    do {passName="Take "+std::to_string(nextTakeNumbers[track]++);}
+                    while(!takeNames[track].insert(passName).second);
+                    const auto& name=wanted.name.empty()?passName:wanted.name;
                     const auto reused=takeReusableLane(reusable[track],startTick,startNanos);
                     const auto laneId=reused.value_or(wanted.lane);
                     if(!reused) {
-                        result.requests.push_back(createTakeLane(store,laneId,trackId));
+                        result.requests.push_back(createTakeLane(store,laneId,trackId,passName));
                         auto& lanesInOrder=laneOrders[track];auto& created=newLaneCounts[track];
                         lanesInOrder.insert(lanesInOrder.begin()+static_cast<std::ptrdiff_t>(created),laneId);
                         if(created!=0) {
@@ -1376,9 +1840,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     clip.targetKind="clip";clip.targetId=wanted.clip;result.requests.push_back(std::move(clip));
                     take.id=allocated.next("clips");replaceRecordedSpan(main[track],std::move(take),allocated);
                 }
-                // The incoming pieces clear only the corrected ranges of this
-                // track. A missing pass must not erase previously placed or
-                // pre-existing audio on either side of those ranges.
+                // Incoming images replace only the corrected ranges on this track.
                 for(const auto& piece:main[track]) {
                     auto image=recordedImage(store,tempo,piece,trackId,mediaByTrack[track],recorded.sampleRate);
                     const auto& row=image.at("row");
@@ -1392,7 +1854,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             }
             auto scope=edit_plan::materialScope(trackIds,edit_plan::PlacementClock::Nanoseconds,bounds);
             scope.domains=edit_plan::Domains::Clips;
-            auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record");
+            auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record",&placementClock);
             if(!prepared.ok)throw std::runtime_error(prepared.error);
             Payload cumulative=Payload::array();
             for(const auto& request:prepared.requests) {
@@ -1403,13 +1865,43 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             if(delta.empty())throw std::runtime_error("recorded pass has no audible placement");
             OpRequest splice;splice.opType="arranger.splice";splice.payload={{"id",0},{"changes",std::move(delta)}};
             result.requests.push_back(std::move(splice));previous=std::move(cumulative);
+            appendMidi(pass);
             for(auto index=groupStart;index<result.requests.size();++index)result.requests[index].label="Record";
             if(!selections.empty())result.requests[groupStart].selBefore=selections[pass];
             result.groupEnds_.push_back(result.requests.size());
         }
-        if(firstGroup)throw std::runtime_error("the take ended before its latency-corrected start");
+        for(std::size_t pass=passes.size();pass<midiGroups.size();++pass)if(!midiGroups[pass].empty()) {
+            appendMidi(pass);
+            result.groupEnds_.push_back(result.requests.size());
+        }
         result.ok=true;
-    }catch(const std::exception& exception){result.error=exception.what();result.requests.clear();result.groupEnds_.clear();}
+    }catch(const std::exception& exception){result.error=exception.what();result.requests.clear();result.groupEnds_.clear();result.midiLandings.clear();}
+    return result;
+}
+
+RecordingEdit prepareMidiLoopOverdub(Store& store,std::span<const MidiLoopOverdubPass> passes,double sampleRate) {
+    RecordingEdit result;
+    try {
+        if(store.readOnly() || audio::onAudioThread)throw std::runtime_error("MIDI recording requires a writable owner");
+        if(passes.empty() || !std::isfinite(sampleRate) || sampleRate<8000 || sampleRate>768000)
+            throw std::runtime_error("MIDI loop recording needs passes at the active sample rate");
+        Read read(store.db());
+        result.sourceProject=identity(store);
+        result.owner_=&store;
+        result.client_=store.clientId();
+        result.options.expectHead.emplace(OpJournal(store).headSeq());
+        result.files_=std::make_shared<RecordingEdit::Files>();
+        clip_edit::CopyIds ids(store.db());
+        auto groups=prepareMidiLoopPasses(store,passes,ids,result.midiLandings);
+        for(auto& group:groups)if(!group.empty()) {
+            result.requests.insert(result.requests.end(),std::make_move_iterator(group.begin()),std::make_move_iterator(group.end()));
+            result.groupEnds_.push_back(result.requests.size());
+        }
+        result.ok=true;
+    } catch(const std::exception& error) {
+        result={};
+        result.error=error.what();
+    }
     return result;
 }
 
@@ -1608,6 +2100,8 @@ StagedRefresh refreshStagedCommit(Store& store,const StagedTake& staged,Recordin
         if (edit.owner_ != &store || edit.client_ != store.clientId() || identity(store) != edit.sourceProject)
             throw std::runtime_error("recording project changed during publication");
         if (edit.options.expectHead && *edit.options.expectHead == OpJournal(store).headSeq()) return StagedRefresh::ready;
+        if (published->slotPlacement)
+            return refuse(StagedRefresh::refused, "Session slot recording needs fresh preparation after a project edit during publication");
         auto current = prepareStagedCommit(store, staged, ids, midi, placementOffsetSamples);
         if (!current.ok) {
             edit.audioOutsidePunch = current.audioOutsidePunch;

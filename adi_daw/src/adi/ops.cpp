@@ -3,12 +3,14 @@
 #include "adi/freeze_state.hpp"
 
 #include "adi/ops.hpp"
+#include "adi/engine/launch_ops.hpp"
 #include "adi/op_transaction_resources_detail.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/applied_batches_detail.hpp"
 
 #include "adi/history_compaction.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/history_content.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 
@@ -502,28 +504,38 @@ CommitResult OpJournal::commitCaptured(std::span<const OpRequest> reqs, const Ap
     return commitImpl(reqs, options, &source, &inputs);
 }
 
+namespace {
+std::string groupedCommitError(std::span<const OpRequest> reqs, std::span<const std::size_t> groupEnds) {
+    if (groupEnds.empty() || groupEnds.back() != reqs.size())
+        return "Undo groups must cover the complete batch";
+    std::size_t previous = 0;
+    for (const auto end : groupEnds) {
+        if (end <= previous || end > reqs.size())
+            return "Undo group ends must increase within the batch";
+        previous = end;
+    }
+    for (const auto& request : reqs)
+        if (request.capturedTransaction) return "sealed captured packets need their own transaction admission";
+    return {};
+}
+} // namespace
+
 CommitResult OpJournal::commitGrouped(std::span<const OpRequest> reqs,
     std::span<const std::size_t> groupEnds, const CommitOptions& options) {
     CommitResult result;
-    if (groupEnds.empty() || groupEnds.back() != reqs.size()) {
-        result.error = "Undo groups must cover the complete batch";
-        return result;
-    }
-    std::size_t previous = 0;
-    for (const auto end : groupEnds) {
-        if (end <= previous || end > reqs.size()) {
-            result.error = "Undo group ends must increase within the batch";
-            return result;
-        }
-        previous = end;
-    }
-    for (const auto& request : reqs) {
-        if (request.capturedTransaction) {
-            result.error = "sealed captured packets need their own transaction admission";
-            return result;
-        }
-    }
+    result.error = groupedCommitError(reqs, groupEnds);
+    if (!result.error.empty()) return result;
     return commitImpl(reqs, options, nullptr, nullptr, groupEnds);
+}
+
+CommitResult OpJournal::commitGroupedCaptured(std::span<const OpRequest> reqs,
+    std::span<const std::size_t> groupEnds, const AppliedSource& source,
+    const CommitOptions& options, const OpTransactionInputs& inputs) {
+    CommitResult result;
+    result.error = groupedCommitError(reqs, groupEnds);
+    if (!result.error.empty()) return result;
+    if (!options.expectHead) { result.error = "captured commit requires expected head"; return result; }
+    return commitImpl(reqs, options, &source, &inputs, groupEnds);
 }
 
 CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const CommitOptions& options,
@@ -535,6 +547,13 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
     if (!appliedSource(store_).alive()) { r.error = "project is closed"; return r; }
     if (reqs.empty() && !expectedSource) { r.ok = true; return r; }
     if (store_.readOnly()) { r.error = "project is open read-only"; return r; }
+    const bool reset = std::any_of(reqs.begin(), reqs.end(), [](const OpRequest& req) {
+        return req.opType == history_detail::kRestoreRedoOp;
+    });
+    if (reset && (!options.storedHistoryReloadPrepared || reqs.size() != 1 || expectedSource)) {
+        r.error = "recorded Redo restore requires a standalone commit and prepared document reload";
+        return r;
+    }
 
     const bool frozenWasValid = freeze::validated(store_);
     const auto& reg = OpRegistry::instance();
@@ -613,7 +632,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         const std::int64_t ts = nowUtcMicros();
 
         // Where we are in the tree. New ops hang off this.
-        detail::AppliedBatchBuilder applied(store_, AppliedBatchKind::Commit, head);
+        detail::AppliedBatchBuilder applied(store_, reset ? AppliedBatchKind::ReplayBaseReset : AppliedBatchKind::Commit,
+                                            head);
 
         // ADR-0161: this Store's client, and the clock its ops continue from.
         // One more than every clock in the file, and than every seq, because
@@ -639,6 +659,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         // An edit at a head that already has an undoable child diverts redo.
         // Preserve the abandoned line before writing. Performance-only batches
         // add audit rows outside the tree, so the redo line stays reachable.
+        std::optional<std::int64_t> keptRedoBranch;
         if (std::any_of(descs.begin(), descs.end(), [](const OpDescriptor* d) { return !d->ephemeral; })) {
             SQLite::Statement kids(db,
                 "SELECT seq FROM ops WHERE tags <> 'ephemeral' AND op_type<>'history.root' AND "
@@ -659,15 +680,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                     if (!nxt.executeStep()) break;
                     tip = nxt.getColumn(0).getInt64();
                 }
-                SQLite::Statement mk(db,
-                    "INSERT INTO op_branches(name, head_seq, created_utc, is_current, "
-                    "created_by) SELECT ?,?,?,0,'system' "
-                    "WHERE NOT EXISTS (SELECT 1 FROM op_branches WHERE is_current=0 AND head_seq=?)");
-                mk.bind(1, "forked at " + std::to_string(head.value_or(0)));
-                mk.bind(2, tip);
-                mk.bind(3, ts);
-                mk.bind(4, tip);
-                mk.exec();
+                keptRedoBranch = history_detail::keepRedoState(
+                    store_, tip, "forked at " + std::to_string(head.value_or(0)), ts);
             }
         }
 
@@ -755,7 +769,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             clock.bind(2, store_.clientId());
             clock.bind(3, ++lamport);
             clock.exec();
-            if (!applied.append(store_, q.opType, d->name, payload, seq, txnId, false, err, q.runtimeProof)) {
+            if (!reset && !applied.append(store_, q.opType, d->name, payload, seq, txnId, false, err, q.runtimeProof)) {
                 r.error = "cannot capture applied operation: " + err;
                 return r;
             }
@@ -774,7 +788,9 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         // toward the undo budget. Leave the history scan to an edit.
         const bool navigationOnly = !inputs && !options.beforeCommit &&
             std::all_of(descs.begin(), descs.end(), [](const auto* descriptor) {
-                return descriptor->ephemeral && isEphemeralTransportNavigation(descriptor->name);
+                return descriptor->ephemeral &&
+                    (isEphemeralTransportNavigation(descriptor->name) ||
+                     engine::isSessionLaunchOperation(descriptor->name) || descriptor->name == "session.setTrackArm");
             });
         if (!navigationOnly) {
             // ADR-0213: optional compaction owns its savepoint. A failure
@@ -815,6 +831,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         r.txnId = firstTxn;
         r.seqs = std::move(seqs);
         r.groupTxnIds = std::move(groupTxnIds);
+        r.keptRedoBranch = keptRedoBranch;
         r.ok = true;
         if (!reqs.empty()) CapturedTransactionAccess::durable(reqs.front().capturedTransaction, r.txnId);
         delivery->publish(); // noexcept; observer failure cannot falsify SQL success

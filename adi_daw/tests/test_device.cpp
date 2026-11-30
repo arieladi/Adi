@@ -16,6 +16,7 @@
 #include "adi/audio/floating_point_control.hpp"
 #include "adi/engine/render_workers.hpp"
 
+#include <array>
 #include <atomic>
 #include <cfenv>
 #include <cstdio>
@@ -146,8 +147,69 @@ void testOversizeIsRefused() {
     eq(static_cast<long>(sp.callbacks()), 0, "the processor is not asked to overrun");
     eq(static_cast<long>(core.oversizeRefusals()), 1, "the refusal is counted, not silent");
     check(b.allZero(1024), "and silence is written across the WHOLE block");
-    // The driver's frames went by. A recorder reading the clock must see the gap.
-    eq(static_cast<long>(core.streamTime()), 1024, "a refused callback's frames still pass on the stream clock");
+    eq(static_cast<long>(core.streamTime()), 1024, "a refused callback still occupies its stream interval");
+}
+
+void testDriverTimingGaps() {
+    section("measured driver gaps and unmeasured input loss");
+    using adi::engine::InputLoss;
+    struct Probe final : adi::engine::BlockProcessor {
+        void prepare(double, std::int32_t) override {}
+        void release() override {}
+        void process(const adi::engine::AudioIo& io) noexcept override {
+            blockStart = io.streamTimeSamples;
+            uncertain = io.unmeasuredInputGap;
+            inlineLoss = io.inputLoss.at(blockStart + 1);
+        }
+        void processDropout(std::int64_t stream, std::int32_t frames) noexcept override {
+            gapStart = stream;
+            gapFrames = frames;
+            ++gaps;
+        }
+        std::int64_t gapStart = -1, blockStart = -1;
+        int gapFrames = 0, gaps = 0;
+        bool uncertain = false;
+        InputLoss inlineLoss = InputLoss::None;
+    } probe;
+    DeviceCore core;
+    core.open(probe, 48000.0, 4, 4);
+    const auto deliver = [&](std::uint64_t sample, int xruns, std::uint64_t jitter = 0) {
+        const auto ns = 1'000'000'000 + (sample * 1'000'000'000 + 24000) / 48000 + jitter;
+        core.process(nullptr, 0, nullptr, 0, 4, {}, {{ns}, xruns});
+    };
+    deliver(0, 0);
+    deliver(4, 0, 100);
+    check(probe.gaps == 0 && !probe.uncertain, "sub-frame timestamp variation creates no loss");
+    g_allocs.store(0);
+    g_counting.store(true);
+    deliver(12, 1);
+    g_counting.store(false);
+    check(probe.gaps == 1 && probe.gapStart == 8 && probe.gapFrames == 4 && probe.blockStart == 12 &&
+              !probe.uncertain && g_allocs.load() == 0,
+          "a timed gap reaches the processor before the next block without allocating");
+
+    const std::array marks{InputLoss::None, InputLoss::Missing, InputLoss::None, InputLoss::None};
+    core.process(nullptr, 0, nullptr, 0, 4, {}, {{}, 2, marks});
+    check(probe.blockStart == 16 && probe.inlineLoss == InputLoss::Missing && !probe.uncertain && probe.gaps == 1,
+          "a measured input-only loss stays in the delivered frame interval");
+    core.process(nullptr, 0, nullptr, 0, 4, {}, {{}, 3});
+    check(probe.uncertain && probe.gaps == 1 && probe.blockStart == 20,
+          "an input counter alone reports uncertainty without estimating frames");
+    core.process(nullptr, 0, nullptr, 0, 5);
+    check(probe.gaps == 2 && probe.gapStart == 24 && probe.gapFrames == 5 && core.streamTime() == 29,
+          "the last oversized block is reported immediately even without another callback");
+    core.changeBlockSize(48000.0, 4, 4);
+    deliver(100000, 4);
+    check(probe.gaps == 2 && !probe.uncertain && probe.blockStart == 29,
+          "a new device epoch establishes a baseline and preserves stream time");
+    core.process(nullptr, 0, nullptr, 0, 4, {}, {{}, 5, {}, 7});
+    check(probe.gaps == 3 && probe.gapStart == 33 && probe.gapFrames == 7 && probe.blockStart == 40 &&
+              !probe.uncertain, "a backend-proven skipped callback interval overrides an unmeasured counter");
+    core.changeBlockSize(48000.0, 8192, 8192);
+    core.process(nullptr, 0, nullptr, 0, 8192, {}, {{1'000'000'000}, -1});
+    core.process(nullptr, 0, nullptr, 0, 8192, {}, {{1'170'683'733}, -1});
+    check(probe.gaps == 3 && !probe.uncertain && probe.blockStart == 44 + 8192,
+          "nominal-rate drift in a large contiguous block cannot insert a false missing frame");
 }
 
 // --- ADR-0042 decision 5 ----------------------------------------------------
@@ -348,6 +410,7 @@ int main() {
     testGrantedIsTheOnlySize();
     testVaryingFrames();
     testOversizeIsRefused();
+    testDriverTimingGaps();
     testBlockSizeChangeKeepsTheSession();
     testLifecycle();
     testProcessDoesNotAllocate();

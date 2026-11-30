@@ -24,9 +24,12 @@
 #include "adi/engine/param_ops.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/digest.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/ui/project_document.hpp"
+#include "../../tests/plugin_window_undo_fixture.hpp"
 #include "../../tests/temp_directory.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -981,6 +984,206 @@ void fixtureGesture(adi::device::Vst3Host& host) {
           "and the guard swallowed it: " + std::to_string(cs != nullptr ? cs->echoesSwallowed : -1));
     check(after.empty(), "the undo produced no op, from either echo -- got " + std::to_string(after.size()));
     ec->release();
+}
+
+void fixtureWindowStateUndo(adi::device::Vst3Host& host) {
+    std::printf("\n[HI-07] native VST3 editor state and project history\n");
+    const auto types = scanFixture(host);
+    const auto found = std::find_if(types.begin(), types.end(), [](const auto& type) {
+        return type.name == "ADI Test Plain";
+    });
+    check(found != types.end(), "the native Plain VST3 fixture is available");
+    if (found == types.end()) return;
+    const auto ident = adi::device::identityOf(*found);
+    const adi::test::TempDirectory scratch("vst3_probe", "window-undo-state");
+    const auto loader = [&](const adi::engine::DeviceRequest& request, std::string& error)
+        -> std::unique_ptr<adi::device::DeviceInstance> {
+        if (request.ref == nullptr || request.ref->uid != ident.uid) return {};
+        return host.makeDevice(*found, request.sampleRate, request.maxFrames, error);
+    };
+    adi::rows::PluginRef reference;
+    reference.format = ident.format;
+    reference.uid = ident.uid;
+    reference.name = ident.name;
+    reference.vendor = ident.vendor;
+    reference.version = ident.version;
+    reference.subtype = "instrument";
+    reference.pathHint = ADI_TEST_VST3;
+    constexpr std::int64_t track = 2;
+    const auto start = [&](const char* name) -> std::unique_ptr<adi::ui::ProjectDocument> {
+        std::string error;
+        auto doc = adi::ui::ProjectDocument::open(scratch.path() / name, true, loader, error);
+        if (!doc || !doc->insertPlugin(reference, track) || !doc->capturePluginState()) {
+            check(false, "prepare native fixture project: " + (doc ? doc->error() : error));
+            return {};
+        }
+        return doc;
+    };
+    const auto fixtureId = [&](adi::ui::ProjectDocument& doc) {
+        const auto current = doc.parameterFeed().current();
+        const auto entry = std::find_if(current->begin(), current->end(), [&](const auto& panel) {
+            return panel.name == ident.name && panel.track == track;
+        });
+        return entry == current->end() ? std::int64_t{0} : entry->id;
+    };
+    const auto chunk = [](adi::ui::ProjectDocument& doc, std::int64_t id) {
+        const auto* plugin = doc.session().instanceFor(id);
+        return plugin ? plugin->saveState("chunk") : std::vector<std::uint8_t>{};
+    };
+    const auto editController = [](adi::ui::ProjectDocument& doc, std::int64_t id) -> Steinberg::Vst::IEditController* {
+        auto* plugin = dynamic_cast<adi::device::Vst3Device*>(doc.session().instanceFor(id));
+        auto* component = plugin ? static_cast<Steinberg::Vst::IComponent*>(plugin->rawComponent()) : nullptr;
+        Steinberg::Vst::IEditController* controller = nullptr;
+        if (component == nullptr || component->queryInterface(Steinberg::Vst::IEditController::iid,
+                reinterpret_cast<void**>(&controller)) != Steinberg::kResultOk || controller == nullptr)
+            return nullptr;
+        return controller;
+    };
+    const auto send = [&](adi::ui::ProjectDocument& doc, std::int64_t id, Steinberg::Vst::ParamID param, double value) {
+        auto* controller = editController(doc, id);
+        if (!controller) return false;
+        const bool accepted = controller->setParamNormalized(param, value) == Steinberg::kResultOk;
+        controller->release();
+        return accepted;
+    };
+    const auto patch = [&](adi::ui::ProjectDocument& doc, std::int64_t id) {
+        auto* controller = editController(doc, id);
+        if (!controller) return -1;
+        const auto value = controller->getParamNormalized(4004 /* kPatch */);
+        controller->release();
+        return static_cast<int>(std::lround(value * 127));
+    };
+    const auto drive = [](adi::ui::ProjectDocument& doc, std::int64_t id) {
+        const auto* plugin = doc.session().instanceFor(id);
+        if (plugin)
+            for (std::int32_t i = 0; i < plugin->paramCount(); ++i)
+                if (const auto* parameter = plugin->paramAt(i); parameter && parameter->name == "Drive")
+                    return plugin->getParam(parameter->id).normalized;
+        return -1.0;
+    };
+    const auto begin = [](adi::ui::ProjectDocument& doc, std::int64_t id) { return doc.beginPluginEditorState(id); };
+    const auto end = [](adi::ui::ProjectDocument& doc, std::int64_t id) { return doc.endPluginEditorState(id); };
+    const auto undo = [](adi::ui::ProjectDocument& doc) {
+        const bool ok = doc.ops().undo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
+    const auto redo = [](adi::ui::ProjectDocument& doc) {
+        const bool ok = doc.ops().redo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
+    constexpr Steinberg::Vst::ParamID silentPatch = 4008, nativeGesture = 4001, browserPreset = 4003;
+
+    if (auto doc = start("close.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto opening = chunk(*doc, id);
+        const auto before = adi::History(doc->store()).head();
+        const auto digest = adi::test::pluginEditorProjectDigest(doc->store());
+        check(!opening.empty() && begin(*doc, id) && end(*doc, id) && adi::History(doc->store()).head() == before,
+              "opening and closing the untouched native editor leaves its history unchanged");
+        check(begin(*doc, id) && send(*doc, id, silentPatch, .15) && send(*doc, id, silentPatch, .35),
+              "the native editor makes several silent opaque changes");
+        doc->tick(1000);
+        const auto changed = chunk(*doc, id);
+        check(!changed.empty() && changed != opening && adi::History(doc->store()).head() == before && end(*doc, id) &&
+              adi::History(doc->store()).head() != before, "several changes to the real VST3 chunk become one close step");
+        const auto after = adi::test::pluginEditorProjectDigest(doc->store());
+        check(undo(*doc) && adi::History(doc->store()).head() == before && chunk(*doc, id) == opening &&
+              adi::test::pluginEditorProjectDigest(doc->store()) == digest, "one Undo restores the opening VST3 chunk and digest");
+        check(redo(*doc) && chunk(*doc, id) == changed && adi::test::pluginEditorProjectDigest(doc->store()) == after,
+              "Redo restores the exact native closing chunk and digest");
+    }
+    if (auto doc = start("save-open.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto opening = chunk(*doc, id);
+        const auto before = adi::History(doc->store()).head();
+        check(begin(*doc, id) && send(*doc, id, silentPatch, .42), "change the real editor before Save");
+        const auto changed = chunk(*doc, id);
+        const auto savedPath = scratch.path() / "saved.adi";
+        std::string error;
+        auto saved = doc->saveCopy(savedPath) ? adi::ui::ProjectDocument::open(savedPath, false, loader, error) : nullptr;
+        check(saved && changed != opening && chunk(*saved, id) == changed,
+              "Save while open reopens with the present native plug-in chunk");
+        check(adi::History(doc->store()).head() == before,
+              "Save while open keeps the native editor step pending");
+        const bool editedAgain = send(*doc, id, silentPatch, .52);
+        const auto closing = chunk(*doc, id);
+        check(editedAgain && closing != changed && end(*doc, id) && undo(*doc) &&
+              adi::History(doc->store()).head() == before && chunk(*doc, id) == opening &&
+              redo(*doc) && chunk(*doc, id) == closing,
+              "the open-window Save does not move the original native editor Undo baseline");
+    }
+    if (auto doc = start("undo-open.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto opening = chunk(*doc, id);
+        const auto before = adi::History(doc->store()).head();
+        check(begin(*doc, id) && send(*doc, id, silentPatch, .57), "make a pending native opaque editor change");
+        const auto changed = chunk(*doc, id);
+        check(undo(*doc) && adi::History(doc->store()).head() == before && chunk(*doc, id) == opening &&
+              adi::History(doc->store()).nextRedo().has_value() && redo(*doc) && chunk(*doc, id) == changed,
+              "project Undo first writes the open VST3 editor step then undoes it, and Redo restores it");
+        const auto after = adi::History(doc->store()).head();
+        check(end(*doc, id) && adi::History(doc->store()).head() == after,
+              "closing the native editor after project Undo/Redo writes no duplicate step");
+    }
+    if (auto doc = start("visible-only.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto before = adi::History(doc->store()).head();
+        check(begin(*doc, id) && send(*doc, id, nativeGesture, 1) && doc->settleParameters() &&
+              std::fabs(drive(*doc, id) - .7) < 1e-6 && adi::History(doc->store()).head() != before,
+              "a native Drive gesture inside an editor makes one host-visible step");
+        const auto gesture = adi::History(doc->store()).head();
+        check(end(*doc, id) && adi::History(doc->store()).head() == gesture &&
+              undo(*doc) && adi::History(doc->store()).head() == before && std::fabs(drive(*doc, id) - .2) < 1e-6 &&
+              redo(*doc) && adi::History(doc->store()).head() == gesture && std::fabs(drive(*doc, id) - .7) < 1e-6,
+              "closing after only a native Drive gesture adds no step and that gesture still undoes and redoes once");
+    }
+    if (auto doc = start("gesture.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto before = adi::History(doc->store()).head();
+        check(patch(*doc, id) == 0 && begin(*doc, id) && send(*doc, id, silentPatch, .61) &&
+              patch(*doc, id) == 77 && send(*doc, id, nativeGesture, 1) &&
+              doc->settleParameters() && std::fabs(drive(*doc, id) - .7) < 1e-6 &&
+              adi::History(doc->store()).head() != before,
+              "a host-visible native Drive gesture commits its own step while the silent patch stays pending");
+        const auto gesture = adi::History(doc->store()).head();
+        check(end(*doc, id) && undo(*doc) && adi::History(doc->store()).head() == gesture &&
+              patch(*doc, id) == 0 && std::fabs(drive(*doc, id) - .7) < 1e-6,
+              "undoing the opaque editor step preserves the separate latest native Drive gesture");
+        check(undo(*doc) && adi::History(doc->store()).head() == before && patch(*doc, id) == 0 &&
+              std::fabs(drive(*doc, id) - .2) < 1e-6,
+              "one further Undo reverses the single host-visible Drive gesture");
+    }
+    if (auto doc = start("preset.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto opening = chunk(*doc, id);
+        const auto before = adi::History(doc->store()).head();
+        check(begin(*doc, id) && send(*doc, id, browserPreset, 1), "choose an actual VST3 preset that signals restartComponent");
+        doc->tick(1000);
+        check(chunk(*doc, id) != opening && adi::History(doc->store()).head() == before && end(*doc, id) &&
+              undo(*doc) && adi::History(doc->store()).head() == before && chunk(*doc, id) == opening,
+              "signaled VST3 bulk state inside an editor also waits for its single window step");
+    }
+    if (auto doc = start("copy-open.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto before = adi::History(doc->store()).head();
+        const auto digest = adi::digestProject(doc->store()).text;
+        check(begin(*doc, id) && send(*doc, id, silentPatch, .74), "make a silent real VST3 editor change before Copy");
+        const auto changed = chunk(*doc, id);
+        adi::DeviceCopy copy;
+        const bool copied = doc->copyDevice(id, copy);
+        check(copied && adi::History(doc->store()).head() == before && adi::digestProject(doc->store()).text == digest,
+              "Copying the edited real VST3 produces no source change or Undo step");
+        check(send(*doc, id, silentPatch, .275) && copied && doc->pasteDevice(copy, 3, {}),
+              "the live native VST3 clipboard copy can be pasted in an independent MIDI track");
+        const auto current = doc->parameterFeed().current();
+        const auto pasted = std::find_if(current->begin(), current->end(), [&](const auto& panel) {
+            return panel.track == 3 && panel.name == ident.name;
+        });
+        check(pasted != current->end() && chunk(*doc, pasted->id) == changed,
+              "pasting restores the real VST3 chunk at Copy time after the source changes again");
+    }
 }
 
 /// ADR-0142 against a real VST3 through JUCE, the session and the journal.
@@ -1949,6 +2152,7 @@ void fixtureAcceptance(adi::device::Vst3Host& host) {
 
     fixtureGesture(host);
     fixtureState(host);
+    fixtureWindowStateUndo(host);
     fixtureReactivation(host);
     fixturePrecision(host);
 }
@@ -1969,8 +2173,11 @@ int main(int argc, char** argv) {
     juce::String controllersName;
     double reachValue = 0.1;
     bool fixtureOnly = false;
-    for (int i = 1; i < argc; ++i)
+    bool windowUndoState = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--fixture") fixtureOnly = true;
+        if (std::string(argv[i]) == "--window-undo-state") windowUndoState = true;
+    }
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--dimensions") dimName = argv[i + 1];
         if (std::string(argv[i]) == "--plugin") pluginName = argv[i + 1];
@@ -1993,6 +2200,17 @@ int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juceInit;
     check(runPluginEditorJuceTests(), "plug-in editor ownership and FloatingHost component bridge");
     adi::device::Vst3Host host;
+
+    if (windowUndoState) {
+#ifdef ADI_TEST_VST3
+        fixtureWindowStateUndo(host);
+#else
+        check(false, "the VST3 fixture bundle is unavailable");
+#endif
+        std::printf("\n%s -- %d checks, %d failure(s)\n",
+                    g_failures ? "FAILED" : "PASS", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
 
     // --dump-state <plugin> <file>: the plugin's opaque state as our host
     // saves it -- for reading a format before a test edits it (ADR-0100).

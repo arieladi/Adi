@@ -38,6 +38,8 @@ struct LaunchTake {
 // session marker. A launch sweep only reads markers it can lease exclusively.
 [[nodiscard]] std::string registerLaunchTake(const std::filesystem::path&,const TakePlan&);
 void forgetLaunchTake(std::string_view recordingId) noexcept;
+// A fresh installation can open its song without waiting for a recovery sweep.
+[[nodiscard]] bool hasLaunchRegistry();
 [[nodiscard]] std::vector<LaunchTake> findLaunchTakes();
 
 // Owner/worker only, never the callback. Throw on invalid data or pre-publication
@@ -63,7 +65,7 @@ struct TakeStart {
 [[nodiscard]] std::string writeStart(const std::filesystem::path& directory,
                                      std::string_view recordingId,
                                      std::int64_t startSample, const RecordingPunchWindow& = {});
-// ADR-0271 d13/d14: the gaps a slow disk left in the take, so that a take recovered
+// ADR-0271 d13/d14: the gaps written into the take, so that a take recovered
 // after a crash still says them. gaps.json is replaced as gaps appear or grow, by
 // the writer, never the callback. It is advisory: the audio holds the silence
 // either way, so a missing note is a take without gaps and a damaged one refuses

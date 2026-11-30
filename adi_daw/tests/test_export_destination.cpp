@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "temp_directory.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/scan_process.hpp"
+#include "adi/ui/export_destination.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+using adi::render::Collision;
+using adi::render::Entry;
+using adi::render::Job;
+using adi::render::JobState;
+using adi::ui::confirmExportDestination;
+using adi::ui::ExportDestinationTransaction;
+namespace fs = std::filesystem;
+int checks = 0, failures = 0;
+
+void check(bool ok, const char* what) {
+    ++checks;
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+void write(const fs::path& file, const char* bytes) {
+    std::ofstream out(file, std::ios::binary);
+    out << bytes;
+    if (!out)
+        throw std::runtime_error("write export destination fixture");
+}
+
+std::string contents(const fs::path& file) {
+    std::ifstream input(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+bool hasStage(const fs::path& root) {
+    for (const auto& file : fs::directory_iterator(root))
+        if (file.path().filename().string().starts_with(".adi-export-files-"))
+            return true;
+    return false;
+}
+
+Job exactJob(const fs::path& target) {
+    Job job;
+    job.directory = target.parent_path();
+    job.exactPcmFilename = target.filename().string();
+    return job;
+}
+
+Entry staged(Job job, const char* filename, const char* bytes) {
+    Entry entry;
+    entry.job = std::move(job);
+    entry.result.output = entry.job.directory / filename;
+    entry.result.state = JobState::Completed;
+    write(entry.result.output, bytes);
+    return entry;
+}
+
+template <typename F> bool refused(F action) {
+    try {
+        action();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+std::stop_source* cancelOnDirectorySync = nullptr;
+
+std::error_code cancelAtDelivery(const fs::path&) {
+    cancelOnDirectorySync->request_stop();
+    return {};
+}
+
+void cancelledReplacement(bool duringDelivery) {
+    adi::test::TempDirectory tmp("export_destination", "cancel");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "previous complete export");
+    const auto mtime = fs::last_write_time(target);
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        fs::rename(path, trash);
+        return true;
+    });
+    check(!fs::exists(target) && contents(trash) == "previous complete export",
+          "the former output goes to Trash before rendering");
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "private and cancelled")};
+    std::stop_source stop;
+    adi::media::PublicationReceiptHooks hooks;
+    if (duringDelivery) {
+        cancelOnDirectorySync = &stop;
+        hooks.syncDirectory = cancelAtDelivery;
+    } else {
+        stop.request_stop();
+    }
+    check(refused([&] { (void)delivery.publish(files, stop.get_token(), hooks); }),
+          duringDelivery ? "cancel during the last delivery rolls back before completion"
+                         : "a cancelled render cannot publish a staged result");
+    cancelOnDirectorySync = nullptr;
+    const auto warning = delivery.rollback();
+    check(warning.find("could not be restored") == warning.npos && !hasStage(tmp.path()),
+          "cancellation removes private partial output");
+    check(contents(target) == "previous complete export",
+          "cancelling restores the former output at its original path");
+    check(fs::last_write_time(target) == mtime, "the recovered output retains its former modification time");
+}
+
+#if !defined(_WIN32)
+std::error_code cancelWithInaccessibleDestination(const fs::path& directory) {
+    std::error_code error;
+    fs::permissions(directory, fs::perms::none, fs::perm_options::replace, error);
+    if (!error)
+        cancelOnDirectorySync->request_stop();
+    return error;
+}
+
+void failedObservationAfterRename() {
+    // An elevated process bypasses the directory access change in the hook.
+    if (::geteuid() == 0) {
+        std::printf("SKIP: after-rename pathname failure requires an unprivileged user\n");
+        return;
+    }
+    adi::test::TempDirectory tmp("export_destination", "no-path-after-rename");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        fs::rename(path, trash);
+        return true;
+    });
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "new export")};
+    std::stop_source stop;
+    cancelOnDirectorySync = &stop;
+    adi::media::PublicationReceiptHooks hooks;
+    hooks.syncDirectory = cancelWithInaccessibleDestination;
+    // The hook runs after rename, just before the transaction tries to observe
+    // the newly public name. Restore access before calling its explicit rollback.
+    const bool aborted = refused([&] { (void)delivery.publish(files, stop.get_token(), hooks); });
+    cancelOnDirectorySync = nullptr;
+    fs::permissions(tmp.path(), fs::perms::owner_all, fs::perm_options::replace);
+    check(aborted && stop.stop_requested() && contents(target) == "new export",
+          "the final rename happened before the cancelled delivery failed");
+    const auto warning = delivery.rollback();
+    check(contents(target) == "former export" && !hasStage(tmp.path()) &&
+              warning.find("could not be restored") == warning.npos,
+          "a throw after final rename still rolls back the owned file and restores the former export");
+}
+#endif
+
+void successfulReplacement() {
+    adi::test::TempDirectory tmp("export_destination", "commit");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "previous export");
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        fs::rename(path, trash);
+        return true;
+    });
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "new complete export")};
+    check(!fs::exists(target), "a finished render is private until delivery");
+    (void)delivery.publish(files);
+    check(delivery.commit(), "a prepared successful completion settles the delivery");
+    check(contents(target) == "new complete export" && contents(trash) == "previous export" &&
+              fs::equivalent(files.front().result.output, target) && !hasStage(tmp.path()),
+          "success delivers the new output and leaves the former file in Trash");
+}
+
+void completionFormattingFailure() {
+    adi::test::TempDirectory tmp("export_destination", "completion-failure");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    bool preparingCompletion = false;
+    check(refused([&] {
+        ExportDestinationTransaction delivery(tmp.path());
+        std::vector jobs{exactJob(target)};
+        delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+            fs::rename(path, trash);
+            return true;
+        });
+        auto files = std::vector{staged(jobs.front(), "Song.wav", "new export")};
+        (void)delivery.publish(files);
+        preparingCompletion = files.front().result.output == fs::canonical(tmp.path()) / target.filename();
+        throw std::runtime_error("simulate a completion formatting failure");
+    }) && preparingCompletion && contents(target) == "former export" && !hasStage(tmp.path()),
+          "a completion formatting failure after rename restores the former output");
+}
+
+void completionBeforeCommit() {
+    adi::test::TempDirectory tmp("export_destination", "completion");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    check(refused([&] {
+        ExportDestinationTransaction delivery(tmp.path());
+        std::vector jobs{exactJob(target)};
+        delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+            fs::rename(path, trash);
+            return true;
+        });
+        auto files = std::vector{staged(jobs.front(), "Song.wav", "new export")};
+        (void)delivery.publish(files);
+        check(files.front().result.output == fs::canonical(tmp.path()) / target.filename(),
+              "completion preparation sees the selected output path");
+        std::stop_source stop;
+        stop.request_stop();
+        check(!delivery.commit(stop.get_token()), "a stop arriving before final commit leaves delivery reversible");
+        throw std::runtime_error("simulate failure to assemble the completion after rename");
+    }) && contents(target) == "former export" && !hasStage(tmp.path()),
+          "unwinding before the owner commits restores the former output");
+}
+
+void changedDestination() {
+    adi::test::TempDirectory tmp("export_destination", "changed");
+    const auto target = tmp.path() / "Song.wav";
+    const auto arrived = [&](bool existed) {
+        if (existed)
+            write(target, "before confirmation");
+        const auto confirmation = confirmExportDestination(target);
+        // A changed size makes the in-place revision check independent of filesystem timestamps.
+        write(target, "another writer changed the destination");
+        ExportDestinationTransaction delivery(tmp.path());
+        std::vector jobs{exactJob(target)};
+        int trashCalls = 0;
+        check(refused([&] {
+            delivery.prepare(jobs, confirmation, [&](const fs::path&) {
+                ++trashCalls;
+                return true;
+            });
+        }) && trashCalls == 0 && contents(target) == "another writer changed the destination",
+              "an unconfirmed file is never sent to Trash");
+        check(delivery.rollback().empty() && !hasStage(tmp.path()), "a refused replacement leaves no stage");
+        fs::remove(target);
+    };
+    arrived(true);
+    arrived(false);
+}
+
+void occupiedDuringRender() {
+    adi::test::TempDirectory tmp("export_destination", "occupied");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "previous export");
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        fs::rename(path, trash);
+        return true;
+    });
+    write(target, "external replacement");
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "rendered bytes")};
+    check(refused([&] { (void)delivery.publish(files); }), "delivery refuses a path occupied during the render");
+    const auto warning = delivery.rollback();
+    check(contents(target) == "external replacement" && warning.find("recovery copy") != warning.npos,
+          "rollback keeps an external replacement and names the recoverable former file");
+    int recoveryFiles = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(tmp.path()))
+        if (entry.is_regular_file() && entry.path().parent_path().filename() == "recovery" &&
+            entry.path().filename() == target.filename() &&
+            contents(entry.path()) == "previous export")
+            ++recoveryFiles;
+    check(recoveryFiles == 1 && !fs::exists(files.front().result.output),
+          "the recovery contains the former bytes and no cancelled render");
+}
+
+void recoveryKeepsOnlyFormerOutput() {
+    adi::test::TempDirectory tmp("export_destination", "recovery-payload");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    ExportDestinationTransaction delivery(tmp.path());
+    std::vector jobs{exactJob(target)};
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        fs::rename(path, trash);
+        return true;
+    });
+    const auto recovery = jobs.front().directory.parent_path() / "recovery" / target.filename();
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "new export to roll back")};
+    (void)delivery.publish(files);
+
+    std::error_code error;
+    const auto held = adi::media::ProjectFileLease::openShared(recovery, error);
+    check(bool(held), "a reader holds the former output's private recovery copy");
+    const auto warning = delivery.rollback();
+    check(!fs::exists(target) && contents(recovery) == "former export" &&
+              warning.find("recovery copy") != warning.npos,
+          "a locked old recovery copy stays available without retaining the new public output");
+    std::size_t remaining = 0;
+    for (const auto& entry : fs::directory_iterator(recovery.parent_path())) {
+        (void)entry;
+        ++remaining;
+    }
+    check(remaining == 1 && !fs::exists(jobs.front().directory),
+          "keeping the former export discards every other private output of the transaction");
+}
+
+void trashFailure() {
+    adi::test::TempDirectory tmp("export_destination", "trash-failure");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "previous export");
+    for (const bool actuallyMoved : {false, true}) {
+        ExportDestinationTransaction delivery(tmp.path());
+        std::vector jobs{exactJob(target)};
+        check(refused([&] {
+            delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+                if (actuallyMoved)
+                    fs::rename(path, trash);
+                return false;
+            });
+        }), "a Trash refusal prevents rendering");
+        const auto warning = delivery.rollback();
+        check(warning.find("could not be restored") == warning.npos && contents(target) == "previous export" &&
+                  !hasStage(tmp.path()),
+              "a Trash refusal keeps or restores the original output and clears the stage");
+    }
+}
+
+std::error_code refuseSecond(const fs::path& source, const fs::path& target) {
+    (void)source;
+    if (target.filename() == "Stem (3).wav")
+        return std::make_error_code(std::errc::permission_denied);
+    return {};
+}
+
+std::error_code replaceFirstAndRefuseSecond(const fs::path& source, const fs::path& target) {
+    if (target.filename() == "Stem (3).wav") {
+        const auto first = target.parent_path() / "Stem (2).wav";
+        std::error_code error;
+        if (fs::remove(first, error))
+            write(first, "another writer's first stem");
+    }
+    return refuseSecond(source, target);
+}
+
+struct ReaderDuringDelivery {
+    std::shared_ptr<adi::media::ProjectFileLease> lease;
+#if defined(_WIN32)
+    HANDLE nativeInput = INVALID_HANDLE_VALUE;
+    ~ReaderDuringDelivery() {
+        if (nativeInput != INVALID_HANDLE_VALUE)
+            (void)CloseHandle(nativeInput);
+    }
+#else
+    std::ifstream input;
+#endif
+    bool attempted = false;
+};
+ReaderDuringDelivery* deliveredReader = nullptr;
+
+std::error_code openReaderAndRefuseSecond(const fs::path& source, const fs::path& target) {
+    if (target.filename() == "Stem (3).wav") {
+        const auto first = target.parent_path() / "Stem (2).wav";
+        deliveredReader->attempted = true;
+        std::error_code error;
+        deliveredReader->lease = adi::media::ProjectFileLease::openShared(first, error);
+#if defined(_WIN32)
+        deliveredReader->nativeInput = CreateFileW(first.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+        if (deliveredReader->lease)
+            deliveredReader->input.open(first, std::ios::binary);
+#endif
+    }
+    return refuseSecond(source, target);
+}
+
+void failedBatchWithReader() {
+    adi::test::TempDirectory tmp("export_destination", "reader");
+    const auto existing = tmp.path() / "Stem.wav";
+    const auto first = tmp.path() / "Stem (2).wav";
+    write(existing, "existing export");
+    Job base;
+    base.directory = tmp.path();
+    base.collision = Collision::Increment;
+    std::vector jobs{base, base};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, {}, {});
+    auto files = std::vector{staged(jobs[0], "Stem.wav", "first rendered stem"),
+                             staged(jobs[1], "Stem.wav", "second rendered stem")};
+    ReaderDuringDelivery reader;
+    deliveredReader = &reader;
+    adi::media::PublicationReceiptHooks hooks;
+    hooks.beforeRename = openReaderAndRefuseSecond;
+    const bool aborted = refused([&] { (void)delivery.publish(files, {}, hooks); });
+    deliveredReader = nullptr;
+    check(aborted && reader.attempted,
+          "the second rename is refused after a reader tries the first delivery");
+#if defined(_WIN32)
+    check(!reader.lease && reader.nativeInput != INVALID_HANDLE_VALUE,
+          "the Win receipt denies an incompatible reader and admits a reader that shares delete");
+#else
+    check(reader.lease && reader.input.is_open(), "the cooperating POSIX reader holds the first file");
+#endif
+    const auto warning = delivery.rollback();
+    check(contents(existing) == "existing export" && !fs::exists(first) &&
+              !fs::exists(tmp.path() / "Stem (3).wav") &&
+              warning.find("could not be cleared safely") == warning.npos,
+          "a reader cannot strand the first file of a failed export batch");
+#if defined(_WIN32)
+    if (reader.nativeInput != INVALID_HANDLE_VALUE) {
+        char bytes[64]{};
+        DWORD read = 0;
+        check(ReadFile(reader.nativeInput, bytes, static_cast<DWORD>(sizeof(bytes)), &read, nullptr) &&
+                  std::string_view(bytes, static_cast<std::size_t>(read)) == "first rendered stem",
+              "the Win reader can still read the original bytes by handle after rollback");
+        (void)CloseHandle(reader.nativeInput);
+        reader.nativeInput = INVALID_HANDLE_VALUE;
+    }
+    if (hasStage(tmp.path())) {
+        ExportDestinationTransaction sweep(tmp.path());
+    }
+#else
+    if (reader.input.is_open()) {
+        const std::string bytes{std::istreambuf_iterator<char>(reader.input), std::istreambuf_iterator<char>()};
+        check(bytes == "first rendered stem", "the reader's open file keeps the bytes it acquired");
+    }
+#endif
+    check(!hasStage(tmp.path()), "private render paths are gone after closing the reader and allowing a sweep");
+}
+
+void batch() {
+    adi::test::TempDirectory tmp("export_destination", "batch");
+    const auto target = tmp.path() / "Stem.wav";
+    write(target, "already existed");
+    enum class BatchCase { FailedRender, FailedDelivery, ExternalReplacement, Success };
+    for (const auto scenario : {BatchCase::FailedRender, BatchCase::FailedDelivery,
+                                BatchCase::ExternalReplacement, BatchCase::Success}) {
+        Job base;
+        base.directory = tmp.path();
+        base.collision = Collision::Increment;
+        std::vector jobs{base, base};
+        ExportDestinationTransaction delivery(tmp.path());
+        delivery.prepare(jobs, {}, {});
+        auto files = std::vector{staged(jobs[0], "Stem.wav", "first render"),
+                                 staged(jobs[1], "Stem.wav", "second render")};
+        if (scenario == BatchCase::FailedRender) {
+            files.back().result.state = JobState::Failed;
+            check(refused([&] { (void)delivery.publish(files); }), "a failed render refuses the whole batch");
+        } else if (scenario == BatchCase::FailedDelivery || scenario == BatchCase::ExternalReplacement) {
+            adi::media::PublicationReceiptHooks hooks;
+            hooks.beforeRename = scenario == BatchCase::FailedDelivery ? refuseSecond : replaceFirstAndRefuseSecond;
+            check(refused([&] { (void)delivery.publish(files, {}, hooks); }),
+                  "the second publication deliberately fails after the first");
+            if (scenario == BatchCase::ExternalReplacement) {
+                const auto warning = delivery.rollback();
+                const auto first = tmp.path() / "Stem (2).wav";
+#if defined(_WIN32)
+                check(!fs::exists(first) && warning.find("could not be cleared safely") == warning.npos &&
+                          !hasStage(tmp.path()),
+                      "the native receipt denies replacement until it has rolled back");
+#else
+                check(contents(first) == "another writer's first stem" &&
+                          warning.find("could not be cleared safely") != warning.npos && !hasStage(tmp.path()),
+                      "partial batch rollback refuses to remove someone else's replacement");
+                fs::remove(first);
+#endif
+                continue;
+            }
+#if !defined(_WIN32)
+            check(contents(tmp.path() / "Stem (2).wav") == "first render",
+                  "the first deliverable committed before the second was refused");
+#endif
+        } else {
+            (void)delivery.publish(files);
+            check(delivery.commit(), "successful batch settles after its completion is prepared");
+            check(contents(tmp.path() / "Stem (2).wav") == "first render" &&
+                      contents(tmp.path() / "Stem (3).wav") == "second render" && !hasStage(tmp.path()),
+                  "successful batch uses consecutive free names and leaves no private renders");
+            break;
+        }
+        check(delivery.rollback().empty() && contents(target) == "already existed" &&
+                  !fs::exists(tmp.path() / "Stem (2).wav") && !fs::exists(tmp.path() / "Stem (3).wav") &&
+                  !hasStage(tmp.path()),
+              "batch failure removes only its renders and keeps the prior output");
+    }
+}
+
+// The child exits without destructors, leaving one ordinary stage and one
+// replacement stage whose recovery file must outlive its abandoned render.
+[[noreturn]] void leaveAbandonedStages(const fs::path& directory) {
+    ExportDestinationTransaction first(directory);
+    const auto ordinary = directory / "Orphan.wav";
+    std::vector ordinaryJobs{exactJob(ordinary)};
+    first.prepare(ordinaryJobs, confirmExportDestination(ordinary), {});
+    (void)staged(ordinaryJobs.front(), "Orphan.wav", "abandoned ordinary render");
+
+    ExportDestinationTransaction second(directory);
+    const auto previous = directory / "Previous.wav";
+    const auto trash = directory / "trashed-previous.wav";
+    write(previous, "only recovery inside the stage");
+    std::vector replacementJobs{exactJob(previous)};
+    second.prepare(replacementJobs, confirmExportDestination(previous), [&](const fs::path& path) {
+        fs::rename(path, trash);
+        return true;
+    });
+    (void)staged(replacementJobs.front(), "Previous.wav", "abandoned replacement render");
+    const auto firstName = ordinaryJobs.front().directory.parent_path().filename().string();
+    const auto secondName = replacementJobs.front().directory.parent_path().filename().string();
+    std::printf("%s\n%s\n", firstName.c_str(), secondName.c_str());
+    std::_Exit(std::fflush(stdout) == 0 ? 0 : 97);
+}
+
+void sweepAbandonedStages(const fs::path& executable) {
+    adi::test::TempDirectory tmp("export_destination", "orphans");
+    const auto directory = tmp.path() / fs::path(u8"Exports \u00e9");
+    fs::create_directory(directory);
+    const auto liveTarget = directory / "Live.wav";
+    ExportDestinationTransaction live(directory);
+    std::vector liveJobs{exactJob(liveTarget)};
+    live.prepare(liveJobs, confirmExportDestination(liveTarget), {});
+    const auto liveFile = staged(liveJobs.front(), "Live.wav", "live render").result.output;
+
+    const auto child = adi::scan::runProcess(executable, {"--leave-abandoned-stages", adi::media::pathUtf8(directory)});
+    std::istringstream lines(child.output);
+    const auto readStageName = [&] {
+        std::string name;
+        std::getline(lines, name);
+        if (!name.empty() && name.back() == '\r')
+            name.pop_back();
+        return name;
+    };
+    const auto ordinaryName = readStageName();
+    const auto replacementName = readStageName();
+    const auto stageName = [](const std::string& name) {
+        return name.starts_with(".adi-export-files-") && fs::path(name).filename() == fs::path(name);
+    };
+    const bool leftStages = child.succeeded() && stageName(ordinaryName) && stageName(replacementName) &&
+                            ordinaryName != replacementName;
+    check(leftStages, "the child leaves two real export stages without running their destructors");
+    if (!leftStages)
+        return;
+    const auto ordinaryStage = directory / ordinaryName;
+    const auto recoveryStage = directory / replacementName;
+    const auto recovery = recoveryStage / "recovery" / "Previous.wav";
+    const auto previous = directory / "Previous.wav";
+    check(fs::exists(ordinaryStage) && contents(recovery) == "only recovery inside the stage",
+          "an abandoned ordinary stage and a recovery-bearing stage both exist before the sweep");
+    const auto foreign = directory / ".adi-export-files-0-0";
+    fs::create_directory(foreign);
+    write(foreign / "keep.txt", "not an ADI stage");
+
+    ExportDestinationTransaction next(directory);
+    const auto nextTarget = directory / "Next.wav";
+    std::vector nextJobs{exactJob(nextTarget)};
+    next.prepare(nextJobs, confirmExportDestination(nextTarget), {});
+    check(!fs::exists(ordinaryStage), "a later export sweeps the confirmed abandoned ordinary stage");
+    check(contents(liveFile) == "live render" && contents(foreign / "keep.txt") == "not an ADI stage",
+          "the sweep preserves a live transaction and an unowned folder with a similar name");
+    check(contents(recovery) == "only recovery inside the stage" || contents(previous) == "only recovery inside the stage",
+          "the sweep preserves recoverable former export bytes");
+    check(!fs::exists(recoveryStage / "0" / "Previous.wav"),
+          "a recovery-bearing stage does not keep its abandoned rendered file");
+}
+}
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
+    if (argc == 3 && fs::path(argv[1]) == "--leave-abandoned-stages")
+        leaveAbandonedStages(fs::path(argv[2]));
+    cancelledReplacement(false);
+    cancelledReplacement(true);
+#if !defined(_WIN32)
+    failedObservationAfterRename();
+#endif
+    successfulReplacement();
+    completionFormattingFailure();
+    completionBeforeCommit();
+    changedDestination();
+    occupiedDuringRender();
+    recoveryKeepsOnlyFormerOutput();
+    trashFailure();
+    batch();
+    failedBatchWithReader();
+    sweepAbandonedStages(fs::absolute(fs::path(argv[0])));
+    std::printf("%d export destination checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

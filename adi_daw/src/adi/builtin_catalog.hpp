@@ -7,6 +7,12 @@
 #include <string_view>
 namespace adi {
 namespace engine { enum class RouteChoice : std::uint8_t; }
+inline constexpr std::string_view kBuiltinEqUid = "org.adidaw.builtin.eq-eight";
+inline constexpr std::string_view kBuiltinEqName = "EQ";
+inline constexpr std::string_view kLegacyBuiltinEqName = "EQ Eight";
+// Keep authored labels and hosted plug-in names, aliasing the previous built-in name for display.
+[[nodiscard]] std::string_view builtinDisplayName(std::string_view format, std::string_view uid,
+                                                  std::string_view savedName) noexcept;
 struct BuiltinInfo {
     std::string_view uid,name,category,group;
     int inputs=2;

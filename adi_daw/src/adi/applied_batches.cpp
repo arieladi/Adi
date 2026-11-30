@@ -32,6 +32,7 @@ struct AppliedDomain {
     std::shared_ptr<const AppliedIdentity> identity;
     std::vector<std::weak_ptr<AppliedObserverSlot>> slots;
     std::uint64_t sequence = 0;
+    std::uint64_t editSequence = 0;
     bool live = true;
     bool dispatching = false;
 };
@@ -197,6 +198,11 @@ void PreparedAppliedDelivery::publish() noexcept {
         return;
     }
     domain->sequence = data_->batch->sequence();
+    if (data_->batch->kind() != AppliedBatchKind::Commit ||
+        std::ranges::any_of(data_->batch->operations(), [](const auto& op) {
+            return !isEphemeralTransportNavigation(op.recordedType);
+        }))
+        domain->editSequence = domain->sequence;
     domain->dispatching = true;
     for (const auto& slot : data_->slots) {
         if (slot->state != AppliedSubscriptionState::Active) {
@@ -265,11 +271,13 @@ bool AppliedBatchBuilder::append(const Store& store, std::string_view recordedTy
             data_->targets.insert(id);
             if (dispatchedType == "device.loadState") {
                 data_->stateTargets.insert(id);
-                if (payload.contains("hash") && !payload.at("hash").is_null()) {
-                    if (!payload.at("hash").is_string()) {
+                const auto retainBlob = [&](const char* key) {
+                    const auto field = payload.find(key);
+                    if (field == payload.end() || field->is_null()) return;
+                    if (!field->is_string()) {
                         throw std::runtime_error("applied state hash is not text");
                     }
-                    const auto& hash = payload.at("hash").get_ref<const std::string&>();
+                    const auto& hash = field->get_ref<const std::string&>();
                     if (!data_->blobs.contains(hash)) {
                         auto bytes = store.getStateBlob(hash);
                         if (!bytes) {
@@ -277,7 +285,9 @@ bool AppliedBatchBuilder::append(const Store& store, std::string_view recordedTy
                         }
                         data_->blobs.emplace(hash, std::move(*bytes));
                     }
-                }
+                };
+                retainBlob("hash");
+                if (inverse) retainBlob("liveHash");
             }
         }
         AppliedOperation operation;
@@ -391,6 +401,10 @@ const std::string& AppliedSource::sourceFile() const noexcept {
 std::uint64_t AppliedSource::sequence() const noexcept {
     const auto domain = domain_.lock();
     return domain ? domain->sequence : 0;
+}
+std::uint64_t AppliedSource::editSequence() const noexcept {
+    const auto domain = domain_.lock();
+    return domain ? domain->editSequence : 0;
 }
 
 AppliedObserveResult AppliedSource::observe(const std::shared_ptr<AppliedObserver>& observer) const {

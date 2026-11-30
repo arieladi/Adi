@@ -41,11 +41,14 @@ struct RecordedPass {
     std::uint64_t sourceStartFrame=0,frames=0;
     std::int64_t timelineStartSample=0,timelineEndSample=0; // half-open
 };
-// Input the writer had no room for (a slow disk or writer). Those frames are
-// silence in the take's file, so everything after them keeps its time (ADR-0271 d13).
 struct RecordedGap {
-    std::uint64_t sourceStartFrame=0,frames=0;
-    std::int64_t timelineStartSample=0; // the song position of its first frame
+    std::uint64_t sourceStartFrame = 0;
+    std::uint64_t frames = 0;
+    // The recorder captures the first song position of disk gaps, which may
+    // span a loop wrap. Device gaps use the take-file position for the notice.
+    std::int64_t timelineStartSample = 0;
+    bool diskBacklog = false;
+    bool operator==(const RecordedGap&) const = default;
 };
 // Bytes a take needs free on its disk. Below `stop` a running take is stopped,
 // keeping what was recorded; a take does not start below `start`.
@@ -85,7 +88,7 @@ struct AudioRecordingSpec {
     // Free bytes on the take's disk, nothing when unknown. Empty uses std::filesystem::space.
     std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> freeSpace{};
 };
-enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull};
+enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull,UnmeasuredInputGap};
 struct RecordedTrack {
     std::int64_t trackId=0;
     std::uint16_t channels=0;
@@ -136,7 +139,8 @@ public:
     [[nodiscard]] const std::optional<AudioRecordingLoop>& loopSpec()const noexcept{return loop_;}
     [[nodiscard]] const RecordingPunchWindow& punchWindow()const noexcept{return punchWindow_;}
     [[nodiscard]] std::span<const RecordedPass> passes()const noexcept{return passes_;}
-    // In file order. Their frames are silence in every target's file.
+    // Coalesced, half-open take-file ranges whose unavailable PCM was replaced
+    // with silence. A physical-input gap does not replace valid resampling PCM.
     [[nodiscard]] std::span<const RecordedGap> gaps()const noexcept{return gaps_;}
     [[nodiscard]] bool hasAttachableAudio()const noexcept;
     [[nodiscard]] const std::string& recordingId()const noexcept{return recordingId_;}
@@ -195,7 +199,6 @@ public:
     AudioInputRecorder& operator=(const AudioInputRecorder&)=delete;
     bool start(const AudioRecordingSpec&,std::string& error,AudioRecordingSinkFactory={});
     void stop(bool cancel=false);
-    void reportRefusedInput(std::int32_t frames) noexcept;
     /// Returns a result once the callback has moved past the stopped capture
     /// and the worker has drained/finalized it. A result is returned once.
     /// deviceStopped=true requires the driver already quiescent.
@@ -206,6 +209,10 @@ public:
                                          RecordingPunch=RecordingPunch::Within,
                                          const RecordingPunchWindow& = {}, const TempoMap* clock=nullptr,
                                          std::uint64_t clockGeneration=0)noexcept;
+    // Callback only. Advances a known unavailable interval without reading
+    // input pointers or touching the PCM ring. The interval may exceed maxFrames.
+    void captureDropout(const AudioIo&, const Transport&, RecordingPunch,
+                        const RecordingPunchWindow&, const TempoMap*, std::uint64_t clockGeneration) noexcept;
     struct RenderSlice {
         void* context = nullptr;
         // Main output, when requested, is copied in stereo from the just-rendered graph.

@@ -34,11 +34,21 @@ bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool 
 // for the inputs, the output device's for the outputs, Live's default where none is kept. The
 // device manager's error, empty when it opened or nothing changed.
 juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &);
-// Opens the devices `setup` names, then the channels their records keep in use (useChannelConfig).
-// An empty input is the system's default input, opened with the output as Live opens both on a
-// first run, inputs 1/2 recordable (manual 17.2); with no input to open, the output opens alone.
+// The settings' requested startup devices and buffer. An unset rate follows the output's own rate.
+juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &);
+enum class AudioInputPermission { granted, notDetermined, denied };
+// Checking permission never prompts. The application asks only when trying to record external audio.
+AudioInputPermission audioInputPermission();
+void requestAudioInputPermission(std::function<void(bool)> complete);
+// Opens the named devices and the channels their records keep in use. At startup an input is opened
+// only when named and permitted. An empty output name lets JUCE choose the system output.
 juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDeviceManager::AudioDeviceSetup &,
-                             const settings::AppSettings &);
+                             const settings::AppSettings &, bool inputPermitted);
+// Opens the configured or default input for recording, beside the running output. Call after permission.
+juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &);
+// SC-383: `audio.inputDevice` when the user chose No Device: no input, never the system's (which is the
+// empty name, what a first run keeps).
+inline constexpr const char *kNoInputDevice = "No Device";
 // The head of the Settings window's Audio page, as Live 11's (measured 2026-10-27): Audio
 // Device (driver type, input and output devices, Channel Configuration), Sample Rate, and
 // Latency (buffer size, the input, output and overall latencies). It drives the application's
@@ -65,6 +75,10 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
         void resized() override;
         juce::TextButton input{"Input Config"}, output{"Output Config"};
     } channels;
+    // SC-380: Live's Hardware Setup: the driver's own control panel (an ASIO driver's, where many set their
+    // buffer size). Enabled while the open device has one; the device reopens after it, as the panel may
+    // have changed what the driver grants.
+    juce::TextButton hardware{"Hardware Setup"};
     // The open dialog, if any.
     ChannelConfigPanel *configPanel() const;
     // A setup attempt or a saved Input/Output Config edit, including names alone.

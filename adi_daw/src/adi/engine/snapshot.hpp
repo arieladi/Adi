@@ -30,7 +30,9 @@
 #include "adi/midi_output_route.hpp"
 #include "adi/engine/publisher.hpp"
 #include "adi/engine/automation_snapshot.hpp"
+#include "adi/engine/clip_fade.hpp"
 #include "adi/textproj.hpp"
+#include "adi/tempo_ramp.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/cue_settings.hpp"
@@ -39,12 +41,15 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include "adi/return_send_tap.hpp"
 
 namespace adi {
 class Store;
+namespace rows { struct TempoEvent; }
+namespace clip_volume { struct Point; }
 }
 
 namespace adi::engine {
@@ -54,6 +59,8 @@ struct TempoEvent {
     std::int64_t posTicks = 0;
     double bpm = 120.0;
     int curve = 0;
+    double tension = 0.0;
+    std::optional<TempoRampSpan> rampSpan = std::nullopt;
 
     // Compared by value so a rebuilt tempo map that happens to be identical can
     // be shared with the previous snapshot rather than replacing it.
@@ -64,11 +71,15 @@ struct TempoEvent {
 /// is almost always, since tempo edits are rare and fader moves are not.
 struct TempoMap {
     std::vector<TempoEvent> events;   // sorted by posTicks, always has one at 0
+    [[nodiscard]] static TempoMap fromRows(std::span<const rows::TempoEvent>);
 
     /// Ticks to seconds, integrating the map. Pure and allocation-free, so the
     /// audio thread may call it.
     [[nodiscard]] double ticksToSeconds(std::int64_t ticks) const noexcept;
     [[nodiscard]] std::int64_t secondsToTicks(double seconds) const noexcept;
+    /// Continuous projection for fractional positions between the stored ticks.
+    [[nodiscard]] long double secondsAtPosition(long double ticks) const noexcept;
+    [[nodiscard]] long double positionAtSeconds(long double seconds) const noexcept;
     /// Project an integer nanosecond, preserving an exact tick rounded to those bytes.
     [[nodiscard]] std::int64_t storedNanosecondsToTicks(std::int64_t nanos) const noexcept;
     [[nodiscard]] double bpmAt(std::int64_t ticks) const noexcept;
@@ -138,6 +149,8 @@ struct ClipNode {
     std::optional<std::int64_t> posNs,lengthNs;
     std::optional<std::int64_t> laneId{}; // null belongs to the main arrangement row
     std::shared_ptr<const MidiClipPreview> midiPreview{};
+    std::optional<FadeShapes> manualFadeShapes{};
+    std::shared_ptr<const std::vector<clip_volume::Point>> volumeCurve{};
 };
 
 struct TakeLaneNode {
@@ -159,6 +172,7 @@ struct TrackNode {
     bool muted = false;
     bool soloed = false;
     bool frozen = false;
+    bool freezeStale = false; // authored clip volume changed since the active cache
     std::int64_t frozenByGroup = 0; // the group whose cache currently replaces this track
     std::optional<std::int64_t> freezeMediaId;
     std::string freezeMode; // wet, unverified legacy flag, or empty
@@ -219,6 +233,10 @@ struct SampleSlotNode {
     std::string name,uid,mediaHash,stateHash,problem,fileName;
     std::optional<std::int64_t> mediaId;
     bool empty=true,missing=false,hasDerivedState=false,filePresent=false;
+    // Display-only, logarithmic 20 Hz to 20 kHz bins of the stored colour target.
+    std::vector<float> colorCabResponse;
+    std::size_t colorCabSize=0;
+
     friend bool operator==(const SampleSlotNode&,const SampleSlotNode&)=default;
 };
 

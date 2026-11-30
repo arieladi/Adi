@@ -6,6 +6,26 @@ Only the `win` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-11-29 — the audit he ordered: what slipped after the log, and the catch-up (ADR-0274)
+
+**Why.** Win put to the director's outside panel, and then to him, "what the agent in a song is for" and a choice about generating music. He had ruled it on 26 November (ADR-0257 d7 to d10). His words: "what happened to all of that ?", then: "please do the deepest sanity check you can to make sure what just happened will not happen again". It was not one slip: in the same two days win had also said from memory, and wrongly, that the undo cap was not ruled and that ADI's stretcher is all its own.
+
+**The check.** Seventeen readers and a second pass: every entry to ADR-0272, his 675 messages since 30 September, the registers, win's notes, the jobs handed out since 27 November, and the lead's machine. 117 findings checked, 98 real. Nothing he ruled is missing from the log. What slips comes after it: decisions that nothing carries, a plan that fell behind, documents left uncommitted, jobs with no session, and win's own stale notes. ADR-0274 records it and the rules win works by now.
+
+**What is new in the repository.** `docs/DECIDED.md`, the index of decisions by subject (545 lines written, 67 corrected and 39 added by a second reading against the entries' own text). `collab/SEATS.md`, who holds what. `docs/review/night-2026-11-28/`, the ten design files ADR-0272 rests on, which had existed only on the lead's machine. `collab/prompts/2026-11-29-audit-corrections.md`, fifteen prompts for the sessions. The plan, the feature list, the lanes and the registers brought up to ADR-0273 in the same change.
+
+**Put to him, fourteen choices, not yet answered** (ADR-0274 d15): Consolidate's warp state; Shift on fades; the button after an export; how the clip's volume curve is shown; one Mix View change on many channels; hybrid tracks; video at P2 or P3; Link Audio; Link on Windows' own audio; an album of several songs; the agent's sentence; his identity sentence in the README; which of the seven waiting chains land; a private repository for his plug-ins' source. The second pass had proposed seventeen: two were decided in September (the three view states, the note editor's own window) and three were things win owes, not choices.
+
+**His word the same day on a second copy of the work: not now.** He has no room; later, to his own cloud storage (DF-R4). The build machine is his studio computer and will be set up afresh soon, so it is no place for copies, and the build places on it will have to be made again. Win gave 38 work folders' unbranched commits a local ref and asked that the Mix View seat publish its own unpublished branches (prompt 13).
+
+**Done by win itself.** Two questions in the logs of win's own night streams asked him what he had ruled: the loop on Undo (`basics/review-undo-log`) and F3 for the Session View (`held/session-window-log`). Both struck. Reserved: schema minor 1.29 and two op names for the fade system (the tracks seat's ask), minor 1.30 for TM-WT-02 (the clips queue's ask of 28 November).
+
+**Found while landing.** MIDI loop recording was built a second time on 29 November by the recording session, which was never told of `basics/midi-chain`; the two differ with Overdub off, and a reading in Live settles it (prompts 2 and 9). The device, browser, plug-ins and second test chains no longer fit main (prompt 14). The Export page's chain collides with the export-safety follow-ups in eleven places; the follow-ups land first (prompt 15).
+
+**Stack `land/basics-1129d`:** the recording chain (gaps written into a take, a backup's indexes verified, MIDI loop passes), the project chain (projects under Documents, Restore Defaults asks), the automation chain (SC-347's grid key) and the three export-safety follow-ups, with this entry's records on top.
+
+**Earlier the same day, before the audit:** his rulings on the night's choices, the fade system, the clip's volume curve, the Export page, no onboarding, Warp and its modes, and the agent in a song are ADR-0272 and ADR-0273. Stacks #846, #848, #849 and #850 landed (the twelfth to the fifteenth). GitHub could not be reached from the evening of 28 November to the morning of 29 November; the sessions worked on locally and nothing was lost. Since then win lands one stack at a time and pushes once per item.
+
 ## 2026-11-28, noon — the director's second test: 31 rows and a queue
 
 **He tested again on his Mac** and dictated what he found: recording, notes, saving and reopening, edits, the built-in devices, automation, the analysers, export. What works he said so (it is listed at the foot of the queue). What is wrong is SC-447 to SC-477, with a note on SC-347, and one session works the functional rows from `collab/prompts/2026-11-28-directors-test-2.md`, a take with parts cut first (SC-447).
@@ -59,7 +79,9 @@ No stream takes a number by itself: a schema minor, an op name or a register id 
 
 **His rulings of the evening** are ADR-0269 (the Session View's sheet and switch, the Mix View's place in a chain, take lanes brought forward, Undo), ADR-0270 (an export stops the song; rendering in the background for jobs, Freeze and the bounces, on proof) and ADR-0271 (a song's audio files), all on `win/adr-0269` for the next stack. Three ideas of his panel are parked as DF-E93 to DF-E95.
 
-**Next free:** ADR-0272; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E96; SC-486.
+**29 November.** GitHub closed the account for a night (flagged, most likely for the volume of automated pushes from win's 21 streams and the other seats) and opened it again in the morning; nothing was lost. Since then win lands one stack at a time, checked on the second PC before each push: #846, #848, #849 are in, #850 is in its checks. Session View's minor is 1.24 now (ADR-0272 d8; the session seat asked in its log). The director's rulings since ADR-0272 (fades P to X, the clip's volume curve, no onboarding, Warp off by default and the Warp modes) are owed as ADR-0273.
+
+**Next free:** ADR-0273; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E96; SC-486.
 
 ---
 

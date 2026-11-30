@@ -1,6 +1,10 @@
 # Step 7.2: persistence has no GUI dependency; the window tier is optional.
 target_sources(adi_core PRIVATE src/adi/ui/window_state.cpp src/adi/ui/theme.cpp src/adi/ui/density.cpp src/adi/ui/project_document.cpp src/adi/ui/plugin_hold_off.cpp src/adi/ui/parameter_feed.cpp src/adi/ui/session_state.cpp src/adi/ui/stack_model.cpp src/adi/ui/shared_analysis.cpp)
 target_sources(adi_core PRIVATE src/adi/ui/analysis_comparison.cpp)
+if(MSVC)
+    # The document's Debug template instantiations exceed the COFF section limit.
+    set_property(SOURCE src/adi/ui/project_document.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
 add_executable(adi_ui_analysis_comparison_tests tests/test_analysis_comparison.cpp)
 target_link_libraries(adi_ui_analysis_comparison_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_ui_analysis_comparison_tests COMMAND adi_ui_analysis_comparison_tests)
@@ -75,6 +79,12 @@ if(ADI_WITH_JUCE)
         endif()
     endif()
     add_library(adi_ui_shell STATIC src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp)
+    if(APPLE)
+        target_sources(adi_ui_shell PRIVATE src/juce/audio_input_permission_mac.mm)
+        set_target_properties(adi_ui_shell PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+        find_library(ADI_AVFOUNDATION AVFoundation REQUIRED)
+        target_link_libraries(adi_ui_shell PRIVATE "${ADI_AVFOUNDATION}")
+    endif()
     # Some libraries offer only integer charconv, or expose floating symbols
     # that the selected macOS deployment target cannot call.
     set(adi_ui_charconv_flags)
@@ -102,9 +112,10 @@ if(ADI_WITH_JUCE)
     set_target_properties(adi_scope_skin PROPERTIES POSITION_INDEPENDENT_CODE ON)
     set(classic_widgets src/juce/smexoscope/widgets)
     target_sources(adi_ui_shell PRIVATE src/juce/ui_scope_classic.cpp
+        src/juce/ui_builtin_cards.cpp
         ${classic_widgets}/WaveDisplay.cpp ${classic_widgets}/TextElement.cpp
         ${classic_widgets}/MultiStateButton.cpp ${classic_widgets}/CustomKnob.cpp ${classic_widgets}/CustomSlider.cpp)
-    set_source_files_properties(src/juce/ui_scope_classic.cpp PROPERTIES
+    set_source_files_properties(src/juce/ui_scope_classic.cpp src/juce/ui_builtin_cards.cpp PROPERTIES
         COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
     target_link_libraries(adi_ui_shell PRIVATE adi_scope_skin)
     target_link_libraries(adi_ui_shell PUBLIC adi_settings juce::juce_gui_basics juce::juce_gui_extra)
@@ -116,6 +127,9 @@ if(ADI_WITH_JUCE)
     # The Settings window's Audio page drives a device manager; the tests build it over an unopened one.
     target_sources(adi_ui_shell_tests PRIVATE tests/test_ui_shell.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp)
     target_link_libraries(adi_ui_shell_tests PRIVATE adi_ui_shell juce::juce_audio_devices)
+    if(WIN32)
+        target_link_libraries(adi_ui_shell_tests PRIVATE ole32)
+    endif()
     target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui")
     # The suite's fixtures keep whole root windows on the stack. Windows gives a program 1 MB of stack
     # where Linux and macOS give 8 MB, and a Debug build's frames are large: on 27 November the root grew
@@ -174,6 +188,10 @@ if(ADI_WITH_JUCE)
             COMMAND /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription"
                 "$<TARGET_BUNDLE_CONTENT_DIR:adi_app>/Info.plist")
     endif()
+    if(WIN32)
+        # SC-388: a sample at a path over 260 characters imports (where Windows allows long paths).
+        target_sources(adi_app PRIVATE src/juce/long_paths.manifest)
+    endif()
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # The build tree works without an install. Only the installer decides where to stage the kit.
         add_custom_target(adi_starter_drums
@@ -193,6 +211,15 @@ if(ADI_WITH_JUCE)
     add_test(NAME adi_ui_quit_export_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_drop_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_AUDIO_DROP=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_doors_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_EXPORT_DOORS=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_batch_midi_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_EXPORT_BATCH=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})
     endif()

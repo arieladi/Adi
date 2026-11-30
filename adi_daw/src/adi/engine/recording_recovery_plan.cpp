@@ -531,6 +531,13 @@ void forgetLaunchTake(std::string_view id) noexcept {
         // A stale registration cannot restore a missing take.
     }
 }
+bool hasLaunchRegistry() {
+    const auto root = sessionRoot();
+    if (root.empty())
+        return false;
+    std::error_code error;
+    return fs::exists(root, error) || static_cast<bool>(error);
+}
 std::vector<LaunchTake> findLaunchTakes() {
     ownerOnly();
     std::vector<LaunchTake> result;
@@ -659,9 +666,9 @@ void writeGaps(const fs::path& directory, std::string_view recordingId, std::spa
     for (const auto& gap : gaps) {
         if (gap.frames == 0 || gap.timelineStartSample < 0)
             refuse("invalid recording gap");
-        list.push_back(Json::array({gap.sourceStartFrame, gap.frames, gap.timelineStartSample}));
+        list.push_back(Json::array({gap.sourceStartFrame, gap.frames, gap.timelineStartSample, gap.diskBacklog}));
     }
-    const auto text = Json{{"schema", 1}, {"recordingId", std::string(recordingId)}, {"gaps", std::move(list)}}.dump();
+    const auto text = Json{{"schema", 2}, {"recordingId", std::string(recordingId)}, {"gaps", std::move(list)}}.dump();
     if (text.size() > maxJsonBytes)
         refuse("metadata exceeds its byte limit");
     // A replaced note is never authoritative (the silence is in the audio), so the
@@ -677,7 +684,8 @@ std::vector<RecordedGap> readGaps(const fs::path& directory, std::string_view re
         return {};
     const auto value = parse(readText(owned / "gaps.json"));
     fields(value, {"schema", "recordingId", "gaps"});
-    if (unsignedInteger(value.at("schema")) != 1 || !hexId(recordingId) ||
+    const auto schema = unsignedInteger(value.at("schema"));
+    if ((schema != 1 && schema != 2) || !hexId(recordingId) ||
         textField(value.at("recordingId")) != recordingId)
         refuse("gaps note does not belong to this recording");
     const auto& list = value.at("gaps");
@@ -687,9 +695,11 @@ std::vector<RecordedGap> readGaps(const fs::path& directory, std::string_view re
     result.reserve(list.size());
     std::uint64_t end = 0;
     for (const auto& item : list) {
-        if (!item.is_array() || item.size() != 3)
+        if (!item.is_array() || item.size() != (schema == 1 ? 3U : 4U) ||
+            (schema == 2 && !item.at(3).is_boolean()))
             refuse("invalid gap in the gaps note");
-        const RecordedGap gap{unsignedInteger(item.at(0)), unsignedInteger(item.at(1)), sampleInteger(item.at(2))};
+        const RecordedGap gap{unsignedInteger(item.at(0)), unsignedInteger(item.at(1)), sampleInteger(item.at(2)),
+                              schema == 1 || item.at(3).get<bool>()};
         // In file order, apart, and representable.
         if (gap.frames == 0 || gap.sourceStartFrame < end ||
             gap.frames > std::numeric_limits<std::uint64_t>::max() - gap.sourceStartFrame)

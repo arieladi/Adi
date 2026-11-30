@@ -215,16 +215,28 @@ public:
     std::size_t snapshot(std::int64_t deviceId, std::int64_t nowMs,
                          std::vector<OpRequest>& out);
 
+    struct DevicePresetState {
+        std::map<std::string, double> parameters;
+        std::map<std::string, std::vector<std::byte>> state;
+    };
+    struct PluginEditorState {
+        std::int64_t deviceId = 0;
+        DevicePresetState opening;
+        DevicePresetState current;
+    };
     struct SnapshotAllResult {
         gesture::Status status;
         std::optional<std::int64_t> failedDevice;
         std::vector<std::int64_t> staleDevices;
         std::size_t journalOps = 0;
         std::size_t stateOps = 0;
+        std::vector<PluginEditorState> openEditors;
         [[nodiscard]] bool ok() const noexcept { return status.ok(); }
     };
     enum class SnapshotGestures { Completed, FinishOpen };
     enum class SnapshotPolicy { RequireAll, UseStoredOnCaptureFailure };
+    enum class EditorCapture { Save, Open, Settle, Close };
+    using EditorClone = std::function<std::unique_ptr<device::DeviceInstance>(std::int64_t, std::string&)>;
 
     /// Owner thread, after attachSession. Resolve completed captured gestures,
     /// then durably save live device state without relying on stateEpoch.
@@ -235,19 +247,22 @@ public:
     /// Call before publishing a named snapshot, copying or closing the Store.
     [[nodiscard]] SnapshotAllResult snapshotAll(std::int64_t nowMs,
                                                 SnapshotGestures = SnapshotGestures::Completed,
-                                                SnapshotPolicy = SnapshotPolicy::RequireAll);
+                                                SnapshotPolicy = SnapshotPolicy::RequireAll,
+                                                const EditorClone& = {});
     /// As for snapshotAll, but read fresh state from the selected device only.
     [[nodiscard]] SnapshotAllResult snapshotDeviceState(std::int64_t deviceId, std::int64_t nowMs,
-                                                        SnapshotGestures);
-
-    struct DevicePresetState {
-        std::map<std::string, double> parameters;
-        std::map<std::string, std::vector<std::byte>> state;
-    };
+                                                        SnapshotGestures, EditorCapture = EditorCapture::Settle,
+                                                        const EditorClone& = {});
+    [[nodiscard]] std::vector<std::int64_t> openPluginEditors() const;
+    [[nodiscard]] bool hasPluginEditorState(std::optional<std::int64_t> deviceId = {}) const noexcept;
+    void abandonPluginEditor(std::int64_t deviceId) noexcept;
     /// Capture one stable live device on the Session owner thread. An empty
     /// state map is valid for a device with no declared opaque streams. This
     /// read does not drain gestures, apply state, or write history.
     [[nodiscard]] std::optional<DevicePresetState> readDevicePresetState(std::int64_t deviceId, std::string& error);
+    /// Capture live clipboard state without handling its pending callbacks or
+    /// writing the source project. Finished SDK observations can still be queued.
+    [[nodiscard]] std::optional<DevicePresetState> readDeviceCopyState(std::int64_t deviceId, std::string& error);
 
     /// Session-bound: copy the first offered group's retained resources.
     /// Taking/dropping this copy cannot release common ownership. Standalone:

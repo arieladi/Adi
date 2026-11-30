@@ -5,7 +5,7 @@
 namespace adi::clip_edit {
 struct ChildTable {const char* table;const char* key;};
 [[nodiscard]] std::span<const ChildTable> childTables();
-[[nodiscard]] bool tablePresent(SQLite::Database&,const std::string&);
+[[nodiscard]] bool tablePresent(const SQLite::Database&,const std::string&);
 /// Capture complete known material without assuming the root will be deleted.
 /// Actual row changes must still pass validateRows before publication.
 [[nodiscard]] Payload captureImage(OpContext&,std::int64_t);
@@ -21,7 +21,10 @@ public:
 private:
     RowIds ids_;
 };
-/// Remap row ids/clip links only. Note identities and blob bytes stay exact;
-/// creating a copy never rewires aliases of the original.
-[[nodiscard]] Payload cloneImage(const Payload&,std::int64_t,CopyIds&);
+enum class ClonePurpose { Independent, SplitPiece };
+void detachPitchExtraction(Payload&);
+/// Remap row ids and clip links, keeping note identities and blob bytes exact.
+/// Split pieces inherit extraction ownership. A new clipboard copy is independent.
+[[nodiscard]] Payload cloneImage(const Payload&,std::int64_t,CopyIds&,
+                                 ClonePurpose=ClonePurpose::Independent);
 } // namespace adi::clip_edit
