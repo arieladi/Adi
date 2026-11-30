@@ -764,6 +764,7 @@ bool ClapDevice::loadState(const std::string& role, const std::vector<std::uint8
     if (plugin_ == nullptr || stateExt_ == nullptr || stateExt_->load == nullptr ||
         role != "chunk") return false;
     const ReactivationGate::Hold hold(gate_);
+    invalidateMeasuredSilence();
     VecIn src(b);
     // ADR-0142: a plugin commonly answers a load with params.rescan(VALUES);
     // that answer is not the user's boundary. Both calls are main-thread.
@@ -796,6 +797,7 @@ bool ClapDevice::loadPresetFile(const std::string& path, std::string& error) {
     }
     if (glue_ != nullptr) (void)glue_->takePresetError();
     const ReactivationGate::Hold hold(gate_);
+    invalidateMeasuredSilence();
     const bool ok = ext->from_location(plugin_, CLAP_PRESET_DISCOVERY_LOCATION_FILE, path.c_str(), nullptr);
     std::string said = glue_ != nullptr ? glue_->takePresetError() : std::string();
     if (!ok || !said.empty()) {
@@ -979,6 +981,10 @@ std::uint64_t ClapDevice::restartEpoch() const noexcept {
     return glue_ != nullptr ? glue_->unexplainedRestarts() : 0;
 }
 
+std::uint64_t ClapDevice::processWakeRevision() const noexcept {
+    return glue_ != nullptr ? glue_->processRequests() : 0;
+}
+
 std::uint64_t ClapDevice::stateEpoch() const noexcept {
     return glue_ != nullptr ? glue_->stateSignals() : 0;
 }
@@ -1101,6 +1107,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // (`ReactivationGate`). Not before the early return, so a rebuild that
     // changes nothing here costs the device no block.
     const ReactivationGate::Hold hold(gate_);
+    invalidateMeasuredSilence();
     shapeSeen_ = shapeNow;
 
     if (activated_) {
@@ -1280,6 +1287,7 @@ bool ClapDevice::layoutMatches() const {
 void ClapDevice::release() {
     if (plugin_ == nullptr || !activated_) return;
     const ReactivationGate::Hold hold(gate_);   // as in `prepare`
+    invalidateMeasuredSilence();
     // The THIRD call site, and the one the guard audit found by arithmetic --
     // "stop_processing: guarded=2 calls=3" -- which I read and did not act
     // on. Counting is not checking. And stop is legal only while processing

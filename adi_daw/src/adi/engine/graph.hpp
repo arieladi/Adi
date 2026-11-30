@@ -377,6 +377,15 @@ public:
     /// reports no tail and then produces one.
     [[nodiscard]] virtual bool alwaysProcess() const noexcept { return false; }
 
+    /// At graph preparation, opt a hosted plug-in into the output-silence hold.
+    [[nodiscard]] virtual bool needsMeasuredTail() const noexcept { return false; }
+    /// Callback-safe, temporary protection such as an open editor or armed instrument.
+    [[nodiscard]] virtual bool suspensionInhibited() const noexcept { return false; }
+    /// A hosted plug-in can request a processing call without sending graph events.
+    [[nodiscard]] virtual std::uint64_t processWakeRevision() const noexcept { return 0; }
+    /// Owner-side SDK processing identity. Zero uses the graph preparation revision.
+    [[nodiscard]] virtual std::uint64_t processingRevision() const noexcept { return 0; }
+
     /// Whether this node can be handed `NodeIo::in64`/`out64` (ADR-0207 d2).
     /// **False by default, the answer that cannot corrupt:** a node that says
     /// nothing is handed float, as it always was, and a graph at 64 converts
@@ -1203,9 +1212,8 @@ public:
     /// retain their identity across rebuilds; the matching table is sorted
     /// during prepare, so this walk allocates nothing.
     std::int32_t adoptBypassHistory(const Graph& old) noexcept;
-    /// Transfer accepted queued events to the same retained target/arrival,
-    /// preserving their remaining delay before the old publication is retired.
-    std::int32_t adoptEventHistory(const Graph& old) noexcept;
+    /// Transfer mapped queued events and settled silence for unchanged processors.
+    std::int32_t adoptNodeHistory(const Graph& old) noexcept;
 
 private:
     void writeNodeOutput(NodeId, const AudioIo&) const noexcept;
@@ -1304,6 +1312,12 @@ private:
         bool deliversNoteStream = false; // a consumer/output is reachable through Through nodes
 
         std::int64_t tailRemaining = 0;
+        std::int64_t quietOutputFrames = 0;
+        std::uint64_t processingRevision = 0;
+        std::uint64_t processWakeRevision = 0;
+        std::uint64_t transportWakeRevision = 0;
+        bool measuredTail = false;
+        bool transportPlaying = false;
         bool silent = true;
 
         /// The WHOLE audio buffer -- every channel, to maxFrames -- is known to
@@ -1433,6 +1447,7 @@ private:
     Precision precision_ = Precision::Float32;   ///< ADR-0207 d2
     bool delayCompensation_ = true;
     double sampleRate_ = 0.0;
+    double hostedQuietHoldFrames_ = 0.0;
     std::int32_t maxFrames_ = 0;
     std::int32_t channels_ = 2;
     std::int32_t eventCapacity_ = 0;      ///< 0 = derive at prepare

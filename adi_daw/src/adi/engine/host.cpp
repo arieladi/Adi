@@ -244,11 +244,10 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
             const auto* state = snap->transportState();
             if (state && !state->readyToAdopt(previous->transportState())) return previous;
         }
-        // Accepted MIDI ownership is independent of the optional audio ring
-        // history policy. Transfer pending deliveries before the old graph can
-        // retire even when ring-history carry has deliberately been disabled.
+        // Pending MIDI and measured device silence belong to the retained
+        // node, independently of the optional audio ring history policy.
         if (previous != nullptr)
-            (void)snap->graph().graph().adoptEventHistory(previous->graph().graph());
+            (void)snap->graph().graph().adoptNodeHistory(previous->graph().graph());
         if (previous != nullptr && keepHistory())
             stats_.historyCarried.fetch_add(handover(*previous, *snap), std::memory_order_relaxed);
 

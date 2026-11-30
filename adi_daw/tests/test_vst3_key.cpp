@@ -125,6 +125,9 @@ void valuesReachProcessor(device::Vst3Host& host, const juce::PluginDescription&
     check(vst.setParam("4000", device::ParamValue::fromNormalized(0.35)), "Drive set before the first block (project open)");
     vst.setOffline(offline);
     vst.prepare(sampleRate, frames);
+    const auto prepared = vst.processingRevision();
+    vst.prepare(sampleRate, frames);
+    check(vst.processingRevision() == prepared, "reusing a prepared VST3 preserves its silence identity");
     check(vst.usingRawProcessor(), "the values ride the raw VST3 process call");
     std::array<float, frames> inL{}, inR{}, outL{}, outR{};
     const float *input[]{inL.data(), inR.data()};
@@ -144,7 +147,9 @@ void valuesReachProcessor(device::Vst3Host& host, const juce::PluginDescription&
     check(near(processorDrive(), 0.35),
           offline ? "offline: a value set before the first block reaches the processor in it"
                   : "a value set before the first block (a project opening) reaches the processor in it");
+    const auto beforePanelEdit = vst.processWakeRevision();
     check(vst.setParam("4000", device::ParamValue::fromNormalized(0.65)), "Drive set from the panel");
+    check(vst.processWakeRevision() != beforePanelEdit, "the queued panel edit can wake a sleeping VST3");
     block();
     check(near(processorDrive(), 0.65),
           offline ? "offline: a panel value reaches the processor in the next block"

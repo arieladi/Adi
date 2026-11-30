@@ -126,6 +126,7 @@ if(ADI_WITH_JUCE)
     juce_add_console_app(adi_ui_shell_tests PRODUCT_NAME "adi_ui_shell_tests")
     # The Settings window's Audio page drives a device manager; the tests build it over an unopened one.
     target_sources(adi_ui_shell_tests PRIVATE tests/test_ui_shell.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp)
+    target_sources(adi_ui_shell_tests PRIVATE src/juce/editor_host_component.cpp)
     target_link_libraries(adi_ui_shell_tests PRIVATE adi_ui_shell juce::juce_audio_devices)
     if(WIN32)
         target_link_libraries(adi_ui_shell_tests PRIVATE ole32)

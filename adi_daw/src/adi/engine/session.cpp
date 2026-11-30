@@ -452,11 +452,33 @@ bool Session::configureArrangementLoopRecording(AudioRecordingSpec& options, std
     options.loop = std::move(loop);
     return true;
 }
+void Session::syncInstrumentAwake(std::int64_t track) noexcept {
+    if (track == 0) return;
+    const auto row = std::find_if(model_.tracks.begin(), model_.tracks.end(), [track](const auto& value) {
+        return value.id == track;
+    });
+    const bool awake = row != model_.tracks.end() && (track == selectedTrack_ || recordArmed(*row));
+    for (const auto& entry : entries_) {
+        if (entry.retired || entry.placeholder || entry.trackId != track) continue;
+        auto& node = devices_.nodeAt(entry.hostIndex);
+        node.setInstrumentAwake(awake && node.instance().eventFlow() == EventFlow::Consume);
+    }
+}
+void Session::setSelectedTrack(std::int64_t track) noexcept {
+    if (track == selectedTrack_) return;
+    const auto previous = std::exchange(selectedTrack_, track);
+    syncInstrumentAwake(previous);
+    syncInstrumentAwake(track);
+}
 bool Session::setSelectionArmedTrack(std::int64_t track) {
     if (track == selectionArmedTrack_) return true;
     const auto previous = std::exchange(selectionArmedTrack_, track);
+    syncInstrumentAwake(previous);
+    syncInstrumentAwake(track);
     if (!loaded_ || rebuild()) return true;
     selectionArmedTrack_ = previous;
+    syncInstrumentAwake(previous);
+    syncInstrumentAwake(track);
     return false;
 }
 
@@ -881,6 +903,9 @@ void Session::syncFlags() {
     std::set<std::int64_t> keyed;
     for(const auto& route:model_.routing)
         if(route.enabled && route.kind=="sidechain" && route.dstKind=="device")keyed.insert(route.dstId);
+    std::set<std::int64_t> awakeTracks;
+    for (const auto& track : model_.tracks)
+        if (track.id == selectedTrack_ || recordArmed(track)) awakeTracks.insert(track.id);
     for (Entry& e : entries_) {
         if (e.retired) continue;
         for (const rows::Device& d : model_.devices) {
@@ -891,8 +916,11 @@ void Session::syncFlags() {
             const bool bypassed = e.placeholder || !d.enabled;
             if (node.bypassed() != bypassed) node.setBypassed(bypassed);
             if (node.alwaysProcess() != d.alwaysProcess) node.setAlwaysProcess(d.alwaysProcess);
+            node.setOfflineRender(spec_.offline || spec_.exporting);
             if (const rows::DeviceChain* c = chainOf(d.chainId))
                 e.trackId = c->trackId.value_or(0);
+            node.setInstrumentAwake(!e.placeholder && awakeTracks.contains(e.trackId) &&
+                                    node.instance().eventFlow() == EventFlow::Consume);
             if (!e.placeholder) {
                 syncRoute(e, node.instance());
                 if(!node.instance().configureSidechain(keyed.contains(e.deviceId))) {

@@ -3,6 +3,7 @@
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/device_bridge.hpp"
+#include "../src/juce/editor_host_component.hpp"
 #include "../src/juce/pd_declarations.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
@@ -22244,6 +22245,165 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     host.removeChildComponent(&root);
     document->release();
 }
+void hostedEditorKeepsDeviceAwake(AppCommands &commands, const std::filesystem::path &dir) {
+    class Editor final : public device::DeviceEditor {
+      public:
+        Editor() { component_.setSize(320, 200); }
+        device::EditorMode mode() const noexcept override { return device::EditorMode::Hosted; }
+        bool valid() const noexcept override { return open_; }
+        bool visible() const noexcept override { return open_ && component_.isVisible(); }
+        device::EditorSize size() const noexcept override { return {320, 200}; }
+        bool resizable() const noexcept override { return false; }
+        bool attach(const device::EditorParent &) override { return false; }
+        bool show() override { component_.setVisible(open_); return open_; }
+        bool hide() override { component_.setVisible(false); return open_; }
+        bool resize(device::EditorSize &) override { return false; }
+        bool setScale(double) override { return false; }
+        void close() override { open_ = false; component_.setVisible(false); }
+        juce::Component *component() noexcept override { return open_ ? &component_ : nullptr; }
+      private:
+        juce::Component component_;
+        bool open_ = true;
+    };
+    class InstrumentedDevice final : public device::DeviceInstance {
+      public:
+        explicit InstrumentedDevice(const rows::PluginRef &ref)
+            : identity_{ref.format, ref.uid, ref.name, ref.vendor, ref.version} {}
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        std::int64_t tailSamples() const noexcept override { return 0; }
+        void process(const engine::NodeIo &io) noexcept override {
+            ++blocks;
+            if (!audible || !io.out) {
+                device::passThrough(io);
+                return;
+            }
+            for (std::int32_t channel = 0; channel < io.channels; ++channel)
+                if (auto *out = io.out[channel])
+                    std::fill_n(out + io.blockOffset, io.frames, 0.5f);
+        }
+        std::shared_ptr<device::DeviceEditor> createEditor(device::EditorMode mode, std::string &error) override {
+            if (!canOpen || mode != device::EditorMode::Hosted) {
+                error = "The fixture editor refused to open.";
+                return {};
+            }
+            if (auto editor = editor_.lock(); editor && editor->valid()) return editor;
+            auto editor = std::make_shared<Editor>();
+            editor_ = editor;
+            return editor;
+        }
+        bool audible = false;
+        bool canOpen = false;
+        unsigned blocks = 0;
+      private:
+        device::DeviceIdentity identity_;
+        std::weak_ptr<device::DeviceEditor> editor_;
+    };
+    std::string error;
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref ? std::make_unique<InstrumentedDevice>(*request.ref) : nullptr;
+    };
+    auto document = ProjectDocument::open(dir / "hosted-idle-editor.adi", true, loader, error);
+    rows::PluginRef ref;
+    ref.format = "vst3";
+    ref.uid = "test.hosted-idle-editor";
+    ref.name = "Hosted editor fixture";
+    ref.subtype = "effect";
+    const bool inserted = document && document->insertPlugin(ref, 4) && document->insertPlugin(ref, 5);
+    check(inserted, "ADR-0043: install two instances of the same finite-tail hosted effect");
+    if (!inserted) return;
+    const auto instanceOn = [&](std::int64_t track) -> std::pair<std::int64_t, InstrumentedDevice *> {
+        auto &session = document->session();
+        for (std::size_t i = 0; i < session.entryCount(); ++i) {
+            const auto &entry = session.entryAt(i);
+            if (entry.trackId == track && !entry.retired)
+                return {entry.deviceId, dynamic_cast<InstrumentedDevice *>(session.instanceFor(entry.deviceId))};
+        }
+        return {};
+    };
+    const auto [id, instance] = instanceOn(4);
+    const auto clone = instanceOn(5).second;
+    check(instance && clone, "ADR-0043: resolve each installed runtime instance");
+    if (!instance || !clone) return;
+
+    constexpr std::int32_t frames = 1024, rate = 48000;
+    document->prepare(rate, frames);
+    document->session().graph().setFadeFrames(0);
+    std::array<float, frames> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto drive = [&] {
+        document->process(io);
+        io.streamTimeSamples += frames;
+        return std::any_of(left.begin(), left.end(), [](float sample) { return sample > 0.125f; });
+    };
+    const auto passQuietTime = [&] {
+        const auto until = io.streamTimeSamples + 31 * rate;
+        while (io.streamTimeSamples < until) (void)drive();
+    };
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "ADR-0043: play the silent project");
+    passQuietTime();
+    const auto asleep = instance->blocks;
+    const auto cloneAsleep = clone->blocks;
+    instance->audible = true;
+    check(!drive() && instance->blocks == asleep, "ADR-0043: the closed effect suspends after prolonged silent input");
+
+    auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                   document->views(), document->sessionState(), "hosted-idle-editor");
+    root->setSize(1200, 720);
+    FloatingHost host(*root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    root->pluginHost = &host;
+    root->pluginEditor = [&](std::int64_t deviceId, std::string &why) {
+        AdiRootComponent::PluginEditorView result;
+        auto *runtime = document->session().instanceFor(deviceId);
+        if (!runtime) return result;
+        auto editor = device::createEditorComponent(*runtime, why);
+        if (!editor) return result;
+        auto *wrapper = editor.get();
+        result.frame = [wrapper] { wrapper->frame(); return wrapper->error(); };
+        result.gone = [wrapper] { return !wrapper->editor()->valid(); };
+        result.view = std::move(editor);
+        return result;
+    };
+    const auto head = OpJournal(document->store()).headSeq();
+    const auto key = AdiRootComponent::pluginWindowKey(id);
+    check(!root->openPluginWindow(id) && !host.contains(key) && !drive() && instance->blocks == asleep,
+          "ADR-0043: a refused editor leaves its device suspended");
+    instance->canOpen = true;
+    check(root->openPluginWindow(id) && host.window(key) && host.window(key)->getPeer() == nullptr,
+          "ADR-0043: open the actual editor component through a peerless FloatingHost");
+    check(drive() && instance->blocks > asleep && clone->blocks == cloneAsleep,
+          "ADR-0043: opening the editor wakes that device and makes it audible on the next silent-input block");
+    host.show(key, false);
+    check(host.contains(key) && drive(), "ADR-0043: hiding keeps the retained editor awake");
+    host.close(key);
+    instance->audible = false;
+    passQuietTime();
+    const auto closed = instance->blocks;
+    check(!host.contains(key) && !drive() && instance->blocks == closed && OpJournal(document->store()).headSeq() == head,
+          "ADR-0043: closing permits normal silent suspension without writing to project history");
+    check(root->openPluginWindow(id), "ADR-0043: the editor can reopen on the same processor");
+    auto *wrapper = dynamic_cast<device::PluginEditorComponent *>(host.content(key));
+    check(wrapper != nullptr, "ADR-0043: the reopened window retains the hosted editor wrapper");
+    if (wrapper) {
+        (void)drive();
+        check(instance->blocks > closed, "ADR-0043: a reopened editor wakes the finite-tail processor again");
+        wrapper->editor()->close(); // SDK-initiated editor invalidation before the host collects the window.
+        host.frame(key);
+        passQuietTime();
+        const auto invalidated = instance->blocks;
+        check(host.contains(key) && !drive() && instance->blocks == invalidated,
+              "ADR-0043: an invalid editor releases the wake while the wrapper is still retained");
+        host.collect();
+        check(!host.contains(key), "ADR-0043: the floating host collects the invalid editor");
+    }
+    root->pluginHost = nullptr;
+    document->release();
+}
+
 void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-editor-export.adi", true, {}, error);
@@ -32832,6 +32992,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--hosted-editor-wake-only") {
+        hostedEditorKeepsDeviceAwake(commands, temp.path());
+        std::printf("%d checks, %d failures (hosted editor wake)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
         appearanceSettingsView(settings, commands, temp.path());
         settingsInfoView(temp.path());
@@ -36896,6 +37061,7 @@ int main(int argc, char **argv) {
     trace("deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
     trace("pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
     trace("pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
+    trace("hostedEditorKeepsDeviceAwake", [&] { hostedEditorKeepsDeviceAwake(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
     trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });

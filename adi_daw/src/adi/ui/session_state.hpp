@@ -10,6 +10,7 @@
 #pragma once
 #include "adi/ops.hpp"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 namespace adi {
@@ -43,6 +44,9 @@ class SessionState {
     const Selection &selection() const noexcept { return selection_; }
     // Changes whenever the selection does, so a window knows to present it again.
     std::uint64_t generation() const noexcept { return generation_; }
+    // The document's owner-thread hook for its active track, including the
+    // initial selection read from the Store.
+    void followSelectedTrack(std::function<void(std::int64_t)> change);
     // Always takes effect for this session; written to the file when it can be (a
     // read-only project keeps its selection in memory). False only on a write error.
     bool select(const Selection &, std::string &error);
@@ -54,6 +58,7 @@ class SessionState {
   private:
     Store &store_;
     Selection selection_;
+    std::function<void(std::int64_t)> trackChanged_;
     std::uint64_t generation_ = 1;
 };
 } // namespace adi::ui

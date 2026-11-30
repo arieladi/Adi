@@ -92,7 +92,10 @@ class Source final : public device::DeviceInstance {
 class Target final : public device::DeviceInstance {
   public:
     Target(std::shared_ptr<Gate> gate,bool suspend) : gate_(std::move(gate)),suspend_(suspend) {
-        identity_.format="clap";identity_.uid="test.mix-seek-target";identity_.name="Seek target";
+        // This stateless native fixture has an exact zero tail, so the scope
+        // sees its suspended path immediately after Locate. Hosted devices
+        // have their own wake and measured-output regressions.
+        identity_.format="internal";identity_.uid="test.mix-seek-target";identity_.name="Seek target";
     }
     const device::DeviceIdentity &identity() const noexcept override {return identity_;}
     bool loaded() const noexcept override {return true;}
@@ -174,7 +177,7 @@ inline void run(ui::AppCommands &commands,const std::filesystem::path &directory
     document->store().db().exec(
         "INSERT INTO plugin_refs(id,format,uid,name) VALUES"
         "(901,'clap','test.mix-seek-source','Seek source'),"
-        "(902,'clap','test.mix-seek-target','Seek target')");
+        "(902,'internal','test.mix-seek-target','Seek target')");
     std::vector<OpRequest> requests(3);
     requests[0].opType="chain.create";requests[0].payload={{"id",900},{"track",2},{"ord",0},{"name","Seek chain"}};
     requests[1].opType="device.insert";requests[1].payload={{"id",901},{"chain",900},{"ord",0},{"ref",901},{"name","Seek source"},{"latency",0}};

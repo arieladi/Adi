@@ -259,10 +259,34 @@ public:
         return {};
     }
 
+    // The wrapper can still exist after its device closes. Only the owner
+    // retains a lease, while the callback reads the stable atomic counter.
+    class EditorAwakeLease {
+    public:
+        EditorAwakeLease(EditorAwakeLease&&) noexcept = default;
+        ~EditorAwakeLease() {
+            if (count_) count_->fetch_sub(1, std::memory_order_release);
+        }
+    private:
+        friend class DeviceInstance;
+        explicit EditorAwakeLease(const std::shared_ptr<std::atomic<unsigned>>& count) noexcept : count_(count) {
+            count_->fetch_add(1, std::memory_order_release);
+        }
+        std::shared_ptr<std::atomic<unsigned>> count_;
+    };
+    [[nodiscard]] EditorAwakeLease keepAwakeForHostedEditor() noexcept { return EditorAwakeLease(editorWakeCount_); }
+    [[nodiscard]] bool hasHostedEditor() const noexcept {
+        return editorWakeCount_->load(std::memory_order_acquire) != 0;
+    }
+
 
     /// Audio thread. Same contract as `engine::Node::process`.
     virtual void process(const engine::NodeIo& io) noexcept = 0;
     [[nodiscard]] virtual bool wantsDeviceTransport() const noexcept { return false; }
+    [[nodiscard]] virtual std::uint64_t processWakeRevision() const noexcept { return 0; }
+    [[nodiscard]] std::uint64_t processingRevision() const noexcept {
+        return processingRevision_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] virtual bool needsBypassTransition(std::int32_t /*configuredLatency*/) noexcept { return false; }
     virtual void processBypassTransition(const engine::NodeIo&) noexcept {}
     /// Actual graph suspension transition, on the same serialized audio owner.
@@ -532,6 +556,8 @@ public:
 
 protected:
     DeviceInstance() = default;
+    // A real SDK reset or state load invalidates the previous silence proof.
+    void invalidateMeasuredSilence() noexcept { processingRevision_.fetch_add(1, std::memory_order_release); }
 
     /// A format's broadcast, on the format's thread: pushed into the sink if
     /// one is set, dropped otherwise. `normalized` is the wire unit; a
@@ -550,6 +576,9 @@ protected:
                         double normalized) noexcept;
 
 private:
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+    const std::shared_ptr<std::atomic<unsigned>> editorWakeCount_ = std::make_shared<std::atomic<unsigned>>(0u);
+    std::atomic<std::uint64_t> processingRevision_{1};
     std::atomic<engine::ParamEditCapture*> sink_{nullptr};
     std::atomic<std::int64_t> sinkDevice_{0};
     const DeviceCaptureBinding* acquireCaptureBinding(bool& admitted) noexcept;
@@ -645,7 +674,7 @@ private:
 ///     and retains its latency (ADR-0203 d4).
 class DeviceNode final : public engine::Node {
 public:
-    explicit DeviceNode(DeviceInstance& inst) : inst_(&inst) {}
+    explicit DeviceNode(DeviceInstance& inst);
 
     void prepare(double sampleRate, std::int32_t maxFrames) override;
     void release() override;
@@ -667,6 +696,12 @@ public:
     [[nodiscard]] std::int64_t tailSamples() const noexcept override;
     [[nodiscard]] std::int32_t latencySamples() const noexcept override;
     [[nodiscard]] bool alwaysProcess() const noexcept override { return always_.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool needsMeasuredTail() const noexcept override { return hosted_; }
+    [[nodiscard]] bool suspensionInhibited() const noexcept override;
+    [[nodiscard]] std::uint64_t processWakeRevision() const noexcept override {
+        return inst_ ? inst_->processWakeRevision() + inst_->processingRevision() : 0;
+    }
+    [[nodiscard]] std::uint64_t processingRevision() const noexcept override { return inst_ ? inst_->processingRevision() : 0; }
     [[nodiscard]] engine::EventFlow eventFlow() const noexcept override;
     [[nodiscard]] engine::EventFlow eventFlowAfterBypass(bool bypass) const noexcept override;
     [[nodiscard]] std::int64_t tailSamplesAfterBypass(bool bypass) const noexcept override;
@@ -690,6 +725,8 @@ public:
 
     /// `devices.always_process`. Message thread.
     void setAlwaysProcess(bool v) noexcept { always_.store(v, std::memory_order_relaxed); }
+    void setInstrumentAwake(bool v) noexcept { instrumentAwake_.store(v, std::memory_order_relaxed); }
+    void setOfflineRender(bool v) noexcept { offlineRender_.store(v, std::memory_order_relaxed); }
 
     /// `devices.enabled` = 0. A bypassed device stays in the graph so the
     /// topology — and therefore every other node's compensation — does not
@@ -701,7 +738,10 @@ public:
 
 private:
     DeviceInstance* inst_ = nullptr;
+    const bool hosted_;
     engine::Precision handed_ = engine::Precision::Float32;
+    std::atomic<bool> instrumentAwake_{false};
+    std::atomic<bool> offlineRender_{false};
     std::atomic<bool> always_{false};
     std::atomic<bool> bypassed_{false};
 };

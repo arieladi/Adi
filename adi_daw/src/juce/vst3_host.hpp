@@ -146,6 +146,9 @@ public:
     /// change what it supports.
     [[nodiscard]] bool processesDouble() const noexcept override { return canDouble_; }
     [[nodiscard]] bool wantsDeviceTransport() const noexcept override { return true; }
+    [[nodiscard]] std::uint64_t processWakeRevision() const noexcept override {
+        return pendingEpoch_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool canProcessOnWorker() const noexcept override { return true; }
     /// The graph's width for the next `prepare`. A VST3 fixes its sample
     /// size in `setupProcessing`, at activation, so it is set up at 64 only
