@@ -7239,13 +7239,23 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
         headers.mouseDown(pressAt(headers, at, mods.withFlags(juce::ModifierKeys::leftButtonModifier)));
         headers.mouseUp(pressAt(headers, at));
     };
+    pressHeader(3, {});
+    const auto pressDelete = [&] { return peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)); };
+    check(pressDelete() && !trackOf(3) && sel.track == 4 && sel.clip == 0 && sel.start == sel.end,
+          "Delete selects the track that takes the deleted track's place");
+    check(pressDelete() && !trackOf(4) && sel.track == 5,
+          "another Delete before the next frame deletes the newly selected track");
+    check(pressDelete() && !trackOf(5) && sel.track == 2,
+          "deleting the last ordinary track selects the preceding track");
+    check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+          "Undo restores the three separately deleted tracks");
+    root.frame();
     pressHeader(2, juce::ModifierKeys());
     pressHeader(3, juce::ModifierKeys(juce::ModifierKeys::commandModifier));
     check(sel.clip == 0 && sel.start == sel.end && arrangement.geometry.selectedTracks(root.reader()).size() == 2,
           "SC-260: track titles select tracks and clear the old time selection");
-    check(headers.hasKeyboardFocus(false) && peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey)) &&
-              !trackOf(2) && !trackOf(3),
-          "SC-260: Delete removes all selected tracks");
+    check(headers.hasKeyboardFocus(false) && pressDelete() && !trackOf(2) && !trackOf(3) && sel.track == 4,
+          "SC-260: Delete removes all selected tracks and selects the following track");
     check(root.command(AppCommands::Undo) && trackOf(2) && trackOf(3) && trackOf(2)->clips.size() == 1,
           "SC-05: one Undo restores all selected tracks and their contents");
     check(root.submitEdit("track.create", {{"id", 70}, {"kind", "group"}, {"name", "Group"}}, "Create Group") &&

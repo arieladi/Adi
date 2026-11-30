@@ -4263,7 +4263,8 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
 }
 bool AdiRootComponent::deleteTrack() {
     const SnapshotReader current(view_.current());
-    const auto selected = arrangement.geometry.selectedTracks(current);
+    const auto &geometry = arrangement.geometry;
+    const auto selected = geometry.selectedTracks(current);
     if (selected.empty())
         return fail("Select a track to delete.");
     std::vector<OpRequest> requests;
@@ -4292,10 +4293,38 @@ bool AdiRootComponent::deleteTrack() {
     std::string error;
     if (beforeDeleteTrack && !beforeDeleteTrack(error))
         return fail(std::move(error));
+
+    // A second Delete can arrive before the next frame refreshes the presented order.
+    TrackOrder freshOrder;
+    const auto *order = &geometry.order;
+    if (!order->fits(current)) {
+        std::vector<TrackRow> trackRows;
+        rowsFromSnapshot(current, trackRows);
+        freshOrder.build(current, trackRows);
+        order = &freshOrder;
+    }
+    const auto &places = order->places();
+    const auto first = std::ranges::find_if(places, [&](const TrackPlace &place) {
+        return std::ranges::find(selected, place.id) != selected.end();
+    });
+    // Capture the neighbouring visible rows before submitting, in case afterEdit redraws the view.
+    std::vector<std::int64_t> neighbours;
+    if (first != places.end()) {
+        const auto addNeighbour = [&](const TrackPlace &place) {
+            if (!place.main && place.foot() == first->foot() && geometry.shown(place.id))
+                neighbours.push_back(place.id);
+        };
+        std::for_each(std::next(first), places.end(), addNeighbour);
+        std::for_each(std::make_reverse_iterator(first), places.rend(), addNeighbour);
+    }
     if (!submitEdits(std::move(requests)))
         return false;
+    const SnapshotReader updated(view_.current());
+    // Group deletion can remove descendants that were never individually selected.
+    const auto next = std::ranges::find_if(neighbours, [&](std::int64_t id) { return updated.findTrack(id) != nullptr; });
     auto &selection = arrangement.geometry.selection;
-    selection.track = selection.toTrack = 0;
+    selection.track = next == neighbours.end() ? 0 : *next;
+    selection.toTrack = 0;
     selection.picked.clear();
     selection.clearMaterial();
     publishSelection();
