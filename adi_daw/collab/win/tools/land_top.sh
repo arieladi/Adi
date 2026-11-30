@@ -93,7 +93,7 @@ while :; do
     fi
     date -u +%H:%M
     [ "$v" = "LEGACY" ] && echo "$n: no gate check on its newest run; landed on the old count"
-    sh "$SP/merge_stack.sh" $n || { s=$(gh pr view $n --repo $R --json state --jq .state); [ "$s" = "MERGED" ] && echo "$n merged after all" || { echo "STOP: $n did not merge ($s)"; exit 1; }; }
+    sh "$SP/merge_stack.sh" --sha "$sha" $n || { s=$(gh pr view $n --repo $R --json state --jq .state); [ "$s" = "MERGED" ] && echo "$n merged after all" || { echo "STOP: $n did not merge ($s)"; exit 1; }; }
     exit 0 ;;
   esac
   sleep 180
