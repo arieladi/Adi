@@ -212,6 +212,16 @@ void paintPeakColumns(juce::Graphics &g, const Peaks &peaks, int from, int to, f
     }
 }
 
+// Keep long offscreen spans inside the renderer's pixel range. An outline or a
+// handle can extend past the viewport so its clipped edge stays offscreen.
+std::pair<float, float> visibleTimeSpan(const ArrangementGeometry &geometry, std::int64_t start,
+                                       std::int64_t end, int width, double margin = 0.) noexcept {
+    const auto x = [&](std::int64_t tick) {
+        return static_cast<float>(std::clamp(geometry.x(tick), -margin, width + margin));
+    };
+    return {x(start), x(end)};
+}
+
 // Live's lanes alternate shades every sixteen grid steps. Bar lines have more contrast
 // than beat lines against the underlying lane in both selected and unselected tracks.
 void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, int top, int height,
@@ -226,10 +236,11 @@ void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, in
     };
     for (double q = std::floor(geo.left / group) * group; q < geo.left + width / geo.scale; q += group) {
         const bool alt = static_cast<std::int64_t>(std::llround(q / group)) % 2 != 0;
-        const double x0 = (q - geo.left) * geo.scale, x1 = x0 + group * geo.scale;
+        const double x = (q - geo.left) * geo.scale;
+        const double left = std::max(0., x), right = std::min(static_cast<double>(width), x + group * geo.scale);
         const auto lane = shade(alt);
         g.setColour(lane);
-        g.fillRect(static_cast<float>(x0), static_cast<float>(top), static_cast<float>(x1 - x0),
+        g.fillRect(static_cast<float>(left), static_cast<float>(top), static_cast<float>(right - left),
                    static_cast<float>(height));
         if (metered)
             continue;
@@ -398,8 +409,9 @@ std::int64_t ScrubArea::markerAt(float x) const {
     return -1;
 }
 juce::Rectangle<float> ScrubArea::braceBox(LoopRange r) const {
-    const float x0 = static_cast<float>(view.geometry.x(r.start)), x1 = static_cast<float>(view.geometry.x(r.end));
-    return {x0, 0.f, std::max(2.f, x1 - x0), kBraceHeight};
+    constexpr double margin = kBraceHeight + kBraceEdge + 2.;
+    const auto [left, right] = visibleTimeSpan(view.geometry, r.start, r.end, getWidth(), margin);
+    return {left, 0.f, std::max(2.f, right - left), kBraceHeight};
 }
 ScrubArea::BracePart ScrubArea::bracePart(juce::Point<float> at) const {
     if (at.y < 0 || at.y >= kBraceHeight)
@@ -422,18 +434,24 @@ void ScrubArea::paint(juce::Graphics &g) {
     // Live's fragmentary bars (manual 6.5, its figure): a crosshatched band in the markers' row, from
     // the bar line before a change placed too early to the change.
     forEachFragmentaryBar(meters, [&](std::int64_t start, std::int64_t end) {
-        const float x0 = static_cast<float>(view.geometry.x(start)), x1 = static_cast<float>(view.geometry.x(end));
-        if (x1 < 0 || x0 > static_cast<float>(getWidth()))
+        constexpr float bandHeight = 15.f;
+        constexpr double hatchSpacing = 6.;
+        const auto [left, right] = visibleTimeSpan(view.geometry, start, end, getWidth(), 2.);
+        if (right <= 0.f || left >= static_cast<float>(getWidth()))
             return;
-        const juce::Rectangle<float> band(x0, kBraceHeight, x1 - x0, 15.f);
+        const juce::Rectangle<float> band(left, kBraceHeight, right - left, bandHeight);
         g.setColour(look::loopBand);
         g.fillRect(band);
         {
             juce::Graphics::ScopedSaveState clip(g);
             g.reduceClipRegion(band.getSmallestIntegerContainer());
             g.setColour(look::gridLine);
-            for (float x = x0 - band.getHeight(); x < x1; x += 6.f)
-                g.drawLine(x, band.getBottom(), x + band.getHeight(), band.getY(), 1.5f);
+            const double origin = view.geometry.x(start) - bandHeight;
+            const double visibleStart = -bandHeight;
+            const double first = origin >= visibleStart ? origin :
+                visibleStart - std::fmod(visibleStart - origin, hatchSpacing);
+            for (double x = first; x < right; x += hatchSpacing)
+                g.drawLine(static_cast<float>(x), band.getBottom(), static_cast<float>(x + bandHeight), band.getY(), 1.5f);
         }
         g.setColour(look::separator);
         g.drawRect(band, 1.5f);
@@ -1573,7 +1591,7 @@ void ArrangementView::paint(juce::Graphics &g) {
     }
 }
 void ArrangementView::frame(bool modelChanged) noexcept {
-    const int x = static_cast<int>(std::clamp(geometry.x(root.timelineTick()), -1e7, 1e7));
+    const int x = static_cast<int>(geometry.drawableX(root.timelineTick()));
     // Live draws the playhead only while it plays.
     playhead.setVisible(root.playing() && x >= 0 && x < canvas.getWidth());
     playhead.setBounds(canvas.getX() + x, canvas.getY(), 1, canvas.getHeight());
@@ -1679,16 +1697,16 @@ void ArrangementView::fit(bool selection) {
     geometry.fit(selection ? std::min(geometry.selection.start, geometry.selection.end) : 0,
                  selection ? std::max(geometry.selection.start, geometry.selection.end)
                            : geometry.end(reader()),
-                 canvas.getWidth());
+                 canvas.getWidth(), true, selection ? 1. / textproj::kPPQ : 1.);
     changed();
 }
 bool ArrangementView::command(int id) {
     switch (id) {
     case AppCommands::TimeZoomIn:
-        geometry.zoomAround(1.25, geometry.anchor(root.timelineTick()));
+        geometry.zoomAround(ArrangementGeometry::kTimeZoomStep, geometry.anchor(root.timelineTick()));
         break;
     case AppCommands::TimeZoomOut:
-        geometry.zoomAround(.8, geometry.anchor(root.timelineTick()));
+        geometry.zoomAround(1. / ArrangementGeometry::kTimeZoomStep, geometry.anchor(root.timelineTick()));
         break;
     case AppCommands::ZoomToSelection:
         fit(geometry.selection.start != geometry.selection.end);
@@ -2592,7 +2610,7 @@ void TimelineRuler::paint(juce::Graphics &g) {
     };
     // From a bar before the left edge, so a bar's later beats still show.
     forEachBar(from - first.barTicks(), to, meters, [&](std::int64_t tick, std::int64_t bar) {
-        const int x = static_cast<int>(geo.x(tick));
+        const int x = static_cast<int>(geo.drawableX(tick));
         if (beats || (bar - 1) % barStep == 0) {
             label(x, juce::String(bar));
             tickMark(x, 12);
@@ -2611,13 +2629,13 @@ void TimelineRuler::paint(juce::Graphics &g) {
                 break;
             }
         for (std::int64_t b = beatStep; b < m.numerator && tick + b * beatTicks < until; b += beatStep) {
-            const int beatX = static_cast<int>(geo.x(tick + b * beatTicks));
+            const int beatX = static_cast<int>(geo.drawableX(tick + b * beatTicks));
             label(beatX, juce::String(bar) + "." + juce::String(b + 1));
             tickMark(beatX, 5);
         }
     });
     geo.forEachRulerSubdivision(from, to, meters, [&](std::int64_t tick, const std::optional<BarPosition> &at) {
-        const int x = static_cast<int>(geo.x(tick));
+        const int x = static_cast<int>(geo.drawableX(tick));
         if (at)
             label(x, juce::String(at->bar) + "." + juce::String(at->beat) + "." + juce::String(at->sixteenth));
         tickMark(x, at ? 5 : 3);
@@ -3628,8 +3646,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         g.setColour(look::separator);
         g.fillRect(0, y + h - 2, getWidth(), 2);
         if (selected && geo.selection.start != geo.selection.end) {
-            const float x0 = static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end)));
-            const float x1 = static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end)));
+            const auto [x0, x1] = visibleTimeSpan(geo, std::min(geo.selection.start, geo.selection.end),
+                                                  std::max(geo.selection.start, geo.selection.end), getWidth());
             g.setColour(look::selection.withAlpha(0.85f));
             g.fillRect(x0, static_cast<float>(y), x1 - x0, static_cast<float>(h - 2));
         }
@@ -3756,8 +3774,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
             const auto [start, end] = std::minmax(rangeDrag_->from.start, rangeDrag_->from.end);
             const auto length = end - start;
             if (const auto to = rangeDrag_->to; to != start && to <= std::numeric_limits<std::int64_t>::max() - length) {
-                const auto left = static_cast<float>(geo.x(to));
-                const auto right = static_cast<float>(geo.x(to + length));
+                const auto [left, right] = visibleTimeSpan(geo, to, to + length, getWidth(), 2.);
                 g.setColour(look::selection);
                 g.drawRect(left, static_cast<float>(y + 1), right - left, static_cast<float>(h - 4), 1.f);
             }
@@ -3863,8 +3880,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                             drawClip(*clip, takeTop, laneHeight, false);
                     if (selectedTake) {
                         const auto &range = *view.takeSelection;
-                        const float left = static_cast<float>(geo.x(std::min(range.start, range.end)));
-                        const float right = static_cast<float>(geo.x(std::max(range.start, range.end)));
+                        const auto [left, right] = visibleTimeSpan(geo, std::min(range.start, range.end),
+                                                                   std::max(range.start, range.end), getWidth(), 2.);
                         g.setColour(look::handleChosen.withAlpha(0.4f));
                         g.fillRect(left, static_cast<float>(takeTop + 1), std::max(1.f, right - left),
                                    static_cast<float>(laneHeight - 3));
@@ -3894,7 +3911,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                                        ? std::min(top + geo.heightFor(id), footY) - 2
                                        : top + geo.heightFor(id) - 2;
                 if (bottom > top) {
-                    const auto x = static_cast<int>(geo.x(geo.selection.insert));
+                    const auto x = static_cast<int>(geo.drawableX(geo.selection.insert));
                     g.setColour(look::handleChosen);
                     g.fillRect(x, top, 1, bottom - top);
                     const auto flagTop = static_cast<float>(top);
@@ -4189,13 +4206,12 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
         g.reduceClipRegion(0, static_cast<int>(body.top) - 4, getWidth(), static_cast<int>(body.bottom - body.top) + 8);
         if (selectedLane) {
             if (from != to) {
-                const float x0 = static_cast<float>(geo.x(from));
-                const float x1 = static_cast<float>(geo.x(to));
+                const auto [x0, x1] = visibleTimeSpan(geo, from, to, getWidth());
                 g.setColour(look::selection.withAlpha(.85f));
                 g.fillRect(x0, body.top, x1 - x0, body.bottom - body.top);
             } else if (geo.selection.marked) {
                 g.setColour(look::handleChosen);
-                g.drawVerticalLine(juce::roundToInt(geo.x(geo.selection.insert)), body.top, body.bottom);
+                g.drawVerticalLine(juce::roundToInt(geo.drawableX(geo.selection.insert)), body.top, body.bottom);
             }
         }
         std::vector<AutomationMark> points;
@@ -5869,15 +5885,24 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     const float xIn = x(true, in.peakTicks), xOut = x(false, out.peakTicks);
     const float startIn = x(true, in.zeroTicks), startOut = x(false, out.zeroTicks);
     const auto curveY = [&](double shape) { return bottom - static_cast<float>(shape) * (bottom - top); };
+    constexpr float visibleLeft = -2.f;
+    const float visibleRight = static_cast<float>(getWidth()) + 2.f;
+    const auto nearView = [&](float at, float radius) {
+        return at + radius >= visibleLeft && at - radius <= visibleRight;
+    };
     const auto draw = [&](float x0, float x1, bool fadeIn, std::int64_t curve, const std::optional<double> &tension) {
-        if (x1 - x0 < 1.f)
+        const auto width = static_cast<double>(x1) - x0;
+        const float from = std::max(x0, visibleLeft), to = std::min(x1, visibleRight);
+        if (width < 1. || to <= from)
             return;
         juce::Path line, shade;
         const auto points = fadeShapeOf(c, fadeIn);
-        const int steps = std::max(2, static_cast<int>((x1 - x0) / 3.f));
+        // At close zoom even a short fade can span millions of pixels. Sample the visible
+        // section only, using the original endpoints to evaluate its shape.
+        const int steps = std::max(2, static_cast<int>((to - from) / 3.f));
         for (int i = 0; i <= steps; ++i) {
-            const double u = static_cast<double>(i) / steps;
-            const float px = x0 + static_cast<float>(u) * (x1 - x0);
+            const float px = from + (static_cast<float>(i) / static_cast<float>(steps)) * (to - from);
+            const double u = (static_cast<double>(px) - x0) / width;
             const float py = curveY(engine::clipFadeShape(fadeIn ? u : 1.0 - u, curve, tension, points));
             if (i == 0)
                 line.startNewSubPath(px, py);
@@ -5885,8 +5910,8 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
                 line.lineTo(px, py);
         }
         shade = line;
-        shade.lineTo(x1, top);
-        shade.lineTo(x0, top);
+        shade.lineTo(to, top);
+        shade.lineTo(from, top);
         shade.closeSubPath();
         g.setColour(look::ink.withAlpha(0.22f));
         g.fillPath(shade);
@@ -5897,10 +5922,14 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     const bool bendingOut = fadeDrag_ && fadeDrag_->curve && !fadeDrag_->in && outTension != c.fadeOutTension;
     const auto inCurve = bendingIn ? kBentFadeCurve : c.fadeInCurve, outCurve = bendingOut ? kBentFadeCurve : c.fadeOutCurve;
     g.setColour(look::ink.withAlpha(0.22f));
-    if (startIn > left)
-        g.fillRect(left, top, startIn - left, bottom - top);
-    if (right > startOut)
-        g.fillRect(startOut, top, right - startOut, bottom - top);
+    const auto shadeOutside = [&](float from, float to) {
+        from = std::max(from, visibleLeft);
+        to = std::min(to, visibleRight);
+        if (to > from)
+            g.fillRect(from, top, to - from, bottom - top);
+    };
+    shadeOutside(left, startIn);
+    shadeOutside(startOut, right);
     draw(startIn, xIn, true, inCurve, inTension);
     draw(xOut, startOut, false, outCurve, outTension);
     if (!fadeHandlesShown(c))
@@ -5909,11 +5938,15 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     if (active && active->clip == c.id) {
         const auto limit = active->start ? (active->in ? in.peakTicks : out.peakTicks) : fadePeakLimit(c, active->in);
         const float at = x(active->in, limit);
-        constexpr float dashes[] = {2.f, 2.f};
-        g.setColour(look::ink.withAlpha(.8f));
-        g.drawDashedLine({at, top, at, bottom}, dashes, 2);
+        if (nearView(at, 1.f)) {
+            constexpr float dashes[] = {2.f, 2.f};
+            g.setColour(look::ink.withAlpha(.8f));
+            g.drawDashedLine({at, top, at, bottom}, dashes, 2);
+        }
     }
     const auto square = [&](float horizontal, float y, bool chosen) {
+        if (!nearView(horizontal, 4.f))
+            return;
         const auto box = juce::Rectangle<float>(horizontal - 3.5f, y, 7.f, 7.f);
         g.setColour(chosen ? look::handleChosen : look::handle);
         g.fillRect(box);
@@ -5921,6 +5954,8 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
         g.drawRect(box, 1.f);
     };
     const auto diamond = [&](float horizontal, float y, bool chosen) {
+        if (!nearView(horizontal, 5.f))
+            return;
         juce::Path d;
         d.addQuadrilateral(horizontal, y - 4.f, horizontal + 4.f, y, horizontal, y + 4.f, horizontal - 4.f, y);
         g.setColour(chosen ? look::handleChosen : look::handle);
@@ -6027,8 +6062,8 @@ bool ArrangementCanvas::beginClipRename(std::int64_t clip) {
     const int top = geo.rowTop(view.reader(), track->id);
     if (top < -kClipBarHeight || top >= getHeight())
         return false;
-    const int left = std::max(0, static_cast<int>(geo.x(node->posTicks)));
-    const int right = std::min(getWidth(), static_cast<int>(geo.x(node->posTicks + node->lengthTicks)));
+    const int left = std::max(0, static_cast<int>(geo.drawableX(node->posTicks)));
+    const int right = std::min(getWidth(), static_cast<int>(geo.drawableX(node->posTicks + node->lengthTicks)));
     renamingClip_ = clip;
     clipEditor.setBounds(left, top + 1, std::max(120, right - left), 20);
     clipEditor.setText(juce::String::fromUTF8(node->name.c_str()), false);
@@ -6250,7 +6285,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
     if (period > 0) {
         const auto firstTurn = pos + (firstRepeat > 0 ? firstRepeat : firstRepeat + period);
         for (auto turn = firstTurn + firstVisiblePass(firstTurn) * period; turn < visibleEnd; turn += period * stride) {
-            const int x = juce::roundToInt(geo.x(turn));
+            const int x = juce::roundToInt(geo.drawableX(turn));
             if (static_cast<float>(x) > left && static_cast<float>(x) < right)
                 paintLoopTurn(g, x, top, bottom, clip.muted);
         }
@@ -6631,8 +6666,8 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
         if (!covered && geo.shown(t->id) && y >= top + 1 && y < top + 1 + kClipBarHeight) {
             const engine::ClipNode *outside = nullptr;
             for (const auto &c : t->clips) {
-                const int left = static_cast<int>(geo.x(c->posTicks));
-                const int right = static_cast<int>(geo.x(c->posTicks + c->lengthTicks));
+                const int left = static_cast<int>(geo.drawableX(c->posTicks));
+                const int right = static_cast<int>(geo.drawableX(c->posTicks + c->lengthTicks));
                 if (x >= left && x < right) {
                     const auto fromLeft = x - left, fromRight = right - x;
                     edge = ResizeEdge::None;
@@ -8351,7 +8386,7 @@ void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int 
     if (midiFiles > 0 && view.reader().get()) {
         const auto [track, lane] = dropLane(y);
         if (!track || isMidiTrack(*track)) {
-            const int left = static_cast<int>(view.geometry.x(tick));
+            const int left = static_cast<int>(view.geometry.drawableX(tick));
             setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
             return;
         }
@@ -8371,7 +8406,7 @@ void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, b
             clearDropPreview();
         return;
     }
-    const int left = static_cast<int>(view.geometry.x(tick));
+    const int left = static_cast<int>(view.geometry.drawableX(tick));
     setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
 }
 void ArrangementCanvas::previewDeviceDrop(int y, bool existingTrackOnly) {

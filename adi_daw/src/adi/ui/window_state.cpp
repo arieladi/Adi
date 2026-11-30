@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "window_state.hpp"
 #include "analysis_palettes.hpp"
+#include "arrangement_geometry.hpp"
 #include "spectrum_slope.hpp"
 #include "stack_model.hpp"
 #include "adi/store.hpp"
@@ -248,8 +249,8 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         readAutomationTracks("hiddenAutomationOverlays", state.hiddenAutomationOverlays);
         readAutomationTracks("collapsedAutomationLanes", state.collapsedAutomationLanes);
         if (!std::isfinite(state.timelineLeft) || state.timelineLeft < 0 ||
-            !std::isfinite(state.pixelsPerQuarter) || state.pixelsPerQuarter < 1 ||
-            state.pixelsPerQuarter > 4096 || state.laneHeight < 24 || state.laneHeight > 512)
+            !std::isfinite(state.pixelsPerQuarter) || state.pixelsPerQuarter < ArrangementGeometry::kMinScale ||
+            state.pixelsPerQuarter > ArrangementGeometry::kMaxScale || state.laneHeight < 24 || state.laneHeight > 512)
             return WindowState(defaults);
         return state;
     } catch (const std::exception &) {
@@ -263,8 +264,8 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
             return false;
         }
         if (!std::isfinite(state.timelineLeft) || state.timelineLeft < 0 ||
-            !std::isfinite(state.pixelsPerQuarter) || state.pixelsPerQuarter < 1 ||
-            state.pixelsPerQuarter > 4096 || state.laneHeight < 24 || state.laneHeight > 512 ||
+            !std::isfinite(state.pixelsPerQuarter) || state.pixelsPerQuarter < ArrangementGeometry::kMinScale ||
+            state.pixelsPerQuarter > ArrangementGeometry::kMaxScale || state.laneHeight < 24 || state.laneHeight > 512 ||
             !std::isfinite(state.zoom) || state.zoom < .25 || state.zoom > 8 ||
             state.deviceHeight < state.deviceFloor || state.deviceHeight > 4000 ||
             state.mixAnalyzerWidth < 240 || state.mixAnalyzerWidth > 420 ||

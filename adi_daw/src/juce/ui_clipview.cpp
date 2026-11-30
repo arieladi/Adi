@@ -96,7 +96,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
     const int foot = area.getBottom();
     g.setFont(look::font(look::fontLabel, true));
     auto label = [&](std::int64_t tick, const juce::String &text) {
-        const int x = area.getX() + static_cast<int>(time.x(tick));
+        const int x = area.getX() + static_cast<int>(time.drawableX(tick));
         g.setColour(look::rulerLabel);
         g.fillRect(x, foot - 9, 1, 7);
         g.setColour(look::textOnBand);
@@ -125,7 +125,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
             label(tick, juce::String(at->bar) + "." + juce::String(at->beat) + "." + juce::String(at->sixteenth));
         } else {
             g.setColour(look::rulerLabel);
-            g.fillRect(area.getX() + static_cast<int>(time.x(tick)), foot - 5, 1, 3);
+            g.fillRect(area.getX() + static_cast<int>(time.drawableX(tick)), foot - 5, 1, 3);
         }
     });
 }
@@ -135,11 +135,11 @@ void paintGrid(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementGe
     const auto from = time.tick(0.), to = time.tick(static_cast<double>(area.getWidth()));
     g.setColour(look::lane.darker(0.2f));
     time.forEachGridLine(from, to, [&](std::int64_t tick) {
-        g.fillRect(area.getX() + static_cast<int>(time.x(tick)), area.getY(), 1, area.getHeight());
+        g.fillRect(area.getX() + static_cast<int>(time.drawableX(tick)), area.getY(), 1, area.getHeight());
     });
     g.setColour(look::lane.darker(0.5f));
     forEachBar(from, to, meters, [&](std::int64_t tick, std::int64_t) {
-        g.fillRect(area.getX() + static_cast<int>(time.x(tick)), area.getY(), 1, area.getHeight());
+        g.fillRect(area.getX() + static_cast<int>(time.drawableX(tick)), area.getY(), 1, area.getHeight());
     });
 }
 // What lies outside the clip is there, and dimmed.
@@ -1506,7 +1506,7 @@ void NoteEditor::zoomTime(bool in) {
     const auto area = notesArea();
     const auto span = timeSelection();
     const auto at = span ? (span->first + span->second) / 2 : insert_ ? *insert_ : time.tick(area.getWidth() / 2.);
-    time.zoomAround(in ? 1.25 : 0.8, at);
+    time.zoomAround(in ? ArrangementGeometry::kTimeZoomStep : 1. / ArrangementGeometry::kTimeZoomStep, at);
     panel.root.arrangement.followPaused = true;
     repaint();
     panel.repaint();
@@ -3686,7 +3686,8 @@ bool SampleEditor::command(int id) {
     case AppCommands::TimeZoomOut: {
         const auto anchor = insert_.value_or(panel.root.playing() ? playheadTick(panel.root.timelineTick())
                                                                   : time.tick(getWidth() / 2.));
-        time.zoomAround(id == AppCommands::TimeZoomIn ? 1.25 : .8, anchor);
+        time.zoomAround(id == AppCommands::TimeZoomIn ? ArrangementGeometry::kTimeZoomStep
+                                                     : 1. / ArrangementGeometry::kTimeZoomStep, anchor);
         break;
     }
     case AppCommands::ZoomToSelection: {
@@ -3980,8 +3981,8 @@ void SampleEditor::paint(juce::Graphics &g) {
     g.reduceClipRegion(area);
     const float top = static_cast<float>(area.getY()) + 4.f, bottom = static_cast<float>(area.getBottom()) - 4.f;
     const float band = (bottom - top) / static_cast<float>(finest.channels);
-    const int from = std::max(0, static_cast<int>(std::floor(time.x(0)))),
-              to = std::min(getWidth(), static_cast<int>(std::ceil(time.x(sourceEnd_))));
+    const int from = static_cast<int>(std::floor(std::clamp(time.x(0), 0., static_cast<double>(getWidth()))));
+    const int to = static_cast<int>(std::ceil(std::clamp(time.x(sourceEnd_), 0., static_cast<double>(getWidth()))));
     const auto &audio = *node->audio;
     const auto origin = static_cast<double>(audio.sourceStartFrames);
     const auto endFrame = origin + static_cast<double>(audio.sourceLengthFrames);

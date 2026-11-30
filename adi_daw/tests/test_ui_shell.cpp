@@ -733,6 +733,90 @@ juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point
     return {juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f, &c, &c, now, from,
             now, 1, true};
 }
+void keyboardTimelineZoom(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "keyboard-zoom.adi", true, {}, error);
+    check(document != nullptr, "a project for stepped Arrangement zoom");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "keyboard-zoom");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &arrangement = root.arrangement;
+    auto &geo = arrangement.geometry;
+    auto &canvas = arrangement.canvas;
+    constexpr double wide = 3.92;
+    geo.scale = wide;
+    const juce::Point<float> point{157.f, 38.f};
+    canvas.mouseDown(pressAt(canvas, point, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseUp(pressAt(canvas, point));
+    const auto anchor = geo.selection.insert;
+    const auto pixel = geo.x(anchor);
+    check(geo.selection.marked && anchor > 0 &&
+              canvas.keyPressed(juce::KeyPress('+')) && std::abs(geo.scale - wide * 1.6) < 1e-9 &&
+              std::abs(geo.x(anchor) - pixel) < 1e-6,
+          "Plus zooms the Arrangement by 1.6 around the clicked insert marker");
+    check(canvas.keyPressed(juce::KeyPress('-')) && std::abs(geo.scale - wide) < 1e-9,
+          "Minus reverses one Arrangement zoom step");
+    for (int i = 0; i < 29; ++i)
+        canvas.keyPressed(juce::KeyPress('+'));
+    const auto beforeLimit = geo.scale;
+    canvas.keyPressed(juce::KeyPress('+'));
+    const auto limit = geo.scale;
+    canvas.keyPressed(juce::KeyPress('+'));
+    check(beforeLimit < limit && limit * 4. > 2e7 && geo.scale == limit &&
+              std::abs(geo.x(anchor) - pixel) < 1e-6 &&
+              document->views().load("keyboard-zoom").pixelsPerQuarter == limit,
+          "Live R3's thirtieth step reaches the close zoom limit and saves it to the project view");
+
+    geo.selection.start = anchor;
+    geo.selection.end = anchor + 1;
+    arrangement.fit(true);
+    check(geo.scale == limit && std::abs(geo.x(anchor)) < 1e-6,
+          "fitting a tiny time selection observes the same close zoom limit");
+
+    // At the close limit a shade band, loop or selected range can span over ten million pixels.
+    geo.left = .25;
+    geo.selection.clearMaterial();
+    check(renderedPixel(canvas, {40, laneTop(root, 3) + 20}) == look::lane,
+          "close zoom still paints the viewport's empty-lane background");
+    constexpr auto beat = textproj::kPPQ;
+    geo.selection.track = 2;
+    const juce::Point<int> laneBody{40, laneTop(root, 2) + 20};
+    const auto plain = renderedPixel(canvas, laneBody);
+    geo.selection.start = 0;
+    geo.selection.end = 4 * beat;
+    check(renderedPixel(canvas, laneBody) != plain,
+          "a selection wider than the viewport still fills the selected lane at close zoom");
+
+    root.afterEdit = [&] { document->synchronise(); };
+    const bool made = root.insertMeter(3 * beat, "3/4") && root.setLoopRange({0, 4 * beat});
+    check(made, "a fragmentary bar and loop brace span the close viewport");
+    if (!made)
+        return;
+    root.frame();
+    geo.left = 2.125;
+    geo.scale = limit;
+    auto &scrub = arrangement.scrub;
+    const juce::Image scrubPixels(juce::Image::RGB, scrub.getWidth(), scrub.getHeight(), true,
+                                  juce::SoftwareImageType{});
+    {
+        juce::Graphics graphics(scrubPixels);
+        scrub.paintEntireComponent(graphics, true);
+    }
+    const auto braceColour = root.reader().transport().loopEnabled ? look::loopOn : look::loopOff;
+    check(scrubPixels.getPixelAt(40, 3) == braceColour &&
+              scrub.bracePart({40.f, 3.f}) == ScrubArea::BracePart::Bar,
+          "close zoom draws the spanning brace and identifies its body between offscreen ends");
+    bool hatch = false, gap = false;
+    for (int x = 40; x < 76; ++x) {
+        const auto ink = scrubPixels.getPixelAt(x, static_cast<int>(ScrubArea::kBraceHeight) + 7);
+        hatch = hatch || ink != look::loopBand;
+        gap = gap || ink == look::loopBand;
+    }
+    check(hatch && gap, "a close view inside a fragmentary bar still draws its visible crosshatch");
+}
 void selectedTrackScrollsIntoView(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
     auto store = Store::createEmpty(dir / "track-reveal.adi", error);
@@ -11914,6 +11998,9 @@ void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     const auto key = [](int code) { return juce::KeyPress(code, juce::ModifierKeys::commandModifier, 0); };
     ed.time.left = 1.;
     ed.time.scale = 64.;
+    check(ed.keyPressed(juce::KeyPress('+')) && std::abs(ed.time.scale - 64. * 1.6) < 1e-9 &&
+              ed.keyPressed(juce::KeyPress('-')) && std::abs(ed.time.scale - 64.) < 1e-9 && arrangement.scale == 24.,
+          "Plus and Minus zoom the Note Editor by reciprocal 1.6 steps");
     check(ed.time.grid.fixed && ed.gridTicks() == step && panel.readings().grid == "1/16",
           "a new window opens with a fixed sixteenth editing grid");
     check(ed.keyPressed(key('5')), "the grid can switch to Adaptive");
@@ -19198,6 +19285,20 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
         check(image.getPixelAt(x0, y).getBrightness() + 0.05f < image.getPixelAt(x1, y).getBrightness(),
               "the faded start of the clip is drawn darker than its middle, over the selection's tint");
     }
+    {
+        const auto before = ArrangementGeometry::View{lanes.left, lanes.scale};
+        lanes.scale = ArrangementGeometry::kMaxScale;
+        const juce::Point<int> sample{64, static_cast<int>(peak->y) + 4};
+        const auto at = [&](std::int64_t tick) {
+            lanes.left = static_cast<double>(tick) / textproj::kPPQ - sample.x / lanes.scale;
+            return renderedPixel(canvas, sample).getBrightness();
+        };
+        const auto faded = at(bar / 16);
+        const auto unfaded = at(bar / 2);
+        check(faded + 0.05f < unfaded, "close zoom paints the visible fade at its original phase");
+        lanes.left = before.left;
+        lanes.scale = before.scale;
+    }
     // The lower square moves the silent boundary without moving the peak.
     const auto beforeStartDrag = clips()[0]->fadeInHandles;
     const juce::Point<float> fadeStart(static_cast<float>(lanes.x(0)) + 3.5f,
@@ -20098,8 +20199,8 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(edit.time.scale > scale, "dragging down on the time ruler zooms in");
     const auto zoomed = edit.time.scale;
     const auto arrangementScale = root.arrangement.geometry.scale;
-    check(edit.keyPressed(juce::KeyPress('+')) && edit.time.scale > zoomed,
-          "Plus zooms the Sample Editor");
+    check(edit.keyPressed(juce::KeyPress('+')) && std::abs(edit.time.scale - zoomed * 1.6) < .01,
+          "Plus zooms the Sample Editor by 1.6");
     check(edit.keyPressed(juce::KeyPress('-')) && std::abs(edit.time.scale - zoomed) < .01,
           "Minus zooms out in the Sample Editor");
     const auto left = edit.time.left;
@@ -20174,7 +20275,7 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
                 const auto span = static_cast<double>(sourceTo - sourceFrom) / beat;
                 check(lane.selection.start == rangeFrom && lane.selection.end == to &&
                           std::abs(edit.time.x(sourceFrom)) < 1. &&
-                          std::abs(edit.time.x(sourceTo) - std::min(static_cast<double>(width), 4096. * span)) < 1.,
+                          std::abs(edit.time.x(sourceTo) - std::min(static_cast<double>(width), ArrangementGeometry::kMaxScale * span)) < 1.,
                       message);
                 root.frame();
                 check(edit.time.historySize == historyBefore + 1 && edit.keyPressed(juce::KeyPress('x')) &&
@@ -31844,9 +31945,9 @@ void paintHygiene(AppCommands &commands, const std::filesystem::path &dir) {
         }
     check(beyond == 0, ("painted whole and in 37-pixel strips the window agrees within 4 (worst " + std::to_string(worst) +
                         ", " + std::to_string(beyond) + " pixels beyond)").c_str());
-    // The zoom's limits (1 and 4096 pixels a quarter), at the start and far into the song.
+    // The zoom's limits, at the start and far into the song.
     auto &geo = root.arrangement.geometry;
-    for (const double scale : {1., 4096.})
+    for (const double scale : {ArrangementGeometry::kMinScale, ArrangementGeometry::kMaxScale})
         for (const double left : {0., 1e6}) {
             geo.scale = scale;
             geo.left = left;
@@ -32842,6 +32943,7 @@ int main(int argc, char **argv) {
         // These fixtures render components in software and do not create a native peer.
         trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
+        trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
@@ -36872,6 +36974,7 @@ int main(int argc, char **argv) {
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
+    trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
     trace("heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
     trace("deviceOutputGrantPublication", deviceOutputGrantPublication);
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
