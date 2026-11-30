@@ -12,6 +12,7 @@
 #include <new>
 #include <set>
 #include <stdexcept>
+#include <unordered_set>
 namespace adi::history_detail {
 namespace {
 constexpr std::size_t kManifestMemoBytes = 16 * 1024 * 1024;
@@ -30,7 +31,7 @@ CheckpointManifestMemo::Result decodeManifestRows(std::span<const std::byte> enc
     return rows;
 }
 
-std::string contentHash(const std::vector<std::byte>& bytes) {
+std::string contentHash(std::span<const std::byte> bytes) {
     const auto hash=media::blake3Bytes(bytes);
     if(!hash)throw std::runtime_error("cannot hash checkpoint content");
     return hash.hex;
@@ -418,12 +419,12 @@ void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& c
             "(SELECT 1 FROM ops o WHERE o.seq=CAST(substr(m.key,length('history.pending_redo.')+1) AS INTEGER) "
             "AND o.op_type<>'history.root')");
     {
-        SQLite::Statement manifests(db, "SELECT hash FROM history_state_manifests AS m WHERE NOT EXISTS "
-                                       "(SELECT 1 FROM history_roots WHERE state_hash=m.hash) AND NOT EXISTS "
-                                       "(SELECT 1 FROM history_checkpoint_content WHERE state_hash=m.hash) AND NOT EXISTS "
-                                       "(SELECT 1 FROM op_branches b JOIN adi_meta a ON "
-                                       "a.key='history.kept_redo.'||b.id WHERE a.value=m.hash) AND NOT EXISTS "
-                                       "(SELECT 1 FROM adi_meta a WHERE a.key GLOB 'history.pending_redo.*' AND a.value=m.hash)");
+        SQLite::Statement manifests(db, "WITH retained(hash) AS (SELECT state_hash FROM history_roots "
+                                       "UNION SELECT state_hash FROM history_checkpoint_content "
+                                       "UNION SELECT a.value FROM op_branches b JOIN adi_meta a ON a.key='history.kept_redo.'||b.id "
+                                       "UNION SELECT value FROM adi_meta WHERE key GLOB 'history.pending_redo.*') "
+                                       "SELECT hash FROM history_state_manifests "
+                                       "WHERE hash NOT IN (SELECT hash FROM retained WHERE hash IS NOT NULL)");
         std::vector<std::string> unused;
         while (manifests.executeStep()) {
             checkCancellation();
@@ -438,13 +439,16 @@ void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& c
             remove.exec();
         }
     }
-    std::set<std::string> needed;
+    std::unordered_set<std::string> needed;
     {
-        SQLite::Statement manifests(db, "SELECT hash FROM history_state_manifests");
+        SQLite::Statement manifests(db, "SELECT hash,data FROM history_state_manifests");
         while (manifests.executeStep()) {
             checkCancellation();
             const auto hash = manifests.getColumn(0).getString();
-            const auto encoded = objectBytes(db, "history_state_manifests", hash);
+            const auto field = manifests.getColumn(1);
+            const std::span encoded(static_cast<const std::byte*>(field.getBlob()),
+                                    static_cast<std::size_t>(field.getBytes()));
+            if (contentHash(encoded) != hash) throw std::runtime_error("checkpoint content hash mismatch: " + hash);
             constexpr std::string_view errorPrefix = "invalid checkpoint content: ";
             const auto rows = memoOwner ? CheckpointManifestMemo::get(*memoOwner, hash, encoded, errorPrefix)
                                         : decodeManifestRows(encoded, errorPrefix);
