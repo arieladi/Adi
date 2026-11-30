@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     env:
-      NAVIGATION_SOURCE: 'e2e36d8840d0346c167d0f718f1b98576039cdab'
+      NAVIGATION_SOURCE: '91c9082bef8b78d96de4f77bc2d1195316f29d01'
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     steps:
@@ -38,7 +38,11 @@ jobs:
           build="C:/b/nav-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "ADI_HEADLESS_BUILD=$build" >> "$GITHUB_ENV"
           cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-            -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+            -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= \
+            -DCMAKE_EXE_LINKER_FLAGS_DEBUG="/DEBUG:NONE /INCREMENTAL:NO" \
+            -DCMAKE_SHARED_LINKER_FLAGS_DEBUG="/DEBUG:NONE /INCREMENTAL:NO" \
+            -DCMAKE_MODULE_LINKER_FLAGS_DEBUG="/DEBUG:NONE /INCREMENTAL:NO"
           cmake --build "$build" --parallel 4
       - name: Run every headless CTest suite
         run: |
