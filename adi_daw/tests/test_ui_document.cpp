@@ -8,10 +8,12 @@
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/library/index.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/recording_commands.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -4172,6 +4174,147 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
               partial.startSample == 100 && partial.sourceStartFrame == 88 && partial.frames == 24,
           "SC-27: the live waveform uses wrapped pass bounds and cumulative file offsets");
 }
+// A loop recording is corrected for the device's round trip, as a linear take is (SC-22). What the
+// player heard at a moment of a pass reaches the input the round trip later, so each pass's take
+// reads the shared file that much further on, into the next pass; the last pass ends that much
+// earlier. Before, every pass was placed as captured and sounded late by the whole round trip.
+void loopRecordWithDeviceLatency(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "loop-latency.adi", true, {}, error);
+    check(doc != nullptr, "SC-27, SC-22: a project to record its loop with device latency");
+    if (!doc)
+        return;
+    constexpr int blockFrames = 64, loopFrames = 16000, partialFrames = 640, latency = 192;
+    constexpr auto loopEnd = textproj::kPPQ / 2;
+    std::vector<OpRequest> setup(5);
+    setup[0].opType = "project.removeTempoEvent";
+    setup[0].payload = {{"pos", 0}};
+    setup[1].opType = "project.insertTempoEvent";
+    setup[1].payload = {{"pos", 2 * textproj::kPPQ}, {"bpm", 90.0}};
+    setup[2].opType = "track.setArm";
+    setup[2].payload = {{"id", 4}, {"armed", true}};
+    setup[3].opType = "track.setMonitorMode";
+    setup[3].payload = {{"id", 4}, {"mode", 0}};
+    setup[4].opType = "transport.setLoop";
+    setup[4].payload = {{"on", true}, {"start", 0}, {"end", loopEnd}};
+    if (!doc->ops().submit(setup).ok || !doc->synchronise())
+        throw std::runtime_error("could not prepare loop recording with latency");
+    doc->prepare(48000, blockFrames);
+    const bool started = doc->startRecording(0, 1, false, latency);
+    check(started && doc->recording(), "SC-27, SC-22: Record starts a loop take with the device's round trip");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    // The input carries what was played: the value of the pass the player heard, the round trip late.
+    // Before the first heard sample the input holds what came before the take.
+    const auto played = [](int frame) {
+        return frame < latency ? 0.875f : static_cast<float>(1 + (frame - latency) / loopFrames) / 8.0f;
+    };
+    std::array<float, blockFrames> input{}, left{}, right{};
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = blockFrames;
+    constexpr int captured = 2 * loopFrames + partialFrames;
+    for (int frame = 0; frame < captured; frame += blockFrames) {
+        for (int i = 0; i < blockFrames; ++i)
+            input[static_cast<std::size_t>(i)] = played(frame + i);
+        io.streamTimeSamples = frame;
+        doc->process(io);
+    }
+    std::shared_ptr<const engine::AudioRecordingPreview> preview;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        preview = doc->session().recording().preview();
+        if (!preview || preview->peaks.frames < static_cast<std::uint64_t>(captured)) {
+            preview.reset();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    } while (!preview && std::chrono::steady_clock::now() < deadline);
+    doc->release();
+    const bool settled = doc->settleRecording();
+    const auto landed = doc->takeLanded();
+    if (landed && !landed->ok)
+        std::printf("loop latency take: %s\n", landed->message.c_str());
+    check(settled && landed && landed->ok && landed->message.find("3 passes") != std::string::npos &&
+              landed->clips.size() == 1,
+          "SC-27, SC-22: the loop take with device latency lands its three passes");
+    if (!landed || !landed->ok)
+        return;
+    auto &db = doc->store().db();
+    SQLite::Statement takes(db, "SELECT c.pos_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                                "FROM clips c JOIN audio_clips a ON a.clip_id=c.id JOIN media_files m ON m.id=a.media_id "
+                                "WHERE c.track_id=4 AND c.lane_id IS NOT NULL ORDER BY a.src_start_frames");
+    bool shifted = true, heard = true;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (!takes.executeStep()) {
+            shifted = false;
+            break;
+        }
+        const auto source = takes.getColumn(1).getInt64(), length = takes.getColumn(2).getInt64();
+        shifted = shifted && takes.getColumn(0).getInt64() == 0 && source == pass * loopFrames + latency &&
+                  length == (pass < 2 ? loopFrames : partialFrames - latency);
+        // The first and the last sample each take plays is the pass the player heard there.
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(takes.getColumn(3).getString()));
+        std::array<float, 1> sample{};
+        for (const auto at : {source, source + length - 1}) {
+            wav.seek(static_cast<std::uint64_t>(at));
+            heard = heard && wav.read(sample.data(), 1) == 1 && sample.front() == static_cast<float>(pass + 1) / 8.0f;
+        }
+    }
+    check(shifted && !takes.executeStep(),
+          "SC-22: each pass's take reads the file the round trip later, and the last pass ends that much earlier");
+    check(heard, "SC-22: every pass plays at the time it was heard, with nothing of the pass before or after");
+    SQLite::Statement main(db, "SELECT a.src_start_frames, a.src_len_frames FROM clips c "
+                               "JOIN audio_clips a ON a.clip_id=c.id WHERE c.id=? AND c.lane_id IS NULL");
+    main.bind(1, landed->clips.front());
+    check(main.executeStep() && main.getColumn(0).getInt64() == 2 * loopFrames + latency &&
+              main.getColumn(1).getInt64() == partialFrames - latency,
+          "SC-22: the main lane's copy is the corrected last pass");
+    check(preview != nullptr, "SC-20: the live waveform of the loop take was published");
+    if (preview) {
+        const auto drawn = preview->latestPass(captured);
+        check(drawn.startSample == 0 && drawn.sourceStartFrame == std::uint64_t{2 * loopFrames + latency} &&
+                  drawn.frames == std::uint64_t{partialFrames - latency},
+              "SC-20, SC-22: the waveform drawn while recording is the corrected part of the last pass");
+    }
+}
+void loopRecordCountsAudiblePasses(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc=ui::ProjectDocument::open(dir/"loop-pass-count.adi",true,{},error);
+    if(!doc)throw std::runtime_error(error);
+    constexpr int rate=48000, block=64, loopFrames=128;
+    const auto end=doc->view().current()->tempo->secondsToTicks(static_cast<double>(loopFrames)/rate);
+    std::vector<OpRequest> setup(3);
+    setup[0].opType="track.setArm";
+    setup[0].payload={{"id",4},{"armed",true}};
+    setup[1].opType="track.setMonitorMode";
+    setup[1].payload={{"id",4},{"mode",0}};
+    setup[2].opType="transport.setLoop";
+    setup[2].payload={{"on",true},{"start",0},{"end",end}};
+    if(!doc->ops().submit(setup).ok || !doc->synchronise())throw std::runtime_error(doc->error());
+    doc->prepare(rate,block);
+    if(!doc->startRecording(0,1,false,-loopFrames))throw std::runtime_error(doc->error());
+    std::array<float,block> input{},left{},right{};
+    input.fill(0.25f);
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(),right.data()};
+    for(int frame=0;frame<loopFrames+block;frame+=block)
+        doc->process({outputs,inputs,2,1,block,frame});
+    doc->release();
+    const auto settled=doc->settleRecording();
+    const auto landed=doc->takeLanded();
+    check(settled && landed && landed->ok && landed->clips.size()==1 &&
+          doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NOT NULL").getInt()==1,
+          "F3: an early corrected loop pass can be wholly empty while the next one lands");
+    check(landed && landed->message.find("Recorded one pass of the loop.")!=std::string::npos,
+          "F3: the recording status counts the passes that landed, ignoring the empty leading pass");
+}
 void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
@@ -4249,7 +4392,9 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
         check(exact, "the saved but unplaced WAV still holds all captured PCM");
     }
 }
-void recordWithDeviceLatency(const std::filesystem::path &dir) {
+// `startSample` 0 is the take most songs begin with: Record from 1.1.1. The correction then reaches
+// before the song's start, and the clip must hide those first samples instead of landing late.
+void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample = 48000) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "overdub.adi", true, {}, error);
     check(doc != nullptr, "SC-22: a project to record an overdub");
@@ -4265,7 +4410,7 @@ void recordWithDeviceLatency(const std::filesystem::path &dir) {
           "SC-22: arm the audio track with Monitor Off for loopback compensation");
 
     constexpr int rate = 48000, frames = 64;
-    constexpr int startSample = rate, referenceClick = 256;
+    constexpr int referenceClick = 256;
     constexpr int inputLatency = 64, outputLatency = 128;
     constexpr int delayedClick = referenceClick + inputLatency + outputLatency;
     constexpr int captureFrames = 512;
@@ -4307,7 +4452,8 @@ void recordWithDeviceLatency(const std::filesystem::path &dir) {
     if (!landed || !landed->ok || landed->clips.size() != 1)
         return;
     SQLite::Statement take(doc->store().db(),
-                           "SELECT c.pos_ticks, m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                           "SELECT c.pos_ticks, m.rel_path, a.src_start_frames, a.src_len_frames FROM clips c "
+                           "JOIN audio_clips a ON a.clip_id=c.id "
                            "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
     take.bind(1, landed->clips.front());
     check(take.executeStep(), "SC-22: the overdub has a timeline position and a media file");
@@ -4318,11 +4464,558 @@ void recordWithDeviceLatency(const std::filesystem::path &dir) {
     audio::WavReader saved(mediaPath);
     std::array<float, captureFrames> audio{};
     const auto clipStart = std::llround(tempo->ticksToSeconds(take.getColumn(0).getInt64()) * rate);
+    // The clip plays the file from `sourceStart`: file frame f sounds at clipStart - sourceStart + f.
+    const auto sourceStart = take.getColumn(2).getInt64(), sourceLength = take.getColumn(3).getInt64();
+    const auto hidden = std::max(0, inputLatency + outputLatency - startSample);
+    const auto expectedStart = std::max(0, startSample - inputLatency - outputLatency);
     check(preview && preview->startSample == clipStart,
           "SC-20, SC-22: live peaks and the placed clip share the compensated start");
     check(saved.frames() == audio.size() && saved.read(audio.data(), captureFrames) == audio.size() &&
-              audio[delayedClick] == 0.75f && clipStart + delayedClick == startSample + referenceClick,
+              audio[delayedClick] == 0.75f &&
+              clipStart - sourceStart + delayedClick == startSample + referenceClick,
           "SC-22: the saved impulse is unmodified and lines up with the reference click on the timeline");
+    check(sourceStart == hidden && sourceLength == captureFrames - hidden,
+          "SC-22: a take from the song's start hides the samples its correction puts before the start");
+    if (preview) {
+        const auto drawn = preview->latestPass(captureFrames);
+        check(drawn.startSample == expectedStart && static_cast<std::int64_t>(drawn.sourceStartFrame) == hidden &&
+                  static_cast<std::int64_t>(drawn.frames) == captureFrames - hidden,
+              "SC-20, SC-22: the waveform drawn while recording is the part of the take the clip will play");
+    }
+}
+void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "short-mixed.adi", true, {}, error);
+    if (!doc)
+        throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    if (!set("track.setArm", {{"id", 2}, {"armed", true}}) ||
+        !set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) ||
+        !set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) || !doc->synchronise())
+        throw std::runtime_error("could not prepare the short mixed recording");
+    constexpr int block = 64, latency = 192;
+    doc->prepare(48000, block);
+    const auto workFolder = dir / "capture";
+    if (!doc->startRecording(0, 1, false, latency, media::pathUtf8(workFolder)))
+        throw std::runtime_error(doc->error());
+    std::array<float, block> input{}, left{}, right{};
+    input.fill(.125f);
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, inputs, 2, 1, block, 0};
+    doc->process(io);
+    io.streamTimeSamples += block;
+    using engine::EventType;
+    if (!doc->session().enqueueMidiInput(block + 8, {0, EventType::NoteOn, 0, 60, 1, 0, .75}, block + 8) ||
+        !doc->session().enqueueMidiInput(block + 24, {0, EventType::NoteOff, 0, 60, 1, 0, 0.}, block + 24))
+        throw std::runtime_error("could not queue the test note");
+    doc->process(io);
+    doc->tick(2 * block);
+    doc->release();
+    const bool settled = doc->settleRecording();
+    const auto landed = doc->takeLanded();
+    check(settled && landed && landed->ok && landed->clips.size() == 1 &&
+              landed->message.find("before its latency-corrected start") != std::string::npos &&
+              landed->message.find(media::pathUtf8(workFolder)) != std::string::npos,
+          "SC-22: a take wholly before song zero keeps the MIDI and reports where the audio stayed");
+    if (!landed || !landed->ok || landed->clips.size() != 1)
+        return;
+    const auto midi = engine::readClipDetails(doc->store(), landed->clips.front(), true, true);
+    bool keptWav = false;
+    for (const auto &entry : std::filesystem::directory_iterator(workFolder)) {
+        const auto path = entry.path() / "take-0.wav";
+        if (std::filesystem::is_regular_file(path))
+            keptWav = audio::WavReader(path).frames() == 2 * block;
+    }
+    check(midi.clip && midi.clip->trackId == 2 && midi.clip->notes.size() == 1 && midi.clip->notes.front().key == 60 &&
+              keptWav && doc->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0,
+          "SC-22: staged publication keeps the complete raw WAV and the recorded MIDI note but attaches no audio");
+    check(doc->ops().undo().ok && doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=2").getInt() == 0,
+          "SC-22: one Undo removes the placeable MIDI take");
+}
+// SC-447: a take is whole while the window works. As in the program, the device's callback runs on a
+// thread of its own while the owner's timer ticks, reads the live waveform and edits other tracks:
+// volume, mute, a rename, a new track, a new clip, Undo. The take must hold every sample the device
+// delivered, and Undo and Redo of the landed take must leave the same audio.
+void takeIsWholeWhileTheOwnerWorks(const std::filesystem::path &dir) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    constexpr int rate = 48'000, block = 256;
+    constexpr std::int64_t frames = 20 * rate;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "whole-take.adi", true, {}, error);
+    check(doc != nullptr, "SC-447: a project to record into");
+    if (!doc)
+        return;
+    std::string refused;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        const auto result = doc->ops().submit(request);
+        if (!result.ok && refused.empty())
+            refused = std::string(type) + ": " + result.error;
+        return result.ok;
+    };
+    const bool armed = edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) && doc->synchronise();
+    check(armed, "SC-447: arm the audio track");
+    if (!armed)
+        return;
+    doc->prepare(rate, block);
+    const bool started = doc->startRecording(0, 2, false);
+    check(started, "SC-447: start the take");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    const auto folder = media::projectFolder(doc->store());
+    std::filesystem::path written;
+    for (const auto &entry : std::filesystem::directory_iterator(folder))
+        if (media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
+            written = entry.path() / "take-0.wav";
+    check(!written.empty(), "SC-447: the recorder made its private take folder");
+    if (written.empty()) {
+        doc->release();
+        return;
+    }
+    // Exactly representable, never periodic in a block, different on each input.
+    const auto sample = [](std::int64_t frame, std::size_t channel) {
+        const auto mixed = (static_cast<std::uint64_t>(frame) + 1U) * (channel == 0 ? 2654435761ULL : 40503ULL);
+        return static_cast<float>((mixed >> 7U) & 0xffffU) / 65536.f - 0.5f;
+    };
+    std::atomic<std::int64_t> delivered{0};
+    std::atomic<bool> deviceDone{false};
+    std::thread device([&] {
+        std::array<float, block> left{}, right{}, outLeft{}, outRight{};
+        const float *inputs[]{left.data(), right.data()};
+        float *outputs[]{outLeft.data(), outRight.data()};
+        engine::AudioIo io;
+        io.in = inputs;
+        io.numIn = 2;
+        io.out = outputs;
+        io.numOut = 2;
+        const auto began = Clock::now();
+        std::int64_t stream = 0;
+        for (int turn = 0; stream < frames; ++turn) {
+            // Faster than a device, but never past the writer: the ring holds two seconds.
+            std::error_code sizeError;
+            const auto size = std::filesystem::file_size(written, sizeError);
+            const auto onDisk = sizeError ? 0 : static_cast<std::int64_t>(size / (2 * sizeof(float)));
+            if (stream - onDisk > rate / 2) {
+                if (Clock::now() - began > 3min)
+                    break;
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            // A driver may deliver less than it granted.
+            const auto wanted = turn % 37 == 0 ? std::int64_t{96} : std::int64_t{block};
+            io.frames = static_cast<std::int32_t>(std::min(wanted, frames - stream));
+            io.streamTimeSamples = stream;
+            for (std::int32_t i = 0; i < io.frames; ++i) {
+                left[static_cast<std::size_t>(i)] = sample(stream + i, 0);
+                right[static_cast<std::size_t>(i)] = sample(stream + i, 1);
+            }
+            doc->process(io);
+            stream += io.frames;
+            delivered.store(stream, std::memory_order_release);
+            if (turn % 8 == 0)
+                std::this_thread::sleep_for(1ms);
+        }
+        deviceDone.store(true, std::memory_order_release);
+    });
+    int edits = 0, turns = 0;
+    bool editsOk = true, stillRecording = true;
+    std::uint64_t previewFrames = 0;
+    const auto ownerBegan = Clock::now();
+    while (!deviceDone.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerBegan).count();
+        doc->tick(now);
+        stillRecording = stillRecording && doc->recording();
+        if (const auto preview = doc->session().recording().preview())
+            previewFrames = std::max(previewFrames, preview->peaks.frames);
+        (void)doc->session().recording().acceptedFrames();
+        switch (turns % 8) {
+        case 0: editsOk = edit("mixer.setVolume", {{"id", 5}, {"db", -1.0 - turns % 12}}) && editsOk; break;
+        case 1: editsOk = edit("track.setMute", {{"id", 5}, {"muted", turns % 16 == 1}}) && editsOk; break;
+        case 2: editsOk = edit("track.rename", {{"id", 5}, {"name", "Turn " + std::to_string(turns)}}) && editsOk; break;
+        case 3: editsOk = edit("track.create", {{"id", 1000 + turns}, {"kind", "audio"}, {"name", "Added"}}) && editsOk; break;
+        case 4: editsOk = edit("clip.create", {{"id", 5000 + turns}, {"track", 2}, {"kind", "midi"},
+                                               {"pos", (turns / 8) * textproj::kWhole}, {"length", textproj::kWhole}}) && editsOk; break;
+        case 5: editsOk = doc->ops().undo().ok && editsOk; break;
+        case 6: editsOk = edit("mixer.setPan", {{"id", 5}, {"pan", turns % 16 == 6 ? .25 : -.25}}) && editsOk; break;
+        default: break;
+        }
+        edits += turns % 8 != 7 ? 1 : 0;
+        editsOk = doc->synchronise() && editsOk;
+        ++turns;
+        std::this_thread::sleep_for(1ms);
+    }
+    device.join();
+    const auto captured = delivered.load(std::memory_order_acquire);
+    std::printf("whole take: %d owner turns and %d edits beside %lld frames\n", turns, edits,
+                static_cast<long long>(captured));
+    if (!refused.empty())
+        std::printf("whole take: an edit was refused: %s\n", refused.c_str());
+    check(editsOk && edits > 0, "SC-447: the owner's edits land while the take records");
+    check(captured == frames && stillRecording && doc->recording() &&
+              doc->session().recording().acceptedFrames() == static_cast<std::uint64_t>(frames),
+          "SC-447: the recorder accepts every delivered frame and goes on recording under the owner's work");
+    check(previewFrames > 0, "SC-447: the live waveform arrives while the owner works");
+
+    doc->stopRecording();
+    std::array<float, block> idleIn{}, idleLeft{}, idleRight{};
+    const float *idleInputs[]{idleIn.data(), idleIn.data()};
+    float *idleOutputs[]{idleLeft.data(), idleRight.data()};
+    engine::AudioIo idle;
+    idle.in = idleInputs;
+    idle.numIn = 2;
+    idle.out = idleOutputs;
+    idle.numOut = 2;
+    idle.frames = block;
+    idle.streamTimeSamples = captured;
+    doc->process(idle);
+    std::optional<ui::ProjectDocument::TakeLanded> landed;
+    const auto stoppedAt = Clock::now();
+    while (!landed && Clock::now() - stoppedAt < 1min) {
+        doc->tick(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerBegan).count());
+        landed = doc->takeLanded();
+        if (!landed)
+            std::this_thread::sleep_for(1ms);
+    }
+    if (landed)
+        std::printf("whole take: %s\n", landed->message.c_str());
+    check(landed && landed->ok && landed->clips.size() == 1 && landed->message == "Recorded one take.",
+          "SC-447: the take lands whole, with no interruption said");
+    if (!landed || !landed->ok || landed->clips.size() != 1) {
+        doc->release();
+        return;
+    }
+    auto &db = doc->store().db();
+    const auto wholeOnDisk = [&] {
+        SQLite::Statement clip(db, "SELECT a.src_start_frames, a.src_len_frames, m.rel_path FROM clips c "
+                                   "JOIN audio_clips a ON a.clip_id=c.id JOIN media_files m ON m.id=a.media_id "
+                                   "WHERE c.track_id=4");
+        if (!clip.executeStep() || clip.getColumn(0).getInt64() != 0 || clip.getColumn(1).getInt64() != frames)
+            return false;
+        audio::WavReader wave(folder / media::pathFromUtf8(clip.getColumn(2).getString()));
+        const auto channels = static_cast<std::size_t>(wave.channels());
+        if (wave.frames() != static_cast<std::uint64_t>(frames) || channels == 0 || channels > 2 || clip.executeStep())
+            return false;
+        std::vector<float> interleaved(static_cast<std::size_t>(block) * channels);
+        for (std::int64_t at = 0; at < frames;) {
+            const auto count = static_cast<std::uint32_t>(std::min<std::int64_t>(block, frames - at));
+            if (wave.read(interleaved.data(), count) != count)
+                return false;
+            for (std::uint32_t i = 0; i < count; ++i)
+                for (std::size_t channel = 0; channel < channels; ++channel)
+                    if (interleaved[static_cast<std::size_t>(i) * channels + channel] != sample(at + i, channel)) {
+                        std::printf("whole take: frame %lld differs on channel %zu\n",
+                                    static_cast<long long>(at + i), channel);
+                        return false;
+                    }
+            at += count;
+        }
+        return true;
+    };
+    check(wholeOnDisk(), "SC-447: the landed take is the input, sample for sample");
+    const auto undo = doc->ops().nextUndo();
+    check(undo && undo->label == "Record Audio" && doc->ops().undo().ok && doc->synchronise() &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
+          "SC-447: one Undo takes the take away");
+    check(doc->ops().redo().ok && doc->synchronise() && wholeOnDisk(),
+          "SC-447: Redo brings the same take back, its audio still whole on disk");
+    doc->release();
+}
+// Even when Stop comes before another callback, the refused block belongs
+// to the take as a reported range of silence at the original stream position.
+void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stopImmediately = false) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / (stopImmediately ? "refused-block-stop.adi" : "refused-block.adi"),
+                                         true, {}, error);
+    check(doc != nullptr, "refused block: a project to record into");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    check(set("track.setArm", {{"id", 4}, {"armed", true}}) && set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
+              doc->synchronise(),
+          "refused block: arm the audio track");
+    constexpr int granted = 256, prefix = 4 * granted, missing = 2 * granted;
+    device::DeviceCore driver;
+    check(driver.open(*doc, 48000, granted, granted).opened, "refused block: the device opens at 256 frames");
+    const bool started = doc->startRecording(0, 1, false);
+    check(started, "refused block: start the take");
+    if (!started) {
+        driver.close();
+        return;
+    }
+    std::array<float, 2 * granted> input{}, left{}, right{};
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    int fed = 0;
+    const auto callback = [&](int frames) {
+        for (int i = 0; i < frames; ++i)
+            input[static_cast<std::size_t>(i)] = static_cast<float>(fed + i) / 8192.f;
+        driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        fed += frames;
+    };
+    for (int block = 0; block < 4; ++block)
+        callback(granted);
+    callback(missing);
+    check(driver.oversizeRefusals() == 1 && driver.streamTime() == prefix + missing,
+          "refused block: the refusal is counted and the stream clock shows its frames went by");
+    if (!stopImmediately) {
+        for (int block = 0; block < 4; ++block)
+            callback(granted);
+    }
+    const int takeFrames = fed;
+    doc->stopRecording();
+    if (!stopImmediately)
+        callback(granted);
+    driver.close();
+    check(doc->settleRecording(), "refused block: settle the take");
+    const auto landed = doc->takeLanded();
+    if (landed)
+        std::printf("refused block: %s\n", landed->message.c_str());
+    check(landed && landed->ok && landed->clips.size() == 1,
+          "refused block: the take lands through the device gap");
+    check(landed && landed->message.find("512 frames of audio lost at take frame 1024 and replaced with silence") !=
+                        std::string::npos,
+          "refused block: the message gives the gap's length and position");
+    if (!landed || landed->clips.size() != 1)
+        return;
+    SQLite::Statement take(doc->store().db(),
+                           "SELECT m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                           "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+    take.bind(1, landed->clips.front());
+    if (!take.executeStep()) {
+        check(false, "refused block: the take has a file");
+        return;
+    }
+    audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(take.getColumn(0).getString()));
+    std::vector<float> audio(static_cast<std::size_t>(saved.frames()));
+    bool exact = saved.channels() == 1 && saved.frames() == static_cast<std::uint64_t>(takeFrames) &&
+                 saved.read(audio.data(), static_cast<std::uint32_t>(audio.size())) == audio.size();
+    for (std::size_t i = 0; exact && i < audio.size(); ++i) {
+        const float expected = i >= prefix && i < prefix + missing ? 0.f : static_cast<float>(i) / 8192.f;
+        exact = audio[i] == expected;
+    }
+    check(exact, "refused block: the take holds exact silence at the gap and preserves every other sample");
+}
+// SC-447: a cycle the driver drops never reaches ADI's stream clock, so the take cannot see it. The
+// device counts its dropouts; a take during which the count rose says so when it lands, never silently
+// (ADR-0271 d13/d14). A device that cannot count (-1) and a take with none add nothing.
+void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
+    const auto take = [&](const char *file, int before, int after) -> std::optional<ui::ProjectDocument::TakeLanded> {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        check(doc != nullptr, "dropouts: a project to record into");
+        if (!doc)
+            return std::nullopt;
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", 4}, {"armed", true}};
+        check(doc->ops().submit(arm).ok && doc->synchronise(), "dropouts: arm the audio track");
+        int dropouts = before;
+        doc->deviceDropoutCount = [&dropouts] { return dropouts; };
+        constexpr int granted = 256;
+        device::DeviceCore driver;
+        check(driver.open(*doc, 48000, granted, granted).opened, "dropouts: the device opens");
+        if (!doc->startRecording(0, 1, false)) {
+            check(false, "dropouts: start the take");
+            driver.close();
+            return std::nullopt;
+        }
+        std::array<float, granted> input{}, left{}, right{};
+        const float *inputs[]{input.data()};
+        float *outputs[]{left.data(), right.data()};
+        for (int block = 0; block < 4; ++block)
+            driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
+        dropouts = after;
+        for (int block = 0; block < 4; ++block)
+            driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
+        doc->stopRecording();
+        driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
+        driver.close();
+        check(doc->settleRecording(), "dropouts: settle the take");
+        auto landed = doc->takeLanded();
+        if (landed)
+            std::printf("dropouts: %s\n", landed->message.c_str());
+        doc->deviceDropoutCount = nullptr;
+        return landed;
+    };
+    const auto two = take("two-dropouts.adi", 5, 7);
+    check(two && two->ok && two->clips.size() == 1 &&
+              two->message.find("The audio device reported 2 dropouts while recording, so parts of the take may be "
+                                "missing.") != std::string::npos,
+          "dropouts: a take during which the device dropped input twice lands and says so");
+    const auto one = take("one-dropout.adi", 0, 1);
+    check(one && one->ok &&
+              one->message.find("reported a dropout while recording, so part of the take may be missing.") !=
+                  std::string::npos,
+          "dropouts: one dropout is said in the singular");
+    const auto none = take("no-dropouts.adi", 3, 3);
+    check(none && none->ok && none->message.find("dropout") == std::string::npos,
+          "dropouts: a take with no dropouts says nothing of them");
+    const auto uncounted = take("uncounted.adi", -1, -1);
+    check(uncounted && uncounted->ok && uncounted->message.find("dropout") == std::string::npos,
+          "dropouts: a device that cannot count its dropouts adds nothing");
+}
+// ADR-0271 d13/d14: a take recovered after a crash lands saying where the disk could not keep up, in the
+// words a live take uses. The take is made by the engine's recorder on the project (its free-space check
+// holds the writer, as a slow disk would, so the small ring fills and three blocks become a gap) and is
+// left on disk unplaced, as a crash leaves it; the document then recovers and lands it.
+void recoveredTakeSaysItsGaps(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto file = dir / "recovered-gaps.adi";
+    std::string error;
+    {
+        auto created = ui::ProjectDocument::open(file, true, {}, error);
+        check(created != nullptr, "recovered gaps: a project to recover into");
+        if (!created)
+            return;
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", 4}, {"armed", true}};
+        check(created->ops().submit(arm).ok && created->synchronise(), "recovered gaps: arm the audio track");
+    }
+    const auto root = dir / "takes";
+    fs::create_directories(root);
+    constexpr std::uint32_t block = 128;
+    constexpr std::int64_t songStart = 12 * 48000;
+    constexpr std::uint64_t total = 7 * block;
+    const auto sample = [](std::uint64_t frame) { return static_cast<float>(frame + 1) / 8192.f; };
+    engine::recording_recovery::LaunchTake launch;
+    {
+        StoreError opened{};
+        auto store = Store::open(file, opened);
+        check(store != nullptr, "recovered gaps: open the project for the engine's recorder");
+        if (!store)
+            return;
+        // Declared before the Session, so that the writer never outlives them.
+        std::atomic<unsigned> spaceChecks{0};
+        std::atomic<bool> holdWriter{true};
+        engine::Session session;
+        struct Release {
+            std::atomic<bool> &hold;
+            ~Release() { hold.store(false); }
+        } release{holdWriter};
+        engine::SessionSpec format{2, 48000, static_cast<int>(block)};
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store, {}, format)) {
+            check(false, "recovered gaps: load the project into the engine");
+            return;
+        }
+        engine::AudioRecordingSpec request;
+        request.workFolder = root;
+        request.sampleRate = 48000;
+        request.maxFrames = block;
+        request.ringFrames = 2 * block;
+        request.targets = {{4, {0}}};
+        request.freeSpace = [&](const fs::path &) -> std::optional<std::uintmax_t> {
+            if (spaceChecks.fetch_add(1) > 0)
+                while (holdWriter.load())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return std::uintmax_t{1} << 40;
+        };
+        if (!adi::recording::configureRecovery(*store, request, error) || !session.startRecording(request, error)) {
+            check(false, error.c_str());
+            return;
+        }
+        session.transport().locate(songStart);
+        session.transport().play();
+        std::array<float, block> source{};
+        const float *inputs[]{source.data()};
+        std::array<float, 2 * block> out{};
+        float *outputs[]{out.data(), out.data() + block};
+        std::uint64_t stream = 0;
+        const auto feed = [&] {
+            for (std::uint32_t frame = 0; frame < block; ++frame)
+                source[frame] = sample(stream + frame);
+            engine::AudioIo io;
+            io.in = inputs;
+            io.numIn = 1;
+            io.out = outputs;
+            io.numOut = 2;
+            io.frames = static_cast<int>(block);
+            io.streamTimeSamples = static_cast<std::int64_t>(stream);
+            session.process(io);
+            stream += block;
+        };
+        // Two blocks fill the ring; the next three find no room: one gap of 384 frames (8 ms) at frame 256.
+        for (int count = 0; count < 5; ++count)
+            feed();
+        holdWriter.store(false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (session.recording().queuedFrames() != 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (int count = 0; count < 2; ++count)
+            feed();
+        session.recording().stop();
+        engine::AudioIo idle;
+        idle.frames = 1;
+        idle.out = outputs;
+        idle.numOut = 2;
+        session.process(idle);
+        std::optional<engine::AudioRecordingResult> recorded;
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+             !recorded && std::chrono::steady_clock::now() < until;) {
+            recorded = session.recording().poll();
+            if (!recorded)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(recorded && recorded->failure == engine::RecordingFailure::None && recorded->frames == total &&
+                  recorded->gaps().size() == 1,
+              "recovered gaps: the slow disk left one gap in the take, which went on");
+        if (!recorded || recorded->gaps().size() != 1)
+            return;
+        launch.directory = recorded->directory();
+        launch.recordingId = recorded->recordingId();
+        launch.sourceProject = request.sourceProject;
+        launch.projectUuid = request.recoveryProjectUuid;
+        launch.tracks = {4};
+    } // The take stays on disk, unplaced, as a crash leaves it; the project is closed.
+    auto doc = ui::ProjectDocument::open(file, false, {}, error);
+    check(doc != nullptr, "recovered gaps: reopen the project");
+    if (!doc)
+        return;
+    check(doc->startTakeRecovery(launch), "recovered gaps: start recovering the take");
+    check(doc->settleRecording(), "recovered gaps: the recovery lands");
+    const auto landed = doc->takeLanded();
+    if (landed)
+        std::printf("recovered gaps: %s\n", landed->message.c_str());
+    check(landed && landed->ok && landed->clips.size() == 1 &&
+              landed->message.rfind("Recovered the interrupted audio recording.", 0) == 0 &&
+              landed->message.find(" The disk could not keep up once: 8 ms of input is silence in the take, at "
+                                   "0:12.0 in the song.") != std::string::npos,
+          "recovered gaps: the recovered take lands and says its gap, as a live take does");
+    if (!landed || landed->clips.size() != 1)
+        return;
+    SQLite::Statement take(doc->store().db(), "SELECT m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                              "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+    take.bind(1, landed->clips.front());
+    if (!take.executeStep()) {
+        check(false, "recovered gaps: the take has a file");
+        return;
+    }
+    audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(take.getColumn(0).getString()));
+    std::vector<float> heard(static_cast<std::size_t>(saved.frames()));
+    bool exact = saved.channels() == 1 && saved.frames() == total &&
+                 saved.read(heard.data(), static_cast<std::uint32_t>(heard.size())) == heard.size();
+    for (std::size_t frame = 0; exact && frame < heard.size(); ++frame)
+        exact = heard[frame] == (frame >= 256 && frame < 640 ? 0.f : sample(frame));
+    check(exact, "recovered gaps: the placed take holds the input at its time and silence in the gap");
 }
 void mixedRecordingLatency(const std::filesystem::path &dir) {
     constexpr int rate = 48000, frames = 64, reportedSamples = 32;
@@ -7784,6 +8477,25 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
+        test::TempDirectory dir("ui_document", "refused-block");
+        refusedDeviceBlockKeepsTakeTime(dir.path());
+        refusedDeviceBlockKeepsTakeTime(dir.path(), true);
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--recording-review-latency-only") {
+        test::TempDirectory songStart("ui_document", "latency-at-song-start");
+        test::TempDirectory shortMixed("ui_document", "short-mixed-latency");
+        test::TempDirectory loopLatency("ui_document", "loop-latency");
+        test::TempDirectory loopPassCount("ui_document", "loop-pass-count");
+        recordWithDeviceLatency(songStart.path(), 0);
+        recordMidiWhenAudioFallsBeforeSongStart(shortMixed.path());
+        loopRecordWithDeviceLatency(loopLatency.path());
+        loopRecordCountsAudiblePasses(loopPassCount.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--midi-loop-only") {
         test::TempDirectory directory("ui_document", "midi-loop");
         arrangementMidiLoopRecord(directory.path() / "midi-only.adi", false);
@@ -7924,6 +8636,19 @@ int main(int argc, char **argv) {
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
         test::TempDirectory latencyDir("ui_document", "latency");
         recordWithDeviceLatency(latencyDir.path());
+        test::TempDirectory songStartLatencyDir("ui_document", "latency-at-song-start");
+        recordWithDeviceLatency(songStartLatencyDir.path(), 0);
+        test::TempDirectory shortMixedDir("ui_document", "short-mixed-latency");
+        recordMidiWhenAudioFallsBeforeSongStart(shortMixedDir.path());
+        test::TempDirectory wholeTakeDir("ui_document", "whole-take");
+        takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
+        test::TempDirectory refusedBlockDir("ui_document", "refused-block");
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path());
+        refusedDeviceBlockKeepsTakeTime(refusedBlockDir.path(), true);
+        test::TempDirectory dropoutsDir("ui_document", "dropouts");
+        dropoutsWhileRecordingAreSaid(dropoutsDir.path());
+        test::TempDirectory recoveredGapsDir("ui_document", "recovered-gaps");
+        recoveredTakeSaysItsGaps(recoveredGapsDir.path());
         test::TempDirectory mixedLatencyDir("ui_document", "mixed-latency");
         mixedRecordingLatency(mixedLatencyDir.path());
         test::TempDirectory refusedPublicationDir{"ui_document", "recording_publication_refused"};
@@ -7936,6 +8661,10 @@ int main(int argc, char **argv) {
         deviceRecordingGap(oversizedDir.path(), true);
         test::TempDirectory loopDir("ui_document", "loop");
         loopRecord(loopDir.path());
+        test::TempDirectory loopLatencyDir("ui_document", "loop-latency");
+        loopRecordWithDeviceLatency(loopLatencyDir.path());
+        test::TempDirectory loopPassCountDir("ui_document", "loop-pass-count");
+        loopRecordCountsAudiblePasses(loopPassCountDir.path());
         test::TempDirectory changedLoopClockDir("ui_document", "changed-loop-clock");
         loopRecord(changedLoopClockDir.path(), true);
         test::TempDirectory refusedLoopDir("ui_document", "loop-publication-refused");

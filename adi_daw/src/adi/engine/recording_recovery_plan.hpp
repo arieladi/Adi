@@ -2,7 +2,9 @@
 #pragma once
 #include "adi/engine/audio_recording.hpp"
 #include "adi/media/publish_file.hpp"
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace adi::engine::recording_recovery {
 // Versioned, immutable pre-capture intent. Target i owns only take-i.wav; no
@@ -63,6 +65,16 @@ struct TakeStart {
 [[nodiscard]] std::string writeStart(const std::filesystem::path& directory,
                                      std::string_view recordingId,
                                      std::int64_t startSample, const RecordingPunchWindow& = {});
+// ADR-0271 d13/d14: the gaps written into the take, so that a take recovered
+// after a crash still says them. gaps.json is replaced as gaps appear or grow, by
+// the writer, never the callback. It is advisory: the audio holds the silence
+// either way, so a missing note is a take without gaps and a damaged one refuses
+// only itself (the caller recovers the audio and warns). At most maxNotedGaps.
+inline constexpr std::size_t maxNotedGaps = 2048;
+void writeGaps(const std::filesystem::path& directory, std::string_view recordingId,
+               std::span<const RecordedGap> gaps);
+[[nodiscard]] std::vector<RecordedGap> readGaps(const std::filesystem::path& directory,
+                                                std::string_view recordingId);
 // Acquires the exclusive lifetime marker BEFORE reading any recovery metadata.
 // Active captures, unknown fields/versions/files, links/reparse points and
 // changed take identities refuse. Missing start.json is a valid unstarted plan.

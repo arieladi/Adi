@@ -17,10 +17,14 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/scan_process.hpp"
+#include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <exception>
 #include <array>
+#include <atomic>
+#include <optional>
+#include <span>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -47,12 +51,14 @@ struct Fixture {
     static float sample(std::size_t frame){return static_cast<float>(frame%17)/32-0.25f;}
     AudioRecordingResult capture(bool two=false,Precision precision=Precision::Float32,bool loop=false,int totalFrames=300,
         const std::filesystem::path& workFolder={},std::int64_t startSample=512,
-        bool recoverable=false,audio::WavFormat encoding=audio::WavFormat::Float32,std::int64_t loopEnd=640) {
+        bool recoverable=false,audio::WavFormat encoding=audio::WavFormat::Float32,std::int64_t loopEnd=640,
+        std::int64_t placementOffsetSamples=0) {
         Session session;SessionSpec format{2,48000,128};format.precision=precision;session.graph().setFadeFrames(0);
         if(!session.load(*store,{},format))throw std::runtime_error(session.error());
         AudioRecordingSpec request;request.workFolder=workFolder.empty()?temporary.path():workFolder;request.sampleRate=48000;request.maxFrames=128;request.ringFrames=4096;request.targets={{21,{0}}};if(two)request.targets.push_back({22,{0}});
         if(loop)request.loop=AudioRecordingLoop{512,loopEnd,8};
         request.format=encoding;
+        request.placementOffsetSamples=placementOffsetSamples;
         std::string error;
         if(recoverable && !recording::configureRecovery(*store,request,error))throw std::runtime_error(error);
         if(!session.startRecording(request,error))throw std::runtime_error(error);
@@ -97,8 +103,10 @@ void latencyCompensatedPlacement() {
     constexpr std::uint32_t frames=128;
     const auto offset=driver.input+driver.output+std::llround(driver.errorCompensationMs*rate/1000.0);
     check(offset==688,"simulated input, output and 1 ms driver error total 688 samples");
-    struct Case {std::int64_t offset,position;};
-    for(const auto test:{Case{offset,112},Case{0,capturedAt},Case{-24,824},Case{offset+capturedAt,0}}) {
+    // A correction that reaches before the song's start cannot move the clip there. The clip starts
+    // at the song's start and hides the samples before it, so what was played stays in time.
+    struct Case {std::int64_t offset,position,hidden;};
+    for(const auto test:{Case{offset,112,0},Case{0,capturedAt,0},Case{-24,824,0},Case{capturedAt+40,0,40}}) {
         Fixture f;
         auto recorded=f.capture(false,Precision::Float32,false,frames,{},capturedAt);
         const std::array<recording::ClipIds,1> ids={{{7,8,"Latency placement"}}};
@@ -112,12 +120,112 @@ void latencyCompensatedPlacement() {
         const auto heard=f.play(Precision::Float32);
         bool exact=recorded.startSample==capturedAt && recorded.frames==frames;
         for(std::size_t frame=0;frame<heard.size();++frame) {
-            const auto local=static_cast<std::int64_t>(frame)-test.position;
-            const auto expected=local>=0 && local<frames ? Fixture::sample(static_cast<std::size_t>(local)) : 0.0f;
+            const auto local=static_cast<std::int64_t>(frame)-test.position+test.hidden;
+            const auto expected=local>=test.hidden && local<frames ? Fixture::sample(static_cast<std::size_t>(local)) : 0.0f;
             exact=exact && heard[frame]==expected;
         }
-        check(exact,"corrected song position shifts the whole take without changing its recorded samples");
+        check(exact,"corrected song position shifts the take without changing its recorded samples");
     }
+    {
+        Fixture f;
+        auto recorded=f.capture(false,Precision::Float32,false,frames,{},capturedAt);
+        const std::array<recording::ClipIds,1> ids={{{7,8,"Latency placement"}}};
+        const auto early=recording::prepareCommit(*f.store,recorded,ids,capturedAt+frames);
+        check(!early.ok && early.error.find("latency")!=std::string::npos &&
+              std::filesystem::is_regular_file(recorded.tracks[0].file),
+              "a take that ended before its corrected start is refused by name and its recording kept");
+    }
+    using Range=std::optional<RecordedPass>;
+    const auto same=[](const Range& range,std::uint64_t source,std::uint64_t count,std::int64_t first) {
+        return range && range->sourceStartFrame==source && range->frames==count &&
+               range->timelineStartSample==first && range->timelineEndSample==first+static_cast<std::int64_t>(count);
+    };
+    check(same(recordingPlacementRange(0,512,192,{}),192,320,0) && same(recordingPlacementRange(100,512,192,{}),92,420,0) &&
+          same(recordingPlacementRange(192,512,192,{}),0,512,0) && same(recordingPlacementRange(1000,512,192,{}),0,512,808) &&
+          same(recordingPlacementRange(0,512,-48,{}),0,512,48) && !recordingPlacementRange(0,192,192,{}),
+          "an unpunched take keeps its sample mapping when the correction crosses the song's start");
+    constexpr auto ceiling=std::numeric_limits<std::int64_t>::max();
+    RecordingPunchWindow punch;
+    punch.in=RecordingPunchWindow::Boundary{10,2402};
+    check(!recordingPlacementRange(0,64,ceiling,punch) &&
+          same(recordingPlacementRange(0,static_cast<std::uint64_t>(ceiling),ceiling-11,punch),
+               static_cast<std::uint64_t>(ceiling)-1,1,10) &&
+          !recordingPlacementRange(0,64,std::numeric_limits<std::int64_t>::min(),punch),
+          "punch placement handles extreme corrections and a source offset close to the signed limit");
+    AudioRecordingPreview preview;
+    preview.placementOffsetSamples=192;
+    const auto drawn=preview.latestPass(512);
+    const auto kept=preview.latestPass(512,std::int64_t{0});
+    check(drawn.startSample==0 && drawn.sourceStartFrame==192 && drawn.frames==320 &&
+          kept.startSample==0 && kept.sourceStartFrame==0 && kept.frames==512,
+          "the live waveform skips the hidden samples, and a track that keeps its monitoring latency shows all");
+    // A loop pass keeps the timeline it was heard at and reads the file the round trip later:
+    // into the next pass, past the end for none but the last, before the start for none.
+    const RecordedPass firstPass{0,100,40,140},middlePass{100,100,40,140},lastPass{200,30,40,70};
+    check(same(loopPassPlacement(firstPass,230,20),20,100,40) && same(loopPassPlacement(middlePass,230,20),120,100,40) &&
+          same(loopPassPlacement(lastPass,230,20),220,10,40) && !loopPassPlacement(lastPass,230,30) &&
+          same(loopPassPlacement(firstPass,230,-20),0,80,60) && same(loopPassPlacement(lastPass,230,0),200,30,40),
+          "a loop pass reads the file the correction later, and a last pass shorter than it holds nothing");
+    AudioRecordingPreview loopPreview;
+    loopPreview.loop=AudioRecordingLoop{40,140};
+    loopPreview.startSample=40;
+    loopPreview.placementOffsetSamples=20;
+    const auto growing=loopPreview.latestPass(110),wrapped=loopPreview.latestPass(230),early=loopPreview.latestPass(15);
+    const auto keptLoop=loopPreview.latestPass(230,std::int64_t{0});
+    check(growing.startSample==40 && growing.sourceStartFrame==20 && growing.frames==90 &&
+          wrapped.startSample==40 && wrapped.sourceStartFrame==220 && wrapped.frames==10 && early.frames==0 &&
+          keptLoop.startSample==40 && keptLoop.sourceStartFrame==200 && keptLoop.frames==30,
+          "the live waveform of a loop take shows each pass as it was heard");
+}
+void latencyBeforeSongKeepsOtherTracks() {
+    constexpr std::int64_t offset=192;
+    constexpr int frames=128;
+    Fixture fixture;
+    auto& store=*fixture.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Keys')");
+    auto recorded=fixture.capture(true,Precision::Float32,false,frames,{},0);
+    recorded.tracks.at(1).placementOffsetSamples=0;
+    const std::array<recording::ClipIds,2> ids{{{7,8,"Compensated"},{9,10,"Uncompensated"}}};
+    const std::array<notes::NoteValues,1> notes{{{.start=0,.duration=20,.id=9,.key=60,.velocity=90}}};
+    const std::array<recording::MidiLinearTake,1> midi{{{23,11,0,240,"Keys",notes,{}}}};
+    const auto before=digestProject(store).text;
+    auto prepared=recording::prepareCommit(store,recorded,ids,midi,offset);
+    check(prepared.ok && prepared.placedAudioClips==std::vector<std::int64_t>{9} && prepared.midiLandings.size()==1,
+          "an audio take before song zero is skipped while valid audio and MIDI remain in the same recording step");
+    if(prepared.ok) {
+        const auto landed=recording::commit(store,prepared);
+        check(landed.ok && store.db().execAndGet("SELECT count(*) FROM clips WHERE id IN (9,11)").getInt()==2 &&
+              store.db().execAndGet("SELECT count(*) FROM clips WHERE track_id=21").getInt()==0 &&
+              std::filesystem::is_regular_file(recorded.tracks.at(0).file),
+              "only the placeable tracks land, and the excluded track's original WAV survives");
+        check(landed.ok && History(store).undo().ok && digestProject(store).text==before,
+              "one Undo removes the placeable audio and MIDI together");
+    }
+    auto empty=fixture.capture(false,Precision::Float32,false,frames,{},0);
+    const std::array<recording::ClipIds,1> single{{ids.front()}};
+    const auto beforeStart=recording::prepareCommit(store,empty,single,midi,offset);
+    check(!beforeStart.ok && beforeStart.audioOutsidePunch && std::filesystem::is_regular_file(empty.tracks.at(0).file),
+          "an entirely excluded audio take identifies valid out-of-range placement for MIDI fallback");
+    empty.frames=0;
+    const auto noFrames=recording::prepareCommit(store,empty,single,midi,0);
+    check(!noFrames.ok && !noFrames.audioOutsidePunch && noFrames.error.find("not a completed attachable take")!=std::string::npos,
+          "an empty recording reports no attachable take instead of a latency placement failure");
+    empty.discard();
+    recorded.discard();
+}
+void loopPreviewWithNegativeCorrection() {
+    AudioRecordingPreview preview;
+    preview.loop=AudioRecordingLoop{40,140};
+    preview.startSample=40;
+    preview.placementOffsetSamples=-20;
+    const auto beforeWrap=preview.latestPass(90);
+    const auto onWrap=preview.latestPass(100);
+    const auto afterWrap=preview.latestPass(110);
+    check(beforeWrap.startSample==60 && beforeWrap.sourceStartFrame==0 && beforeWrap.frames==70 &&
+          onWrap.startSample==60 && onWrap.sourceStartFrame==0 && onWrap.frames==80,
+          "F3: a negative offset never shows the next pass before the transport wraps");
+    check(afterWrap.startSample==40 && afterWrap.sourceStartFrame==80 && afterWrap.frames==10,
+          "F3: a negative offset draws only the part of the new pass already heard at the playhead");
 }
 void midiLinearTakes() {
     Fixture fixture;
@@ -1489,6 +1597,81 @@ void loopSinglePassBoundaries() {
             "single loop pass still owns one complete Undo group");
     }
 }
+void loopEmptyCorrectedTrack() {
+    Fixture fixture;
+    auto previous=fixture.capture(false,Precision::Float32,false,100);
+    const std::array<recording::ClipIds,1> previousIds={{{7,8,"Original"}}};
+    auto original=recording::prepareCommit(*fixture.store,previous,previousIds);
+    if(!original.ok || !recording::commit(*fixture.store,original).ok)
+        throw std::runtime_error("could not prepare overlapping audio for the empty loop pass");
+    const auto before=digestProject(*fixture.store).text;
+    auto captured=fixture.capture(true,Precision::Float32,true,100);
+    captured.tracks.at(0).placementOffsetSamples=192;
+    captured.tracks.at(1).placementOffsetSamples=0;
+    { // The two recorded tracks must have different content identities.
+        audio::WavWriter writer(captured.tracks.at(0).file,48000,1,audio::WavFormat::Float32);
+        std::array<float,100> separate{};
+        separate.fill(0.75f);
+        writer.write(separate.data(),static_cast<std::uint32_t>(separate.size()));
+        writer.close();
+    }
+    auto prepared=recording::prepareLoopCommit(*fixture.store,captured,loopIds(captured));
+    if(!prepared.ok)throw std::runtime_error(prepared.error);
+    const auto committed=recording::commit(*fixture.store,prepared);
+    auto& db=fixture.store->db();
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+          "WHERE c.id=7 AND c.track_id=21 AND c.lane_id IS NULL AND a.src_start_frames=0 AND a.src_len_frames=100").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id IS NOT NULL").getInt()==1,
+          "F3: the track with an audible pass lands while the empty track keeps its existing comp");
+    // The audible track and the existing clip have identical 100-frame PCM,
+    // so they share its owned media. The distinct excluded track stays private.
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM media_files WHERE id=300").getInt()==0 &&
+          std::filesystem::is_regular_file(captured.tracks.at(0).file),
+          "F3: the empty track keeps its private WAV and does not publish an unused media row");
+    check(committed.ok && History(*fixture.store).undo().ok && digestProject(*fixture.store).text==before,
+          "F3: one Undo removes the sole audible pass and restores the exact starting project");
+}
+void recoverSubTickLoopTail() {
+    Fixture fixture;
+    constexpr std::int64_t offset=3;
+    // A genuine sub-tick sample needs a sufficiently slow clock with ADI's
+    // large PPQ. The raw boundaries are even and representable, but the
+    // corrected tail ends one frame beyond the exact loop start.
+    const double bpm=60.0*48000.0/(2.0*static_cast<double>(textproj::kPPQ));
+    {
+        SQLite::Statement tempo(fixture.store->db(),
+            "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,?) ON CONFLICT(pos_ticks) DO UPDATE SET bpm=excluded.bpm");
+        tempo.bind(1,bpm);
+        tempo.exec();
+    }
+    const auto root=fixture.temporary.path()/"sub-tick-recovery";
+    std::filesystem::path original;
+    {
+        auto captured=fixture.capture(false,Precision::Float32,true,132,root,512,true,audio::WavFormat::Float32,640,offset);
+        if(!captured.hasAttachableAudio())throw std::runtime_error("could not capture the two-pass recovery fixture");
+        original=captured.directory();
+    }
+    const auto project=fixture.store->path();
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store=Store::open(project,error);
+    if(!fixture.store)throw std::runtime_error(toString(error));
+    auto recovered=recording::recoverInterrupted(*fixture.store,root,original);
+    if(recovered.status!=recording::RecoveryStatus::Ready)throw std::runtime_error(recovered.error);
+    const auto& take=recovered.capture;
+    check(take.recovered() && take.passes().size()==2 && take.passes().back().frames==4 && take.placementOffsetSamples==offset,
+          "F3: reopen a stopped two-pass capture with the original correction from its recovery plan");
+    auto edit=recording::prepareLoopCommit(*fixture.store,take,loopIds(take));
+    const auto committed=recording::commit(*fixture.store,edit);
+    auto& db=fixture.store->db();
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+          "WHERE c.lane_id IS NOT NULL AND a.src_start_frames=3 AND a.src_len_frames=128").getInt()==1,
+          "F3: a recovered sub-tick tail never throws away the full earlier pass");
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+          "WHERE c.lane_id IS NOT NULL AND c.time_base=1 AND a.src_start_frames=131 AND a.src_len_frames=1").getInt()==1,
+          "F3: a recovered one-frame corrected tail fits exactly in a linear take lane");
+}
 void loopAtomicRefusalAndDedup() {
     Fixture fixture;auto recorded=fixture.capture(true,Precision::Float32,true,448);const auto ids=loopIds(recorded);
     const auto before=digestProject(*fixture.store).text;auto& db=fixture.store->db();
@@ -1513,11 +1696,12 @@ void loopAtomicRefusalAndDedup() {
     fresh.discard();
 }
 
-void mixedAudioAndMidiLoopUndo() {
+void mixedAudioAndMidiLoopUndo(std::int64_t correction=0) {
     Fixture fixture;
     auto& store=*fixture.store;
     store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Loop Instrument')");
     auto recorded=fixture.capture(false,Precision::Float32,true,256);
+    recorded.placementOffsetSamples=correction;
     const auto audioIds=loopIds(recorded);
     const auto start=fixtureTicks(512),length=fixtureTicks(640)-start;
     const std::array<notes::NoteValues,1> first{{{.start=12,.duration=24,.id=1,.key=60,.velocity=96}}};
@@ -1541,12 +1725,16 @@ void mixedAudioAndMidiLoopUndo() {
     if(!committed.ok)throw std::runtime_error(committed.error);
     const auto audioLanes=[&]{return store.db().execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt();};
     const auto midiCount=[&]{return notes::captureNotes(store,210).records().size();};
-    check(committed.groupTxnIds.size()==2 && audioLanes()==2 && midiCount()==2,
-          "mixed loop landing publishes one shared Undo group per pass");
+    const int expectedLanes=correction==0?2:correction==256?0:1;
+    check(committed.groupTxnIds.size()==2 && audioLanes()==expectedLanes && midiCount()==2 &&
+          (expectedLanes>0 || (edit.audioOutsidePunch && std::filesystem::is_regular_file(recorded.tracks.front().file))),
+          "mixed loop landing keeps one group per changed pass when some or all audio precedes its corrected start");
     const auto after=digestProject(store).text;
     History history(store);
-    check(history.undo().ok && audioLanes()==1 && midiCount()==1,
-          "the first Undo retains the exact audio lane and MIDI note from pass one");
+    const int expectedFirstAudio=correction>=0 && correction<256?1:0;
+    check(history.undo().ok && audioLanes()==expectedFirstAudio && midiCount()==1 &&
+          store.db().execAndGet("SELECT count(*) FROM media_files").getInt()==expectedFirstAudio,
+          "the first Undo retains only the material and media introduced in pass one");
     check(history.undo().ok && digestProject(store).text==before,
           "the second Undo restores the original project");
     check(history.redo().ok && history.redo().ok && digestProject(store).text==after,
@@ -1840,6 +2028,160 @@ void discardOwnedTake() {
           "discard closes the take owner and removes the complete private directory");
     if(discarded)std::printf("discard: %s\n",discarded.message().c_str());
 }
+// A recovery note that cannot be written makes the take unrecoverable after a crash; it must
+// not lose the take itself, whose audio was writable (the second reading of the reviews, N5).
+void unwritableRecoveryNoteKeepsTheTake() {
+    namespace fs=std::filesystem;
+    Fixture fixture;
+    Session session;
+    SessionSpec format{2,48000,128};
+    session.graph().setFadeFrames(0);
+    if(!session.load(*fixture.store,{},format))throw std::runtime_error(session.error());
+    const auto folder=fixture.temporary.path()/"unwritable-note";
+    fs::create_directories(folder);
+    AudioRecordingSpec request;
+    request.workFolder=folder;
+    request.sampleRate=48000;
+    request.maxFrames=128;
+    request.ringFrames=4096;
+    request.targets={{21,{0}}};
+    std::string error;
+    if(!recording::configureRecovery(*fixture.store,request,error) || !session.startRecording(request,error))
+        throw std::runtime_error(error);
+    // Damage the plan before the first block: the writer's note of the take's start refuses it.
+    bool damaged=false;
+    for(const auto& entry:fs::directory_iterator(folder)) {
+        if(!fs::is_regular_file(entry.path()/"take.json"))continue;
+        std::ofstream(entry.path()/"take.json",std::ios::binary|std::ios::trunc)<<"not a plan";
+        damaged=true;
+    }
+    check(damaged,"the recoverable take wrote its plan before the first block");
+    session.transport().locate(512);
+    session.transport().play();
+    std::array<float,128> source{};
+    const float* inputs[]={source.data()};
+    std::array<float,256> out{};
+    float* outputs[]={out.data(),out.data()+128};
+    constexpr std::uint32_t total=300;
+    for(std::uint32_t stream=0;stream<total;) {
+        const auto count=std::min<std::uint32_t>(128,total-stream);
+        for(std::uint32_t frame=0;frame<count;++frame)
+            source[frame]=Fixture::sample(static_cast<std::size_t>(stream)+frame);
+        AudioIo io;io.in=inputs;io.numIn=1;io.out=outputs;io.numOut=2;io.frames=static_cast<int>(count);io.streamTimeSamples=stream;
+        session.process(io);
+        stream+=count;
+    }
+    session.recording().stop();
+    AudioIo idle;idle.frames=1;idle.out=outputs;idle.numOut=2;
+    session.process(idle);
+    auto recorded=finish(session.recording());
+    check(recorded.failure==RecordingFailure::None && recorded.hasAttachableAudio() && recorded.frames==total,
+          "a refused recovery note keeps the take");
+    check(!recorded.recoveryWarning().empty(),"the take says it cannot be recovered after a crash");
+    if(recorded.hasAttachableAudio()) {
+        std::vector<float> heard(total);
+        audio::WavReader reader(recorded.tracks.at(0).file);
+        bool same=reader.read(heard.data(),total)==total;
+        for(std::size_t frame=0;frame<heard.size();++frame)
+            same=same && heard[frame]==Fixture::sample(frame);
+        check(same,"every recorded sample is in the kept take");
+    }
+    (void)recorded.discard();
+}
+// ADR-0271 d13/d14: a take recovered after a crash still says where the disk could not keep
+// up. The writer notes its gaps beside the take; a damaged note costs only its words.
+void recoveredTakeKeepsItsGaps() {
+    namespace fs=std::filesystem;
+    Fixture fixture;
+    // The writer's free-space check stands in for a slow disk: after the start's own check it
+    // holds the writer until released, so the small ring fills and later input becomes a gap.
+    // Declared before the Session, so that the writer never outlives them.
+    std::atomic<unsigned> spaceChecks{0};
+    std::atomic<bool> holdWriter{true};
+    Session session;
+    struct Release {
+        std::atomic<bool>& hold;
+        ~Release(){hold.store(false);}
+    } release{holdWriter};
+    SessionSpec format{2,48000,128};
+    session.graph().setFadeFrames(0);
+    if(!session.load(*fixture.store,{},format))throw std::runtime_error(session.error());
+    const auto root=fixture.temporary.path()/"gap-notes";
+    fs::create_directories(root);
+    AudioRecordingSpec request;
+    request.workFolder=root;
+    request.sampleRate=48000;
+    request.maxFrames=128;
+    request.ringFrames=256;
+    request.targets={{21,{0}}};
+    request.freeSpace=[&](const fs::path&)->std::optional<std::uintmax_t> {
+        if(spaceChecks.fetch_add(1)>0)
+            while(holdWriter.load())std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return std::uintmax_t{1}<<40;
+    };
+    std::string error;
+    if(!recording::configureRecovery(*fixture.store,request,error) || !session.startRecording(request,error))
+        throw std::runtime_error(error);
+    session.transport().locate(512);
+    session.transport().play();
+    std::array<float,128> source{};
+    const float* inputs[]={source.data()};
+    std::array<float,256> out{};
+    float* outputs[]={out.data(),out.data()+128};
+    std::uint32_t stream=0;
+    const auto block=[&] {
+        for(std::uint32_t frame=0;frame<128;++frame)
+            source[frame]=Fixture::sample(static_cast<std::size_t>(stream)+frame);
+        AudioIo io;io.in=inputs;io.numIn=1;io.out=outputs;io.numOut=2;io.frames=128;io.streamTimeSamples=stream;
+        session.process(io);
+        stream+=128;
+    };
+    // Two blocks fill the ring; the next three find no room: one gap of 384 frames at 768.
+    for(int count=0;count<5;++count)block();
+    holdWriter.store(false);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(session.recording().queuedFrames()!=0 && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(session.recording().queuedFrames()==0,"the released writer catches up");
+    for(int count=0;count<2;++count)block();
+    session.recording().stop();
+    AudioIo idle;idle.frames=1;idle.out=outputs;idle.numOut=2;
+    session.process(idle);
+    constexpr std::uint64_t total=7*128;
+    const auto sameGap=[](std::span<const RecordedGap> gaps) {
+        return gaps.size()==1 && gaps[0].sourceStartFrame==256 && gaps[0].frames==384 &&
+               gaps[0].timelineStartSample==512+256;
+    };
+    fs::path directory;
+    {
+        auto recorded=finish(session.recording());
+        directory=recorded.directory();
+        check(recorded.failure==RecordingFailure::None && recorded.frames==total && sameGap(recorded.gaps()),
+              "the slow disk left one gap in the take, which goes on");
+        check(fs::is_regular_file(directory/"gaps.json"),"the writer noted the gap beside the take");
+    } // The take stays on disk, unplaced, as a crash leaves it.
+    auto recovered=recording::recoverInterrupted(*fixture.store,root,directory);
+    check(recovered.status==recording::RecoveryStatus::Ready,
+          recovered.error.empty()?"recover the take with a gap":recovered.error.c_str());
+    if(recovered.status==recording::RecoveryStatus::Ready) {
+        check(recovered.capture.frames==total && sameGap(recovered.capture.gaps()) &&
+              recovered.capture.recoveryWarning().empty(),
+              "a take recovered after a crash still knows where the disk could not keep up");
+        std::vector<float> heard(total);
+        audio::WavReader reader(recovered.capture.tracks.at(0).file);
+        bool same=reader.read(heard.data(),static_cast<std::uint32_t>(total))==total;
+        for(std::size_t frame=0;frame<heard.size();++frame)
+            same=same && heard[frame]==(frame>=256 && frame<640 ? 0.f : Fixture::sample(frame));
+        check(same,"the recovered audio holds the input before and after the gap at its time, and silence in it");
+    }
+    recovered=recording::RecoveryTake{};
+    std::ofstream(directory/"gaps.json",std::ios::binary|std::ios::trunc)<<"not a note";
+    auto again=recording::recoverInterrupted(*fixture.store,root,directory);
+    check(again.status==recording::RecoveryStatus::Ready && again.capture.frames==total &&
+              again.capture.gaps().empty() &&
+              again.capture.recoveryWarning().find("is not known")!=std::string::npos,
+          "a damaged gaps note does not stop the recovery, and the recovery says what it does not know");
+}
 void recoverRf64() {
     namespace fs=std::filesystem;
     Fixture fixture;
@@ -2067,7 +2409,7 @@ int main(int argc,char** argv){try{
         std::printf("%d checks, %d failures\n",checks,failures);
         return failures?1:0;
     }
-    latencyCompensatedPlacement();
+    latencyCompensatedPlacement();latencyBeforeSongKeepsOtherTracks();loopPreviewWithNegativeCorrection();
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
     repeatedPunchCrossfade();
@@ -2077,10 +2419,10 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
-    mixedAudioAndMidiLoopUndo();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
+    mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
-    recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();recoverRf64();refuseReboundRecoveryFile();
+    recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
     recoverAfterProcessExit(media::pathFromUtf8(argv[0]));

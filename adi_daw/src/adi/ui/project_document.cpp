@@ -4244,7 +4244,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             return false;
         }
     }
-    spec.placementOffsetSamples = spec.loop ? 0 : deviceLatencySamples;
+    // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
+    spec.placementOffsetSamples = deviceLatencySamples;
     spec.sampleRate = static_cast<std::uint32_t>(std::lround(engineRate_));
     spec.maxFrames = static_cast<std::uint32_t>(std::max<std::int32_t>(1, engineFrames_));
     spec.format = format;
@@ -4267,7 +4268,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                      ". Choose an enabled input under Audio From.";
             return false;
         }
-        const bool keep = !spec.loop && track->recording.keepMonitoringLatency &&
+        const bool keep = track->recording.keepMonitoringLatency &&
                           recordState(states, id).monitor != Monitor::Off;
         spec.targets.push_back({id, std::vector<std::uint32_t>(channels.begin(), channels.end()),
                                 keep ? std::optional<std::int64_t>{0} : std::nullopt});
@@ -4309,6 +4310,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return false;
     }
     recording_ = true;
+    dropoutsAtStart_ = deviceDropouts();
+    dropoutNote_.clear();
     session_.setRecordingForDevices(true); // SC-333
     session_.setAutomationWriteState(automationArmed(), true);
     error_.clear();
@@ -4422,20 +4425,69 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
 std::optional<ProjectDocument::TakeLanded> ProjectDocument::takeLanded() {
     auto out = std::move(landed_);
     landed_.reset();
+    if (out && !dropoutNote_.empty())
+        out->message += std::exchange(dropoutNote_, std::string());
     return out;
 }
+std::optional<int> ProjectDocument::deviceDropouts() const {
+    if (!deviceDropoutCount)
+        return std::nullopt;
+    const int count = deviceDropoutCount();
+    return count < 0 ? std::nullopt : std::optional<int>(count);
+}
 namespace {
+// A length or a song position in minutes, seconds and tenths: "1:23.4".
+std::string recordedTime(std::uint64_t frames, std::uint32_t sampleRate) {
+    if (sampleRate == 0)
+        return "0:00.0";
+    const auto tenths = (frames * 10 + sampleRate / 2) / sampleRate;
+    const auto seconds = tenths / 10;
+    auto text = std::to_string(seconds / 60) + ":";
+    if (seconds % 60 < 10)
+        text += "0";
+    return text + std::to_string(seconds % 60) + "." + std::to_string(tenths % 10);
+}
+// A length: milliseconds below ten seconds, else as recordedTime.
+std::string recordedLength(std::uint64_t frames, std::uint32_t sampleRate) {
+    if (sampleRate == 0 || frames >= 10ULL * sampleRate)
+        return recordedTime(frames, sampleRate);
+    return std::to_string((frames * 1000 + sampleRate / 2) / sampleRate) + " ms";
+}
+// ADR-0271 d13: a gap a slow disk left in the take is said when the take lands.
+std::string recordingGaps(const engine::AudioRecordingResult &r) {
+    const engine::RecordedGap *first = nullptr;
+    std::size_t count = 0;
+    std::uint64_t silent = 0;
+    for (const auto &gap : r.gaps())
+        if (gap.diskBacklog) {
+            if (first == nullptr) first = &gap;
+            ++count;
+            silent += gap.frames;
+        }
+    if (first == nullptr) return {};
+    const auto at = static_cast<std::uint64_t>(std::max<std::int64_t>(0, first->timelineStartSample));
+    const auto times = count == 1 ? std::string("once") : std::to_string(count) + " times";
+    return " The disk could not keep up " + times + ": " + recordedLength(silent, r.sampleRate) +
+           (count == 1 ? " of input is silence in the take, at " : " of input in all is silence in the take, the first at ") +
+           recordedTime(at, r.sampleRate) + " in the song.";
+}
 std::string recordingFailure(const engine::AudioRecordingResult &r) {
     using F = engine::RecordingFailure;
     switch (r.failure) {
     case F::None: return {};
     case F::Overflow: return "the input came faster than it could be written, and the take was stopped";
+    case F::DiskFull:
+        return "the recording drive was nearly full, so recording stopped after " + recordedLength(r.frames, r.sampleRate);
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
     case F::UnmeasuredInputGap:
         return "the driver reported missing input without a reliable frame count. The last verified audio ends at take frame " +
                std::to_string(r.frames);
     case F::BlockSize: return "the audio device changed its block size while recording";
-    case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
+    case F::Discontinuity:
+        if (r.skippedInputFrames != 0)
+            return "the audio device skipped " + recordedLength(r.skippedInputFrames, r.sampleRate) +
+                   " of input, so the take was stopped there";
+        return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
     case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
@@ -4447,6 +4499,7 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
 std::string recordingGapNotice(const engine::AudioRecordingResult &recorded) {
     std::string notice;
     for (const auto& gap : recorded.gaps()) {
+        if (gap.diskBacklog) continue;
         notice += " " + std::to_string(gap.frames) + (gap.frames == 1 ? " frame" : " frames") +
                   " of audio lost at take frame " + std::to_string(gap.sourceStartFrame) +
                   " and replaced with silence.";
@@ -4481,7 +4534,7 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
 }
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
     return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
-           retainedCaptureLocation(recorded);
+           recordingGaps(recorded) + retainedCaptureLocation(recorded);
 }
 std::vector<recording::ClipIds> takeClipIds(RowIds &rows, const SnapshotReader &current,
                                            const engine::AudioRecordingResult &take) {
@@ -4661,7 +4714,21 @@ void ProjectDocument::landTake() {
     audioTake_.reset();
     auto midi = std::move(midiRecording_);
     recordingAudio_ = false;
+    // Dropouts the device counted while the take ran: input that never reached ADI, said with the take.
+    const auto dropoutsBefore = std::exchange(dropoutsAtStart_, std::nullopt);
+    dropoutNote_.clear();
+    const bool reportedLoss = audio && (audio->failure == engine::RecordingFailure::UnmeasuredInputGap ||
+        audio->skippedInputFrames != 0 || std::ranges::any_of(audio->gaps(), [](const auto &gap) { return !gap.diskBacklog; }));
+    if (const auto dropoutsAfter = deviceDropouts();
+        audio && !reportedLoss && dropoutsBefore && dropoutsAfter && *dropoutsAfter > *dropoutsBefore) {
+        const auto count = *dropoutsAfter - *dropoutsBefore;
+        dropoutNote_ = count == 1 ? std::string(" The audio device reported a dropout while recording, so part of the "
+                                                "take may be missing.")
+                                  : " The audio device reported " + std::to_string(count) +
+                                        " dropouts while recording, so parts of the take may be missing.";
+    }
     if (std::exchange(cancelTake_, false)) {
+        dropoutNote_.clear();
         landing_ = false;
         if (audio) {
             const auto kept = discardTake(*audio);
@@ -4684,6 +4751,9 @@ void ProjectDocument::landTake() {
         landing_ = false;
         TakeLanded outcome;
         std::vector<std::int64_t> lastPassClips;
+        const auto capturedPasses = audio->passes();
+        std::vector<bool> heardPasses(capturedPasses.size());
+        bool unplacedTrack = false;
         const auto refuse = [&](const std::string &reason) {
             landed_ = TakeLanded{false, {}, attachmentFailure(*audio, reason)};
         };
@@ -4695,11 +4765,17 @@ void ProjectDocument::landTake() {
             lastPassClips.reserve(audio->tracks.size());
             for (const auto &track : audio->tracks) {
                 recording::LoopTrackIds target{rows.next("media_files"), {}, shownTrackName(current, track.trackId)};
-                target.passes.reserve(audio->passes().size());
-                for (std::size_t pass = 0; pass < audio->passes().size(); ++pass)
+                target.passes.reserve(capturedPasses.size());
+                const auto offset = track.placementOffsetSamples.value_or(audio->placementOffsetSamples);
+                std::optional<std::int64_t> last;
+                for (std::size_t pass = 0; pass < capturedPasses.size(); ++pass) {
                     target.passes.push_back({rows.next("lanes"), rows.next("clips"), {}});
-                if (!target.passes.empty())
-                    lastPassClips.push_back(target.passes.back().clip);
+                    if (engine::loopPassPlacement(capturedPasses[pass], audio->frames, offset)) {
+                        heardPasses[pass] = true;
+                        last = target.passes.back().clip;
+                    }
+                }
+                if (last) lastPassClips.push_back(*last);
                 loopIds.push_back(std::move(target));
             }
             const auto placement = hasMidi ? midi->placements(rows, current) : MidiRecording::Placement{};
@@ -4708,6 +4784,7 @@ void ProjectDocument::landTake() {
                 refuse(edit.error);
                 return;
             }
+            unplacedTrack = edit.audioOutsidePunch;
             const auto committed = ops_.commitPrepared(edit.requests, [&](Store &store, Actor actor) {
                 return recording::commit(store, edit, actor);
             });
@@ -4728,7 +4805,8 @@ void ProjectDocument::landTake() {
             SQLite::Statement main(store_->db(),
                                    "SELECT c.id FROM clips p JOIN audio_clips pa ON pa.clip_id=p.id "
                                    "JOIN clips c ON c.track_id=p.track_id AND c.lane_id IS NULL "
-                                   "AND c.pos_ticks=p.pos_ticks AND c.length_ticks=p.length_ticks "
+                                   "AND c.time_base=p.time_base AND c.pos_ticks IS p.pos_ticks AND c.length_ticks IS p.length_ticks "
+                                   "AND c.pos_ns IS p.pos_ns AND c.length_ns IS p.length_ns "
                                    "JOIN audio_clips a ON a.clip_id=c.id AND a.media_id=pa.media_id "
                                    "AND a.src_start_frames=pa.src_start_frames WHERE p.id=?" +
                                    engine::excludeSlotClips(store_->db(), "c.id"));
@@ -4750,16 +4828,20 @@ void ProjectDocument::landTake() {
         }
         outcome.ok = true;
         const auto midiPlacementNotice = std::move(outcome.message);
-        const auto passes = audio->passes().size();
+        const auto passes = std::count(heardPasses.begin(), heardPasses.end(), true);
         outcome.message = passes == 1 ? "Recorded one pass of the loop."
                                       : "Recorded " + std::to_string(passes) + " passes of the loop, a take each.";
+        if (passes == 0 && hasMidi) outcome.message = "Recorded MIDI in the loop.";
         if (audio->recovered()) outcome.message = "Recovered the interrupted loop recording.";
+        if (unplacedTrack)
+            outcome.message += " Some tracks had no audio in a corrected pass." + retainedCaptureLocation(*audio);
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
         if (!midiProblem.empty())
             outcome.message += " MIDI recording ended because " + midiProblem + ".";
         outcome.message += recordingGapNotice(*audio);
+        outcome.message += recordingGaps(*audio);
         outcome.message += midiPlacementNotice;
         landed_ = std::move(outcome);
         return;
@@ -4807,7 +4889,7 @@ void ProjectDocument::pollTakePublication() {
     const auto refuse = [&](const std::string &error) {
         finish({false, {}, attachmentFailure(take.recorded, error)});
     };
-    const auto keepPunchedMidi = [&](const std::string &reason) {
+    const auto keepPlaceableMidi = [&](const std::string &reason) {
         const auto location = retainedCaptureLocation(take.recorded);
         auto outcome = commitMidiTake(*take.midi, {}, location);
         if (outcome.ok)
@@ -4847,7 +4929,7 @@ void ProjectDocument::pollTakePublication() {
                                                        take.recorded.placementOffsetSamples);
             if (!edit.ok) {
                 if (edit.audioOutsidePunch && take.midi)
-                    keepPunchedMidi(edit.error);
+                    keepPlaceableMidi(edit.error);
                 else
                     refuse(edit.error);
                 return;
@@ -4874,7 +4956,7 @@ void ProjectDocument::pollTakePublication() {
         }
         if (!edit.ok) {
             if (edit.audioOutsidePunch && take.midi)
-                keepPunchedMidi(edit.error);
+                keepPlaceableMidi(edit.error);
             else
                 refuse(edit.error);
             return;
@@ -4885,11 +4967,16 @@ void ProjectDocument::pollTakePublication() {
         if (take.recorded.recovered()) take.outcome.message = "Recovered the interrupted audio recording.";
         take.outcome.message += recordingGapNotice(take.recorded);
         if (!take.recorded.recoveryWarning().empty()) take.outcome.message += " " + take.recorded.recoveryWarning();
+        take.outcome.message += recordingGaps(take.recorded);
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {
-            take.outcome.message += skippedAudioTracks == 1
-                ? " Audio on one track fell outside its compensated punch range."
-                : " Audio on " + std::to_string(skippedAudioTracks) + " tracks fell outside their compensated punch ranges.";
+            take.outcome.message += skippedAudioTracks == 1 ? " Audio on one track" :
+                " Audio on " + std::to_string(skippedAudioTracks) + " tracks";
+            if (take.recorded.punchWindow().active())
+                take.outcome.message += skippedAudioTracks == 1 ? " fell outside its compensated punch range."
+                                                                : " fell outside their compensated punch ranges.";
+            else
+                take.outcome.message += " fell before the song's start after latency compensation.";
             take.outcome.message += retainedCaptureLocation(take.recorded);
         }
         const auto committed =
