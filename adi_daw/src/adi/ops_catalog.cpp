@@ -1558,8 +1558,10 @@ constexpr Field kFClipMarker[] = {{"id",FieldType::Int,true},{"ticks",FieldType:
 constexpr Field kFClipLoop[] = {{"id",FieldType::Int,true},{"on",FieldType::Bool,true},
     {"start",FieldType::Int,false},{"length",FieldType::Int,false}};
 constexpr Field kFClipSignature[] = {{"id",FieldType::Int,true},{"num",FieldType::Int,false},{"den",FieldType::Int,false}};
+constexpr Field kFRememberClipScale[] = {{"root", FieldType::Int}, {"scale", FieldType::Text}, {"mask", FieldType::Int}};
 constexpr Field kFClipScale[] = {{"id",FieldType::Int,true},{"root",FieldType::Int,false},
-    {"scale",FieldType::Text,false},{"mask",FieldType::Int,false}};
+    {"scale",FieldType::Text,false},{"mask",FieldType::Int,false},
+    {.key="remember", .type=FieldType::Object, .required=false, .description="Scale remembered while inheriting", .items=kFRememberClipScale}};
 constexpr Field kFMarkerId[]={{"id",FieldType::Int,true}};
 constexpr Field kFMarkerMove[]={{"id",FieldType::Int,true},{"pos",FieldType::Int,true}};
 constexpr Field kFMarkerName[]={{"id",FieldType::Int,true},{"name",FieldType::Text,true}};
@@ -2674,7 +2676,7 @@ const OpDescriptor kHandWritten[] = {
     {"clip.setEndMarker","Set the clip source End marker",Scope::Edit,EngineImpact::Snapshot,kFClipMarker,false,false,clip_properties::end,clip_properties::inverse,""},
     {"clip.setLoop","Set the clip loop switch and window",Scope::Edit,EngineImpact::Snapshot,kFClipLoop,false,false,clip_properties::loop,clip_properties::inverse,""},
     {"clip.setTimeSignature","Set or inherit the clip signature",Scope::Edit,EngineImpact::Snapshot,kFClipSignature,false,false,clip_properties::signature,clip_properties::inverse,""},
-    {"clip.setScale","Set or inherit the clip scale",Scope::Edit,EngineImpact::Snapshot,kFClipScale,false,false,clip_properties::scale,clip_properties::inverse,""},
+    {"clip.setScale","Set or inherit the clip scale",Scope::Edit,EngineImpact::Snapshot,kFClipScale,false,false,clip_properties::scale,clip_properties::inverseScale,""},
 
     {"arranger.setLoopRange", "Set Arrangement loop and punch positions", Scope::Edit, EngineImpact::Snapshot,
      kFTransportLoopRange, false, false, transportLoopRange, transportLoopRangeInverse, ""},

@@ -652,17 +652,17 @@ class ClipViewPanel final : public juce::Component,
     static const char *toolName(Tool) noexcept;
     bool runTool(Tool);
     bool transpose(int semitones);
-    // The Scale field's two choosers (manual 8.2.5): the root notes, or the scales' names; and one
-    // of their items chosen, from 1.
+    // The scale row has independent root and scale-name choosers (manual 8.2.5).
     juce::PopupMenu scaleMenu(bool roots) const;
     bool chooseScale(bool roots, int item);
+    std::function<void(bool roots, const juce::PopupMenu &)> onScaleMenu;
     // The Main panel's fields (manual 8.2). A drag on one changes it by bars, beats or sixteenths,
     // as the part of the field grabbed; a single click opens it for typing after the double-click
     // interval; Start, End, Position and
     // Length have Live's Set button, which takes the arrangement's insert marker. Each change is
     // one of the clip's own ops (N33), one undo step.
     enum class Field {
-        None, Start, End, Position, Length, Signature, Scale, Transpose,
+        None, Start, End, Position, Length, Signature, Transpose,
         VelocityAmount, VelocityPercent, VelocityLow, VelocityHigh, Voices,
         RandomAmount, RampStart, RampEnd, FilterA, FilterB, FilterC, QuantizeAmount, QuantizeSwing, Interval, Stretch, Name, Gain,
         SourceTempo, Pitch, Detune
@@ -771,11 +771,12 @@ class ClipViewPanel final : public juce::Component,
     bool focus() const noexcept { return focus_; }
     void setFocus(bool);
     juce::Rectangle<int> focusBox() const noexcept;
-    // The header's Scale switch (Fold to Scale, G) and Highlight switch (Highlight Scale, K); and
-    // the Main panel's Scale Mode switch, beside the Scale field's name: on, the clip holds its own scale.
+    // The header's Scale switch (Fold to Scale, G) and Highlight switch (Highlight Scale, K).
     juce::Rectangle<int> scaleFoldBox() const noexcept;
     juce::Rectangle<int> highlightBox() const noexcept;
     juce::Rectangle<int> scaleModeBox() const noexcept;
+    juce::Rectangle<int> scaleRootBox() const noexcept;
+    juce::Rectangle<int> scaleNameBox() const noexcept;
     bool toggleScaleMode();
     // The clip in the frame's snapshot: its audio source and its track.
     const engine::ClipNode *node() const noexcept { return node_; }
@@ -796,11 +797,12 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> editorArea() const noexcept;
     // The Main panel's readings, as drawn (manual 8.2): Start, End, Position, Length, Signature.
     struct Readings {
-        juce::String start, end, position, length, signature, scale, grid, transpose, range, title;
+        juce::String start, end, position, length, signature, scaleRoot, scaleName, grid, transpose, range, title;
         juce::String sampleName, sampleProperties;
         bool loop = false;
         bool loopMixed = false;
         bool activatorMixed = false;
+        bool scaleModeMixed = false;
     };
     Readings readings() const;
     // Reads the clip again now: after an edit of this view's, before the next frame.
@@ -857,6 +859,7 @@ class ClipViewPanel final : public juce::Component,
     void openEditor(Field, int part = 0, juce::juce_wchar first = 0);
     void closeEditor();
     bool stepEditedField(const juce::KeyPress &);
+    juce::Rectangle<int> scaleRow() const noexcept;
     int fieldPart(Field, int x) const noexcept;
     void layoutValueFields();
     void cancelFieldDrag();
@@ -915,7 +918,6 @@ class ClipViewPanel final : public juce::Component,
     bool dragged_ = false;
     int pressPart_ = 0, dragSteps_ = 0, editPart_ = 0;
     double dragAmount_ = 0.;
-    bool scalePressed_ = false, scaleRoots_ = false;
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
     juce::String editorReading_;

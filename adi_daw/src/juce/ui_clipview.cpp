@@ -23,7 +23,7 @@ namespace {
 // The playback reader accepts clip gain within this finite dB range.
 constexpr double kClipGainLimitDb = 120.;
 constexpr int kPitchLimitCents = 4800;
-constexpr int kAudioLoopWidth = 42, kAudioScaleModeWidth = 34, kAudioControlGap = 4;
+constexpr int kLoopWidth = 42, kScaleModeWidth = 38, kScaleRootWidth = 40, kScaleControlGap = 4;
 const juce::String kGainLabel{"Gain"};
 juce::String clipGainText(double db) { return juce::String(db, 2) + " dB"; }
 const juce::String kUnsetWarpModeLabel{"Warp Mode"};
@@ -4156,7 +4156,7 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     envelopesTab_.onClick = [this] { showEnvelopes(!envelopesShown()); };
     for (std::size_t i = 1; i < valueFields_.size(); ++i) {
         const auto field = static_cast<Field>(i);
-        if (field != Field::Scale && field != Field::Name) {
+        if (field != Field::Name) {
             valueFields_[i] = std::make_unique<FieldSlider>(*this, field);
             addChildComponent(*valueFields_[i]);
         }
@@ -4847,29 +4847,28 @@ juce::Rectangle<int> ClipViewPanel::highlightBox() const noexcept {
     const auto fold = scaleFoldBox();
     return fold.isEmpty() ? fold : fold.withX(fold.getRight() + kScaleHeaderGap).withWidth(kHighlightWidth);
 }
-juce::Rectangle<int> ClipViewPanel::scaleModeBox() const noexcept {
-    const auto box = fieldBox(Field::Scale);
-    if (box.isEmpty())
+juce::Rectangle<int> ClipViewPanel::scaleRow() const noexcept {
+    if (panelsFolded_ || (!midi() && !audio()))
         return {};
-    if (audio())
-        return box.withX(box.getX() - kAudioScaleModeWidth - kAudioControlGap).withWidth(kAudioScaleModeWidth);
-    return {box.getRight() - 24, box.getY() - 15 + 2, 24, 11};
+    const auto main = mainArea().reduced(6, 5);
+    return main.withY(main.getY() + (audio() && getHeight() < 180 ? 33 : 37)).withHeight(16);
+}
+juce::Rectangle<int> ClipViewPanel::scaleModeBox() const noexcept {
+    return scaleRow().withWidth(kScaleModeWidth);
+}
+juce::Rectangle<int> ClipViewPanel::scaleRootBox() const noexcept {
+    return scaleRow().withTrimmedLeft(kScaleModeWidth + kScaleControlGap).withWidth(kScaleRootWidth);
+}
+juce::Rectangle<int> ClipViewPanel::scaleNameBox() const noexcept {
+    return scaleRow().withTrimmedLeft(kScaleModeWidth + kScaleRootWidth + 2 * kScaleControlGap);
 }
 bool ClipViewPanel::toggleScaleMode() {
     if (!midi() && !audio())
         return false;
-    // On, every shown clip takes the edited clip's scale as its own; off, each holds none.
+    // Every shown clip retains its own settings when the mode changes.
     const bool on = !details_->scale.local;
-    const auto tonic = details_->scale.root;
-    const auto id = details_->scale.id;
-    const auto mask = details_->scale.mask;
     const bool done = commitForAll([=](const engine::ClipDetails &clip) {
-        if (!on)
-            return setClipScaleMode(clip, false);
-        auto taken = setClipScale(clip, tonic, id, mask);
-        for (auto &o : taken.ops)
-            o.label = "Activate Scale";
-        return taken;
+        return setClipScaleMode(clip, on);
     });
     if (midi())
         notes.prune();
@@ -5073,12 +5072,15 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     out.end = unwarpedTimeField(Field::End) ? sourceClockText(fieldMilliseconds(Field::End))
                                            : positionText(endMarkerOf(d), clipMeters_);
     out.loop = d.loopEnabled;
-    bool sameScale = true;
+    const auto &shownScale = clipScaleChoice(d);
+    bool sameRoot = true, sameScaleName = true;
     for (const auto &layer : others_) {
         out.loopMixed = out.loopMixed || layer.details.loopEnabled != d.loopEnabled;
         out.activatorMixed = out.activatorMixed || layer.details.muted != d.muted;
-        sameScale = sameScale && layer.details.scale.root == d.scale.root && layer.details.scale.id == d.scale.id &&
-                    layer.details.scale.local == d.scale.local;
+        const auto &other = clipScaleChoice(layer.details);
+        sameRoot = sameRoot && other.root == shownScale.root;
+        sameScaleName = sameScaleName && other.id == shownScale.id;
+        out.scaleModeMixed = out.scaleModeMixed || layer.details.scale.local != d.scale.local;
     }
     const auto count = juce::String(static_cast<juce::int64>(others_.size() + 1));
     // The title gives the number of clips in a group (manual 8.1.1.2).
@@ -5107,16 +5109,11 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     out.position = positionText(d.loopStartTicks, clipMeters_);
     out.length = lengthText(loopLengthOf(d), meter_);
     out.signature = juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator);
-    // The scale's root and its name, the clip's own or the one it inherits (manual 8.2.5).
-    // A scale of the catalogue reads by its name; one from elsewhere, by its id.
-    const auto *known = findScale(d.scale.id);
-    auto scaleName = juce::String(d.scale.id);
-    out.scale = juce::String(pitchClassName(static_cast<int>(d.scale.root))) + " " +
-                (known != nullptr ? juce::String(known->name)
-                                  : scaleName.substring(0, 1).toUpperCase() + scaleName.substring(1));
-    // Root and scale are shown only when every shown clip agrees; else an asterisk (manual 10.8).
-    if (!sameScale)
-        out.scale = "*";
+    out.scaleRoot = sameRoot ? juce::String(pitchClassName(static_cast<int>(shownScale.root))) : juce::String("*");
+    const auto *known = findScale(shownScale.id);
+    const auto scaleName = juce::String(shownScale.id);
+    out.scaleName = !sameScaleName ? "*" : known ? juce::String(known->name)
+                                               : scaleName.substring(0, 1).toUpperCase() + scaleName.substring(1);
     // The Pitch and Time panel: the lowest and highest key of the notes it would act on, and the
     // transposition, which is nothing until its field is dragged or typed into.
     out.transpose = "0 st";
@@ -5163,13 +5160,6 @@ juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
     }
     const auto main = mainArea().reduced(6, 5);
     const int half = (main.getWidth() - 6) / 2;
-    if (field == Field::Scale && audio()) {
-        const auto loop = loopBox();
-        if (loop.isEmpty())
-            return {};
-        const int left = loop.getRight() + kAudioScaleModeWidth + 2 * kAudioControlGap;
-        return {left, loop.getY(), std::max(0, main.getRight() - left), loop.getHeight()};
-    }
     if (field == Field::Pitch || field == Field::Detune) {
         if (panelsFolded_ || !audio())
             return {};
@@ -5180,13 +5170,13 @@ juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
     const int row = field == Field::Start || field == Field::End          ? 0
                     : field == Field::Position || field == Field::Length ? (compactAudio ? 49 : 58)
                                                                          : (compactAudio ? 81 : 95);
-    const int column = field == Field::End || field == Field::Length || field == Field::Scale || field == Field::Gain ? 1 : 0;
+    const int column = field == Field::End || field == Field::Length || field == Field::Gain ? 1 : 0;
     if (field == Field::None)
         return {};
-    if ((field == Field::Gain && (!audio() || panelsFolded_)) || (field == Field::Scale && !midi()))
+    if (field == Field::Gain && (!audio() || panelsFolded_))
         return {};
     if (panelsFolded_ && (field == Field::Start || field == Field::End || field == Field::Position || field == Field::Length ||
-                          field == Field::Signature || field == Field::Scale))
+                          field == Field::Signature))
         return {};
     if (field == Field::Transpose) {
         const auto fit = toolBox(Tool::FitToScale);
@@ -5636,41 +5626,52 @@ juce::PopupMenu ClipViewPanel::scaleMenu(bool roots) const {
     juce::PopupMenu menu;
     if (!details_)
         return menu;
+    const auto &choice = clipScaleChoice(*details_);
+    const bool same = std::ranges::all_of(others_, [&](const ClipLayer &layer) {
+        const auto &other = clipScaleChoice(layer.details);
+        return roots ? other.root == choice.root : other.id == choice.id;
+    });
     if (roots) {
         for (int note = 0; note < 12; ++note)
-            menu.addItem(note + 1, pitchClassName(note), true, details_->scale.root == note);
+            menu.addItem(note + 1, pitchClassName(note), true, same && choice.root == note);
     } else {
         int id = 1;
         for (const auto &scale : kScales)
-            menu.addItem(id++, scale.name, true, details_->scale.id == scale.id);
+            menu.addItem(id++, scale.name, true, same && choice.id == scale.id);
     }
     return menu;
 }
 bool ClipViewPanel::chooseScale(bool roots, int item) {
     if (!details_ || item < 1)
         return false;
-    const auto &d = *details_;
-    // Every shown clip takes the edited clip's scale as it now is (manual 10.8).
+    // Only the selected property changes across the group (manual 10.8).
     if (roots) {
         if (item > 12)
             return false;
         const auto tonic = static_cast<std::int64_t>(item - 1);
-        const auto id = d.scale.id;
-        const auto mask = d.scale.mask;
-        return commitForAll([=](const engine::ClipDetails &clip) { return setClipScale(clip, tonic, id, mask); });
+        return commitForAll([tonic](const engine::ClipDetails &clip) {
+            const auto &choice = clipScaleChoice(clip);
+            return setClipScale(clip, tonic, choice.id, choice.mask);
+        });
     }
     if (item > static_cast<int>(kScales.size()))
         return false;
     const auto &scale = kScales[static_cast<std::size_t>(item - 1)];
-    const auto tonic = d.scale.root;
     const std::string id = scale.id;
     const auto mask = scale.mask;
-    return commitForAll([=](const engine::ClipDetails &clip) { return setClipScale(clip, tonic, id, mask); });
+    return commitForAll([&](const engine::ClipDetails &clip) {
+        return setClipScale(clip, clipScaleChoice(clip).root, id, mask);
+    });
 }
 void ClipViewPanel::showScaleMenu(bool roots) {
+    auto menu = scaleMenu(roots);
+    if (onScaleMenu) {
+        onScaleMenu(roots, menu);
+        return;
+    }
     juce::Component::SafePointer<ClipViewPanel> safe(this);
-    scaleMenu(roots).showMenuAsync(
-        juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(fieldBox(Field::Scale))),
+    menu.showMenuAsync(
+        juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(roots ? scaleRootBox() : scaleNameBox())),
         [safe, roots, clip = clip_](int item) {
             if (safe != nullptr && item > 0 && safe->clip() == clip)
                 safe->chooseScale(roots, item);
@@ -5685,11 +5686,11 @@ juce::Rectangle<int> ClipViewPanel::setBox(Field field) const noexcept {
     return {box.getRight() - 24, box.getY() - kFieldLabel + 2, 24, 11};
 }
 juce::Rectangle<int> ClipViewPanel::loopBox() const noexcept {
-    if (panelsFolded_)
+    const auto signature = fieldBox(Field::Signature);
+    if (signature.isEmpty())
         return {};
-    const auto main = mainArea().reduced(6, 5);
-    return {main.getX(), main.getY() + (audio() && getHeight() < 180 ? 33 : 37),
-            audio() ? kAudioLoopWidth : main.getWidth(), kFieldBox};
+    const auto right = mainArea().getRight() - 6;
+    return {right - kLoopWidth, signature.getY() - kFieldLabel + 1, kLoopWidth, kFieldLabel - 2};
 }
 juce::Rectangle<int> ClipViewPanel::warpBox() const noexcept {
     const auto header = headerArea();
@@ -5821,7 +5822,7 @@ std::int64_t ClipViewPanel::fieldMilliseconds(Field field) const noexcept {
     return std::llround(seconds * 1000.);
 }
 ClipViewPanel::Field ClipViewPanel::fieldAt(juce::Point<int> at) const noexcept {
-    for (const auto field : {Field::Start, Field::End, Field::Position, Field::Length, Field::Signature, Field::Scale,
+    for (const auto field : {Field::Start, Field::End, Field::Position, Field::Length, Field::Signature,
                              Field::Transpose, Field::VelocityAmount, Field::VelocityPercent, Field::VelocityLow,
                              Field::VelocityHigh, Field::Voices, Field::RandomAmount, Field::RampStart, Field::RampEnd,
                              Field::FilterA, Field::FilterB, Field::FilterC, Field::QuantizeAmount, Field::QuantizeSwing,
@@ -5994,8 +5995,6 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         }
         return transpose(trimmed.getIntValue());
     }
-    if (field == Field::Scale)
-        return false;
     if (field == Field::Signature) {
         const auto signature = parseSignature(text);
         if (!signature) {
@@ -6237,7 +6236,6 @@ bool ClipViewPanel::stepEditedField(const juce::KeyPress &key) {
     return true;
 }
 void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
-    scalePressed_ = false;
     if (details_ && e.mods.isPopupMenu() && titleArea().contains(e.getPosition())) {
         juce::Component::SafePointer<ClipViewPanel> safe(this);
         titleMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(), [safe](int item) {
@@ -6447,6 +6445,10 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         toggleScaleMode();
         return;
     }
+    if (scaleRootBox().contains(at) || scaleNameBox().contains(at)) {
+        showScaleMenu(scaleRootBox().contains(at));
+        return;
+    }
     for (const auto tool : kTools)
         if (toolBox(tool).contains(at)) {
             runTool(tool);
@@ -6462,8 +6464,6 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
             });
         return;
     }
-    scalePressed_ = fieldAt(at) == Field::Scale;
-    scaleRoots_ = scalePressed_ && fieldPart(Field::Scale, at.x) == 0;
 }
 void ClipViewPanel::mouseDrag(const juce::MouseEvent &e) {
     if (edgeDrag_) {
@@ -6605,10 +6605,8 @@ bool ClipViewPanel::resetField(Field field) {
     }
 }
 void ClipViewPanel::mouseUp(const juce::MouseEvent &) {
-    if (std::exchange(edgeDrag_, false) || std::exchange(thumbDrag_, false))
-        return;
-    if (std::exchange(scalePressed_, false) && details_)
-        showScaleMenu(scaleRoots_);
+    edgeDrag_ = false;
+    thumbDrag_ = false;
 }
 std::vector<juce::Rectangle<int>> ClipViewPanel::textAreas() const {
     auto out = labels_;
@@ -6692,7 +6690,9 @@ void ClipViewPanel::paint(juce::Graphics &g) {
             return; // folded
         const auto set = setBox(which);
         const bool enabled = fieldEnabled(which);
-        text(name, {box.getX(), box.getY() - 15, box.getWidth() - (set.isEmpty() ? 0 : 26), 15},
+        const int labelWidth = which == Field::Gain ? loopBox().getX() - box.getX() - 2
+                                                   : box.getWidth() - (set.isEmpty() ? 0 : 26);
+        text(name, {box.getX(), box.getY() - 15, labelWidth, 15},
              juce::Justification::centredLeft, enabled ? look::text : look::textDim, look::fontCaption);
         // Live's Set button: a small pill beside the field's name, the shared button at rest.
         if (!set.isEmpty()) {
@@ -6700,12 +6700,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
                              "Set", look::fontMicro);
             labels_.push_back(set);
         }
-        // The field's value: the shared value box (language.png part D); Scale's opens the scales,
-        // so it is the shared chooser.
-        if (which == Field::Scale)
-            controls::chooser(g, box.toFloat(), value, look::fontLabel);
-        else
-            controls::valueBox(g, box.toFloat(), enabled ? value : juce::String{}, std::nullopt, look::fontLabel);
+        controls::valueBox(g, box.toFloat(), enabled ? value : juce::String{}, std::nullopt, look::fontLabel);
         labels_.push_back(box);
     };
     field(Field::Start, "Start", r.start);
@@ -6759,17 +6754,20 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         }
     }
     if (const auto mode = scaleModeBox(); !mode.isEmpty()) {
-        if (audio()) {
-            const auto box = fieldBox(Field::Scale);
-            controls::chooser(g, box.toFloat(), r.scale, look::fontSmall);
-            labels_.push_back(box);
-        } else {
-            field(Field::Scale, "Scale", r.scale);
+        const auto scaleRoot = scaleRootBox(), scaleName = scaleNameBox();
+        controls::button(g, mode.toFloat(), d.scale.local && !r.scaleModeMixed ? controls::ButtonState::On
+                                                                            : controls::ButtonState::Rest,
+                         "Scale", look::fontSmall);
+        if (r.scaleModeMixed) {
+            juce::Graphics::ScopedSaveState half(g);
+            g.reduceClipRegion(mode.withWidth(mode.getWidth() / 2));
+            controls::button(g, mode.toFloat(), controls::ButtonState::On, "Scale", look::fontSmall);
         }
-        // Scale Mode's switch (manual 8.2.4): the shared button, lit while the clip holds a scale of its own.
-        controls::button(g, mode.toFloat(), details_->scale.local ? controls::ButtonState::On : controls::ButtonState::Rest,
-                         audio() ? "Scale" : details_->scale.local ? "On" : "Off", look::fontMicro);
+        controls::chooser(g, scaleRoot.toFloat(), r.scaleRoot, look::fontSmall);
+        controls::chooser(g, scaleName.toFloat(), r.scaleName, look::fontSmall);
         labels_.push_back(mode);
+        labels_.push_back(scaleRoot);
+        labels_.push_back(scaleName);
     }
 
     if (const auto tools = toolsArea(); !tools.isEmpty()) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_image.hpp"
 #include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/row_capture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -12,11 +13,11 @@
 namespace adi::clip_edit {
 namespace {
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-constexpr std::array<ChildTable,12> children={{
+constexpr std::array<ChildTable,13> children={{
     {"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},
     {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},
     {"clip_pitch_edits","clip_id"},{pitchExtractions,"clip_id"},{clip_volume::kTable,"clip_id"},
-    {clip_fade_shapes::kTable,"clip_id"}
+    {clip_fade_shapes::kTable,"clip_id"},{"extensions","id","scope_id"}
 }};
 }
 std::span<const ChildTable> childTables(){return children;}
@@ -33,7 +34,7 @@ void createImage(edit::RowEdits& plan,const Payload& image) {
     for(const auto& child:children) {
         if(!image.at("children").contains(child.table))continue;
         for(const auto& row:image.at("children").at(child.table)) {
-            if(detail::signedInteger(row.at("clip_id"))!=id)throw std::runtime_error("child belongs to a different clip");
+            if(detail::signedInteger(row.at(child.owner))!=id)throw std::runtime_error("child belongs to a different clip");
             const auto key=detail::signedInteger(row.at(child.key));
             if(plan.current(child.table,key))throw std::runtime_error("new clip child id is occupied");
             plan.set(child.table,key,row);
@@ -70,6 +71,12 @@ Payload captureImage(OpContext& context,std::int64_t id) {
     for(const auto& child:children) {
         const bool present=tablePresent(context.db,child.table);
         const std::string_view table=child.table;
+        if(table=="extensions") {
+            if(present)
+                if(const auto scale=clip_properties::scaleMemoryRow(context.db,id); scale && clip_properties::isScaleMemoryRow(*scale))
+                    result["children"][child.table]=Payload::array({*scale});
+            continue;
+        }
         if(table==clip_volume::kTable || table==clip_fade_shapes::kTable) {
             if(present)
                 if(const auto shape=detail::captureRow(context.db,child.table,child.key,id))
@@ -145,7 +152,7 @@ Payload cloneImage(const Payload& source,std::int64_t id,CopyIds& ids,ClonePurpo
     for(const auto& child:children) {
         if(!result.at("children").contains(child.table))continue;
         for(auto& row:result["children"][child.table]) {
-            row["clip_id"]=id;
+            row[child.owner]=id;
             if(std::string(child.key)=="id") {
                 const auto before=detail::signedInteger(row.at("id"));row["id"]=ids.next(child.table);
                 if(std::string(child.table)=="automation_data")automationIds[before]=detail::signedInteger(row.at("id"));

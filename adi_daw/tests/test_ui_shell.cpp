@@ -13497,12 +13497,13 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
     // An audio clip has the Main panel only; a MIDI clip has the Pitch and Time panel beside it.
     open(2);
     check(panel.audio() && panel.toolsArea().isEmpty() && panel.panelWidth() == ClipViewPanel::kPanelWidth &&
-              panel.sample.getX() == ClipViewPanel::kPanelWidth + 1 && !panel.fieldBox(Field::Scale).isEmpty(),
-          "an audio clip has a Scale field in Main and the Sample Editor beside it");
+              panel.sample.getX() == ClipViewPanel::kPanelWidth + 1 && !panel.scaleNameBox().isEmpty(),
+          "an audio clip has Scale controls in Main and the Sample Editor beside them");
     open(1);
     const int both = ClipViewPanel::kPanelWidth + ClipViewPanel::kToolsWidth;
     check(panel.midi() && !panel.toolsArea().isEmpty() && panel.panelWidth() == both && ed.getX() == both + 1 &&
-              panel.readings().range == "C3 - F#3" && panel.readings().transpose == "0 st" && panel.readings().scale == "C Major",
+              panel.readings().range == "C3 - F#3" && panel.readings().transpose == "0 st" &&
+              panel.readings().scaleRoot == "C" && panel.readings().scaleName == "Major",
           "a MIDI clip: the Pitch and Time panel, the Note Editor beside both; the range C3 - F#3, C Major");
     const auto fit = ed.boxOf(note(3));
     check(fit && fit->x + fit->width <= ed.notesArea().getRight(), "and the editor still opens with the whole clip in view");
@@ -13562,15 +13563,31 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
           "with one note selected, Transpose moves that note alone and it stays selected");
     ed.select({});
 
-    // The Scale field's choosers: twelve roots, the catalogue's scales; a choice is the clip's own scale.
-    check(panel.scaleMenu(true).getNumItems() == 12 && panel.scaleMenu(false).getNumItems() == static_cast<int>(kScales.size()),
-          "the Scale field's choosers: twelve root notes, and the scales");
-    check(panel.chooseScale(true, 3) && panel.readings().scale == "D Major" && panel.details()->scale.local &&
+    const auto mode = panel.scaleModeBox(), roots = panel.scaleRootBox(), names = panel.scaleNameBox();
+    check(!mode.isEmpty() && !roots.isEmpty() && !names.isEmpty() && mode.getY() == roots.getY() && roots.getY() == names.getY() &&
+              mode.getRight() < roots.getX() && roots.getRight() < names.getX() && panel.mainArea().contains(names),
+          "MIDI Scale, Root, and Name are distinct controls in a single row");
+    std::vector<std::pair<bool, int>> openedMenus;
+    panel.onScaleMenu = [&](bool rootsMenu, const juce::PopupMenu &menu) { openedMenus.emplace_back(rootsMenu, menu.getNumItems()); };
+    click(roots);
+    click(names);
+    panel.onScaleMenu = {};
+    check(openedMenus == std::vector<std::pair<bool, int>>{{true, 12}, {false, static_cast<int>(kScales.size())}},
+          "each MIDI Scale chooser click opens its own menu");
+    check(panel.chooseScale(true, 3) && panel.readings().scaleRoot == "D" && panel.readings().scaleName == "Major" && panel.details()->scale.local &&
               panel.details()->scale.root == 2 && undoIs("Change Clip Scale", 1),
           "the root chosen as D: D Major, the clip's own, one undo step");
-    check(panel.chooseScale(false, 11) && panel.readings().scale == "D Minor Blues" && panel.details()->scale.id == "minor-blues" &&
+    check(panel.chooseScale(false, 11) && panel.readings().scaleRoot == "D" && panel.readings().scaleName == "Minor Blues" &&
+              panel.details()->scale.id == "minor-blues" &&
               panel.details()->scale.mask == findScale("minor-blues")->mask,
           "the scale chosen as Minor Blues: D Minor Blues");
+    click(mode);
+    check(!panel.details()->scale.local && panel.readings().scaleRoot == "D" && panel.readings().scaleName == "Minor Blues" &&
+              undoIs("Deactivate Scale", 1),
+          "switching MIDI Scale Mode off leaves both chooser values visible and inherits the Set scale");
+    click(mode);
+    check(panel.details()->scale.local && panel.details()->scale.root == 2 && panel.details()->scale.id == "minor-blues" &&
+              undoIs("Activate Scale", 1), "switching MIDI Scale Mode back on restores its chosen root and name");
     check(!panel.chooseScale(true, 13) && !panel.chooseScale(false, 0) && !panel.chooseScale(false, 99), "an item the chooser does not have does nothing");
     check(panel.transpose(1) && note(1).key == 61 && note(3).key == 78, "a semitone up, neither note is in D Minor Blues");
     click(panel.toolBox(Tool::FitToScale));
@@ -16204,7 +16221,8 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         const auto another = [&]() -> const engine::ClipDetails & { return panel.others()[0].details; };
         const auto command = juce::ModifierKeys::commandModifier;
         ed.select({});
-        check(panel.others().size() == 1 && panel.readings().title == "2 MIDI Clips" && !panel.readings().loopMixed && panel.readings().scale != "*",
+        check(panel.others().size() == 1 && panel.readings().title == "2 MIDI Clips" && !panel.readings().loopMixed &&
+                  panel.readings().scaleRoot != "*" && panel.readings().scaleName != "*",
               "with two clips shown the title reads their number; they agree on looping and on the scale");
         clickActivator();
         check(edited().muted && another().muted && submitter.nextUndo()->opCount == 2,
@@ -16230,14 +16248,27 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         check(submitter.submit(op("clip.setScale", {{"id", another().id}, {"root", 7}, {"scale", "major"}, {"mask", 2741}}, "Change Clip Scale")).ok,
               "the other clip given a scale of its own");
         root.frame();
-        check(panel.readings().scale == "*", "the clips disagree on the scale: an asterisk");
-        check(panel.chooseScale(false, 1) && another().scale.root == edited().scale.root && another().scale.id == edited().scale.id &&
-                  panel.readings().scale != "*",
-              "a scale chosen brings them together again");
+        check(panel.readings().scaleRoot == "*" && panel.readings().scaleName == "Major", "a mixed root marks only the root chooser");
+        check(panel.chooseScale(false, 11) && edited().scale.root == 2 && another().scale.root == 7 &&
+                  panel.readings().scaleRoot == "*" && panel.readings().scaleName == "Minor Blues",
+              "choosing a common scale name leaves the clips' own roots in place");
+        check(submitter.submit(op("clip.setScale", {{"id", another().id}, {"root", 7}, {"scale", "major"}, {"mask", 2741}}, "Change Clip Scale")).ok,
+              "give the second clip another scale name");
+        root.frame();
+        check(panel.readings().scaleRoot == "*" && panel.readings().scaleName == "*", "each mixed scale value has its own asterisk");
+        check(panel.chooseScale(true, 3) && edited().scale.id == "minor-blues" && another().scale.id == "major" &&
+                  panel.readings().scaleRoot == "D" && panel.readings().scaleName == "*",
+              "choosing a common root leaves the clips' own scale names in place");
         panel.mouseDown(pressAt(panel, panel.scaleModeBox().getCentre().toFloat()));
         panel.mouseUp(pressAt(panel, panel.scaleModeBox().getCentre().toFloat()));
         check(!edited().scale.local && !another().scale.local && submitter.nextUndo()->label == "Deactivate Scale" && submitter.nextUndo()->opCount == 2,
               "Scale Mode switched off is switched off in both");
+        check(panel.readings().scaleRoot == "D" && panel.readings().scaleName == "*" && panel.toggleScaleMode() &&
+                  edited().scale.local && another().scale.local && edited().scale.id == "minor-blues" && another().scale.id == "major" &&
+                  submitter.nextUndo()->opCount == 2,
+              "each selected clip remembers and reactivates its own scale in one Undo step");
+        check(root.command(AppCommands::Undo), "undo reactivating both clips' Scale Mode");
+        root.frame();
 
         // Copy from both clips; paste goes back into both.
         check(ed.keyPressed(juce::KeyPress('a', command, 0)) && ed.anySelected() && ed.keyPressed(juce::KeyPress('c', command, 0)) &&
@@ -20904,27 +20935,36 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     root.frame();
     auto &panel = root.clipView;
     auto &edit = panel.sample;
-    const auto scaleBox = panel.fieldBox(ClipViewPanel::Field::Scale);
-    const auto scaleMode = panel.scaleModeBox();
-    check(!scaleBox.isEmpty() && !scaleMode.isEmpty() &&
-              !panel.loopBox().intersects(scaleMode) && !scaleMode.intersects(scaleBox),
-          "an audio clip exposes Scale Mode and its chooser alongside Loop");
+    const auto scaleMode = panel.scaleModeBox(), scaleRoot = panel.scaleRootBox(), scaleName = panel.scaleNameBox();
+    check(!scaleMode.isEmpty() && !scaleRoot.isEmpty() && !scaleName.isEmpty() &&
+              scaleMode.getY() == scaleRoot.getY() && scaleRoot.getY() == scaleName.getY() &&
+              scaleMode.getRight() < scaleRoot.getX() && scaleRoot.getRight() < scaleName.getX() &&
+              !panel.loopBox().intersects(scaleMode.getUnion(scaleName)),
+          "an audio clip has a separate Scale, Root, and Name row beside the other Main controls");
     if (!scaleMode.isEmpty()) {
-        const auto clickScaleMode = [&] {
-            panel.mouseDown(pressAt(panel, scaleMode.getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+        const auto clickScale = [&](juce::Rectangle<int> box) {
+            panel.mouseDown(pressAt(panel, box.getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
         };
-        clickScaleMode();
+        std::vector<bool> opened;
+        panel.onScaleMenu = [&](bool roots, const juce::PopupMenu &) { opened.push_back(roots); };
+        clickScale(scaleRoot);
+        clickScale(scaleName);
+        panel.onScaleMenu = {};
+        check(opened == std::vector<bool>{true, false}, "audio Scale chooser hit targets open the two distinct menus");
+        clickScale(scaleMode);
         check(panel.details() && panel.details()->scale.local && root.undoTitle(false) == "Undo Activate Scale",
               "audio Scale Mode stores the inherited scale as a local clip property in one edit");
         check(panel.chooseScale(true, 3) && panel.details() && panel.details()->scale.local &&
-                  panel.details()->scale.root == 2 && panel.readings().scale.startsWith("D "),
+                  panel.details()->scale.root == 2 && panel.readings().scaleRoot == "D",
               "the audio clip can choose and display its own root");
-        clickScaleMode();
-        check(panel.details() && !panel.details()->scale.local && root.undoTitle(false) == "Undo Deactivate Scale",
-              "turning the audio clip's Scale Mode off restores Set inheritance");
+        check(panel.chooseScale(false, 11) && panel.readings().scaleName == "Minor Blues", "the audio clip also has a scale name chooser");
+        clickScale(scaleMode);
+        check(panel.details() && !panel.details()->scale.local && root.undoTitle(false) == "Undo Deactivate Scale" &&
+                  panel.readings().scaleRoot == "D" && panel.readings().scaleName == "Minor Blues",
+              "turning audio Scale Mode off inherits the Set scale and keeps the chooser values");
         check(root.command(AppCommands::Undo), "undo deactivating the audio clip's scale");
         root.frame();
-        check(panel.details() && panel.details()->scale.local && panel.details()->scale.root == 2,
+        check(panel.details() && panel.details()->scale.local && panel.details()->scale.root == 2 && panel.details()->scale.id == "minor-blues",
               "undo restores the audio clip's authored scale");
     }
     check(root.commandSettings().get("files.sampleEditorOpens") == "inPlace",

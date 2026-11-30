@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/engine/clip_details.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/textproj_store.hpp"
+#include "adi/track_image.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <fstream>
@@ -120,6 +124,73 @@ void validation() {
           "failed second op rolls back optional row creation and audit");
 }
 
+void rememberedScale() {
+    Fixture f("scale_memory");
+    f.db().exec("INSERT INTO key_map(id,pos_ticks,root,scale_id,scale_mask) VALUES(1,0,9,'major',2741)");
+    f.db().exec("INSERT INTO tracks(id,kind,name) VALUES(2,'audio','Sound')");
+    f.db().exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(2,2,'audio',13,200)");
+    const Payload dorian={{"root",2},{"scale","dorian"},{"mask",1709}};
+    const Payload minor={{"root",5},{"scale","minor"},{"mask",1453}};
+    const auto setActive=[&](std::int64_t id,Payload scale) {
+        scale["id"]=id;
+        return edit(*f.store,"clip.setScale",std::move(scale));
+    };
+    const auto hasMemory=[&](std::int64_t id,const Payload& scale) {
+        const auto clip=engine::readClipDetails(*f.store,id,false).clip;
+        return clip && !clip->scale.local && clip->scale.root==9 && clip->scale.id=="major" &&
+            clip->rememberedScale && clip->rememberedScale->root==scale.at("root").get<std::int64_t>() &&
+            clip->rememberedScale->id==scale.at("scale").get<std::string>() &&
+            clip->rememberedScale->mask==scale.at("mask").get<std::int64_t>();
+    };
+    check(setActive(1,dorian) && setActive(2,minor),"apply distinct scales to a MIDI clip and an audio clip");
+    check(edit(*f.store,"clip.setScale",{{"id",1},{"remember",dorian}}) &&
+          edit(*f.store,"clip.setScale",{{"id",2},{"remember",minor}}) &&
+          hasMemory(1,dorian) && hasMemory(2,minor),"off preserves each clip's own scale while effective scale inherits");
+    check(!rows::readModel(*f.store).clips.front().scaleRoot,"off leaves the native active scale field NULL");
+    const auto path=f.store->path();
+    const auto version=f.store->schemaMinor();
+    f.store.reset();
+    StoreError error=StoreError::Ok;
+    f.store=Store::open(path,error);
+    check(f.store && f.store->schemaMinor()==version && hasMemory(1,dorian) && hasMemory(2,minor),
+          "remembered scale survives reopen at the existing format version");
+    if(!f.store)return;
+    check(History(*f.store).undo().ok,"undo disabling audio scale after reopening");
+    const auto audio=engine::readClipDetails(*f.store,2,false).clip;
+    check(audio && audio->scale.local && audio->scale.root==5 && audio->scale.id=="minor" && !audio->rememberedScale,
+          "undo restores authored audio scale as active");
+    check(History(*f.store).redo().ok && hasMemory(2,minor),"redo restores dormant audio scale");
+    check(setActive(1,dorian) && History(*f.store).undo().ok && hasMemory(1,dorian),"undo reactivation keeps dormant scale");
+    check(edit(*f.store,"clip.setScale",{{"id",1}}) && History(*f.store).undo().ok && hasMemory(1,dorian),
+          "legacy clear can also be undone when a remembered scale is present");
+    const auto duplicate=clip_edit::prepareDuplicate(*f.store,1,3,1,{0,800},48000);
+    check(duplicate.ok && clip_edit::commitPrepared(*f.store,duplicate).ok && hasMemory(3,dorian),
+          "duplicate preserves dormant scale with its new clip identity");
+    const auto split=clip_edit::prepareSplit(*f.store,1,4,{0,55},48000);
+    check(split.ok && clip_edit::commitPrepared(*f.store,split).ok && hasMemory(1,dorian) && hasMemory(4,dorian),
+          "split retains dormant scale for both clips");
+    check(edit(*f.store,"clip.delete",{{"id",4}}) &&
+          edit(*f.store,"clip.create",{{"id",4},{"track",1},{"kind","midi"},{"pos",300},{"length",20}}) &&
+          f.db().execAndGet("SELECT count(*) FROM extensions WHERE scope_kind='clip' AND scope_id=4").getInt()==0,
+          "a new clip reusing a deleted clip's identity has no remembered scale");
+    check(edit(*f.store,"clip.delete",{{"id",1}}) &&
+          f.db().execAndGet("SELECT count(*) FROM extensions WHERE scope_kind='clip' AND scope_id=1").getInt()==0 &&
+          History(*f.store).undo().ok && hasMemory(1,dorian),"deleting and restoring a clip removes and restores its extension");
+    check(edit(*f.store,"track.delete",{{"id",2}}) &&
+          f.db().execAndGet("SELECT count(*) FROM extensions WHERE scope_kind='clip' AND scope_id=2").getInt()==0 &&
+          History(*f.store).undo().ok && hasMemory(2,minor),"deleting and restoring a track carries its clip's remembered scale");
+    const auto source=detail::captureTrackForCopy(f.db(),2);
+    const auto renderSource=detail::captureTrackSource(f.db(),2);
+    check(std::none_of(renderSource.at("rows").begin(),renderSource.at("rows").end(),
+          [](const auto& row) { return row.at("table")=="extensions"; }),
+          "dormant UI scale does not enter track render provenance");
+    const auto copy=detail::copyTrackContents(f.db(),source,0,2,0);
+    const auto track=copy.at("root").get<std::int64_t>();
+    const bool copied=edit(*f.store,"track.create",{{"id",track},{"kind","audio"},{"contents",copy}});
+    check(copied && hasMemory(f.db().execAndGet("SELECT id FROM clips WHERE track_id="+std::to_string(track)).getInt64(),minor),
+          "duplicating a track reassigns remembered scale to its new clip");
+}
+
 void extensionsAndDelete() {
     Fixture f("capture");
     check(edit(*f.store,"clip.setTimeSignature",{{"id",1},{"num",3},{"den",4}}),"capture seed");
@@ -215,7 +286,7 @@ void retainedClocks() {
 
 } // namespace
 int main() {
-    try { valuesAndUndo();validation();extensionsAndDelete();migrationAndLinear();retainedClocks(); }
+    try { valuesAndUndo();validation();rememberedScale();extensionsAndDelete();migrationAndLinear();retainedClocks(); }
     catch(const std::exception& error){check(false,std::string("exception: ")+error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }
