@@ -6,7 +6,6 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -211,7 +210,6 @@ void writeFadesIntoLoopingAudio() {
     Project fixture;
     auto& store = *fixture.store;
     auto& db = store.db();
-    db.exec(std::string(kClipVolumeSchemaSql));
     auto options = fixture.options();
     options.edgeFades = true;
     auto imported = clip_edit::prepareImportAudio(store, options, 48000);

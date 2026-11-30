@@ -133,7 +133,7 @@ void slotsAndReplacement() {
     require(p.scalar("SELECT count(*) FROM clips WHERE id=41 AND lane_id IS NULL AND pos_ticks=0") == 1,
         "slot owns the clip at zero origin with no take lane");
     require(p.scalar("SELECT count(*) FROM extensions WHERE ns='org.adidaw.session' AND key='clip_slots'"
-                     " AND criticality='essential' AND min_reader=1026") == 1,
+                     " AND criticality='essential' AND min_reader=1025") == 1,
         "first occupied slot marks the native reader requirement");
     const auto first = p.rows();
     p.undo();

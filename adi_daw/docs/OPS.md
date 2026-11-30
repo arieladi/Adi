@@ -615,7 +615,7 @@ An explicit `source {base, begin, end}` supplies captured source endpoints in
 Warp ticks (`base=0`) or unwarped nanoseconds (`base=1`). This gives prepared
 manual fades and paired overlap fades a common position while retaining each
 clip's source clock. A source interval replaces the `startTicks` field.
-With schema 1.29, `shape` takes any number of ordered interior points
+Since schema 1.24, `shape` takes any number of ordered interior points
 between fixed silence and unity endpoints. Each point has normalized
 `position`, `gain`, and the `tension` of the segment leaving it. An empty
 array clears the custom shape. Changing a length preserves those points.

@@ -5,9 +5,7 @@
 #include "adi/engine/clip_fade.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
-#include "adi/clip_fade_shapes_schema_sql.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
@@ -58,8 +56,6 @@ void authoredManualFadeShapes() {
     Project fixture;
     auto& store=*fixture.store;
     auto& db=store.db();
-    if(!db.tableExists(clip_fade_shapes::kTable))
-        db.exec(std::string(kClipFadeShapesSchemaSql));
     db.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'fade-shapes',48000,48000);"
             "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
     const engine::FadeShape authored{{0,0,0}, {0.2,0.08,-0.9}, {0.4,0.5,0.5},
@@ -126,10 +122,18 @@ void authoredClipVolumeEnvelope() {
     OpJournal journal(store);
     History history(store);
     const Envelope shape{{500, -24, 0.8}, {48500, 12}};
-    check(readProject(store).empty() && gain(read(store, 7), 800) == 1.0 &&
-              !journal.commit(set(7, shape)).ok,
-          "legacy schema reads unit clip volume and refuses unsupported writes");
-    db.exec(std::string(kClipVolumeSchemaSql));
+    {
+        // A writable project always has the table since schema 1.24. A file that
+        // lost it by another hand reads unit gain and refuses the write.
+        Project damaged;
+        damaged.store->db().exec("DROP TABLE clip_volume_envelopes");
+        const auto refused = OpJournal(*damaged.store).commit(set(7, shape));
+        check(readProject(*damaged.store).empty() && gain(read(*damaged.store, 7), 800) == 1.0 && !refused.ok &&
+                  refused.error.find("does not support clip volume envelopes") != std::string::npos,
+              "a file without the clip volume table reads unit gain and refuses the write");
+    }
+    check(db.tableExists(clip_volume::kTable) && readProject(store).empty() && gain(read(store, 7), 800) == 1.0,
+          "a new project has the clip volume table and no curve");
     db.exec("INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
             "VALUES(70,'clip-volume-source','source.wav',48000,1,49000);"
             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000);"
@@ -231,7 +235,6 @@ void clipVolumeThroughFirstBeatWarp() {
     Project project;
     auto& store = *project.store;
     auto& db = store.db();
-    db.exec(std::string(kClipVolumeSchemaSql));
     const auto file = project.temporary.path() / "leading.wav";
     constexpr std::size_t leading = 1234;
     std::vector<float> pcm(44100 + leading, 0.0f);
@@ -268,7 +271,6 @@ void selectedClipVolumeLevelMove() {
     Project project;
     auto& store = *project.store;
     auto& db = store.db();
-    db.exec(std::string(kClipVolumeSchemaSql));
     db.exec("DELETE FROM tempo_map;"
             "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(5765760,60,0);"
             "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'level-move',48000,49000);"
@@ -329,7 +331,6 @@ void copyClipVolumeWindows() {
     using namespace clip_volume;
     Project project;
     auto& store = *project.store;
-    store.db().exec(std::string(kClipVolumeSchemaSql));
     store.db().exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(11,21,'audio',0,10000);"
                     "UPDATE clips SET gain_db=-3,fade_in_ticks=200,fade_out_ticks=500 WHERE id=9");
     Envelope original{{50, -30, 0.6}, {125, -12, -0.3}, {325, 0, 0.9}, {475, 6}, {550, 12}};

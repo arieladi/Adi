@@ -44,8 +44,9 @@ Checks, in order:
      file yields this schema, ignoring order and comments (ADR-0144).
   9b. The reserved Session schema adds only its own objects to the current
      schema and enforces Session clip ownership before its version is activated.
-  9c. The reserved fade schema is additive and keeps its ownership and
-     essential-marker rules, both before activation and in the released schema.
+  9c. Schema 1.24 adds only the fade tables and their marker triggers over the
+     frozen 1.23, keeps their ownership rules, and stamps its markers with the
+     minimum reader, so an older build names what it cannot read.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ import sqlite3
 import sys
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1023   # schema 1.23 (individual send taps, ADR-0245 d10); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1024   # schema 1.24 (the fade system's stored part, ADR-0272, ADR-0278); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -796,11 +797,12 @@ def main() -> int:
     if fail.count == before_9:  # type: ignore[attr-defined]
         ok(f"1.0 to 1.{spec_minor - 1} are frozen and upgrade (including the 1.9 default rebuild) to 1.{spec_minor}")
 
-    # Work on Session's reserved minor before the intervening schemas land.
-    # Keep the frozen-history test above strict and exercise the pending DDL
+    # Session's reserved minor is 1.25 (ADR-0278). Until its seat lands it,
+    # keep the frozen-history test above strict and exercise the staged DDL
     # as a separate additive step, without changing the production version.
-    if spec_minor < 26:
-        print("[9b] reserved Session 1.26 additions")
+    # The staged file keeps the name it was reserved under.
+    if spec_minor < 25:
+        print("[9b] reserved Session 1.25 additions")
         before_9b = fail.count  # type: ignore[attr-defined]
         staged_file = SCHEMA.with_name("schema-session-1.26.sql")
         try:
@@ -871,45 +873,43 @@ def main() -> int:
         except (OSError, sqlite3.Error) as exc:
             fail(f"pending Session schema could not be validated: {exc}")
 
-    print("[9c] reserved fade schema 1.29 additions")
+    print("[9c] fade schema 1.24: additive, owned, and marked for older readers")
     before_fades = fail.count  # type: ignore[attr-defined]
-    fade_minor = 29
+    fade_minor = 24
     fade_objects = {
         "auto_fade_settings", "clip_volume_envelopes", "clip_fade_shapes",
         "clip_volume_mark_essential", "clip_volume_unmark_essential",
         "clip_fade_shapes_mark_essential", "clip_fade_shapes_unmark_essential",
     }
     try:
-        predecessor = SCHEMA if spec_minor < fade_minor else history / "schema-1.28.sql"
+        with sqlite3.connect(":memory:") as before_fade:
+            before_fade.executescript(
+                (history / f"schema-1.{fade_minor - 1}.sql").read_text(encoding="utf-8"))
+            before_objects = objects(before_fade)
+        # The schema as 1.24 released it: this file while 1.24 is current, its
+        # frozen copy afterwards.
+        released = SCHEMA if spec_minor == fade_minor else history / f"schema-1.{fade_minor}.sql"
         with sqlite3.connect(":memory:") as fades:
-            fades.executescript(predecessor.read_text(encoding="utf-8"))
-            before_objects = objects(fades)
-            before_version = fades.execute("PRAGMA user_version").fetchone()[0]
-            before_metadata = fades.execute("SELECT value FROM adi_meta WHERE key='schema_minor'").fetchone()
-            if any(name in fade_objects for _type, name, _table, _sql in before_objects):
-                fail("a released schema before 1.29 already contains reserved fade objects")
-            pending = SCHEMA.parent / "pending"
-            for name in ("auto-fades", "clip-volume", "fade-shapes"):
-                fades.executescript((pending / f"adr-0272-{name}.sql").read_text(encoding="utf-8"))
+            fades.executescript(released.read_text(encoding="utf-8"))
+            fades.execute("PRAGMA foreign_keys = ON")
             after_objects = objects(fades)
+            if any(name in fade_objects for _type, name, _table, _sql in before_objects):
+                fail("the schema before 1.24 already contains fade objects")
             added = {name for _type, name, _table, _sql in after_objects - before_objects
                      if not name.startswith("sqlite_")}
             if not before_objects <= after_objects or added != fade_objects:
-                fail("the reserved fade step must only add its named tables and triggers")
-            if spec_minor >= fade_minor:
-                staged = {obj for obj in after_objects if obj[1] in fade_objects}
-                shipped = {obj for obj in cur_objects if obj[1] in fade_objects}
-                if staged != shipped:
-                    fail("the reserved fade DDL and activated schema differ")
-            if (fades.execute("PRAGMA user_version").fetchone()[0] != before_version or
-                    fades.execute("SELECT value FROM adi_meta WHERE key='schema_minor'").fetchone() != before_metadata):
-                fail("reserved fade SQL changed the released schema version or metadata")
+                fail("schema 1.24 must only add the fade tables and their marker triggers")
+            if ({obj for obj in after_objects if obj[1] in fade_objects}
+                    != {obj for obj in cur_objects if obj[1] in fade_objects}):
+                fail("a later minor changed the fade objects that 1.24 released")
+            if fades.execute("PRAGMA user_version").fetchone()[0] != 1000 + fade_minor:
+                fail("the schema that releases the fade tables is not 1.24")
             for table in ("auto_fade_settings", "clip_volume_envelopes", "clip_fade_shapes"):
                 schema = fades.execute(f"PRAGMA table_list({table})").fetchone()
                 if schema is None or schema[5] != 1:
-                    fail(f"pending {table} is not STRICT")
+                    fail(f"{table} is not STRICT")
                 if fades.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
-                    fail(f"the fade migration authors rows in {table}")
+                    fail(f"the schema authors rows in {table}")
 
             fades.executescript("""
                 INSERT INTO tracks(id,kind) VALUES (11,'audio'), (12,'audio');
@@ -950,6 +950,12 @@ def main() -> int:
             shape_marker = ("org.adidaw.clip-fade-shapes", "shapes")
             if markers() != {volume_marker, shape_marker}:
                 fail("authored volume and shape rows did not create independent essential markers")
+            # SPEC 9.1 rule 4: the marker names the first format that can read the rows,
+            # so a 1.23 reader says "newer than me" and names the minor it needs.
+            readers = {r[0] for r in fades.execute(
+                "SELECT min_reader FROM extensions WHERE criticality='essential'")}
+            if readers != {1000 + fade_minor}:
+                fail(f"the fade markers name minimum reader(s) {sorted(readers)}, not {1000 + fade_minor}")
             with fades:
                 fades.execute("DELETE FROM tracks WHERE id=11")
             policies = fades.execute("SELECT id FROM auto_fade_settings ORDER BY id").fetchall()
@@ -963,10 +969,12 @@ def main() -> int:
                 fades.execute("DELETE FROM tracks WHERE id=12")
             if markers() or fades.execute("PRAGMA foreign_key_check").fetchall():
                 fail("deleting the last authored shape left an essential marker or orphaned data")
+        if (SCHEMA.parent / "pending").is_dir() and list((SCHEMA.parent / "pending").glob("adr-0272-*.sql")):
+            fail("docs/format/pending still holds fade SQL: since 1.24 schema.sql is its only home")
         if fail.count == before_fades:  # type: ignore[attr-defined]
-            ok("fade tables are additive, ownership cascades cleanly, and essential markers are independent")
+            ok("fade tables are additive over 1.23, ownership cascades cleanly, and the markers name 1.24")
     except (OSError, sqlite3.Error) as exc:
-        fail(f"reserved fade schema could not be validated: {exc}")
+        fail(f"fade schema could not be validated: {exc}")
 
     n = fail.count  # type: ignore[attr-defined]
     print()

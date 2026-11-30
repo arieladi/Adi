@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1023;          -- schema 1.23
+PRAGMA user_version   = 1024;          -- schema 1.24
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -642,11 +642,11 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
-### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.26)
+### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.25)
 
-Through schema 1.23, clips are placed on the Arrangement timeline. ADR-0101 and
-ADR-0117 restore the Session matrix in reserved schema 1.26. The migration adds
-three tables after the rack-macro and modulation minors land.
+Through schema 1.24, clips are placed on the Arrangement timeline. ADR-0101 and
+ADR-0117 restore the Session matrix in reserved schema 1.25, the next minor
+after the fade system (ADR-0272 d8, ADR-0278). The migration adds three tables.
 
 - `scenes` stores a stable ID and unique nonnegative ordinal for every scene. It
   stores the name, optional palette index, the authored tempo and time signature
@@ -671,7 +671,7 @@ those relationships. Deferred references allow history to restore the records
 in table order and check referential integrity at commit.
 
 Writing a slot with clip material records the essential project extension
-`org.adidaw.session/clip_slots` with minimum reader `1026` (§9.1).
+`org.adidaw.session/clip_slots` with minimum reader `1025` (§9.1).
 
 ### 6.6 Devices, chains, racks and macros
 
@@ -1655,7 +1655,7 @@ legacy `pre_fader` where the return has no explicit choice; the migration adds
 only the empty table, so no existing send changes its sound. OPS.md
 `routing.setSendTap` has the edit and its undo.
 
-### Clip Volume and fades (reserved schema 1.29)
+### Clip Volume and fades (schema 1.24)
 
 `clip_volume_envelopes(clip_id,data)` belongs to an audio clip and is removed
 with it. The BLOB holds a versioned CBOR record of level points in increasing
@@ -1664,15 +1664,17 @@ preserve those coordinates. An absent row gives unity gain. Authored volume
 contributes to playback, Freeze, bounce, and export before track devices.
 
 The first envelope creates the essential project extension
-`org.adidaw.clip-volume/envelopes`. Deleting the last envelope removes the
-marker. The triggers also cover replacement, history replay, and clip deletion.
-Readers without envelope support warn before rendering or exporting.
+`org.adidaw.clip-volume/envelopes` with minimum reader `1024` (§9.1). Deleting
+the last envelope removes the marker. The triggers also cover replacement,
+history replay, and clip deletion. Readers without envelope support warn
+before rendering or exporting.
 
 `clip_fade_shapes(clip_id,in_shape,out_shape)` stores an authored shape per
 side. Null uses that side's existing fade law. An absent row uses the
 existing laws on both sides. Deleting the clip removes its shape row. The
 first authored shape creates `org.adidaw.clip-fade-shapes/shapes` as a
-separate essential marker. It is removed when the last shape row is deleted.
+separate essential marker, also with minimum reader `1024`. It is removed when
+the last shape row is deleted.
 
 `auto_fade_settings` holds an optional project row at `id=0` with no track
 owner and optional track rows with `id=track_id`. The primary key allows one
@@ -1682,5 +1684,8 @@ off. Policy rows also store the two positive lengths in milliseconds and the
 gain law. Auto Fades alter live Arrangement playback and leave clips and
 rendered audio untouched.
 
-The three tables are additive and start empty when the format is activated. The
-reserved SQL is exercised separately while the released format is below 1.29.
+The three tables are additive. The 1.24 migration adds them empty to an
+existing project, so no clip changes its sound, and a new project is created
+with them. Auto Fades carry no marker: they change live playback only, and a
+reader without them plays the clips as stored. The fade system was staged for
+1.29 and took 1.24 on 30 November 2026 (ADR-0278).

@@ -6,10 +6,8 @@
 #include "adi/engine/clip_playback.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
-#include "adi/clip_fade_shapes_schema_sql.hpp"
 #include "adi/digest.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/history.hpp"
 #include "adi/edit_plan.hpp"
@@ -774,9 +772,6 @@ void editedFades() {
 void manualShapePlayback() {
     Fixture fixture(48000, 2, 1024, -1);
     auto& store=*fixture.store;
-    auto& db=store.db();
-    if(!db.tableExists(clip_fade_shapes::kTable))
-        db.exec(std::string(kClipFadeShapesSchemaSql));
     fixture.add(1,0,480,0,480);
     const engine::FadeShape incoming{{0,0,0}, {0.25,0.1,0.72}, {0.5,0.2,-0.5}, {1,1,0}};
     const engine::FadeShape outgoing{{0,0,0}, {0.5,0.75,0}, {1,1,0}};
@@ -1057,9 +1052,10 @@ std::vector<double> renderSplitPcm(Fixture& f,Precision width,std::int32_t frame
     return result;
 }
 
+// Every project has the fade tables since schema 1.24; a fixture without them is broken.
 void installVolumeEnvelopeTable(Store& store) {
     if (!store.db().tableExists(clip_volume::kTable))
-        store.db().exec(std::string(kClipVolumeSchemaSql));
+        throw std::runtime_error("the fixture project lacks the clip volume table");
 }
 
 void volumeEnvelopePlayback() {
@@ -2407,10 +2403,8 @@ void automaticFades() {
     f.add(1, 0, 600);
     f.add(2, 400, 600);
     f.add(3, 1000, 600);
-    check(!readAutoFades(*f.store).project.enabled(), "old projects default all three Auto Fades switches off");
-    std::ifstream sql(ADI_AUTO_FADES_SCHEMA_PATH);
-    if (!sql) throw std::runtime_error("cannot open staged Auto Fades schema");
-    f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    check(f.store->db().tableExists("auto_fade_settings") && !readAutoFades(*f.store).project.enabled(),
+          "a project with no Auto Fades row has all three switches off");
 
     OpJournal journal(*f.store);
     History history(*f.store);
@@ -2503,10 +2497,7 @@ void smoothCompEdges() {
     const auto selected = std::array<std::int64_t, 3>{3, 1, 2};
     const auto withoutVolume = clip_edit::prepareSmoothCompEdges(*f.store, selected);
     check(withoutVolume.edit.ok && withoutVolume.edit.requests.size() == 3,
-          "Smooth Comp Edges prepares stored fades without the optional clip volume table");
-    std::ifstream sql(ADI_SMOOTH_COMP_SCHEMA_PATH);
-    if (!sql) throw std::runtime_error("cannot open staged clip volume schema");
-    f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+          "Smooth Comp Edges prepares stored fades when no clip has a volume curve");
 
     const auto copy = clip_edit::prepareTakeToMain(*f.store, 1, 71, {1, ns(2000)}, {1, ns(2600)}, 48000);
     check(copy.ok && clip_edit::commitPrepared(*f.store, copy).ok &&

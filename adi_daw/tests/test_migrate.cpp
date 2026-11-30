@@ -452,7 +452,7 @@ void testOrder() {
 }
 
 void testReservedSessionSchema() {
-    section("reserved Session 1.26 additive objects");
+    section("reserved Session 1.25 additive objects");
     adi::test::TempDirectory temp("migrate", "session");
     const auto file = temp.path() / "session.adi";
     StoreError error = StoreError::Ok;
@@ -541,10 +541,10 @@ void testReservedSessionSchema() {
     adi::test::seedSessionMarker(db);
     const auto outdated = project->essentialExtensionProblem(1023);
     check(outdated.find("org.adidaw.session/clip_slots") != std::string::npos &&
-          outdated.find("minimum reader 1.26") != std::string::npos,
+          outdated.find("minimum reader 1.25") != std::string::npos,
           "protected reader names the Session marker and required minor");
     check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
-          "1.26 reader recognizes the Session marker");
+          "1.25 reader recognizes the Session marker");
     db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('example.addon','metadata','advisory')");
     check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
           "advisory rows do not block playback");
@@ -564,53 +564,162 @@ void testReservedSessionSchema() {
           "open preserves essential and advisory rows");
 }
 
-void testReservedFadeSchema() {
-    section("reserved fade tables and essential reader guards");
-    constexpr bool released = kUserVersion >= kFadeSchemaUserVersion;
-    const auto &steps = migrationSteps();
-    const auto fadeStep = std::find_if(steps.begin(), steps.end(), [](const auto &step) {
+/// A 1.23 song as that format made it, with an audio clip, a faded clip and the
+/// rows an upgrade must keep. No fade table exists in it.
+fs::path buildSongAt23(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    old.exec("PRAGMA page_size = 4096");
+    old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.23.sql"));
+    old.exec("INSERT INTO project(id,name) VALUES(1,'Song before the fades');"
+             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120.0);"
+             "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4);"
+             "INSERT INTO tracks(id,kind,name) VALUES(11,'audio','Voice'),(12,'midi','Keys');"
+             "INSERT INTO mixer_strip(track_id) VALUES(11),(12);"
+             "INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+             "VALUES(70,'fade-migration-source','voice.wav',48000,1,96000);"
+             "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks,fade_in_ticks,fade_out_ticks,gain_db) "
+             "VALUES(21,11,'audio','Verse',0,5765760,720720,1441440,-3.5),"
+             "(22,11,'audio','Chorus',5765760,5765760,0,0,0),(23,12,'midi','Riff',0,23063040,0,0,0);"
+             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+             "VALUES(21,70,0,48000),(22,70,48000,48000);"
+             "INSERT INTO extensions(ns,key,criticality,data) VALUES('example.addon','notes','advisory',X'0102');");
+    return file;
+}
+
+std::string clipRows(SQLite::Database& db) {
+    std::string out;
+    SQLite::Statement rows(db, "SELECT id,track_id,kind,name,pos_ticks,length_ticks,fade_in_ticks,fade_out_ticks,"
+                               "gain_db FROM clips ORDER BY id");
+    while (rows.executeStep()) {
+        for (int column = 0; column < 9; ++column)
+            out += rows.getColumn(column).getString() + "|";
+        out += "\n";
+    }
+    return out;
+}
+
+void testFadeMigration() {
+    section("schema 1.24: the fade tables reach an existing 1.23 song");
+    const auto& steps = migrationSteps();
+    const auto fadeStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
         return step.toMinor == kFadeSchemaUserVersion % 1000;
     });
-    check((fadeStep != steps.end()) == released, "the fade migration appears only at its released schema minor");
+    check(kFadeSchemaUserVersion == 1024 && kUserVersion >= kFadeSchemaUserVersion && fadeStep != steps.end() &&
+              fadeStep->objects.size() == 7,
+          "the fade step is the released 1.24 step: three tables and four triggers");
 
     adi::test::TempDirectory temp("migrate", "fades");
-    const auto file = temp.path() / "fades.adi";
-    StoreError error{};
-    auto project = Store::createEmpty(file, error);
-    check(project != nullptr, "create an empty project before installing the fade fixtures");
-    if (!project) return;
-    auto &db = project->db();
-    check(db.tableExists("auto_fade_settings") == released && db.tableExists("clip_volume_envelopes") == released &&
-              db.tableExists("clip_fade_shapes") == released,
-          "fresh production projects receive all three tables together at activation");
-    if constexpr (!released) {
-        db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.clip-fade-shapes','shapes','essential')");
-        check(project->essentialExtensionProblem().find("org.adidaw.clip-fade-shapes/shapes") != std::string::npos,
-              "a shape marker without its native table remains unsupported");
-        db.exec("DELETE FROM extensions WHERE ns='org.adidaw.clip-fade-shapes'");
-        const auto pending = fs::path(ADI_SCHEMA_HISTORY_DIR).parent_path() / "pending";
-        for (const char *name : {"auto-fades", "clip-volume", "fade-shapes"}) {
-            const auto ddl = readFile(pending / (std::string("adr-0272-") + name + ".sql"));
-            if (ddl.empty()) throw std::runtime_error("cannot read reserved fade DDL");
-            db.exec(ddl);
-        }
+    const auto file = buildSongAt23(temp.path(), "before-fades.adi");
+    std::set<Object> before;
+    std::string clipsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        before = objectsOf(old);
+        clipsBefore = clipRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1023 && !old.tableExists("clip_volume_envelopes") &&
+                  !old.tableExists("clip_fade_shapes") && !old.tableExists("auto_fade_settings"),
+              "the fixture is a real 1.23 file without a fade table");
     }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok, "the 1.23 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    const auto backup = project->upgradeBackupPath();
+    check(project->upgradedFromMinor() == 23 && !backup.empty() && fs::is_regular_file(backup) &&
+              userVersion(backup) == 1023,
+          "the upgrade is reported and the copy made before it is still a 1.23 file");
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(clipRows(original) == clipsBefore && !original.tableExists("clip_volume_envelopes") &&
+                  original.execAndGet("PRAGMA quick_check").getString() == "ok",
+              "the copy holds the song as it was, without the fade tables");
+    }
+    const auto after = objectsOf(db);
+    check(std::includes(after.begin(), after.end(), before.begin(), before.end()),
+          "the fade step rewrites no existing definition");
     check(db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
-              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == std::to_string(kSchemaMinor),
-          "the fixture does not advance the production version");
-    db.exec("INSERT INTO tracks(id,kind) VALUES(11,'audio');"
-            "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(21,11,'audio',0);"
-            "INSERT INTO clip_volume_envelopes VALUES(21,X'00');"
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "both version fields advance");
+    check(clipRows(db) == clipsBefore &&
+              db.execAndGet("SELECT count(*) FROM audio_clips").getInt() == 2 &&
+              db.execAndGet("SELECT hex(data) FROM extensions WHERE ns='example.addon'").getString() == "0102" &&
+              db.execAndGet("SELECT name FROM project").getString() == "Song before the fades",
+          "every clip, its fade lengths and gain, and a foreign extension row are kept");
+    check(db.execAndGet("SELECT count(*) FROM clip_volume_envelopes").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM clip_fade_shapes").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM auto_fade_settings").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 0,
+          "the upgrade authors no curve, shape, Auto Fades row or marker");
+    check(project->essentialExtensionProblem().empty(),
+          "the upgraded song has nothing a reader must be warned of");
+
+    db.exec("INSERT INTO clip_volume_envelopes VALUES(21,X'00');"
             "INSERT INTO clip_fade_shapes VALUES(21,NULL,X'00');");
-    check(project->essentialExtensionProblem().empty() &&
-              db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 2,
-          "the native tables are supported and produce distinct essential markers");
-    SQLite::Statement minimumReader(db, "UPDATE extensions SET min_reader=? WHERE ns='org.adidaw.clip-fade-shapes'");
-    minimumReader.bind(1, kFadeSchemaUserVersion);
-    minimumReader.exec();
-    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).find("org.adidaw.clip-fade-shapes/shapes") != std::string::npos &&
-              project->essentialExtensionProblem(kFadeSchemaUserVersion).empty(),
-          "an older reader is warned about shapes even if it supports volume envelopes");
+    check(db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential' AND min_reader=1024 "
+                        "AND ns IN ('org.adidaw.clip-volume','org.adidaw.clip-fade-shapes')").getInt() == 2,
+          "the first curve and the first shape each write a marker that names 1.24 as the minimum reader");
+    const auto older = project->essentialExtensionProblem(kFadeSchemaUserVersion - 1);
+    check(older.find("org.adidaw.clip-volume/envelopes (minimum reader 1.24)") != std::string::npos &&
+              older.find("org.adidaw.clip-fade-shapes/shapes (minimum reader 1.24)") != std::string::npos &&
+              project->essentialExtensionProblem().empty(),
+          "a 1.23 reader is told of both markers and the minor it needs; this build reads them");
+    db.exec("DELETE FROM clip_volume_envelopes");
+    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).find("org.adidaw.clip-volume") ==
+                  std::string::npos &&
+              project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).find("org.adidaw.clip-fade-shapes") !=
+                  std::string::npos,
+          "the volume marker leaves with the last curve; the shape marker stays");
+    db.exec("DELETE FROM clip_fade_shapes");
+    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
+          "with no curve and no shape an older reader has nothing to refuse");
+
+    db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.clip-fade-shapes','shapes','essential');"
+            "DROP TABLE clip_fade_shapes");
+    check(project->essentialExtensionProblem().find("org.adidaw.clip-fade-shapes/shapes") != std::string::npos,
+          "a shape marker without its table remains unsupported");
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+
+    section("the second open upgrades nothing");
+    const auto folder = temp.path() / "twice";
+    fs::create_directories(folder);
+    const auto again = buildSongAt23(folder, "twice.adi");
+    {
+        auto first = Store::open(again, error);
+        check(first && first->upgradedFromMinor() == 23, "first open upgrades");
+    }
+    auto second = Store::open(again, error);
+    check(second && error == StoreError::Ok && !second->upgradedFromMinor().has_value() &&
+              second->upgradeBackupPath().empty() && second->schemaMinor() == kSchemaMinor,
+          "the next open finds a 1.24 file and makes no second copy");
+    if (!second) return;
+    int copies = 0;
+    for (const auto& entry : fs::directory_iterator(folder))
+        if (entry.is_regular_file() && entry.path().filename().string().rfind("Before upgrade from 1.23-", 0) == 0)
+            ++copies;
+    check(copies == 1, "exactly one copy was made before the format upgrade: " + std::to_string(copies));
+}
+
+void testFadeTablesInANewProject() {
+    section("schema 1.24: a new project is created with the fade tables");
+    adi::test::TempDirectory temp("migrate", "fades-new");
+    StoreError error{};
+    auto project = Store::createEmpty(temp.path() / "new.adi", error);
+    check(project != nullptr, "create an empty project");
+    if (!project) return;
+    auto& db = project->db();
+    check(db.tableExists("auto_fade_settings") && db.tableExists("clip_volume_envelopes") &&
+              db.tableExists("clip_fade_shapes") &&
+              db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN "
+                            "('clip_volume_mark_essential','clip_volume_unmark_essential',"
+                            "'clip_fade_shapes_mark_essential','clip_fade_shapes_unmark_essential')").getInt() == 4,
+          "a fresh project has all three tables and both pairs of marker triggers");
+    check(db.execAndGet("PRAGMA user_version").getInt() == 1024 &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == "24",
+          "and says it is schema 1.24");
 }
 
 int runAll() {
@@ -628,7 +737,8 @@ int runAll() {
 #endif
     testOrder();
     testReservedSessionSchema();
-    testReservedFadeSchema();
+    testFadeMigration();
+    testFadeTablesInANewProject();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;
