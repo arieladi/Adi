@@ -1120,8 +1120,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (!backup.outcome.ok)
                 status = "Project backup could not be saved. " + backup.outcome.error;
             for (const auto &obsolete : backup.obsolete) {
-                const auto lease = obsolete.leaseForTrash();
-                if (lease && adi::backup::moveToTrash(juce::File(juce::String(media::pathUtf8(obsolete.path)))))
+                if (adi::backup::trashExpiredBackup(obsolete))
                     continue;
                 if (!status.empty()) status += ' ';
                 status += "An old project backup could not be moved to the Recycle Bin.";
@@ -1720,16 +1719,8 @@ class AdiApplication final : public juce::JUCEApplication,
         document_->flushDailyHistory();
         document_.reset();
         if (untitledIdentity_) {
-            if (mayDiscard && discardUntouchedProject(path, *untitledIdentity_)) {
-                std::error_code error;
-                if (!untitledFolder_.empty() &&
-                    std::filesystem::is_directory(std::filesystem::symlink_status(untitledFolder_, error)))
-                    (void)std::filesystem::remove(untitledFolder_, error); // empty directory only
-            } else if (!testLaunch()) {
-                const auto file = juce::File(juce::String(media::pathUtf8(path)));
-                if (file.existsAsFile())
-                    commands_->rememberProject(file);
-            }
+            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard,
+                                         testLaunch() ? nullptr : commands_.get());
             untitledIdentity_.reset();
             untitledFolder_.clear();
         }
