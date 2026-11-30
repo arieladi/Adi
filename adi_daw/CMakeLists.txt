@@ -2780,13 +2780,29 @@ target_link_libraries(adi_undo_declared_reads_tests PRIVATE adi_core adi_warning
 add_test(NAME adi_undo_declared_reads_tests COMMAND adi_undo_declared_reads_tests)
 # Declared reads (ADR-0272 d5). Un-invert each witness as its cause is fixed.
 # Each case exits nonzero only when its specific defect is reproduced.
-foreach(probe IN ITEMS insert-session-access delete-session-access insert-legacy-loop-replay
-                       delete-legacy-loop-replay drag-loop drag-metronome drag-punch)
-    string(REPLACE "-" "_" test_suffix "${probe}")
-    set(test_name "adi_undo_declared_reads_pending_${test_suffix}")
-    add_test(NAME "${test_name}" COMMAND adi_undo_declared_reads_tests --pending "${probe}")
-    set_tests_properties("${test_name}" PROPERTIES WILL_FAIL TRUE LABELS pending)
-endforeach()
+# The names are written out so tools/validate_ci.py can read each one.
+add_test(NAME adi_undo_declared_reads_pending_insert_session_access
+         COMMAND adi_undo_declared_reads_tests --pending insert-session-access)
+add_test(NAME adi_undo_declared_reads_pending_delete_session_access
+         COMMAND adi_undo_declared_reads_tests --pending delete-session-access)
+add_test(NAME adi_undo_declared_reads_pending_insert_legacy_loop_replay
+         COMMAND adi_undo_declared_reads_tests --pending insert-legacy-loop-replay)
+add_test(NAME adi_undo_declared_reads_pending_delete_legacy_loop_replay
+         COMMAND adi_undo_declared_reads_tests --pending delete-legacy-loop-replay)
+add_test(NAME adi_undo_declared_reads_pending_drag_loop
+         COMMAND adi_undo_declared_reads_tests --pending drag-loop)
+add_test(NAME adi_undo_declared_reads_pending_drag_metronome
+         COMMAND adi_undo_declared_reads_tests --pending drag-metronome)
+add_test(NAME adi_undo_declared_reads_pending_drag_punch
+         COMMAND adi_undo_declared_reads_tests --pending drag-punch)
+set_tests_properties(adi_undo_declared_reads_pending_insert_session_access
+                     adi_undo_declared_reads_pending_delete_session_access
+                     adi_undo_declared_reads_pending_insert_legacy_loop_replay
+                     adi_undo_declared_reads_pending_delete_legacy_loop_replay
+                     adi_undo_declared_reads_pending_drag_loop
+                     adi_undo_declared_reads_pending_drag_metronome
+                     adi_undo_declared_reads_pending_drag_punch
+                     PROPERTIES WILL_FAIL TRUE LABELS pending)
 
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)
