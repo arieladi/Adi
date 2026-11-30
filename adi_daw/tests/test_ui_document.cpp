@@ -3395,6 +3395,62 @@ void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample =
               "SC-20, SC-22: the waveform drawn while recording is the part of the take the clip will play");
     }
 }
+void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "short-mixed.adi", true, {}, error);
+    if (!doc)
+        throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    if (!set("track.setArm", {{"id", 2}, {"armed", true}}) ||
+        !set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) ||
+        !set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) || !doc->synchronise())
+        throw std::runtime_error("could not prepare the short mixed recording");
+    constexpr int block = 64, latency = 192;
+    doc->prepare(48000, block);
+    const auto workFolder = dir / "capture";
+    if (!doc->startRecording(0, 1, false, latency, media::pathUtf8(workFolder)))
+        throw std::runtime_error(doc->error());
+    std::array<float, block> input{}, left{}, right{};
+    input.fill(.125f);
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, inputs, 2, 1, block, 0};
+    doc->process(io);
+    io.streamTimeSamples += block;
+    using engine::EventType;
+    if (!doc->session().enqueueMidiInput(block + 8, {0, EventType::NoteOn, 0, 60, 1, 0, .75}, block + 8) ||
+        !doc->session().enqueueMidiInput(block + 24, {0, EventType::NoteOff, 0, 60, 1, 0, 0.}, block + 24))
+        throw std::runtime_error("could not queue the test note");
+    doc->process(io);
+    doc->tick(2 * block);
+    doc->release();
+    const bool settled = doc->settleRecording();
+    const auto landed = doc->takeLanded();
+    check(settled && landed && landed->ok && landed->clips.size() == 1 &&
+              landed->message.find("before its latency-corrected start") != std::string::npos &&
+              landed->message.find(media::pathUtf8(workFolder)) != std::string::npos,
+          "SC-22: a take wholly before song zero keeps the MIDI and reports where the audio stayed");
+    if (!landed || !landed->ok || landed->clips.size() != 1)
+        return;
+    const auto midi = engine::readClipDetails(doc->store(), landed->clips.front(), true, true);
+    bool keptWav = false;
+    for (const auto &entry : std::filesystem::directory_iterator(workFolder)) {
+        const auto path = entry.path() / "take-0.wav";
+        if (std::filesystem::is_regular_file(path))
+            keptWav = audio::WavReader(path).frames() == 2 * block;
+    }
+    check(midi.clip && midi.clip->trackId == 2 && midi.clip->notes.size() == 1 && midi.clip->notes.front().key == 60 &&
+              keptWav && doc->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0,
+          "SC-22: staged publication keeps the complete raw WAV and the recorded MIDI note but attaches no audio");
+    check(doc->ops().undo().ok && doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=2").getInt() == 0,
+          "SC-22: one Undo removes the placeable MIDI take");
+}
 // SC-447: a take is whole while the window works. As in the program, the device's callback runs on a
 // thread of its own while the owner's timer ticks, reads the live waveform and edits other tracks:
 // volume, mute, a rename, a new track, a new clip, Undo. The take must hold every sample the device
@@ -6491,6 +6547,8 @@ int main(int argc, char **argv) {
         recordWithDeviceLatency(latencyDir.path());
         test::TempDirectory songStartLatencyDir("ui_document", "latency-at-song-start");
         recordWithDeviceLatency(songStartLatencyDir.path(), 0);
+        test::TempDirectory shortMixedDir("ui_document", "short-mixed-latency");
+        recordMidiWhenAudioFallsBeforeSongStart(shortMixedDir.path());
         test::TempDirectory wholeTakeDir("ui_document", "whole-take");
         takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
         test::TempDirectory refusedBlockDir("ui_document", "refused-block");
