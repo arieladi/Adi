@@ -978,6 +978,52 @@ void stagedFileSaves() {
     const auto closed = std::async(std::launch::async, [&] { return busyTask.closeReplacedProject(); }).get();
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
+
+void firstSaveRetryKeepsPublishedAudio() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    const auto destination = fixture.target("first-save-retry");
+    const auto savedAudio = destination.parent_path() / "audio" / "tone.wav";
+    StoreFileSave first;
+    const auto prepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, first);
+    check(prepared.ok, "first-save retry: pin the first project image");
+    if (!prepared.ok) return;
+    store.db().exec("UPDATE project SET name='Edit while saving' WHERE id=1");
+    const auto written = first.write();
+    check(written.ok && fs::is_regular_file(savedAudio), "first-save retry: first copy publishes its audio");
+    if (!written.ok) return;
+    check(!store.adoptFileSave(first).ok, "first-save retry: the owner refuses the stale image");
+    const auto stale = first.takeStaleCopy();
+    check(stale.has_value(), "first-save retry: obtain the exact stale copy");
+    if (!stale) return;
+    check(fs::is_regular_file(savedAudio), "first-save retry: picking the stale copy leaves its audio in place");
+    {
+        SQLite::Statement activeStatement(store.db(), "SELECT name FROM project");
+        StoreFileSave cannotStart;
+        check(!store.prepareFileSave(destination, StoreSaveKind::firstSave, cannotStart,
+                                     StoreFileCollision::ReplaceConfirmed, &*stale).ok &&
+                  fs::is_regular_file(savedAudio),
+              "first-save retry: refused preflight leaves the initial copy with its audio");
+    }
+    StoreFileSave retry;
+    const auto retryPrepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, retry,
+                                                      StoreFileCollision::ReplaceConfirmed, &*stale);
+    check(retryPrepared.ok, "first-save retry: pin the current image for the same destination");
+    if (!retryPrepared.ok) return;
+    const auto unsupported = [](const fs::path&, const fs::path&) {
+        return std::make_error_code(std::errc::operation_not_supported);
+    };
+    const auto retried = retry.write({}, {}, unsupported);
+    check(retried.ok, "first-save retry: publish when the volume does not support replacing rename");
+    StoreError error{};
+    auto copy = Store::open(destination, error, true);
+    check(copy && resolves(*copy), "first-save retry: the destination remains a complete playable copy");
+    if (copy && retried.ok) {
+        check(copy->db().execAndGet("SELECT name FROM project").getString() == "Edit while saving" &&
+                  fs::is_regular_file(savedAudio) && !fs::exists(savedAudio.parent_path() / "tone (2).wav"),
+              "first-save retry: the replacement contains the latest edit and reuses the unchanged audio");
+    }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();firstSaveRetryKeepsPublishedAudio();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

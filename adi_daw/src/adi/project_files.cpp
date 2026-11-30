@@ -645,7 +645,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
     }
 }
 
-StoreFileResult StoreFileSave::write(std::stop_token stop, const Progress& progress) {
+StoreFileResult StoreFileSave::write(std::stop_token stop, const Progress& progress, ReplacementRename rename) {
     if (audio::onAudioThread || !data_ || !data_->reader) return {false, "save job has no pinned source", {}};
     auto& state = *data_;
     auto reader = std::move(state.reader);
@@ -676,7 +676,7 @@ StoreFileResult StoreFileSave::write(std::stop_token stop, const Progress& progr
         };
         state.copy = Store::writeFileCopy(state.target, state.sourceFolder, state.sourceLease, state.major,
                                           state.collision, state.kind, snapshot, stop, phaseProgress, this,
-                                          state.copyPolicy);
+                                          state.copyPolicy, rename);
         return *state.copy;
     } catch (const SaveCancelled&) {
         state.cancelled = true;
@@ -1212,7 +1212,7 @@ Store::CopyState Store::saveCopyImpl(const std::filesystem::path& output, StoreF
 Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& sourceFolder,
     const std::shared_ptr<media::ProjectFileLease>& sourceLease, int major, StoreFileCollision collision, StoreSaveKind kind,
     const std::function<void(SQLite::Database&)>& snapshot, std::stop_token stop, const StoreFileSave::Progress& progress,
-    const StoreFileSave* pending, StoreCopyPolicy copyPolicy) {
+    const StoreFileSave* pending, StoreCopyPolicy copyPolicy, StoreFileSave::ReplacementRename rename) {
     try {
         checkSaveCancellation(stop);
         const auto target = saveDestination(output, sourceLease, collision);
@@ -1308,6 +1308,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         if(collision==StoreFileCollision::ReplaceConfirmed){
             bool mediaPublished=false;
             media::ReplaceHooks hooks;
+            hooks.rename = rename;
             hooks.validateTarget=[&](const fs::path& destination){
                 const auto error=projectDestinationReady(destination);
                 if(!error && mediaToMove && !mediaPublished){

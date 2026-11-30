@@ -104,6 +104,7 @@ struct StoreSaveProgress {
 class StoreFileSave {
 public:
     using Progress = std::function<void(StoreSaveProgress)>;
+    using ReplacementRename = decltype(media::ReplaceHooks::rename);
     StoreFileSave();
     ~StoreFileSave();
     StoreFileSave(StoreFileSave&&) noexcept;
@@ -111,7 +112,9 @@ public:
     StoreFileSave(const StoreFileSave&) = delete;
     StoreFileSave& operator=(const StoreFileSave&) = delete;
 
-    [[nodiscard]] StoreFileResult write(std::stop_token = {}, const Progress& = {});
+    // The optional rename probe uses the same seam as media::replaceFile.
+    [[nodiscard]] StoreFileResult write(std::stop_token = {}, const Progress& = {},
+                                        ReplacementRename = nullptr);
     /// Inspect after the file worker returns.
     [[nodiscard]] bool cancelled() const noexcept;
     /// Owner, after a refused adoption. When the only reason was that the project was written to
@@ -338,7 +341,8 @@ private:
     static CopyState writeFileCopy(const std::filesystem::path&, const std::filesystem::path&,
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,
         const std::function<void(SQLite::Database&)>&, std::stop_token = {}, const StoreFileSave::Progress& = {},
-        const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve);
+        const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve,
+        StoreFileSave::ReplacementRename = nullptr);
     StoreFileResult switchToCopy(const std::filesystem::path&, const CopyState&, gesture::detail::NavigationPermit&,
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,
