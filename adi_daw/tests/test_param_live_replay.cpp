@@ -1169,6 +1169,13 @@ void concurrentCaptureBindings() {
     {
         // Two immutable public bindings may retain one ring through an owner
         // exchange. Writer exclusion belongs to the ring, not either binding.
+        // The ring's admission never waits: a producer that enters while the
+        // other is inside push is refused and counted. When the scheduler
+        // stops one producer inside push, every attempt the other makes until
+        // it runs again is refused, so the free run below can end with one
+        // producer accepted for nothing. That share is the scheduler's and is
+        // not asserted. That each binding can publish is proved first, in
+        // turns, where no refusal is possible.
         constexpr int eventsPerProducer = 6000;
         auto ring = std::make_shared<ParamEditCapture>(eventsPerProducer * 2 + 1);
         for (int index = 0; index < eventsPerProducer * 2; ++index) ring->seed(7, index, 0.0);
@@ -1178,21 +1185,30 @@ void concurrentCaptureBindings() {
         newBinding->deviceId = 7; newBinding->parameters = ring;
         auto probe = std::make_shared<Probe>(); RuntimeDevice instance(probe);
         instance.installCaptureBinding(oldBinding);
-        std::atomic<unsigned> ready{0}; std::atomic<bool> start{false};
+        std::atomic<unsigned> ready{0}, turn{0}, turnsTaken{0}; std::atomic<bool> start{false};
         std::array<unsigned, 2> accepted{};
         std::array<std::vector<std::uint8_t>, 2> acceptedEvents{
             std::vector<std::uint8_t>(eventsPerProducer), std::vector<std::uint8_t>(eventsPerProducer)};
         auto write = [&](unsigned index, const std::shared_ptr<device::DeviceCaptureBinding>& binding, std::stop_token stop) {
             const auto announced = instance.beginStateSignal();
-            ready.fetch_add(1, std::memory_order_release);
-            while (!start.load(std::memory_order_acquire) && !stop.stop_requested()) std::this_thread::yield();
-            if (stop.stop_requested()) return;
-            for (int event = 1; event <= eventsPerProducer; ++event) {
+            auto publish = [&](int event) {
                 const auto value = static_cast<double>(event) / eventsPerProducer;
                 const auto parameter = static_cast<std::int32_t>(index) * eventsPerProducer + event - 1;
                 if (binding->parameters->push({7, parameter, ParamEventKind::Value, value})) {
                     ++accepted[index]; acceptedEvents[index][static_cast<std::size_t>(event - 1)] = 1;
                 }
+            };
+            ready.fetch_add(1, std::memory_order_release);
+            // Event 1 is published in this producer's own turn: the other
+            // producer is outside push, held at this barrier or at the next.
+            while (turn.load(std::memory_order_acquire) != index + 1 && !stop.stop_requested()) std::this_thread::yield();
+            if (stop.stop_requested()) return;
+            publish(1);
+            turnsTaken.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire) && !stop.stop_requested()) std::this_thread::yield();
+            if (stop.stop_requested()) return;
+            for (int event = 2; event <= eventsPerProducer; ++event) {
+                publish(event);
                 if ((event % 127) == 0) std::this_thread::yield();
             }
         };
@@ -1205,11 +1221,33 @@ void concurrentCaptureBindings() {
         const bool arrived = ready.load(std::memory_order_acquire) == 2;
         check(arrived && !instance.captureCallbacksQuiescent() && !instance.collectCaptureBindings(),
               "old and new binding owners survive an exchange with two actual producer announcements");
-        start.store(true, std::memory_order_release); first.join(); second.join();
+        // Each wait below ends on the producer's own step, not on a clock: a
+        // producer that never takes its turn stops the suite at its time limit.
+        if (arrived) {
+            for (unsigned producer = 0; producer < 2; ++producer) {
+                turn.store(producer + 1, std::memory_order_release);
+                while (turnsTaken.load(std::memory_order_acquire) != producer + 1) std::this_thread::yield();
+            }
+            const auto alone = ring->stats();
+            const bool inTurns = accepted[0] == 1 && accepted[1] == 1 && alone.pushed == 2 && alone.dropped == 0;
+            check(inTurns,
+                  "old and new binding each publish through the shared ring while the other producer is outside it");
+            if (!inTurns)
+                std::printf("  in turns: accepted %u and %u, ring pushed %lld, dropped %lld\n", accepted[0], accepted[1],
+                            static_cast<long long>(alone.pushed), static_cast<long long>(alone.dropped));
+        }
+        start.store(true, std::memory_order_release);
+        if (!arrived) { first.request_stop(); second.request_stop(); }
+        first.join(); second.join();
         const auto stats = ring->stats();
-        check(stats.pushed == static_cast<std::int64_t>(accepted[0] + accepted[1]) &&
-                  stats.pushed + stats.dropped == eventsPerProducer * 2 && accepted[0] != 0 && accepted[1] != 0,
+        const auto attempts = static_cast<std::int64_t>(eventsPerProducer) * 2;
+        const bool accounted = arrived && stats.pushed == static_cast<std::int64_t>(accepted[0] + accepted[1]) &&
+            stats.pushed + stats.dropped == attempts;
+        check(accounted,
               "shared ring writer exclusion accounts for every accepted or explicitly refused concurrent publication");
+        if (!accounted)
+            std::printf("  free run: accepted %u and %u of %d each, ring pushed %lld, dropped %lld\n", accepted[0], accepted[1],
+                        eventsPerProducer, static_cast<long long>(stats.pushed), static_cast<long long>(stats.dropped));
         std::vector<ParamEdit> edits; ring->drain(1000, edits); ring->drain(1200, edits);
         std::vector<bool> seen(static_cast<std::size_t>(eventsPerProducer * 2), false);
         bool exact = edits.size() == accepted[0] + accepted[1];
