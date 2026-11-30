@@ -205,9 +205,13 @@ void undoCutWithLiveDeviceState() {
                                 {"state_hash", hashed.hex}, {"format_hint", "opaque"}}}};
     };
     const auto source = appliedSource(store);
+    CommitOptions options;
+    options.expectHead.emplace(before);
     const auto unrelated = std::array{op("track.delete",
         {{"id", 100}, {"clipboardState", Payload::array({state(200)})}})};
-    check(!journal.commitCaptured(unrelated, source, {}, inputs).ok && journal.headSeq() == before &&
+    const auto refused = journal.commitCaptured(unrelated, source, options, inputs);
+    check(!refused.ok && refused.error.find("does not belong to the track") != std::string::npos &&
+              journal.headSeq() == before &&
               project.scalar("SELECT count(*) FROM state_blobs") == 1,
           "a Cut inverse cannot write a surviving device, and refusal rolls back its resource");
 
@@ -216,7 +220,7 @@ void undoCutWithLiveDeviceState() {
                  {"real_value", nullptr}, {"display", ""}, {"unit", ""}, {"flags", 0}}}};
     const auto cut = std::array{op("track.delete",
         {{"id", 100}, {"clipboardState", Payload::array({state(101), liveParameter})}})};
-    const auto deleted = journal.commitCaptured(cut, source, {}, inputs);
+    const auto deleted = journal.commitCaptured(cut, source, options, inputs);
     check(deleted.ok && deleted.seqs.size() == 1 && project.scalar("SELECT count(*) FROM devices WHERE id=101") == 0,
           "Cut captures a nested device and removes the group in one operation: " + deleted.error);
     check(deleted.ok && history.undo().ok && journal.headSeq() == before &&
