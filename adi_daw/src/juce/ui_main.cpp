@@ -1161,11 +1161,12 @@ class AdiApplication final : public juce::JUCEApplication,
                     auto result = backup::write(prepared, stop);
                     return BackupJobResult{std::move(request), std::move(result.file), std::move(result.expired)};
                 }
-                auto outcome = Store::writeProjectBackup(request.project, created, stop);
+                std::filesystem::path writtenPath;
+                auto outcome = Store::writeProjectBackup(request.project, created, stop, &writtenPath);
                 std::vector<ProjectBackup> obsolete;
                 if (outcome.ok && outcome.warning.empty() && !stop.stop_requested()) {
                     try {
-                        obsolete = backup::expiredBackups(request.project, created);
+                        obsolete = backup::expiredBackups(request.project, writtenPath);
                     } catch (const std::exception &error) {
                         outcome.warning = "Could not check backup retention. " + std::string(error.what());
                     }

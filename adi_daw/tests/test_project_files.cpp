@@ -336,13 +336,14 @@ void backupsAfterTheClockGoesBack() {
     check(behind.expired.size() == 1 && behind.expired.front().createdUtc == stamp + hour,
           "clock set back: the oldest of the other backups is offered instead");
     // The window's path for a synced project writes through Store::writeProjectBackup and then asks
-    // for the expired ones with the stamp it wrote.
+    // for the expired ones with the path it wrote.
     const auto behindAgain = stamp - 2 * hour;
-    const auto synced = Store::writeProjectBackup(fixture.source, behindAgain);
-    const auto expired = backup::expiredBackups(fixture.source, behindAgain);
-    check(synced.ok && expired.size() == 2 &&
-              std::ranges::none_of(expired, [&](const ProjectBackup& item) { return item.createdUtc == behindAgain; }),
-          "clock set back: the stamp just written is kept on the synced-project path too");
+    fs::path writtenPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, behindAgain, {}, &writtenPath);
+    const auto expired = backup::expiredBackups(fixture.source, writtenPath);
+    check(synced.ok && fs::is_regular_file(writtenPath) && expired.size() == 2 &&
+              std::ranges::none_of(expired, [&](const ProjectBackup& item) { return item.path == writtenPath; }),
+          "clock set back: the newly published file is kept on the synced-project path too");
 }
 
 void rotationProtectsOnlyThePublishedBackup() {
@@ -361,9 +362,11 @@ void rotationProtectsOnlyThePublishedBackup() {
     // The synced writer can reuse the lowest filename ordinal after an earlier backup is removed.
     // Even then the other backup at this timestamp is eligible, and the new file is not.
     fs::remove(oldest.path);
-    const auto synced = Store::writeProjectBackup(fixture.source, stamp);
-    const auto expired = backup::expiredBackups(fixture.source, stamp);
-    check(synced.ok && fs::is_regular_file(oldest.path) && expired.size() == 1 && expired.front().path == repeated.path,
+    fs::path writtenPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp, {}, &writtenPath);
+    const auto expired = backup::expiredBackups(fixture.source, writtenPath);
+    check(synced.ok && fs::is_regular_file(writtenPath) && fs::equivalent(writtenPath, oldest.path) &&
+              expired.size() == 1 && expired.front().path == repeated.path,
           "F3: synced rotation protects only the newly published path at the repeated timestamp");
 }
 
@@ -405,8 +408,9 @@ void rotationFollowsProjectEditsAcrossClockChanges() {
           }), "3c: the earlier backup name and UTC stamp remain readable");
 
     edit("Second edit with the clock behind");
-    const auto synced = Store::writeProjectBackup(fixture.source, stamp - hour);
-    const auto syncedExpired = backup::expiredBackups(fixture.source, stamp - hour);
+    fs::path syncedPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp - hour, {}, &syncedPath);
+    const auto syncedExpired = backup::expiredBackups(fixture.source, syncedPath);
     check(synced.ok && syncedExpired.size() == 1 && syncedExpired.front().path == futureBackups[1],
           "3c: a synced backup still behind the clock keeps the previous edit in a legacy backup");
     fs::remove(futureBackups[1]);

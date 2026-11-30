@@ -999,7 +999,9 @@ std::optional<unsigned> ownedBackupCollision(const fs::path& file, const BackupI
 }
 } // namespace
 
-StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t createdUtc, std::stop_token stop) {
+StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t createdUtc, std::stop_token stop,
+                                          fs::path* writtenPath) {
+    if (writtenPath) writtenPath->clear();
     try {
         checkSaveCancellation(stop);
         StoreError error{};
@@ -1016,7 +1018,7 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
         const auto stem = backupBaseName(project) + " - " + backupTimestamp(createdUtc);
         for (unsigned number = 1; number <= 1000; ++number) {
             checkSaveCancellation(stop);
-            const auto target = numberedAdiFile(folder, stem, number);
+            auto target = numberedAdiFile(folder, stem, number);
             if (fs::symlink_status(target).type() != fs::file_type::not_found) continue;
             auto copied = writeFileCopy(target, base, source->fileLease_, source->major_, StoreFileCollision::Fail,
                 StoreSaveKind::copy,
@@ -1024,7 +1026,11 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
                     backUpDatabase(destination, source->db(), stop);
                     stampBackupImage(destination, {media::pathUtf8(project.filename()), createdUtc, number - 1});
                 }, stop);
-            if (copied.ok || fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
+            if (copied.ok) {
+                if (writtenPath) *writtenPath = std::move(target);
+                return copied;
+            }
+            if (fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
         }
         return {false, "could not reserve a name for the project backup", {}};
     } catch (const SaveCancelled&) {
@@ -1170,7 +1176,6 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
             job.file.data_->backup = BackupImageStamp{media::pathUtf8(source.filename()), utcMicros, number - 1};
             job.path = std::move(target);
             job.project = source;
-            job.writtenUtc = utcMicros;
             return result;
         }
         return {false, "could not reserve a name for the project backup", {}};
@@ -1179,33 +1184,34 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
     }
 }
 
-std::vector<ProjectBackup> expiredBackups(const fs::path& project, std::optional<std::int64_t> writtenUtc) {
+std::vector<ProjectBackup> expiredBackups(const fs::path& project, const fs::path& writtenPath) {
     const auto backups = Store::projectBackups(project, true);
     constexpr std::size_t keep = 10;
     if (backups.size() <= keep) return {};
-    const auto justWritten = [&](const ProjectBackup& item) { return writtenUtc && item.createdUtc == *writtenUtc; };
-    auto kept = static_cast<std::size_t>(std::ranges::count_if(backups, justWritten));
+    const auto justWritten = std::ranges::find_if(backups, [&](const ProjectBackup& item) {
+        return item.path == writtenPath || (item.path.filename() == writtenPath.filename() &&
+            fs::weakly_canonical(item.path.parent_path()) == fs::weakly_canonical(writtenPath.parent_path()));
+    });
+    std::size_t kept = justWritten == backups.end() ? 0 : 1;
     std::vector<ProjectBackup> expired;
-    for (const auto& item : backups) {
-        if (justWritten(item)) continue;
+    for (auto item = backups.begin(); item != backups.end(); ++item) {
+        if (item == justWritten) continue;
         if (kept < keep) {
             ++kept;
             continue;
         }
-        expired.push_back(item);
+        expired.push_back(*item);
     }
     return expired;
 }
 
 Result write(Job& job, std::stop_token stop) {
     if (job.path.empty()) return {{false, "backup was not prepared", {}}, {}, {}};
-    // `data_` is private to StoreFileSave and this function is no friend: `prepare` keeps the stamp.
-    const auto writtenUtc = job.writtenUtc;
     Result result{job.file.write(stop), job.path, {}};
     job.file = {};
     if (result.file.ok && result.file.warning.empty() && !stop.stop_requested()) {
         try {
-            result.expired = expiredBackups(job.project, writtenUtc);
+            result.expired = expiredBackups(job.project, result.path);
         } catch (const std::exception& error) {
             result.file.warning = joinedWarning(std::move(result.file.warning),
                 "could not check backup retention: " + std::string(error.what()));

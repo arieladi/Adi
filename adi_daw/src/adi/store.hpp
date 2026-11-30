@@ -204,9 +204,11 @@ public:
     /// identity before publishing it and refuse an existing destination.
     [[nodiscard]] StoreFileResult saveSessionCopy(const std::filesystem::path&) const;
     /// File-worker operations use their own read connection. The active
-    /// project and the recovery source are kept in place.
+    /// project and the recovery source are kept in place. On success, writtenPath
+    /// receives the published backup's path, including any collision suffix.
     [[nodiscard]] static StoreFileResult writeProjectBackup(const std::filesystem::path& project,
-                                                           std::int64_t createdUtc, std::stop_token = {});
+                                                           std::int64_t createdUtc, std::stop_token = {},
+                                                           std::filesystem::path* writtenPath = nullptr);
     /// Managed copies for this project, newest first. Missing folders have no copies.
     [[nodiscard]] static std::vector<ProjectBackup> projectBackups(const std::filesystem::path& project,
                                                                    bool requireSourceIdentity = false);
