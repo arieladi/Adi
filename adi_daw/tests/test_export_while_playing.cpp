@@ -29,6 +29,7 @@
 #include <new>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -227,8 +228,15 @@ void editDuringExport() {
     Fixture f; f.parallel();
     const auto before = head(*f.store);
     auto pinned = PinnedProject::capture(*f.store);
-    check(pinned && fs::exists(pinned->path()) && pinned->path().parent_path() == f.store->path().parent_path(),
-          "the export's copy of the song is a file beside the project");
+    // The copy's folder comes from SQLite, which resolves symbolic links in a
+    // database's path (macOS temporary folders sit under /var, a link to
+    // /private/var), so the two folders are compared as places, not as text.
+    std::error_code sameFolderError;
+    const bool besideProject = pinned && fs::exists(pinned->path()) &&
+        fs::equivalent(pinned->path().parent_path(), f.store->path().parent_path(), sameFolderError);
+    check(besideProject, "the export's copy of the song is a file beside the project");
+    if (!besideProject && pinned)
+        std::printf("  copy %s, project %s\n", pinned->path().string().c_str(), f.store->path().string().c_str());
     // An edit between the press of Export and the worker's start.
     edit(*f.store, 1, true);
     Queue queue;

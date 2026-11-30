@@ -26,6 +26,7 @@
 #include "temp_directory.hpp"
 #include "return_project_fixture.hpp"
 #include "scoped_environment.hpp"
+#include "track_render_wait.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/device_core.hpp"
@@ -6166,13 +6167,14 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
     }
     auto &db = doc->store().db();
     std::int64_t now = 0;
+    // A loaded machine can take far longer than usual; wait while the
+    // render keeps advancing, and say which way the wait gave up.
     const auto finish = [&]() {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (doc->trackRenderRunning() && std::chrono::steady_clock::now() < deadline) {
-            doc->tick(++now);
-            if (doc->trackRenderRunning())
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                   [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                   std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
         return doc->takeTrackRenderStatus();
     };
     const auto hostPending = [&] {

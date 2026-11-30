@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <span>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -32,6 +33,17 @@ constexpr int kLastKind = static_cast<int>(AgentLogKind::StopPress);
 std::filesystem::path defaultDirectory() {
     const auto data = appdata::pathsFor(appdata::App::Daw).data;
     return data.empty() ? std::filesystem::path{} : data / "agent-log";
+}
+
+// SQLite's no-follow open refuses a symbolic link anywhere in the path, not
+// only the file itself; on some systems the temporary and home folders sit
+// behind one (for example /var on macOS). Resolve the folder once, so the
+// no-follow rule still guards the log file itself.
+std::filesystem::path resolvedDirectory(std::filesystem::path directory) {
+    if (directory.empty()) return directory;
+    std::error_code error;
+    auto resolved = std::filesystem::weakly_canonical(directory, error);
+    return error || resolved.empty() ? directory : resolved;
 }
 
 std::string pathUtf8(const std::filesystem::path& path) {
@@ -94,7 +106,7 @@ bool prepare(SQLite::Database& db) {
 
 AgentLog::AgentLog() : AgentLog(defaultDirectory()) {}
 
-AgentLog::AgentLog(std::filesystem::path directory) : directory_(std::move(directory)) {}
+AgentLog::AgentLog(std::filesystem::path directory) : directory_(resolvedDirectory(std::move(directory))) {}
 
 std::filesystem::path AgentLog::fileFor(std::string_view projectUuid) const {
     if (directory_.empty() || projectUuid.empty() || projectUuid.size() > 128) return {};

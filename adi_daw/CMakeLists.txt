@@ -1306,6 +1306,13 @@ if(Python3_Interpreter_FOUND)
     target_include_directories(adi_native_host_clap_fixture SYSTEM PRIVATE "${ADI_THIRD_PARTY}/clap/include")
     target_link_libraries(adi_native_host_clap_fixture PRIVATE adi_warnings)
     set_target_properties(adi_native_host_clap_fixture PROPERTIES PREFIX "" SUFFIX ".clap")
+    # The host loads a .clap as a bundle on macOS (Contents/MacOS/<name>), so
+    # the fixture is built as one there; elsewhere the .clap is the file.
+    set(_adi_native_host_clap "$<TARGET_FILE:adi_native_host_clap_fixture>")
+    if(APPLE)
+        set_target_properties(adi_native_host_clap_fixture PROPERTIES BUNDLE TRUE BUNDLE_EXTENSION clap)
+        set(_adi_native_host_clap "$<TARGET_BUNDLE_DIR:adi_native_host_clap_fixture>")
+    endif()
 
     add_executable(adi_native_plugin_host_tests tests/test_native_plugin_host.cpp)
     target_link_libraries(adi_native_plugin_host_tests PRIVATE adi_core adi_warnings)
@@ -1314,7 +1321,7 @@ if(Python3_Interpreter_FOUND)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-support")
     add_test(NAME adi_native_plugin_host_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_native_plugin_host.py"
-        "$<TARGET_FILE:adi_native_plugin_host_tests>" "$<TARGET_FILE:adi_native_host_clap_fixture>")
+        "$<TARGET_FILE:adi_native_plugin_host_tests>" "${_adi_native_host_clap}")
     set_tests_properties(adi_native_plugin_host_tests PROPERTIES TIMEOUT 40)
 
     add_test(NAME adi_plugin_server_discovery_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
@@ -2654,7 +2661,9 @@ add_test(NAME adi_export_while_playing_tests COMMAND adi_export_while_playing_te
 add_executable(adi_background_render_budget_tests tests/test_background_render_budget.cpp)
 target_link_libraries(adi_background_render_budget_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_background_render_budget_tests COMMAND adi_background_render_budget_tests)
-set_tests_properties(adi_background_render_budget_tests PROPERTIES LABELS performance RUN_SERIAL TRUE TIMEOUT 180)
+# Each track render waits while it advances (up to ten minutes); a shared
+# macOS runner at background priority took 86 s for one of the four jobs.
+set_tests_properties(adi_background_render_budget_tests PROPERTIES LABELS performance RUN_SERIAL TRUE TIMEOUT 1200)
 
 add_executable(adi_normalization_tests tests/test_normalization.cpp)
 target_link_libraries(adi_normalization_tests PRIVATE adi_core adi_warnings)

@@ -9,6 +9,7 @@
 #include "adi/store.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -191,7 +192,9 @@ struct Measurement {
     std::uint32_t underruns = 0;
     double p99 = 0, longest = 0;
     std::uint64_t renderDeviceBlocks = 0;
+    double secondsAfterStop = 0;
 };
+
 
 Measurement run(Pressure &pressure, Run kind) {
     Fixture fixture(pressure);
@@ -284,6 +287,7 @@ Measurement run(Pressure &pressure, Run kind) {
     if (!document->mailbox().post(ui::TransportMailbox::Command::Stop))
         throw std::runtime_error("acknowledge the benchmark Stop");
     driver.callback(*document);
+    const auto stopped = Clock::now();
     if (kind != Run::Alone && !start())
         throw std::runtime_error("start after Stop: " + document->error());
     if (preview.valid()) {
@@ -292,13 +296,18 @@ Measurement run(Pressure &pressure, Run kind) {
         if (proposalResult.state != render::JobState::Completed)
             throw std::runtime_error(proposalResult.error);
     }
-    const auto end = Clock::now() + 30s;
-    while (document->trackRenderRunning() && Clock::now() < end) {
-        document->tick(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count());
-        std::this_thread::sleep_for(200us);
-    }
-    if (document->trackRenderRunning())
-        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop");
+    // The pressure project renders slowly at background priority on a shared
+    // machine; the job only has to keep advancing until it finishes.
+    const auto outcome = test::waitWhileAdvancing(
+        [&] { return document->trackRenderRunning(); },
+        [&] {
+            document->tick(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count());
+        },
+        60s, 600s, 200us);
+    if (!outcome.finished)
+        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop: " + outcome.describe());
+    result.secondsAfterStop = std::chrono::duration<double>(Clock::now() - stopped).count();
     if (kind != Run::Alone && kind != Run::Proposal) {
         const auto status = document->takeTrackRenderStatus();
         if (!status || !status->ends_with("complete."))
@@ -332,9 +341,10 @@ int main(int argc, char **argv) {
             const auto alone = run(pressure, Run::Alone);
             const auto attempted = run(pressure, kind);
             std::printf("%s: late %d/%d alone, %d/%d with job refused while playing; p99 process %.1f / %.1f us; "
-                        "maximum %.1f / %.1f us; underrun frames %u / %u; completed after Stop\n",
+                        "maximum %.1f / %.1f us; underrun frames %u / %u; completed %.2f s after Stop\n",
                         label(kind), alone.late, callbacks, attempted.late, callbacks, alone.p99, attempted.p99,
-                        alone.longest, attempted.longest, alone.underruns, attempted.underruns);
+                        alone.longest, attempted.longest, alone.underruns, attempted.underruns,
+                        attempted.secondsAfterStop);
         }
         return 0;
     } catch (const std::exception &error) {
