@@ -13,13 +13,18 @@
 #include "adi/version.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <map>
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -52,6 +57,29 @@ std::string sqlitePath(const std::filesystem::path& path) {
 }
 
 namespace fs = std::filesystem;
+
+bool folderRejectsJournals(const fs::path& project) {
+    std::error_code error;
+    const auto file = fs::canonical(project, error);
+    if (error)
+        return false;
+    const auto folder = file.parent_path();
+#if defined(_WIN32)
+    const HANDLE directory = CreateFileW(folder.c_str(), FILE_ADD_FILE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory != INVALID_HANDLE_VALUE) {
+        CloseHandle(directory);
+        return false;
+    }
+    const DWORD failure = GetLastError();
+    return failure == ERROR_ACCESS_DENIED || failure == ERROR_WRITE_PROTECT;
+#else
+    if (::access(folder.c_str(), W_OK | X_OK) == 0)
+        return false;
+    return errno == EACCES || errno == EPERM || errno == EROFS;
+#endif
+}
 
 bool insideFolder(const fs::path& path, const fs::path& configuredRoot) {
     if (!configuredRoot.is_absolute()) return false;
@@ -360,7 +388,8 @@ const char* toString(StoreError e) {
         case StoreError::CannotOpen:    return "could not open the database";
         case StoreError::ExclusiveAccessRequired: return "the project requires exclusive access for headless Apply";
         case StoreError::NotAnAdiFile:  return "not a .adi file (application_id mismatch)";
-        case StoreError::SchemaTooNew:  return "schema is newer than this build; opened read-only";
+        case StoreError::SchemaTooNew:  return "the project format is newer than this build";
+        case StoreError::UnsupportedSchema: return "the project has an unsupported format version";
         case StoreError::SchemaCorrupt: return "schema present but unreadable";
         case StoreError::SqlError:      return "sql error";
         case StoreError::MigrationBackupFailed:
@@ -369,6 +398,9 @@ const char* toString(StoreError e) {
             return "an older 1.x file could not be upgraded; it was left unchanged";
         case StoreError::SyncJournalUnavailable:
             return "could not prepare single-file journaling in the synced or network folder";
+        case StoreError::ProjectFolderReadOnly:
+            return "the project folder does not allow SQLite to create its journal files. "
+                   "Open it from a writable folder and keep the .adi and any matching -wal file together.";
     }
     return "unknown";
 }
@@ -635,12 +667,25 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         return nullptr;
     }
     std::unique_ptr<SQLite::Database> db;
+    const auto& openPath = lease ? lease->path() : path;
+    const auto databasePath = sqlitePath(openPath);
     try {
         db = std::make_unique<SQLite::Database>(
-            sqlitePath(lease?lease->path():path), readOnly ? SQLite::OPEN_READONLY : SQLite::OPEN_READWRITE);
+            databasePath, readOnly ? SQLite::OPEN_READONLY : SQLite::OPEN_READWRITE);
     } catch (const SQLite::Exception&) {
-        err = StoreError::CannotOpen;
-        return nullptr;
+        if (!readOnly && !exclusive) {
+            // Some VFSes refuse the requested write access rather than opening
+            // read-only. A normal SQLite reader can recover a retained WAL
+            // when it can create the shared index, without mutating the song.
+            try {
+                db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+                readOnly = true;
+            } catch (const SQLite::Exception&) {}
+        }
+        if (!db) {
+            err = folderRejectsJournals(openPath) ? StoreError::ProjectFolderReadOnly : StoreError::CannotOpen;
+            return nullptr;
+        }
     }
 
     // SPEC §2: verify application_id BEFORE trusting any table. A SQLite file
@@ -653,8 +698,11 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
                     ? db->execAndGet("PRAGMA application_id").getInt()
                     : 0;
         userVersion = db->execAndGet("PRAGMA user_version").getInt();
-    } catch (const SQLite::Exception&) {
-        err = StoreError::SchemaCorrupt;
+    } catch (const SQLite::Exception& error) {
+        const auto code = error.getErrorCode() & 0xff;
+        err = (code == SQLITE_CANTOPEN || code == SQLITE_IOERR || code == SQLITE_READONLY || code == SQLITE_PERM) &&
+                folderRejectsJournals(openPath)
+            ? StoreError::ProjectFolderReadOnly : StoreError::SchemaCorrupt;
         return nullptr;
     }
 
@@ -665,6 +713,14 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
 
     const int major = userVersion / 1000;
     const int minor = userVersion % 1000;
+    if (major <= 0) {
+        err = StoreError::UnsupportedSchema;
+        return nullptr;
+    }
+    if (exclusive && userVersion > kUserVersion) {
+        err = StoreError::SchemaTooNew;
+        return nullptr;
+    }
 
     // SPEC §11. A newer MAJOR opens read-only and never read-write: this build
     // does not know what a newer major means, and writing to it would destroy
@@ -675,7 +731,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     if (major > kSchemaMajor) {
         if (!readOnly) {
             try {
-                db = std::make_unique<SQLite::Database>(sqlitePath(path), SQLite::OPEN_READONLY);
+                db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
             } catch (const SQLite::Exception&) {
                 err = StoreError::CannotOpen;
                 return nullptr;
@@ -683,6 +739,24 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         }
         effectiveReadOnly = true;
         result = StoreError::SchemaTooNew;
+    }
+
+    // SQLite opens a file the system protects from writing (a read-only attribute, a read-only
+    // medium) for reading even when asked to write. Such a project is read-only here too: entering
+    // WAL mode below is a write, and it used to fail the whole open as "sql error". Save As then
+    // makes an editable project of it. An exclusive open exists only to write, so it refuses.
+    if (!effectiveReadOnly && sqlite3_db_readonly(db->getHandle(), "main") == 1) {
+        if (exclusive) {
+            err = StoreError::CannotOpen;
+            return nullptr;
+        }
+        effectiveReadOnly = true;
+    }
+    const bool olderSupportedFormat = major == kSchemaMajor && minor < kSchemaMinor;
+    if (!effectiveReadOnly && folderRejectsJournals(openPath)) {
+        // An upgrade also needs to publish its safety copy in this folder.
+        err = olderSupportedFormat ? StoreError::MigrationBackupFailed : StoreError::ProjectFolderReadOnly;
+        return nullptr;
     }
 
     // ADR-0144: an older minor of OUR major. Opened for writing, it is upgraded
@@ -694,7 +768,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     std::optional<int> upgradedFrom;
     std::filesystem::path upgradeBackup;
     int openedMinor = minor;
-    if (major == kSchemaMajor && minor < kSchemaMinor) {
+    if (olderSupportedFormat) {
         if (!effectiveReadOnly) {
             // Refuse a still-busy WAL before any schema writes can succeed and leave a
             // newer on-disk project after the application reports a failed open.

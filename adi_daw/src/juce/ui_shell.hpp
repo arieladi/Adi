@@ -1315,6 +1315,10 @@ juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.
 juce::File nextUntitledProject(const settings::AppSettings &settings);
+// After the Store closes, discard an untouched Untitled or keep its file in Open Recent.
+void finishClosingUntitledProject(const std::filesystem::path &, const media::FileIdentity &,
+                                  const std::filesystem::path &privateFolder, bool mayDiscard,
+                                  AppCommands *recentProjects);
 // Keep an explicitly selected existing file. New songs get a same-named folder.
 juce::File songProjectFile(const juce::File &file);
 // Holds a root at its window's interface zoom: the root lays out in logical

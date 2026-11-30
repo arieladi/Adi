@@ -344,14 +344,16 @@ void collectionRefusals() {
     check(digestProject(*f.store).text==before,"failed collection leaves all rows and captured paths unchanged");
     check(!fs::exists(f.temp.path()/"audio"),"a missing sample fails before collection publishes any files");
     write(missing,missingB?"second":"first");
+    const auto audioFolder = f.temp.path()/"audio";
+    fs::create_directory(audioFolder);
+    const auto unrelated = audioFolder/"unrelated.bin";
+    write(unrelated,"already in the project");
     f.store->db().exec("CREATE TRIGGER refuse_collection BEFORE UPDATE OF rel_path ON media_files BEGIN SELECT RAISE(ABORT,'injected update failure'); END");
     const auto sqlResult=f.store->collectAllAndSave();
-#if defined(_WIN32)
-    check(!sqlResult.ok && sqlResult.warning.empty() && fs::is_empty(f.temp.path()/"audio"),"SQL failure after copying removes all files published by collection");
-#else
-    check(!sqlResult.ok && !sqlResult.warning.empty() && !fs::is_empty(f.temp.path()/"audio"),"SQL failure retains and reports public media without pathname unlink");
-    fs::remove_all(f.temp.path()/"audio");fs::create_directory(f.temp.path()/"audio");
-#endif
+    check(!sqlResult.ok && sqlResult.error.find("injected update failure") != std::string::npos &&
+          sqlResult.warning.empty() && read(unrelated)=="already in the project" &&
+          std::distance(fs::directory_iterator(audioFolder),fs::directory_iterator{})==1,
+          "SQL failure after copying removes only the files published by collection");
     check(digestProject(*f.store).text==before,"SQL failure restores pool and captured path bytes");
     f.store->db().exec("DROP TRIGGER refuse_collection");
     const auto aTarget=f.temp.path()/"audio"/"a.bin";
@@ -364,7 +366,8 @@ void collectionRefusals() {
           read(f.temp.path()/"audio"/"b (2).bin")=="second", "reuse matching content and suffix the name of the other sample");
     const auto collected=digestProject(*f.store).text;
     check(f.store->collectAllAndSave().ok && digestProject(*f.store).text==collected &&
-          std::distance(fs::directory_iterator(f.temp.path()/"audio"),fs::directory_iterator{})==3,
+          read(unrelated)=="already in the project" &&
+          std::distance(fs::directory_iterator(audioFolder),fs::directory_iterator{})==4,
           "a second collection reuses the suffixed destination");
     {
         SQLite::Transaction transaction(f.store->db());
@@ -514,11 +517,7 @@ void rollbackAndCli() {
     const auto extracted=media::extractMedia(*f.store);
     check(!extracted.ok, "bad second embedded hash aborts whole extraction");
     check(digestProject(*f.store).text == before, "failed extraction rolls back all row and blob changes");
-#if defined(_WIN32)
     check(extracted.warning.empty() && fs::is_empty(f.temp.path() / "audio"), "failed extraction removes first newly published file");
-#else
-    check(!extracted.warning.empty() && !fs::is_empty(f.temp.path()/"audio"), "failed extraction retains and reports public files on unsupported hosts");
-#endif
     check(f.store->db().execAndGet("SELECT COUNT(*) FROM media_blobs").getInt() == 4, "rollback retains original blobs");
     Fixture good; legacy(good, false);
     const auto path = good.store->path(); check(good.store->close(), "close legacy fixture for command"); good.store.reset();
@@ -574,29 +573,30 @@ void ownedPublicationRemoval() {
     const auto published=media::publishFile(staged,target,{},media::PublishPolicy::AtomicOnly);
     check(published.status==media::PublishStatus::published && published.identity.has_value(),"removal fixture has actual published identity");
     if(!published.identity)return;
-#if defined(_WIN32)
     auto wrongHigh=*published.identity;wrongHigh.fileHigh^=1;
     check(media::removePublishedFile(target,wrongHigh)==std::errc::state_not_recoverable && read(target)=="owned bytes",
           "rollback rejects an expected identity differing only in the high file half");
     auto wrongVolume=*published.identity;wrongVolume.volume^=0x100000000ULL;
     check(media::removePublishedFile(target,wrongVolume)==std::errc::state_not_recoverable && read(target)=="owned bytes",
           "rollback rejects an expected identity differing only in upper volume bits");
+#if defined(_WIN32)
     {std::ifstream reader(target,std::ios::binary);
         check(reader.good() && media::removePublishedFile(target,*published.identity) && read(target)=="owned bytes",
               "busy publication is retained instead of falling back to pathname deletion");}
-    check(!media::removePublishedFile(target,*published.identity) && !fs::exists(target),"exclusive DELETE handle removes the expected publication");
-    check(!media::removePublishedFile(target,*published.identity),"already absent publication is clean");
-#else
-    check(media::removePublishedFile(target,*published.identity)==std::errc::operation_not_supported && read(target)=="owned bytes",
-          "unsupported host retains public media rather than unsafe check-then-unlink");
-    fs::remove(target);
 #endif
+    // Keep the original inode alive so a new object cannot be given its identity by the filesystem.
+    const auto linked=f.temp.path()/"linked.bin";
+    fs::create_hard_link(target,linked);
+    check(!media::removePublishedFile(target,*published.identity) && !fs::exists(target) && read(linked)=="owned bytes",
+          "rollback removes the expected publication and leaves any other link intact");
+    check(!media::removePublishedFile(target,*published.identity),"already absent publication is clean");
     write(target,"another object");
-    check(media::removePublishedFile(target,*published.identity) && read(target)=="another object", "different object at the published path survives");
+    check(media::removePublishedFile(target,*published.identity)==std::errc::state_not_recoverable &&
+          read(target)=="another object", "different object at the published path survives");
     fs::remove(target);fs::create_directory(target);write(target/"keep","directory content");
     check(media::removePublishedFile(target,*published.identity) && read(target/"keep")=="directory content","directory replacement and its contents survive");
     fs::remove(target/"keep");fs::remove(target);
-    const auto linked=f.temp.path()/"linked.bin";write(linked,"symlink target bytes");std::error_code linkError;
+    std::error_code linkError;
     fs::create_symlink(linked,target,linkError);
     if(linkError) {
 #if defined(_WIN32)
@@ -605,22 +605,8 @@ void ownedPublicationRemoval() {
         check(false,"symlink fixture is available");
 #endif
     } else {
-        check(media::removePublishedFile(target,*published.identity) && fs::is_symlink(fs::symlink_status(target)) && read(linked)=="symlink target bytes",
-              "symbolic link replacement and its referent survive");
-        fs::remove(target);
-    }
-    write(staged,"hard-link bytes");
-    const auto hard=media::publishFile(staged,target,{},media::PublishPolicy::AtomicOnly);
-    check(hard.status==media::PublishStatus::published && hard.identity.has_value(),"hard-link rollback fixture publishes");
-    if(hard.identity) {
-        const auto alias=f.temp.path()/"alias.bin";fs::create_hard_link(target,alias);
-#if defined(_WIN32)
-        check(!media::removePublishedFile(target,*hard.identity) && !fs::exists(target) && read(alias)=="hard-link bytes",
-              "handle deletion removes only the opened link and preserves another link");
-#else
-        check(media::removePublishedFile(target,*hard.identity) && read(target)=="hard-link bytes" && read(alias)=="hard-link bytes",
-              "unsupported rollback preserves both hard links");
-#endif
+        check(media::removePublishedFile(target,*published.identity) && fs::is_symlink(fs::symlink_status(target)) &&
+              read(linked)=="owned bytes", "a symbolic link to the expected inode and its referent survive");
     }
 }
 void documentRollbackWarning() {

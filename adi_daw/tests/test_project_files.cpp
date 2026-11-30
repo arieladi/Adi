@@ -5,10 +5,12 @@
 #include "adi/history.hpp"
 #include "adi/history_compaction.hpp"
 #include "adi/digest.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/check.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -29,6 +31,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <map>
 
 namespace {
 using namespace adi;
@@ -193,7 +196,7 @@ void projectBackups() {
     check(backups.size() == 3 && backups[0].createdUtc == later && backups[1].createdUtc == later &&
           backups[2].createdUtc == earlier && backups[0].path != backups[1].path &&
           Store::projectBackups(sibling).size() == 1,
-          "SC-157: the list sorts UTC metadata and matches the exact source project");
+          "SC-157: the list sorts by UTC when edits tie and matches the exact source project");
     if (backups.size() != 3) return;
     const auto &retired = backups.back();
     check(retired.leaseForTrash() != nullptr, "SC-157: the verified closed backup can be rotated");
@@ -293,6 +296,15 @@ void backupFolderSpelling() {
 #endif
 }
 
+backup::Result makeTimedBackup(Store& store, std::int64_t utcMicros) {
+    backup::Job job;
+    const auto prepared = backup::prepare(store, utcMicros, job);
+    if (!prepared.ok) throw std::runtime_error(prepared.error);
+    auto saved = backup::write(job);
+    if (!saved.file.ok) throw std::runtime_error(saved.file.error);
+    return saved;
+}
+
 void automaticProjectBackups() {
     Fixture fixture;
     auto& store = *fixture.store;
@@ -329,30 +341,22 @@ void automaticProjectBackups() {
               "an open backup cannot create nested backups");
     }
 
-    auto makeBackup = [&](Store& project, std::int64_t utcMicros) {
-        backup::Job job;
-        const auto prep = backup::prepare(project, utcMicros, job);
-        if (!prep.ok) throw std::runtime_error(prep.error);
-        auto saved = backup::write(job);
-        if (!saved.file.ok) throw std::runtime_error(saved.file.error);
-        return saved;
-    };
-    const auto second = makeBackup(store, stamp);
+    const auto second = makeTimedBackup(store, stamp);
     check(second.path != first.path && fs::is_regular_file(first.path),
           "a repeated timestamp creates a distinct backup without replacing the earlier one");
 
     auto neighbor = Store::create(fixture.folder / "Source-Two.adi", error);
     check(neighbor != nullptr, "create a neighboring project in a shared legacy folder");
     if (!neighbor) return;
-    const auto other = makeBackup(*neighbor, stamp - 1);
+    const auto other = makeTimedBackup(*neighbor, stamp - 1);
     const auto unmarked = first.path.parent_path() / "Unmarked.adi";
     check(store.saveCopy(unmarked).ok, "put an unrelated ADI file in the Backup folder");
     const auto malformed = first.path.parent_path() / "Source [1970-01-01 000000.000000Z].adi";
     { std::ofstream file(malformed); file << "damaged"; }
 
     for (std::int64_t offset = 1; offset <= 8; ++offset)
-        check(makeBackup(store, stamp + offset).expired.empty(), "retain ten backups without rotating one");
-    const auto rotated = makeBackup(store, stamp + 9);
+        check(makeTimedBackup(store, stamp + offset).expired.empty(), "retain ten backups without rotating one");
+    const auto rotated = makeTimedBackup(store, stamp + 9);
     check(rotated.expired.size() == 1 && rotated.expired.front().path == first.path &&
               rotated.expired.front().leaseForTrash() && fs::exists(first.path) &&
               fs::exists(second.path) && fs::exists(other.path) && fs::exists(unmarked) && fs::exists(malformed),
@@ -402,7 +406,7 @@ void automaticProjectBackups() {
           "recovery never overwrites an existing file or accepts an unmarked file as a backup");
 
     auto replacement = Store::create(fixture.source, error);
-    check(replacement && makeBackup(*replacement, stamp + 10).expired.empty(),
+    check(replacement && makeTimedBackup(*replacement, stamp + 10).expired.empty(),
           "a new project with the old filename preserves the previous project's backups");
 
     if (!rotated.expired.empty()) {
@@ -410,6 +414,298 @@ void automaticProjectBackups() {
         check(!rotated.expired.front().leaseForTrash(),
               "an expired candidate edited after enumeration cannot be sent to trash");
     }
+}
+
+// A clock set back (a dual-boot PC whose systems disagree about the hardware clock, a manual
+// correction) makes the next backup carry the earliest stored time. The newest backup must not be
+// the one offered to the Recycle Bin: the oldest of the others goes instead.
+void backupsAfterTheClockGoesBack() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    constexpr std::int64_t stamp = 1795737600000000;
+    constexpr std::int64_t hour = 3'600'000'000;
+    bool nothingRotated = true;
+    for (std::int64_t number = 1; number <= 10; ++number)
+        nothingRotated = makeTimedBackup(store, stamp + number * hour).expired.empty() && nothingRotated;
+    check(nothingRotated, "clock set back: ten backups are kept without rotating one");
+    const auto behind = makeTimedBackup(store, stamp - hour);
+    const auto offers = [](const backup::Result& result, const fs::path& path) {
+        return std::ranges::any_of(result.expired, [&](const ProjectBackup& item) { return item.path == path; });
+    };
+    check(!offers(behind, behind.path) && fs::is_regular_file(behind.path),
+          "clock set back: the backup just written is not offered to the Recycle Bin");
+    check(behind.expired.size() == 1 && behind.expired.front().createdUtc == stamp + hour,
+          "clock set back: the oldest of the other backups is offered instead");
+    // The window's path for a synced project writes through Store::writeProjectBackup and then asks
+    // for the expired ones with the path it wrote.
+    const auto behindAgain = stamp - 2 * hour;
+    fs::path writtenPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, behindAgain, {}, &writtenPath);
+    const auto expired = backup::expiredBackups(fixture.source, writtenPath);
+    check(synced.ok && fs::is_regular_file(writtenPath) && expired.size() == 2 &&
+              std::ranges::none_of(expired, [&](const ProjectBackup& item) { return item.path == writtenPath; }),
+          "clock set back: the newly published file is kept on the synced-project path too");
+}
+
+void rotationProtectsOnlyThePublishedBackup() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    constexpr std::int64_t stamp = 1795737600000000;
+    const auto oldest = makeTimedBackup(store, stamp);
+    for (std::int64_t offset = 1; offset <= 9; ++offset)
+        (void)makeTimedBackup(store, stamp + offset);
+
+    const auto repeated = makeTimedBackup(store, stamp);
+    check(repeated.path != oldest.path && fs::is_regular_file(repeated.path) && fs::is_regular_file(oldest.path) &&
+              repeated.expired.size() == 1 && repeated.expired.front().path == oldest.path,
+          "F3: a new backup protects only its own file when an older backup has the same UTC stamp");
+
+    // The synced writer can reuse the lowest filename ordinal after an earlier backup is removed.
+    // Even then the other backup at this timestamp is eligible, and the new file is not.
+    fs::remove(oldest.path);
+    fs::path writtenPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp, {}, &writtenPath);
+    const auto expired = backup::expiredBackups(fixture.source, writtenPath);
+    check(synced.ok && fs::is_regular_file(writtenPath) && fs::equivalent(writtenPath, oldest.path) &&
+              expired.size() == 1 && expired.front().path == repeated.path,
+          "F3: synced rotation protects only the newly published path at the repeated timestamp");
+}
+
+void rotationFollowsProjectEditsAcrossClockChanges() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    constexpr std::int64_t stamp = 1795737600000000;
+    constexpr std::int64_t hour = 3'600'000'000;
+    const auto edit = [&](const std::string& name) {
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", name}};
+        if (!OpJournal(store).commit(rename).ok) throw std::runtime_error("edit the project: " + name);
+    };
+    std::vector<fs::path> futureBackups;
+    for (std::int64_t number = 1; number <= 10; ++number) {
+        edit("Before the clock change " + std::to_string(number));
+        futureBackups.push_back(makeTimedBackup(store, stamp + number * hour).path);
+    }
+
+    edit("First edit with the clock behind");
+    const auto firstBehind = makeTimedBackup(store, stamp);
+    check(firstBehind.expired.size() == 1 && firstBehind.expired.front().path == futureBackups[0],
+          "3c: the first write with the clock behind keeps the new edit");
+    fs::remove(futureBackups[0]);
+
+    // Give this newer edit the old backup spelling and metadata, without an edit-count stamp.
+    {
+        SQLite::Database legacy(media::pathUtf8(firstBehind.path), SQLite::OPEN_READWRITE);
+        legacy.exec("UPDATE adi_meta SET key='backup_source' WHERE key='backup_origin';"
+                    "UPDATE adi_meta SET key='backup_utc' WHERE key='backup_created_utc';"
+                    "DELETE FROM adi_meta WHERE key='backup_edit_count';");
+    }
+    const auto legacyPath = firstBehind.path.parent_path() / "Source [2026-11-27 000000.000000Z].adi";
+    fs::rename(firstBehind.path, legacyPath);
+    const auto listed = Store::projectBackups(fixture.source, true);
+    check(std::ranges::any_of(listed, [&](const ProjectBackup& item) {
+              return item.path == legacyPath && item.createdUtc == stamp;
+          }), "3c: the earlier backup name and UTC stamp remain readable");
+
+    edit("Second edit with the clock behind");
+    fs::path syncedPath;
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp - hour, {}, &syncedPath);
+    const auto syncedExpired = backup::expiredBackups(fixture.source, syncedPath);
+    check(synced.ok && syncedExpired.size() == 1 && syncedExpired.front().path == futureBackups[1],
+          "3c: a synced backup still behind the clock keeps the previous edit in a legacy backup");
+    fs::remove(futureBackups[1]);
+
+    edit("Third edit with the clock behind");
+    const auto thirdBehind = makeTimedBackup(store, stamp - 2 * hour);
+    check(thirdBehind.expired.size() == 1 && thirdBehind.expired.front().path == futureBackups[2],
+          "3c: repeated backed-clock writes keep both earlier edits and retire a less edited copy");
+    const auto ordered = Store::projectBackups(fixture.source, true);
+    check(ordered.size() > 2 && ordered[0].path == thirdBehind.path && ordered[1].createdUtc == stamp - hour &&
+              ordered[2].path == legacyPath,
+          "3c: the backup list follows edit count ahead of clock time, including legacy copies");
+    fs::remove(futureBackups[2]);
+
+    History history(store);
+    const auto beforeUndo = history.head();
+    check(history.undo().ok && history.head() != beforeUndo, "3c: Undo moves the active head back");
+    const auto undone = makeTimedBackup(store, stamp - 3 * hour / 2);
+    const auto afterUndo = Store::projectBackups(fixture.source, true);
+    check(afterUndo.size() > 1 && afterUndo[0].path == undone.path && afterUndo[1].path == thirdBehind.path &&
+              undone.expired.size() == 1 && undone.expired.front().path == futureBackups[3],
+          "3c: Undo keeps the edit rank, with UTC breaking the tie between the two copies");
+    fs::remove(futureBackups[3]);
+
+    const auto preCompactionCount = OpJournal(store).count();
+    UndoRetentionPolicy retained;
+    retained.maxTransactions = 2;
+    check(history.setUndoRetentionPolicy(retained).ok && OpJournal(store).count() < preCompactionCount,
+          "3c: compact the history to fewer journal rows");
+    edit("Edit after compacting the journal");
+    const auto compacted = makeTimedBackup(store, stamp - 3 * hour);
+    const auto afterCompaction = Store::projectBackups(fixture.source, true);
+    check(afterCompaction.size() > 1 && afterCompaction[0].path == compacted.path &&
+              afterCompaction[1].path == undone.path && compacted.expired.size() == 1 &&
+              compacted.expired.front().path == futureBackups[4],
+          "3c: edits after history compaction outrank older copies with more retained rows");
+}
+
+// ADR-0271 ("to check in the code first"): a timed backup of an open project must be a true copy. A plain
+// copy of the open file misses what is still in the write-ahead file. Each backup is taken while edits are
+// being written, restored, and checked: SQLite's integrity check, ADI's own check with every audio file
+// hashed, and a state the project really had (its name and its count of journal entries agree).
+void backupWhileEditsAreWritten() {
+    using namespace std::chrono_literals;
+    Fixture fixture;
+    auto& store = *fixture.store;
+    // About 400 pages, so a copy takes several of SQLite's backup steps (128 pages each) and edits can
+    // land between them. Well under the 1000 pages after which SQLite folds the write-ahead file.
+    store.db().exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) "
+                    "INSERT INTO session_state(key,value) SELECT 'test.ballast.'||i,hex(randomblob(1024)) FROM n");
+    std::map<std::string, int> journalAt;
+    const auto edit = [&](const std::string& name) {
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", name}};
+        if (!OpJournal(store).commit(rename).ok) throw std::runtime_error("edit the project: " + name);
+        journalAt[name] = store.db().execAndGet("SELECT count(*) FROM ops").getInt();
+    };
+    edit("Before the backup");
+
+    // The premise: the edit is still only in the write-ahead file, so a plain copy of the file misses it.
+    {
+        const auto plain = fixture.target("plain-copy", "Plain.adi");
+        std::ifstream in(fixture.source, std::ios::binary);
+        std::ofstream(plain, std::ios::binary) << in.rdbuf();
+        // Even the fixture's project row, or its tables, may still be in the write-ahead file only: no row,
+        // no table or no readable database is a miss too.
+        bool missed = true;
+        try {
+            SQLite::Database copy(media::pathUtf8(plain), SQLite::OPEN_READWRITE);
+            SQLite::Statement name(copy, "SELECT name FROM project");
+            missed = !name.executeStep() || name.getColumn(0).getString() != "Before the backup";
+        } catch (const SQLite::Exception&) {
+        }
+        check(missed, "backup while editing: a plain copy of the open project's file misses the newest edit");
+    }
+
+    const auto restoredState = [&](const fs::path& backupFile, const char* what) -> std::string {
+        fs::path restored;
+        const auto result = Store::restoreProjectBackup(fixture.source, backupFile, restored);
+        StoreError error{};
+        auto project = result.ok ? Store::open(restored, error, true) : nullptr;
+        if (!project) {
+            std::printf("restore (%s): %s\n", what, result.error.c_str());
+            return {};
+        }
+        const auto integrity = project->db().execAndGet("PRAGMA integrity_check").getString();
+        const auto report = checkProject(*project, true);
+        const auto name = project->db().execAndGet("SELECT name FROM project").getString();
+        const auto journal = project->db().execAndGet("SELECT count(*) FROM ops").getInt();
+        const auto known = journalAt.find(name);
+        const bool consistent = known != journalAt.end() && known->second == journal;
+        if (integrity != "ok" || !report.clean() || !resolves(*project) || !consistent) {
+            std::printf("restore (%s): integrity %s, check %s, name '%s', %d journal entries\n", what,
+                        integrity.c_str(), report.clean() ? "clean" : report.findings.front().detail.c_str(),
+                        name.c_str(), journal);
+            return {};
+        }
+        return name;
+    };
+
+    // The local path: backup::prepare pins a snapshot on the owner, the worker copies it with SQLite's
+    // backup interface while the owner goes on writing edits.
+    constexpr std::int64_t stamp = 1795737600000000;
+    backup::Job job;
+    const auto prepared = backup::prepare(store, stamp, job);
+    check(prepared.ok, "backup while editing: prepare the timed backup");
+    if (!prepared.ok) return;
+    for (int number = 1; number <= 3; ++number) edit("After the pin " + std::to_string(number));
+    auto writing = std::async(std::launch::async, [&job] { return backup::write(job); });
+    for (int number = 1; number <= 200 && writing.wait_for(0ms) != std::future_status::ready; ++number)
+        edit("While copying " + std::to_string(number));
+    const auto written = writing.get();
+    check(written.file.ok, "backup while editing: the timed backup is written while edits are committed");
+    if (!written.file.ok) {
+        std::printf("backup: %s\n", written.file.error.c_str());
+        return;
+    }
+    check(restoredState(written.path, "local") == "Before the backup",
+          "backup while editing: the restored backup is whole, reaches its audio and holds exactly the pinned state");
+
+    // The synced-project path (Store::writeProjectBackup): no pinned snapshot, SQLite's backup restarts
+    // when the project is written between its steps. Edits are spaced as a person's are, then stop.
+    auto syncedWriting = std::async(std::launch::async, [&fixture] {
+        return Store::writeProjectBackup(fixture.source, stamp + 1);
+    });
+    for (int number = 1; number <= 20 && syncedWriting.wait_for(2ms) != std::future_status::ready; ++number)
+        edit("While the synced copy runs " + std::to_string(number));
+    const auto synced = syncedWriting.get();
+    check(synced.ok, "backup while editing: the synced-project backup is written while edits are committed");
+    if (!synced.ok) {
+        std::printf("synced backup: %s\n", synced.error.c_str());
+        return;
+    }
+    const auto listed = Store::projectBackups(fixture.source);
+    const auto found = std::ranges::find_if(listed, [&](const ProjectBackup& item) { return item.createdUtc == stamp + 1; });
+    check(found != listed.end() && !restoredState(found->path, "synced").empty(),
+          "backup while editing: the restored synced-project backup is whole and a state the project had");
+}
+
+// A project recovered from a backup is checked as the backup was before it takes its name: SQLite's full
+// integrity check, and every audio file the backup reaches reached from the recovered project's folder,
+// also when it is recovered into another Projects folder and every path is rebased. A file the backup
+// itself has lost does not stop the recovery: the song comes back as it was kept.
+void recoveriesAreChecked() {
+    Fixture fixture;
+    const auto written = Store::writeProjectBackup(fixture.source, 1'800'000'000'000'000);
+    const auto backups = Store::projectBackups(fixture.source);
+    check(written.ok && backups.size() == 1, "recovery check: a backup to recover from");
+    if (!written.ok || backups.size() != 1) return;
+    fixture.store.reset();
+    StoreError error{};
+    const auto elsewhere = fixture.temp.path() / "other-projects";
+    fs::create_directory(elsewhere);
+    fs::path moved;
+    const auto into = Store::restoreProjectBackup(fixture.source, backups.front().path, moved, {}, elsewhere);
+    {
+        auto recovered = into.ok ? Store::open(moved, error, true) : nullptr;
+        check(recovered && !backup::isBackup(*recovered) && resolves(*recovered) &&
+                  recovered->db().execAndGet("PRAGMA integrity_check").getString() == "ok" &&
+                  checkProject(*recovered, true).clean(),
+              "recovery check: a recovery into another Projects folder passes its check and reaches its audio");
+        if (!into.ok) std::printf("recovery: %s\n", into.error.c_str());
+    }
+    fs::remove(fixture.folder / "audio" / "tone.wav");
+    fs::path kept;
+    const auto lost = Store::restoreProjectBackup(fixture.source, backups.front().path, kept);
+    auto recovered = lost.ok ? Store::open(kept, error, true) : nullptr;
+    check(recovered && !resolves(*recovered) && kept != moved,
+          "recovery check: an audio file the backup itself has lost does not stop the recovery");
+    if (!lost.ok) std::printf("recovery without its audio: %s\n", lost.error.c_str());
+    const auto recoveredPath = fixture.target("recovered", "Recovered.adi");
+    check(backup::recover(backups.front().path, recoveredPath).ok,
+          "recovery check: backup::recover also recovers a backup whose audio file is lost");
+}
+
+// The review's suspected item: a song kept in a folder named "Backup" (an external drive's, say) gets its
+// timed backups. The window asks backup::isBackup, which reads the stamp, not the folder's name.
+void songInAFolderNamedBackup() {
+    test::TempDirectory temp("project_files", "backup_named");
+    const auto folder = temp.path() / "Backup";
+    fs::create_directories(folder);
+    StoreError error{};
+    auto song = Store::create(folder / "Backup.adi", error);
+    check(song != nullptr, "a song in a folder named Backup: create it");
+    if (!song) return;
+    check(!backup::isBackup(*song), "a song in a folder named Backup is not taken for a backup");
+    backup::Job job;
+    const auto prepared = backup::prepare(*song, 1795737600000000, job);
+    const auto written = prepared.ok ? backup::write(job) : backup::Result{};
+    check(prepared.ok && written.file.ok && written.path.parent_path() == backup::directoryFor(folder / "Backup.adi"),
+          "a song in a folder named Backup gets its timed backup in its own Backup folder");
+    auto saved = written.file.ok ? Store::open(written.path, error, true) : nullptr;
+    check(saved && backup::isBackup(*saved), "and that backup is known by its stamp");
 }
 
 void backupIndexIntegrity() {
@@ -708,6 +1004,52 @@ void readOnlySource() {
     check(source && source->saveAs(f.target("readonly-save-as")).ok && !source->readOnly(),
           "Save As makes an editable project from a supported read-only source");
 }
+void writeProtectedSource() {
+    // A project file the system protects from writing (a read-only attribute, a locked template, a
+    // read-only medium) opens read-only, as an unsupported major does, and Save As makes it editable.
+    Fixture f;
+    f.store.reset();
+    const auto writeBits = fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write;
+    struct Unprotect {
+        fs::path path;
+        ~Unprotect() { std::error_code ignored; fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored); }
+    } unprotect{f.source};
+    fs::permissions(f.source, writeBits, fs::perm_options::remove);
+    if (std::ofstream(f.source, std::ios::binary | std::ios::app).is_open()) {
+        // An administrator writes to a protected file; the system refuses nothing to test.
+        std::printf("SKIP write-protected project checks: this user may write a protected file\n");
+        return;
+    }
+    const auto before = fs::file_size(f.source);
+    StoreError error{};
+    auto opened = Store::open(f.source, error);
+    check(opened && error == StoreError::Ok && opened->readOnly(),
+          "a write-protected project opens read-only instead of failing");
+    if (!opened) {
+        std::printf("write-protected open: %s\n", toString(error));
+        return;
+    }
+    check(opened->db().execAndGet("SELECT name FROM project").getString() == "Original" && resolves(*opened),
+          "the write-protected project's content and media are readable");
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "Edited after Save As"}};
+    check(!OpJournal(*opened).commit(rename).ok, "an edit is refused while the file is write-protected");
+    const auto target = f.target("write-protected-save-as");
+    const auto saved = opened->saveAs(target);
+    check(saved.ok && !opened->readOnly() && opened->path() == target && OpJournal(*opened).commit(rename).ok &&
+              resolves(*opened),
+          "Save As makes an editable project from a write-protected one");
+    if (!saved.ok) std::printf("write-protected Save As: %s\n", saved.error.c_str());
+    opened.reset();
+    auto original = Store::open(f.source, error, true);
+    check(original && original->db().execAndGet("SELECT name FROM project").getString() == "Original" &&
+              fs::file_size(f.source) == before,
+          "the write-protected file itself is left as it was");
+    StoreError exclusiveError{};
+    check(!Store::openForHeadlessApply(f.source, exclusiveError) && exclusiveError != StoreError::Ok,
+          "an exclusive open for writing still refuses a write-protected file");
+}
 void historyBranches() {
     Fixture f;auto& s=*f.store;
     fs::copy_file(f.folder/"audio/tone.wav",f.folder/"moved.wav");
@@ -834,6 +1176,43 @@ void unknownMajorAndReaders() {
     check(!newer->saveAs(refused).ok && !fs::exists(refused),"Save As cannot turn an unsupported major into an editable project");
 }
 
+void failedFirstSaveRollsBackPublishedMedia() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    const auto destination = fixture.target("failed-first-save", "Song.adi");
+    const auto destinationAudio = destination.parent_path() / "audio";
+    const auto ownedTake = destinationAudio / "tone.wav";
+    const auto unrelated = destinationAudio / "unrelated.wav";
+    fs::create_directory(destinationAudio);
+    std::ofstream(unrelated, std::ios::binary) << "another take";
+    const auto unrelatedHash = media::blake3File(unrelated).hex;
+    const auto original = fixture.folder / "audio" / "tone.wav";
+    const auto originalHash = media::blake3File(original).hex;
+    const auto before = digestProject(store).text;
+
+    StoreFileSave saveTask;
+    const auto prepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, saveTask);
+    check(prepared.ok, "first-save rollback fixture pins the unnamed song");
+    if (!prepared.ok) return;
+
+    std::string collisionHash;
+    const auto result = saveTask.write({}, [&](StoreSaveProgress progress) {
+        if (progress.phase != StoreSavePhase::publishing) return;
+        // The chooser's name was free at admission. This file wins the race at publication,
+        // after the save has prepared its media and before it publishes the staged database.
+        std::ofstream(destination, std::ios::binary) << "another writer won the destination";
+        collisionHash = media::blake3File(destination).hex;
+    });
+    check(!collisionHash.empty() && !result.ok && result.error.find("publish project:") != std::string::npos,
+          "first save fails at database publication after publishing its media");
+    check(!fs::exists(ownedTake) && media::blake3File(unrelated).hex == unrelatedHash &&
+          media::blake3File(destination).hex == collisionHash,
+          "failed first save removes its published take and keeps the other writer's files");
+    check(store.path() == fixture.source && fs::exists(fixture.source) && !originalHash.empty() &&
+          media::blake3File(original).hex == originalHash && digestProject(store).text == before && resolves(store),
+          "failed first save keeps the unnamed song and its original take");
+}
+
 void stagedFileSaves() {
     Fixture fixture;
     auto& store = *fixture.store;
@@ -929,7 +1308,56 @@ void stagedFileSaves() {
     const auto closed = std::async(std::launch::async, [&] { return busyTask.closeReplacedProject(); }).get();
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
+
+void firstSaveRetryKeepsPublishedAudio() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    const auto destination = fixture.target("first-save-retry");
+    const auto savedAudio = destination.parent_path() / "audio" / "tone.wav";
+    StoreFileSave first;
+    const auto prepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, first);
+    check(prepared.ok, "first-save retry: pin the first project image");
+    if (!prepared.ok) return;
+    store.db().exec("UPDATE project SET name='Edit while saving' WHERE id=1");
+    const auto written = first.write();
+    check(written.ok && fs::is_regular_file(savedAudio), "first-save retry: first copy publishes its audio");
+    if (!written.ok) return;
+    check(!store.adoptFileSave(first).ok, "first-save retry: the owner refuses the stale image");
+    const auto stale = first.takeStaleCopy();
+    check(stale.has_value(), "first-save retry: obtain the exact stale copy");
+    if (!stale) return;
+    check(fs::is_regular_file(savedAudio), "first-save retry: picking the stale copy leaves its audio in place");
+    {
+        SQLite::Statement activeStatement(store.db(), "SELECT name FROM project");
+        StoreFileSave cannotStart;
+        check(!store.prepareFileSave(destination, StoreSaveKind::firstSave, cannotStart,
+                                     StoreFileCollision::ReplaceConfirmed, &*stale,
+                                     StoreCopyPolicy::preserve, {}, &first).ok &&
+                  fs::is_regular_file(savedAudio),
+              "first-save retry: refused preflight leaves the initial copy with its audio");
+    }
+    StoreFileSave retry;
+    const auto retryPrepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, retry,
+                                                      StoreFileCollision::ReplaceConfirmed, &*stale,
+                                                      StoreCopyPolicy::preserve, {}, &first);
+    check(retryPrepared.ok, "first-save retry: pin the current image for the same destination");
+    if (!retryPrepared.ok) return;
+    const auto unsupported = [](const fs::path&, const fs::path&) {
+        return std::make_error_code(std::errc::operation_not_supported);
+    };
+    const auto retried = retry.write({}, {}, unsupported);
+    check(retried.ok, "first-save retry: publish when the volume does not support replacing rename");
+    StoreError error{};
+    auto copy = Store::open(destination, error, true);
+    check(copy && resolves(*copy), "first-save retry: the destination remains a complete playable copy");
+    if (copy && retried.ok) {
+        check(copy->db().execAndGet("SELECT name FROM project").getString() == "Edit while saving" &&
+                  fs::is_regular_file(savedAudio) && !fs::exists(savedAudio.parent_path() / "tone (2).wav"),
+              "first-save retry: the replacement contains the latest edit and reuses the unchanged audio");
+    }
 }
+}
+
 int main(int argc, char** argv) {
     try {
         exportFileOperations();
@@ -938,18 +1366,27 @@ int main(int argc, char** argv) {
             backupFolderSpelling();
             automaticProjectBackups();
             backupIndexIntegrity();
+            backupsAfterTheClockGoesBack();
+            rotationProtectsOnlyThePublishedBackup();
+            rotationFollowsProjectEditsAcrossClockChanges();
+            backupWhileEditsAreWritten();
+            recoveriesAreChecked();
+            songInAFolderNamedBackup();
             copiesAndSwitches();
             sessionCopies();
             sharedCopyPrivacy();
             namedSaveAsKeepsMediaReferences();
             refusalsAndMissingMedia();
             readOnlySource();
+            writeProtectedSource();
             historyBranches();
             pendingRedoCopy();
             symlinkedDestination();
             checkpointRelocation();
             unknownMajorAndReaders();
+            failedFirstSaveRollsBackPublishedMedia();
             stagedFileSaves();
+            firstSaveRetryKeepsPublishedAudio();
         }
     } catch (const std::exception& error) {
         check(false, error.what());

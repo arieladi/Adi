@@ -64,12 +64,14 @@ enum class StoreError {
     CannotOpen,
     ExclusiveAccessRequired,
     NotAnAdiFile,    // wrong application_id: a SQLite file, but not ours
-    SchemaTooNew,    // major > ours; opened read-only instead (SPEC §11)
+    SchemaTooNew,    // newer major opened read-only, or a newer format refused for headless Apply
     SchemaCorrupt,
     SqlError,
     MigrationFailed, // an older 1.x file could not be upgraded; it is unchanged (ADR-0144)
     SyncJournalUnavailable, // the writable connection could not leave WAL safely
     MigrationBackupFailed, // the safety copy could not be published, so no upgrade ran
+    ProjectFolderReadOnly, // SQLite requires journal files, but cannot create them here
+    UnsupportedSchema, // no supported format major in the SQLite user_version
 };
 
 const char* toString(StoreError);
@@ -90,6 +92,7 @@ struct ProjectBackup {
     std::int64_t createdUtc = 0; // microseconds
     media::FileRevision revision{};
     unsigned collisionIndex = 0;
+    std::int64_t editSequence = 0; // latest committed project edit in the saved image
     [[nodiscard]] std::shared_ptr<media::ProjectFileLease> leaseForTrash() const;
 };
 
@@ -114,6 +117,7 @@ struct StoreSaveProgress {
 class StoreFileSave {
 public:
     using Progress = std::function<void(StoreSaveProgress)>;
+    using ReplacementRename = decltype(media::ReplaceHooks::rename);
     StoreFileSave();
     ~StoreFileSave();
     StoreFileSave(StoreFileSave&&) noexcept;
@@ -121,9 +125,15 @@ public:
     StoreFileSave(const StoreFileSave&) = delete;
     StoreFileSave& operator=(const StoreFileSave&) = delete;
 
-    [[nodiscard]] StoreFileResult write(std::stop_token = {}, const Progress& = {});
+    // The optional rename probe uses the same seam as media::replaceFile.
+    [[nodiscard]] StoreFileResult write(std::stop_token = {}, const Progress& = {},
+                                        ReplacementRename = nullptr);
     /// Inspect after the file worker returns.
     [[nodiscard]] bool cancelled() const noexcept;
+    /// Owner, after a refused adoption. When the only reason was that the project was written to
+    /// after its snapshot was pinned, this returns the published copy's identity once. The copy
+    /// stays playable while the owner prepares the same save again. Empty after any other refusal.
+    [[nodiscard]] std::optional<media::FileIdentity> takeStaleCopy();
     /// File worker, after adoption. Folds the detached source's WAL.
     [[nodiscard]] std::string closeReplacedProject();
 
@@ -185,6 +195,7 @@ public:
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
+    /// If its format is newer than this build, return no writable Store.
     static std::unique_ptr<Store> openForHeadlessApply(const std::filesystem::path&, StoreError&);
 
     /// SPEC §3.3. Checkpoints the WAL and returns the journal to DELETE mode, so
@@ -207,10 +218,13 @@ public:
     [[nodiscard]] StoreFileResult createFromTemplate(const std::filesystem::path&,
                                                       std::unique_ptr<Store>& instance) const;
     /// File-worker operations use their own read connection. The active
-    /// project and the recovery source are kept in place.
+    /// project and the recovery source are kept in place. On success, writtenPath
+    /// receives the published backup's path, including any collision suffix.
     [[nodiscard]] static StoreFileResult writeProjectBackup(const std::filesystem::path& project,
-                                                           std::int64_t createdUtc, std::stop_token = {});
-    /// Managed copies for this project, newest first. Missing folders have no copies.
+                                                           std::int64_t createdUtc, std::stop_token = {},
+                                                           std::filesystem::path* writtenPath = nullptr);
+    /// Managed copies for this project, by edit progress then UTC, newest first.
+    /// Missing folders have no copies.
     [[nodiscard]] static std::vector<ProjectBackup> projectBackups(const std::filesystem::path& project,
                                                                    bool requireSourceIdentity = false);
     [[nodiscard]] static StoreFileResult restoreProjectBackup(const std::filesystem::path& project,
@@ -238,7 +252,8 @@ public:
                                                   StoreFileCollision = StoreFileCollision::Fail,
                                                   const media::FileIdentity* expectedTarget = nullptr,
                                                   StoreCopyPolicy = StoreCopyPolicy::share,
-                                                  std::shared_ptr<const plugin_editor_save::Image> openEditors = {});
+                                                  std::shared_ptr<const plugin_editor_save::Image> openEditors = {},
+                                                  const StoreFileSave* previousAttempt = nullptr);
     /// Owner finalization for Save As. Retains the completed copy and the
     /// current Store if the source changed since preflight.
     [[nodiscard]] StoreFileResult adoptFileSave(StoreFileSave&);
@@ -366,7 +381,7 @@ private:
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,
         const std::function<void(SQLite::Database&)>&, std::stop_token = {}, const StoreFileSave::Progress& = {},
         const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve,
-        bool verifyBackup = false);
+        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr);
     StoreFileResult switchToCopy(const std::filesystem::path&, const CopyState&, gesture::detail::NavigationPermit&,
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,

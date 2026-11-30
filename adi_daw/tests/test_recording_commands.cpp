@@ -1173,16 +1173,17 @@ void lateSqlAndOwnedReuse() {
     db.exec("CREATE TABLE late_parent(id INTEGER PRIMARY KEY);CREATE TABLE late_child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES late_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TRIGGER reject_recording AFTER INSERT ON audio_clips BEGIN INSERT INTO late_child(id,parent) VALUES(NEW.clip_id,999);END");
     const auto before=digestProject(*f.store).text;auto prepared=recording::prepareCommit(*f.store,recorded,ids);
     auto published=publicationTarget(prepared);
+    const auto privateTake=recorded.tracks[0].file;
+    const auto takeHash=media::blake3File(privateTake);
+    check(prepared.ok && takeHash && !std::filesystem::exists(published),
+          "the late SQL fixture prepares a private take for a new public path");
     const auto failed=recording::commit(*f.store,prepared);
-    const bool retained=std::filesystem::exists(published);
-#if defined(_WIN32)
-    const bool cleanupAccepted=!retained;
-#else
-    // POSIX pathname unlink cannot atomically compare-and-remove an identity.
-    const auto sourceHash=media::blake3File(recorded.tracks[0].file);
-    const bool cleanupAccepted=retained && sourceHash && media::blake3File(published).hex==sourceHash.hex && rollbackReported(failed,published);
-#endif
-    check(prepared.ok && !failed.ok && digestProject(*f.store).text==before && cleanupAccepted && std::filesystem::exists(recorded.tracks[0].file),"late SQL failure rolls back rows, safely cleans or reports retained owned publication, and preserves the private take");
+    check(!failed.ok && failed.error.find("FOREIGN KEY constraint failed")!=std::string::npos &&
+          digestProject(*f.store).text==before,
+          "the deferred SQL constraint fails after publication and rolls back the project rows");
+    check(!std::filesystem::exists(published) && !rollbackReported(failed,published) &&
+          media::blake3File(privateTake).hex==takeHash.hex,
+          "late SQL failure removes the owned publication and preserves the exact private take");
     db.exec("DROP TRIGGER reject_recording;DROP TABLE late_child;DROP TABLE late_parent");
     prepared=recording::prepareCommit(*f.store,recorded,ids);published=publicationTarget(prepared);
     const auto retried=recording::commit(*f.store,prepared);check(retried.ok,"retry the same completed take after fixing the SQL failure");

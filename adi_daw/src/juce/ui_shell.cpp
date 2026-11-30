@@ -7690,6 +7690,20 @@ juce::File nextUntitledProject(const settings::AppSettings &settings) {
             return {};
     }
 }
+void finishClosingUntitledProject(const std::filesystem::path &path, const media::FileIdentity &identity,
+                                  const std::filesystem::path &privateFolder, bool mayDiscard,
+                                  AppCommands *recentProjects) {
+    if (mayDiscard && discardUntouchedProject(path, identity)) {
+        std::error_code error;
+        if (!privateFolder.empty() &&
+            std::filesystem::is_directory(std::filesystem::symlink_status(privateFolder, error)))
+            (void)std::filesystem::remove(privateFolder, error); // empty directory only
+    } else if (recentProjects) {
+        const auto file = juce::File(juce::String(media::pathUtf8(path)));
+        if (file.existsAsFile())
+            recentProjects->rememberProject(file);
+    }
+}
 juce::File songProjectFile(const juce::File &file) {
     const auto name = file.getFileNameWithoutExtension();
     if (name.isEmpty() || name == "." || name == "..")

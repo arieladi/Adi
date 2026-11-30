@@ -523,7 +523,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool recoverOpenPluginEditorStates();
     void clearOpenPluginEditorSave(std::int64_t);
     StoreFileResult prepareFileSaveWithOpenEditors(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
-        StoreFileCollision, const media::FileIdentity*, StoreCopyPolicy = StoreCopyPolicy::share);
+        StoreFileCollision, const media::FileIdentity*, StoreCopyPolicy = StoreCopyPolicy::share,
+        const StoreFileSave* previousAttempt = nullptr);
     bool markStalePluginStates(std::span<const std::int64_t> stale, bool complete);
     // What the drain and a gesture both do with the requests the capture appended: the state
     // blobs first (ADR-0142), then ONE transaction, then the session follows. Nothing appended

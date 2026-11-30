@@ -188,6 +188,9 @@ void staleStageRefresh() {
     require(staged.ok && edit.ok && recording::publishStagedTake(edit), "publish a verified audio-only slot take");
     const auto publicWav = folder / media::pathFromUtf8(
         edit.requests.front().payload.at("row").at("rel_path").get<std::string>());
+    const auto takeHash = media::blake3File(privateWav);
+    require(takeHash && media::blake3File(publicWav).hex == takeHash.hex,
+            "refresh fixture has published the verified private WAV");
     require(recording::refreshStagedCommit(*project.store, staged, edit, audioIds) == recording::StagedRefresh::ready,
             "a current staged slot take keeps its prepared placement");
 
@@ -200,13 +203,12 @@ void staleStageRefresh() {
             "a stale slot take refuses the Arrangement refresh route");
     require(!recording::commit(*project.store, edit).ok && project.scalar("SELECT count(*) FROM clips") == 1 &&
             project.scalar("SELECT count(*) FROM clip_slots") == 0 && project.scalar("SELECT count(*) FROM media_files") == 0 &&
-            std::filesystem::is_regular_file(privateWav), "refresh preserves the private take without writing any placement");
-    if (std::filesystem::exists(publicWav)) {
-        const auto hash = media::blake3File(privateWav);
-        require(hash && media::blake3File(publicWav).hex == hash.hex &&
-                edit.error.find(media::pathUtf8(publicWav)) != std::string::npos,
-                "refresh rollback reports the verified public copy when it is retained");
-    }
+            project.db().execAndGet("SELECT name FROM tracks WHERE id=21").getString() == "Renamed during slot publication" &&
+            media::blake3File(privateWav).hex == takeHash.hex,
+            "refresh preserves the later edit and private take without writing any placement");
+    require(!std::filesystem::exists(publicWav) &&
+            edit.error.find("rollback retained or changed public media") == std::string::npos,
+            "refresh refusal removes its verified public WAV with no retention warning");
     const auto restaged = recording::stageTake(*take.audio, folder);
     auto retry = recording::prepareSlotCommit(*project.store, take, audioIds, captureClock, &restaged);
     require(restaged.ok && retry.ok && recording::publishStagedTake(retry) && recording::commit(*project.store, retry).ok &&
@@ -227,22 +229,20 @@ void staleStage() {
     require(edit.ok && recording::publishStagedTake(edit), "publish the verified media before final admission");
     const auto publicWav = media::projectFolder(*project.store) / media::pathFromUtf8(
         edit.requests.front().payload.at("row").at("rel_path").get<std::string>());
+    const auto takeHash = media::blake3File(privateWav);
+    require(takeHash && media::blake3File(publicWav).hex == takeHash.hex,
+            "stale commit fixture has published the verified private WAV");
     OpRequest competing;
     competing.opType = "session.setSlotClip";
     competing.payload = {{"track", 22}, {"scene", 11}, {"clip", 32}};
     require(OpJournal(*project.store).commit(competing).ok, "another edit fills the MIDI slot");
     const auto stale = recording::commit(*project.store, edit);
     require(!stale.ok && stale.stale && project.scalar("SELECT clip_id FROM clip_slots WHERE track_id=22") == 32 &&
-            project.scalar("SELECT count(*) FROM media_files") == 0 && std::filesystem::is_regular_file(privateWav),
+            project.scalar("SELECT count(*) FROM media_files") == 0 && media::blake3File(privateWav).hex == takeHash.hex,
             "stale commit keeps the new occupant, rolls back media and keeps the recoverable take");
-#if defined(_WIN32)
-    require(!std::filesystem::exists(publicWav), "stale commit removes the verified public WAV");
-#else
-    const auto hash = media::blake3File(privateWav);
-    require(hash && media::blake3File(publicWav).hex == hash.hex &&
-            stale.error.find(media::pathUtf8(publicWav)) != std::string::npos,
-            "POSIX rollback reports the retained verified public copy");
-#endif
+    require(!std::filesystem::exists(publicWav) &&
+            stale.error.find("rollback retained or changed public media") == std::string::npos,
+            "stale commit removes its verified public WAV with no retention warning");
     auto retry = recording::prepareSlotCommit(*project.store, take, ids, captureClock, &staged);
     require(!retry.ok && std::filesystem::is_regular_file(privateWav), "an occupied slot refuses a fresh attachment");
     require(History(*project.store).undo().ok, "clear the competing edit exactly");
