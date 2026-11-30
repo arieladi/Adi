@@ -29197,11 +29197,67 @@ void unicodeProjectRetention(const std::filesystem::path &dir) {
     check(reader && !backup::trashExpiredBackup(obsolete, recycle) && calls == 1,
           "the trash dispatch releases its lease on return and refuses to recycle an open backup");
 }
+#if JUCE_WINDOWS
+int nativeUnicodeBackupRecycle() {
+    // Explicit probe only. It recycles fresh fixtures on this run's private temp directory.
+    test::TempDirectory temp("ui_shell", "native-backup-trash");
+    const auto song = temp.path() / std::filesystem::path(u8"Recycle probe \u97f3\u697d.adi");
+    StoreError status{};
+    const auto source = Store::createNewProject(song, status);
+    constexpr std::int64_t earlier = 1'700'000'000'000'000;
+    if (!source || !Store::writeProjectBackup(song, earlier).ok ||
+        !Store::writeProjectBackup(song, earlier + 1'000'000).ok) {
+        std::puts("FAIL: could not create the native recycle fixtures");
+        return 1;
+    }
+    const auto backups = Store::projectBackups(song);
+    if (backups.size() != 2 || !backups.front().leaseForTrash()) {
+        std::puts("FAIL: the native recycle fixtures did not yield two backups and an exclusive lease");
+        return 1;
+    }
+    const auto &held = backups.front();
+    const juce::File heldFile{juce::String(media::pathUtf8(held.path))};
+    const juce::File controlFile{juce::String(media::pathUtf8(backups.back().path))};
+    const bool control = backup::moveToTrash(controlFile);
+    const bool withLease = backup::trashExpiredBackup(held);
+    const bool controlRemoved = !controlFile.exists();
+    const bool heldRemoved = !heldFile.exists();
+    std::printf("Native recycling: control without lease %s, backup with lease %s\n",
+                control ? "confirmed" : "refused", withLease ? "confirmed" : "refused");
+    if (control != controlRemoved || withLease != heldRemoved) {
+        std::puts("FAIL: the recycler result disagrees with whether its fixture remains");
+        return 1;
+    }
+    if (withLease && control)
+        return 0;
+    if (!withLease) {
+        const bool retried = backup::moveToTrash(heldFile);
+        if (retried && !heldFile.exists()) {
+            std::puts("FAIL: the same backup recycles only after the exclusive lease is released");
+            return 1;
+        }
+        if (retried || !heldFile.exists()) {
+            std::puts("FAIL: the retry result disagrees with whether its fixture remains");
+            return 1;
+        }
+        if (!control) {
+            std::puts("SKIP: native recycling was refused with and without a lease on this drive");
+            return 77;
+        }
+    }
+    std::puts("FAIL: the native recycler gave inconsistent results for the two fixtures");
+    return 1;
+}
+#endif
 int main(int argc, char **argv) {
     // WTS-02: suppress Windows dialogs and fail on unexpected logged JUCE assertions.
     adi::uitest::noDialogs();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     juce::ScopedJuceInitialiser_GUI init;
+#if JUCE_WINDOWS
+    if (argc == 2 && std::string_view(argv[1]) == "--native-backup-trash")
+        return nativeUnicodeBackupRecycle();
+#endif
 #if JUCE_LOG_ASSERTIONS
     adi::uitest::AssertionWatch assertions;
     {
