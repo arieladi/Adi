@@ -161,6 +161,63 @@ void jobReadSet() {
     }
 }
 
+void stemProposalReview() {
+    using namespace adi::control;
+    Fixture f(1);
+    JobBook jobs;
+    const JobSpec spec{"stems", f.store->projectUuid(), JobRevisionPolicy::StableUntilCompletion};
+    const auto head = OpJournal(*f.store).headSeq();
+    const auto before = digestProject(*f.store).text;
+    const auto pooledStem = f.project.parent_path() / "audio" /
+                            ("separated-" + f.result.stems.front().hash + ".wav");
+    const auto liveUnchanged = [&] {
+        return OpJournal(*f.store).headSeq() == head && digestProject(*f.store).text == before &&
+            count(*f.store, "tracks") == f.initialTrackCount && count(*f.store, "agent_requests") == 0 &&
+            !fs::exists(pooledStem);
+    };
+
+    const auto staleJob = jobs.enqueue("owner", spec);
+    auto waiting = staleJob ? startStemJob(jobs, staleJob->id, *f.store, f.result) : std::nullopt;
+    if (!waiting) throw std::runtime_error("start the stem review read-set fixture");
+    const auto source = f.project.parent_path() / "source.wav";
+    wave(source, f.rate, f.frames, 0.125f);
+    const auto rejected = finishStemJob(std::move(*waiting), *f.store, f.result);
+    const auto stale = jobs.get("owner", staleJob->id);
+    check(!rejected && stale && stale->state == JobState::Failed && stale->conflict &&
+              !render::currentHeavyJob() && liveUnchanged(),
+          "changing source bytes after start invalidates a worker result before it can be offered");
+    wave(source, f.rate, f.frames, 0.5f);
+
+    for (const bool drop : {true, false}) {
+        const auto queued = jobs.enqueue("owner", spec);
+        auto running = queued ? startStemJob(jobs, queued->id, *f.store, f.result) : std::nullopt;
+        if (!running) throw std::runtime_error("start a fresh stem job from the restored source");
+        const auto proposal = finishStemJob(std::move(*running), *f.store, f.result);
+        check(proposal && proposal->job().state == JobState::AwaitingReview &&
+                  !render::currentHeavyJob() && liveUnchanged(),
+              "a completed producer presents a review without publishing audio or changing the project");
+        if (!proposal) return;
+        if (drop) {
+            const auto dropped = jobs.cancel("owner", proposal->job().id);
+            const auto lateApply = acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent);
+            check(dropped && dropped->state == JobState::Cancelled && !lateApply && liveUnchanged(),
+                  "dropping a review prevents a late Apply and leaves the project untouched");
+        } else {
+            const auto applied = acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent);
+            check(applied && applied->state == JobState::Completed && fs::exists(pooledStem) &&
+                      count(*f.store, "tracks") == f.initialTrackCount + 2 &&
+                      OpJournal(*f.store).headSeq() != head,
+                  "the explicit Apply publishes the held stem and enters the project");
+            History history(*f.store);
+            const auto step = history.nextUndo();
+            check(step && step->label == "Separate stems" && history.undo().ok &&
+                      digestProject(*f.store).text == before &&
+                      count(*f.store, "tracks") == f.initialTrackCount && OpJournal(*f.store).headSeq() == head,
+                  "one Undo rolls back the approved stem and restores the previous journal head");
+        }
+    }
+}
+
 void stemJobAdmission() {
     using namespace adi::control;
     using namespace std::chrono_literals;
@@ -421,6 +478,6 @@ void boundaries() {
     if(!ec){linked.result.stems.front().file="linked.wav";check(!linked.prepare().ready(),"result file symlink refuses without following outside the result boundary");}
 }
 } // namespace
-int main(){try{jobReadSet();stemJobAdmission();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
+int main(){try{jobReadSet();stemProposalReview();stemJobAdmission();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
     catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
