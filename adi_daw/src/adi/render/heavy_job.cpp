@@ -11,6 +11,7 @@ namespace {
 constexpr std::uint32_t stoppedJob = std::uint32_t{1} << 31;
 constinit std::atomic<std::uint32_t> playbackState{0};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 struct HeavyJobRegistry {
     std::mutex mutex;
@@ -47,7 +48,8 @@ void HeavyJobLease::setProgress(double fraction) {
     status_.fraction = fraction;
 }
 
-std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label, HeavyJobPlayback playback) {
+std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label, HeavyJobPlayback playback,
+                                                 const LivePlaybackReservation* exportDriver) {
     auto& jobs = registry();
     const std::lock_guard lock(jobs.mutex);
     if (!jobs.active.expired()) return {};
@@ -56,9 +58,24 @@ std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label, HeavyJobPlayb
         std::uint32_t stopped = 0;
         if (!playbackState.compare_exchange_strong(stopped, stoppedJob, std::memory_order_acq_rel)) return {};
         admitted->stoppedOnly_ = true;
+    } else if (playback == HeavyJobPlayback::foregroundExport) {
+        auto state = playbackState.load(std::memory_order_acquire);
+        do {
+            // A prior lease can be destroying after the weak handle expired.
+            if ((state & stoppedJob) != 0) return {};
+        } while (!playbackState.compare_exchange_weak(state, state | stoppedJob, std::memory_order_acq_rel));
+        admitted->stoppedOnly_ = true;
+        // With starts blocked, only outstanding reservations can disappear.
+        // Do not stop playback or discard a take in a different document.
+        const auto primary = exportDriver && exportDriver->active() ? 1U : 0U;
+        if ((playbackState.load(std::memory_order_acquire) & ~stoppedJob) > primary) return {};
     }
     jobs.active = admitted;
     return admitted;
+}
+
+bool HeavyJobLease::readyForRender() const noexcept {
+    return !stoppedOnly_ || playbackState.load(std::memory_order_acquire) == stoppedJob;
 }
 
 HeavyJobLease::~HeavyJobLease() {
@@ -72,19 +89,20 @@ bool heavyJobBlocksPlayback() noexcept {
 LivePlaybackReservation::~LivePlaybackReservation() { release(); }
 
 bool LivePlaybackReservation::tryAcquire() noexcept {
-    if (active_) return true;
-    if ((playbackState.fetch_add(1, std::memory_order_acq_rel) & stoppedJob) != 0) {
-        // This driver never starts. Roll back our bit-count contribution even
-        // if the worker already released its own bit in the meantime.
-        playbackState.fetch_sub(1, std::memory_order_release);
-        return false;
+    if (active()) return true;
+    auto state = playbackState.load(std::memory_order_acquire);
+    while (state < stoppedJob - 1) {
+        if (playbackState.compare_exchange_weak(state, state + 1, std::memory_order_acq_rel)) {
+            active_.store(true, std::memory_order_release);
+            return true;
+        }
     }
-    active_ = true;
-    return true;
+    return false;
 }
 
 void LivePlaybackReservation::release() noexcept {
-    if (std::exchange(active_, false)) playbackState.fetch_sub(1, std::memory_order_release);
+    if (active_.exchange(false, std::memory_order_acq_rel))
+        playbackState.fetch_sub(1, std::memory_order_release);
 }
 
 std::weak_ptr<HeavyJobLease> currentHeavyJobLease() {

@@ -790,6 +790,8 @@ void detail::admitHeavyRender(Control& control, const char* label) {
             throw std::runtime_error("Stop playback and recording before rendering.");
         }
     }
+    if (!control.heavyJob->readyForRender())
+        throw std::runtime_error("Wait for playback to stop before rendering.");
     if (!control.stop.stop_possible()) control.stop = control.heavyJob->stopToken();
 }
 

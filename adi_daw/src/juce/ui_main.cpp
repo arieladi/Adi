@@ -987,18 +987,16 @@ class AdiApplication final : public juce::JUCEApplication,
                 reportAudioExport(error);
                 return;
             }
-            auto lease = render::tryStartHeavyJob("Audio export");
-            if (!lease) {
-                const auto running = render::currentHeavyJob();
-                reportAudioExport((running ? running->label : std::string("Another render")) + " is already running.");
-                return;
-            }
-            audioExport_.emplace(AudioExport{c, output, target, std::move(lease), {}, false});
             if (!document_->beginExport()) {
-                finishAudioExport({document_->error(), {}});
+                reportAudioExport(document_->error());
                 return;
             }
-            audioExport_->documentLocked = true;
+            try {
+                audioExport_.emplace(AudioExport{c, output, target, document_->exportLease(), {}, true});
+            } catch (...) {
+                document_->endExport();
+                throw;
+            }
             audioExport_->stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             root_->releaseComputerMidiKeys();
             if (root_->stopSamplePreview)

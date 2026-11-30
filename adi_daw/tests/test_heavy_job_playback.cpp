@@ -17,12 +17,19 @@ int main() {
     LivePlaybackReservation first, second;
     check(first.tryAcquire() && first.tryAcquire() && second.tryAcquire(), "two independent playing documents reserve playback");
     check(!tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly), "playing documents refuse a stopped-only job");
-    auto foreground = tryStartHeavyJob("Foreground export");
-    check(foreground && !foreground->blocksPlayback() && !heavyJobBlocksPlayback(), "foreground export keeps its own Stop handshake");
-    foreground.reset();
-    first.release();
-    check(!tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly), "stopping one document keeps the other reservation");
+    check(!tryStartHeavyJob("Foreground export", HeavyJobPlayback::foregroundExport, &first) &&
+              first.active() && second.active() && !heavyJobBlocksPlayback(),
+          "foreground admission refuses another live driver and returns its tentative block");
     second.release();
+    check(!tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly), "stopping one document keeps the other reservation");
+    auto foreground = tryStartHeavyJob("Foreground export", HeavyJobPlayback::foregroundExport, &first);
+    check(foreground && foreground->blocksPlayback() && !foreground->readyForRender() &&
+              heavyJobBlocksPlayback() && !second.tryAcquire(),
+          "foreground preparation blocks other starts while the primary driver stops");
+    first.release();
+    check(foreground && foreground->readyForRender() && !second.tryAcquire(),
+          "the foreground worker becomes ready after its primary Stop without releasing its block");
+    foreground.reset();
 
     auto stopped = tryStartHeavyJob("Stopped-only job", HeavyJobPlayback::stoppedOnly);
     check(stopped && stopped->blocksPlayback() && heavyJobBlocksPlayback(), "a stopped-only job reserves stopped transport");

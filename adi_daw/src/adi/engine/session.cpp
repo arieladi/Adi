@@ -26,6 +26,7 @@
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/gesture_capture_detail.hpp"
+#include "adi/render/heavy_job.hpp"
 
 #include <algorithm>
 #include <numbers>
@@ -2480,6 +2481,8 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         if(!registered.ok()) {error_=registered.message;return false;}
     }
     spec_ = spec;
+    transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
+                                      ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
     graph_.setDelayCompensation(spec_.delayCompensation);
     stats_ = Stats{};
