@@ -530,6 +530,20 @@ void testIdentityAndVersionGates() {
     check(bad == nullptr && err == StoreError::NotAnAdiFile,
           "a SQLite file with the wrong application_id is rejected, not parsed");
 
+    for (const auto version : {0, 999, -1001}) {
+        const auto unversioned = s.dir / ("unsupported-" + std::to_string(version) + ".adi");
+        {
+            auto store = Store::create(unversioned, err);
+            check(store != nullptr, "create the unsupported-version fixture");
+            if (!store)
+                continue;
+            store->db().exec("PRAGMA user_version = " + std::to_string(version));
+        }
+        for (const bool readOnly : {false, true})
+            check(!Store::open(unversioned, err, readOnly),
+                  "unsupported schema version " + std::to_string(version) + " refuses an ordinary open");
+    }
+
     // Not a database at all.
     const auto garbage = s / "garbage.adi";
     {
@@ -556,6 +570,10 @@ void testIdentityAndVersionGates() {
         check(fut->readOnly(), "a newer-major project is READ-ONLY, never read-write");
         check(fut->schemaMajor() == kSchemaMajor + 1, "its major is reported as found");
     }
+    fut.reset();
+    auto futureWriter = Store::openForHeadlessApply(future, err);
+    check(!futureWriter && err == StoreError::SchemaTooNew,
+          "a newer major refuses the exclusive headless writer");
 
     // A newer MINOR is fine and stays writable -- unknown tables and columns
     // survive because we never rewrite the file wholesale.
@@ -570,6 +588,10 @@ void testIdentityAndVersionGates() {
     auto mn = Store::open(minorer, err);
     check(mn != nullptr && err == StoreError::Ok, "a newer minor opens normally");
     if (mn) check(!mn->readOnly(), "a newer minor stays writable");
+    mn.reset();
+    auto newerMinorWriter = Store::openForHeadlessApply(minorer, err);
+    check(!newerMinorWriter && err == StoreError::SchemaTooNew,
+          "a newer minor refuses the exclusive headless writer");
 }
 
 // --- ADR-0009 blob persistence ----------------------------------------------
