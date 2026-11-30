@@ -18684,6 +18684,42 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     check(located().size() == count && arrangement.selectedLocator == 0, "Undo: the locator and its selection are gone");
     click(ArrangementView::TopButton::Set);
     check(located().size() == count + 1 && arrangement.selectedLocator != 0, "Set adds again after the Undo");
+    {
+        using C = AppCommands;
+        auto *mappings = commands.manager.getKeyMappings();
+        check(C::commandFor("arrangement.previous-locator") == C::PreviousLocator &&
+                  C::commandFor("arrangement.next-locator") == C::NextLocator &&
+                  mappings->getKeyPressesAssignedToCommand(C::PreviousLocator).isEmpty() &&
+                  mappings->getKeyPressesAssignedToCommand(C::NextLocator).isEmpty(),
+              "SC-371: locator commands are available for mapping with no default keys");
+        const juce::KeyPress previous(juce::KeyPress::F7Key,
+                                    juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+        const juce::KeyPress next(juce::KeyPress::F7Key,
+                                juce::ModifierKeys::shiftModifier | juce::ModifierKeys::commandModifier, 0);
+        mappings->addKeyPress(C::PreviousLocator, previous);
+        mappings->addKeyPress(C::NextLocator, next);
+        pressBrace();
+        sel.insert = sel.start = sel.end = 0;
+        const auto beforeStep = step();
+        check(arrangement.canvas.keyPressed(next) && arrangement.selectedLocator == first.id &&
+                  sel.insert == first.pos && !arrangement.loopSelected && step() == beforeStep,
+              "SC-371: mapped Next selects the locator, jumps to it and releases the brace without editing");
+        check(arrangement.canvas.keyPressed(next) && arrangement.selectedLocator == added &&
+                  sel.insert == posOf(added), "SC-371: another Next selects the following locator");
+        check(arrangement.canvas.keyPressed(previous) && arrangement.selectedLocator == first.id &&
+                  sel.insert == first.pos, "SC-371: mapped Previous selects the preceding locator");
+        check(arrangement.canvas.keyPressed(previous) && arrangement.selectedLocator == 0 && sel.insert == 0,
+              "SC-371: Previous past the first locator goes to the start and clears locator selection");
+        check(arrangement.canvas.keyPressed(next) && arrangement.selectedLocator == first.id,
+              "SC-371: Next selects the first locator from the start");
+        check(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+              "SC-371: Delete reaches the locator chosen by the mapped key");
+        root.frame();
+        check(posOf(first.id) < 0 && located().size() == count && arrangement.selectedLocator == 0 &&
+                  document->ops().nextUndo()->label == "Delete Locator", "SC-371: only the selected locator is deleted");
+        mappings->clearAllKeyPresses(C::PreviousLocator);
+        mappings->clearAllKeyPresses(C::NextLocator);
+    }
     root.afterEdit = nullptr;
     document->release();
 }
@@ -34391,7 +34427,8 @@ int main(int argc, char **argv) {
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
                       C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
                       C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::ToggleClipVolumeCurve == C::BrowserForward + 1 &&
-                      C::LastId == C::ToggleClipVolumeCurve,
+                      C::PreviousLocator == C::ToggleClipVolumeCurve + 1 && C::NextLocator == C::PreviousLocator + 1 &&
+                      C::LastId == C::NextLocator,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -34400,7 +34437,8 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, and Clip Volume Curve visibility");
+                  "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
+                  "and Previous and Next Locator");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {

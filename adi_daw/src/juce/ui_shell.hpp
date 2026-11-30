@@ -219,7 +219,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         BrowserBack,    // SC-139: Live's Browser history, Ctrl+[ and Ctrl+]
         BrowserForward,
         ToggleClipVolumeCurve,
-        LastId = ToggleClipVolumeCurve
+        PreviousLocator,
+        NextLocator,
+        LastId = NextLocator
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -1122,7 +1124,7 @@ class AdiRootComponent final : public juce::Component,
     // locator; Loop to Next Locator loops from a locator to the next, or to the arrangement's end.
     bool setLocator();
     bool setLocatorDeletes() const noexcept;
-    bool jumpLocator(bool forward);
+    bool jumpLocator(bool forward, bool selectTarget = false);
     bool jumpTo(std::int64_t tick);
     bool addLocatorAt(std::int64_t pos, bool select = true);
     bool deleteLocator(std::int64_t id);

@@ -423,6 +423,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"browser.back", "Browser"}, // BrowserBack
         {"browser.forward", "Browser"}, // BrowserForward
         {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
+        {"arrangement.previous-locator", "Arrangement"}, // PreviousLocator
+        {"arrangement.next-locator", "Arrangement"}, // NextLocator
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -674,7 +676,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1026,6 +1028,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case LoopSelection: // manual 6.6, §42.16: Ctrl/Cmd+L, the Edit menu's
         info.addDefaultKeypress('l', cmd);
         info.setActive(active_ != nullptr);
+        break;
+    case PreviousLocator: // Manual 6.4: users can map the locator controls to keys.
+    case NextLocator:
+        info.setActive(active_ != nullptr && active_->arrangement.isVisible());
         break;
     case AddLocator: // manual 6.4: the Create menu's and the scrub area's
         info.setActive(active_ != nullptr);
@@ -6303,15 +6309,35 @@ bool AdiRootComponent::setLocator() {
     // quantization arrives with the Session View's launch settings (ADR-0203 d10).
     return playing_ ? addLocatorAt(timelineTick(), false) : addLocatorAt(stoppedSetLocatorTick());
 }
-bool AdiRootComponent::jumpLocator(bool forward) {
+bool AdiRootComponent::jumpLocator(bool forward, bool selectTarget) {
     const auto current = view_.current();
     if (!current)
         return fail("Locators need an open project.");
-    const auto &sel = arrangement.geometry.selection;
+    auto &sel = arrangement.geometry.selection;
     const auto from = playing_ ? timelineTick() : sel.insert;
-    const auto to = nextLocator(locatorsOf(*current), from, forward);
+    const auto locators = locatorsOf(*current);
+    const auto to = nextLocator(locators, from, forward);
     // Past the first or the last locator, the arrangement's start or end (manual 6.4).
-    return jumpTo(to ? *to : forward ? arrangementEnd() : 0);
+    const auto tick = to ? *to : forward ? arrangementEnd() : 0;
+    if (!jumpTo(tick))
+        return false;
+    if (selectTarget) {
+        const auto *locator = to ? locatorAt(locators, *to) : nullptr;
+        arrangement.selectedLocator = locator != nullptr ? locator->id : 0;
+        arrangement.selectedMeter = -1;
+        arrangement.loopSelected = false;
+        arrangement.takeSelection.reset();
+        arrangement.canvas.clearAutomationSelection();
+        if (playing_) {
+            sel.clearMaterial();
+            arrangement.follow(tick, true);
+            arrangement.changed();
+        }
+        arrangement.canvas.repaint();
+        arrangement.scrub.repaint();
+        focusIfShowing(arrangement.canvas);
+    }
+    return true;
 }
 bool AdiRootComponent::deleteLocator(std::int64_t id) {
     const auto current = view_.current();
@@ -7290,6 +7316,9 @@ bool AdiRootComponent::command(int id) {
         return loopSelection();
     case AppCommands::SelectLoop:
         return arrangement.selectLoop();
+    case AppCommands::PreviousLocator:
+    case AppCommands::NextLocator:
+        return jumpLocator(id == AppCommands::NextLocator, true);
     case AppCommands::AddLocator:
         return addLocatorAt(timelineTick());
     case AppCommands::DeleteLocator:
