@@ -22187,7 +22187,8 @@ the file format's minors (d9) and the landing rules (d6). Each decision says who
     loudness. Built on `basics/navigation-chain` (`b24f09c69`).
 13. **On macOS, Control and the scroll wheel zoom time at the pointer, like a pinch (his "7 a").** Cmd and
     the wheel keep Live's zoom around the selection (ADR-0203 d7). Whether Live does the same with Control
-    is a reading owed in Live (DF-W75); until then it stands as his addition. SC-490; built on
+    is a reading owed in Live (DF-W75); it says only whether this is Live's way or his addition, and the
+    ruling stands either way. SC-490; built on
     `basics/navigation-chain` (`a63d1e84c`).
 14. **New features of ADI pause (his order).** What is cooking is finished and landed. Then his eight
     stand-alone plug-ins are built as VST3 and CLAP from their sheets in his private plug-ins repository:
