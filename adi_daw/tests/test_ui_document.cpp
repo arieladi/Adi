@@ -6483,6 +6483,19 @@ int main(int argc, char **argv) {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockEndsTheTake(dir.path());
         refusedDeviceBlockEndsTheTake(dir.path(), true);
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--recording-review-latency-only") {
+        test::TempDirectory songStart("ui_document", "latency-at-song-start");
+        test::TempDirectory shortMixed("ui_document", "short-mixed-latency");
+        test::TempDirectory loopLatency("ui_document", "loop-latency");
+        test::TempDirectory loopPassCount("ui_document", "loop-pass-count");
+        recordWithDeviceLatency(songStart.path(), 0);
+        recordMidiWhenAudioFallsBeforeSongStart(shortMixed.path());
+        loopRecordWithDeviceLatency(loopLatency.path());
+        loopRecordCountsAudiblePasses(loopPassCount.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
     if (argc == 3 && std::string(argv[1]) == "--fixture") {
