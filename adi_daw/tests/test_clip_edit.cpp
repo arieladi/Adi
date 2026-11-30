@@ -1340,17 +1340,24 @@ void arrangementTimeLoop() {
         replace.bind(3, committed.seqs.front());
         replace.exec();
         History history(store);
-        OpRequest reenable;
-        reenable.opType = "transport.setLoop";
-        reenable.payload = {{"on", true}};
         const auto storedSwitch = [&] {
             return Payload::parse(store.db().execAndGet(
                 "SELECT value FROM session_state WHERE key='transport.loop'").getString()).at("on") == true;
         };
-        check(is(store, false, 0, q) && journal.commit(reenable).ok && is(store, true, 0, q) &&
-                  history.undo().ok && is(store, true, q, 2 * q) && storedSwitch() &&
-                  history.redo().ok && is(store, true, 0, q) && storedSwitch(),
-              "Undo and Redo of a historical collapsed brace keep Loop enabled after a later switch");
+        for (const bool includeBounds : {false, true}) {
+            OpRequest reenable;
+            reenable.opType = "transport.setLoop";
+            reenable.payload = {{"on", true}};
+            if (includeBounds) {
+                reenable.payload["start"] = 0;
+                reenable.payload["end"] = q;
+            }
+            check(switchLoop(store, false) && is(store, false, 0, q) && journal.commit(reenable).ok &&
+                      is(store, true, 0, q) && history.undo().ok && is(store, true, q, 2 * q) && storedSwitch() &&
+                      history.redo().ok && is(store, true, 0, q) && storedSwitch(),
+                  includeBounds ? "Undo and Redo restore the collapsed brace after a Loop switch resends unchanged bounds"
+                                : "Undo and Redo of a historical collapsed brace keep Loop enabled after a later switch");
+        }
     }
 }
 
