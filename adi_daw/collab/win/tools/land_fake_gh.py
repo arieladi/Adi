@@ -12,7 +12,8 @@ The state file:
 
     pr          the pull request: state, isDraft, baseRefName, headRefName,
                 headRefOid, mergeable, mergeCommit, statusCheckRollup, files,
-                changedFiles
+                changedFiles. null: there is no such pull request, and every
+                `gh pr view` fails as gh does for a number that is none
     main        main's head commit
     runs        {"ci.yml": [...], "ui.yml": [...]}: push runs on main, newest
                 first, each as `gh run view` prints it. A run with "_views": k
@@ -94,6 +95,8 @@ def pr_view(st: dict, args: list[str]) -> tuple[int, str]:
 def answer(st: dict, args: list[str]) -> tuple[int, str]:
     pr = st["pr"]
     two = args[:2]
+    if pr is None and two[:1] == ["pr"]:
+        return 1, ""
     if two == ["pr", "view"]:
         return pr_view(st, args)
     if two == ["pr", "ready"]:

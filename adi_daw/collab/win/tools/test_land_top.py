@@ -416,6 +416,16 @@ def cases():
            ], 0)
     yield ("a closed pull request: stops", "land_top.sh", [N], state(pr={"state": "CLOSED"}), lambda r: [
         ("exit 1", r.rc == 1), ("no call changed anything", r.writes == [])], 1)
+    no_pr = state()
+    no_pr["pr"] = None
+    yield ("a number that is no pull request: each failed read is said, and the tenth stops",
+           "land_top.sh", [N], no_pr, lambda r: [
+               ("exit 1", r.rc == 1), ("no call changed anything", r.writes == []),
+               ("it was asked for ten times and no more, and said each time",
+                len(r.index("pr", "view")) == 10 and r.out.count("GitHub could not be read") == 10),
+               ("it says STOP and what to look at",
+                f"STOP: #{N} could not be read from GitHub 10 times in a row" in r.out),
+           ], 1)
     yield ("no number: usage, no call", "land_top.sh", ["--dry-run"], state(), lambda r: [
         ("exit 2", r.rc == 2), ("no call to gh", r.calls == [])], None)
     yield ("an unknown flag: usage, no call", "land_top.sh", ["--force", N], state(), lambda r: [
@@ -470,7 +480,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 162
+CHECKS_PER_SHELL = 168
 
 
 if __name__ == "__main__":

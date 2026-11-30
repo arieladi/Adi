@@ -185,8 +185,20 @@ not_green_legs() { printf '%s\n' "$j" | awk -F'\t' '$1=="LEG" && $2!="SUCCESS" &
 # last cell filled in.
 account() { printf '%s\n' "$1" | sed 1d | grep -v "^ROW$TAB"; }
 rows() { printf '%s\n' "$1" | awk -F'\t' '$1=="ROW"{print $2}' | sed "s/WHAT WAS DONE/$2/"; }
-# In a dry run nothing is retried: say what could not be read and end.
-again() { if [ -n "$dry" ]; then echo "DRY RUN: could not read #$n from GitHub ($1)"; exit 1; fi; sleep 120; }
+# A read of N that failed is said, and asked again. Ten in a row stop the landing: a number that is
+# no pull request, gh signed out, or a Python that does not start was asked for every two minutes
+# for ever, without a word. In a dry run nothing is retried: say what could not be read and end.
+fails=0
+again() {
+  if [ -n "$dry" ]; then echo "DRY RUN: could not read #$n from GitHub ($1)"; exit 1; fi
+  fails=$((fails + 1))
+  echo "$(now) #$n: GitHub could not be read ($1), $fails in a row"
+  if [ $fails -ge 10 ]; then
+    echo "STOP: #$n could not be read from GitHub $fails times in a row ($1). Is $n a pull request of $R, is gh signed in, does $PY start?"
+    exit 1
+  fi
+  sleep 120
+}
 
 echo "$(now) land_top.sh #$n${fixes:+ --fixes-main}${dry:+ (DRY RUN: it reads, and changes nothing)}"
 would_stop=""
@@ -226,6 +238,7 @@ while :; do
   # The checks belong to the head the SAME answer names. If the head moved between the two reads
   # above, $sha is not the commit these checks are of: read again.
   [ "$(printf '%s\n' "$j" | awk -F'\t' '$1=="HEAD"{print $2}')" = "$sha" ] || { again "a head that moved between two reads"; continue; }
+  fails=0
   legs=$(printf '%s\n' "$j" | grep -c "^LEG$TAB")
   case "$v" in LEGACY|UNWATCHED) ;; *) twice="" ;; esac
   [ -z "$dry" ] || { echo "#$n: head $sha, base $base, verdict $v, $legs checks counted:"; show_legs; }
