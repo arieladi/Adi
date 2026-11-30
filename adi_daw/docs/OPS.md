@@ -603,7 +603,11 @@ These ops capture the full clip and optional property row for exact undo,
 updating in place without cascading children; clearing retains extensions.
 `clip.delete` also captures all native clip cascade rows and external alias
 links. Legacy captured create payloads remain readable. No unknown child-table
-capture is claimed.
+capture is claimed. It also takes the automation lanes the clip owns
+(`owner_kind` 'clip', with their streams) and the MIDI mappings that target it
+(`controller_maps`, `target_kind` 'clip'), which no foreign key removes; a split,
+a copy or a paste leaves both with the original clip. A Redo of a deletion
+logged without them leaves them, so its Undo can still restore every row.
 
 The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?,source?,shape?},out?:{...}}.
 It is audio-only; ticks are nonnegative and no longer than the clip's musical

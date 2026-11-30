@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/op_transaction_resources_detail.hpp"
+#include "adi/digest.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/media/blake3.hpp"
@@ -120,14 +121,15 @@ std::string quote(const std::string& identifier) {
 }
 struct Shape { std::set<std::string> columns; std::vector<std::string> primary; };
 Shape shape(const Store& store, const std::string& table) {
-    static const std::set<std::string> tables{
-        "project", "tracks", "mixer_strip", "mixer_pan_settings", "routing", "group_summing", "clips",
-        "audio_data", "note_data", "note_expression", "clip_takes", "clip_fades",
-        "clip_warp", "clip_warp_markers", "automation_lanes", "automation_data", "automation_segment_ranges",
-        "devices", "device_chains", "plugin_refs", "plugin_params", "plugin_state",
-        "tempo_map", "time_signature_map", "track_recording_options", "return_send_taps", "routing_key_taps",
-        "clip_properties", "clip_loop", "clip_loops", "midi_data", "takes", "layers"};
-    if (!tables.contains(table)) throw std::runtime_error("unsupported transaction guard table: " + table);
+    // A guard may name any of the project's own tables: the ones the project
+    // digest covers (digest.cpp), which leaves out the log, the history and the
+    // session layer. This was a fixed list, and it went stale (the declared-reads
+    // inventory's item 7, its work W3): it named eleven tables that do not exist
+    // and left out real ones an edit reads, such as note streams, take lanes,
+    // locators, media and audio attachments, so no gesture could guard those.
+    const auto tables = digestedTables(store);
+    if (std::find(tables.begin(), tables.end(), table) == tables.end())
+        throw std::runtime_error("unsupported transaction guard table: " + table);
     auto& db = const_cast<SQLite::Database&>(store.db());
     SQLite::Statement query(db, "PRAGMA table_info(" + quote(table) + ")");
     Shape result; std::map<int, std::string> primary;
