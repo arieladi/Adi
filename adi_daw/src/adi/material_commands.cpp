@@ -460,6 +460,7 @@ media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const 
 MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::DeviceLoader loader,render::Control control) {
     MaterialEdit result;
     try {
+        const auto callerStop = control.stop;
         const render::detail::RenderAdmission admission(control, "Bounce");
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
@@ -483,7 +484,7 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
         result=prepareImportAudio(store,destination,job.session.sampleRate);
         if(!result.edit.ok)return result;
         result.edit.options.expectHead.emplace(expected);
-        result.files.front()->stop=control.stop;
+        result.files.front()->stop = callerStop.stop_possible() ? callerStop : control.stop;
         if(options.replace) {
             edit_plan::Options placement{job.session.sampleRate,{}};
             placement.policy.automationFollowsClips=false; // Replace material while leaving its mixer controls live.

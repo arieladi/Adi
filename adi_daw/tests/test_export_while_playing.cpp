@@ -31,6 +31,7 @@
 #include <span>
 #include <stdexcept>
 #include <system_error>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -509,10 +510,7 @@ void twoEngines() {
     check(f.clean(), "the export beside playback leaves no copy and no stage");
 }
 
-// Freeze or Bounce asked while an export runs is a third engine on the song.
-// Live cannot start one during an export; ADI can, so it must harm neither:
-// each renders its own revision with plug-ins of its own.
-// Called on workers too, so it reports by returning nothing, never by check().
+// Read complete PCM for independently admitted render jobs.
 std::vector<float> wave(const fs::path& path) {
     audio::WavReader reader(path);
     const auto frames = static_cast<std::uint64_t>(reader.frames());
@@ -542,28 +540,38 @@ void freezeDuringExport() {
     const auto exportedAlone = read(renderWav(job, loaderFor(alone)), 24000);
     job.nameTemplate = "beside-freeze";
     Probe exporting, freezing;
-    std::vector<float> frozen;
-    std::string freezeError;
-    std::packaged_task<Result()> task([&] { return renderWav(job, loaderFor(exporting)); });
+    std::binary_semaphore entered{0}, resume{0};
+    bool firstProgress = true;
+    Control control;
+    control.progress = [&](JobId, std::uint64_t, std::uint64_t) {
+        if (firstProgress) {
+            firstProgress = false;
+            entered.release();
+            (void)resume.try_acquire_for(std::chrono::seconds(5));
+        }
+    };
+    std::packaged_task<Result()> task([&] { return renderWav(job, loaderFor(exporting), control); });
     auto done = task.get_future();
     std::jthread exporter(std::move(task));
-    {
-        // The freeze runs on a worker of its own, on its own connection, as the document's does.
-        std::jthread freezer([&] {
-            StoreError error{};
-            auto reader = Store::open(f.store->path(), error, false);
-            if (!reader) { freezeError = "the freeze could not open the project"; return; }
-            auto capture = captureFreezeAudio(*reader, spec, loaderFor(freezing));
-            if (!capture.ready() || capture.streams().size() != 1) { freezeError = capture.error(); return; }
-            frozen = wave(capture.streams().front().postFx);
-        });
+    const bool running = entered.try_acquire_for(std::chrono::seconds(5));
+    if (running) {
+        auto refused = captureFreezeAudio(*f.store, spec, loaderFor(freezing));
+        check(!refused.ready() && refused.error().find("Audio render") != std::string::npos && freezing.created == 0,
+              "a direct Freeze refuses before loading a plug-in while a render holds the job slot");
+    } else {
+        check(false, "the export holds the job slot before Freeze is requested");
     }
+    resume.release();
     const auto file = read(done.get(), 24000);
-    check(freezeError.empty(), freezeError.empty() ? "the freeze beside an export completes" : freezeError.c_str());
-    check(!file.empty() && file == exportedAlone, "a freeze run beside an export leaves the exported file as it is alone");
-    check(!frozen.empty() && frozen == frozenAlone, "an export run beside a freeze leaves the frozen audio as it is alone");
+    check(!file.empty() && file == exportedAlone, "refusing Freeze preserves the current export's PCM");
+    std::vector<float> frozen;
+    {
+        auto capture = captureFreezeAudio(*f.store, spec, loaderFor(freezing));
+        if (capture.ready() && capture.streams().size() == 1) frozen = wave(capture.streams().front().postFx);
+    }
+    check(!frozen.empty() && frozen == frozenAlone, "retrying Freeze after the export preserves its PCM");
     check(exporting.created == 1 && exporting.destroyed == 1 && freezing.created == 1 && freezing.destroyed == 1,
-          "the export and the freeze each load their own plug-in and free it");
+          "each admitted render loads and frees its own plug-in instance");
     pinned.reset();
     check(f.clean(), "the export beside a freeze leaves no copy and no stage");
 }
