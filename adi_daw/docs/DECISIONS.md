@@ -22145,7 +22145,8 @@ the file format's minors (d9) and the landing rules (d6). Each decision says who
      rerun; a second failure of the same test opens a register row;
    - (e) the landing tool refuses to land on a red main, with one marked exception: the pull request
      that repairs it.
-   Rules (a), (b) and (e) are built into `tools/land_top.sh` and `tools/merge_stack.sh` (#858).
+   Rules (a), (b) and (e) are built into `collab/win/tools/land_top.sh` and
+   `collab/win/tools/merge_stack.sh` (#858).
 7. **Plug-ins on another computer: the stock AudioGridder server is studied first (his "A: study"; choice
    A of AWAITING row 43).** ADI's own server is the only path the work continues on, and nothing in ADI is
    bent to the stock server's protocol. A short study says three things: what keeping both servers would
@@ -22208,7 +22209,7 @@ the file format's minors (d9) and the landing rules (d6). Each decision says who
 | d3 | SC-157; PLAN PD-16; the audio-files queue (`seats/audio-files-chain`) |
 | d4 | SC-167; `basics/review-saving-chain` |
 | d5 | DF-R13 |
-| d6 | `collab/win.md` (30 November); `collab/win/RERUNS.md`; `tools/land_top.sh`, `tools/merge_stack.sh` |
+| d6 | `collab/win.md` (30 November); `collab/win/RERUNS.md`; `collab/win/tools/land_top.sh`, `collab/win/tools/merge_stack.sh` |
 | d7 | PLAN DEV-27; DF-E116 |
 | d8 | PLAN AGT-05; `held/agent-chain` |
 | d9 | `collab/RESERVATIONS.md` and the format's files on `basics/fades-format-on`; PLAN AU-07 and ED-12 with that branch |
