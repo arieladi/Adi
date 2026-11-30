@@ -15,7 +15,7 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 | 9 | `df60a8c3` | The ruler uses `editing.zoomInRuler` for vertical zoom and pans sideways with either setting. | Synthesized drags with the setting off and on. | Test run pending |
 | SC-366 | `ca2c66ed` | Dragging the minutes-and-seconds ruler pans the timeline. | Synthesized drags test horizontal and vertical movement. | Test run pending |
 | Track folding | `7170a1c6` | Left folds and Right unfolds the tracks selected in the names. | Synthesized title clicks and key presses cover multiple rows and lane arrow keys. | Test run pending |
-| SC-371 | `05b5fefa` | Mappable previous and next locator commands jump to and select a locator. | Synthesized mapped key presses step and Delete removes the selected locator. | Test run pending |
+| SC-371 | `05b5fefa`, references `7d303e7e` | Mappable previous and next locator commands jump to and select a locator. | Synthesized mapped key presses step and Delete removes the selected locator. | Test run pending |
 | 10 / SC-439 | `855ff7fe` | A time range needs at least four logical pixels of movement. | Synthesized 350 ms holds, 1–3 px wobble, a zoomed-out slip and a longer drag cover lanes and clips. | Test run pending |
 | 11 | `028c0240`, references `91c9082b` | Selected clip bodies are painted with an opaque selection background below their notes and waveform. The title uses the clip colour. | Synthesized clip selection and software image checks cover audio and MIDI. | Test run pending |
 | 12 | `c51e41a0` | Delete selects the next surviving visible track or the preceding row if it was last. | Synthesized header selection and repeat Delete cover single and multiple tracks. | Test run pending |
@@ -23,9 +23,11 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 ## Verification
 
 - Debug GCC syntax checks with the JUCE window target's warnings-as-errors flags and all six repository validators passed. Full Linux headless and window builds are running.
-- The first macOS window build passed. The shell suite reported 6,070 checks and two failures, both reference renders changed by item 11. Pixel comparison found the same 3,381 changed pixels in the selected clip body of each fixture. `91c9082b` updates those pixels in the two expected images. [First Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46480709700)
-- Windows MSVC Debug, macOS and Linux window verification was dispatched again with `ADI_WERROR=ON` at `91c9082bef8b78d96de4f77bc2d1195316f29d01`. [Updated Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46484044719)
-- Windows full headless verification uses `verify/navigation-headless-msvc` to build and test source SHA `e2e36d8840d0346c167d0f718f1b98576039cdab` with `ADI_WERROR=ON`. The following commit updates two PNGs used by the JUCE window suite. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46480747279)
+- The first macOS and Linux window builds passed. The macOS shell suite reported 6,070 checks and two failures, both reference renders changed by item 11. Pixel comparison found the same 3,381 changed pixels in the selected clip body of each fixture. `91c9082b` updates those pixels in the two expected images. [First Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46480709700)
+- The first Linux shell also showed the two new unassigned locator entries missing from all three PC shortcut reference maps. `7d303e7e` copies the generated reference text. The queued clip-fixture-only run was superseded before it started. [Superseded Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46484044719)
+- Windows MSVC Debug, macOS and Linux window verification is scheduled with `ADI_WERROR=ON` at `7d303e7e108518691970f5e6a3f98ea5754f31a0`. [Current Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46485226211)
+- The first Windows MSVC headless build exhausted runner disk while writing `.ilk` and `.pdb` files at link. [First Windows headless run](https://github.com/arieladi/Adi/actions/runs/46480747279)
+- The Windows MSVC headless retry keeps Debug and `ADI_WERROR=ON` and disables debugging symbols and incremental linker artifacts. Its checkout `91c9082b` has the same sources and headless fixtures as `7d303e7e`. [Current Windows headless run](https://github.com/arieladi/Adi/actions/runs/46484995361)
 
 ## For win
 
