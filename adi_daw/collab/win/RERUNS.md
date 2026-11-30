@@ -51,3 +51,7 @@ shows the attempt that failed.
 Every line above was written on 30 November from GitHub's own record of each run's first attempt.
 Only the last two were written the day the leg failed. The lines from here on are written before
 the rerun.
+
+| Date | Pull request or main | Run | Leg | Failing test | What was done |
+|---|---|---|---|---|---|
+| 2026-11-30 | main, the merge of #858 | 46477710008 | zero warnings + hardened libc++ (apple clang) | adi_agent_log_tests: "all three child writers append successfully", "competing processes lose no entries" (one test of 370) | Rerun twice. Attempt 2 (19:39 UTC) was cancelled on this leg; attempt 3 (21:50 UTC) passed at 22:07 UTC. This line was written after the reruns, against rule 1. The lock's fix of 29 November (#854) did not end it; its row is DF-C11. |
