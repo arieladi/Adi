@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/project_view.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/gesture_preview.hpp"
@@ -98,6 +100,10 @@ std::optional<ProjectView::LocalEdit> ProjectView::prepareLocalEdit(const Store&
         // Known media and Session guards can only veto these edits. The
         // Session scene-delete trigger never fires for the operations above.
         // An unknown trigger could turn one edit into unrelated writes.
+        // The fade markers of schema 1.24 are in every project. They fire
+        // only when a clip volume or fade shape row is inserted or deleted,
+        // which none of the operations above does: a rename, a MIDI clip's
+        // placement and a note insert leave both tables alone.
         auto& db = const_cast<SQLite::Database&>(store.db());
         if (db.execAndGet(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type IN ('trigger','view','table'))")
@@ -105,9 +111,13 @@ std::optional<ProjectView::LocalEdit> ProjectView::prepareLocalEdit(const Store&
         SQLite::Statement triggers(db, "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND NOT "
                 "((tbl_name='media_files' AND name IN ('media_never_embedded_insert','media_never_embedded_update')) "
                 "OR (tbl_name='media_blobs' AND name='media_blobs_forbidden'))");
-        while (triggers.executeStep())
-            if (!adi::detail::isKnownSessionTrigger(triggers.getColumn(0).getString(), triggers.getColumn(1).getString()))
+        while (triggers.executeStep()) {
+            const auto name = triggers.getColumn(0).getString();
+            const auto definition = triggers.getColumn(1).getString();
+            if (!adi::detail::isKnownSessionTrigger(name, definition) && !clip_volume::isKnownTrigger(name, definition) &&
+                !clip_fade_shapes::isKnownTrigger(name, definition))
                 return {};
+        }
         if (transport) return LocalEdit{Kind::Transport, 0, generation_};
         if (op == "arranger.splice") {
             // The Arrangement's prepared move can splice overlapping clips
