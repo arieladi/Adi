@@ -37,8 +37,7 @@ jobs:
           else
             echo "ADI_BUILD=$RUNNER_TEMP/adi-save" >> "$GITHUB_ENV"
           fi
-      - name: Build Debug with JUCE, Pd, and warnings as errors
-        id: build
+      - name: Configure Debug with JUCE, Pd, and warnings as errors
         shell: bash
         run: |
           set -euo pipefail
@@ -51,7 +50,10 @@ jobs:
           fi
           cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON "${apple[@]}"
-          cmake --build "$ADI_BUILD" --parallel 2
+      - name: Build the Windows shell suite
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cmake --build "$ADI_BUILD" --target adi_ui_shell_tests --parallel 2
       - name: Exercise the real Windows Recycle Bin
         if: runner.os == 'Windows'
         shell: pwsh
@@ -71,6 +73,10 @@ jobs:
           } elseif ($exitCode -ne 0) {
             throw "Native Recycle Bin probe exited $exitCode"
           }
+      - name: Build all targets
+        id: build
+        shell: bash
+        run: cmake --build "$ADI_BUILD" --parallel 2
       - name: Run the entire headless set
         if: always() && steps.build.outcome == 'success' && !cancelled()
         shell: bash
