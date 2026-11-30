@@ -16372,6 +16372,106 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar, "and undo puts it back");
 }
+void movedAudioSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "moved-audio-selection.adi", error);
+    check(store != nullptr, "a project for the selection of moved audio clips");
+    if (!store)
+        return;
+    auto &db = store->db();
+    db.exec("INSERT INTO project(id,name) VALUES(1,'Moved Audio Selection');"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Upper',0),(2,'audio','Lower',1);"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+            "VALUES(1,'move-selection-source','source.wav','wav',48000,1,96000);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES"
+            "(11,1,'audio',1,4000000000,2000000000),(12,2,'audio',1,5000000000,2000000000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(11,1,96000),(12,1,96000);");
+    constexpr auto bar = textproj::kWhole;
+    {
+        SQLite::Statement tempo(db, "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(?,60,0)");
+        tempo.bind(1, 4 * bar);
+        tempo.exec();
+    }
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "moved-audio-selection");
+    root.setSize(1440, 900);
+    auto &arrangement = root.arrangement;
+    auto &geo = arrangement.geometry;
+    auto &canvas = arrangement.canvas;
+    geo.left = 0.;
+    geo.scale = 24.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 4.;
+    root.frame();
+
+    const auto clipOn = [&](std::int64_t track) -> const engine::ClipNode * {
+        const auto *row = root.reader().findTrack(track);
+        return row && row->clips.size() == 1 ? row->clips.front().get() : nullptr;
+    };
+    const auto title = [&](std::int64_t track, std::int64_t start) {
+        return juce::Point<float>{static_cast<float>(geo.x(start) + 10.), static_cast<float>(laneTop(root, track) + 5)};
+    };
+    const auto press = juce::ModifierKeys::leftButtonModifier;
+    const auto click = [&](juce::Point<float> at, juce::ModifierKeys mods) {
+        canvas.mouseDown(pressAt(canvas, at, mods.withFlags(press)));
+        canvas.mouseUp(pressAt(canvas, at, mods));
+    };
+    const auto drag = [&](std::int64_t from, std::int64_t to) {
+        const auto origin = title(1, from), destination = title(1, to);
+        canvas.mouseDown(pressAt(canvas, origin, press));
+        canvas.mouseDrag(dragAt(canvas, origin, destination, press));
+        canvas.mouseUp(dragAt(canvas, origin, destination));
+        root.frame();
+    };
+    const auto matches = [&](std::int64_t start, std::int64_t end, bool both) {
+        const auto &selection = geo.selection;
+        return session.selection() == selection && selection.track == 1 && selection.clip == 11 &&
+               (both ? selection.pickedClips == std::vector<std::int64_t>{12} : selection.pickedClips.empty()) &&
+               selection.marked && selection.insert == start && selection.start == start && selection.end == end;
+    };
+    const auto single = [&](std::int64_t start, std::int64_t length) {
+        const auto *clip = clipOn(1);
+        return clip && clip->posTicks == start && clip->lengthTicks == length && matches(start, start + length, false);
+    };
+    constexpr auto first = 2 * bar, later = 4 * bar;
+    click(title(1, first), {});
+    check(single(first, bar), "click the title to select the first audio clip");
+    drag(first, later);
+    check(single(later, bar / 2), "drag right two bars and select the audio clip's new shorter range and insert marker");
+    drag(later, first);
+    check(single(first, bar), "drag left two bars and select the audio clip's original longer range and insert marker");
+    geo.grid.fixedQuarters = 8.;
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)), "Right moves the selected audio clip");
+    root.frame();
+    check(single(later, bar / 2), "the Right arrow sets the range and insert marker to the landed audio clip");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)), "Left moves the selected audio clip back");
+    root.frame();
+    check(single(first, bar), "the Left arrow sets the original range and insert marker");
+
+    click(title(2, first + bar / 2), juce::ModifierKeys::commandModifier);
+    const auto pairMatches = [&](std::int64_t start, std::int64_t length) {
+        const auto *upper = clipOn(1), *lower = clipOn(2);
+        return upper && lower && upper->posTicks == start && lower->posTicks == start + bar / 2 &&
+               upper->lengthTicks == length && lower->lengthTicks == length &&
+               matches(start, lower->posTicks + length, true);
+    };
+    drag(first, later);
+    check(pairMatches(later, bar / 2), "drag right two bars with two clips picked and follow both committed spans");
+    drag(later, first);
+    check(pairMatches(first, bar), "drag both clips left two bars and restore their encompassing range and marker");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)), "Right moves both selected audio clips");
+    root.frame();
+    check(pairMatches(later, bar / 2), "the Right arrow follows the new range of both audio clips");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)), "Left moves both selected audio clips back");
+    root.frame();
+    check(pairMatches(first, bar), "the Left arrow follows both selected audio clips and their insert marker back");
+    commands.detach(root);
+}
 // Live's copy by dragging (walk-A A8): a clip dragged by its bar with Ctrl held (Option on the Mac) lands
 // a copy where it is dropped, the original staying, one undo step; several selected clips are copied
 // together. A Ctrl/Cmd+click on a clip's bar without a drag only picks it, or lets it go.
@@ -38068,6 +38168,7 @@ int main(int argc, char **argv) {
     trace("dragTimeSelection", [&] { dragTimeSelection(commands, settings, temp.path()); });
     trace("selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
+    trace("movedAudioSelection", [&] { movedAudioSelection(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });

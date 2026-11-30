@@ -618,6 +618,7 @@ class ArrangementCanvas final : public juce::Component,
     // Delete or 0 on a time selection, on every selected track, as one undo step.
     bool rangeEdit(bool deactivate);
     bool moveTimeSelection(std::int64_t target, bool linkBrace = false);
+    void selectPlacedClips(std::int64_t primary);
     struct RangeDrag {
         Selection from;
         std::int64_t to;
