@@ -60,6 +60,7 @@ enum class StoreError {
     MigrationFailed, // an older 1.x file could not be upgraded; it is unchanged (ADR-0144)
     SyncJournalUnavailable, // the writable connection could not leave WAL safely
     MigrationBackupFailed, // the safety copy could not be published, so no upgrade ran
+    ProjectFolderReadOnly, // SQLite requires journal files, but cannot create them here
 };
 
 const char* toString(StoreError);
