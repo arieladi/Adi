@@ -210,6 +210,20 @@ void latencyBeforeSongKeepsOtherTracks() {
     empty.discard();
     recorded.discard();
 }
+void loopPreviewWithNegativeCorrection() {
+    AudioRecordingPreview preview;
+    preview.loop=AudioRecordingLoop{40,140};
+    preview.startSample=40;
+    preview.placementOffsetSamples=-20;
+    const auto beforeWrap=preview.latestPass(90);
+    const auto onWrap=preview.latestPass(100);
+    const auto afterWrap=preview.latestPass(110);
+    check(beforeWrap.startSample==60 && beforeWrap.sourceStartFrame==0 && beforeWrap.frames==70 &&
+          onWrap.startSample==60 && onWrap.sourceStartFrame==0 && onWrap.frames==80,
+          "F3: a negative offset never shows the next pass before the transport wraps");
+    check(afterWrap.startSample==40 && afterWrap.sourceStartFrame==80 && afterWrap.frames==10,
+          "F3: a negative offset draws only the part of the new pass already heard at the playhead");
+}
 void midiLinearTakes() {
     Fixture fixture;
     auto& store = *fixture.store;
@@ -1370,6 +1384,37 @@ void loopSinglePassBoundaries() {
             "single loop pass still owns one complete Undo group");
     }
 }
+void loopEmptyCorrectedTrack() {
+    Fixture fixture;
+    auto previous=fixture.capture(false,Precision::Float32,false,128);
+    const std::array<recording::ClipIds,1> previousIds={{{7,8,"Original"}}};
+    auto original=recording::prepareCommit(*fixture.store,previous,previousIds);
+    if(!original.ok || !recording::commit(*fixture.store,original).ok)
+        throw std::runtime_error("could not prepare overlapping audio for the empty loop pass");
+    const auto before=digestProject(*fixture.store).text;
+    auto captured=fixture.capture(true,Precision::Float32,true,100);
+    captured.tracks.at(0).placementOffsetSamples=192;
+    captured.tracks.at(1).placementOffsetSamples=0;
+    { // The two recorded tracks must have different content identities.
+        audio::WavWriter writer(captured.tracks.at(0).file,48000,1,audio::WavFormat::Float32);
+        std::array<float,100> separate{};
+        separate.fill(0.75f);
+        writer.write(separate.data(),static_cast<std::uint32_t>(separate.size()));
+        writer.close();
+    }
+    auto prepared=recording::prepareLoopCommit(*fixture.store,captured,loopIds(captured));
+    if(!prepared.ok)throw std::runtime_error(prepared.error);
+    const auto committed=recording::commit(*fixture.store,prepared);
+    auto& db=fixture.store->db();
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND track_id=21 AND lane_id IS NULL").getInt()==1 &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id IS NOT NULL").getInt()==1,
+          "F3: the track with an audible pass lands while the empty track keeps its existing comp");
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM media_files").getInt()==2 &&
+          db.execAndGet("SELECT count(*) FROM media_files WHERE id=300").getInt()==0,
+          "F3: the empty track does not publish an unused media row");
+    check(committed.ok && History(*fixture.store).undo().ok && digestProject(*fixture.store).text==before,
+          "F3: one Undo removes the sole audible pass and restores the exact starting project");
+}
 void loopAtomicRefusalAndDedup() {
     Fixture fixture;auto recorded=fixture.capture(true,Precision::Float32,true,448);const auto ids=loopIds(recorded);
     const auto before=digestProject(*fixture.store).text;auto& db=fixture.store->db();
@@ -2007,7 +2052,7 @@ int main(int argc,char** argv){try{
         std::printf("%d checks, %d failures\n",checks,failures);
         return failures?1:0;
     }
-    latencyCompensatedPlacement();latencyBeforeSongKeepsOtherTracks();
+    latencyCompensatedPlacement();latencyBeforeSongKeepsOtherTracks();loopPreviewWithNegativeCorrection();
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
@@ -2016,7 +2061,7 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
