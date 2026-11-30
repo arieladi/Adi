@@ -2,6 +2,8 @@
 #include "temp_directory.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/op_transaction_resources.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/track_image.hpp"
@@ -185,6 +187,45 @@ void ungroupAndGuards() {
         "well-shaped unrelated captured rows refuse after causal verification and roll back all restoration");
 
 }
+void undoCutWithLiveDeviceState() {
+    Project project;
+    auto &store = *project.store;
+    OpJournal journal(store);
+    History history(store);
+    const auto before = journal.headSeq();
+    std::vector<std::byte> bytes{std::byte{0x29}, std::byte{0x47}};
+    const auto hashed = media::blake3Bytes(bytes);
+    if (!hashed) throw std::runtime_error("Could not hash the live Cut fixture");
+    OpTransactionInputs inputs;
+    inputs.stateBlobs.push_back({hashed.hex, std::move(bytes)});
+    const auto state = [&](std::int64_t device) {
+        return Payload{{"table", "plugin_state"},
+                       {"row", {{"device_id", device}, {"stream_role", "component"},
+                                {"state_hash", hashed.hex}, {"format_hint", "opaque"}}}};
+    };
+    const auto source = appliedSource(store);
+    const auto unrelated = std::array{op("track.delete",
+        {{"id", 100}, {"clipboardState", Payload::array({state(200)})}})};
+    check(!journal.commitCaptured(unrelated, source, {}, inputs).ok && journal.headSeq() == before &&
+              project.scalar("SELECT count(*) FROM state_blobs") == 1,
+          "a Cut inverse cannot write a surviving device, and refusal rolls back its resource");
+
+    const Payload liveParameter{{"table", "plugin_params"},
+        {"row", {{"device_id", 101}, {"param_id", "gain"}, {"name", "Gain"}, {"normalized_value", 0.25},
+                 {"real_value", nullptr}, {"display", ""}, {"unit", ""}, {"flags", 0}}}};
+    const auto cut = std::array{op("track.delete",
+        {{"id", 100}, {"clipboardState", Payload::array({state(101), liveParameter})}})};
+    const auto deleted = journal.commitCaptured(cut, source, {}, inputs);
+    check(deleted.ok && deleted.seqs.size() == 1 && project.scalar("SELECT count(*) FROM devices WHERE id=101") == 0,
+          "Cut captures a nested device and removes the group in one operation: " + deleted.error);
+    check(deleted.ok && history.undo().ok && journal.headSeq() == before &&
+              project.scalar("SELECT normalized_value=0.25 FROM plugin_params WHERE device_id=101 AND param_id='gain'") == 1 &&
+              project.scalar("SELECT count(*) FROM plugin_state WHERE device_id=101 AND state_hash<>'state'") == 1,
+          "one Undo restores the track with its captured live controls and opaque state");
+    check(deleted.ok && history.redo().ok && project.scalar("SELECT count(*) FROM devices WHERE id=101") == 0 &&
+              history.undo().ok && project.scalar("SELECT count(*) FROM plugin_state WHERE device_id=101") == 1,
+          "Redo removes the same track and its Undo can recover the captured state again");
+}
 void legacyAndReplay() {
     test::TempDirectory directory{"track_delete","legacy"};StoreError error{};auto first=Store::create(directory.path()/"one.adi",error);auto second=Store::create(directory.path()/"two.adi",error);
     const std::array<OpRequest,4> log={op("track.create",{{"id",1},{"kind","group"},{"name","G"}}),op("track.create",{{"id",2},{"kind","audio"},{"parent",1}}),op("track.setColor",{{"id",2},{"color",55}}),op("track.delete",{{"id",1}})};
@@ -197,4 +238,4 @@ void legacyAndReplay() {
     {SQLite::Transaction transaction(first->db());check(OpRegistry::instance().find("track.create")->apply(context,{{"id",3},{"kind","audio"},{"name","Legacy"},{"parent",nullptr},{"index",4}},why),"old four-field captured inverse remains playable");transaction.commit();}
 }
 }
-int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();undoCutWithLiveDeviceState();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

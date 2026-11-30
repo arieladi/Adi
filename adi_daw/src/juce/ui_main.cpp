@@ -2875,6 +2875,13 @@ class AdiApplication final : public juce::JUCEApplication,
             reason = document_->error();
             return false;
         };
+        root->captureTrackClipboardDevices =
+            [this](const Payload &image, Payload &deviceRows, std::vector<OpStateBlob> &blobs, std::string &reason) {
+                if (document_->captureTrackClipboardDevices(image, deviceRows, blobs))
+                    return true;
+                reason = document_->error();
+                return false;
+            };
         root->settleEdits = [this] {
             const bool ok = document_->settleParameters();
             if (!ok && root_)

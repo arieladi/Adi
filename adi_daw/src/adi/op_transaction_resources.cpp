@@ -237,12 +237,23 @@ bool installOpResources(Store& store, std::span<const OpRequest> requests,
     try {
         std::set<std::string> referenced, seen;
         std::vector<const OpStateBlob*> missing;
+        const auto reference = [&](const Payload& row, const char* key) {
+            const auto field = row.find(key);
+            if (field != row.end() && field->is_string())
+                referenced.insert(field->get<std::string>());
+        };
         for (const auto& request : requests) {
-            if (request.opType != "device.loadState") continue;
-            for (const auto* key : {"hash", "undoLiveHash"}) {
-                const auto field = request.payload.find(key);
-                if (field != request.payload.end() && field->is_string())
-                    referenced.insert(field->get<std::string>());
+            if (request.opType == "device.loadState") {
+                reference(request.payload, "hash");
+                reference(request.payload, "undoLiveHash");
+            } else if (request.opType == "track.delete" && request.payload.contains("clipboardState")) {
+                for (const auto& item : request.payload.at("clipboardState"))
+                    if (item.at("table") == "plugin_state")
+                        reference(item.at("row"), "state_hash");
+            } else if (request.opType == "track.create" && request.payload.contains("contents")) {
+                for (const auto& item : request.payload.at("contents").at("rows"))
+                    if (item.at("table") == "plugin_state" && item.at("after").is_null())
+                        reference(item.at("before"), "state_hash");
             }
         }
         for (const auto& blob : inputs.stateBlobs) {

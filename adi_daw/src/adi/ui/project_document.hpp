@@ -181,6 +181,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool exporting() const noexcept { return store_->exportInProgress(); }
     // Structural edits require the device's live state before they proceed.
     bool requirePluginState();
+    // Copy the live differences from the devices owned by a track image.
+    // The source project and its history stay untouched.
+    bool captureTrackClipboardDevices(const Payload &trackImage, Payload &deviceRows,
+                                      std::vector<OpStateBlob> &stateBlobs);
     bool synchronise();
     // SC-318: a plug-in scan has ended; every placeholder whose plug-in now loads wakes in its place.
     // Returns how many woke (the view then re-reads the session).

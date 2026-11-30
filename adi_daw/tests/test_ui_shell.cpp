@@ -6952,7 +6952,7 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     commands.clipClipboard().held = std::monostate{};
     int captures = 0;
     bool allowCapture = false;
-    root.beforeDeleteTrack = [&](std::string &reason) {
+    root.captureTrackClipboardDevices = [&](const Payload &, Payload &, std::vector<OpStateBlob> &, std::string &reason) {
         ++captures;
         if (!allowCapture)
             reason = "Plug-in state capture refused.";
@@ -6979,6 +6979,144 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
               shortcut('v') && selectedCopy() && arrangement.geometry.selection.track != cut,
           "SC-80: cut removes a track and paste restores its content under new identities");
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
+    commands.clipClipboard().held = std::monostate{};
+}
+void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path &dir) {
+    class HostedState final : public device::DeviceInstance {
+      public:
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+        std::vector<std::string> stateRoles() const override { return {"chunk"}; }
+        std::vector<std::uint8_t> saveState(const std::string &role) const override {
+            ++reads;
+            return role == "chunk" ? std::vector<std::uint8_t>{patch} : std::vector<std::uint8_t>{};
+        }
+        bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+            if (role != "chunk" || bytes.size() != 1) return false;
+            patch = bytes.front();
+            return true;
+        }
+        std::uint8_t patch = 1;
+        mutable int reads = 0;
+
+      private:
+        device::DeviceIdentity identity_{"clap", "test.track-clipboard-state", "Clipboard state fixture", "", "1"};
+    };
+    constexpr std::int64_t sourceTrack = 4, otherTrack = 80;
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.track-clipboard-state" ? std::make_unique<HostedState>() : nullptr;
+    };
+    std::string error;
+    auto document = ProjectDocument::open(dir / "track-clipboard-live-state.adi", true, device::withBuiltinDevices(loader), error);
+    rows::PluginRef reference;
+    reference.format = "clap";
+    reference.uid = "test.track-clipboard-state";
+    reference.name = "Clipboard state fixture";
+    reference.subtype = "effect";
+    OpRequest addOtherTrack;
+    addOtherTrack.opType = "track.create";
+    addOtherTrack.payload = {{"id", otherTrack}, {"kind", "audio"}, {"name", "Other Audio"}, {"index", 4}};
+    const bool installed = document && document->ops().submit(addOtherTrack).ok && document->synchronise() &&
+                           document->insertPlugin(reference, sourceTrack) &&
+                           document->insertPlugin(reference, otherTrack) &&
+                           document->addMixFunction(mix::Function::Limiter, otherTrack) &&
+                           document->capturePluginState();
+    check(installed, "track clipboard: install hosted state fixtures and an unrelated native Mix device");
+    if (!installed) return;
+    const auto deviceOn = [&](std::int64_t track, std::string_view uid) {
+        for (std::size_t index = 0; index < document->session().entryCount(); ++index) {
+            const auto &entry = document->session().entryAt(index);
+            if (!entry.retired && entry.trackId == track && entry.resolvedUid == uid)
+                return entry.deviceId;
+        }
+        return std::int64_t{0};
+    };
+    const auto hosted = [&](std::int64_t track) {
+        return dynamic_cast<HostedState *>(document->session().instanceFor(deviceOn(track, reference.uid)));
+    };
+    const auto limiterId = deviceOn(otherTrack, "org.adidaw.mix.limiter");
+    const auto *limiter = document->session().instanceFor(limiterId);
+    check(limiter && limiter->paramAt(0), "resolve the unrelated native limiter");
+    if (!limiter || !limiter->paramAt(0)) return;
+    const auto limiterParameter = limiter->paramAt(0)->id;
+    OpRequest mixEdit;
+    mixEdit.opType = "device.setParam";
+    mixEdit.payload = {{"dev", limiterId}, {"param", limiterParameter}, {"norm", 0.7}};
+    check(document->ops().submit(mixEdit).ok && document->synchronise(),
+          "commit a native Mix parameter on the unrelated track before using the clipboard");
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "track-clipboard-live-state");
+    UiPeerRoot peer;
+    peer.setSize(1440, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setSize(1440, 900);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.retainedDeviceId = [&] { return document->retainedDeviceId(); };
+    root.beforeDeleteTrack = [&](std::string &reason) {
+        if (document->requirePluginState()) return true;
+        reason = document->error();
+        return false;
+    };
+    root.captureTrackClipboardDevices =
+        [&](const Payload &image, Payload &deviceRows, std::vector<OpStateBlob> &blobs, std::string &reason) {
+            if (document->captureTrackClipboardDevices(image, deviceRows, blobs)) return true;
+            reason = document->error();
+            return false;
+        };
+    const auto selectSource = [&] {
+        root.frame();
+        auto &headers = root.arrangement.headers;
+        const juce::Point<float> title{42.f, static_cast<float>(laneTop(root, sourceTrack) + 9)};
+        headers.mouseDown(pressAt(headers, title, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, title));
+    };
+    const auto shortcut = [&](int key) {
+        return peer.getPeer()->handleKeyPress(juce::KeyPress(key, juce::ModifierKeys::commandModifier, 0));
+    };
+    OpJournal journal(document->store());
+    History history(document->store());
+    commands.clipClipboard().held = std::monostate{};
+    selectSource();
+    const auto before = journal.headSeq();
+    const auto previousCount = journal.count();
+    const auto pooled = document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    auto *sourcePlugin = hosted(sourceTrack);
+    auto *otherPlugin = hosted(otherTrack);
+    check(sourcePlugin && otherPlugin, "resolve the two live hosted plug-ins");
+    if (!sourcePlugin || !otherPlugin) return;
+    const auto otherReads = otherPlugin->reads;
+    sourcePlugin->patch = 13;
+    otherPlugin->patch = 27;
+    check(shortcut('c') && journal.headSeq() == before && journal.count() == previousCount &&
+              document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64() == pooled &&
+              hosted(otherTrack) && hosted(otherTrack)->reads == otherReads,
+          "Copy captures the selected live plug-in without writing history, pooled state or reading other tracks");
+    const bool pasted = shortcut('v');
+    const auto copyTrack = root.arrangement.geometry.selection.track;
+    const auto *copied = hosted(copyTrack);
+    check(pasted && copyTrack != sourceTrack && copied && copied->patch == 13 &&
+              root.command(AppCommands::Undo) && journal.headSeq() == before,
+          "Paste uses the live chunk read by Copy and Undo returns directly to the previous head");
+    selectSource();
+    if (auto *latest = hosted(sourceTrack)) latest->patch = 19;
+    const auto beforeCut = journal.count();
+    const bool cut = shortcut('x');
+    const auto cutStep = history.nextUndo();
+    check(cut && !root.current()->findTrack(sourceTrack) && journal.count() == beforeCut + 1 &&
+              cutStep && cutStep->opCount == 1 && root.undoTitle(false) == "Undo Cut Track" &&
+              hosted(otherTrack) && hosted(otherTrack)->reads == otherReads,
+          "Cut records one operation and never settles the unrelated native Mix or hosted devices");
+    const bool restored = cut && root.command(AppCommands::Undo);
+    const auto *restoredPlugin = hosted(sourceTrack);
+    check(restored && journal.headSeq() == before && restoredPlugin && restoredPlugin->patch == 19 &&
+              hosted(otherTrack) && hosted(otherTrack)->patch == 27,
+          "one Undo restores the removed track and its latest live chunk while leaving the unrelated runtime untouched");
+    check(restored && root.command(AppCommands::Redo) && !root.current()->findTrack(sourceTrack),
+          "one Redo removes the same track again");
     commands.clipClipboard().held = std::monostate{};
 }
 void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
@@ -37025,6 +37163,7 @@ int main(int argc, char **argv) {
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
+    trace("trackClipboardLiveState", [&] { trackClipboardLiveState(commands, temp.path()); });
     trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });

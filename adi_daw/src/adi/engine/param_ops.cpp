@@ -149,7 +149,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
                                   std::optional<std::int64_t> onlyDevice, EditorCapture, const EditorClone&);
     std::vector<std::int64_t> openPluginEditors() const;
     void abandonPluginEditor(std::int64_t) noexcept;
-    std::optional<DevicePresetState> readDeviceState(std::int64_t, std::string&, bool clipboard);
+    std::optional<DevicePresetState> readDeviceState(std::int64_t, std::string&, bool clipboard, bool changedOnly = false);
     std::vector<StateBlob> takeBlobs();
     bool writeBlobs(Store&, std::string&);
     bool applied(const Payload&, std::int64_t);
@@ -2047,7 +2047,7 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
 }
 
 std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(std::int64_t id, std::string& error,
-                                                                           bool clipboard) {
+                                                                           bool clipboard, bool changedOnly) {
     error.clear();
     const auto refuse = [&](const char* reason) -> std::optional<DevicePresetState> {
         error = reason;
@@ -2109,6 +2109,16 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(st
             after.fault || after.closed ||
             inputAfter.pushed != input.pushed || inputAfter.dropped != input.dropped || pendingInput())
             return refuse("The device changed while its state was being captured.");
+        if (changedOnly) {
+            std::erase_if(image.parameters, [&](const auto& observed) {
+                const auto saved = attached.committed.parameters.find(observed.first);
+                return saved != attached.committed.parameters.end() && saved->second == observed.second;
+            });
+            std::erase_if(image.roles, [&](const auto& observed) {
+                const auto saved = attached.committed.roles.find(observed.first);
+                return saved != attached.committed.roles.end() && saved->second == observed.second;
+            });
+        }
         return DevicePresetState{std::move(image.parameters), std::move(image.roles)};
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -2933,6 +2943,9 @@ std::optional<ParamOps::DevicePresetState> ParamOps::readDevicePresetState(std::
 }
 std::optional<ParamOps::DevicePresetState> ParamOps::readDeviceCopyState(std::int64_t id, std::string& error) {
     return runtime_->readDeviceState(id, error, true);
+}
+std::optional<ParamOps::DevicePresetState> ParamOps::readChangedDeviceCopyState(std::int64_t id, std::string& error) {
+    return runtime_->readDeviceState(id, error, true, true);
 }
 std::vector<StateBlob> ParamOps::takeBlobs() { return runtime_->takeBlobs(); }
 bool ParamOps::writeBlobs(Store& store,std::string& error) { return runtime_->writeBlobs(store,error); }

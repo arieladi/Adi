@@ -6,6 +6,10 @@ namespace adi::detail {
 // The journal owns the transaction. Audio and shared plug-in blobs stay pooled.
 Payload captureTrack(SQLite::Database&,std::int64_t);
 Payload captureTrackForCopy(SQLite::Database &, std::int64_t);
+// Replace only device parameter/state rows owned by this track image. Cut's
+// inverse also verifies that its opaque hashes were staged in the transaction.
+void overlayTrackClipboardState(SQLite::Database &, Payload &capture, const Payload &deviceRows,
+                                bool requirePooledBlobs = false);
 // Re-key a captured track and its owned rows for an ordinary track.create op.
 // All referenced pooled assets belong to the same project. The source may have
 // been cut since capture, so new identities also skip every captured identity.

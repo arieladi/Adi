@@ -2206,6 +2206,68 @@ void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &ins
 }
 } // namespace
 
+bool ProjectDocument::captureTrackClipboardDevices(const Payload &trackImage, Payload &deviceRows,
+                                                   std::vector<OpStateBlob> &stateBlobs) {
+    if (refuseDuringExport()) return false;
+    try {
+        const auto source = appliedSource(*store_);
+        const auto revision = source.sequence();
+        Payload captured = Payload::array();
+        std::map<std::string, OpStateBlob> blobs;
+        if (!store_->readOnly())
+            for (const auto &record : trackImage.at("rows")) {
+                if (record.at("table") != "devices" || !record.at("after").is_null()) continue;
+                const auto &row = record.at("before");
+                if (row.at("plugin_ref_id").is_null()) continue; // Nested rack containers have no hosted state.
+                const auto id = adi::detail::signedInteger(row.at("id"));
+                const auto *entry = session_.entryFor(id);
+                if (!entry || entry->placeholder || entry->parked || entry->retired ||
+                    mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+                    continue;
+                const auto reference = adi::detail::signedInteger(row.at("plugin_ref_id"));
+                const auto &identity = trackImage.at("assets").at("plugin_refs").at(std::to_string(reference));
+                const auto remoteHost = row.at("remote_host_id").is_null() ? std::nullopt
+                    : std::optional{adi::detail::signedInteger(row.at("remote_host_id"))};
+                const auto token = session_.deviceRuntimeToken(id);
+                const auto *instance = session_.resolveDevice(token);
+                if (!instance || entry->resolvedPluginRef != reference || entry->resolvedRemoteHost != remoteHost ||
+                    identity.at("format") != entry->resolvedFormat || identity.at("uid") != entry->resolvedUid)
+                    throw std::runtime_error("The device changed before the track was copied.");
+                auto live = parameterOps_.readChangedDeviceCopyState(id, error_);
+                if (!live) return false;
+                if (session_.resolveDevice(token) != instance)
+                    throw std::runtime_error("The device changed while the track was being copied.");
+
+                DeviceCopy copy;
+                copy.insert = {{"params", Payload::array()}, {"state", Payload::array()}};
+                setClipboardDeviceState(copy, *instance, std::move(*live));
+                for (const auto &param : copy.insert.at("params"))
+                    captured.push_back({{"table", "plugin_params"},
+                        {"row", {{"device_id", id}, {"param_id", param.at("param")}, {"name", param.at("name")},
+                                 {"normalized_value", param.at("norm")}, {"real_value", param.at("real")},
+                                 {"display", param.at("display")}, {"unit", param.at("unit")}, {"flags", param.at("flags")}}}});
+                for (const auto &state : copy.insert.at("state"))
+                    captured.push_back({{"table", "plugin_state"},
+                        {"row", {{"device_id", id}, {"stream_role", state.at("role")}, {"state_hash", state.at("hash")},
+                                 {"format_hint", state.at("hint")}}}});
+                for (auto &blob : copy.stateBlobs)
+                    blobs.try_emplace(blob.hash, std::move(blob));
+            }
+        if (!source.alive() || source.sequence() != revision || !source.sameConnection(appliedSource(*store_)))
+            throw std::runtime_error("The source project changed while the track was being copied.");
+        std::vector<OpStateBlob> owned;
+        owned.reserve(blobs.size());
+        for (auto &item : blobs) owned.push_back(std::move(item.second));
+        deviceRows = std::move(captured);
+        stateBlobs = std::move(owned);
+        error_.clear();
+        return true;
+    } catch (const std::exception &exception) {
+        error_ = exception.what();
+        return false;
+    }
+}
+
 bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
     if (refuseDuringExport()) return false;
     try {

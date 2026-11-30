@@ -520,6 +520,8 @@ bool trackDeleteInverse(OpContext& c, const Payload& p, Payload& inv, std::strin
         else inv["parent"] = st.getColumn(2).getInt64();
         inv["index"] = st.getColumn(3).getInt64();
         inv["contents"] = detail::captureTrack(c.db,p.at("id").get<std::int64_t>());
+        if (const auto state = p.find("clipboardState"); state != p.end())
+            detail::overlayTrackClipboardState(c.db, inv["contents"], *state, true);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -1377,6 +1379,9 @@ constexpr Field kFTrackCreate[] = {
     {"index", FieldType::Int, false, "its position among its siblings, from 0"},
     {"contents", FieldType::Object, false, "captured contents, as undo restores them"}};
 constexpr Field kFId[] = {{"id", FieldType::Int, true}};
+constexpr Field kFTrackDelete[] = {
+    {"id", FieldType::Int, true},
+    {"clipboardState", FieldType::Array, false, "live plug-in rows restored by Undo of Cut"}};
 constexpr Field kFClipCreate[] = {{"id", FieldType::Int, true},
                                   {"track", FieldType::Int, true},
                                   {"kind", FieldType::Text, true},
@@ -2549,7 +2554,7 @@ const OpDescriptor kHandWritten[] = {
     {"track.setRole", "Set an anchor role", Scope::Edit, EngineImpact::GraphRebuild,
      kFTrackRole, false, false, trackRoleApply, trackRoleInverse, ""},
     {"track.delete", "Delete a track", Scope::Edit, EngineImpact::GraphRebuild,
-     kFId, false, false, trackDeleteApply, trackDeleteInverse, "track.create"},
+     kFTrackDelete, false, false, trackDeleteApply, trackDeleteInverse, "track.create"},
     {"track.setParent", "Move a track into or out of a group", Scope::Edit,
      EngineImpact::GraphRebuild, kFSetParent, false, false,
      trackSetParentApply, trackSetParentInverse, ""},

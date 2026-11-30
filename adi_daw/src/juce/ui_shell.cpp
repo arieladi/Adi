@@ -3242,7 +3242,19 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
         return fail("Select a track by its title to use the track clipboard.");
     const auto *selected = current->findTrack(sel.track);
     try {
+        const auto source = appliedSource(store);
+        const auto revision = source.sequence();
+        CommitOptions options;
+        options.expectHead.emplace(OpJournal(store).headSeq());
         AppCommands::TrackCopy copy;
+        const auto commitTrackEdit = [&](std::vector<OpRequest> requests) {
+            requests.front().selBefore = session_.advisory();
+            OpTransactionInputs inputs;
+            inputs.stateBlobs = copy.stateBlobs;
+            return edited(submitter_.commitPrepared(requests, [&](Store &target, Actor) {
+                return OpJournal(target).commitCaptured(requests, source, options, inputs);
+            }));
+        };
         if (command == ClipCommand::Paste) {
             const auto *held = std::get_if<AppCommands::TrackCopy>(&board.held);
             if (held == nullptr || held->sourceFile != projectFile(store))
@@ -3251,17 +3263,25 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
         } else {
             if (selected == nullptr || selected->kind == "master")
                 return fail("Select a track other than Main.");
-            std::string error;
-            if (beforeDeleteTrack && !beforeDeleteTrack(error))
-                return fail(std::move(error));
             copy = {projectFile(store), selected->kind, selected->name, selected->parent, selected->indexInParent,
                     detail::captureTrackForCopy(store.db(), selected->id)};
             for (const auto &row : copy.contents.at("rows"))
                 if (row.at("table") == "tracks" && row.at("before").at("kind") == "master")
                     return fail("The Main track cannot be copied.");
+            Payload deviceRows = Payload::array();
+            std::string captureError;
+            if (captureTrackClipboardDevices &&
+                !captureTrackClipboardDevices(copy.contents, deviceRows, copy.stateBlobs, captureError))
+                return fail(std::move(captureError));
+            if (!source.alive() || source.sequence() != revision || OpJournal(store).headSeq() != *options.expectHead)
+                return fail("The source track changed while it was being copied.");
+            detail::overlayTrackClipboardState(store.db(), copy.contents, deviceRows);
             if (command == ClipCommand::Cut || command == ClipCommand::Copy) {
                 if (command == ClipCommand::Cut) {
-                    if (!submitEdit("track.delete", {{"id", selected->id}}, "Cut Track"))
+                    auto removal = op("track.delete", {{"id", selected->id}}, "Cut Track");
+                    if (!deviceRows.empty())
+                        removal.payload["clipboardState"] = std::move(deviceRows);
+                    if (!commitTrackEdit({std::move(removal)}))
                         return false;
                     sel.track = sel.toTrack = 0;
                     sel.picked.clear();
@@ -3310,7 +3330,7 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             if (order[i]->indexInParent != next)
                 requests.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", next}}, label));
         }
-        if (!submitEdits(std::move(requests)))
+        if (!commitTrackEdit(std::move(requests)))
             return false;
         sel.track = id;
         sel.toTrack = 0;

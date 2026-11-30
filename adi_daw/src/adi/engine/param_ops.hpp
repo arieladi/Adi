@@ -263,6 +263,9 @@ public:
     /// Capture live clipboard state without handling its pending callbacks or
     /// writing the source project. Finished SDK observations can still be queued.
     [[nodiscard]] std::optional<DevicePresetState> readDeviceCopyState(std::int64_t deviceId, std::string& error);
+    /// Only the live differences from the last applied state. Track clipboard
+    /// reads can augment their authored rows without adding untouched defaults.
+    [[nodiscard]] std::optional<DevicePresetState> readChangedDeviceCopyState(std::int64_t deviceId, std::string& error);
 
     /// Session-bound: copy the first offered group's retained resources.
     /// Taking/dropping this copy cannot release common ownership. Standalone:

@@ -11,6 +11,7 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <optional>
@@ -538,6 +539,70 @@ Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
     rows.erase(std::remove_if(rows.begin(), rows.end(), pitchExtractionRow), rows.end());
     capture["assets"] = pooledKeys(db, catalog, capture);
     return capture;
+}
+void overlayTrackClipboardState(SQLite::Database &db, Payload &capture, const Payload &deviceRows,
+                                bool requirePooledBlobs) {
+    if (deviceRows.empty()) return;
+    const Catalog catalog(db);
+    auto &rows = capture.at("rows");
+    std::set<std::int64_t> devices;
+    std::map<Identity, std::size_t> indices;
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const auto &entry = rows[index];
+        const auto table = entry.at("table").get<std::string>();
+        if (!entry.at("after").is_null()) continue;
+        if (table == "devices")
+            devices.insert(signedInteger(entry.at("before").at("id")));
+        if (table == "plugin_params" || table == "plugin_state")
+            indices.emplace(Identity{table, entry.at("key").dump()}, index);
+    }
+    std::set<Identity> updated;
+    for (const auto &entry : deviceRows) {
+        const auto table = entry.at("table").get<std::string>();
+        if (table != "plugin_params" && table != "plugin_state")
+            throw std::runtime_error("Cut may only capture live plug-in parameters and state");
+        const auto &value = entry.at("row");
+        const auto &columns = catalog.get(table);
+        safeTable(columns);
+        fullRow(columns, value);
+        if (!devices.contains(signedInteger(value.at("device_id"))))
+            throw std::runtime_error("The captured plug-in does not belong to the track");
+        if (table == "plugin_params") {
+            const auto normalized = value.at("normalized_value").get<double>();
+            if (!value.at("param_id").is_string() || !value.at("name").is_string() ||
+                !std::isfinite(normalized) || normalized < 0 || normalized > 1 ||
+                (!value.at("real_value").is_null() &&
+                 !std::isfinite(value.at("real_value").get<double>())) ||
+                !value.at("display").is_string() || !value.at("unit").is_string() ||
+                !value.at("flags").is_number_integer())
+                throw std::runtime_error("Invalid live plug-in parameter row");
+            (void)signedInteger(value.at("flags"));
+        } else {
+            const auto hash = value.at("state_hash").get<std::string>();
+            if (!value.at("stream_role").is_string() || !value.at("format_hint").is_string() || hash.empty())
+                throw std::runtime_error("Invalid live plug-in state row");
+            if (requirePooledBlobs) {
+                SQLite::Statement pooled(db, "SELECT 1 FROM state_blobs WHERE hash_blake3=?");
+                pooled.bind(1, hash);
+                if (!pooled.executeStep())
+                    throw std::runtime_error("The captured plug-in state bytes are unavailable");
+            }
+        }
+        auto key = keyOf(columns, value);
+        const Identity identity{table, key.dump()};
+        if (!updated.insert(identity).second)
+            throw std::runtime_error("Duplicate live plug-in state row");
+        Payload row = {{"table", table}, {"key", std::move(key)}, {"before", value}, {"after", nullptr}};
+        if (const auto found = indices.find(identity); found != indices.end())
+            rows[found->second] = std::move(row);
+        else
+            rows.push_back(std::move(row));
+    }
+    // The restore guard compares the canonical causal image byte for byte.
+    std::sort(rows.begin(), rows.end(), [](const Payload &first, const Payload &second) {
+        return std::pair{first.at("table").get<std::string>(), first.at("key").dump()} <
+               std::pair{second.at("table").get<std::string>(), second.at("key").dump()};
+    });
 }
 Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int64_t parent, std::int64_t index,
                           std::int64_t retainedDeviceId) {
