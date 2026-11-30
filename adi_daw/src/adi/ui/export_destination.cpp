@@ -197,7 +197,7 @@ ExportDestinationTransaction::~ExportDestinationTransaction() {
 
 void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
                                            const std::optional<ConfirmedExportDestination>& confirmed,
-                                           const std::function<bool(const fs::path&)>& moveToTrash,
+                                           const std::function<bool(const fs::path&, const media::FileRevision&)>& moveToTrash,
                                            std::stop_token stop) {
     if (settled_ || !jobDirectories_.empty() || jobs.empty())
         throw std::logic_error("The export must be prepared once and contain at least one file.");
@@ -223,22 +223,35 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
     if (!confirmed || !confirmed->existing)
         return;
 
-    // Do not rely on shell Trash exposing a portable restore API. Keep a
-    // private copy, including the former modification time, until commit.
+    // A hard link retains the original inode and its metadata independently
+    // of how the OS Trash moves the selected name. Refuse before Trash if
+    // this volume cannot give us an identity-preserving way back.
     const auto recoveryDirectory = stage_ / "recovery";
     fs::create_directory(recoveryDirectory);
     const auto backup = recoveryDirectory / confirmed->path.filename();
-    const auto writeTime = fs::last_write_time(confirmed->path);
-    fs::copy_file(confirmed->path, backup);
-    fs::last_write_time(backup, writeTime);
+    std::error_code error;
+    auto lease = media::ProjectFileLease::openExclusive(confirmed->path, error);
+    if (!lease)
+        throw fs::filesystem_error("Reserve the previous export", confirmed->path, error);
+    const auto& original = *confirmed->existing;
+    if (lease->identity() != original.identity || revisionAt(confirmed->path) != original)
+        throw std::runtime_error("The export destination changed after confirmation. Choose it again.");
     checkCancellation(stop);
-    const auto saved = revisionAt(backup);
-    if (!saved || saved->size != confirmed->existing->size || revisionAt(confirmed->path) != confirmed->existing)
-        throw std::runtime_error("The export destination changed while its recovery copy was made. Choose it again.");
-    replacement_ = confirmed;
+    fs::create_hard_link(confirmed->path, backup, error);
+    if (error)
+        throw fs::filesystem_error("Cannot preserve the previous export for rollback. Choose an unused filename",
+                                   confirmed->path, error);
+    const auto linked = revisionAt(backup);
+    // Creating the link can change ctime. Check the original identity and
+    // data metadata, then require the exact new revision at the Trash path.
+    if (!linked || linked->identity != original.identity || linked->size != original.size ||
+        linked->modified != original.modified || revisionAt(confirmed->path) != linked)
+        throw std::runtime_error("The export destination changed while its recovery link was made. Choose it again.");
+    replacement_ = ConfirmedExportDestination{confirmed->path, linked};
     recovery_ = backup;
+    lease.reset(); // leave the native Trash operation free to open the file
     checkCancellation(stop);
-    if (!moveToTrash || !moveToTrash(confirmed->path)) {
+    if (!moveToTrash || !moveToTrash(confirmed->path, *linked)) {
         checkCancellation(stop);
         throw std::runtime_error("The existing export could not be moved to the Trash.");
     }

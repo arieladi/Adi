@@ -1086,11 +1086,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     static bool moveConfirmedExportReplacement(const std::filesystem::path &path,
-                                                const std::optional<ConfirmedExportDestination> &target,
-                                                std::stop_token stop, const std::function<bool()> &moveToTrash) {
+                                                const media::FileRevision &expected, std::stop_token stop,
+                                                const std::function<bool()> &moveToTrash) {
         std::error_code error;
-        return !stop.stop_requested() && target && target->existing &&
-               media::readFileRevision(path, error) == target->existing && !stop.stop_requested() && moveToTrash();
+        return !stop.stop_requested() && media::readFileRevision(path, error) == expected &&
+               !stop.stop_requested() && moveToTrash();
     }
     void startRender(std::vector<render::Job> jobs) {
         // The transport has stopped and plug-in state has been captured. Each
@@ -1162,10 +1162,11 @@ class AdiApplication final : public juce::JUCEApplication,
             std::unique_ptr<ExportDestinationTransaction> delivery;
             try {
                 delivery = std::make_unique<ExportDestinationTransaction>(folder);
-                delivery->prepare(jobs, target, [&control, &target](const std::filesystem::path &path) {
+                delivery->prepare(jobs, target, [&control](const std::filesystem::path &path,
+                                                         const media::FileRevision &expected) {
                     bool moved = false;
                     control.onHost([&] {
-                        moved = moveConfirmedExportReplacement(path, target, control.stop, [&] {
+                        moved = moveConfirmedExportReplacement(path, expected, control.stop, [&] {
                             return juce::File(juce::String::fromUTF8(media::pathUtf8(path).c_str())).moveToTrash();
                         });
                     });
@@ -4003,7 +4004,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto existing = exportDoorsProbe_.getSiblingFile("Former.wav");
             const auto formerPath = pathFromUtf8(existing.getFullPathName().toStdString());
             if (existing.replaceWithText("previous export")) {
-                const auto target = std::optional{confirmExportDestination(formerPath)};
+                const auto target = confirmExportDestination(formerPath);
                 std::stop_source stop;
                 stop.request_stop(); // Cancel arrives before the pending action reaches the owner.
                 int trashCalls = 0;
@@ -4011,7 +4012,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     ++trashCalls;
                     return existing.moveFileTo(exportDoorsProbe_.getSiblingFile("Simulated Trash.wav"));
                 };
-                const bool moved = moveConfirmedExportReplacement(formerPath, target, stop.get_token(), move);
+                const bool moved = target.existing &&
+                    moveConfirmedExportReplacement(formerPath, *target.existing, stop.get_token(), move);
                 check(!moved && trashCalls == 0 && existing.loadFileAsString() == "previous export",
                       "Cancel before the owner action leaves the former export in place");
             } else {

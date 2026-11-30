@@ -26,7 +26,7 @@ public:
     ExportDestinationTransaction& operator=(const ExportDestinationTransaction&) = delete;
 
     void prepare(std::vector<render::Job>&, const std::optional<ConfirmedExportDestination>&,
-                 const std::function<bool(const std::filesystem::path&)>& moveToTrash,
+                 const std::function<bool(const std::filesystem::path&, const media::FileRevision&)>& moveToTrash,
                  std::stop_token = {});
     // All jobs must have succeeded. On return entries name their deliveries.
     // Keep them reversible until the owner has prepared the completion.
