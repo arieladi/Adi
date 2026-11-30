@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Saving review native verification
+
+on:
+  push:
+    branches: [verify/review-saving-1130]
+
+permissions:
+  contents: read
+
+jobs:
+  headless:
+    name: Saving review / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      ADI_SUBJECT: 0a9dea960370c33c375daa9eab610737215acd6e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ADI_SUBJECT }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Verify the exact checkout and fetch pinned sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ADI_SUBJECT"
+          bash adi_daw/tools/fetch_external.sh --with-juce
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo 'ADI_BUILD=C:/b/adi-save' >> "$GITHUB_ENV"
+          else
+            echo "ADI_BUILD=$RUNNER_TEMP/adi-save" >> "$GITHUB_ENV"
+          fi
+      - name: Build Debug with JUCE, Pd, and warnings as errors
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          apple=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            apple+=("-DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -Wimplicit-int-float-conversion -Wshorten-64-to-32 -Wunused-lambda-capture -Wrange-loop-construct")
+          else
+            export CXXFLAGS=/bigobj
+            export MSYS2_ENV_CONV_EXCL=CXXFLAGS
+          fi
+          cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON "${apple[@]}"
+          cmake --build "$ADI_BUILD" --parallel 2
+      - name: Exercise the real Windows Recycle Bin
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $shell = @(Get-ChildItem -LiteralPath $env:ADI_BUILD -Recurse -Filter adi_ui_shell_tests.exe -File)
+          if ($shell.Count -ne 1) { throw "Expected one Debug shell test executable, got $($shell.Count)" }
+          $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:ADI_BUILD 'recycle-temp')).FullName
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          & $shell[0].FullName --native-backup-trash
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -eq 77) {
+            Write-Warning 'The runner volume refused both generated recycle fixtures.'
+            exit 0
+          } elseif ($exitCode -ne 0) {
+            throw "Native Recycle Bin probe exited $exitCode"
+          }
+      - name: Run the entire headless set
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug --parallel 2 \
+            --no-tests=error --output-on-failure -LE performance
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: saving-review-${{ runner.os }}
+          path: ${{ env.ADI_BUILD }}/Testing/Temporary/*.log
+          if-no-files-found: ignore
