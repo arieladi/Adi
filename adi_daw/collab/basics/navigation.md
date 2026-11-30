@@ -33,21 +33,27 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 
 | Item | Code commit | Change | Verification | State |
 |---|---|---|---|---|
-| A | `a158335b` | Shared slider precision, focus, delayed click entry, resets and steps across device knobs, mixer controls, Settings, transport, Clip View, Rows, waveform zoom, Quantize Amount, Cue Volume and Classic Scope. | Isolated shared-input probe passed 37 checks. Integrated Debug/Werror shell passed. | Linux checks passed |
-| B | `b24f09c6` | Nominal click amplitude 0.8. The Metronome row controls a per-click latched level from −70 to +12 dB. The click soft knee starts at 0.95 amplitude and approaches full scale. Decay grows from nominal above +2 dB to twice nominal at +12 dB. The menu offers keyboard entry for both level rows. | Focused Linux Cue Monitor and Transport Settings passed 620 checks. They cover count-in, tail, rolling clicks, level changes in flight and Cue preview gain. | Linux checks passed |
-| Move selection | `bdb5ab59` | Drag and arrow-key moves use committed clip bounds for the selected range and insert marker. Multi-clip selections span the earliest start to the latest end. | Fourteen focused Linux checks passed, including one and two audio tracks moved two bars in both directions across a tempo change. The old code failed eight movement assertions. | Linux checks passed |
+| A | `a158335b` | Shared slider precision, focus, delayed click entry, resets and steps across device knobs, mixer controls, Settings, transport, Clip View, Rows, waveform zoom, Quantize Amount, Cue Volume and Classic Scope. | Isolated shared-input probe passed 37 checks. Integrated Debug/Werror shell passed. | PR requested |
+| B | `b24f09c6` | Nominal click amplitude 0.8. The Metronome row controls a per-click latched level from −70 to +12 dB. The click soft knee starts at 0.95 amplitude and approaches full scale. Decay grows from nominal above +2 dB to twice nominal at +12 dB. The menu offers keyboard entry for both level rows. | Focused Linux Cue Monitor and Transport Settings passed 620 checks. They cover count-in, tail, rolling clicks, level changes in flight and Cue preview gain. | PR requested |
+| Move selection | `bdb5ab59` | Drag and arrow-key moves use committed clip bounds for the selected range and insert marker. Multi-clip selections span the earliest start to the latest end. | Fourteen focused Linux checks passed, including one and two audio tracks moved two bars in both directions across a tempo change. The old code failed eight movement assertions. | PR requested |
 
 ## Second-part verification
 
 - The final Linux Debug GCC/Werror source passed 372 headless CTests and 6,221 shell checks. The first shell attempt caught JUCE cursor warping on a software peer. The shared slider now requires a native peer handle before warping. The Clip Gain keyboard test then passed with its software host visible. All 28 Linux peerless window suites and four real-process Export probes also passed on this exact source.
-- The Windows MSVC headless build passed compilation and is running all CTests with Debug and `ADI_WERROR=ON`. Its pinned source `fa95e8b0` differs from the final source in two JUCE-only changes, the cursor-warp guard and the Clip Gain test host visibility. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46496605786)
-- The full Step 7 UI workflow at `bdb5ab599821c0476e700aff7bcb8a9f8a994956` passed on Linux and macOS. The Windows MSVC job is running. [Final window run](https://github.com/arieladi/Adi/actions/runs/46500361271)
+- Windows MSVC Debug with `ADI_WERROR=ON` passed all 372 headless CTests and the repository validators. Its pinned source `fa95e8b0` differs from the final source in two JUCE-only changes, the cursor-warp guard and the Clip Gain test host visibility. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46496605786)
+- The exact source `bdb5ab599821c0476e700aff7bcb8a9f8a994956` passed the full Step 7 UI matrix on Linux, macOS and Windows, including Windows MSVC with `ADI_WERROR=ON`, all four Windows Export probes and the Windows native smoke. [Window run](https://github.com/arieladi/Adi/actions/runs/46500361271)
 
 ## Third part
 
 | Item | Code commit | Change | Verification | State |
 |---|---|---|---|---|
-| C | `68e8b1a8` | Note Editor themes use dedicated white, darker black and octave-line colours. Highlight Scale defaults off. The Scale and Highlight header targets and their keyboard actions follow the clip's Scale Mode. | Software paint and synthesized input checks across all four themes. | Window verification running |
+| C | `802de5f7` | Note Editor themes use dedicated white, darker black and octave-line colours. Highlight Scale defaults off. The Scale and Highlight header targets and their keyboard actions follow the clip's Scale Mode. | Software paint and synthesized input checks across all four themes. | Integrated verification running |
+| D | `a3882282` | Audio and MIDI Clip View show Scale, Root and Name in one row. Each chooser has its own mixed indicator. A clip remembers its root and name while Scale Mode is off through a clip-scoped advisory extension in the existing `.adi` format. | The focused Linux Debug/Werror clip-properties suite passed 101 checks, including reopen, Undo/Redo, copy, split, deletion and clip ID reuse. Synthesized picker and mixed-selection input checks are in the shell suite. | Integrated verification running |
+| E | `3efb9a84` | The Info spectrogram shows a one-pixel crosshair and a bounded frequency, pitch with cents, and dBFS readout drawn from the displayed history cell. It polls the pointer so the Info box receives clicks. The change reuses `e4db45806`, `a31c571e3` and `d6eff615e` from the Mix View chain. | The focused Linux shared-analysis suite passed 558 checks, including a 440 Hz sine near A3 at −6 dBFS, crosshair and box geometry, and parent hit testing. | Integrated verification running |
+
+## Third-part verification
+
+- Full Linux Debug/Werror headless and window verification is running. Windows MSVC Debug headless verification with `ADI_WERROR=ON` is running on the integrated third-part source. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46506186874)
 
 ## For win
 
@@ -59,3 +65,5 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 - The shared value controls give the requested gestures priority across the Live, Cubase and Bitwig modifier presets. Bitwig's manual assigns its own Cmd/Ctrl-click and numeric double-click to typing. A separate preset-specific mapping would need Win's ruling. [Bitwig User Guide](https://www.bitwig.com/userguide/latest/user_interfacing/)
 - Settings and view controls save their own state. Project-backed parameter resets and typed edits use project Undo. The Arrangement Position field moves the insert marker as a transport navigation action.
 - The Live manual describes moving and selecting clips. A direct Live reading is still needed for the selection span after moving disjoint clip picks. The current implementation keeps the moved clips picked and displays their enclosing span. [Live 12 Arrangement View](https://www.ableton.com/en/live-manual/12/arrangement-view/)
+- Native `.adi` projects retain the inactive scale choice without a file-format bump. The `.aditxt` projection omits advisory extensions, so a round trip through it loses that choice. Choosing a root or name while Scale Mode is off retains ADI's existing activation behaviour. Win can check Live's off-state chooser behaviour on the director's Mac. [Live 12 Clip View](https://www.ableton.com/en/live-manual/12/clip-view/)
+- The director's Mac can confirm pointer polling and Info box clicks over the compact spectrogram on the native desktop, and the three new Clip View controls at his display scale.
