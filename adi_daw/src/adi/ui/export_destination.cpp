@@ -171,6 +171,34 @@ std::error_code cleanStage(const fs::path& path) noexcept {
     }
     return error;
 }
+
+std::error_code restoreRecoveryLink(const fs::path& backup, const fs::path& destination,
+                                    const media::FileIdentity& expected) noexcept {
+    try {
+        std::error_code error;
+        const auto before = media::readFileRevision(backup, error);
+        if (!before || before->identity != expected)
+            return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+        const auto lease = media::ProjectFileLease::openExclusive(backup, error);
+        if (!lease || lease->identity() != expected || media::readFileRevision(backup, error) != before)
+            return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+        // The backup already proved that this volume supports hard links.
+        // Link the same inode to the absent name without a replacing rename.
+        fs::create_hard_link(backup, destination, error);
+        if (error)
+            return error;
+        const auto restored = media::readFileRevision(destination, error);
+        if (!restored || restored->identity != expected)
+            return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+        return {};
+    } catch (const fs::filesystem_error& error) {
+        return error.code();
+    } catch (const std::bad_alloc&) {
+        return std::make_error_code(std::errc::not_enough_memory);
+    } catch (...) {
+        return std::make_error_code(std::errc::io_error);
+    }
+}
 }
 
 ConfirmedExportDestination confirmExportDestination(const fs::path& path) {
@@ -345,16 +373,17 @@ std::string ExportDestinationTransaction::rollback() {
     }
 
     bool keepFormerExport = false, restorationSyncFailed = false;
-    if (replacement_ && !recovery_.empty()) {
+    if (replacement_ && replacement_->existing && !recovery_.empty()) {
         std::error_code error;
         const auto& path = replacement_->path;
         const auto present = media::readFileRevision(path, error);
         if (!present && error == std::errc::no_such_file_or_directory) {
-            const auto restored = media::publishFile(recovery_, path, {}, media::PublishPolicy::AtomicOnly);
-            keepFormerExport = restored.status != media::PublishStatus::published;
-            restorationSyncFailed = !keepFormerExport && !restored.durabilityConfirmed;
+            keepFormerExport = bool(restoreRecoveryLink(recovery_, path, replacement_->existing->identity));
+            restorationSyncFailed = !keepFormerExport && bool(media::syncPublishedDirectory(directory_));
         } else {
-            keepFormerExport = present != replacement_->existing;
+            // The same inode already at the selected name is the former file.
+            // Its ctime can have changed during the Trash attempt.
+            keepFormerExport = !present || present->identity != replacement_->existing->identity;
         }
         keepRecovery |= keepFormerExport;
     }
