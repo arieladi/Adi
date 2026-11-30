@@ -18,7 +18,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     env:
-      ADI_SUBJECT: 0a9dea960370c33c375daa9eab610737215acd6e
+      ADI_SUBJECT: 729bb2202648014da6a276536c852ef8d7d29e6f
     steps:
       - uses: actions/checkout@v4
         with:
