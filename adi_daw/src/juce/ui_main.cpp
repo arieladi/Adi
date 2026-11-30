@@ -1461,10 +1461,13 @@ class AdiApplication final : public juce::JUCEApplication,
             queueProjectBackup(now);
         if (backupJob_.valid() || pendingProjectBackups_.empty())
             return;
+        auto lease = render::tryStartHeavyJob("Project backup");
+        if (!lease)
+            return;
         auto request = std::move(pendingProjectBackups_.front());
         pendingProjectBackups_.erase(pendingProjectBackups_.begin());
         const auto created = juce::Time::currentTimeMillis() * 1000;
-        const auto stop = backupStop_.get_token();
+        const auto shutdown = backupStop_.get_token();
         try {
             backup::Job prepared;
             if (document_ && request.source.sameConnection(appliedSource(document_->store())) &&
@@ -1476,7 +1479,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 }
             }
             backupJob_ = std::async(std::launch::async, [request = std::move(request), prepared = std::move(prepared),
-                                                         created, stop]() mutable {
+                                                         created, shutdown, lease = std::move(lease)]() mutable {
+                const std::stop_callback cancel(shutdown, [&] { lease->requestStop(); });
+                const auto stop = lease->stopToken();
+                lease->setStage(render::HeavyJobPhase::rendering);
                 if (!prepared.path.empty()) {
                     auto result = backup::write(prepared, stop);
                     return BackupJobResult{std::move(request), std::move(result.file), std::move(result.expired)};
@@ -3941,6 +3947,18 @@ class AdiApplication final : public juce::JUCEApplication,
                 pollCollectAndExport();
             }
             check(!export_.joinable(), "the held archive finishes after release");
+
+            auto competingRender = render::tryStartHeavyJob("Competing Render");
+            pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
+            pollProjectBackups();
+            check(competingRender && !backupJob_.valid() && pendingProjectBackups_.size() == 1,
+                  "a shared render keeps a due timed backup queued");
+            pendingProjectBackups_.clear();
+            competingRender.reset();
+            if (backupJob_.valid()) {
+                backupJob_.wait();
+                pollProjectBackups();
+            }
 
             accept();
             check(audioExport_ && document_->exporting(), "Audio Export is admitted when the file jobs finish");
