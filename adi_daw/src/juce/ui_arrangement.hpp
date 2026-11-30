@@ -8,6 +8,7 @@
 #include "adi/ui/track_edits.hpp"
 #include "adi/ui/waveform.hpp"
 #include "adi/ui/track_tree.hpp"
+#include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <array>
@@ -918,7 +919,7 @@ class ArrangementView final : public juce::Component {
                       std::optional<clip_edit::TimePoint> length, std::int64_t pointer);
     clip_edit::FadeClipboard copiedFades_;
     std::optional<clip_edit::FadeChange> lastFade_;
-    juce::Slider waveformZoom_;
+    ValueSlider waveformZoom_;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
     void refreshTree();

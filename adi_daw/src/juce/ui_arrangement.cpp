@@ -1069,9 +1069,18 @@ ArrangementView::ArrangementView(AdiRootComponent &r)
     waveformZoom_.setTooltip("Waveform Vertical Zoom for all audio clips in the Arrangement");
     waveformZoom_.setSliderStyle(juce::Slider::LinearHorizontal);
     waveformZoom_.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 35, 15);
-    waveformZoom_.setTextValueSuffix(" dB");
-    waveformZoom_.setRange(0., 36., 1.);
-    waveformZoom_.setDoubleClickReturnValue(true, 0.);
+    waveformZoom_.setRange(0., 36., .1);
+    waveformZoom_.enableValueEdits(0., 1.);
+    waveformZoom_.textFromValueFunction = [](double db) {
+        return juce::String(db, std::abs(db - std::round(db)) < 1e-9 ? 0 : 1) + " dB";
+    };
+    waveformZoom_.valueFromTextFunction = [](juce::String input) {
+        input = input.trim();
+        if (input.endsWithIgnoreCase("dB"))
+            input = input.dropLastCharacters(2);
+        return valueNumber(input).value_or(std::numeric_limits<double>::quiet_NaN());
+    };
+    waveformZoom_.setInputSettingsSource([this]() -> const settings::AppSettings & { return root.commandSettings(); });
     waveformZoom_.onValueChange = [this] { canvas.repaint(); };
     addAndMakeVisible(waveformZoom_);
     // The tree the snapshot carries (#299).

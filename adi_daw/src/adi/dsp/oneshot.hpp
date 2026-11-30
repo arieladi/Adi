@@ -115,6 +115,7 @@ class OneShot final : public DeviceInstance {
     /// The same, from a value in the parameter's own unit.
     void setRealAt(int i, double value) noexcept;
     std::string paramText(const std::string &, double) const override;
+    device::ParameterTextValue paramValueFromText(const std::string &, const std::string &) const override;
     std::vector<std::string> stateRoles() const override { return {"component"}; }
     std::vector<std::uint8_t> saveState(const std::string &) const override;
     bool loadState(const std::string &, const std::vector<std::uint8_t> &) override;

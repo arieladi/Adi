@@ -232,6 +232,36 @@ class CompressorDevice final : public DeviceInstance {
         text_[i] = out.str();
         return text_[i];
     }
+    ParameterTextValue paramValueFromText(const std::string &id, const std::string &text) const override {
+        const auto i = index(id);
+        if (i >= 6)
+            return {};
+        if (i == 1 && (text == "Inf:1" || text == "inf"))
+            return {true, 1.};
+        auto values = read();
+        const std::string_view unit = i == 1 ? ":1" : i == 5 && values[6] >= .5f
+            ? "% (Auto)" : std::string_view(descriptors_[i].unit);
+        const auto value = parameterNumber(text, unit);
+        if (!value)
+            return {true, std::nullopt};
+        // These authored scales are monotone for the selected mode. Invert the same
+        // mapping used by the readout, preserving the separate infinite-ratio setting.
+        float low = 0.f, high = i == 1 ? std::nextafter(1.f, 0.f) : 1.f;
+        values[i] = low;
+        if (*value <= realValue(i, values))
+            return {true, 0.};
+        values[i] = high;
+        if (*value >= realValue(i, values))
+            return {true, static_cast<double>(high)};
+        for (int step = 0; step < 24; ++step) {
+            values[i] = (low + high) * .5f;
+            if (realValue(i, values) < *value)
+                low = values[i];
+            else
+                high = values[i];
+        }
+        return {true, (static_cast<double>(low) + high) * .5};
+    }
     std::vector<std::string> stateRoles() const override { return {"state"}; }
     std::vector<std::uint8_t> saveState(const std::string &role) const override {
         if (role != "state")

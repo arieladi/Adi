@@ -1521,6 +1521,10 @@ constexpr Field kFRemarkEdit[] = {{"id", FieldType::Int, true},
 constexpr Field kFRemarkResolve[] = {{"id", FieldType::Int, true},
                                      {"resolved", FieldType::Bool, true}};
 constexpr Field kFTransportSeek[] = {{"pos", FieldType::Int, true}};
+bool cueVolumeInverse(OpContext &c, const Payload &, Payload &inverse, std::string &) {
+    inverse = {{"db", readCueSettings(c.store).volumeDb}};
+    return true;
+}
 constexpr Field kFTransportFlag[] = {{"on", FieldType::Bool, true}};
 constexpr Field kFMetronomeOptions[] = {{"recordingOnly", FieldType::Bool, false},
                                         {"eighthNotes", FieldType::Bool, false},
@@ -2643,6 +2647,8 @@ const OpDescriptor kHandWritten[] = {
      kFCueFirst,false,true,cueOutputApply,nullptr,""},
     {"cue.setVolume", "Set Cue Volume", Scope::Transport, EngineImpact::Snapshot,
      kFCueDb,false,true,cueVolumeApply,nullptr,""},
+    {"cue.changeVolume", "Change Cue Volume with Undo", Scope::Transport, EngineImpact::Snapshot,
+     kFCueDb,false,false,cueVolumeApply,cueVolumeInverse,""},
     {"cue.setTrack", "Cue a track without changing its solo", Scope::Transport, EngineImpact::GraphRebuild,
      kFCueTrack,false,true,cueTrackApply,nullptr,""},
     {"cue.setReference", "Select and audition the exclusive reference", Scope::Transport, EngineImpact::GraphRebuild,

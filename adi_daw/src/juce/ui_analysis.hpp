@@ -76,6 +76,7 @@ class SharedSpectrumView final : public juce::Component,
     std::optional<MainMeterSnapshot> mainMeterSnapshot() const noexcept { return mainMeter_; }
     juce::String mainMeterText() const;
     void setClassicControls(const ClassicScopeControls &);
+    void applyInputSettings(const settings::AppSettings &) noexcept;
     const ClassicScopeControls &classicControls() const noexcept { return classicControls_; }
     std::function<void(bool)> onClassicFreeze;
     void freeze(bool);
@@ -133,6 +134,7 @@ class SharedSpectrumView final : public juce::Component,
     SharedAnalysis::CaptureLease captureLease_;
     std::shared_ptr<const SharedAnalysis::CaptureResult> captureShown_;
     std::unique_ptr<ClassicScopePanel> classicPanel_;
+    const settings::AppSettings *inputSettings_ = nullptr;
     ClassicScopeControls classicControls_;
     SharedAnalysis::Lease::SourcePosition capturePosition_;
     bool captureFresh_ = false;

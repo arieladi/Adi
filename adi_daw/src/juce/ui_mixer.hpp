@@ -38,35 +38,6 @@ class MixerMenuButton final : public controls::PrimaryMouseControl<juce::TextBut
     std::function<void()> onMenu;
     void mouseDown(const juce::MouseEvent &) override;
 };
-class ValueEntry;
-// A mixer control the left button moves; the right one opens the strip's menu for it and moves nothing (AU-04):
-// JUCE's Slider starts a drag on any button when its own menu is off.
-class PrimaryButtonSlider final : public juce::Slider {
-  public:
-    PrimaryButtonSlider();
-    ~PrimaryButtonSlider() override;
-    void enableValueEdits(double defaultValue, double step);
-    bool keyPressed(const juce::KeyPress &) override;
-    // A gesture belongs to the press that began it: a primary press's drag and release reach the Slider whatever
-    // keys or buttons join it (a Ctrl held at the release is a popup click on macOS), and a popup press's never do.
-    void mouseDown(const juce::MouseEvent &e) override {
-        primary_ = !e.mods.isPopupMenu();
-        if (primary_)
-            juce::Slider::mouseDown(e);
-    }
-    void mouseDrag(const juce::MouseEvent &e) override {
-        if (primary_)
-            juce::Slider::mouseDrag(e);
-    }
-    void mouseUp(const juce::MouseEvent &) override;
-    void mouseDoubleClick(const juce::MouseEvent &) override;
-
-  private:
-    bool primary_ = false;
-    std::optional<double> default_;
-    double step_ = 0;
-    std::unique_ptr<ValueEntry> valueEntry_;
-};
 // Live's peak level (manual 18.1): the highest peak since the last click, in dB, red once
 // it has clipped. A click resets it.
 class PeakHold final : public juce::Button {
@@ -134,15 +105,15 @@ class MixerStrip final : public juce::Component,
     enum class Automation : char { None, Followed, Overridden };
     Automation automation(const juce::Component &control) const noexcept;
     void paintOverChildren(juce::Graphics &) override;
-    PrimaryButtonSlider volume, pan;
+    ValueSlider volume, pan;
     // Live's Track Delay (manual 18.7): a value box in milliseconds, typed or dragged up or down, a
     // negative value pre-delaying; its "ms" unit box beside it. Shown by Live's Track Options: on
     // the row after the sends in the track controls, and as the section under the mixer in the
     // Mixer View.
-    PrimaryButtonSlider delay;
+    ValueSlider delay;
     void setDelayTooltip(const juce::String &tip);
     // Cue Volume on Main in both views. One transport op at release or when typed, outside undo.
-    PrimaryButtonSlider cueVolume;
+    ValueSlider cueVolume;
     enum class RoutingChooser { MidiFrom, MidiChannel, MidiTo, AudioTo, MainOut, CueOut };
     std::function<void(RoutingChooser, juce::PopupMenu)> onRoutingMenu;
     // The Arrangement's compact Cue Out chooser shares the Mixer View's routing menu.

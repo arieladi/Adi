@@ -2187,6 +2187,8 @@ Cue controls are saved performance commands in Transport scope, not undo steps:
 `cue.setMode {on}` selects Solo/Cue; `cue.setTrack {id,on}` changes the Cue selection
 without editing a track's stored solo flag. `cue.setOutput {first}` selects a
 zero-based stereo pair (even 0..62); `cue.setVolume {db}` accepts -150..+6 dB.
+`cue.changeVolume {db}` uses the same range and captures the previous value for
+Undo when a focused value control is reset, stepped, or edited by typing.
 `mixer.setMainOutput {first}` selects Main's stereo pair using the same numbering.
 `cue.setReference {on,id?}` selects/engages exclusive reference audition. Omitted
 id retains the target (or the native reference role when present). Invalid or

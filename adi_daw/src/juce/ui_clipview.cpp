@@ -4034,6 +4034,116 @@ void SampleEditor::paint(juce::Graphics &g) {
 }
 
 // ---------------------------------------------------------------------------------------------
+class ClipViewPanel::FieldSlider final : public ValueSlider {
+  public:
+    FieldSlider(ClipViewPanel &owner, Field field) : owner_(owner), field_(field) {
+        // The panel paints the readout in its existing layout. The slider's axis is relative
+        // because a bar, beat, second or denominator has a different unit at each pointer part.
+        setSliderStyle(field == Field::Gain ? RotaryHorizontalVerticalDrag : LinearVertical);
+        setTextBoxStyle(NoTextBox, false, 0, 0);
+        setRange(-2048., 2048., 0.);
+        setMouseDragSensitivity(16384);
+        setSliderSnapsToMousePosition(false);
+        setScrollWheelEnabled(false);
+        enableValueEdits(0., 1.);
+        setTypedEntryOnClick(true);
+        setTitle("Clip value");
+        setInputSettingsSource([this]() -> const settings::AppSettings & { return owner_.root.commandSettings(); });
+        beforeValueKey = [this](const juce::KeyPress &) {
+            if (clipAtPress_ != owner_.clip())
+                pendingTenths_ = 0;
+            clipAtPress_ = owner_.clip();
+            boundsAtPress_ = getBounds();
+            return false;
+        };
+        onValueEntry = [this](juce::juce_wchar first) {
+            if (isVisible() && owner_.details() && owner_.clip() == clipAtPress_ && getBounds() == boundsAtPress_)
+                owner_.openEditor(field_, part_, first);
+        };
+        onValueReset = [this] {
+            pendingTenths_ = 0;
+            owner_.resetField(field_);
+            return true;
+        };
+        onValueStep = [this](double step) {
+            if (owner_.details() && owner_.fieldEnabled(field_))
+                stepBy(part_, step);
+            return true;
+        };
+        onDragStart = [this] {
+            if (isDiscreteEdit())
+                return;
+            owner_.pressed_ = field_;
+            owner_.pressPart_ = part_;
+        };
+        onValueChange = [this] {
+            if (!owner_.details() || owner_.clip() != clipAtPress_ || owner_.pressed_ != field_)
+                return;
+            owner_.dragAmount_ = getValue();
+            owner_.dragSteps_ = static_cast<int>(owner_.dragAmount_);
+            owner_.dragged_ = true;
+            if (field_ == Field::Gain)
+                owner_.draggedGainText_ = clipGainText(owner_.draggedGain());
+            owner_.repaint();
+        };
+        onDragEnd = [this] {
+            if (isDiscreteEdit() || owner_.pressed_ != field_)
+                return;
+            const double delta = owner_.dragAmount_;
+            owner_.cancelFieldDrag();
+            if (delta != 0. && owner_.details() && owner_.clip() == clipAtPress_ && owner_.fieldEnabled(field_)) {
+                const bool precise = field_ == Field::Gain || field_ == Field::SourceTempo;
+                if (precise || std::abs(delta) >= 1.)
+                    owner_.adjustField(field_, part_, precise ? delta : static_cast<int>(delta));
+            }
+            owner_.repaint();
+        };
+    }
+
+    void paint(juce::Graphics &) override {}
+    juce::String getTextFromValue(double) override {
+        return owner_.details() ? owner_.fieldText(field_) : juce::String{};
+    }
+    void mouseDown(const juce::MouseEvent &e) override {
+        if (!e.mods.isPopupMenu() && e.mods.isLeftButtonDown()) {
+            owner_.closeEditor();
+            owner_.cancelFieldDrag();
+            clipAtPress_ = owner_.clip();
+            boundsAtPress_ = getBounds();
+            part_ = owner_.fieldPart(field_, owner_.getLocalPoint(this, e.getPosition()).x);
+            pendingTenths_ = 0;
+            setValue(0., juce::dontSendNotification);
+        }
+        ValueSlider::mouseDown(e);
+    }
+    void mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &wheel) override {
+        owner_.mouseWheelMove(e.getEventRelativeTo(&owner_), wheel);
+    }
+    void stepBy(int part, double step) {
+        if (field_ == Field::Gain || field_ == Field::SourceTempo) {
+            owner_.adjustField(field_, part, step);
+            return;
+        }
+        // These fields store whole steps. Keep the fraction so ten fine steps
+        // equal one ordinary step instead of rounding each key press up.
+        if (std::abs(step) >= 1.)
+            pendingTenths_ = 0;
+        pendingTenths_ += juce::roundToInt(step * 10.);
+        const int whole = pendingTenths_ / 10;
+        pendingTenths_ %= 10;
+        if (whole != 0)
+            owner_.adjustField(field_, part, whole);
+    }
+
+  private:
+    ClipViewPanel &owner_;
+    Field field_;
+    std::int64_t clipAtPress_ = 0;
+    juce::Rectangle<int> boundsAtPress_;
+    int part_ = 0;
+    int pendingTenths_ = 0;
+};
+
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
     setTitle("Clip View");
     setOpaque(true);
@@ -4045,6 +4155,13 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     envelopesTab_.setTitle("Clip Envelopes");
     envelopesTab_.setTooltip("Switch between the Note Editor and its MIDI controller envelopes.");
     envelopesTab_.onClick = [this] { showEnvelopes(!envelopesShown()); };
+    for (std::size_t i = 1; i < valueFields_.size(); ++i) {
+        const auto field = static_cast<Field>(i);
+        if (field != Field::Scale && field != Field::Name) {
+            valueFields_[i] = std::make_unique<FieldSlider>(*this, field);
+            addChildComponent(*valueFields_[i]);
+        }
+    }
     // One editor for whichever field is typed into: Enter keeps the value, Esc and a click
     // elsewhere leave the field as it was.
     addChildComponent(editor_);
@@ -4061,11 +4178,44 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
         const auto field = editing_;
         const auto text = editor_.getText();
         closeEditor();
-        if (field != Field::None)
+        if (field != Field::None) {
             typeField(field, text);
+            if (const auto &slider = valueFields_[static_cast<std::size_t>(field)])
+                focusIfShowing(*slider);
+        }
     };
-    editor_.onEscapeKey = [this] { closeEditor(); };
+    editor_.onEscapeKey = [this] {
+        const auto field = editing_;
+        closeEditor();
+        if (const auto &slider = valueFields_[static_cast<std::size_t>(field)])
+            focusIfShowing(*slider);
+    };
     editor_.onFocusLost = [this] { closeEditor(); };
+}
+ClipViewPanel::~ClipViewPanel() = default;
+
+void ClipViewPanel::layoutValueFields() {
+    for (std::size_t i = 1; i < valueFields_.size(); ++i)
+        if (const auto &slider = valueFields_[i]) {
+            const auto field = static_cast<Field>(i);
+            auto bounds = details_ && fieldEnabled(field) ? fieldBox(field).getIntersection(getLocalBounds())
+                                                          : juce::Rectangle<int>{};
+            if (const auto column = columnArea(); !column.isEmpty() && bounds.getRight() <= column.getRight())
+                bounds = bounds.getIntersection(column);
+            slider->setBounds(bounds);
+            slider->setVisible(!bounds.isEmpty());
+        }
+}
+void ClipViewPanel::cancelFieldDrag() {
+    pressed_ = Field::None;
+    dragged_ = false;
+    dragSteps_ = 0;
+    dragAmount_ = 0.;
+}
+int ClipViewPanel::fieldPart(Field field, int x) const noexcept {
+    const auto box = fieldBox(field);
+    return field == Field::Signature ? (x < box.getCentreX() ? 0 : 1)
+                                     : std::clamp((x - box.getX()) * 3 / std::max(1, box.getWidth()), 0, 2);
 }
 juce::Rectangle<int> ClipViewPanel::titleArea() const noexcept {
     // Folded, the title is the whole strip.
@@ -4370,6 +4520,7 @@ bool ClipViewPanel::chooseFilter(int item) {
         return false;
     filter_ = static_cast<NoteFilter>(item - 1);
     closeEditor();
+    layoutValueFields();
     repaint();
     return true;
 }
@@ -4440,7 +4591,8 @@ namespace {
 class QuantizeDialogContent final : public juce::Component {
   public:
     using Apply = std::function<void(int, bool, bool, int)>;
-    QuantizeDialogContent(int selected, bool adjustStart, bool adjustEnd, int strength, Apply apply) {
+    QuantizeDialogContent(int selected, bool adjustStart, bool adjustEnd, int strength,
+                          const settings::AppSettings &settings, Apply apply) {
         gridLabel_.setText("Quantize To", juce::dontSendNotification);
         grid_.setTitle("Quantize To");
         for (std::size_t i = 0; i < ClipViewPanel::kQuantizeValues.size(); ++i)
@@ -4453,10 +4605,23 @@ class QuantizeDialogContent final : public juce::Component {
         end_.setToggleState(adjustEnd, juce::dontSendNotification);
         amountLabel_.setText("Amount", juce::dontSendNotification);
         amount_.setTitle("Amount");
-        amount_.setRange(0, 100, 1);
+        amount_.setSliderStyle(juce::Slider::LinearHorizontal);
+        amount_.setRange(0, 100, .1);
+        amount_.textFromValueFunction = [](double strengthValue) {
+            return juce::String(strengthValue, strengthValue == std::floor(strengthValue) ? 0 : 1);
+        };
         amount_.setTextValueSuffix("%");
         amount_.setValue(strength, juce::dontSendNotification);
-        amount_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 54, 22);
+        amount_.setTextBoxStyle(juce::Slider::TextBoxRight, true, 54, 22);
+        amount_.enableValueEdits(100., 1.);
+        amount_.applyInputSettings(settings);
+        amount_.valueFromTextFunction = [this](const juce::String &entered) {
+            const auto text = entered.trim().trimCharactersAtEnd("%").trimEnd().toStdString();
+            return decimal::parse(text).value_or(amount_.getValue());
+        };
+        amount_.valueEntryBounds = [this] {
+            return amount_.getLocalBounds().removeFromRight(54).withSizeKeepingCentre(54, 22);
+        };
         for (auto *child : std::initializer_list<juce::Component *>{&gridLabel_, &grid_, &adjustLabel_, &start_, &end_,
                                                                    &amountLabel_, &amount_, &cancel_, &ok_})
             addAndMakeVisible(child);
@@ -4487,7 +4652,7 @@ class QuantizeDialogContent final : public juce::Component {
     juce::Label gridLabel_, adjustLabel_, amountLabel_;
     juce::ComboBox grid_;
     juce::ToggleButton start_{"Start"}, end_{"End"};
-    juce::Slider amount_{juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight};
+    ValueSlider amount_;
     juce::TextButton cancel_{"Cancel"}, ok_{"OK"};
 };
 } // namespace
@@ -4495,7 +4660,7 @@ bool ClipViewPanel::showQuantizeSettings(std::function<bool()> apply) {
     if (!onQuantizeSettings && !root.getPeer())
         return false;
     auto content = std::make_unique<QuantizeDialogContent>(static_cast<int>(quantizeValue_) + 1, quantizeStarts,
-        quantizeEnds, quantizeAmount, [safe = SafePointer<ClipViewPanel>(this), apply = std::move(apply)](
+        quantizeEnds, quantizeAmount, root.commandSettings(), [safe = SafePointer<ClipViewPanel>(this), apply = std::move(apply)](
             int grid, bool starts, bool ends, int amount) {
         if (safe == nullptr)
             return;
@@ -4557,8 +4722,11 @@ void ClipViewPanel::numberChanged(Field field, bool typed) {
         keepSettings();
 }
 void ClipViewPanel::visibilityChanged() {
-    if (!isVisible())
+    if (!isVisible()) {
         envelopes.cancelGesture();
+        closeEditor();
+        cancelFieldDrag();
+    }
 }
 void ClipViewPanel::showEnvelopes(bool show) {
     if ((show && !midi()) || envelopesShown_ == show)
@@ -4595,6 +4763,7 @@ void ClipViewPanel::resized() {
     notes.setVisible(midi() && !envelopesShown());
     envelopes.setBounds(editorArea());
     envelopes.setVisible(envelopesShown());
+    layoutValueFields();
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
     details_.reset();
@@ -4788,10 +4957,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         resized();
         if (other) {
             closeEditor();
-            if (pressed_ == Field::Gain || pressed_ == Field::Pitch || pressed_ == Field::Detune) {
-                pressed_ = Field::None;
-                dragged_ = false;
-            }
+            cancelFieldDrag();
             notes.select({});
             if (midi())
                 notes.showClip();
@@ -4864,6 +5030,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         if (!fieldEnabled(editing_))
             closeEditor();
         sample.updateSource();
+        layoutValueFields();
     }
     fitArrangementSelection(reader);
     sample.frame();
@@ -4968,7 +5135,7 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
             out.signature = juce::String(s.first) + " / " + juce::String(s.second);
         } else if (pressed_ == Field::Length) {
             out.length = lengthText(adjustedTicks(pressed_, pressPart_, dragSteps_), meter_);
-        } else if (pressed_ != Field::Gain && pressed_ != Field::Pitch && pressed_ != Field::Detune) {
+        } else if (pressed_ == Field::Start || pressed_ == Field::End || pressed_ == Field::Position) {
             auto &shown = pressed_ == Field::Start ? out.start : pressed_ == Field::End ? out.end : out.position;
             shown = unwarpedTimeField(pressed_)
                 ? sourceClockText(adjustedMilliseconds(pressed_, pressPart_, dragSteps_))
@@ -5097,6 +5264,8 @@ bool ClipViewPanel::scrollColumn(int to) {
         return false;
     // A field open for typing closes when the column moves under it.
     closeEditor();
+    cancelFieldDrag();
+    layoutValueFields();
     repaint();
     return true;
 }
@@ -5221,6 +5390,7 @@ void ClipViewPanel::setToolsTab(int tab) {
     toolsTab_ = std::clamp(tab, 0, kToolTabs - 1);
     scroll_ = columnScroll();
     closeEditor();
+    layoutValueFields();
     repaint();
 }
 juce::Rectangle<int> ClipViewPanel::tabBox(int tab) const noexcept {
@@ -5653,7 +5823,7 @@ ClipViewPanel::Field ClipViewPanel::fieldAt(juce::Point<int> at) const noexcept 
                              Field::Transpose, Field::VelocityAmount, Field::VelocityPercent, Field::VelocityLow,
                              Field::VelocityHigh, Field::Voices, Field::RandomAmount, Field::RampStart, Field::RampEnd,
                              Field::FilterA, Field::FilterB, Field::FilterC, Field::QuantizeAmount, Field::QuantizeSwing,
-                             Field::Interval, Field::Stretch, Field::Gain, Field::Pitch, Field::Detune})
+                             Field::Interval, Field::Stretch, Field::Gain, Field::SourceTempo, Field::Pitch, Field::Detune})
         if (fieldEnabled(field) && fieldBox(field).contains(at) && (midi() || field != Field::Transpose))
             return field;
     return Field::None;
@@ -5740,7 +5910,7 @@ bool ClipViewPanel::setPitch(Field field, int value, bool relative) {
     return true;
 }
 double ClipViewPanel::draggedGain() const noexcept {
-    return std::clamp(details_->gainDb + dragSteps_, -kClipGainLimitDb, kClipGainLimitDb);
+    return std::clamp(details_->gainDb + dragAmount_, -kClipGainLimitDb, kClipGainLimitDb);
 }
 bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     if (!details_)
@@ -5791,7 +5961,9 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     {
         int low = 0, high = 0;
         if (auto *value = plainField(field, &low, &high)) {
-            const auto trimmed = typed.trim().upToFirstOccurrenceOf(" ", false, false);
+            auto trimmed = typed.trim().upToFirstOccurrenceOf(" ", false, false);
+            if (field == Field::VelocityPercent || field == Field::QuantizeAmount || field == Field::QuantizeSwing)
+                trimmed = trimmed.trimCharactersAtEnd("%");
             if (trimmed.isEmpty() || !trimmed.containsOnly("+-0123456789") || trimmed.lastIndexOfAnyOf("+-") > 0 ||
                 trimmed.length() > 5 || !trimmed.containsAnyOf("0123456789")) {
                 root.say("Type a whole number.");
@@ -6008,7 +6180,7 @@ juce::String ClipViewPanel::fieldText(Field field) {
         return {};
     }
 }
-void ClipViewPanel::openEditor(Field field, int part) {
+void ClipViewPanel::openEditor(Field field, int part, juce::juce_wchar first) {
     // A field of a scrolled column comes whole into view before it opens.
     if (const auto view = columnArea(), box = fieldBox(field); !view.isEmpty() && field != Field::Name && !box.isEmpty() && box.getRight() <= view.getRight()) {
         if (box.getY() < view.getY() + 2)
@@ -6021,26 +6193,39 @@ void ClipViewPanel::openEditor(Field field, int part) {
     editorReading_ = fieldText(field);
     editor_.setBounds(fieldBox(field));
     editor_.setJustification(field == Field::Name ? juce::Justification::centredLeft : juce::Justification::centredRight);
-    editor_.setText(editorReading_, false);
+    editor_.setText(first == 0 ? editorReading_ : juce::String::charToString(first), false);
     editor_.setVisible(true);
-    editor_.selectAll();
     focusIfShowing(editor_);
+    if (first == 0)
+        editor_.selectAll();
+    else
+        editor_.moveCaretToEnd();
 }
 void ClipViewPanel::closeEditor() {
     editing_ = Field::None;
     editor_.setVisible(false);
 }
 bool ClipViewPanel::FieldEditor::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::returnKey || key == juce::KeyPress::escapeKey) {
+        const auto finish = key == juce::KeyPress::returnKey ? onReturnKey : onEscapeKey;
+        if (finish)
+            finish();
+        return true;
+    }
     return owner_.stepEditedField(key) || juce::TextEditor::keyPressed(key);
 }
 bool ClipViewPanel::stepEditedField(const juce::KeyPress &key) {
-    if (key != juce::KeyPress::upKey && key != juce::KeyPress::downKey)
+    const auto code = key.getKeyCode();
+    if (code != juce::KeyPress::upKey && code != juce::KeyPress::downKey)
         return false;
     const auto field = editing_;
-    if (key.getModifiers().isAnyModifierKeyDown() || !details_ || field == Field::None || field == Field::Name ||
+    const auto mods = key.getModifiers();
+    if (mods.withoutFlags(juce::ModifierKeys::shiftModifier).isAnyModifierKeyDown() ||
+        !details_ || field == Field::None || field == Field::Name ||
         editor_.getText() != editorReading_)
         return false;
-    adjustField(field, editPart_, key == juce::KeyPress::upKey ? 1 : -1);
+    if (auto &slider = valueFields_[static_cast<std::size_t>(field)])
+        slider->stepBy(editPart_, (code == juce::KeyPress::upKey ? 1. : -1.) * ValueSlider::fineScale(mods));
     // Leave the editor on the same part for repeated keys or subsequent typing.
     if (editing_ == field && details_) {
         editorReading_ = fieldText(field);
@@ -6050,9 +6235,7 @@ bool ClipViewPanel::stepEditedField(const juce::KeyPress &key) {
     return true;
 }
 void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
-    pressed_ = Field::None;
-    dragged_ = false;
-    dragSteps_ = 0;
+    scalePressed_ = false;
     if (details_ && e.mods.isPopupMenu() && titleArea().contains(e.getPosition())) {
         juce::Component::SafePointer<ClipViewPanel> safe(this);
         titleMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(), [safe](int item) {
@@ -6131,10 +6314,6 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
                         safe->chooseWarpMode(item);
                 });
         }
-        return;
-    }
-    if (fieldBox(Field::SourceTempo).contains(at)) {
-        openEditor(Field::SourceTempo);
         return;
     }
     for (const bool doubleTempo : {false, true}) {
@@ -6285,15 +6464,8 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
             });
         return;
     }
-    // A field: a drag changes it, by bars, beats or sixteenths as the part of the field grabbed; a
-    // click opens it for typing.
-    pressed_ = fieldAt(at);
-    if (pressed_ != Field::None) {
-        const auto box = fieldBox(pressed_);
-        pressAt_ = at;
-        pressPart_ = pressed_ == Field::Signature ? (at.x < box.getCentreX() ? 0 : 1)
-                                                  : std::clamp((at.x - box.getX()) * 3 / std::max(1, box.getWidth()), 0, 2);
-    }
+    scalePressed_ = fieldAt(at) == Field::Scale;
+    scaleRoots_ = scalePressed_ && fieldPart(Field::Scale, at.x) == 0;
 }
 void ClipViewPanel::mouseDrag(const juce::MouseEvent &e) {
     if (edgeDrag_) {
@@ -6310,20 +6482,6 @@ void ClipViewPanel::mouseDrag(const juce::MouseEvent &e) {
         if (const int room = columnArea().getHeight() - scrollThumb().getHeight(); room > 0)
             scrollColumn(thumbScroll_ + (e.y - thumbFrom_) * columnScrollLimit() / room);
         return;
-    }
-    if (pressed_ == Field::None)
-        return;
-    if (pressed_ == Field::Scale)
-        return;
-    const int along = pressed_ == Field::Gain ? e.x - pressAt_.x : 0;
-    const int steps = (pressAt_.y - e.y + along) / 4;
-    if (steps != 0)
-        dragged_ = true;
-    if (steps != dragSteps_) {
-        dragSteps_ = steps;
-        if (pressed_ == Field::Gain && audio())
-            draggedGainText_ = clipGainText(draggedGain());
-        repaint();
     }
 }
 std::int64_t ClipViewPanel::adjustedTicks(Field field, int part, int steps) const noexcept {
@@ -6355,13 +6513,21 @@ std::pair<std::int64_t, std::int64_t> ClipViewPanel::adjustedSignature(int part,
     }
     return {numerator, denominator};
 }
-void ClipViewPanel::adjustField(Field field, int part, int steps) {
+void ClipViewPanel::adjustField(Field field, int part, double amount) {
+    if (amount == 0.)
+        return;
+    const int steps = static_cast<int>(amount);
     if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
         *value = std::clamp(*value + steps, low, high);
         repaint();
         numberChanged(field, false);
     } else if (field == Field::Gain) {
-        setGain(details_->gainDb + steps);
+        setGain(details_->gainDb + amount);
+    } else if (field == Field::SourceTempo) {
+        const auto bpm = sample.sourceBpm();
+        const auto *tempo = root.reader().tempo();
+        const auto fallback = tempo ? tempo->bpmAt(details_->posTicks.value_or(0)) : 120.;
+        setWarp(true, std::clamp((bpm > 0. ? bpm : fallback) + amount, .01, 999.99));
     } else if (field == Field::Pitch || field == Field::Detune) {
         setPitch(field, steps, true);
     } else if (field == Field::Transpose) {
@@ -6378,21 +6544,73 @@ void ClipViewPanel::adjustField(Field field, int part, int steps) {
         setField(field, adjustedTicks(field, part, steps));
     }
 }
+bool ClipViewPanel::resetField(Field field) {
+    if (!details_ || !fieldEnabled(field))
+        return true;
+    if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
+        int initial = low;
+        switch (field) {
+        case Field::VelocityAmount: initial = 10; break;
+        case Field::VelocityPercent: initial = 50; break;
+        case Field::VelocityHigh: initial = 127; break;
+        case Field::Voices: initial = 4; break;
+        case Field::Interval: initial = 7; break;
+        case Field::RandomAmount: initial = 20; break;
+        case Field::RampStart:
+        case Field::RampEnd:
+        case Field::QuantizeAmount: initial = 100; break;
+        case Field::FilterA:
+            if (filter_ == NoteFilter::Count)
+                initial = NoteFilters{}.every;
+            break;
+        case Field::FilterB:
+            if (filter_ == NoteFilter::Velocity || filter_ == NoteFilter::Chance)
+                initial = high;
+            else if (filter_ == NoteFilter::Duration)
+                initial = 4;
+            break;
+        default: break;
+        }
+        if (*value != initial) {
+            *value = initial;
+            numberChanged(field, false);
+            repaint();
+        }
+        return true;
+    }
+    switch (field) {
+    case Field::Gain: return setGain(0.);
+    case Field::Pitch:
+    case Field::Detune: return setPitch(field, 0, false);
+    case Field::Start: return setField(field, 0);
+    case Field::End:
+        return setField(field, audio() ? sample.sourceEnd_ : details_->startMarkerTicks + details_->lengthTicks.value_or(0));
+    case Field::Position: return setField(field, details_->startMarkerTicks);
+    case Field::Length:
+        return setField(field, std::max<std::int64_t>(1, endMarkerOf(*details_) - details_->loopStartTicks));
+    case Field::Signature: {
+        const auto inherit = [](const engine::ClipDetails &clip) {
+            TrackEdit edit;
+            if (clip.signature.local)
+                edit.ops.push_back(track_edits_detail::op("clip.setTimeSignature", {{"id", clip.id}}, "Change Clip Time Signature"));
+            return edit;
+        };
+        return audio() ? commit(inherit(*details_)) : commitForAll(inherit);
+    }
+    case Field::SourceTempo: {
+        const auto *tempo = root.reader().tempo();
+        const auto bpm = sample.sourceBpm();
+        const auto initial = tempo ? tempo->bpmAt(details_->posTicks.value_or(0)) : 120.;
+        return bpm <= 0. || std::abs(bpm - initial) < .01 || setWarp(true, initial);
+    }
+    default: return true; // Transpose and Stretch always return to their defaults after applying.
+    }
+}
 void ClipViewPanel::mouseUp(const juce::MouseEvent &) {
     if (std::exchange(edgeDrag_, false) || std::exchange(thumbDrag_, false))
         return;
-    const auto field = std::exchange(pressed_, Field::None);
-    const bool dragged = std::exchange(dragged_, false);
-    const int steps = std::exchange(dragSteps_, 0);
-    if (field == Field::None || !details_)
-        return;
-    if (field == Field::Scale)
-        // The root's part of the field opens the root notes; the rest, the scales.
-        showScaleMenu(pressPart_ == 0);
-    else if (!dragged)
-        openEditor(field, pressPart_);
-    else
-        adjustField(field, pressPart_, steps);
+    if (std::exchange(scalePressed_, false) && details_)
+        showScaleMenu(scaleRoots_);
 }
 std::vector<juce::Rectangle<int>> ClipViewPanel::textAreas() const {
     auto out = labels_;
@@ -6751,7 +6969,12 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         controls::button(g, warp.toFloat(), node_->audio->warpEnabled ? controls::ButtonState::On : controls::ButtonState::Rest,
                          "Warp", look::fontSmall);
     if (const auto box = fieldBox(Field::SourceTempo); !box.isEmpty()) {
-        const auto bpm = sample.sourceBpm();
+        double bpm = sample.sourceBpm();
+        if (pressed_ == Field::SourceTempo && dragged_) {
+            const auto *tempo = root.reader().tempo();
+            const auto fallback = tempo ? tempo->bpmAt(details_->posTicks.value_or(0)) : 120.;
+            bpm = std::clamp((bpm > 0. ? bpm : fallback) + dragAmount_, .01, 999.99);
+        }
         controls::valueBox(g, box.toFloat(), bpm > 0 ? juce::String(bpm, 2) + " BPM" : "Source BPM",
                            std::nullopt, look::fontSmall);
         labels_.push_back(box);

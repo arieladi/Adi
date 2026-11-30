@@ -8,8 +8,84 @@
 #pragma once
 #include "ui_look.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
+namespace adi::settings { class AppSettings; }
+namespace adi::ui {
+class ValueEntry;
+
+// Numeric controls share input mechanics. Their range, presentation, units and
+// commit callbacks still belong to the control's existing owner.
+class ValueSlider : public juce::Slider, private juce::Timer {
+  public:
+    ValueSlider();
+    ~ValueSlider() override;
+    void enableValueEdits(std::optional<double> defaultValue, double step = 0.);
+    void setValueDefault(std::optional<double> value) noexcept { default_ = value; }
+    void applyInputSettings(const settings::AppSettings &settings) noexcept { settings_ = &settings; }
+    void setInputSettingsSource(std::function<const settings::AppSettings &()> source) { settingsSource_ = std::move(source); }
+    void setTypedEntryOnClick(bool enabled) noexcept { entryOnClick_ = enabled; }
+    void setAllowsFocuslessClickEntry(bool enabled) noexcept { focuslessClickEntry_ = enabled; }
+    bool resetValue();
+    bool setValueAsEdit(double);
+    bool resetting() const noexcept { return resetting_; }
+    bool isDiscreteEdit() const noexcept { return discrete_; }
+    bool isValueDragging() const noexcept { return drag_ != nullptr; }
+    static double fineScale(const juce::ModifierKeys &mods) noexcept { return mods.isShiftDown() ? .1 : 1.; }
+
+    std::function<juce::Rectangle<int>()> valueEntryBounds;
+    std::function<void(juce::juce_wchar)> onValueEntry;
+    std::function<void()> onValueFocus;
+    std::function<bool()> allowValueReset, onValueReset;
+    std::function<bool(double)> onValueStep;
+    std::function<bool(const juce::KeyPress &)> beforeValueKey;
+
+    bool keyPressed(const juce::KeyPress &) override;
+    void lookAndFeelChanged() override;
+    void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
+
+  private:
+    class DragNotification;
+    enum class DragAxis { Horizontal, Vertical, Both, Rotary };
+    enum class SliderMode { Relative, Jump, Touch, Ramp };
+    struct FineKeyValue { double target, displayed; };
+    void timerCallback() override;
+    void cancelClickAction() noexcept;
+    void giveValueFocus();
+    void openValueEntry(juce::juce_wchar first);
+    void startValueDrag();
+    void applyDragProportion(double next);
+    bool discreteEdit(bool reset, const std::function<bool()> &change);
+    bool isResetClick(const juce::ModifierKeys &) const;
+    bool opensOnClick() const;
+    juce::Label *valueLabel() const noexcept;
+    void configureValueLabel();
+    const settings::AppSettings *inputSettings() const;
+    double proportionAt(juce::Point<float>) const;
+    double mouseDelta(juce::Point<float>) const;
+
+    const settings::AppSettings *settings_ = nullptr;
+    std::function<const settings::AppSettings &()> settingsSource_;
+    std::optional<double> default_, jumpTo_, rampTo_, clickValue_;
+    std::optional<FineKeyValue> fineKeyValue_;
+    std::unique_ptr<ValueEntry> valueEntry_;
+    std::unique_ptr<DragNotification> drag_;
+    std::optional<juce::MouseInputSource> unboundedMouse_;
+    juce::Point<float> last_;
+    DragAxis axis_ = DragAxis::Horizontal;
+    double step_ = 0., proportion_ = 0., rampFine_ = 1.;
+    bool editsEnabled_ = false, entryOnClick_ = false;
+    bool pressed_ = false, moved_ = false, touchAccepted_ = true, positionalDrag_ = false;
+    bool clickEntry_ = false, labelEntry_ = false, focuslessClickEntry_ = false;
+    bool resetting_ = false, discrete_ = false, penTablet_ = false;
+};
+} // namespace adi::ui
+
 namespace adi::ui::controls {
 // Opt in only for controls whose glyph does not already name the action.
 inline const juce::Identifier iconTooltip{"adiIconTooltip"};

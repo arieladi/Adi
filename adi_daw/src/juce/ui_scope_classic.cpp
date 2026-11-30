@@ -6,6 +6,7 @@
 #include "smexoscope/widgets/MultiStateButton.h"
 #include "smexoscope/widgets/TextElement.h"
 #include "smexoscope/widgets/WaveDisplay.h"
+#include "ui_value_entry.hpp"
 #include <array>
 #include <optional>
 #include <cmath>
@@ -24,6 +25,25 @@ dsp::TriggeredScope::Settings ClassicScopeControls::settings() const noexcept {
 namespace {
 juce::Image image(const char *data, int bytes) {
     return juce::ImageCache::getFromMemory(data, bytes);
+}
+// The faceplate's text and the sample/threshold controls express the DSP's
+// physical units. The original filmstrips still take the normalized position.
+void logarithmicEntry(ValueSlider &control, double offset, double slope, std::function<double()> scale) {
+    control.textFromValueFunction = [offset, slope, scale](double normalized) {
+        const double units = scale();
+        return units > 0. ? juce::String(units * std::pow(10., offset + slope * normalized), 6)
+                          : juce::String(normalized, 3);
+    };
+    control.valueFromTextFunction = [&control, offset, slope, scale = std::move(scale)](const juce::String &text) {
+        if (const auto value = valueNumber(text)) {
+            const double units = scale();
+            if (units <= 0.)
+                return *value;
+            if (*value > 0.)
+                return (std::log10(*value / units) - offset) / slope;
+        }
+        return control.getValue();
+    };
 }
 // The original filmstrip component cycles on press. Publish the change once,
 // without polling a host parameter on a second timer.
@@ -45,7 +65,7 @@ struct FilmButton final : MultiStateButton {
 struct ClassicScopePanel::Face final : juce::Component {
     using Trigger = dsp::TriggeredScope::Trigger;
     using Column = dsp::TriggeredScope::Column;
-    explicit Face(ClassicScopePanel &owner) : ownerPanel(owner) {
+    Face(ClassicScopePanel &owner, bool interactive) : ownerPanel(owner) {
         setOpaque(true);
         addAndMakeVisible(wave);
         wave.setTitle("Waveform ruler");
@@ -66,11 +86,26 @@ struct ClassicScopePanel::Face final : juce::Component {
         setup(speedText, "Trigger frequency", {698, 174, 34, 12});
         setup(holdText, "Holdoff in samples", {765, 174, 34, 12});
         trigger.setNumStates(4);
-        for (juce::Slider *s : std::array<juce::Slider *, 5>{&time, &amp, &speed, &hold, &level})
+        const auto unit = [] { return 1.; };
+        logarithmicEntry(time, 1.5, -5., unit);
+        logarithmicEntry(amp, -3., 6., unit);
+        logarithmicEntry(speed, -5., 2.5, [this] { return model.sampleRate; });
+        logarithmicEntry(hold, 0., 4., unit);
+        level.textFromValueFunction = [](double value) { return juce::String(value * 2. - 1., 3); };
+        level.valueFromTextFunction = [this](const juce::String &text) {
+            if (const auto threshold = valueNumber(text))
+                return (*threshold + 1.) * .5;
+            return level.getValue();
+        };
+        for (auto *s : valueControls()) {
+            s->setWantsKeyboardFocus(interactive);
             s->onValueChange = [this] { changed(); };
+        }
         for (auto *b : {&trigger, &sync, &dc, &channel}) b->onChange = [this] { changed(); };
         freeze.onChange = [this] { if (ownerPanel.onFreeze) ownerPanel.onFreeze(freeze.getIndex() != 0); };
     }
+
+    std::array<ValueSlider *, 5> valueControls() noexcept { return {&time, &amp, &speed, &hold, &level}; }
 
     void setup(juce::Component &c, const char *name, juce::Rectangle<int> r) {
         c.setTitle(name); addAndMakeVisible(c); c.setBounds(r);
@@ -151,12 +186,16 @@ struct ClassicScopePanel::Face final : juce::Component {
     std::int64_t firstAllowed = 0;
     bool begun = false;
 };
-ClassicScopePanel::ClassicScopePanel() : face_(std::make_unique<Face>(*this)) {
+ClassicScopePanel::ClassicScopePanel(bool interactive) : face_(std::make_unique<Face>(*this, interactive)) {
     setTitle("Classic Scope");
     setInterceptsMouseClicks(false, true);
     addAndMakeVisible(*face_);
 }
 ClassicScopePanel::~ClassicScopePanel() = default;
+void ClassicScopePanel::applyInputSettings(const settings::AppSettings &settings) noexcept {
+    for (auto *slider : face_->valueControls())
+        slider->applyInputSettings(settings);
+}
 void ClassicScopePanel::present(const ClassicScopeControls &v, bool frozen,
                                 const std::shared_ptr<const SharedAnalysis::CaptureResult> &picture, std::int64_t fence) {
     const auto rate = picture ? picture->sampleRate : 0.;
