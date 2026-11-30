@@ -75,15 +75,19 @@ bool valid(const AgentLogEvent& event) {
            event.actor.size() <= kMaxFieldBytes && event.source.size() <= kMaxFieldBytes;
 }
 
-// The system's last error, as text for a diagnostic reason.
+// The system's last error, as text for a diagnostic reason. A step can fail on
+// a check of its own after calls that succeeded (a folder another writer made
+// first leaves "file exists"), so the code may be left over; the text says so.
 std::string systemError() {
 #if defined(_WIN32)
     const auto code = static_cast<int>(GetLastError());
-    return "system error " + std::to_string(code) + " (" + std::system_category().message(code) + ")";
+    const auto message = std::system_category().message(code);
 #else
     const int code = errno;
-    return "errno " + std::to_string(code) + " (" + std::generic_category().message(code) + ")";
+    const auto message = std::generic_category().message(code);
 #endif
+    return "last system error " + std::to_string(code) + " (" + message +
+           "), possibly left by an earlier step that succeeded";
 }
 
 // A reason is built only when the caller asked for one. A refusal on the audio
@@ -184,7 +188,7 @@ bool AgentLog::append(std::string_view projectUuid, const AgentLogEvent& event, 
         if (!locked) return false;
         const auto status = detail::privateFileStatus(file);
         if (status == PrivateFileStatus::Unavailable) {
-            explainWithError(why, "the log file is not an owner-only regular file");
+            explainWithError(why, "the log file or its folder could not be checked or is not owner-only");
             return false;
         }
         if (status == PrivateFileStatus::Missing && !detail::writeConsentFile(file, {})) {
