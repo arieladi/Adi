@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/ui/export_destination.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/render/provisional_delivery.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace adi::ui {
+namespace fs = std::filesystem;
+namespace {
+constexpr std::string_view stagePrefix = ".adi-export-files-";
+constexpr auto stageLock = "owner.lock";
+constexpr auto stageReady = ".adi-export-stage-v1";
+
+std::optional<media::FileRevision> revisionAt(const fs::path& path) {
+    std::error_code error;
+    const auto revision = media::readFileRevision(path, error);
+    if (!revision && error != std::errc::no_such_file_or_directory)
+        throw fs::filesystem_error("Inspect export file", path, error);
+    return revision;
+}
+
+bool ordinaryDirectory(const fs::path& path) {
+    return fs::is_directory(fs::symlink_status(path)) && fs::canonical(path) == path;
+}
+
+bool numberedJob(std::string_view name) {
+    return !name.empty() && std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+bool ordinaryRenderPayload(const fs::path& job) {
+    if (!ordinaryDirectory(job))
+        return false;
+    for (const auto& entry : fs::directory_iterator(job)) {
+        if (fs::is_regular_file(entry.symlink_status()))
+            continue;
+        if (!media::pathUtf8(entry.path().filename()).starts_with(".adi-render-") || !ordinaryDirectory(entry.path()))
+            return false;
+        for (const auto& work : fs::directory_iterator(entry.path()))
+            if (!fs::is_regular_file(work.symlink_status()))
+                return false;
+    }
+    return true;
+}
+
+void sweepStage(const fs::path& stage) {
+    // Markerless stages can belong to a running older application. Their
+    // names alone cannot authorize any cleanup.
+    const auto ready = stage / stageReady;
+    if (!ordinaryDirectory(stage) || !ordinaryDirectory(ready) || !fs::is_empty(ready))
+        return;
+
+    const auto lockPath = stage / stageLock;
+    std::error_code error;
+    const auto revision = media::readFileRevision(lockPath, error);
+    if (!revision || revision->size != 0)
+        return;
+    const auto owner = media::ProjectFileLease::openExclusive(lockPath, error);
+    if (!owner || owner->identity() != revision->identity ||
+        !ordinaryDirectory(stage) || !ordinaryDirectory(ready) || !fs::is_empty(ready) ||
+        media::readFileRevision(lockPath, error) != revision)
+        return;
+
+    std::vector<fs::path> renders;
+    fs::path recovery;
+    for (const auto& entry : fs::directory_iterator(stage)) {
+        const auto name = media::pathUtf8(entry.path().filename());
+        if (name == stageLock || name == stageReady)
+            continue;
+        if (name == "recovery" && ordinaryDirectory(entry.path()))
+            recovery = entry.path();
+        else if (numberedJob(name) && ordinaryRenderPayload(entry.path()))
+            renders.push_back(entry.path());
+        else
+            return;
+    }
+
+    for (const auto& render : renders)
+        fs::remove_all(render);
+    // A partially written recovery copy can look complete. Leave recovery
+    // files in place, without reading or publishing any of them.
+    if (!recovery.empty() && (!ordinaryDirectory(recovery) || !fs::is_empty(recovery) ||
+                              !fs::remove(recovery, error)))
+        return;
+    if (owner->removeExclusive(*revision, error, {})) {
+        fs::remove(ready);
+        fs::remove(stage); // preserve anything new or unexpected in the directory
+    }
+}
+
+void sweepAbandonedStages(const fs::path& directory) noexcept {
+    try {
+        for (const auto& entry : fs::directory_iterator(directory)) {
+            try {
+                if (media::pathUtf8(entry.path().filename()).starts_with(stagePrefix))
+                    sweepStage(entry.path());
+            } catch (...) {
+                // A path may change or be inaccessible during a best-effort sweep.
+            }
+        }
+    } catch (...) {
+        // Failure to enumerate old stages does not prevent a new export.
+    }
+}
+
+fs::path createStage(const fs::path& directory, std::shared_ptr<media::ProjectFileLease>& stageOwner) {
+    static std::atomic<unsigned long long> serial{0};
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        auto path = directory / (std::string(stagePrefix) + std::to_string(tick) + "-" +
+                                 std::to_string(serial.fetch_add(1)));
+        std::error_code error;
+        if (!fs::create_directory(path, error)) {
+            if (error && error != std::errc::file_exists)
+                throw fs::filesystem_error("Create export staging folder", path, error);
+            continue;
+        }
+
+        const auto lockPath = path / stageLock;
+        try {
+            auto created = media::ProjectFileLease::createShared(lockPath, error);
+            if (!created)
+                throw fs::filesystem_error("Create export staging lock", lockPath, error);
+            const auto identity = created->identity();
+            created.reset();
+            auto owner = media::ProjectFileLease::openExclusive(lockPath, error);
+            if (!owner)
+                throw fs::filesystem_error("Lock export staging folder", lockPath, error);
+            if (owner->identity() != identity || !fs::create_directory(path / stageReady))
+                throw std::runtime_error("The export staging folder changed during setup.");
+            // Until this marker exists, scanners must leave an incompletely
+            // initialized stage alone, including during the lease handoff.
+            stageOwner = std::move(owner);
+            return path;
+        } catch (...) {
+            fs::remove(lockPath, error);
+            fs::remove(path, error);
+            throw;
+        }
+    }
+    throw std::runtime_error("Cannot reserve an export staging folder.");
+}
+
+void checkCancellation(std::stop_token stop) {
+    if (stop.stop_requested())
+        throw std::runtime_error("The export was cancelled.");
+}
+
+void appendWarning(std::string& warnings, const std::string& warning) {
+    if (warning.empty())
+        return;
+    if (!warnings.empty())
+        warnings += ' ';
+    warnings += warning;
+}
+
+std::error_code cleanStage(const fs::path& path) noexcept {
+    std::error_code error;
+    if (path.empty())
+        return error;
+    try {
+        fs::remove_all(path, error);
+    } catch (const std::bad_alloc&) {
+        error = std::make_error_code(std::errc::not_enough_memory);
+    } catch (...) {
+        error = std::make_error_code(std::errc::io_error);
+    }
+    return error;
+}
+}
+
+ConfirmedExportDestination confirmExportDestination(const fs::path& path) {
+    if (path.filename().empty())
+        throw std::invalid_argument("The export needs a filename.");
+    auto destination = fs::canonical(fs::absolute(path).parent_path()) / path.filename();
+    auto revision = revisionAt(destination);
+    return {std::move(destination), revision};
+}
+
+ExportDestinationTransaction::ExportDestinationTransaction(fs::path directory)
+    : directory_(fs::canonical(directory)) {
+    sweepAbandonedStages(directory_);
+    stage_ = createStage(directory_, stageOwner_);
+}
+
+ExportDestinationTransaction::~ExportDestinationTransaction() {
+    try {
+        (void)rollback();
+    } catch (...) {
+        // If an explicit rollback could not be attempted, keep private recovery bytes.
+    }
+}
+
+void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
+                                           const std::optional<ConfirmedExportDestination>& confirmed,
+                                           const std::function<bool(const fs::path&)>& moveToTrash,
+                                           std::stop_token stop) {
+    if (settled_ || !jobDirectories_.empty() || jobs.empty())
+        throw std::logic_error("The export must be prepared once and contain at least one file.");
+    checkCancellation(stop);
+    for (const auto& job : jobs)
+        if (fs::canonical(job.directory) != directory_ || job.collision == render::Collision::Replace)
+            throw std::invalid_argument("The export needs one destination folder and an unused output name.");
+    if (confirmed) {
+        const auto& job = jobs.front();
+        const auto& filename = job.exactPcmFilename ? job.exactPcmFilename : job.exactWavFilename;
+        if (jobs.size() != 1 || !filename || confirmed->path != directory_ / media::pathFromUtf8(*filename))
+            throw std::invalid_argument("The export destination no longer matches the confirmed filename.");
+        if (revisionAt(confirmed->path) != confirmed->existing)
+            throw std::runtime_error("The export destination changed after confirmation. Choose it again.");
+    }
+
+    jobDirectories_.reserve(jobs.size());
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        jobDirectories_.push_back(stage_ / std::to_string(i));
+        fs::create_directory(jobDirectories_.back());
+        jobs[i].directory = jobDirectories_.back();
+    }
+    if (!confirmed || !confirmed->existing)
+        return;
+
+    // Do not rely on shell Trash exposing a portable restore API. Keep a
+    // private copy, including the former modification time, until commit.
+    const auto recoveryDirectory = stage_ / "recovery";
+    fs::create_directory(recoveryDirectory);
+    const auto backup = recoveryDirectory / confirmed->path.filename();
+    const auto writeTime = fs::last_write_time(confirmed->path);
+    fs::copy_file(confirmed->path, backup);
+    fs::last_write_time(backup, writeTime);
+    checkCancellation(stop);
+    const auto saved = revisionAt(backup);
+    if (!saved || saved->size != confirmed->existing->size || revisionAt(confirmed->path) != confirmed->existing)
+        throw std::runtime_error("The export destination changed while its recovery copy was made. Choose it again.");
+    replacement_ = confirmed;
+    recovery_ = backup;
+    checkCancellation(stop);
+    if (!moveToTrash || !moveToTrash(confirmed->path)) {
+        checkCancellation(stop);
+        throw std::runtime_error("The existing export could not be moved to the Trash.");
+    }
+    if (revisionAt(confirmed->path))
+        throw std::runtime_error("A file occupies the export destination after moving the former output to the Trash.");
+    checkCancellation(stop);
+}
+
+std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& entries, std::stop_token stop,
+                                                  media::PublicationReceiptHooks hooks) {
+    constexpr auto collision = "The export destination already exists.";
+    if (settled_ || entries.empty() || entries.size() != jobDirectories_.size() || !published_.empty())
+        throw std::logic_error("The export must be prepared before delivery.");
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        const auto& result = entry.result;
+        if (entry.job.collision == render::Collision::Replace || result.state != render::JobState::Completed ||
+            result.output.parent_path() != jobDirectories_[i] ||
+            !revisionAt(result.output))
+            throw std::runtime_error("The export has an incomplete or missing staged file.");
+    }
+
+    published_.reserve(entries.size());
+    const auto recoveryDirectory = stage_ / "recovery";
+    fs::create_directory(recoveryDirectory);
+    std::string warnings;
+    for (auto& entry : entries) {
+        checkCancellation(stop);
+        const auto source = entry.result.output;
+        render::Result delivery;
+        delivery.output = directory_ / source.filename();
+        render::detail::prepareOutput(delivery, entry.job.collision, render::pcmSuffix(entry.job.container), collision);
+        const auto displaced = recoveryDirectory / (".delivery-" + std::to_string(published_.size()));
+        auto& publication = published_.emplace_back(Publication{
+            delivery.output, displaced, media::PublicationReceipt(displaced)});
+        render::detail::publishOutput(source, delivery, publication.receipt, hooks, collision);
+        if (publication.receipt.inspect())
+            throw std::runtime_error("An export file changed during delivery.");
+        appendWarning(warnings, delivery.publication->warning);
+        entry.result.output = std::move(delivery.output);
+        entry.result.publication = std::move(delivery.publication);
+        entry.job.directory = directory_;
+    }
+
+    checkCancellation(stop);
+    readyToCommit_ = true;
+    return warnings;
+}
+
+bool ExportDestinationTransaction::commit(std::stop_token stop, std::error_code* cleanupError) noexcept {
+    if (settled_ || !readyToCommit_ || stop.stop_requested())
+        return false;
+    settled_ = true;
+    published_.clear();
+    const auto error = cleanOwnedStage(false);
+    if (cleanupError)
+        *cleanupError = error;
+    return true;
+}
+
+std::error_code ExportDestinationTransaction::cleanOwnedStage(bool keepRecovery) noexcept {
+    std::error_code error;
+    for (const auto& directory : jobDirectories_) {
+        const auto removed = cleanStage(directory);
+        if (!error)
+            error = removed;
+    }
+    if (!keepRecovery && !error) {
+        try {
+            error = cleanStage(stage_ / "recovery");
+        } catch (...) {
+            error = std::make_error_code(std::errc::not_enough_memory);
+        }
+    }
+    stageOwner_.reset();
+    // A Win reader or filesystem can delay private cleanup. Keep the
+    // ownership markers for the next sweep until the payloads have gone.
+    if (!keepRecovery && !error)
+        error = cleanStage(stage_);
+    return error;
+}
+
+std::string ExportDestinationTransaction::rollback() {
+    if (settled_)
+        return {};
+    bool keepRecovery = false;
+    for (auto it = published_.rbegin(); it != published_.rend(); ++it) {
+        it->rollbackError = it->receipt.rollback();
+        keepRecovery |= it->receipt.retainsDisplacedFile();
+        it->receipt.release();
+    }
+
+    bool keepFormerExport = false, restorationSyncFailed = false;
+    if (replacement_ && !recovery_.empty()) {
+        std::error_code error;
+        const auto& path = replacement_->path;
+        const auto present = media::readFileRevision(path, error);
+        if (!present && error == std::errc::no_such_file_or_directory) {
+            const auto restored = media::publishFile(recovery_, path, {}, media::PublishPolicy::AtomicOnly);
+            keepFormerExport = restored.status != media::PublishStatus::published;
+            restorationSyncFailed = !keepFormerExport && !restored.durabilityConfirmed;
+        } else {
+            keepFormerExport = present != replacement_->existing;
+        }
+        keepRecovery |= keepFormerExport;
+    }
+    settled_ = true;
+    const auto cleanupError = cleanOwnedStage(keepRecovery);
+
+    // Every disk action is settled before allocating any diagnostic text.
+    std::string warnings;
+    for (const auto& publication : published_) {
+        if (publication.rollbackError)
+            appendWarning(warnings, "A delivered path could not be cleared safely: " + media::pathUtf8(publication.path) + ".");
+        if (publication.receipt.retainsDisplacedFile())
+            appendWarning(warnings, "A file moved during rollback is at " + media::pathUtf8(publication.recovery) + ".");
+    }
+    published_.clear();
+    if (keepFormerExport)
+        appendWarning(warnings, "The former export could not be restored at " + media::pathUtf8(replacement_->path) +
+                                    "; its recovery copy is at " + media::pathUtf8(recovery_) + ".");
+    if (restorationSyncFailed)
+        appendWarning(warnings, "The former export was restored, but its directory sync could not be confirmed.");
+    if (cleanupError)
+        appendWarning(warnings, "Could not remove export staging at " + media::pathUtf8(stage_) +
+                                    " (" + cleanupError.message() + ").");
+    return warnings;
+}
+
+} // namespace adi::ui

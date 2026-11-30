@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "blake3.hpp"
 #include <array>
 #include <filesystem>
 #include <functional>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+namespace adi { class Store; }
 namespace adi::media {
 // Atomic replacement for optional app-owned cache data, same filesystem only.
 // The source is private and closed. No exclusive-copy fallback exposes partial
@@ -41,6 +43,13 @@ struct FileRevision {
 /// Like readFileIdentity, but refuses a final symlink or reparse point.
 [[nodiscard]] std::optional<FileRevision> readFileRevision(const std::filesystem::path&,
                                                           std::error_code&) noexcept;
+struct FileRevisionDigest {
+    HashResult hash;
+    std::optional<FileRevision> revision;
+};
+/// Read the digest and its cacheable revision through the same open file.
+/// Symlinks and storage without a reliable revision still produce an uncached digest.
+[[nodiscard]] FileRevisionDigest blake3FileWithRevision(const std::filesystem::path&, std::stop_token) noexcept;
 // Roll back a publication by object identity on the owner thread. Missing
 // paths are already clean. Windows uses an exclusive DELETE handle. POSIX
 // atomically captures into a private sibling directory and checks the leaf
@@ -73,8 +82,11 @@ public:
     bool removeCreated(std::error_code&,
                        const std::function<std::error_code()>& validate = {}) noexcept;
 private:
+    friend class ::adi::Store;
     struct Impl;
     explicit ProjectFileLease(std::unique_ptr<Impl>);
+    // Adopt creation ownership only for a project just published by the Store.
+    bool adoptPublished(const FileIdentity&) noexcept;
     static std::shared_ptr<ProjectFileLease> open(const std::filesystem::path&, bool create,
                                                  bool exclusive, std::error_code&) noexcept;
     std::unique_ptr<Impl> impl_;

@@ -4,14 +4,17 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/automation_time_edit.hpp"
 #include "adi/automation_clipboard.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/note_stream_detail.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -114,7 +117,7 @@ Payload& ensurePlayback(Store& store,Payload& image) {
 }
 void retainDetails(edit::RowEdits& plan,const Payload& image) {
     const auto id=detail::signedInteger(image.at("id"));
-    for(const char* table:{"clip_playback_details","clip_warp_fade_domains"})
+    for(const char* table:{"clip_playback_details","clip_warp_fade_domains",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
 }
@@ -289,10 +292,73 @@ void keepRight(Payload& image,const ImageCut& cut) {
         (*clock)["content_offset_ns"]=*cut.rightOffsetNs;
     }
 }
+std::int64_t sourceSampleRate(Store& store,std::int64_t id);
+std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
+    if(begin>=0 && end>begin && position>=end)
+        return begin+(position-begin)%(end-begin);
+    return position;
+}
+std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
+    const auto& sources=image.at("children").at("audio_clips");
+    if(sources.empty())return std::nullopt;
+    const auto& source=sources.front();
+    const auto frames=detail::signedInteger(source.at("src_len_frames"));
+    const auto start=detail::signedInteger(source.at("src_start_frames"));
+    if(start<0 || frames<=0)return std::nullopt;
+    const double firstFrame=static_cast<double>(start);
+    const auto& clip=image.at("row");
+    const bool reversed=source.at("reverse")!=0;
+    const bool looping=clip.at("loop_enabled")!=0;
+    if(source.at("warp_enabled")!=0) {
+        if(!source.at("warp_markers").is_binary())return std::nullopt;
+        const auto& bytes=source.at("warp_markers").get_binary();
+        const auto map=audio::readWarpMap(std::as_bytes(std::span(bytes)),static_cast<std::uint64_t>(frames));
+        if(!map)return std::nullopt;
+        const auto lastTick=map.markers.back().tick;
+        auto tick=cut.rightOffsetTicks;
+        if(looping && !clip.at("loop_len_ticks").is_null()) {
+            const auto begin=detail::signedInteger(clip.at("loop_start_ticks"));
+            const auto end=edit::addTime(begin,detail::signedInteger(clip.at("loop_len_ticks")));
+            if(end<=lastTick)tick=wrapCut(tick,begin,end);
+        }
+        if(tick<0 || tick>lastTick)return std::nullopt;
+        if(reversed)tick=lastTick-tick;
+        const auto next=std::lower_bound(map.markers.begin(),map.markers.end(),tick,
+            [](const WarpMarker& marker,std::int64_t at){return marker.tick<at;});
+        if(next->tick==tick)return firstFrame+static_cast<double>(next->sourceFrame);
+        const auto& before=*(next-1);
+        const auto fraction=static_cast<double>(tick-before.tick)/static_cast<double>(next->tick-before.tick);
+        return firstFrame+std::lerp(static_cast<double>(before.sourceFrame),static_cast<double>(next->sourceFrame),fraction);
+    }
+    if(!cut.rightOffsetNs)return std::nullopt;
+    auto offset=*cut.rightOffsetNs;
+    if(looping) {
+        const auto* clock=playback(image);
+        if(clock && !clock->at("loop_begin_ns").is_null() && !clock->at("loop_end_ns").is_null())
+            offset=wrapCut(offset,detail::signedInteger(clock->at("loop_begin_ns")),
+                           detail::signedInteger(clock->at("loop_end_ns")));
+    }
+    double sourceRate=0;
+    try {
+        sourceRate=static_cast<double>(sourceSampleRate(store,detail::signedInteger(source.at("media_id"))));
+    } catch(const std::exception&) {
+        // Missing media with no known rate can still be split. Both pieces
+        // retain their untouched source curve when the file becomes available.
+        return std::nullopt;
+    }
+    const double rate=audio::pitchedSampleRate(sourceRate,source.at("transpose_semis").get<double>());
+    const double frame=static_cast<double>(offset)*1e-9*rate;
+    if(rate<=0 || frame<0 || frame>static_cast<double>(frames))return std::nullopt;
+    return firstFrame+(reversed?static_cast<double>(frames)-frame:frame);
+}
 Payload splitImage(Store& store,Payload& image,std::int64_t rightId,TimePoint point,
                    const edit::TimeMap& time,double referenceRate,CopyIds& ids) {
     const auto cut=prepareImageCut(store,image,point,time,referenceRate);
-    auto right=cloneImage(image,rightId,ids);
+    if(auto envelope=image["children"].find(clip_volume::kTable);envelope!=image["children"].end()) {
+        if(const auto frame=volumeCutFrame(store,image,cut))
+            clip_volume::subdivideRow(envelope->front(),*frame);
+    }
+    auto right=cloneImage(image,rightId,ids,ClonePurpose::SplitPiece);
     keepLeft(image,cut);keepRight(right,cut);
     return right;
 }
@@ -428,22 +494,27 @@ void validRange(const RangeSelection& range) {
     for(const auto id:range.tracks)if(!tracks.insert(id).second)throw std::runtime_error("range has duplicate tracks");
 }
 enum class ClipLaneScope { MainLane, AllLanes, OneTake };
-const char* clipRangeQuery(ClipLaneScope scope) {
+std::string clipRangeQuery(const SQLite::Database& db, ClipLaneScope scope) {
+    std::string select = "SELECT id FROM clips WHERE track_id=?";
     switch (scope) {
     case ClipLaneScope::MainLane:
-        return "SELECT id FROM clips WHERE track_id=? AND lane_id IS NULL ORDER BY id";
+        select += " AND lane_id IS NULL";
+        break;
     case ClipLaneScope::OneTake:
-        return "SELECT id FROM clips WHERE track_id=? AND lane_id=? ORDER BY id";
+        select += " AND lane_id=?";
+        break;
     case ClipLaneScope::AllLanes:
-        return "SELECT id FROM clips WHERE track_id=? ORDER BY id";
+        break;
+    default:
+        throw std::logic_error("unknown clip lane scope");
     }
-    throw std::logic_error("unknown clip lane scope");
+    return select + engine::excludeSlotClips(db, "clips.id") + " ORDER BY id";
 }
 void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelection& range,
                 const edit::TimeMap& time,double rate,ClipLaneScope scope) {
     OpContext context{store,store.db()};
     for(const auto track:range.tracks) {
-        SQLite::Statement clips(store.db(),clipRangeQuery(scope));clips.bind(1,track);
+        SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,track);
         while(clips.executeStep()) {
             const auto id=clips.getColumn(0).getInt64();auto image=captureDeleted(context,id);
             const auto& core=image.at("row");const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
@@ -472,6 +543,59 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
     }
 }
 void expectedHead(Store& store,PreparedEdit& result) {result.options.expectHead.emplace(OpJournal(store).headSeq());}
+}
+std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const edit::TimeMap& time,
+                                          bool keepExistingExtension) {
+    SQLite::Statement query(store.db(),
+        "SELECT c.time_base,c.pos_ticks,c.pos_ns,c.length_ticks,c.length_ns,c.content_offset_ticks,"
+        "d.content_offset_ns,d.source_end_ns,p.end_marker_ticks,a.src_len_frames,"
+        "a.warp_enabled,a.warp_markers,a.transpose_semis,a.media_id "
+        "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+        "LEFT JOIN clip_playback_details d ON d.clip_id=c.id "
+        "LEFT JOIN clip_properties p ON p.clip_id=c.id "
+        "WHERE c.id=? AND c.kind='audio' AND c.loop_enabled=0");
+    query.bind(1,clipId);
+    if(!query.executeStep())return std::nullopt;
+    const auto row=detail::captureQueryRow(query);
+    const auto frames=detail::signedInteger(row.at("src_len_frames"));
+    if(frames<=0)return std::nullopt;
+    const bool linear=row.at("time_base")==1;
+    const auto first=detail::signedInteger(row.at(linear?"pos_ns":"pos_ticks"));
+    const auto length=detail::signedInteger(row.at(linear?"length_ns":"length_ticks"));
+    const auto origin=originTicks(row,time);
+    const auto offsetTicks=detail::signedInteger(row.at("content_offset_ticks"));
+    const auto& endMarker=row.at("end_marker_ticks");
+    auto end=first;
+    if(row.at("warp_enabled")!=0) {
+        const auto& map=row.at("warp_markers");
+        if(!map.is_binary())return std::nullopt;
+        const auto markers=audio::readWarpMap(std::as_bytes(std::span(map.get_binary())),static_cast<std::uint64_t>(frames));
+        if(!markers)return std::nullopt;
+        auto terminal=markers.markers.back().tick;
+        if(!endMarker.is_null())terminal=std::min(terminal,detail::signedInteger(endMarker));
+        const auto tick=edit::addTime(origin,std::max<std::int64_t>(0,terminal-offsetTicks));
+        if(!keepExistingExtension)return TimePoint{0,tick};
+        end=linear?time.nanos(tick):tick;
+    } else {
+        double rate;
+        try {
+            rate=audio::pitchedSampleRate(static_cast<double>(sourceSampleRate(store,detail::signedInteger(row.at("media_id")))),
+                                         row.at("transpose_semis").get<double>());
+        } catch(const std::exception&) {
+            return std::nullopt; // An offline legacy source may have no stored sample rate.
+        }
+        if(rate<=0)return std::nullopt;
+        auto terminal=edit::nanosFromSeconds(static_cast<double>(frames)/rate);
+        const auto& pinnedEnd=row.at("source_end_ns");
+        if(!pinnedEnd.is_null())terminal=std::min(terminal,detail::signedInteger(pinnedEnd));
+        else if(!endMarker.is_null())terminal=std::min(terminal,time.duration(origin,detail::signedInteger(endMarker)));
+        const auto& pinnedOffset=row.at("content_offset_ns");
+        const auto offset=pinnedOffset.is_null()?time.duration(origin,offsetTicks):detail::signedInteger(pinnedOffset);
+        const auto endNs=edit::addTime(linear?first:time.nanos(first),std::max<std::int64_t>(0,terminal-offset));
+        if(!keepExistingExtension)return TimePoint{1,endNs};
+        end=linear?endNs:time.ticks(endNs);
+    }
+    return TimePoint{linear?1:0,std::max(edit::addTime(first,length),end)};
 }
 PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t mediaId,
                               std::int64_t frames,std::int64_t sampleRate,OpRequest capturedMedia) {
@@ -571,7 +695,8 @@ ClipCopy copyClip(Store& store,std::int64_t id,const edit_plan::Options& options
     ClipCopy result;
     try {
         validRate(referenceRate);Read read(store.db());OpContext context{store,store.db()};
-        result.sourceFile=filename(store);result.image=captureDeleted(context,id);captureMediaKeys(store,result.image);
+        result.sourceFile=filename(store);result.image=captureDeleted(context,id);
+        detachPitchExtraction(result.image);captureMediaKeys(store,result.image);
         edit::TimeMap time(store.db());freezeAudio(store,result.image,time,referenceRate);
         const auto& row=result.image.at("row");
         if(options.policy.automationFollowsClips && row.at("lane_id").is_null()) {
@@ -823,7 +948,106 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
+PreparedEdit prepareVolumeLevelMove(Store& store,std::span<const std::int64_t> clipIds,
+                                    double deltaDb,bool gradeByTime) {
+    PreparedEdit result;
+    try {
+        if(!std::isfinite(deltaDb))throw std::runtime_error("clip volume level move needs a finite dB delta");
+        Read read(store.db());
+        result.sourceFile=filename(store);
+        expectedHead(store,result);
+        if(clipIds.empty() || deltaDb==0.0) {
+            result.ok=true;
+            return result;
+        }
+        if(!tablePresent(store.db(),clip_volume::kTable))
+            throw std::runtime_error("this project schema does not support clip volume envelopes");
+        std::optional<edit::TimeMap> time;
+        if(gradeByTime)time.emplace(store.db());
+        struct Target {std::int64_t id=0,startNs=0,sourceStart=0;};
+        std::vector<Target> targets;
+        std::set<std::int64_t> seen;
+        SQLite::Statement clip(store.db(),
+            "SELECT c.kind,c.time_base,c.pos_ticks,c.pos_ns,COALESCE(a.src_start_frames,0) "
+            "FROM clips c LEFT JOIN audio_clips a ON a.clip_id=c.id WHERE c.id=?");
+        for(const auto id:clipIds) {
+            if(!seen.insert(id).second)continue;
+            clip.bind(1,id);
+            if(!clip.executeStep() || clip.getColumn(0).getString()!="audio")
+                throw std::runtime_error("clip volume level move requires selected audio clips");
+            std::int64_t startNs=0;
+            if(time) {
+                const bool musical=clip.getColumn(1).getInt()==0;
+                const auto position=clip.getColumn(musical?2:3);
+                if(position.isNull())throw std::runtime_error("selected clip has no position in its clock");
+                const auto start=position.getInt64();
+                if(!musical)startNs=start;
+                else if(start>=0)startNs=time->nanos(start);
+                else startNs=-edit::nanosFromSeconds(
+                    -static_cast<double>(start)*60.0/(textproj::kPPQ*time->bpmBefore(0)));
+            }
+            targets.push_back({id,startNs,clip.getColumn(4).getInt64()});
+            clip.reset();
+        }
+        const auto [first,last]=std::minmax_element(targets.begin(),targets.end(),
+            [](const Target& left,const Target& right){return left.startNs<right.startNs;});
+        const auto distance=[](std::int64_t from,std::int64_t to) {
+            return static_cast<std::uint64_t>(to)-static_cast<std::uint64_t>(from);
+        };
+        const auto timeSpan=distance(first->startNs,last->startNs);
+        for(const auto& target:targets) {
+            const double delta=timeSpan==0?deltaDb:std::lerp(0.0,deltaDb,
+                static_cast<double>(distance(first->startNs,target.startNs))/static_cast<double>(timeSpan));
+            if(delta==0.0)continue;
+            const auto before=clip_volume::read(store,target.id);
+            const auto after=clip_volume::moveLevel(before,delta,static_cast<double>(target.sourceStart));
+            if(after==before)continue;
+            auto request=clip_volume::set(target.id,after);
+            request.label="Move Clip Volume";
+            result.requests.push_back(std::move(request));
+        }
+        result.ok=true;
+    } catch(const std::exception& exception) {
+        result.error=exception.what();
+        result.requests.clear();
+    }
+    return result;
+}
 namespace {
+struct TimeEditLoop {
+    Payload stored, region;
+    std::int64_t start, end;
+};
+
+std::optional<TimeEditLoop> captureTimeEditLoop(Store &store) {
+    SQLite::Statement row(store.db(), "SELECT value FROM session_state WHERE key='transport.loop'");
+    if (row.executeStep()) {
+        auto stored = row.getColumn(0).getString();
+        auto region = Payload::parse(stored);
+        const auto start = detail::signedInteger(region.at("start"));
+        const auto end = detail::signedInteger(region.at("end"));
+        if (!region.at("on").is_boolean() || start < 0 || end <= start)
+            throw std::runtime_error("stored loop region is invalid");
+        return TimeEditLoop{std::move(stored), std::move(region), start, end};
+    }
+    const auto settings = readTransportSettings(store);
+    if (!settings.loopEnabled && !settings.punchIn && !settings.punchOut) return std::nullopt;
+    const auto start = settings.loopStartTicks, end = settings.loopEndTicks;
+    // Moving the active default authors a brace without changing the separate switches.
+    return TimeEditLoop{nullptr, {{"on", false}, {"start", start}, {"end", end}}, start, end};
+}
+
+void attachTimeEditLoop(PreparedEdit &result, Payload change, const char *label) {
+    if (result.requests.empty()) {
+        OpRequest request;
+        request.opType = "arranger.splice";
+        request.payload = {{"id", 0}, {"changes", Payload::array()}};
+        request.label = label;
+        result.requests.push_back(std::move(request));
+    }
+    result.requests.front().payload["loop"] = std::move(change);
+}
+
 PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
                               std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false) {
     PreparedEdit result;
@@ -836,7 +1060,8 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
         const auto atNs=time.nanos(atTicks);
         const auto gapNs=exactNanos?*exactNanos:edit::nanosFromSeconds(static_cast<double>(ticks)/textproj::kPPQ*60/time.bpmBefore(atTicks));
         if(gapNs<=0)throw std::runtime_error("Insert Silence is shorter than a nanosecond");
-        SQLite::Statement clips(db,"SELECT id FROM clips ORDER BY id");
+        SQLite::Statement clips(db,"SELECT id FROM clips WHERE 1" +
+            engine::excludeSlotClips(db, "clips.id") + " ORDER BY id");
         while(clips.executeStep()) {
             const auto id=clips.getColumn(0).getInt64();auto core=*plan.current("clips",id);
             const int base=static_cast<int>(detail::signedInteger(core.at("time_base")));
@@ -894,20 +1119,11 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             (*project)["length_ticks"]=edit::addTime(detail::signedInteger(project->at("length_ticks")),ticks);plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Insert Silence",0,plan);
-        SQLite::Statement loop(db,"SELECT value FROM session_state WHERE key='transport.loop'");
-        if(loop.executeStep()) {
-            const auto before=loop.getColumn(0).getString();auto value=Payload::parse(before);
-            const auto first=detail::signedInteger(value.at("start")),last=detail::signedInteger(value.at("end"));
-            if(!value.at("on").is_boolean() || first<0 || last<=first)throw std::runtime_error("stored loop region is invalid");
-            if(first>=atTicks)value["start"]=edit::addTime(first,ticks);
-            if(last>atTicks || first>=atTicks)value["end"]=edit::addTime(last,ticks);
-            if(value!=Payload::parse(before)) {
-                if(result.requests.empty()) {
-                    OpRequest request;request.opType="arranger.splice";request.payload={{"id",0},{"changes",Payload::array()}};
-                    request.label="Insert Silence";result.requests.push_back(std::move(request));
-                }
-                result.requests[0].payload["loop"]={{"before",before},{"after",value.dump()}};
-            }
+        if (const auto loop = captureTimeEditLoop(store); loop && atTicks < loop->end) {
+            auto region = loop->region;
+            if (atTicks <= loop->start) region["start"] = edit::addTime(loop->start, ticks);
+            region["end"] = edit::addTime(loop->end, ticks);
+            attachTimeEditLoop(result, {{"before", loop->stored}, {"after", region.dump()}}, "Insert Silence");
         }
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
@@ -940,7 +1156,8 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
         // created right pieces. No intermediate edit is committed.
         if(!tracks.empty())eraseRange(store,plan,ids,{tracks,{0,beginTicks},{0,endTicks}},time,referenceRate,ClipLaneScope::AllLanes);
         std::set<std::int64_t> candidates;
-        SQLite::Statement clips(db,"SELECT id FROM clips ORDER BY id");
+        SQLite::Statement clips(db,"SELECT id FROM clips WHERE 1" +
+            engine::excludeSlotClips(db, "clips.id") + " ORDER BY id");
         while(clips.executeStep())candidates.insert(clips.getColumn(0).getInt64());
         for(const auto& change:plan.changes())if(change.at("table")=="clips" && !change.at("after").is_null())
             candidates.insert(detail::signedInteger(change.at("id")));
@@ -1028,24 +1245,22 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             (*project)["length_ticks"]=collapse(detail::signedInteger(project->at("length_ticks")),beginTicks,endTicks);plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Delete Time",0,plan);
-        SQLite::Statement loop(db,"SELECT value FROM session_state WHERE key='transport.loop'");
-        if(loop.executeStep()) {
-            const auto before=loop.getColumn(0).getString();auto value=Payload::parse(before);
-            const auto first=detail::signedInteger(value.at("start")),last=detail::signedInteger(value.at("end"));
-            if(!value.at("on").is_boolean() || first<0 || last<=first)throw std::runtime_error("stored loop region is invalid");
-            const auto mappedFirst=collapse(first,beginTicks,endTicks),mappedLast=collapse(last,beginTicks,endTicks);
-            value["start"]=mappedFirst;value["end"]=mappedLast;
-            if(mappedLast<=mappedFirst) {
-                // Until measured against Live: disable a fully removed loop,
-                // retaining a positive bracket so it can be enabled again.
-                value["on"]=false;value["end"]=edit::addTime(mappedFirst,last-first);
-            }
-            if(value!=Payload::parse(before)) {
-                if(result.requests.empty()) {
-                    OpRequest request;request.opType="arranger.splice";request.payload={{"id",0},{"changes",Payload::array()}};
-                    request.label="Delete Time";result.requests.push_back(std::move(request));
-                }
-                result.requests[0].payload["loop"]={{"before",before},{"after",value.dump()}};
+        if (const auto loop = captureTimeEditLoop(store)) {
+            const auto start = collapse(loop->start, beginTicks, endTicks);
+            const auto end = collapse(loop->end, beginTicks, endTicks);
+            const bool removed = end <= start;
+            auto region = loop->region;
+            region["start"] = start;
+            region["end"] = removed ? edit::addTime(start, loop->end - loop->start) : end;
+            if (region != loop->region)
+                attachTimeEditLoop(result, {{"before", loop->stored}, {"after", region.dump()}}, "Delete Time");
+            if (removed) {
+                // Keep the existing positive brace and disable the switch only on the original edit.
+                OpRequest disable;
+                disable.opType = "transport.setLoopEnabled";
+                disable.payload = {{"on", false}};
+                disable.label = "Delete Time";
+                result.requests.push_back(std::move(disable));
             }
         }
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
@@ -1053,15 +1268,22 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
 }
 
 namespace {
+enum class RangeCapture { Clipboard, Move };
+
 RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope,
                         std::optional<std::int64_t> lane={},std::span<const std::int64_t> selectedClips={},
-                        bool copyClipEnvelopes=false,bool rejectLinked=false) {
+                        bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard,
+                        const edit::TimeMap* compClock=nullptr) {
     RangeCopy result;result.selection=selection;result.clearsRange=selectedClips.empty();
     try {
         validRange(selection);validRate(referenceRate);Read read(store.db());
-        result.sourceFile=filename(store);edit::TimeMap time(store.db());CopyIds ids(store.db());OpContext context{store,store.db()};
+        result.sourceFile=filename(store);
+        std::optional<edit::TimeMap> storedClock;
+        if(!compClock)storedClock.emplace(store.db());
+        const auto& time=compClock?*compClock:*storedClock;
+        CopyIds ids(store.db());OpContext context{store,store.db()};
         for(std::size_t track=0;track<selection.tracks.size();++track) {
-            SQLite::Statement clips(store.db(),clipRangeQuery(scope));clips.bind(1,selection.tracks[track]);
+            SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,selection.tracks[track]);
             if (lane)
                 clips.bind(2, *lane);
             while(clips.executeStep()) {
@@ -1078,12 +1300,18 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 const auto last=edit::addTime(first,detail::signedInteger(root.at(length)));
                 if(result.clearsRange && last<=begin)continue;
                 auto image=captureDeleted(context,id);
-                if(rejectLinked && (!root.at("alias_of").is_null() || !image.at("alias_links").empty()))
-                    throw std::runtime_error("Moving a time selection with linked clips is not supported.");
+                if (purpose == RangeCapture::Move) {
+                    if (!root.at("alias_of").is_null() || !image.at("alias_links").empty())
+                        throw std::runtime_error("Moving a time selection with linked clips is not supported.");
+                } else {
+                    detachPitchExtraction(image);
+                }
                 captureMediaKeys(store,image);
                 freezeAudio(store,image,time,referenceRate);
-                if(result.clearsRange && first<begin)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
-                if(result.clearsRange && last>end)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                const bool cutIn=result.clearsRange && first<begin;
+                const bool cutOut=result.clearsRange && last>end;
+                if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
+                if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
@@ -1353,7 +1581,7 @@ PreparedEdit prepareAudioDropReplacement(Store& store,std::int64_t track,TimePoi
             const auto first=coordinate(begin,1,time),last=coordinate(end,1,time);
             SQLite::Statement clips(store.db(),
                 "SELECT time_base,COALESCE(pos_ticks,pos_ns),COALESCE(length_ticks,length_ns) "
-                "FROM clips WHERE track_id=? AND lane_id IS NULL");
+                "FROM clips WHERE track_id=? AND lane_id IS NULL" + engine::excludeSlotClips(store.db(), "clips.id"));
             clips.bind(1,track);
             while(clips.executeStep()) {
                 const auto base=clips.getColumn(0).getInt();
@@ -1417,20 +1645,24 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             createImage(plan,image);
         }
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
-        if(insertedLoop && !result.requests.empty())result.requests[0].payload["loop"]=*insertedLoop;
+        if (insertedLoop) attachTimeEditLoop(result, std::move(*insertedLoop), "Paste Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
 namespace {
 PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
-                                   TimePoint at,const edit_plan::Options& options,bool move) {
+                                   TimePoint at,const edit_plan::Options& options,bool move,
+                                   const char* placementLabel=nullptr,const edit::TimeMap* compClock=nullptr) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
         validRange(copy.selection);validRate(options.referenceRate);Read read(store.db());
         if(copy.sourceFile!=filename(store))throw std::runtime_error("range clipboard belongs to a different project");
         if(tracks.size()!=copy.selection.tracks.size())throw std::runtime_error("paste needs one destination for each copied track");
-        edit::TimeMap time(store.db());CopyIds ids(store.db());
+        std::optional<edit::TimeMap> storedClock;
+        if(!compClock)storedClock.emplace(store.db());
+        const auto& time=compClock?*compClock:*storedClock;
+        CopyIds ids(store.db());
         const auto base=copy.selection.begin.base;
         const auto begin=coordinate(at,base,time),end=edit::addTime(begin,copy.selection.end.value-copy.selection.begin.value);
         RangeSelection destination{tracks,{base,begin},{base,end}};validRange(destination);
@@ -1463,7 +1695,9 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
         for(const auto& image:copy.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(std::size_t imageIndex=0;imageIndex<copy.images.size();++imageIndex) {
             const auto& original=copy.images[imageIndex];
-            verifyMediaKeys(store,original);auto image=cloneImage(original,ids.next("clips"),ids);
+            verifyMediaKeys(store,original);
+            auto image=cloneImage(original,ids.next("clips"),ids,
+                                  move ? ClonePurpose::SplitPiece : ClonePurpose::Independent);
             const auto index=original.at("trackIndex").get<std::size_t>();
             if(index>=tracks.size())throw std::runtime_error("clipboard track offset is invalid");
             auto& row=image["row"];const auto native=static_cast<int>(detail::signedInteger(row.at("time_base")));
@@ -1485,7 +1719,8 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
             if(detail::captureRow(store.db(),"tracks","id",track))scopeTracks.insert(track);
         const std::vector<std::int64_t> literals(scopeTracks.begin(),scopeTracks.end());
         const auto scope=edit_plan::materialScope(literals,edit_plan::PlacementClock::Nanoseconds,{scopeBegin,scopeEnd});
-        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,move?"Move Material":"Paste Material");
+        const char* label=placementLabel?placementLabel:(move?"Move Material":"Paste Material");
+        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,label,compClock);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1501,7 +1736,7 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
         const edit::TimeMap time(store.db());
         if(coordinate(at,selection.begin.base,time)!=selection.begin.value) {
             auto copy=copyRangeImpl(store,selection,options.referenceRate,ClipLaneScope::MainLane,{}, {},
-                                    false,/*rejectLinked=*/true);
+                                    false,RangeCapture::Move);
             if(!copy.ok)throw std::runtime_error(copy.error);
             if(!copy.images.empty()) {
                 if(options.policy.automationFollowsClips)
@@ -1513,28 +1748,49 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
-PreparedEdit prepareTakeToMain(Store& store, std::int64_t track, std::int64_t lane,
-                                   TimePoint begin, TimePoint end, double referenceRate) {
+PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane,TimePoint begin,TimePoint end,
+                               double referenceRate) {
     try {
         Read read(store.db());
         const auto row = edit::row(store.db(), "lanes", lane);
         if (!row || row->at("kind") != "take" || row->at("track_id") != track)
             throw std::runtime_error("the take lane is no longer on this track");
+        if(begin.base==end.base && begin.value>end.value)std::swap(begin,end);
         const RangeSelection selection{{track}, begin, end};
-        const auto copy = copyRangeImpl(store, selection, referenceRate, ClipLaneScope::OneTake, lane);
+        const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
+        const auto copy = copyRangeImpl(store,selection,referenceRate,ClipLaneScope::OneTake,lane,{},false,
+                                       RangeCapture::Clipboard,&clock);
         if (!copy.ok)
             throw std::runtime_error(copy.error);
         if (copy.images.empty())
             throw std::runtime_error("the selected take range has no clips");
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
-        auto prepared = preparePasteRange(store, copy, selection.tracks, begin, options);
-        for (auto& request : prepared.requests)
-            request.label = "Copy Take to Main Lane";
-        return prepared;
+        return prepareRangePlacement(store,copy,selection.tracks,begin,options,false,
+                                     "Copy Take to Main Lane",&clock);
     } catch (const std::exception& error) {
         PreparedEdit refused;
         refused.error = error.what();
+        return refused;
+    }
+}
+PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate) {
+    try {
+        Read read(store.db());
+        const auto row=edit::row(store.db(),"clips",takeClip);
+        if(!row || row->at("lane_id").is_null() || row->at("kind")!="audio")
+            throw std::runtime_error("choose an audio clip on a take lane");
+        const int base=static_cast<int>(detail::signedInteger(row->at("time_base")));
+        const auto begin=detail::signedInteger(row->at(base==0?"pos_ticks":"pos_ns"));
+        const auto end=edit::addTime(begin,detail::signedInteger(row->at(base==0?"length_ticks":"length_ns")));
+        const auto track=detail::signedInteger(row->at("track_id"));
+        const auto lane=detail::signedInteger(row->at("lane_id"));
+        const edit_plan::EditScope scope{base==0?edit_plan::PlacementClock::Ticks:edit_plan::PlacementClock::Nanoseconds,
+            {{track,std::nullopt},{track,lane}},{begin,end},edit_plan::Domains::Clips};
+        return edit_plan::prepareCompTake(store,scope,takeClip,{referenceRate,{}});
+    } catch(const std::exception& error) {
+        PreparedEdit refused;
+        refused.error=error.what();
         return refused;
     }
 }
@@ -1746,7 +2002,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             (*project)["length_ticks"]=endTicks;plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Paste Time",0,plan);
-        if(loop && !result.requests.empty())result.requests[0].payload["loop"]=*loop;
+        if (loop) attachTimeEditLoop(result, std::move(*loop), "Paste Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }

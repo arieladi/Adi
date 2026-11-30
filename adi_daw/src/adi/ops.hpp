@@ -300,6 +300,8 @@ struct CommitResult {
     std::string retentionWarning{};
     /// Durable Undo group IDs for an explicit grouped commit, in request order.
     std::vector<std::int64_t> groupTxnIds{};
+    /// ADR-0269 d11: the abandoned Redo line retained by this committed edit.
+    std::optional<std::int64_t> keptRedoBranch{};
 };
 
 /// ADR-0153: what a caller may ask of one commit, INSIDE its transaction.
@@ -315,6 +317,9 @@ struct CommitOptions {
     /// before COMMIT, with the first txn id. False, with `error`, rolls back
     /// everything: the rows it may have written and every op.
     std::function<bool(SQLite::Database&, std::int64_t txnId, std::string& error)> beforeCommit;
+    // The caller has stopped and fenced the runtime and will rehydrate it after
+    // a standalone whole-project history.restoreState commit.
+    bool storedHistoryReloadPrepared = false;
 };
 
 /// Applies a batch of ops as ONE transaction and appends their rows in it.
@@ -337,6 +342,8 @@ public:
                                std::span<const std::size_t> groupEnds, const CommitOptions& = {});
     CommitResult commitCaptured(std::span<const OpRequest>, const AppliedSource&,
                                const CommitOptions&, const OpTransactionInputs&);
+    CommitResult commitGroupedCaptured(std::span<const OpRequest>, std::span<const std::size_t> groupEnds,
+                                      const AppliedSource&, const CommitOptions&, const OpTransactionInputs&);
     CommitResult commit(const OpRequest& one) { return commit({&one, 1}); }
 
     /// Ops in the log, newest first. For audit and for tests.

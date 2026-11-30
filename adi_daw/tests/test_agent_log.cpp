@@ -183,6 +183,38 @@ void testPrivateFiles() {
           "a hard link or directory in place of the log cannot redirect it");
 }
 
+void testLinkedDirectory() {
+    std::puts("[a log folder reached through a symbolic link]");
+    adi::test::TempDirectory temp("agent_log", "linked");
+    const auto real = temp.path() / "real";
+    const auto linked = temp.path() / "linked";
+    fs::create_directory(real);
+    std::error_code error;
+    fs::create_directory_symlink(real, linked, error);
+    if (error) {
+        std::puts("  skipped: this system cannot make a directory symbolic link here");
+        return;
+    }
+    const auto directory = linked / "agent-log";
+    const auto event = AgentLogEvent{AgentLogKind::Request, "job", "through a linked folder"};
+    check(AgentLog(directory).append(kProject, event), "append through a linked parent folder");
+    const auto rows = AgentLog(directory).read(kProject);
+    check(rows && rows->size() == 1 && rows->front().event.id == "job",
+          "read back through a linked parent folder");
+
+    fs::path database;
+    for (const auto& entry : fs::directory_iterator(real / "agent-log"))
+        if (entry.path().extension() == ".sqlite") database = entry.path();
+    check(!database.empty(), "the log lives in the folder the link points to");
+    if (database.empty()) return;
+    const auto moved = real / "moved.sqlite";
+    fs::rename(database, moved);
+    fs::create_symlink(moved, database, error);
+    if (error) return;
+    check(!AgentLog(directory).read(kProject) && !AgentLog(directory).append(kProject, event),
+          "a symbolic link in place of the log file itself is still refused");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -193,6 +225,7 @@ int main(int argc, char** argv) {
         testTimeline();
         testConcurrentProcesses(executable);
         testPrivateFiles();
+        testLinkedDirectory();
     } catch (const std::exception& error) {
         check(false, error.what());
     }

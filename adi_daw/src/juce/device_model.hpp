@@ -470,7 +470,30 @@ public:
     [[nodiscard]] virtual std::vector<std::uint8_t> saveState(const std::string&) const {
         return {};
     }
+    /// Owner-side diagnostic after an unavailable state capture. A device
+    /// that reports this may keep the last persisted state when saving.
+    [[nodiscard]] virtual std::string_view stateCaptureIssue() const noexcept { return {}; }
     virtual bool loadState(const std::string&, const std::vector<std::uint8_t>&) {
+        return false;
+    }
+
+    // --- the plug-in's own presets (SC-329) ----------------------------------
+    // Chosen from the device's menu. Both change the plug-in's state as the user's own act, a
+    // capture boundary (`stateEpoch` moves), so the parameter glue records it as one undo step.
+
+    /// Its program list, where it declares one (a VST3's programs). Empty: it declares none.
+    [[nodiscard]] virtual std::vector<std::string> programNames() const { return {}; }
+    [[nodiscard]] virtual std::int32_t currentProgram() const { return -1; }
+    /// Message thread.
+    virtual bool selectProgram(std::int32_t) { return false; }
+    /// Whether it loads a preset file of its own format (a VST3's `.vstpreset`; a CLAP's own file,
+    /// through its preset-load extension), and the chooser's pattern for one.
+    [[nodiscard]] virtual bool loadsPresetFiles() const noexcept { return false; }
+    [[nodiscard]] virtual std::string presetFilePattern() const { return "*"; }
+    /// Message thread; `path` is UTF-8.
+    virtual bool loadPresetFile(const std::string& path, std::string& error) {
+        (void) path;
+        error = "This plug-in does not load preset files.";
         return false;
     }
 

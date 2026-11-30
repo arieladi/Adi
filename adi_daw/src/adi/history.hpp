@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace adi {
+namespace plugin_editor_save { struct Image; }
 
 class Store;
 
@@ -49,6 +50,7 @@ public:
         std::string label;     // what the undo menu shows
         std::string actor;     // 'user', 'agent', ...
         std::string actorDetail;
+        bool sessionReloadRequired = false;
     };
 
     [[nodiscard]] bool canUndo() const { return nextUndo().has_value(); }
@@ -68,8 +70,8 @@ public:
         bool sessionReloadRequired = false;
     };
 
-    Result undo();
-    Result redo();
+    Result undo(StoredRestore = StoredRestore::Refuse);
+    Result redo(StoredRestore = StoredRestore::Refuse);
 
     /// NULL means the branch is at its root: nothing done, nothing to undo.
     [[nodiscard]] std::optional<std::int64_t> head() const;
@@ -81,6 +83,7 @@ public:
         bool isCurrent = false;
         std::int64_t createdUtc = 0;
         std::optional<std::string> storedStateHash = std::nullopt;
+        std::optional<std::string> keptRedoStateHash = std::nullopt;
     };
     [[nodiscard]] std::vector<Branch> branches() const;
 
@@ -101,9 +104,15 @@ public:
     /// redo tip gets its own system branch if the destination leaves it behind.
     Result switchToBranch(std::int64_t branchId, StoredRestore = StoredRestore::Refuse);
 
+    /// Append one Undo step using the immutable state recorded at a Redo fork.
+    /// The active branch stays active and the kept branch remains available.
+    Result restoreKeptRedo(std::int64_t branchId, StoredRestore = StoredRestore::Refuse);
+
     // Caps are project metadata. Setting a policy also compacts atomically.
     UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &);
     UndoCompactionResult compactUndo();
+    /// Drops a saved line without changing the current project or named snapshots.
+    Result dropBranch(std::int64_t branchId);
     struct ReplayBaseResult {
         bool ok = false;
         std::int64_t baseSeq = 0;
@@ -157,6 +166,8 @@ public:
         std::int64_t baseSeq = 0; // retained structural root; zero when history has not compacted
         std::string error; // no partial data on failure
         std::optional<std::int64_t> originSeq; // structural root for the pre-edit state, if materialized
+        UndoRetentionStatus retention;
+        std::int64_t undoSteps = 0; // complete applied edits through baseSeq
     };
 
     /// Message-thread metadata read, outside journal mutations. One consistent
@@ -180,7 +191,8 @@ public:
     /// defaultSnapshotName(project name, createdUtc, utcOffsetMinutes), the
     /// local time being UTC plus the offset the CALLER supplies (ADR-0128 d4).
     SnapshotResult takeSnapshot(const std::string &name, std::int64_t createdUtc, int utcOffsetMinutes,
-                                bool automatic = false, const HistorySnapshotPolicy &policy = {});
+                                bool automatic = false, const HistorySnapshotPolicy &policy = {},
+                                const plugin_editor_save::Image* openEditors = nullptr);
 
     /// Explicit user removal of snapshot metadata; never an undo operation.
     Result removeSnapshot(std::int64_t snapshotId);

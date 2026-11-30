@@ -4,11 +4,19 @@
 #include "adi/library/index.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/transients.hpp"
+#include "adi/audio/warp_source_analysis.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/engine/clip_playback.hpp"
+#include "adi/engine/snapshot.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/freeze_groups.hpp"
+#include "adi/pitch_edit_store.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -48,6 +56,17 @@ void copyImport(const fs::path& source,const fs::path& target,std::stop_token st
     }
     output.close();
     if(!output || total!=expected)throw std::runtime_error("import copy close/size check failed");
+}
+bool matchesFadeInput(const fs::path& resolved, const fs::path& input, const media::FileRevision& expected,
+                      const std::string& hash, std::stop_token stop) {
+    std::error_code error;
+    if (fs::canonical(resolved, error) != input || error || media::readFileRevision(input, error) != expected)
+        return false;
+    const auto actual = media::blake3FileWithRevision(input, stop);
+    // Coarse or remote file revisions are unavailable for caching. The hash
+    // and two live revision checks still apply to this individual operation.
+    return actual.hash && actual.hash.hex == hash && (!actual.revision || *actual.revision == expected) &&
+           media::readFileRevision(input, error) == expected;
 }
 }
 struct MaterialFiles {
@@ -111,15 +130,13 @@ struct ImportedPlacement {
     std::int64_t endTicks = 0;
 };
 MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double referenceRate,
-                          library::Index* index, ImportedHashes* hashes = nullptr,
+                          const library::Index* index, ImportedHashes* hashes = nullptr,
                           ImportedPlacement* placement = nullptr) {
     // The callback refusal is a prvalue built in the caller's slot: guaranteed
     // elision, not optional NRVO, so it costs exactly one empty result.
     if(audio::onAudioThread)return {};
     MaterialEdit result;
-    if(audio::onAudioThread)return result;
     try {
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         if(options.stop.stop_requested())throw std::runtime_error("import cancelled");
         if(!std::isfinite(referenceRate) || referenceRate<=0 || referenceRate>768000)
             throw std::runtime_error("invalid reference render rate");
@@ -140,25 +157,43 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         if(!imported.ok)throw std::runtime_error(imported.error);
         if(!imported.audio)throw std::runtime_error("import prompt needs a supported audio file; video playback is not built");
         const auto& info=*imported.audio;
+        const auto capturedHash=(mediaRequest.opType=="media.import"?mediaRequest.payload.at("row").at("hash_blake3"):
+            media::mediaRow(store.db(),imported.mediaId).at("hash_blake3")).get<std::string>();
+        if(!index && options.shortSamplePolicy) index=options.shortSamplePolicy->library;
         const auto saved=index?loadSampleDefaults(store,*index,imported,mediaRequest):std::nullopt;
         std::optional<audio::AutoWarpResult> warped;
         std::optional<audio::WarpMapWrite> markers;
-        if(options.warp && !saved) {
+        using WarpAction=audio::ShortSampleWarpAction;
+        audio::ShortSampleWarpPlan shortWarp{WarpAction::UseAutoWarp,{},{}};
+        auto warpSettings=options.warpAnalysis;
+        if(options.shortSamplePolicy) warpSettings.transientSensitivity=options.shortSamplePolicy->transientSensitivity;
+        if(options.warp && !saved && info.frames>0)
+            shortWarp=library::resolveSampleWarpPlan(audio::ShortSampleWarpTrigger::ImportWarp,
+                options.shortSample,options.shortSamplePolicy,source,capturedHash,
+                static_cast<std::uint64_t>(info.frames),static_cast<std::uint32_t>(info.sampleRate),
+                warpSettings,options.stop);
+        if(options.warp && !saved && shortWarp.action!=WarpAction::KeepUnwarped) {
             if(referenceRate<44100 || referenceRate!=std::floor(referenceRate) || info.sampleRate<8000 ||
                info.sampleRate>768000 || info.channels<1 || info.channels>64 || info.frames<=0 || info.frames>0x7fffffff ||
                !audio::warpModeName(options.warpMode))throw std::runtime_error("audio source is outside supported warp bounds");
-            struct Decoded {
-                std::filesystem::path file;bool pinned=false;
-                explicit Decoded(const std::filesystem::path& input):file(audio::playableFile(input)),pinned(file!=input){}
-                ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
-            } decoded(source);
-            audio::WavReader reader(decoded.file);
-            if(reader.frames()!=static_cast<std::uint64_t>(info.frames) || reader.sampleRate()!=static_cast<std::uint32_t>(info.sampleRate) || reader.channels()!=static_cast<std::uint16_t>(info.channels))
-                throw std::runtime_error("source dimensions changed during import");
-            const auto onsets=audio::detectTransients(reader,0,static_cast<std::uint64_t>(info.frames),50,options.stop);
-            if(options.stop.stop_requested())throw std::runtime_error("import cancelled");
-            if(!onsets)throw std::runtime_error("cannot analyze the source audio");
-            warped=audio::autoWarpFromOnsets(onsets.frames,static_cast<std::uint64_t>(info.frames),static_cast<std::uint32_t>(info.sampleRate),options.warpAnalysis,options.stop);
+            if(shortWarp.loopMarkers) {
+                warped.emplace();
+                warped->markers.assign(shortWarp.loopMarkers->begin(),shortWarp.loopMarkers->end());
+            } else if(shortWarp.action==WarpAction::WarpedOneShot) {
+                warpSettings.sourceBpm=shortWarp.sourceBpm;warpSettings.fromFirstBeat=false;
+                warped=audio::autoWarpFromOnsets({},static_cast<std::uint64_t>(info.frames),
+                    static_cast<std::uint32_t>(info.sampleRate),warpSettings,options.stop);
+            } else {
+                struct Decoded {
+                    std::filesystem::path file;bool pinned=false;
+                    explicit Decoded(const std::filesystem::path& input):file(audio::playableFile(input)),pinned(file!=input){}
+                    ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
+                } decoded(source);
+                audio::WavReader reader(decoded.file);
+                if(reader.frames()!=static_cast<std::uint64_t>(info.frames) || reader.sampleRate()!=static_cast<std::uint32_t>(info.sampleRate) || reader.channels()!=static_cast<std::uint16_t>(info.channels))
+                    throw std::runtime_error("source dimensions changed during import");
+                warped=audio::analyzeWarpSource(reader,capturedHash,0,static_cast<std::uint64_t>(info.frames),warpSettings,options.stop);
+            }
             if(options.stop.stop_requested())throw std::runtime_error("import cancelled");
             if(!*warped) {
                 if(warped->error==audio::AutoWarpError::NoTempo)throw std::runtime_error("Warp needs a detected beat or an explicit source tempo");
@@ -170,7 +205,6 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             if(!*markers)throw std::runtime_error("cannot capture the detected warp map");
         }
         const auto sourceHash=media::blake3File(source,options.stop);
-        const auto capturedHash=mediaRequest.opType=="media.import"?mediaRequest.payload.at("row").at("hash_blake3"):media::mediaRow(store.db(),imported.mediaId).at("hash_blake3");
         if(!sourceHash || capturedHash!=sourceHash.hex)throw std::runtime_error("source changed during material capture");
         files->staged=source;files->hash=sourceHash.hex;
         auto mediaId = imported.mediaId;
@@ -206,8 +240,8 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         const int base=warped?0:options.at.base;
         if(warped) {
             engine::TempoMap tempo;
-            SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve FROM tempo_map ORDER BY pos_ticks,id");
-            while(points.executeStep())tempo.events.push_back({points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),points.getColumn(2).getInt()});
+            SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
+            while(points.executeStep())tempo.events.push_back({points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
             if(tempo.events.empty())tempo.events.push_back({0,120,0});
             const auto projected=engine::projectWarpAnchors(warped->markers,tempo,beginTicks,referenceRate);
             if(projected.back().outputFrame>0x7fffffffULL)throw std::runtime_error("warped clip exceeds supported render duration");
@@ -216,6 +250,7 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
                         {"name",media::pathUtf8(options.source.stem())},{"time_base",base}};
         if(base==0){values["pos_ticks"]=beginTicks;values["length_ticks"]=tickSpan;}
         else {values["pos_ns"]=beginNs;values["length_ns"]=duration;}
+        if(shortWarp.loopMarkers){values["loop_enabled"]=1;values["loop_len_ticks"]=tickSpan;}
         if(options.edgeFades) {
             const auto placedDuration=warped?time.duration(beginTicks,tickSpan):duration;
             const auto fade=std::min(tickSpan/2,time.ticks(edit::addTime(beginNs,std::min<std::int64_t>(placedDuration/2,5000000)))-beginTicks);
@@ -277,7 +312,7 @@ PreparedEdit prepareBatchReplacement(Store& store, std::span<const edit_plan::Cl
     std::set<edit_plan::PlacementLane> tracks;
     SQLite::Statement clips(store.db(),
         "SELECT time_base,COALESCE(pos_ticks,pos_ns),COALESCE(length_ticks,length_ns) "
-        "FROM clips WHERE track_id=? AND lane_id IS NULL");
+        "FROM clips WHERE track_id=? AND lane_id IS NULL" + engine::excludeSlotClips(store.db(), "clips.id"));
     for (const auto& range : ranges) {
         if (range.span.begin >= range.span.end)
             continue;
@@ -321,11 +356,11 @@ PreparedEdit prepareBatchReplacement(Store& store, std::span<const edit_plan::Cl
 MaterialEdit prepareImportAudio(Store& store,const ImportOptions& options,double referenceRate) {
     return prepareImportAudio(store,options,referenceRate,nullptr);
 }
-MaterialEdit prepareImportAudio(Store& store,const ImportOptions& options,double referenceRate,library::Index* index) {
+MaterialEdit prepareImportAudio(Store& store,const ImportOptions& options,double referenceRate,const library::Index* index) {
     return prepareAudio(store, options, referenceRate, index);
 }
 MaterialEdit prepareImportAudioBatch(Store& store, const ImportBatch& batch, double referenceRate,
-                                     library::Index* sampleDefaults) {
+                                     const library::Index* sampleDefaults) {
     if (audio::onAudioThread) return {};
     MaterialEdit material;
     try {
@@ -375,21 +410,72 @@ MaterialEdit prepareImportAudioBatch(Store& store, const ImportBatch& batch, dou
     }
     return material;
 }
+media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const fs::path& rendered,
+                                     std::int64_t mediaId,std::int64_t importedUtc,std::stop_token stop) {
+    if(audio::onAudioThread)return {};
+    try {
+        if(!material.files.empty() || mediaId<=0 || stop.stop_requested())
+            throw std::runtime_error("invalid or cancelled rendered material capture");
+        material.files.reserve(1);
+        auto files=stage(media::projectFolder(store));files->stop=stop;
+        files->staged=files->directory/"rendered.wav";
+        copyImport(rendered,files->staged,stop);
+        OpRequest request;
+        auto imported=media::prepareImport(store,files->staged,mediaId,importedUtc,request,nullptr,stop);
+        if(!imported.ok)return imported;
+        if(!imported.audio)throw std::runtime_error("rendered material is not audio");
+        if(imported.existing) {
+            if(!request.opType.empty())throw std::runtime_error("identical rendered media is unavailable; relink it first");
+            const auto row=media::mediaRow(store.db(),imported.mediaId);
+            files->hash=row.at("hash_blake3").get<std::string>();
+            std::string error;
+            const auto path=media::resolveMedia(media::projectFolder(store),row,error,stop);
+            if(path.empty())throw std::runtime_error(error.empty()?"identical rendered media is unavailable":error);
+            const auto previous=material.edit.options.beforeCommit;
+            material.edit.options.beforeCommit=[previous,row,path,hash=files->hash,id=imported.mediaId,stop]
+                (SQLite::Database& db,std::int64_t transaction,std::string& why) {
+                if(previous && !previous(db,transaction,why))return false;
+                if(media::mediaRow(db,id)!=row){why="identical rendered media changed after capture";return false;}
+                const auto actual=media::blake3File(path,stop);
+                if(!actual || actual.hex!=hash){why="identical rendered media changed after capture";return false;}
+                return true;
+            };
+        } else {
+            SQLite::Statement occupied(store.db(),"SELECT 1 FROM media_files WHERE id=?");
+            occupied.bind(1,imported.mediaId);
+            if(occupied.executeStep())throw std::runtime_error("rendered media id is already in use");
+            files->hash=request.payload.at("row").at("hash_blake3").get<std::string>();
+            const auto folder=media::projectFolder(store)/"audio";
+            if(fs::is_symlink(fs::symlink_status(folder)))throw std::runtime_error("audio directory must not be a symlink");
+            fs::create_directories(folder);
+            files->target=folder/("render-"+std::to_string(imported.mediaId)+"-"+files->hash.substr(0,16)+".wav");
+            paths(request,store,files->target);
+            material.edit.requests.push_back(std::move(request));
+        }
+        material.files.push_back(std::move(files));
+        return imported;
+    } catch(const std::exception& error){return {false,error.what()};}
+}
 MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::DeviceLoader loader,render::Control control) {
     MaterialEdit result;
     try {
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
-        {
+        auto job=options.job;
+        if (control.pinnedProject) {
+            job.project=control.pinnedProject->path();
+        } else {
             SQLite::Transaction read(store.db(),SQLite::TransactionBehavior::DEFERRED);
             if(OpJournal(store).headSeq()!=expected)throw std::runtime_error("project changed before bounce capture");
-            snapshot(store,files->directory/"capture.adi");
+            job.project=files->directory/"capture.adi";
+            snapshot(store,job.project);
         }
-        auto job=options.job;job.project=files->directory/"capture.adi";job.directory=files->directory;
+        job.directory=files->directory;
         job.nameTemplate="bounce";job.regionId.reset();
         const auto rendered=render::renderWav(job,std::move(loader),control);
         if(rendered.state!=render::JobState::Completed)throw std::runtime_error(rendered.error.empty()?"bounce cancelled":rendered.error);
+        if (!rendered.snapshot || rendered.snapshot->journalHead != expected.value_or(0))
+            throw std::runtime_error("project changed before bounce capture");
         if(control.stop.stop_requested())throw std::runtime_error("bounce cancelled");
         auto destination=options.destination;destination.source=rendered.output;destination.copyIn=true;destination.warp=false;destination.stop=control.stop;
         result=prepareImportAudio(store,destination,job.session.sampleRate);
@@ -405,6 +491,158 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
         }
         for(auto& request:result.edit.requests)request.label="Bounce";
     } catch(const std::exception& exception){result.edit.ok=false;result.edit.error=exception.what();}
+    return result;
+}
+MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::int64_t mediaId,
+                                       std::int64_t importedUtc, std::stop_token stop) {
+    return prepareWriteFadesIntoAudio(store, {clipId, mediaId, importedUtc, std::nullopt, stop});
+}
+MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& options) {
+    if (audio::onAudioThread) return {};
+    MaterialEdit result;
+    constexpr auto label = "Write Fades into Audio";
+    const auto clipId = options.clipId;
+    const auto stop = options.stop;
+    try {
+        if (store.readOnly()) throw std::runtime_error("project is read-only");
+        if (clipId <= 0 || options.mediaId <= 0 || stop.stop_requested())
+            throw std::runtime_error("invalid or cancelled fade render");
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(store.db().getHandle()) != 0)
+            read.emplace(store.db(), SQLite::TransactionBehavior::DEFERRED);
+        const auto expected = OpJournal(store).headSeq();
+        const auto model = rows::readModel(store);
+        const auto clip = std::ranges::find(model.clips, clipId, &rows::Clip::id);
+        const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
+        if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end())
+            throw std::runtime_error("choose an independent Arrangement audio clip with its own sample");
+        const auto linked = std::ranges::find(model.clips, std::optional{clipId}, &rows::Clip::aliasOf);
+        const auto linkedSlot = std::ranges::find(model.slotClips, std::optional{clipId}, &rows::Clip::aliasOf);
+        if (!options.copyOnly && (linked != model.clips.end() || linkedSlot != model.slotClips.end()))
+            throw std::runtime_error("make the clip and its linked copies independent before writing fades");
+        const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
+        if (track == model.tracks.end() || track->frozen)
+            throw std::runtime_error("unfreeze the clip's track before writing fades into audio");
+        for (const auto& [groupId, members] : freeze::groups(store.db()))
+            if (groupId == clip->trackId || std::ranges::find(members, clip->trackId, &freeze::GroupMember::id) != members.end())
+                throw std::runtime_error("unfreeze the clip's group before writing fades into audio");
+
+        OpRequest clear;
+        clear.opType = "clip.setFades";
+        clear.targetKind = "clip";
+        clear.targetId = clipId;
+        clear.payload = {{"id", clipId}};
+        const auto& fadeClock = source->warpEnabled ? clip->fadeClockTicks : clip->fadeClockNs;
+        if (clip->fadeInTicks != 0 || fadeClock[0] || fadeClock[1])
+            clear.payload["in"] = {{"ticks", 0}};
+        if (clip->fadeOutTicks != 0 || fadeClock[2] || fadeClock[3])
+            clear.payload["out"] = {{"ticks", 0}};
+        if (clear.payload.size() == 1) throw std::runtime_error("the clip has no fades to write");
+
+        const auto original = media::mediaRow(store.db(), source->mediaId);
+        const auto hash = original.at("hash_blake3").get<std::string>();
+        const auto pitch = readClipPitchEdits(store, clipId);
+        if (pitch.blocksSource(hash)) throw std::runtime_error(pitch.error);
+        const bool flatten = source->warpEnabled || clip->loopEnabled ||
+            (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty());
+        if (flatten && !options.flattenAtSampleRate)
+            throw std::runtime_error("writing these fades requires choosing to render the clip's Warp, Loop or pitch edits");
+        if (flatten && !options.copyOnly && store.db().tableExists("clip_volume_envelopes")) {
+            SQLite::Statement envelope(store.db(), "SELECT 1 FROM clip_volume_envelopes WHERE clip_id=?");
+            envelope.bind(1, clipId);
+            if (envelope.executeStep())
+                throw std::runtime_error("cannot flatten these fades while the clip has an editable volume curve");
+        }
+        std::string error;
+        const auto resolved = media::resolveMedia(media::projectFolder(store), original, error, stop);
+        if (resolved.empty()) throw std::runtime_error(error.empty() ? "the original audio is unavailable" : error);
+        std::error_code revisionError;
+        const auto input = fs::canonical(resolved, revisionError);
+        if (revisionError) throw std::runtime_error("cannot find the original audio: " + revisionError.message());
+        const auto revision = media::readFileRevision(input, revisionError);
+        if (!revision) throw std::runtime_error("cannot verify the original audio: " + revisionError.message());
+
+        auto render = stage(media::projectFolder(store));
+        const auto rendered = render->directory / "fades.wav";
+        if (flatten)
+            engine::renderClipFadesIntoAudio(store, model, *clip, *source, input, rendered, *options.flattenAtSampleRate, stop);
+        else
+            engine::writeClipFadesIntoSource(*clip, *source, engine::TempoMap::fromRows(model.tempo), input, rendered, stop);
+        if (!matchesFadeInput(resolved, input, *revision, hash, stop))
+            throw std::runtime_error("the original audio changed during fade rendering");
+
+        const auto imported = stageRenderedAudio(store, result, rendered, options.mediaId, options.importedUtc, stop);
+        if (!imported.ok || !imported.audio)
+            throw std::runtime_error(imported.error.empty() ? "cannot stage the faded audio" : imported.error);
+        result.renderedMediaId = imported.mediaId;
+        const auto* filename = sqlite3_db_filename(store.db().getHandle(), "main");
+        if (!filename || *filename == '\0') throw std::runtime_error("fade render needs an open project file");
+        result.edit.sourceFile = filename;
+        if (flatten && !options.copyOnly) {
+            // Captured Arrangement rows preserve the same clip id and undo all
+            // source and clock changes without replaying file I/O.
+            auto& db = store.db();
+            edit::RowEdits rows(db);
+            auto core = rows.current("clips", clipId).value();
+            core.update({{"loop_enabled", 0}, {"loop_start_ticks", 0}, {"loop_len_ticks", nullptr},
+                         {"content_offset_ticks", 0}});
+            if (clear.payload.contains("in")) core["fade_in_ticks"] = 0;
+            if (clear.payload.contains("out")) core["fade_out_ticks"] = 0;
+            rows.set("clips", clipId, std::move(core));
+            auto settings = rows.current("audio_clips", clipId).value();
+            settings.update({{"media_id", imported.mediaId}, {"src_start_frames", 0},
+                             {"src_len_frames", imported.audio->frames}, {"warp_enabled", 0},
+                             {"warp_markers", nullptr}, {"reverse", 0}, {"transpose_semis", 0.0}, {"formant_shift", 0.0}});
+            rows.set("audio_clips", clipId, std::move(settings));
+            auto clocks = rows.current("clip_playback_details", clipId);
+            if (!clocks) clocks = edit::defaultRow(db, "clip_playback_details", {{"clip_id", clipId}});
+            const auto end = edit::nanosFromSeconds(static_cast<double>(imported.audio->frames) /
+                                                    static_cast<double>(imported.audio->sampleRate));
+            clocks->update({{"content_offset_ns", 0}, {"source_end_ns", end}, {"loop_begin_ns", nullptr},
+                            {"loop_end_ns", nullptr}, {"in_begin_ns", nullptr}, {"in_end_ns", nullptr},
+                            {"out_begin_ns", nullptr}, {"out_end_ns", nullptr}});
+            rows.set("clip_playback_details", clipId, std::move(*clocks));
+            if (auto properties = rows.current("clip_properties", clipId)) {
+                (*properties)["end_marker_ticks"] = nullptr;
+                rows.set("clip_properties", clipId, std::move(*properties));
+            }
+            if (auto warpedFades = rows.current("clip_warp_fade_domains", clipId)) {
+                warpedFades->update({{"in_begin_ticks", nullptr}, {"in_end_ticks", nullptr},
+                                     {"out_begin_ticks", nullptr}, {"out_end_ticks", nullptr}});
+                rows.set("clip_warp_fade_domains", clipId, std::move(*warpedFades));
+            }
+            if (clip->manualFadeShapes)
+                rows.set(clip_fade_shapes::kTable, clipId, std::nullopt);
+            OpRequest replace;
+            replace.opType = "arranger.splice";
+            replace.targetKind = "clip";
+            replace.targetId = clipId;
+            replace.payload = {{"id", clipId}, {"changes", rows.changes()}};
+            result.edit.requests.push_back(std::move(replace));
+        } else if (!options.copyOnly) {
+            auto swap = prepareSetSource(store, clipId, imported.mediaId, imported.audio->frames, imported.audio->sampleRate);
+            if (!swap.ok) throw std::runtime_error(swap.error);
+            for (auto& request : swap.requests) result.edit.requests.push_back(std::move(request));
+            result.edit.requests.push_back(std::move(clear));
+        }
+        result.edit.options.expectHead.emplace(expected);
+        for (auto& request : result.edit.requests) request.label = label;
+        const auto verifyStaged = std::move(result.edit.options.beforeCommit);
+        result.edit.options.beforeCommit = [verifyStaged, original, resolved, input, hash, revision = *revision, stop,
+                                            originalId = source->mediaId]
+            (SQLite::Database& db, std::int64_t transaction, std::string& why) {
+                if (verifyStaged && !verifyStaged(db, transaction, why)) return false;
+                if (media::mediaRow(db, originalId) != original || !matchesFadeInput(resolved, input, revision, hash, stop)) {
+                    why = "the original audio changed after capturing the fades";
+                    return false;
+                }
+                return true;
+            };
+        result.edit.ok = true;
+    } catch (const std::exception& error) {
+        result = {};
+        result.edit.error = error.what();
+    }
     return result;
 }
 namespace {
@@ -448,6 +686,30 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
         if (files->committed) refused.error = "material edit was already committed";
         else if (files->stop.stop_requested()) refused.error = "operation cancelled";
         if (!refused.error.empty()) return refused;
+    }
+    // A copy-only render can deduplicate to an existing pool entry. With no
+    // edit to journal, check the same captured inputs without making an Undo step.
+    if (prepared.ok && prepared.requests.empty() && material.renderedMediaId) {
+        auto result = commitPrepared(store, prepared, actor);
+        if (!result.ok) return result;
+        try {
+            std::optional<SQLite::Transaction> read;
+            if (sqlite3_get_autocommit(store.db().getHandle()) != 0)
+                read.emplace(store.db(), SQLite::TransactionBehavior::DEFERRED);
+            const auto currentHead = OpJournal(store).headSeq();
+            if (prepared.options.expectHead && *prepared.options.expectHead != currentHead) {
+                result.ok = false;
+                result.stale = true;
+                result.headFound = currentHead;
+                result.error = "project changed after fade rendering";
+            } else if (prepared.options.beforeCommit && !prepared.options.beforeCommit(store.db(), 0, result.error)) {
+                result.ok = false;
+            }
+        } catch (const std::exception& error) {
+            result.ok = false;
+            result.error = error.what();
+        }
+        return result;
     }
     if (!material.files.empty()) {
         const auto previous = prepared.options.beforeCommit;

@@ -7772,6 +7772,14 @@ position or a slot reference, never both, and `clips.track_id` stays `NOT NULL`.
 The launch settings are columns on `clips`, nullable, present only on slot
 clips.
 
+**Amended by TM-SV-02, 27 November 2026.** The reserved Session format 1.26
+introduces the `scenes`, `clip_slots` and `clip_launch` side tables. A slot
+clip keeps its track, has zero timeline origin and has no take lane.
+The slot reference establishes its ownership. Arrangement readers exclude
+those clips. The `org.adidaw.session` essential extension marks a project
+when it contains occupied slots. Older supported readers need to check that
+marker before they enumerate Arrangement clips.
+
 ### 3. Tuning systems (closes ADR-0103's open item)
 
 **Relational child tables, for the agent's sake.** `tuning_systems` (id, name,
@@ -21093,3 +21101,993 @@ C a, D a (and also give bouton to open in explorer.. ), E a."
 | `docs/SANITY-CHECK.md` | SC-447 to SC-479; notes on SC-157, SC-347, SC-398 |
 | `collab/README.md` | ADR 0266 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0267 |
+
+## ADR-0267 — The built-in devices' look, the name EQ, one Auto Filter for lows and highs, and where a device's presets are found — `DECIDED` (2026-11-28) — **DIRECTOR'S WORD ON EIGHT SHEETS OF 28 NOVEMBER; ADDS TO ADR-0243, ADR-0261 AND ADR-0266 d5**
+
+**What this records.** In his second test the director found the built-in devices' panels poor (SC-454,
+SC-455). ADR-0243 settles a look from pictures before it is built, so win drew the devices on eight
+sheets the same day (`collab/window/design/proposals/devices-1` to `devices-8`), and he answered each.
+He also showed the sheets to his outside panel and brought its answers back; win sorted those against
+the code before recording anything.
+
+### Decisions
+
+1. **The devices' look is the third sheet's.** The first sheet laid seven devices out as Live lays its
+   own ("F a": agreed as the guide). He then brought pictures he liked better, and asked "chance we are
+   taking it to the gemini level desing ?". The third sheet is drawn to that level on ADI's own controls,
+   and his word for it is "agreed, draw the rest of the devices". What it fixes:
+   - a card shows the controls that are reached for, and an arrow opens the whole device;
+   - the main control is large, with its value inside it;
+   - the signal is drawn behind a curve, where a device has a curve;
+   - a short list of choices is a row of joined buttons, a long one a menu;
+   - every card has its meter;
+   - orange is the device's own controls and what is on, blue is a modulator and a picture of the signal,
+     and a band editor uses the band's colour.
+2. **Every control a device has stays.** The pictures he liked show a few controls for each device;
+   ADI's devices have many more (its Hybrid Reverb has thirty-one). The opened view holds all of them. A
+   sheet draws only what a device has today.
+3. **The other sheets.** Sheet 4 (EQ, Utility, Overdrive, Redux, Echo opened, Hybrid Reverb), 5
+   (Chorus-Ensemble, Phaser-Flanger, Shifter, Resonators, Vocoder), 6 (ADI-Shaper), 7 (OneShot and
+   Sampler) and 8 (Chord Comb and Color Cab) follow the third. His word for sheet 8: "looks perfect to
+   me". Still to draw: OneShot in its Slice mode, and the opened views of Phaser-Flanger, Shifter and
+   Vocoder. What is built from a sheet is shown to him against it.
+4. **The EQ device is named EQ.** His words: "for the EQ8 we can just call it EQ from now since its our
+   only one (except the more advanced build in the mixview.. )". It stays Live's eight-band equaliser,
+   laid out as Live's (ADR-0266 d5); only the name changes.
+5. **Multiband Dynamics keeps the strip across its top** where the two band edges are dragged ("G a").
+   An addition he asked for: Live gives two number boxes there.
+6. **One Auto Filter cuts the lows and the highs at once.** His words: "in Ableton autofitted i always
+   put two so i can control low and hi cutoff at the same time on 2 different parameters, can we make it
+   so our autofilter can handle this already with one instance ?". A choice "Low + High" beside the
+   filter's kinds, with a cutoff for each, each automated on its own. An addition (SC-480).
+7. **A device's presets are found at the device, and they are the Browser's.** Win asked whether presets
+   and templates live in ADI's Browser or in a browser inside the device. His answer: "In ADI's Browser
+   but have a button in the device to bring you to the browser in the relevant place, also shaper is a
+   heavy tool and so we might do want a floating \ in device browser .. or if we can think of a floating
+   preset browser leaving in all devices \ relating it in a very user friendly way into the existing
+   regular browser like you wanted but again if im in shaper and want now something for it i shouldn't go
+   look for preset in other places". So:
+   - **one store:** a preset is a file in the library, as ADR-0258 d18 rules, and the Browser shows it.
+     No device keeps a store of its own;
+   - **found at the device:** every device's card carries its preset's name and a way to open, at the
+     device, a floating list of that device's presets. Nobody leaves a device to look for its presets;
+   - **a button to the Browser:** from the card or from that list, one button shows the same place in
+     the Browser.
+
+   **Win's readings, his to strike.** The floating list is the floating search of ADR-0261, opened already
+   narrowed to that device, so there is one list to learn and not two. The card also has previous and
+   next. For a heavy device, ADI-Shaper first, the list has a part for whole presets and a part for the
+   shapes of the shaper that is open. Its sheet comes before it is built (ADR-0243 d1).
+8. **Three devices are measured against their models before more is drawn or built.** His panel said,
+   rightly, that ADI-Shaper, OneShot and Sampler do less than the tools they are measured against. His
+   word on ADI-Shaper: "it needs a browser, presets, and lots of templates , need to make sure it dident
+   miss any quality or ability". One list for each device, feature by feature (SC-481, grade A; SC-482;
+   SC-483). ADI's presets, shapes and templates are made for ADI; none of a model's own are taken.
+9. **Chord Comb and Color Cab keep their layout.** The small things missing are SC-484; what his panel
+   proposed beyond them waits for his ruling, one addition at a time (DF-W66).
+
+**What is not settled here.** The sheet of the floating preset list and of the card's preset row; what a
+template is beside a preset; which of ADI-Shaper's missing parts are built and in what order, which the
+list of SC-481 decides.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0243 | the devices' panels are settled: sheets 3 to 8 (d1, d3) |
+| ADR-0266 d5 | the device is named EQ (d4) |
+| ADR-0261 | the floating search also opens from a device, narrowed to its presets (d7, win's reading) |
+| ADR-0258 d18 | stands: a preset is a file; no device keeps a store of its own (d7) |
+| `docs/SANITY-CHECK.md` | SC-454, SC-455, SC-480 to SC-484 |
+| `docs/DEFERRED.md` | DF-W66 |
+| `collab/window/design/README.md` | the devices' sheets are listed |
+| `collab/README.md` | ADR 0267 used |
+
+## ADR-0268 — Instruments built from the material at hand, a goal: what his panel proposed beyond Live, and the rules that already bind it — `DECIDED (direction)` (2026-11-28) — **DIRECTOR'S WORD ("I = A"); A GOAL, NOT NEAR WORK; ADDS TO ADR-0261 AND ADR-0264**
+
+**What this records.** While the devices' sheets were drawn (ADR-0267), the director's outside panel went
+past matching Live: make it much faster to turn sounds into instruments that can be played and edited.
+Its members did not agree on the order, and two of the facts they argued from were wrong. Win checked the
+facts, sorted the ideas, and asked whether to record them as a goal, like the Tip Zone (ADR-0264), with
+no seat starting them, or to leave them in the conversation. His answer: record them.
+
+### Decisions
+
+1. **A goal, not near work.** It waits behind the basics (ADR-0257) and behind the three lists of
+   ADR-0267 d8. No seat starts it, and nothing here is a promise of a feature.
+2. **Its first step is already in the plan.** A sample dropped on a MIDI track becomes an instrument that
+   plays it (SC-474). The step after it is a preview before anything is kept, then what Sampler lacks
+   (SC-483), then a kit made from separated stems. That order is the one the panel's members came
+   nearest to agreeing on.
+3. **What the goal holds.** Each is an idea to weigh when its turn comes, and none is decided:
+   - an instrument built from a folder of samples, a recording, a clip or stems, with the proposed
+     slices, keys and loop points shown before they are kept and a sign of how sure each one is;
+   - sounds found by what they measure, from an index kept on the user's own computer (the Browser's
+     filters by measured properties, ADR-0261, are its beginning);
+   - a check of a sample or a loop for clicks at the loop point, jumps in tuning, clipping and levels
+     that do not match, each fix heard on its own before it is taken;
+   - other playable forms of one sound (a kit of slices, a tuned instrument), and the recipe that made a
+     result saved with it, so one part can be made again without the rest;
+   - a quick way to keep, set aside or pass over each of many proposed sounds.
+4. **Rules that already bind it.** They are not new, and the panel's proposals are read under them:
+   - whatever an agent proposes is heard and then applied or dropped by the user, and applying is one
+     step of Undo (ADR-0261 d7);
+   - one request may carry up to 6000 operations (ADR-0203 d20). A member of the panel argued from a
+     limit of 256; the record and the code say 6000, so large changes are not split for that reason;
+   - a change that was prepared against an older state of the project is refused, never quietly remade;
+   - analysis done by ordinary signal processing is recorded as that, and only a model's work is
+     recorded as a model's;
+   - lining up the phase of layers is offered, with the correlation shown, and never promised;
+   - the stem separator runs on the user's computer, away from the playing engine; ADI makes no audio
+     with a service of its own and holds nobody's files (ADR-0263 d8);
+   - nothing the user made or was given is kept or deleted unless the user asks.
+5. **The Undo History already has branches** as an addition to Live's (they are shown in its list). The
+   panel's "branching for variants" is read against what exists before anything is added to it.
+
+**What is not settled here.** How a sample's root key is found, since no pitch tracker is chosen, so that
+is not promised; whether starting playback makes an open proposal stale, which is not tested; what
+becomes of proposed sounds nobody kept; the director's idea of generating into several hundred channels,
+which has no entry of its own; where any of this sits in the window (its sheet first, ADR-0243 d1).
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0261 | the filters by measured properties are named as the beginning of d3's second idea |
+| ADR-0264 | a second goal recorded in the same way; neither is near work |
+| ADR-0203 d20 | stands: 6000 operations for one request (d4) |
+| `docs/SANITY-CHECK.md` | SC-474 and SC-483 are the goal's first steps and stay in their queues |
+| `collab/README.md` | ADR 0268 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0269 |
+
+## ADR-0269 — The Session View's sheet, where the Mix View's processing sits, take lanes brought forward, and Undo: one history, a plug-in's window, the loop's positions, kept Redo lines and a soft cap — `DECIDED` (2026-11-28) — **DIRECTOR'S ANSWERS OF 28 NOVEMBER ("a", "L a, M a, N b, O a, P a", "Q a, R a, S a, T a"); AMENDS ADR-0203 d13; ADDS TO ADR-0212, ADR-0236 AND ADR-0243**
+
+**What this records.** Three sets of answers the director gave on 28 November, each after his outside
+panel had read what win put to it. The panel's conditions that win took are written into the decisions;
+what it proposed and win did not take is at the foot.
+
+### The Session View
+
+1. **Its sheet is agreed for now.** `collab/window/design/proposals/session-1`: Live 12's layout in the
+   agreed design language, with the Browser, the Info box, the Device View and the Status Bar as on the
+   Arrangement's sheet. His word: "session view looking good as far as i can tell from picture". What is
+   built from it is shown to him against it (ADR-0243).
+2. **The switch between Session and Arrangement is Live's ("a").** A small two-button switch at the top
+   right of the tracks, and the Tab key. The Control Bar's switch stays "Arrangement | Mix View".
+
+### The Mix View and takes
+
+3. **The Mix View's processing has a place in the track's chain ("L a").** By default after the track's
+   devices and before its fader; the place is movable, one value for a track, changed in one step of
+   Undo; it shows as a card in the Device View and as the channel's row in the Mix View. There is no
+   second, hidden chain. Freeze and export render up to that place exactly as it plays, with its
+   automation and its reported latency. Tools that only change what is heard while judging (Hear
+   Difference, the gain match while it is being compared) are never in a render.
+   - **Owed as a row of its own, not decided here:** a frozen channel whose processing listened to another
+     channel is marked stale when that other channel changes.
+4. **Take lanes come right after the basics ("M a").** Day one: every pass of an audio loop recording is
+   kept as its own lane, aligned; one click makes a whole pass the take; a range dragged or swiped on a
+   lane goes into the comp ("N b": swiping is in on day one); a lane and the comp can each be heard
+   alone; every edge of a comp has a short fade by default; the choice of takes is saved in the project
+   and does not live in Undo. MIDI passes stay as today. A take a lane refers to counts as used media.
+5. **The Mix View's Align keeps its name ("O a").** Live's Align Delay device is a different thing and
+   keeps its own.
+6. **Marks of keep, maybe and skip on takes wait ("P a")** for the goal of ADR-0268.
+
+### Undo and Redo
+
+7. **One history for the whole project,** as Live's and as ADI has. Views of that one list filtered by a
+   track or by the mixer may be added; a second Undo with its own Ctrl+Z is not.
+8. **A hosted plug-in's own window ("Q a").** A move of a parameter the host can see is one step. What
+   else is done inside the window becomes one step when the window closes, with the state before it taken
+   when the window opens. Opening and closing a window with nothing changed makes no step. Saving while a
+   window is open writes the plug-in's present state. Ctrl+Z inside the window is the plug-in's own. Undo
+   in the project while a window is open first makes that window's step, then undoes.
+9. **The loop's and the punch's positions, and the locators, are undoable ("R a").** Switching the loop or
+   the punch on and off stays outside Undo, like Play. The cue output is no part of this and stays outside.
+10. **No undoable operation reads a value that is outside the journal.** This, not d9, is what answers the
+    fault the review found on 28 November (a time edit read the loop, the Loop switch changed it with no
+    step, and Undo refused for good). Every operation states what it reads and what it changes, and a
+    test fails when an operation reads something it did not state.
+11. **A Redo line that a new edit leaves behind is kept, and the user is told ("S a").** A notice with a
+    way to restore it, and a lasting entry in the history list. Restoring a line is itself one named
+    step that Undo reverses. A restored line brings back its recorded state; nothing is replayed
+    against what has changed since.
+12. **The cap is soft for what is protected ("T a"; amends ADR-0203 d13).** The cap stays 2000 steps or
+    1000 MB, and the oldest plain steps are compacted by themselves. Named snapshots and reachable
+    branches are never compacted. When they alone pass the limit, no edit fails: the user is told and
+    chooses (drop a branch, drop a snapshot, or let it grow). The history list shows where step-by-step
+    Undo ends and which of the two limits holds.
+13. **Mute and solo are undoable and arm is not,** pending a look at Live itself (win's reading, to
+    confirm).
+
+**How Undo is proved.** The stored state compared before an edit, after Undo and after Redo; mixed
+sequences with the controls that make no step clicked in between; a save and a reopen in the middle.
+The review of 28 November (`basics/review-undo-log`) works by this.
+
+**Proposed by the panel and not taken.** Folding Preverb into the Throw (one renders audio, the other
+writes automation); merging Align Delay with the Mix View's Align (d5); dropping the `.amxd` translator
+to an idea (parts of it are built); asking the user each time a branch would be dropped (d12 asks only
+when the protected history alone passes the limit).
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0203 d13 | the cap is soft for snapshots and reachable branches, and is shown (d12) |
+| ADR-0212; ADR-0236 | the Mix View's processing has a stated, movable place in a track's chain (d3) |
+| ADR-0243 | the Session View's sheet is agreed for now (d1) |
+| PLAN CT-01 to CT-05 | take lanes come right after the basics; the plan row for the order is owed (d4) |
+| PLAN TM-SV-05 | the window is built from sheet 1 (d1, d2) |
+| `collab/README.md` | ADR 0269 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0270 |
+
+## ADR-0270 — An export stops the song; rendering in the background stays for jobs that end as a proposal, with seven stops and a proof — `DECIDED` (2026-11-28) — **DIRECTOR'S WORD OF 28 NOVEMBER ("U a"); REPLACES ADR-0266 d4; CLOSES SC-479 AS NOT PURSUED**
+
+**What this records.** ADR-0266 d4 let playback run during an export, on the condition that a check found
+no harm (SC-479). The review seat read the code and reported that three of the five unproved points make
+it unsafe: an edit made during an export can reach the file, a plug-in that fails to load a second time is
+bypassed without a word, and tracks that need real time export as silence. The director, before any of it
+was verified: "i think its ok to show export and the progress bar, stopping playback and treating export
+in the same respect other daw dose". Then, on the second engine: "it could allow an export of an ai
+process work in background then brought in as a ghost and if approved into the project ... maybe we do
+give that a chance ? just making sure where we need to limit or put stops we do and if its not worth it
+drop it". Win put the split to him and he took it, with a condition: "we must test and approve that this
+will not harm".
+
+### Decisions
+
+1. **The user's Export stops playback and blocks editing until it ends,** as Live does. The Export page
+   shows its progress and a Cancel. While it runs no edit, Save As, recording, Freeze, Bounce or second
+   export can start. Cancel leaves no partial file and puts back a file that was moved aside. When it ends
+   the Status Bar names the file, with the button that shows it in its folder (ADR-0266 d4's button stays).
+2. **An export never writes a wrong file silently.** A plug-in that cannot be loaded for the export, and a
+   track that plays through a hardware MIDI output or an external instrument, are named before the export
+   starts: it refuses or warns, by name.
+3. **Rendering in the background stays for jobs whose result is a proposal:** an agent's work, a stem
+   separation, a bounce prepared while the user works. The result is heard and then applied or dropped
+   (ADR-0261 d7). It is not a way to deliver a file.
+4. **Its seven stops:**
+   - a job reads one snapshot of the project, pinned when it starts, across all its tracks;
+   - its result never enters the project by itself, and applying it is one step of Undo;
+   - if what it read has changed, the result is marked stale or refused, never applied quietly;
+   - playback comes first: the job runs at a lowered priority and gives way;
+   - a plug-in that will not load a second time stops the job, by the plug-in's name;
+   - a track that needs real time is refused by name;
+   - one heavy job at a time, seen and cancellable, and its loading never holds the window.
+5. **It is accepted on proof.** Each stop is a test. The fourth is measured: a heavy project playing while
+   a job renders, late audio callbacks counted with the job and without it. If that cannot be met, jobs
+   render only while the transport is stopped, and nothing else of this entry changes.
+6. **Freeze and the bounces may run while the song plays, on the same proof.** His word the same day:
+   "if freeze (also sort of export) and export in place or export to new channel - should also allow to
+   export while playback and project still running if this is possible and healthy". Freeze, Bounce Track
+   in Place and Bounce to New Track are background jobs under the seven stops, with one difference: the
+   user asked for the result, so it is applied when it is ready, as one step of Undo, and is not held as a
+   proposal. If the track changed while it rendered, nothing is applied and the user is told. A playing
+   track changes over to its frozen sound only at a point where nothing is heard of it. Should the proof
+   of d5 fail, they run with the transport stopped, as Live's do.
+7. **Memory.** The second engine loads its own copies of the plug-ins, so a large sampler is in memory
+   twice while it runs. Releasing the playing engine's plug-ins for an export is not built now; it is
+   weighed when a real project shows the need.
+
+**What is not settled here.** Where a job is watched and cancelled in the window (its sheet first,
+ADR-0243 d1); how a ghost is shown in the Arrangement; what else the review seat's second reading of the
+seven stops finds.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0266 d4 | replaced: an export stops the song (d1); its button that shows the file stays |
+| ADR-0261 d7 | a background job's result is a proposal like any other (d3) |
+| `docs/SANITY-CHECK.md` | SC-479 closes as not pursued when d1 lands; SC-470 stands |
+| `collab/README.md` | ADR 0270 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0271 |
+
+## ADR-0271 — A song's audio files: what is kept, the trash, where imports live, frozen audio as kept files, the recording's rate, a package to move a song, and no ban on sync folders — `DECIDED` (2026-11-28) — **DIRECTOR'S ANSWERS OF 28 NOVEMBER ("V a, W a, X a, Y a, Z a, AA a"); ADDS TO ADR-0127, ADR-0203 d13 AND ADR-0270**
+
+**What this records.** Win put to the director's outside panel how ADI stores, plays, freezes, exports and
+saves audio, with eight points not yet decided. The panel answered; win brought six choices and took the
+rest as its reading. His answers are decisions 1 to 6; his own word is decision 7.
+
+### Decisions
+
+1. **Trashed files are removed only when the user empties the trash ("V a").** A purge by age exists as
+   a setting, off by default.
+2. **An imported file is copied into the song's folder by default ("W a"),** with an explicit "use in
+   place" for large libraries. A file used in place is named in every check before a song is moved.
+   Recordings and renders always go into the song's folder.
+3. **One copy for each song ("X a").** Inside a song a file used many times is stored once, by its
+   hash. A store shared between songs may come later as an option behind the same interface; "one song is
+   one folder" stays true.
+4. **Frozen and bounced audio are kept files ("Y a"),** never evicted. A frozen track plays where its
+   plug-in is missing. The recipe key of a render says that two renders are the same; it is no licence to
+   delete one. Only what can always be made again is evictable: decoded audio, analysis, overviews.
+5. **A take is recorded at the audio device's rate ("Z a"),** without loss, and converted for playback and
+   in renders. Renders are at the project's rate. Samples that clipped at the input are marked.
+6. **A song is moved by a package ("AA a"):** one command gathers a consistent copy of the project, every
+   file it refers to, a list of hashes and facts, and the plug-ins it uses, and verifies it. The files that
+   Undo's reachable history needs are included by default, with the size shown and "the present state
+   only" offered. What can be rebuilt on the other side is left out.
+7. **A project may sit in a synced folder or on a network drive.** His words: "i have no real issue with
+   project file that sit in a sync folder or on a network drive only if it makes problems or performance
+   issue we can put some warning but no blocking or limiting for no reason". ADI refuses nothing there. It
+   warns only when it sees a real fault: a write that fails or is slow enough to matter, a file changed
+   under it by something else, a lock it cannot take. The panel's rule that the working file must never be
+   in such a place is not taken.
+
+### Win's readings from the panel's answers, his to strike
+
+8. **One rule for Undo and for removing files.** A file is kept while the present state, a snapshot, a
+   reachable branch of the history or a running job refers to it. When the history is compacted or a
+   branch is dropped, what nothing refers to any more goes to a trash folder inside the song, with its
+   size shown. Nothing is deleted at once. A take that was undone stays in reach until then.
+9. **Audio does not count toward the cap of Undo** (ADR-0203 d13, ADR-0269 d12). The journal holds
+   references; the cap measures the journal.
+10. **A background job holds the files it reads** for as long as it runs, as well as its snapshot of the
+    project (ADR-0270 d4).
+11. **A hash is pending or verified.** A file plays at once; its hash is made in the background. Finding
+    a moved file again uses verified hashes only. A match by name and size may be offered and is never
+    applied by itself. Redo checks the hash before it restores a reference.
+12. **An export is written under a temporary name** and takes its real name only when it is whole.
+13. **Before a recording starts ADI checks the free space,** and when space runs out it stops cleanly and
+    says what was saved. A gap caused by a slow disk is written into the take and shown.
+14. **The promise is worded as it can be kept:** ADI never silently discards audio that was committed,
+    and says what it could not recover, with the longest loss after a crash stated as a number. The tests
+    behind it: a kill at every step of a take and of a freeze; write and space faults at random points;
+    reachable files recomputed and compared with the disk after random edits, Undo, Redo, branches and
+    compaction; every backup restored and checked; one bit flipped in a file; a package opened on a clean
+    machine without the plug-ins; a renamed folder found again and an impostor of the same name and size
+    refused; one conversion only from device rate to render; recording, playback, a background bounce and
+    analysis at once, with every overflow counted in the take.
+
+**To check in the code first (handed to the reviews of saving and of recording).** Whether the timed
+backup copies the project file while it is open and so can miss what is still in the database's side
+file; whether an overflow of the recorder's buffer is written into the take or lost.
+
+**Parked, each a row of the deferred register when he says so.** A second hash of the decoded sound, so a
+file that was only re-tagged is still found; sending a collaborator only the missing pieces of a large
+file; a check of the files against their hashes while ADI is idle.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0127 | the hash has a state, pending or verified (d11); one copy for each song (d3) |
+| ADR-0203 d13; ADR-0269 d12 | audio is outside the cap; what leaves the history goes to the trash (d8, d9) |
+| ADR-0270 d4 | a job holds its files as well as its snapshot (d10) |
+| PLAN TM-FC-03 | the recipe key identifies a render and never evicts one (d4) |
+| PLAN PD-02 | Collect All and Save becomes the package of d6 |
+| `collab/README.md` | ADR 0271 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0272 |
+
+## ADR-0272 — After the night of 28 November: fades are a system of their own and off by default, four rulings set against earlier ones, Undo's declared reads go to the engine, and what of the night's chains lands — `DECIDED` (2026-11-29) — **DIRECTOR'S ANSWERS OF 29 NOVEMBER; AMENDS ADR-0269 d4 AND d13, ADR-0271 d2 AND d6; ADDS TO ADR-0269 d3, d8 AND d10**
+
+**What this records.** While GitHub was closed to the account for a night, win's sessions read the code and
+tonight's chains and wrote ten files of design and gaps, and eight sessions built on local branches. Their
+reading found four places where the rulings of 28 November stand against earlier ones, and several
+choices. Win put fourteen to the director. His answers: "A = ... b", "B = A", "C = A", "D = A", "E = A",
+"G = A", "H = A", "I = A", "J = A", "L = A", then "k = A", then "F a, M a, N a".
+
+### Decisions
+
+1. **No fade is made by itself at the edge of a comp, and fades are a system of their own (his A, "b";
+   amends ADR-0269 d4).** His words: "No fade, by default, we need advance fading system like Cubase have
+   remember?! it is extremely important! fades should off by default if i select multiple clips and fade i
+   want to be able to control all of them in the same time drawing fades on all of the selected clip at
+   once with advance relationship on starching the fade can strech evenly across all selected or uneven by
+   the distance with few options, including the dabble click on a fade on the clip to open the Cubase
+   style fade menu that is very missing from Ableton!" So:
+   - a comp's edges have no fade until the user makes one, as ruled on 19 November;
+   - several clips selected take a fade together: drawn or dragged on one, made on all;
+   - stretching fades across a selection has a chosen relation: the same on all, or each by its own
+     distance, with a few such options;
+   - a double-click on a clip's fade opens a fade editor with its shape and curve.
+   This is DF-W63, widened, and it is built beside take lanes. Its sheet comes first (ADR-0243 d1).
+2. **An imported file is copied into the song by default (his B; confirms ADR-0271 d2).** The setting keeps
+   "never" as a choice; its default changes.
+3. **A package carries the files Undo's history needs, by default (his C; confirms ADR-0271 d6).** With the
+   size shown and "the present state only" offered. The earlier ruling on what a song's folder holds is
+   read with this.
+4. **MIDI is recorded in a loop as Live does (his D; amends ADR-0269 d4's "MIDI passes stay as today").**
+   Today ADI refuses it. Each pass adds its notes into the clip.
+5. **The declared reads of Undo are built now (his E; ADR-0269 d10).** Win's sessions read all 141 undoable
+   operations: one reads outside the journal, the time edits reading the loop. Each operation declares the
+   tables it touches, and a net in the database refuses a read that was not declared. Tests that fail on
+   purpose until this is built stay out of the main run and go to whoever builds it (his M).
+6. **Freeze deals with Arm inside its own step (his F, "a"; amends ADR-0269 d13's "to confirm").** Freezing
+   an armed track un-arms it as part of the freeze; undoing the freeze arms it again. A click on Arm is
+   never a step of Undo, as in Live.
+7. **The Mix View's functions stay ordinary devices, each movable (his G; adds to ADR-0269 d3).** That is
+   how they are built: no second chain exists. "One place" becomes where a new one is put by default,
+   after the track's devices and before its fader. The Limiter's Audition and Unity and the Clip's Delta
+   and band Solo become things that are only heard: never saved as part of the sound, never rendered.
+8. **Session View takes the next step of the stored format (his H).** It does not wait for the two steps
+   kept for racks.
+9. **Of the night's chains (his I, J, K, L):** the engine-win seat's gathered work lands after one full
+   check on a quiet build PC; the twenty-five gathered Live effects land, in today's plain cards until
+   their own are built; OneShot and Sampler use the joined version of the envelopes both had built, once
+   it passes a full check; ADI-Shaper takes the clones seat's curve editor into its chain and then builds
+   the pitch stage on the Shifter's kernel.
+   - His condition on K, in his words: "we need to make sure our tools at least as good as ablton sampler
+     and simpler". The two lists of 28 November are the measure, scored again against the joined version.
+10. **Copying a plug-in after a change in its own window is left as it is (his N).** It adds a step of Undo
+    today though Copy changes nothing; ADR-0269 d8 removes it when it is built.
+
+**Not pursued.** The export chain of the night, which kept the song playing during an export: ADR-0270
+overturned it before it was read.
+
+**Two alarms that were false,** said here so nobody chases them: the timed backup is the database's own
+backup from a pinned read, checked; and an overflow of the recorder's buffer stops the take, keeps what it
+had and says so. Writing a gap into the take and going on (ADR-0271 d13) is still to build.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0269 d4 | no fade by itself at a comp's edge (d1); MIDI loop recording as Live (d4) |
+| ADR-0269 d13 | Arm is not undoable; Freeze carries it (d6) |
+| ADR-0269 d3 | the functions stay separate devices; the listening-only tools named (d7) |
+| ADR-0271 d2, d6 | confirmed against the earlier setting and ruling (d2, d3) |
+| `docs/DEFERRED.md` | DF-W63 is widened to the whole fade system and moves beside take lanes |
+| `collab/README.md` | ADR 0272 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0273 |
+
+## ADR-0273 — The rulings of 29 November: the fade system and the clip's volume curve, the Export page, no onboarding, Warp off by default and its modes, and what the agent in a song is for — `DECIDED` (2026-11-29) — **DIRECTOR'S ANSWERS OF 29 NOVEMBER; AMENDS ADR-0261 d7, ADR-0254 d7 AND ADR-0272 d1; CORRECTS A SENTENCE OF ADR-0268**
+
+**What this records.** On 29 November the director ruled on five subjects, each after win had drawn it or
+put it to his outside panel. Until this entry the rulings stood only in win's own notes and in the
+prompts handed to the seats: that is itself a fault this entry closes. His letters answer win's lettered
+choices of that day; his own words are quoted where he added to them.
+
+### Fades (sheets `proposals/fades-1`, `fades-2`, `fades-3`; widens ADR-0272 d1)
+
+1. **Two ways in, both kept.** By hand: drag a fade on one of several selected clips and all take it. By
+   choice: a right-click on the selection gives ready fades, and "Set Fades" gives the numbers. His
+   words: "i think having both options are the best, a predetermine and a manual move yourself with or
+   without shift".
+2. **A plain drag gives every selected clip the same fade. With Shift the fades are graded ("P a"):** by
+   the clips' place in time, the earliest the smallest when a fade out is dragged to the right, the other
+   way round to the left; clips that start together get the same. Shift always means this. The other
+   relations (the same share of each clip, to the pointer, to the next clip) are chosen in the chooser at
+   the pointer or in Set Fades.
+3. **Alt bends a fade's curve,** as on an automation line ("S a"). There is no key for moving one clip's
+   fade alone ("T a"). In the fade editor a curve takes any number of points: his words, "i should be able
+   to make and delete as many point i want".
+4. **A fade is always applied while playing ("R a").** Writing fades into a new audio file is a separate
+   command that keeps the original; it is never a switch on a fade.
+5. **"Smooth Comp Edges" ("Q a"):** one command puts a short fade on every cut of a comp, a real
+   crossfade where the audio allows, in one step of Undo. Nothing fades by itself.
+6. **Auto Fades as Cubase's,** off by default: three switches (fade in, fade out, crossfade), for the song
+   or for one track; applied in playback and never stored on a clip. A punch while recording has its own
+   short crossfade.
+7. **Crossfades:** never longer than what overlaps; never made silently where clips only touch or stand
+   apart; one choice between equal power and equal gain. Also: fade in and fade out linked in length,
+   separate commands to remove a fade in and a fade out, copy and paste of fades, repeat the last fade.
+
+### The clip's volume curve ("U a")
+
+8. **Built with the fade system, as Cubase's event volume curve.** A level line on an audio clip that
+   belongs to the clip, drawn on it in the Arrangement, with the waveform redrawn as it will sound. His
+   words: "Cubase can let you automate the gain what in Ableton would require to put utility and make
+   automation on the gain, and in Cubase that gain automation is directly showing the volume change live
+   in the waveform". It replaces PLAN AU-07's later place: AU-07 moves up beside the fades.
+9. **Its rules.** After the clip's warp and before the track's devices; up to +12 dB ("X a"); any number
+   of points with a simple bend that never overshoots; the clip's plain gain stays a separate number. The
+   fades keep their own handles and are a ramp laid over the curve, so shaping the curve never moves a
+   fade ("V a"). A split keeps each part's share with a point at the cut; trimming hides points and
+   brings them back; warp stretches the line with the audio; copying lays it from the clip's start, or
+   fits it on request. A frozen track whose clip curve changes is marked stale ("W a"). A selection snaps
+   from one detected hit to the next. Above 0 dB is drawn as overshoot, not as clipping.
+
+### The Export page (sheets `proposals/export-1`, `export-2`, `export-3`)
+
+10. **Agreed.** His words: "design looks good", "it all looks very good". One "Show in folder", in the
+    Status Bar's line. The advanced side: many sources, parts and formats in one run, a naming pattern,
+    presets, and a line where a command typed by the user or by an agent only fills the page. With it, by
+    his word: a queue of several setups, what is written into each file (title, artist, ISRC and the
+    like), and an album cut so that its tracks play on without a gap ("i know reaper known for it while a
+    lot of daw leave that out").
+
+### How ADI starts
+
+11. **No onboarding of any kind.** His words: "i dont want any pointless stuff in adi that is only for
+    beginers and only for the first session". No welcome screen, tour, first-session tips or tutorial
+    text. Learning material is for whoever looks for it (ADR-0264).
+12. **ADI opens a new song from the user's default template ("A a"); out of the box that is Live's layout
+    ("B a"); a fresh MIDI track is silent until it has an instrument ("C a", as ADR-0258).** A first
+    launch never waits on setup: an output is chosen at the device's own rate with a safe buffer, the
+    plug-in scan runs behind, the microphone is asked for at the first recording. A failure is said in
+    plain words with one thing to do.
+
+### Warp
+
+13. **Warp is off by default.** A file brought in from outside ADI lands unwarped, even when the
+    Browser's sync is on. ADI still analyses it behind (tempo, key, transients). Switching Warp on for a
+    clip brings it to the song's tempo and pitch at once. A file dragged from ADI's Browser with the
+    Browser's sync on lands as it was heard; with sync off, unwarped. His words: "if somthing in the
+    browser is taken when sync on browser is on, than do bring it already wrapped to time and pitch".
+14. **The modes are Live's six by Live's names ("A a"),** each with one line saying what it is for.
+    Switching Warp on gives the mode of the Default Warp Mode setting, Beats out of the box, as Live: no
+    pick by analysis ("B b"). Beats keeps Live's three ways of filling after a hit, and gains one beside
+    them: the hit's own tail carried on ("C a"). Re-Pitch gains a labelled variant that holds the song's
+    key ("D a"). Formants are offered only where a mode shifts pitch; transpose, key and the Pitch
+    Editor's changes are one pitch pass. ADI's modes are compared with Live's by measurement and by ear,
+    Re-Pitch first: that comparison had not been run.
+
+### The agent in a song
+
+15. **What it is for ("A a").** In this order: finding why something is not heard; ordering a session and
+    repeating a setup across tracks; finding sounds in the Browser and hearing them in place; setting up
+    exports; cleaning takes and showing where a mix clashes, with the evidence. Every proposal says what
+    it looked at: the project's data, a measurement of the audio, or listening. It never claims to have
+    heard what it only measured, and gives no invented confidence. A wide request becomes a few small
+    proposals.
+16. **Each accepted proposal is its own step of Undo ("B a"; amends ADR-0261 d7 for a request that became
+    several).**
+17. **Learning the user's taste is off until switched on ("C a"; amends ADR-0254 d7).** It learns from what
+    is accepted, rejected and changed afterwards, stays on the machine, and can be read, corrected and
+    erased.
+18. **What it refuses ("D a"):** finishing, mixing or mastering a song as one action; edits nobody asked
+    for, or work that goes on by itself; watching sessions unasked.
+19. **Making new material is the Dream's, not the agent's.** Templates, samples, packs, a song of
+    editable parts, made in sessions the user starts and leaves running: decided on 26 November
+    (ADR-0257 d7 to d10, `docs/DREAM-INTAKE.md`). Win put this to him on 29 November as if it were open;
+    he had to say "i though we already discuss abut this topic in length and arrived at decisions". The
+    Foundry, the Dream's first step, starts now.
+    - **Correction.** ADR-0268 says his idea of generating into several hundred channels "has no entry of
+      its own". It has: ADR-0257 d7 and the intake's step D3, hundreds of parts. ADR-0268's sentence is
+      wrong and is struck by this one.
+
+### Win's readings, what is not confirmed, and what is still open
+
+The audit the director ordered on 29 November laid his own words beside this entry. Three kinds of
+thing in it are not his word, and are marked so that nobody takes them for it.
+
+20. **Taken from his panel's answers without a letter of his, and already in the seats' prompts.** His to
+    strike. Fades: while a fade is dragged every clip that will change shows it, with a count, and Escape
+    cancels; where no audio lies beyond a clip's edge ADI says why no crossfade can be made. The clip's
+    curve: a clip with an edited curve carries a small badge. Warp: a mode too heavy to play is frozen or
+    rendered. The agent: several proposals are heard in a few synchronised slots matched in loudness; its
+    own words are short; it never deletes a thing because it looks unused. The rules of d7, d9, d12 and
+    d14 that carry no letter are of the same kind.
+21. **Not confirmed in his own words.**
+    - *Shift (d2).* He asked twice that a setting decide what Shift does, answered "P a" to win's choice
+      that it always means graded, then asked "what we decided in the end?". Win explained and offered
+      "P b"; he went on to the next thing without a letter. It is put to him once more before it is built.
+    - *"Show in folder" (d10).* His words were "if there is shown in browser i think we then don't need
+      the shown in folder no need twice the same". Win read: one button, in the Status Bar. He may have
+      meant showing the file in ADI's Browser. He was asked and did not answer that point.
+    - *Freeze and Arm (ADR-0272 d6).* He leaned to the other choice ("B sounds like more better no ?"),
+      win argued for "a", and he answered "F a". That freezing un-arms a track is win's proposal that he
+      took by a letter.
+    - *ADR-0272 d7.* That the Mix View's Audition, Unity, Delta and Solo become listening-only was win's
+      own step, told to him as done; it is not part of his "G".
+22. **Asked of him and not answered.** Each is a row of `docs/DEFERRED.md` until he answers: how the clip's
+    curve is shown (a button on the clip or a key, always or only when asked) and whether Session View's
+    clips have it (DF-W67); an album made of several separate songs on one album timeline (DF-W68); the one
+    sentence that says what the agent is, offered from his panel (DF-C10).
+
+23. **A second question that was already ruled.** On 28 November win asked him where the switch between
+    Session and Arrangement sits, and ADR-0269 d2 records his "a". It had been ruled before: the Session
+    View takes the centre of the main window in place of the Arrangement, switched as Live switches, and
+    detaches freely into a window of its own; F3 shows it; Tab switches the two views; the Cubase-style
+    MixConsole view inside it, with its button, stands (ADR-0101 d3, ADR-0117 section 1, ADR-0203 d6 and
+    d10). ADR-0269 d2 agrees with these and adds nothing. The sheet `proposals/session-1` leaves out F3,
+    the detaching and the MixConsole view, and is redrawn with them. The question a session of win's left
+    in its log on the same point, whether F3 stands beside Tab, is answered by ADR-0203 d6: it does.
+
+24. **A song may sit in a synced folder: said again.** The audit found that ADR-0271 d7 stands against
+    earlier entries (ADR-0182, ADR-0263 d4) and the plan's PD-08, none of which it amended. Told of it, he
+    said: "a song may sit in a synced folder if we want , giving more options usually more better". So far
+    as those entries forbid it, ADR-0271 d7 amends them: ADI refuses nothing there and warns only on a
+    real fault.
+25. **The agreed look of the devices was never on main.** Sheets `proposals/devices-2` and `devices-3`, the
+    third being the look he agreed (ADR-0267 d1), were committed on the wrong local branch on 28 November
+    and reached neither the sheets' branch nor main, while ADR-0267 pointed at them. The audit found it.
+    They land with this entry.
+
+**The plan does not yet say what these entries decide.** `docs/PLAN.md` still places the clip's volume
+curve (AU-07) and take lanes (CT-01 to CT-05) late, and has no rows for the fade system, the Export
+page's advanced side, the Foundry or the rows drafted from the three devices' lists. Bringing the plan up
+to ADR-0257 through this entry is owed by win and is the next records work.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0272 d1 | the fade system in full (d1 to d7) |
+| PLAN AU-07 | the clip's volume curve moves up beside the fades (d8, d9) |
+| ADR-0261 d7 | each accepted proposal is its own step of Undo (d16) |
+| ADR-0254 d7 | learning is off until switched on (d17) |
+| ADR-0268 | its sentence on the several-hundred-channel idea is struck (d19) |
+| ADR-0182; ADR-0263 d4; PLAN PD-08 | amended so far as they forbid a song in a synced folder (d24, ADR-0271 d7) |
+| ADR-0267 d1 | the sheets it points at, `devices-2` and `devices-3`, land here (d25) |
+| ADR-0257 d7 to d10 | stand; the Foundry starts (d19) |
+| ADR-0243 | the Export page and the fade system are settled from their sheets (d1 to d10) |
+| `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 |
+| `collab/README.md` | ADR 0273 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0274 |
+
+## ADR-0274 — The audit of 29 November: what slipped after the log, the rules that keep a decision carried, and what is put to the director — `DECIDED` (2026-11-29) — **THE DIRECTOR'S ORDER OF 29 NOVEMBER; WIN'S WORKING RULES UNDER IT, HIS TO STRIKE; ADDS `docs/DECIDED.md` AND `collab/SEATS.md`; CORRECTS ADR-0255 d6 (e); ADDS TO ADR-0269 d12**
+
+**What this records.** On 29 November win gave the director's outside panel "what the agent in a song is
+for" as an open subject, and put to him a choice about generating music. He had ruled it on 26 November
+(ADR-0257 d7 to d10). His words: "before i answer i though we already discuss abut this topic in length
+and arrived at decisions ... what happened to all of that ?" Then his order: "please do the deepest sanity
+check you can to make sure what just happened will not happen again, that we are 'on it' and not
+forgetting things we decided and abilities we need to bring in that i already asked for", and "do finish
+all the checks needed make sure we are sane". This entry records the check, what it found, the rules win
+works by from now on, and what waits for his word. The rules are win's, made under his order; he strikes
+what he does not want.
+
+### The check
+
+Seventeen readers worked from one brief. Eight read every entry of this log, ADR-0001 to ADR-0272. Five
+read his own messages from 30 September to 29 November, 675 of them. One read the registers and the intake
+files, one win's own notes, one the jobs handed to seats from 27 to 29 November, and one the lead's machine
+for work that exists nowhere else. A second pass checked each finding against the record and the code. Of
+117 findings, 98 are real, 5 were wrong and 14 are not settled; 12 of the real ones were repaired the same
+day (ADR-0273 d19 to d25). The reader of the lead's machine added seven.
+
+**Nothing he ruled was found missing from this log.** What slips comes after it, in five ways:
+
+- A decision stands in this log and nowhere else: no plan row, no register row, no seat. Nothing then
+  reminds anyone of it, and it is asked again or built against. Among them: the audio-file rulings of
+  ADR-0271, a plug-in window's step of Undo (ADR-0269 d8), the declared reads (ADR-0272 d5), the device
+  named EQ (ADR-0267 d4), linked clips with Make Unique (ADR-0160), the Settings search that finds related
+  words (ADR-0203 d11).
+- `docs/PLAN.md`, `docs/FEATURES.md` and `docs/LANES.md` fell behind the entries. They still posed eleven
+  questions he had answered, still said the Mix View waits for his list of plug-ins, which he gave on
+  12 November (ADR-0236), still planned the bridge he cancelled on 11 November (ADR-0234), and cited
+  almost none of the entries from ADR-0257 on.
+- A document an entry points at was not in the repository: the Dream intake for three days, the devices'
+  agreed sheets, the ten design files ADR-0272 rests on.
+- Nothing recorded which session holds which job. Two jobs were pasted into a session whose workspace had
+  failed, one job was handed out twice, and nine finished chains had no session.
+- Win's own notes: 31 of 64 checked claims were stale.
+
+### Decisions
+
+1. **Search before saying.** Before win calls a subject open, briefs the panel, puts a choice to the
+   director or says what ADI does, win searches this log, the plan, the registers, the intake files and the
+   code, and names what it found. A brief to the panel opens with what is already decided. When he says
+   "we decided this", win answers with the entry before anything else. A seat does the same before it
+   writes a question for him in its log.
+2. **`docs/DECIDED.md` is the index of what is decided, by subject.** One line for each decision: what
+   stands now, the entry and decision that record it, and what carries it. It does not replace the
+   entries; where they disagree the entry wins and the index is corrected. An entry that adds a decision
+   adds its line in the same change. A check in the validators will refuse an entry that adds none
+   (DF-R5).
+3. **A decision is not finished until something carries it:** a plan row, a register row or a seat's
+   chain. From this entry on an entry ends with "Carried by", naming the carrier of each decision; what
+   has none yet becomes a row of `docs/DEFERRED.md` with the day it is owed. An entry that moves or
+   changes a plan row changes that row in the same change.
+4. **`collab/SEATS.md` says who holds what:** session, job, chain, log and state. Win changes it in the
+   same turn as every prompt the director pastes, and reads it before handing out a job. A prompt that
+   gives a job names its chain and its log.
+5. **A document an entry points at is committed with the entry.** Before a subject is closed win looks
+   for untracked files under `docs` and `collab` in the lead's checkout.
+6. **A small audit each week:** the week's entries against the plan, the registers and `collab/SEATS.md`,
+   by one reader. He was told of it and may say no.
+
+### The catch-up of 29 November
+
+7. **The plan and the lists are brought up to the entries** in the same change as this entry: the
+   answered questions marked, the rows he moved put in their place (take lanes, the Drum Rack, the Dream's
+   ground, Session View, the fades, the clip's volume curve), the cancelled bridge struck, the Mix View
+   opened with rows for its functions, and rows written for what was decided and unplanned. After it, the
+   lines of the index that still say "decided, nothing carries it yet" are the list to work from.
+8. **Two things the second pass would have asked him are decided, and are not asked.**
+   - *The three view states* (ADR-0047 d1; ADR-0112 d1: every track fitted, the normal view, the detailed
+     zoom). They stand. Win's reading, his to strike: Live's zoom keys and the view filters of
+     ADR-0257 d4 give them, and no further mode is built.
+   - *The note editor in a window of its own, for a second screen* (ADR-0063). It stands, as an addition to
+     Live, and takes a P2 row beside the Second Window and the Mix View's detaching.
+9. **The design files of the night of 28 November are committed** under `docs/review/night-2026-11-28/`,
+   ten files and three drafts of the same days, as the evidence behind ADR-0269 to ADR-0273. They were
+   written before he answered the choices they put; the folder's README says where a decision overturns
+   them.
+10. **Corrections.**
+    - ADR-0255 d6 (e) calls the plan's Q-A1 open. It was answered on 5 November (ADR-0213 d1: the cap
+      always holds). ADR-0269 d12 amends that answer as well as ADR-0203 d13: the cap is soft for named
+      snapshots and for branches that can be reached.
+    - ADR-0258 d20 stands: the seats' branches that waited for the hold's end land in win's stacks, a
+      `basics/*` branch ahead of them. That win held the gathered chains back on 28 November "until he
+      says" was win's own caution, not a rule of the record.
+    - His bar for a copy of a plug-in, said on 4 November of the clipper against its source and written
+      nowhere until now: "if on average we are 30% more efficient and no real bugs and spikes ... then we
+      are good". It is the pass mark where a copy is compared with its source.
+    - The quiet window he gave for the Mix View's CPU timing (ADR-0255 d3 (d), 26 to 28 November) passed
+      unused. Win runs the timing on the first night when no session builds (DF-M3).
+11. **Jobs found with no owner, and where they go.** Each has a prompt in
+    `collab/prompts/2026-11-29-audit-corrections.md`, and `collab/SEATS.md` carries its state:
+    - a plug-in window's step of Undo (ADR-0269 d8) and the declared reads (ADR-0272 d5): pasted into a
+      session whose workspace had failed; no log shows either;
+    - MIDI loop recording (ADR-0272 d4): built on `basics/midi-chain` on 28 November and handed out again
+      on 29 November as if new; the recording session takes that chain over;
+    - the take-lanes chain still makes a 4 ms fade at every new comp edge and keeps the old MIDI passes,
+      against ADR-0272 d1 and d4; it is corrected before it lands;
+    - two seats' logs still ask him what he ruled: F3 for the Session View (ADR-0101 d1, ADR-0117,
+      ADR-0203 d6, ADR-0273 d23) and the loop on Undo (ADR-0269 d9);
+    - three readings in Live 12 that seats handed back and nobody makes: the right-click menus (SC-478),
+      Mute and Solo on Undo (ADR-0269 d13), and Live's side of the Warp comparison (ADR-0273 d14).
+12. **Reservations made the same day,** in `collab/RESERVATIONS.md`: schema minor 1.29 and two op names
+    for the fade system's stored part (the tracks seat's ask); minor 1.30 for each clip's own Warp
+    settings and its origin (TM-WT-02; the clips queue's ask of 28 November); recorded with nothing
+    reserved, that take lanes and the Foundry's first step need no minor and no new op.
+
+### What exists only on the lead's machine
+
+13. **Found.** 152 local branches hold 502 commits that no remote has. 373 of them repeat published work
+    under another name; 129 match nothing published. Among those is the Mix View seat's stack of 16 to
+    19 November: presets for one function and for a channel's whole set, a gate host and a de-esser host,
+    which DF-M23 and DF-M28 described as not existing. 38 work folders held commits that were on no
+    branch; win gave each a local ref, so that a clean-up cannot lose them. Three stashes hold file
+    versions that are in no commit. The source of the director's own plug-ins is a folder in no
+    repository. Every full backup lies on the same drive as the repository. A seat publishes its own
+    unpublished branches, a few at a time; the Mix View seat is asked first.
+14. **His word on a second copy: not now.** He has no room for it; later, to his own cloud storage. Until
+    then nothing is copied anywhere. What the copy must hold is written in DF-R4.
+
+### Put to the director on 29 November, not yet answered
+
+15. Each of these is his. A row that depends on one says so until he answers; his answers take the next
+    entry.
+    - Consolidate's warp state: warped as Live's, or Warp off as his rule for renders (PLAN Q-H; the
+      engine parked audio Consolidate on it).
+    - Shift while fades are dragged on several clips: always graded by time, or a setting chooses
+      (ADR-0273 d21).
+    - The button after an export: the file shown in ADI's Browser, as his words read, or in the system's
+      folder (ADR-0273 d21).
+    - How the clip's volume curve is shown, and whether Session View's clips have it (DF-W67).
+    - One Mix View change on many channels: relative or absolute (ADR-0240 d4; DF-M81).
+    - Hybrid tracks: kept as a later addition, or dropped (ADR-0045 d1 against ADR-0255 d7 (c)).
+    - Video clips and the Video Window: P2 stands by ADR-0207 d3. It was ruled for the picture side of the
+      bridge that ADR-0234 cancelled, so he is asked whether it stays at P2 or returns to P3, his rule of
+      2 October for when he does not score to picture. P2 until he answers.
+    - Link Audio (PLAN Q-F1), and Link when ADI runs on Windows' own audio system (PLAN Q-F2).
+    - An album made of several songs (DF-W68). The agent's one sentence (DF-C10).
+    - His sentence on what ADI is, "a DAW whose entire project state is understandable and editable by
+      both humans and machines, without giving either one a hidden mutation path": into the README and
+      the plan's principles, or kept out of public text.
+    - The four chains of new work of 28 November (Session View's window, the agent's cards, the plug-in
+      server, the suite's second wave): landed behind the basics with the three gathered chains, or left
+      parked.
+    - The source of his plug-ins: a private repository of its own now, or it waits for his storage.
+    - His reference document of wishes, last rebuilt on 1 and 2 November: rebuilt, or the repository's
+      texts replace it (DF-R6).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | win's working rule; this entry |
+| d2 | `docs/DECIDED.md`; the check, DF-R5 |
+| d3, d5 | the form of the entries from this one on |
+| d4 | `collab/SEATS.md` |
+| d6 | win, weekly |
+| d7, d8 | `docs/PLAN.md`, `docs/FEATURES.md`, `docs/LANES.md`, `docs/SANITY-CHECK.md`, `docs/DEFERRED.md`, `docs/AWAITING.md` in the same change |
+| d9 | `docs/review/night-2026-11-28/` |
+| d10 | DF-M3; the plan's Q-A1 and HI-02 |
+| d11 | `collab/prompts/2026-11-29-audit-corrections.md`; `collab/SEATS.md` |
+| d12 | `collab/RESERVATIONS.md` |
+| d13, d14 | DF-R4; the seats' own pushes |
+| d15 | the rows named in it, each marked as waiting for his answer |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0255 d6 (e) | corrected: Q-A1 was answered on 5 November by ADR-0213 d1 (d10) |
+| ADR-0269 d12 | amends ADR-0213 d1 as well as ADR-0203 d13 (d10) |
+| ADR-0047 d1; ADR-0112 d1 | stand; read as met by Live's zoom keys and the view filters, win's reading (d8) |
+| ADR-0063 | stands; the note editor's own window takes a P2 row (d8) |
+| ADR-0258 d20 | stands; which of the seven waiting chains land now is put to him (d10, d15) |
+| ADR-0272 | the files it rests on are committed (d9) |
+| `docs/DECIDED.md`; `collab/SEATS.md` | new (d2, d4) |
+| `docs/PLAN.md` and the lists | brought up to ADR-0273 (d7) |
+| `collab/README.md` | ADR 0274 used |
+| `collab/RESERVATIONS.md` | minors 1.29 and 1.30, two op names; the next free ADR is 0275 |
+
+## ADR-0275 — The director's answers to the fourteen choices of the audit: Consolidate, Shift on fades, the button after an export, the clip's volume curve, many Mix View channels, hybrid tracks, video, Link Audio, an album of several songs, two sentences, the waiting chains, and his plug-ins' source — `DECIDED` (2026-11-29) — **DIRECTOR'S ANSWERS OF 29 NOVEMBER TO ADR-0274 d15; CLOSES PLAN Q-H, Q-F1 AND Q-F2, DF-W67, DF-W68, DF-C10 AND DF-M81; AMENDS ADR-0273 d10, ADR-0204 d5 AND ADR-0126**
+
+**What this records.** The audit of 29 November ended with fourteen choices for the director (ADR-0274
+d15), each with win's recommendation. He first wrote: "wait for a sec with decisions its a bit match for
+me and i tend to just say yes to your recommendation but maybe better if i understand them first". Then
+he answered in one line, "A a, B a, C a, D a, E a, F a, G a, H a, I a, J a, K a, L a, M a, N a", and
+asked: "can you tell me what is what , only things that i might actually have room for real choice were
+you are sure spare me". Win explained the ones where he has real room (d15). His letters stand as
+recorded here unless he changes one.
+
+### Decisions
+
+1. **Consolidate leaves its new clip warped, as Live does (his A; closes PLAN Q-H).** Every other render
+   keeps Warp off: Freeze, Flatten, Bounce in Place, Bounce to New Track, Paste Bounced Audio and the
+   group bounces. See d15 for the third way win offered afterwards.
+2. **Shift while fades are dragged on several clips always means graded by time (his B).** This confirms
+   ADR-0273 d2 and closes the first point of its d21. The other relations are chosen in the menu. See
+   d15.
+3. **After an export the one button shows the file in ADI's Browser (his C).** His words of 28 November
+   read so: "if there is shown in browser i think we then don't need the shown in folder". There is no
+   "Show in folder" button. This amends ADR-0273 d10 and closes the second point of its d21.
+4. **The clip's volume curve is shown by a small button on the clip, and by a key; clips in Session View
+   have the curve too (his D; closes DF-W67).** Its look is settled from its sheet (ADR-0243).
+5. **One Mix View change on many selected channels is relative (his E; closes the open point of
+   ADR-0240 d4 and DF-M81):** each channel moves by the same amount, so the balance between them is
+   kept. Win's reading, his to strike: a value typed in sets that value on every selected channel, which
+   is what his clip-to-zero use needs (ADR-0237 d1).
+6. **Hybrid tracks stay, as a later addition at P2 (his F).** Until it is built a track behaves as
+   Live's, and Paste refuses across kinds (ADR-0255 d7 (c)). ADR-0045 d1 stands as the rule of the
+   stored format, which can hold both kinds on one track.
+7. **Live's video clips and Video Window stay at P2 (his G).** ADR-0207 d3 stands though the bridge it
+   was ruled beside is cancelled.
+8. **Link Audio is reopened, at P2, and the LAN audio node stays as ADI's addition (his H; closes PLAN
+   Q-F1).** It was closed on the ground that Ableton's kit was not open (ADR-0204 d5); the plan found
+   that ground no longer true. It is built after Link itself lands on its pinned version.
+9. **Link works when ADI runs on Windows' own audio system as well as on ASIO (his I; closes PLAN
+   Q-F2).** Each driver is offered only after it passes the timing test; DirectSound stays off, as
+   Live's.
+10. **An album made of several songs, each its own project, on one album timeline: a later addition at
+    P2, a sheet first (his J; closes DF-W68).**
+11. **The sentence that says what the agent is, as offered (his K; closes DF-C10):** "a project-literate,
+    reversible operator that handles tedious work and offers small, audible choices while leaving musical
+    judgment with the producer".
+12. **His sentence on what ADI is goes into the README and the plan's principles (his L):** "A DAW whose
+    entire project state is understandable and editable by both humans and machines, without giving
+    either one a hidden mutation path."
+13. **All seven chains gathered on 28 November land, behind the basics, one at a time, each after a full
+    check (his M):** the engine seat's, the Mix View seat's and the window lane's gathered work, Session
+    View's window, the agent's cards, the plug-in server, and the suite's second wave. The agent's chain
+    and the server's chain go back to their seats.
+14. **The source of his own plug-ins goes into a private repository of its own (his N).** Source only:
+    no build output, no installers, nothing of another maker's, nothing from his research folders. It is
+    a second place for work that existed in one place only; DF-R4's second copy of everything else still
+    waits for his word.
+15. **How far these are his considered word.** He said himself that he tends to say yes to win's
+    recommendation. So win told him, after his letters, where he has real room, with an example of what
+    he would see or hear:
+    - *A.* Warp on means the glued clip follows a later tempo change, and its sound passes through the
+      stretcher even at the same tempo, so it is close to what was glued but not promised identical. Win
+      offered a third way that fits his own Warp rulings (ADR-0273 d13) better than either option: the
+      new clip keeps what its pieces were, warped if they were warped and unwarped if they were not. It
+      is not taken unless he says so.
+    - *B.* A setting for what Shift does contains "always graded" and costs one more setting; he had
+      asked for it twice before he answered. It is not taken unless he says so.
+    - *E.* The typed value of d5.
+    - *N.* What goes up and what stays out.
+    - *G.* P2 stands unless he says he never works to picture.
+    The other nine were taken as sent, with one line each.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | PLAN Q-H (answered), TM-FC-02, ED-06 |
+| d2 | PLAN ED-11; the tracks seat's chain |
+| d3 | PLAN EX-13; the Export page's chain (the prompt of 29 November, rewritten) |
+| d4 | PLAN AU-07; DF-W67 (closed); the sheet `proposals/fades-3` |
+| d5 | PLAN MX-50; DF-M81 (closed) |
+| d6, d7, d10 | PLAN section 2, the table of P2 and P3 rulings; `docs/FEATURES.md` |
+| d8, d9 | PLAN Q-F1 and Q-F2 (answered), TM-LS-01, TM-LS-02, TM-LS-04 |
+| d11 | DF-C10 (closed); the AI mode's words, AGT-05 |
+| d12 | `README.md`; PLAN section 1.1 |
+| d13 | `collab/SEATS.md`; win's landing stacks |
+| d14 | his private repository; DF-R4 for the rest |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0274 d15 | answered, all fourteen (d1 to d14) |
+| ADR-0273 d2, d21 | Shift confirmed (d2); the button after an export is "Show in Browser" (d3) |
+| ADR-0273 d10 | no "Show in folder" button (d3) |
+| ADR-0273 d22 | its three open questions are answered (d4, d10, d11) |
+| ADR-0240 d4 | an edit across several channels is relative (d5) |
+| ADR-0045 d1; ADR-0255 d7 (c) | both stand; a hybrid track is a later addition at P2 (d6) |
+| ADR-0207 d3 | stands (d7) |
+| ADR-0204 d5; ADR-0126; ADR-0203 d19 | Link Audio reopened at P2 beside the LAN audio node (d8) |
+| ADR-0258 d20 | all seven gathered chains land (d13) |
+| PLAN Q-H, Q-F1, Q-F2 | answered (d1, d8, d9) |
+| `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 and DF-M81 closed |
+| `collab/README.md` | ADR 0275 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0276 |
+
+## ADR-0276 — Two of his answers changed after he heard what they mean: a consolidated clip keeps what its pieces were, and a setting chooses what Shift does on fades; the repositories are rebuilt later, on his word — `DECIDED` (2026-11-29) — **DIRECTOR'S WORD ("A c, B b"); REPLACES ADR-0275 d1 AND d2; AMENDS ADR-0273 d2; ADDS TO DF-R1**
+
+**What this records.** ADR-0275 d15 told the director where two of his fourteen letters left him real
+room, and offered him another choice for each. He took both: "A c, B b". In the same message he said
+what he intends for the repositories.
+
+### Decisions
+
+1. **A consolidated clip keeps what its pieces were (his "A c"; replaces ADR-0275 d1; closes PLAN Q-H
+   this way).** Pieces that were warped give a warped clip, which follows a later tempo change as Live's
+   does. Pieces that were not warped give a clip with Warp off, which is exactly the samples that were
+   heard. It is the choice that fits his own rulings: Warp off by default (ADR-0273 d13) and renders that
+   match their source. Every other render still has Warp off. Win's reading for the mixed case, his to
+   strike: if any piece was warped the new clip is warped. Where this differs from Live (unwarped pieces),
+   it differs only where his Warp-off rule already does.
+2. **A setting chooses what Shift does while fades are dragged on several clips (his "B b"; replaces
+   ADR-0275 d2; amends ADR-0273 d2).** Out of the box Shift means graded by the clips' place in time, as
+   ADR-0273 d2 describes. The setting can give Shift one of the other relations instead (the same share
+   of each clip, to the pointer, to the next clip). All relations stay in the menu whatever the setting
+   says. He had asked for this setting twice before ADR-0273.
+3. **The repositories are rebuilt later, when he asks, not now.** His words: "when it will be the time
+   for it i will make a complete backup of everything and then delete all my repos and build one by one
+   in a more sane way , structured folders and correct names and all.. and of curse sanitization of what
+   i don't want public , but adi plugins will eventually be public.. and after the new build of the repos
+   i don't see why not keep them public from the beginning... but again that's just for later when i want
+   and ask it not now." So DF-R1 stands and waits for his word; the plug-ins' repository of ADR-0275 d14
+   is private until then and is meant to be public after it. Nobody raises it before he does.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | PLAN Q-H (answered), TM-FC-02, ED-06 |
+| d2 | PLAN ED-11; the settings catalogue's row, written with it; the tracks seat's chain |
+| d3 | DF-R1 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0275 d1 | replaced: the consolidated clip keeps what its pieces were (d1) |
+| ADR-0275 d2; ADR-0273 d2 | Shift's meaning is a setting, graded by time out of the box (d2) |
+| ADR-0275 d14 | the plug-ins' repository is meant to be public after the rebuild (d3) |
+| `docs/DEFERRED.md` DF-R1 | his words on the rebuild (d3) |
+| `collab/README.md` | ADR 0276 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0277 |
+
+## ADR-0277 — Grooves and swing: the Groove Pool stays at P2, and four small additions from Cubase sit beside it — `DECIDED` (2026-11-29) — **DIRECTOR'S WORD ON WIN'S READING OF CUBASE 16; ADDS TO PLAN MI-05; ANSWERS SC-228's "MOVES UP"**
+
+**What this records.** The director asked whether swing and grooves on clips, as Live has them, were
+thought about, and said Cubase 16 has new things around them. Win looked the subject up first: Live's
+Groove Pool is planned (MI-05, P2) and not built; his own fault list has it twice (SC-228, SC-240); the
+quantize panel with swing, strength and catch range was taken from Cubase (ADR-0242); rule-made drum
+grooves belong to the Jam (ADR-0260 d3). He then handed over Cubase 16's manuals. Two readers went
+through them. What they found: Cubase 16 has no new groove or swing feature; its groove tool is the groove
+quantize of its Quantize Panel, written into the notes with the original positions kept. What is new in
+16 around timing is stretching selected notes with a speed-up or slow-down, Strum, and audio tempo
+detection. The manuals were of the smallest edition, which has no section on Strum, the pattern editor or
+the drum machine and nothing on quantizing warped audio; the director tests the full program himself.
+
+### Decisions
+
+1. **The Groove Pool stays at P2 (his "B").** Win put it to him as his own choice, since it turns on how
+   often he reaches for grooves: right after the basics, beside take lanes and the fades, or where it is.
+   He chose where it is. SC-228's note "moves up" is struck.
+2. **Grooves are Live's, as planned (MI-05):** a pool in the song with Live's groove settings, a groove
+   on a clip that is heard while it is on the clip, Commit Groove, a groove taken from a clip, one global
+   amount, and reading Live's groove files. Cubase's way, written into the notes, is not taken.
+3. **Four small additions from Cubase, later, beside the Groove Pool** ("yes i like your
+   recommendations"). None changes how Live's part works:
+   - a limit on how far a groove may move a note;
+   - a safe range: notes already close to the grid are left alone;
+   - stretching the selected notes in time with a speed-up or a slow-down;
+   - Strum: spreading the starts, or the ends, of a chord's notes (the same idea was taken from another
+     DAW's list on 16 November, ADR-0242).
+   The first two are groove settings and are read against Live's own groove settings before they are
+   built, so that nothing Live already has is built twice. The last two are note tools and go with the
+   Clip View's additions.
+4. **Still open, and not his to answer now:** where ADI's own grooves come from (a starter set, his own
+   material, or rules); SC-240 holds it.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | PLAN MI-05; SC-228, SC-240 |
+| d3 | PLAN MI-05 (the two groove settings); DF-W15 with the Clip View's additions (the two note tools) |
+| d4 | SC-240 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| PLAN MI-05 | stays at P2; two groove settings added as later additions (d1, d3) |
+| SC-228 | "moves up" struck: P2 by his word (d1) |
+| ADR-0242 | Strum and a timed stretch of selected notes join its note tools (d3) |
+| `collab/README.md` | ADR 0277 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0278 |

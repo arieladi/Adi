@@ -1,0 +1,66 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI Export sheet</title>
+<style>html,body{margin:0;background:#101010}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the Export page, proposal 1 (28 November 2026). Three states of one page: set up, running, done.
+// By ADR-0270: an export stops the song and blocks editing until it ends; it never writes a wrong file silently.
+const W=1920,H=1080;let s=R(0,0,W,H,'#0f1012');
+s+=T(24,34,'Export',{z:19,w:700})+T(24,54,'One page, three states. Live\'s Export Audio/Video choices, with what ADI adds marked by a dot.',{z:12,f:C.dim});
+s+=R(1716,14,186,22,C.acc,{r:5})+T(1809,30,'EXPORT SHEET  ·  proposal 1',{z:11.5,w:700,a:'middle',f:C.ink});
+const add=(x,y)=>CI(x,y,3,C.acc);
+const row=(x,y,w,label,ctl)=>T(x,y+13,label,{z:11.5,f:'#bdbdbd'})+ctl(x+w-250,y);
+const ch=(t,wd)=>(x,y)=>chooser(x,y,wd||250,20,t,{z:11});
+const seg=(labels,sel)=>(x,y)=>{let g=grp(x,y,250,20);const n=labels.length,cw=250/n;labels.forEach((l,k)=>{if(k===sel)g+=R(x+2+k*cw,y+2,cw-4,16,C.acc,{r:4});g+=T(x+cw/2+k*cw,y+14,l,{z:10.5,a:'middle',w:700,f:k===sel?C.ink:C.dim})});return g};
+const sw=(on,t)=>(x,y)=>R(x,y+3,30,14,on?C.acc:'#33343a',{r:7})+CI(x+(on?22:8),y+10,5,on?C.ink:'#8a8a8a')+T(x+40,y+14,t||'',{z:11,f:C.dim});
+const head=(x,y,t)=>T(x,y,t,{z:10.5,f:C.faint,w:700,ls:0.8});
+function page(x,y,w,h,title,state){let g=R(x,y,w,h,C.panel,{r:8,s:'#404044'})+R(x+1,y+1,w-2,30,C.head,{r:7})+T(x+14,y+21,'Export Audio',{z:13,w:700})+T(x+w-14,y+21,title,{z:11,f:C.dim,a:'end'});
+ const px=x+18,pw=w-36;let yy=y+52;
+ g+=head(px,yy,'WHAT');yy+=12;
+ g+=row(px,yy,pw,'Source',ch('Main'));yy+=28;
+ g+=row(px,yy,pw,'Range',seg(['Loop','Selection','Whole song'],0));yy+=28;
+ g+=row(px,yy,pw,'Start and length',(a,b)=>box(a,b,120,20,'9. 1. 1',{z:11})+box(a+130,b,120,20,'16. 0. 0',{z:11}));yy+=28;
+ g+=row(px,yy,pw,'Include the tail of reverbs and delays',sw(1));g+=add(px-8,yy+10);yy+=28;
+ g+=row(px,yy,pw,'Render as Loop',sw(0));yy+=36;
+ g+=head(px,yy,'FILE');yy+=12;
+ g+=row(px,yy,pw,'File type',seg(['WAV','AIFF','FLAC','MP3'],0));yy+=28;
+ g+=row(px,yy,pw,'Sample rate',ch('48000 Hz  (the project\'s)'));yy+=28;
+ g+=row(px,yy,pw,'Bit depth',seg(['16','24','32 float'],1));yy+=28;
+ g+=row(px,yy,pw,'Dither',ch('No Dither'));yy+=28;
+ g+=row(px,yy,pw,'Create a mono file too',sw(0));yy+=36;
+ g+=head(px,yy,'LEVEL');g+=add(px+50,yy-4);yy+=12;
+ g+=row(px,yy,pw,'Loudness',ch('Off  (as it plays)'));yy+=28;
+ g+=row(px,yy,pw,'True peak ceiling',(a,b)=>box(a,b,120,20,'-1.0 dBTP',{z:11})+T(a+132,b+14,'used with a loudness target',{z:10,f:C.faint}));yy+=36;
+ g+=head(px,yy,'WHERE');yy+=12;
+ g+=R(px,yy,pw-90,22,C.well,{r:4,s:'#3a3a3a'})+T(px+8,yy+15,'Norway / Exports / Norway.wav',{z:11})+btn(px+pw-82,yy,82,22,'Choose...',{z:11});yy+=34;
+ return {g,yy,px,pw}}
+// ---- state 1: set up
+{const x=40,y=84,w=590,h=900;const p=page(x,y,w,h,'1  ·  set up');s+=p.g;let yy=p.yy;
+ s+=R(p.px,yy,p.pw,74,'#2a2416',{r:6,s:'#6b5a2a'})+T(p.px+12,yy+20,'Before it starts',{z:11.5,w:700,f:'#f0d28a'});
+ s+=T(p.px+12,yy+40,'• "Saturator X" could not be loaded for the export.',{z:11,f:'#e6dcc2'})+T(p.px+12,yy+58,'• "Keys" plays through a hardware MIDI output and cannot be exported.',{z:11,f:'#e6dcc2'});yy+=86;
+ s+=T(p.px,yy+12,'Length 16 bars  ·  0:32  ·  about 9 MB',{z:11,f:C.dim});
+ s+=btn(x+w-218,y+h-48,92,30,'Cancel',{z:12})+btn(x+w-118,y+h-48,100,30,'Export',{on:1,z:12});
+ s+=T(x+18,y+h-28,'Playback stops while ADI exports.',{z:11,f:C.faint})}
+// ---- state 2: running
+{const x=665,y=84,w=590,h=900;const p=page(x,y,w,h,'2  ·  running');s+=p.g;
+ s+=R(x+1,y+32,w-2,h-33,'#1b1b1e',{r:7,op:0.95});
+ const cy=y+380;s+=T(x+w/2,cy,'Exporting  Norway.wav',{z:16,w:700,a:'middle'});
+ s+=R(x+60,cy+26,w-120,10,'#0d0d0f',{r:5})+R(x+60,cy+26,(w-120)*0.42,10,C.acc,{r:5});
+ s+=T(x+60,cy+58,'Bar 15 of 24',{z:11.5,f:C.dim})+T(x+w-60,cy+58,'42 %  ·  about 12 s left',{z:11.5,f:C.dim,a:'end'});
+ s+=T(x+w/2,cy+100,'Playback is stopped and the song cannot be edited until this ends.',{z:11.5,f:'#bdbdbd',a:'middle'});
+ s+=btn(x+w/2-50,cy+124,100,30,'Cancel',{z:12});
+ s+=T(x+w/2,cy+176,'Cancel leaves no part of a file, and puts back a file it was replacing.',{z:10.5,f:C.faint,a:'middle'})}
+// ---- state 3: done
+{const x=1290,y=84,w=590,h=900;const p=page(x,y,w,h,'3  ·  done');s+=p.g;
+ s+=R(x+1,y+32,w-2,h-33,'#1b1b1e',{r:7,op:0.95});
+ const cy=y+380;s+=CI(x+w/2,cy-34,18,'none',{s:C.grn,sw:2.4})+P(`M${x+w/2-8} ${cy-34}l6 6l11 -12`,{s:C.grn,sw:2.6});
+ s+=T(x+w/2,cy+10,'Norway.wav is written',{z:16,w:700,a:'middle'});
+ s+=T(x+w/2,cy+34,'0:32  ·  48 kHz  ·  24 bit  ·  9.2 MB',{z:11.5,f:C.dim,a:'middle'});
+ s+=T(x+w/2,cy+56,'Peak -1.4 dBFS  ·  -13.8 LUFS integrated',{z:11.5,f:C.dim,a:'middle'})+add(x+w/2-142,cy+52);
+ s+=btn(x+w/2-170,cy+84,160,30,'Show in folder',{on:1,z:12})+btn(x+w/2+10,cy+84,160,30,'Close',{z:12});
+ s+=T(x+w/2,cy+140,'The same line stays in the Status Bar after the page is closed:',{z:10.5,f:C.faint,a:'middle'});
+ s+=R(x+40,cy+154,w-80,26,'#0f0f10',{r:4,s:'#2c2c33'})+T(x+52,cy+171,'Exported  Norway.wav',{z:11.5,f:C.dim})+btn(x+w-150,cy+157,98,20,'Show in folder',{z:10})}
+s+=T(24,H-58,'What the page does not offer here, by ruling: an export while the song plays (ADR-0270). A background render is for jobs that end as a proposal, and for Freeze and the bounces; it has its own small place to watch and cancel, on another sheet.',{z:11.5,f:C.dim});
+s+=add(30,H-30)+T(42,H-26,'an addition to Live\'s page',{z:11,f:C.dim});
+finish(W,H,s);
+</script></body></html>

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/track_image.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/session_schema.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
+#include "adi/track_recording.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -54,8 +59,21 @@ struct Catalog {
                 if(columns.getColumn(2).getInt()!=0)table.generated=true;
             }
             for(const auto& [order,name]:keys){(void)order;table.keys.push_back(name);}
-            SQLite::Statement triggers(db,"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name=?)");triggers.bind(1,table.name);
-            table.triggers=triggers.executeStep() && triggers.getColumn(0).getInt()!=0;
+            SQLite::Statement triggers(db, "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?");
+            triggers.bind(1,table.name);
+            while (triggers.executeStep()) {
+                const auto name = triggers.getColumn(0).getString();
+                const auto definition = triggers.getColumn(1).getString();
+                const bool session = (table.name == "clips" || table.name == "clip_slots") &&
+                    isKnownSessionTrigger(name, definition);
+                const bool volume = table.name == clip_volume::kTable && clip_volume::isKnownTrigger(name, definition);
+                const bool manualFade =
+                    table.name == clip_fade_shapes::kTable && clip_fade_shapes::isKnownTrigger(name, definition);
+                if (!session && !volume && !manualFade) {
+                    table.triggers = true;
+                    break;
+                }
+            }
             tables.emplace(lower(table.name),std::move(table));
         }
         for(const auto& [name,table]:tables) {
@@ -106,7 +124,8 @@ public:
       : db(database), catalog(schema), sourceRead(source) {}
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
-                            name == "device_panel_params" || name == "controller_maps");
+                            name == "device_panel_params" || name == "controller_maps" ||
+                            name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;
     void remove(const std::string& name,const Payload& before) {
@@ -168,6 +187,8 @@ public:
                         values.push_back(value);
                 }
                 if(null)continue;
+                if (sourceRead && foreign.child == "clips")
+                    where += engine::excludeSlotClips(db, "clips.id");
                 SQLite::Statement children(db,"SELECT * FROM "+quoted(catalog.get(foreign.child).name)+" WHERE "+where);int index=0;
                 for(const auto& value:values)bind(children,++index,value);
                 while(children.executeStep()) {
@@ -306,6 +327,10 @@ using ForeignByChild = std::map<std::string, std::vector<const ForeignKey *>>;
 // R12 will settle whether a copied track starts armed.
 constexpr bool kCopyArmState = false;
 
+bool pitchExtractionRow(const Payload &entry) {
+    return entry.at("table") == "clip_pitch_extractions";
+}
+
 Payload pooledKeys(SQLite::Database &db, const Catalog &catalog, const Payload &capture) {
     Payload keys = Payload::object();
     for (const auto &[table, columns] : {std::pair{"media_files", "hash_blake3"},
@@ -355,6 +380,8 @@ class TrackCopyImage {
         for (const auto &entry : capture.at("rows")) {
             if (!entry.at("after").is_null())
                 continue; // The deletion image can contain changes to surviving tracks.
+            if (pitchExtractionRow(entry))
+                continue;
             const auto name = entry.at("table").get<std::string>();
             const auto &source = entry.at("before");
             const auto &table = catalog.get(name);
@@ -507,6 +534,8 @@ Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
     Image image(db, catalog);
     image.collect("tracks", root);
     auto capture = image.encode(root);
+    auto &rows = capture.at("rows");
+    rows.erase(std::remove_if(rows.begin(), rows.end(), pitchExtractionRow), rows.end());
     capture["assets"] = pooledKeys(db, catalog, capture);
     return capture;
 }
@@ -530,6 +559,13 @@ void deleteTrack(SQLite::Database& db,std::int64_t root) {
     for (const auto& [key, row] : image.rows)
         if (key.first == "tracks" && row.after.is_null() && row.before.at("kind") == "master")
             throw std::runtime_error("The Main track cannot be deleted.");
+    SQLite::Statement removeArm(db, "DELETE FROM session_state WHERE key=?");
+    for (const auto &[key, row] : image.rows) {
+        if (key.first != "tracks" || !row.after.is_null()) continue;
+        removeArm.bind(1, manualTrackArmKey(signedInteger(row.before.at("id"))));
+        removeArm.exec();
+        removeArm.reset();
+    }
     removeImage(db, catalog, image);
 }
 void restoreTrack(SQLite::Database& db,std::int64_t root,const Payload& packet) {

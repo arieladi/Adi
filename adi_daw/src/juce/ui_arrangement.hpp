@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
+#include "adi/ui/fade_edits.hpp"
 #include "adi/ui/locator_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
 #include "adi/ui/track_edits.hpp"
@@ -13,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 namespace adi::engine { struct AudioRecordingPreview; }
 namespace adi::automation { enum class Shape; }
@@ -59,6 +61,9 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
   public:
     explicit ScrubArea(ArrangementView &);
     void paint(juce::Graphics &) override;
+    void mouseEnter(const juce::MouseEvent &) override;
+    void mouseMove(const juce::MouseEvent &) override;
+    void mouseExit(const juce::MouseEvent &) override;
     void mouseDown(const juce::MouseEvent &) override;
     // A marker dragged follows the mouse, to the nearest grid line while snapping, never before the
     // first grid line; let go, it moves there, one step (manual 6.5).
@@ -69,7 +74,7 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     // Live's loop brace (manual 6.6) along the band's top, over the loop region, dark while the loop
     // is on: a press on it selects it, and the material in the loop with it (Select Loop); dragged by
     // an edge it moves that end, by its bar it moves whole, its length kept, each to the nearest grid
-    // line while snapping; let go, the loop is set there, outside undo.
+    // line while snapping. Releasing the brace commits its new position in one undo step.
     enum class BracePart { None, Start, End, Bar };
     static constexpr float kBraceHeight = 8.f, kBraceEdge = 5.f;
     BracePart bracePart(juce::Point<float>) const;
@@ -261,6 +266,7 @@ class ArrangementCanvas final : public juce::Component,
     // The engine projection supplies sorted, unique clip IDs.
     void setPlaybackProblemIds(std::vector<std::int64_t> ids);
     [[nodiscard]] bool hasPlaybackProblem(std::int64_t id) const noexcept;
+    bool hasInfoAt(juce::Point<int>) const;
     juce::String getTooltip() override;
     void paint(juce::Graphics &) override;
     void mouseDown(const juce::MouseEvent &) override;
@@ -327,10 +333,13 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t movingTo() const noexcept { return movingTo_; }
     // The clip whose right edge is being dragged (§6.7), and its length so far; 0 when none.
     std::int64_t resizingClip() const noexcept { return resizing_; }
-    std::int64_t resizedLength() const noexcept { return resizeLength_; }
+    std::int64_t resizedLength() const noexcept;
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    bool canToggleSelectedClipVolumeCurve() const;
+    bool toggleSelectedClipVolumeCurve();
+    bool clipVolumeCurveVisible(std::int64_t clip) const { return visibleClipVolumeCurves_.contains(clip); }
     void mouseMove(const juce::MouseEvent &) override;
     // Whether the clip's length is being changed from the keyboard: Enter with the insert
     // marker at its end, the arrows, then Enter to keep it or Esc to cancel (§41.4.1.3).
@@ -348,7 +357,8 @@ class ArrangementCanvas final : public juce::Component,
     // Where a handle is drawn, for its clip; nothing when the handle is not shown.
     std::optional<juce::Point<float>> fadeHandlePoint(const FadeHandle &) const;
     // The handle being dragged, and the fade it would set; none when no handle is.
-    std::optional<FadeHandle> fadeDragging() const noexcept { return fadeDrag_; }
+    std::optional<FadeHandle> fadeDragging() const noexcept { return fadeDragCancelled_ ? std::nullopt : fadeDrag_; }
+    void setShiftFadeRelation(clip_edit::FadeRelation relation) noexcept { shiftFadeRelation_ = relation; }
     // The handle last clicked: Delete deletes its fade (manual 6.8).
     std::optional<FadeHandle> selectedFade() const noexcept { return selectedFade_; }
     // F held: every audio clip's handles show (manual 6.8, §42.25's momentary keys).
@@ -382,6 +392,13 @@ class ArrangementCanvas final : public juce::Component,
     bool commitClipRename();
     void endClipRename();
     std::int64_t renamingClip_ = 0;
+    const engine::ClipNode *selectedAudioClipForVolumeCurve() const;
+    const engine::ClipNode *clipVolumeCurveButtonAt(juce::Point<int>) const;
+    void toggleClipVolumeCurve(std::int64_t clip);
+    void paintClipVolumeCurve(juce::Graphics &, const engine::ClipNode &, float left, float right,
+                              float top, float bottom) const;
+    std::set<std::int64_t> visibleClipVolumeCurves_;
+    bool clipVolumeCurveButtonPressed_ = false;
     // A clip's body on screen (under its title strip), and the clip and track: every clip drawn.
     struct ClipBody {
         const engine::TrackNode *track = nullptr;
@@ -394,9 +411,19 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's fades as drawn: what the snapshot holds, or what a drag would set.
     void fadesOf(const engine::ClipNode &, engine::ClipFadeHandles &in, engine::ClipFadeHandles &out, std::optional<double> &inTension,
                  std::optional<double> &outTension) const;
+    std::span<const engine::FadeShapePoint> fadeShapeOf(const engine::ClipNode &, bool in) const;
     void paintFades(juce::Graphics &, const engine::ClipNode &, float left, float right, float top,
                     float bottom) const;
     std::optional<FadeHandle> fadeDrag_, selectedFade_;
+    std::vector<FadeDragTarget> fadeDragTargets_;
+    clip_edit::FadeChange fadeDragRecipe_;
+    clip_edit::FadeRelation shiftFadeRelation_ = clip_edit::FadeRelation::Graded;
+    bool fadeDragCancelled_ = false;
+    bool fadeBendFromAlt_ = false;
+    int fadeFromX_ = 0;
+    std::string fadeDragStatus_;
+    void showFadeDragCount();
+    void clearFadeDragCount();
     // Automation Mode: the breakpoint being dragged, where it is shown now, and the chosen one.
     void paintAutomation(juce::Graphics &) const;
     bool automationDown(const juce::MouseEvent &);
@@ -459,9 +486,15 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationValueAddress> automationValueAt(juce::Point<float>,bool snapToGrid,
                                                            bool allowAdd) const;
     void automationContextMenu(const juce::MouseEvent &);
-    bool draggingTakeSelection_ = false;
+    struct TakeGesture {
+        std::int64_t track, lane, anchor;
+        std::uint64_t generation;
+        std::optional<std::int64_t> wholeAudioClip;
+        bool swipe = false;
+        bool dragged = false;
+    };
+    std::optional<TakeGesture> takeGesture_;
     bool draggingTimeRange_ = false;
-    std::int64_t takeAnchor_ = 0;
     void simplifyAutomationEnvelope(const AutomationValueAddress &, std::int64_t begin,
                                     std::int64_t end, std::uint64_t generation);
     void insertAutomationShape(const AutomationValueAddress &, automation::Shape, std::int64_t begin,
@@ -584,7 +617,7 @@ class ArrangementCanvas final : public juce::Component,
     void extendTo(int x, int y, bool snapToGrid);
     // Delete or 0 on a time selection, on every selected track, as one undo step.
     bool rangeEdit(bool deactivate);
-    bool moveTimeSelection(std::int64_t target);
+    bool moveTimeSelection(std::int64_t target, bool linkBrace = false);
     struct RangeDrag {
         Selection from;
         std::int64_t to;
@@ -593,6 +626,7 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<RangeDrag> rangeDrag_;
     std::int64_t moving_ = 0, movingFrom_ = 0, movingTo_ = 0, grabTicks_ = 0, movingSource_ = 0, movingTrack_ = 0;
     std::int64_t resizing_ = 0, resizeTrack_ = 0, resizeStart_ = 0, resizeFrom_ = 0, resizeLength_ = 0;
+    std::optional<std::int64_t> resizeLimit_;
     ResizeEdge resizeEdge_ = ResizeEdge::None;
     bool keyResize_ = false, stretching_ = false;
     std::optional<std::pair<std::int64_t, std::int64_t>> clipTimeBounds_;
@@ -605,6 +639,10 @@ class ArrangementCanvas final : public juce::Component,
     // The drag holds Ctrl (Option on the Mac): released, it copies the clips instead of moving them.
     bool copying_ = false;
     bool contextMenuPress_ = false;
+    bool emptyTrackPress_ = false, emptyTrackClick_ = false;
+    bool emptyTrackDoubleClicked_ = false;
+    bool inEmptyTrackArea(juce::Point<int>) const;
+    void addTrackInEmptyArea(juce::Point<int>);
     // The offset the drag gives every selected clip: the dragged clip's, stopped where the earliest
     // of them reaches the arrangement's start.
     std::int64_t movingDelta() const noexcept { return movingTo_ - movingFrom_; }
@@ -622,8 +660,8 @@ class ArrangementCanvas final : public juce::Component,
                        float bottom) const;
     // Draw the snapshot's note bars over the body, spreading the keys used by
     // the clip over its height (Live 12 manual 6.1).
-    void paintNotes(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, float left, float right, float top,
-                    float bottom) const;
+    void paintNotes(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, std::int64_t clipEnd,
+                    float left, float right, float top, float bottom) const;
     void paintLiveMidiTake(juce::Graphics &, const LiveMidiTake &, const engine::TrackNode &,
                            std::size_t trackNumber, int y, int height) const;
     std::vector<std::unique_ptr<ClipAccessible>> accessible_;
@@ -748,7 +786,8 @@ class ArrangementView final : public juce::Component {
                      const std::function<void(juce::PopupMenu &)> &configure = {});
     void presentContextMenu(juce::Point<int> where, bool header, const engine::AutomationLaneNode *lane,
                             juce::PopupMenu menu);
-    juce::PopupMenu contextMenuItems(bool header, const engine::AutomationLaneNode *lane = nullptr);
+    juce::PopupMenu contextMenuItems(bool header, const engine::AutomationLaneNode *lane = nullptr,
+                                    std::optional<std::int64_t> pointerTick = std::nullopt);
     // Headless tests receive the menu and its hit context without opening a native popup.
     std::function<void(juce::Point<int>,bool,const engine::AutomationLaneNode *,const juce::PopupMenu &)> onContextMenu;
     // In Automation Mode, the Volume lane of the track at `y` that the engine plays, else null; a pointer into
@@ -765,7 +804,7 @@ class ArrangementView final : public juce::Component {
         std::int64_t track, lane, start, end;
     };
     std::optional<TakeSelection> takeSelection;
-    bool copyTakeSelectionToMain();
+    bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
 
     // The colour chooser's pick: the colour at `index` of Live's palette on every selected track, one
     // undo step ("Recolour Track").
@@ -868,7 +907,14 @@ class ArrangementView final : public juce::Component {
     void firstShownIfHidden();
 
   private:
+    friend class ArrangementCanvas;
     bool assignColourToClips(std::int64_t track, bool grouped);
+    juce::PopupMenu clipFadeMenu(const engine::Snapshot &, std::span<const std::int64_t> selected, std::int64_t pointer);
+    void enterFadeLength(clip_edit::FadeRelation, clip_edit::FadeEdge, std::vector<std::int64_t> clips);
+    bool setClipFades(clip_edit::FadeRelation, clip_edit::FadeEdge, std::span<const std::int64_t> clips,
+                      std::optional<clip_edit::TimePoint> length, std::int64_t pointer);
+    clip_edit::FadeClipboard copiedFades_;
+    std::optional<clip_edit::FadeChange> lastFade_;
     juce::Slider waveformZoom_;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;

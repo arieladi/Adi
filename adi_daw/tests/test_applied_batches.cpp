@@ -3,6 +3,7 @@
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/op_transaction_resources.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -444,6 +445,88 @@ void unchangedFailure(Project& project, const std::shared_ptr<Observer>& observe
             accepted ? 1 : 0, sameRows ? 1 : 0, sameDigest ? 1 : 0, notices, observer->batches.size());
     }
 }
+void openingStateForUndo() {
+    Project project("opening_state");
+    const Bytes stored{std::byte{0x17}}, opening{std::byte{0x00}, std::byte{0xff}},
+        closing{std::byte{0x40}, std::byte{0x00}};
+    const auto storedHash = project.addBlob(stored);
+    const auto openingHash = media::blake3Bytes(opening).hex, closingHash = media::blake3Bytes(closing).hex;
+    UndoRetentionPolicy policy; policy.maxTransactions = 1;
+    require(History(*project.store).setUndoRetentionPolicy(policy).ok, "set opening-state retention");
+    project.commit(state(100, storedHash));
+    project.commit(rename("Previous history boundary"));
+    const auto beforeHead = OpJournal(*project.store).headSeq();
+    auto observer = std::make_shared<Observer>(); observer->readable = project.store.get();
+    auto token = subscribe(appliedSource(*project.store), observer);
+
+    auto missing = state(100, storedHash);
+    missing.payload["undoLiveHash"] = openingHash;
+    unchangedFailure(project, observer, [&] { return OpJournal(*project.store).commit(missing).ok; },
+        "ordinary state commit refuses a missing runtime opening blob before publication");
+    const std::array grouped{rename("Attempted group prefix"), missing};
+    const std::array<std::size_t, 2> ends{1, 2};
+    unchangedFailure(project, observer, [&] { return OpJournal(*project.store).commitGrouped(grouped, ends).ok; },
+        "grouped commit rolls back earlier groups when a runtime opening blob is missing");
+    for (const auto& invalid : {Payload(nullptr), Payload("bad hash"), Payload(std::string(64, 'A'))}) {
+        auto malformed = missing; malformed.payload["undoLiveHash"] = invalid;
+        unchangedFailure(project, observer, [&] { return OpJournal(*project.store).commit(malformed).ok; },
+            "a present runtime opening hash must be canonical lower-case BLAKE3 text");
+    }
+    auto inverseOnly = state(100, storedHash); inverseOnly.payload["liveHash"] = storedHash;
+    unchangedFailure(project, observer, [&] { return OpJournal(*project.store).commit(inverseOnly).ok; },
+        "liveHash cannot be submitted in a forward payload");
+
+    auto closeExisting = state(100, closingHash), closeFirst = state(200, closingHash);
+    closeExisting.payload["undoLiveHash"] = openingHash;
+    closeFirst.payload["undoLiveHash"] = openingHash;
+    const std::array edits{closeExisting, closeFirst};
+    const auto source = appliedSource(*project.store);
+    CommitOptions options; options.expectHead.emplace(beforeHead);
+    OpTransactionInputs inputs; inputs.stateBlobs = {{closingHash, closing}};
+    unchangedFailure(project, observer, [&] { return OpJournal(*project.store).commitCaptured(edits, source, options, inputs).ok; },
+        "missing opening resource rolls back a newly installed closing resource");
+    inputs.stateBlobs.push_back({openingHash, closing});
+    unchangedFailure(project, observer, [&] { return OpJournal(*project.store).commitCaptured(edits, source, options, inputs).ok; },
+        "opening resource receives the same BLAKE3 byte validation as a closing resource");
+    inputs.stateBlobs.back().bytes = opening;
+    const auto result = OpJournal(*project.store).commitCaptured(edits, source, options, inputs);
+    require(result.ok && result.seqs.size() == 2, "install exact opening state in captured commit: " + result.error);
+    expect(latest(observer), AppliedBatchKind::Commit, beforeHead, result.seqs.back(),
+        {forward(closeExisting, result), forward(closeFirst, result, 1)}, "retain literal forward opener metadata");
+    const auto closed = latest(observer);
+    check(closed->stateBlobs().size() == 1 && closed->stateBlob(closingHash) && !closed->stateBlob(openingHash),
+        "commit receipt owns its dispatched closing chunk");
+    check(OpJournal(*project.store).count() < 4 && project.store->getStateBlob(openingHash) == std::optional<Bytes>(opening),
+        "compaction retains resource reachable only through the closing edit's history");
+
+    token.reset(); observer->readable = nullptr; project.reopen();
+    observer = std::make_shared<Observer>(); observer->readable = project.store.get();
+    token = subscribe(appliedSource(*project.store), observer);
+    auto restore = state(100, storedHash), clear = clearState(200);
+    restore.payload["liveHash"] = openingHash;
+    clear.payload["liveHash"] = openingHash;
+    require(History(*project.store).undo().ok, "Undo opening state after compact and reopen");
+    expect(latest(observer), AppliedBatchKind::Undo, result.seqs.back(), beforeHead,
+        {inverse(closeFirst, clear, result, 1), inverse(closeExisting, restore, result)}, "Undo carries literal SQL and live before-images");
+    const auto undone = latest(observer);
+    check(undone->stateBlobs().size() == 2 && undone->stateBlob(storedHash) && undone->stateBlob(storedHash)->bytes == stored &&
+        undone->stateBlob(openingHash) && undone->stateBlob(openingHash)->bytes == opening,
+        "Undo owns both distinct before-images and deduplicates the shared runtime opening hash");
+    SQLite::Statement rows(project.store->db(), "SELECT device_id,state_hash FROM plugin_state ORDER BY device_id");
+    check(rows.executeStep() && rows.getColumn(0).getInt64() == 100 && rows.getColumn(1).getString() == storedHash &&
+        !rows.executeStep(), "Undo restores the exact stored hash and original state-row absence");
+    require(History(*project.store).redo().ok, "Redo preserves the literal closing state");
+    expect(latest(observer), AppliedBatchKind::Redo, beforeHead, result.seqs.back(),
+        {forward(closeExisting, result), forward(closeFirst, result, 1)}, "Redo dispatches closing values");
+
+    SQLite::Statement erase(project.store->db(), "DELETE FROM state_blobs WHERE hash_blake3=?");
+    erase.bind(1, openingHash); require(erase.exec() == 1, "simulate a missing history-only resource");
+    unchangedFailure(project, observer, [&] { return History(*project.store).undo().ok; },
+        "missing runtime opening resource makes Undo fail atomically");
+    check(undone->stateBlob(openingHash) && undone->stateBlob(openingHash)->bytes == opening,
+        "previously emitted Undo remains independent of the source pool");
+}
+
 void rollbackSilence() {
     Project project("rollback"); auto observer = std::make_shared<Observer>();
     observer->readable = project.store.get(); auto token = subscribe(appliedSource(*project.store), observer);
@@ -782,6 +865,7 @@ int main() {
         {"state order and typed resources", stateOrderAndTypedResources},
         {"branch and snapshot traversal", branchesAndRevert},
         {"paired inverse and unknown log fields", pairedInverseAndUnknownLogFields},
+        {"opening state for Undo", openingStateForUndo},
         {"rollback silence", rollbackSilence},
         {"compaction and replay base", compactionAndReplayBase},
         {"throwing observer and revocation", throwingObserverAndRevocation},

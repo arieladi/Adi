@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "adi/media/publication_receipt.hpp"
+#include "adi/render/queue.hpp"
+#include <functional>
+#include <memory>
+
+namespace adi::ui {
+
+// Read when the chooser accepts a literal destination. A missing file is a
+// binding too: a file that arrives later has not been approved for replacement.
+struct ConfirmedExportDestination {
+    std::filesystem::path path;
+    std::optional<media::FileRevision> existing;
+};
+[[nodiscard]] ConfirmedExportDestination confirmExportDestination(const std::filesystem::path&);
+
+// One app export, possibly several files. Render into private folders first.
+// The OS Trash callback is supplied by the window. Cancel or failure restores
+// the old output without overwriting anything another writer put at its path.
+class ExportDestinationTransaction {
+public:
+    explicit ExportDestinationTransaction(std::filesystem::path directory);
+    ~ExportDestinationTransaction();
+    ExportDestinationTransaction(const ExportDestinationTransaction&) = delete;
+    ExportDestinationTransaction& operator=(const ExportDestinationTransaction&) = delete;
+
+    void prepare(std::vector<render::Job>&, const std::optional<ConfirmedExportDestination>&,
+                 const std::function<bool(const std::filesystem::path&)>& moveToTrash,
+                 std::stop_token = {});
+    // All jobs must have succeeded. On return entries name their deliveries.
+    // Keep them reversible until the owner has prepared the completion.
+    [[nodiscard]] std::string publish(std::vector<render::Entry>&, std::stop_token = {},
+                                      media::PublicationReceiptHooks = {});
+    [[nodiscard]] bool commit(std::stop_token = {}, std::error_code* cleanupError = nullptr) noexcept;
+    [[nodiscard]] std::string rollback();
+
+private:
+    [[nodiscard]] std::error_code cleanOwnedStage(bool keepRecovery) noexcept;
+    struct Publication {
+        std::filesystem::path path, recovery;
+        media::PublicationReceipt receipt;
+        std::error_code rollbackError{};
+    };
+    std::filesystem::path directory_, stage_, recovery_;
+    std::shared_ptr<media::ProjectFileLease> stageOwner_;
+    std::optional<ConfirmedExportDestination> replacement_;
+    std::vector<std::filesystem::path> jobDirectories_;
+    std::vector<Publication> published_;
+    bool readyToCommit_ = false, settled_ = false;
+};
+
+} // namespace adi::ui

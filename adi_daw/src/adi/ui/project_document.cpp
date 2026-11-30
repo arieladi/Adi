@@ -6,6 +6,7 @@
 #include "adi/controller_data.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/media/collect_export.hpp"
@@ -13,10 +14,13 @@
 #include "adi/midi_capture.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/mix_function_edit.hpp"
+#include "adi/plugin_editor_save.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
 #include "adi/clip_image.hpp"
@@ -35,6 +39,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <future>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -91,10 +97,15 @@ struct ProjectDocument::MidiRecording {
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
         std::int64_t quantizeGrid = 0;
-        std::vector<notes::NoteValues> notes;
+        struct Pass {
+            std::vector<notes::NoteValues> notes;
+            std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
+            std::map<std::pair<int, int>, std::vector<controllers::Point>> controllerPoints;
+        };
+        Pass capture;
+        std::vector<Pass> completed;
+        std::size_t previewOffset = 0;
         std::map<std::uint64_t, Held> held;
-        std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
-        std::map<std::pair<int, int>, std::vector<controllers::Point>> controllerPoints;
     };
     std::shared_ptr<const engine::TempoMap> tempo;
     double sampleRate = 0;
@@ -104,6 +115,10 @@ struct ProjectDocument::MidiRecording {
     std::int64_t firstStreamSample = 0;
     engine::MidiCaptureState state = engine::MidiCaptureState::Waiting;
     engine::RecordingPunchWindow punchWindow;
+    std::optional<engine::AudioRecordingLoop> loop;
+    std::int64_t loopBeginTick = 0, loopEndTick = 0;
+    std::int64_t capturedStart = 0, capturedEnd = 0;
+    std::uint64_t pass = 0;
 
     std::int64_t tickAt(std::int64_t sample) const noexcept {
         const double seconds = static_cast<double>(std::max<std::int64_t>(0, sample)) / sampleRate;
@@ -125,21 +140,71 @@ struct ProjectDocument::MidiRecording {
         return range == ranges.end() || sample < range->start;
     }
 
+    void closeHeldNotes() {
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            auto &track = tracks[i];
+            for (const auto &[id, held] : track.held) {
+                auto &shown = preview[i].notes[track.previewOffset + held.index];
+                shown.end = capturedEnd;
+                track.capture.notes[held.index].duration = shown.end - shown.start;
+            }
+        }
+    }
+
+    void quantizePass(Track &track, std::int64_t clipStart) const {
+        const auto grid = track.quantizeGrid;
+        if (grid == 0)
+            return;
+        for (auto &note : track.capture.notes) {
+            const auto songStart = clipStart + note.start;
+            const auto before = songStart % grid;
+            if (before == 0)
+                continue;
+            const auto after = grid - before;
+            const bool canMoveBack = before <= songStart - capturedStart;
+            const bool canMoveForward = after <= capturedEnd - songStart - note.duration;
+            if (canMoveBack || canMoveForward)
+                note.start += canMoveBack && (!canMoveForward || before < after) ? -before : after;
+        }
+    }
+
+    void nextPass() {
+        closeHeldNotes();
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            auto &track = tracks[i];
+            quantizePass(track, preview[i].start);
+            track.completed.push_back(std::exchange(track.capture, {}));
+            track.previewOffset = preview[i].notes.size();
+            track.held.clear();
+        }
+    }
+
     void ingest(const engine::MidiCapturePacket &packet) {
         if (packet.kind == engine::MidiCapturePacket::Kind::Span) {
+            const bool wrapped = started && packet.pass != pass;
             if (!started)
                 firstStreamSample = packet.streamSample;
+            if (wrapped)
+                nextPass();
+            pass = packet.pass;
             const auto firstSample = packet.timelineSample;
             const auto lastSample = firstSample + packet.frames;
             // The authored brace can share a sample with several nearby ticks.
-            const auto start = punchWindow.in && firstSample == punchWindow.in->sample
-                ? punchWindow.in->tick : tickAt(firstSample);
-            const auto end = punchWindow.out && lastSample == punchWindow.out->sample
-                ? punchWindow.out->tick : tickAt(lastSample);
+            const auto start = loop && firstSample == loop->beginSample ? loopBeginTick
+                : punchWindow.in && firstSample == punchWindow.in->sample ? punchWindow.in->tick
+                : tickAt(firstSample);
+            const auto end = loop && lastSample == loop->endSample ? loopEndTick
+                : punchWindow.out && lastSample == punchWindow.out->sample ? punchWindow.out->tick
+                : tickAt(lastSample);
+            if (!started || wrapped)
+                capturedStart = start;
+            capturedEnd = std::max(capturedStart + 1, end);
+            if (loop)
+                capturedEnd = std::min(capturedEnd, loopEndTick);
             for (auto &take : preview) {
                 if (!started)
-                    take.start = start;
-                take.end = std::max(take.start + 1, end);
+                    take.start = loop ? std::min(loopBeginTick, start) : start;
+                take.end = loop ? loopEndTick : capturedEnd;
             }
             started = true;
             return;
@@ -167,23 +232,23 @@ struct ProjectDocument::MidiRecording {
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
             const auto tick = monitored ? tickAt(packet.timelineSample - track.monitor->instrumentArrival) : played;
-            const auto at = std::clamp(tick, take.start, take.end - 1);
+            const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
             if (control) {
                 if (!monitored && packet.inputSample < firstStreamSample)
                     continue;
-                auto &lane = track.controllerPoints[{event.channel, static_cast<int>(address)}];
+                auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
             } else if (event.type == engine::EventType::NoteOn) {
                 if (held != track.held.end() || (!monitored && packet.inputSample < firstStreamSample))
                     continue;
-                const auto index = track.notes.size();
+                const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                 track.held.emplace(event.noteId, Track::Held{index, monitored});
-                track.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
-                take.notes.push_back({at, take.end, event.dim});
+                track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
+                take.notes.push_back({at, capturedEnd, event.dim});
             } else if (held != track.held.end()) {
-                auto &note = track.notes[held->second.index];
-                auto &shown = take.notes[held->second.index];
+                auto &note = track.capture.notes[held->second.index];
+                auto &shown = take.notes[track.previewOffset + held->second.index];
                 if (event.type == engine::EventType::NoteOff) {
                     shown.end = std::max(shown.start + 1, at);
                     note.duration = shown.end - shown.start;
@@ -193,7 +258,7 @@ struct ProjectDocument::MidiRecording {
                     const auto dimension = static_cast<ExpressionDim>(event.dim);
                     const auto value = dimension == ExpressionDim::Pitch ? std::clamp(event.value, -48.0, 48.0)
                                                                          : std::clamp(event.value, 0.0, 1.0);
-                    auto &lane = track.expression[{note.id, dimension}];
+                    auto &lane = track.capture.expression[{note.id, dimension}];
                     ExpressionPoint point{};
                     point.time_ticks = std::max(shown.start, at) - shown.start;
                     point.value = static_cast<float>(value);
@@ -217,49 +282,65 @@ struct ProjectDocument::MidiRecording {
         while (const auto count = capture.drain(packets, &punchWindow))
             for (const auto &packet : std::span(packets).first(count))
                 ingest(packet);
-        for (std::size_t i = 0; i < tracks.size(); ++i)
-            for (const auto &item : tracks[i].held) {
-                auto &shown = preview[i].notes[item.second.index];
-                shown.end = preview[i].end;
-                tracks[i].notes[item.second.index].duration = shown.end - shown.start;
-            }
+        closeHeldNotes();
     }
 
     bool finished() const noexcept {
         return state != engine::MidiCaptureState::Waiting && state != engine::MidiCaptureState::Recording;
     }
 
-    struct Placement {
+    struct PassPlacement {
         std::vector<std::vector<recording::MidiExpressionLane>> expressions;
         std::vector<std::vector<recording::MidiControllerLane>> controllers;
         std::vector<recording::MidiLinearTake> takes;
     };
+    struct Placement {
+        std::vector<PassPlacement> passes;
+        std::vector<recording::MidiLoopOverdubPass> loopPasses;
+
+        std::span<const recording::MidiLinearTake> linear() const {
+            return passes.empty() ? std::span<const recording::MidiLinearTake>{} : passes.front().takes;
+        }
+    };
     Placement placements(RowIds &rows, const SnapshotReader &current) {
         Placement placement;
-        placement.expressions.resize(tracks.size());
-        placement.controllers.resize(tracks.size());
-        placement.takes.reserve(tracks.size());
+        const auto passCount = loop ? tracks.front().completed.size() + 1 : 1;
+        placement.passes.resize(passCount);
+        for (auto &result : placement.passes) {
+            result.expressions.resize(tracks.size());
+            result.controllers.resize(tracks.size());
+            result.takes.reserve(tracks.size());
+        }
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             auto &track = tracks[i];
             const auto &span = preview[i];
-            for (auto &[key, points] : track.expression) {
-                const auto &note = track.notes[static_cast<std::size_t>(key.first - 1)];
-                std::erase_if(points, [&note](const auto &point) { return point.time_ticks > note.duration; });
-                if (!points.empty())
-                    placement.expressions[i].push_back({key.first, key.second, points});
+            const auto clip = rows.next("clips");
+            const auto name = shownTrackName(current, span.track);
+            for (std::size_t passIndex = 0; passIndex < passCount; ++passIndex) {
+                auto &result = placement.passes[passIndex];
+                const bool last = passIndex + 1 == passCount;
+                auto &material = last ? track.capture : track.completed[passIndex];
+                for (auto &[key, points] : material.expression) {
+                    const auto &note = material.notes[static_cast<std::size_t>(key.first - 1)];
+                    std::erase_if(points, [&note](const auto &point) { return point.time_ticks > note.duration; });
+                    if (!points.empty())
+                        result.expressions[i].push_back({key.first, key.second, points});
+                }
+                for (auto &[address, points] : material.controllerPoints) {
+                    // Crossing a Monitor Auto boundary can change the clock for the next control.
+                    std::stable_sort(points.begin(), points.end(), [](const auto &a, const auto &b) {
+                        return a.timeTicks < b.timeTicks;
+                    });
+                    result.controllers[i].push_back({address.first, address.second, points});
+                }
+                result.takes.push_back({span.track, clip, span.start, span.end - span.start,
+                                        name.empty() ? "Take" : name, material.notes, result.expressions[i],
+                                        overdub, result.controllers[i]});
             }
-            for (auto &[address, points] : track.controllerPoints) {
-                // Crossing a Monitor Auto boundary can change the clock for the next control.
-                std::stable_sort(points.begin(), points.end(), [](const auto &a, const auto &b) {
-                    return a.timeTicks < b.timeTicks;
-                });
-                placement.controllers[i].push_back({address.first, address.second, points});
-            }
-            auto name = shownTrackName(current, span.track);
-            placement.takes.push_back({span.track, rows.next("clips"), span.start, span.end - span.start,
-                                       name.empty() ? std::string("Take") : std::move(name),
-                                       track.notes, placement.expressions[i], overdub, placement.controllers[i]});
         }
+        if (loop)
+            for (const auto &result : placement.passes)
+                placement.loopPasses.push_back({result.takes});
         return placement;
     }
 };
@@ -338,10 +419,14 @@ struct ProjectDocument::TrackRenderWork {
     using Result = std::variant<std::string, freeze::FreezeEdit, clip_edit::TrackBounce>;
     AppliedSource source;
     std::uint64_t generation = 0;
+    std::int64_t dataVersion = 0;
     std::optional<std::int64_t> head;
     std::string label;
+    std::shared_ptr<render::HeavyJobLease> lease;
     std::shared_ptr<render::HostDispatch> host = std::make_shared<render::HostDispatch>();
     std::future<Result> completion;
+    std::optional<Result> ready;
+    bool cancelledForSaveAs = false;
     std::jthread worker;
 };
 namespace {
@@ -374,7 +459,7 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
             WHERE lane_id IS NULL AND track_id IN subtree
-    )sql");
+    )sql" + engine::excludeSlotClips(store.db(), "clips.id"));
     ends.bind(1, track.id);
     long double end = 0;
     while (ends.executeStep()) {
@@ -451,6 +536,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
     ops_.followOverrides(session_.overriddenLanes());
+    ops_.prepareProjectUndo([this](std::string &reason) {
+        if (settlePluginEditors()) return true;
+        reason = error_;
+        return false;
+    });
     const auto lifetime = session_.lifetimeToken();
     analysis_ = std::make_shared<SharedAnalysis>(
         [this, lifetime](engine::ScopeSource source, double seconds) -> std::shared_ptr<const engine::ScopeTap> {
@@ -567,9 +657,10 @@ ProjectDocument::~ProjectDocument() {
 }
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
-                                                       std::string &error, const RecordingDefaults *defaults) {
+                                                       std::string &error, const RecordingDefaults *defaults,
+                                                       const std::filesystem::path &templatePath) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults);
+        auto job = startOpen(path, create, std::move(loader), defaults, templatePath);
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -581,8 +672,8 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults)
-    : path_(std::move(path)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, std::filesystem::path templatePath)
+    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create), loader_(std::move(loader)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -590,13 +681,18 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
-                                                                    const RecordingDefaults *defaults) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults));
+                                                                    const RecordingDefaults *defaults,
+                                                                    const std::filesystem::path &templatePath) {
+    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, templatePath));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
                                                                        std::int64_t nowUtc) {
     HistoryReload out;
+    if (refuseDuringExport()) {
+        out.error = error_;
+        return out;
+    }
     if (!deviceStopped_.load(std::memory_order_acquire)) {
         out.error = "Stop the audio device before restoring a stored version.";
         return out;
@@ -612,9 +708,23 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     History history(*store_);
     const auto priorHead = history.head();
     constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
-    const auto *snapshot = std::get_if<HistorySnapshotTarget>(&target);
-    const auto result = snapshot ? history.revertToSnapshot(snapshot->id, nowUtc, prepared)
-                                 : history.moveTo(std::get<HistoryHeadTarget>(target).seq, nowUtc, prepared);
+    History::Result result;
+    if (const auto *snapshot = std::get_if<HistorySnapshotTarget>(&target)) {
+        result = history.revertToSnapshot(snapshot->id, nowUtc, prepared);
+    } else if (const auto *head = std::get_if<HistoryHeadTarget>(&target)) {
+        result = history.moveTo(head->seq, nowUtc, prepared);
+    } else if (const auto *kept = std::get_if<HistoryKeptRedoTarget>(&target)) {
+        result = history.restoreKeptRedo(kept->id, prepared);
+    } else {
+        const auto step = std::get<HistoryStepTarget>(target);
+        const bool undo = step.direction == HistoryDirection::Undo;
+        const auto next = undo ? history.nextUndo() : history.nextRedo();
+        if (!next || next->txnId != step.txnId) {
+            out.error = "The history changed before the step could be restored.";
+            return out;
+        }
+        result = undo ? history.undo(prepared) : history.redo(prepared);
+    }
     if (!result.ok) {
         out.error = result.error;
         return out;
@@ -659,17 +769,46 @@ std::unique_ptr<ProjectDocument> ProjectDocument::OpenJob::takeDocument() {
 }
 
 void ProjectDocument::OpenJob::fail(std::string reason) {
+    document_.reset();
+    if (const auto identity = std::exchange(templateIdentity_, std::nullopt)) {
+        templateProblem_ = reason.empty() ? "the project could not be loaded" : std::move(reason);
+        if (!discardUntouchedProject(path_, *identity))
+            templateProblem_ += ". The provisional project could not be removed";
+        // The template path was consumed in prepare(). Start a fresh session on the built-in Set.
+        completedDevices_ = totalDevices_ = 0;
+        error_.clear();
+        phase_ = Phase::preparing;
+        return;
+    }
+    if (!templateProblem_.empty())
+        reason += ". Could not use the default template: " + templateProblem_;
     error_ = std::move(reason);
     phase_ = Phase::failed;
-    document_.reset();
 }
 
 void ProjectDocument::OpenJob::prepare() {
     StoreError result{};
-    // New starts from the store's default Set and history root.
-    auto store = !create_ ? Store::open(path_, result)
-                 : defaults_ ? Store::createNewProject(path_, result, defaults_->quantize, defaults_->keepMonitoringLatency)
-                             : Store::createNewProject(path_, result);
+    std::unique_ptr<Store> store;
+    if (!create_) {
+        store = Store::open(path_, result);
+    } else {
+        if (const auto templatePath = std::exchange(templatePath_, {}); !templatePath.empty()) {
+            const auto source = Store::open(templatePath, result, true);
+            const auto copy = source ? source->createFromTemplate(path_, store)
+                                     : StoreFileResult{false, std::string(toString(result)), {}};
+            if (copy.ok) {
+                templateIdentity_ = store->fileLease_->identity();
+                error_ = copy.warning;
+            } else {
+                templateProblem_ = copy.error;
+            }
+        }
+        if (!store) {
+            store = defaults_ ? Store::createNewProject(path_, result, defaults_->quantize,
+                                                        defaults_->keepMonitoringLatency)
+                              : Store::createNewProject(path_, result);
+        }
+    }
     if (!store) {
         fail("Cannot open project: " + std::string(toString(result)));
         return;
@@ -678,6 +817,10 @@ void ProjectDocument::OpenJob::prepare() {
     document_.reset(new ProjectDocument(std::move(store),
                                        std::string(reinterpret_cast<const char *>(stem.data()), stem.size())));
     auto &doc = *document_;
+    if (!doc.recoverOpenPluginEditorStates()) {
+        fail(doc.error_);
+        return;
+    }
     doc.view_.refresh(*doc.store_);
     // Legacy projects can keep their initial New project history floor.
     doc.ops_.protectRoot(kNewProjectLabel);
@@ -688,7 +831,8 @@ void ProjectDocument::OpenJob::prepare() {
     engine::SessionSpec spec;
     spec.sampleRate = doc.view_.current()->sampleRate;
     doc.renderLoader_ = loader_;
-    if (!doc.session_.beginLoad(*doc.store_, std::move(loader_), spec)) {
+    // A template attempt gets its own loader copy so a fallback can use the original.
+    if (!doc.session_.beginLoad(*doc.store_, templateIdentity_ ? loader_ : std::move(loader_), spec)) {
         fail(doc.session_.error());
         return;
     }
@@ -740,6 +884,10 @@ void ProjectDocument::OpenJob::advance() {
             doc.warning_ += "This project's file is write-protected, so it opened read-only. "
                             "Use Save As to keep your changes.";
         }
+        if (!templateProblem_.empty())
+            error_ = "Could not use the default template: " + templateProblem_ +
+                     ". Opened a new project with the built-in layout.";
+        templateIdentity_.reset();
         phase_ = Phase::ready;
     } catch (const std::exception &error) {
         fail(error.what());
@@ -760,19 +908,75 @@ History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
         refused.error = "Project is read-only";
         return refused;
     }
-    if (!capturePluginState()) {
+    std::vector<engine::ParamOps::PluginEditorState> editors;
+    if (refuseDuringExport() || !capturePluginStateImpl({}, true, &editors)) {
         History::SnapshotResult refused;
         refused.error = error_;
         return refused;
     }
-    History history(*store_);
-    return history.takeSnapshot(name, nowUtc, utcOffsetMinutes);
+    try {
+        const auto image = plugin_editor_save::prepare(*store_, editors);
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        History history(*store_);
+        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image);
+        if (result.ok && viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+        return result;
+    } catch (const std::exception& exception) {
+        History::SnapshotResult refused;
+        refused.error = exception.what();
+        return refused;
+    }
 }
 std::string ProjectDocument::snapshotName(std::int64_t nowUtc, int utcOffsetMinutes) const {
     return History::defaultSnapshotName(name_, nowUtc, utcOffsetMinutes);
 }
+bool ProjectDocument::saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState> editors) {
+    if (editors.empty()) return true;
+    try {
+        const auto image = plugin_editor_save::prepare(*store_, editors);
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        SQLite::Transaction transaction(store_->db());
+        plugin_editor_save::write(store_->db(), image);
+        transaction.commit();
+        if (viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+        return true;
+    } catch (const std::exception& exception) {
+        error_ = exception.what();
+        return false;
+    }
+}
+bool ProjectDocument::recoverOpenPluginEditorStates() {
+    try {
+        plugin_editor_save::recover(*store_);
+        return true;
+    } catch (const std::exception& exception) {
+        error_ = std::string("Could not recover saved plug-in state: ") + exception.what();
+        return false;
+    }
+}
+void ProjectDocument::clearOpenPluginEditorSave(std::int64_t device) {
+    const bool viewWasCurrent = view_.storeCurrent(*store_);
+    plugin_editor_save::discard(*store_, device);
+    if (viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+}
+StoreFileResult ProjectDocument::prepareFileSaveWithOpenEditors(const std::filesystem::path& path, StoreSaveKind kind,
+    StoreFileSave& file, StoreFileCollision collision, const media::FileIdentity* expectedTarget, StoreCopyPolicy policy,
+    const StoreFileSave* previousAttempt) {
+    try {
+        std::vector<engine::ParamOps::PluginEditorState> editors;
+        if (!capturePluginStateImpl({}, true, &editors)) return {false, error_, {}};
+        std::shared_ptr<const plugin_editor_save::Image> image;
+        if (!editors.empty()) image = std::make_shared<const plugin_editor_save::Image>(
+            plugin_editor_save::prepare(*store_, editors));
+        return store_->prepareFileSave(path, kind, file, collision, expectedTarget, policy, std::move(image),
+                                       previousAttempt);
+    } catch (const std::exception& exception) {
+        return {false, exception.what(), {}};
+    }
+}
 bool ProjectDocument::saveAs(const std::filesystem::path &path, bool firstSave, StoreFileCollision collision,
                              const media::FileIdentity *expectedTarget) {
+    if (refuseDuringExport()) return false;
     warning_.clear();
     // The unconfirmed path checks before stopping a recording. The store also checks when publishing.
     std::error_code ignored;
@@ -796,12 +1000,10 @@ bool ProjectDocument::saveAs(const std::filesystem::path &path, bool firstSave, 
         stopTrackRender();
         trackRenderStatus_ = "Track render cancelled for Save As.";
     }
-    if (!capturePluginState())
-        return false;
     StoreFileSave file;
     const auto oldPath = store_->path();
     const auto kind = firstSave ? StoreSaveKind::firstSave : StoreSaveKind::saveAs;
-    auto result = store_->prepareFileSave(path, kind, file, collision, expectedTarget);
+    auto result = prepareFileSaveWithOpenEditors(path, kind, file, collision, expectedTarget);
     if (result.ok) result = file.write();
     if (result.ok) result = store_->adoptFileSave(file);
     if (!result.ok) {
@@ -863,13 +1065,14 @@ bool refuseExisting(const std::filesystem::path &path, const char *what, std::st
 }
 } // namespace
 bool ProjectDocument::saveCopy(const std::filesystem::path &path, bool keepUndoHistory) {
+    if (refuseDuringExport()) return false;
     warning_.clear();
     if (refuseExisting(path, "Save a Copy", error_))
         return false;
-    if (!capturePluginState())
-        return false;
-    const auto result = store_->saveCopy(path, StoreFileCollision::Fail,
+    StoreFileSave file;
+    auto result = prepareFileSaveWithOpenEditors(path, StoreSaveKind::copy, file, StoreFileCollision::Fail, nullptr,
         keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share);
+    if (result.ok) result = file.write();
     if (!result.ok) {
         error_ = "Save a Copy failed: " + result.error;
         return false;
@@ -882,6 +1085,7 @@ bool ProjectDocument::saveCopy(const std::filesystem::path &path, bool keepUndoH
 
 bool ProjectDocument::startSave(const std::filesystem::path &path, SaveKind kind, StoreFileCollision collision,
                                 const media::FileIdentity *expectedTarget, bool keepUndoHistory) {
+    if (refuseDuringExport()) return false;
     if (saveJob_) return false;
     warning_.clear();
     const bool switching = kind != SaveKind::copy;
@@ -947,22 +1151,16 @@ void ProjectDocument::advanceSave() {
     // Pins the project as it stands and hands the copy to a worker. Run again when the project was
     // written to while the last copy was made.
     const auto startCopy = [&](const StoreFileSave* previousAttempt = nullptr) {
-        if (!capturePluginState()) {
-            failCopy(error_);
-            return;
-        }
-        job.stateWarning = pluginStateWarning_;
         const auto kind = job.kind == SaveKind::firstSave ? StoreSaveKind::firstSave
                         : switching ? StoreSaveKind::saveAs : StoreSaveKind::copy;
-        const auto prepared = store_->prepareFileSave(job.path, kind, job.file, job.collision,
-                                                      job.expectedTarget ? &*job.expectedTarget : nullptr,
-                                                      job.keepUndoHistory ? StoreCopyPolicy::shareWithUndo
-                                                                          : StoreCopyPolicy::share,
-                                                      previousAttempt);
+        const auto prepared = prepareFileSaveWithOpenEditors(job.path, kind, job.file, job.collision,
+            job.expectedTarget ? &*job.expectedTarget : nullptr,
+            job.keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share, previousAttempt);
         if (!prepared.ok) {
             failCopy(prepared.error, prepared.warning);
             return;
         }
+        job.stateWarning = pluginStateWarning_;
         job.copy = std::async(std::launch::async, [saving = &job] {
             return saving->file.write(saving->stop.get_token(), [saving](StoreSaveProgress progress) {
                 std::lock_guard lock(saving->progressMutex);
@@ -976,7 +1174,8 @@ void ProjectDocument::advanceSave() {
         // switching files. The next ticks service its host calls and cancellation.
         if (switching && trackRender_ && !job.stop.stop_requested() &&
             (job.phase == Phase::waitingForRecording || job.phase == Phase::copying)) {
-            trackRender_->worker.request_stop();
+            trackRender_->cancelledForSaveAs = true;
+            cancelTrackRender();
             return;
         }
         if (job.phase == Phase::waitingForRecording) {
@@ -1073,6 +1272,7 @@ void ProjectDocument::advanceSave() {
 }
 
 bool ProjectDocument::collectAllAndSave() {
+    if (refuseDuringExport()) return false;
     warning_.clear();
     if (!capturePluginState())
         return false;
@@ -1096,6 +1296,7 @@ bool ProjectDocument::collectAllAndSave() {
     return true;
 }
 bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory) {
+    if (refuseDuringExport()) return false;
     if (refuseExisting(zip, "Collect and Export", error_))
         return false;
     if (!capturePluginState())
@@ -1151,7 +1352,7 @@ bool ProjectDocument::synchronise() {
     return true;
 }
 void ProjectDocument::updateDailyHistory(bool closing) {
-    if (!dailyHistoryClock_ || store_->readOnly())
+    if (exporting() || !dailyHistoryClock_ || store_->readOnly())
         return;
     const auto source = appliedSource(*store_);
     const auto sequence = source.sequence();
@@ -1180,7 +1381,7 @@ std::span<const ExternalAudioInput> ProjectDocument::externalAudioInputs() const
     return {};
 }
 std::size_t ProjectDocument::wakeMissingPlugins() {
-    if (!store_)
+    if (!store_ || exporting())
         return 0;
     const std::size_t woke = session_.retryPlaceholders(*store_);
     if (woke == 0)
@@ -1248,6 +1449,7 @@ void ProjectDocument::followOverrides() {
         realisedGeneration_ = view_.generation();
 }
 bool ProjectDocument::reenableAutomation() {
+    if (refuseDuringExport()) return false;
     const bool ok = session_.reenableAutomation();
     const std::string refusal = ok ? std::string{} : session_.error();
     // The session reads nothing overridden now, whether or not its rebuild went through: the
@@ -1259,6 +1461,7 @@ bool ProjectDocument::reenableAutomation() {
     return ok;
 }
 bool ProjectDocument::setDelayCompensation(bool on) {
+    if (refuseDuringExport()) return false;
     if (session_.setDelayCompensation(on)) {
         error_.clear();
         return true;
@@ -1267,6 +1470,7 @@ bool ProjectDocument::setDelayCompensation(bool on) {
     return false;
 }
 bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
+    if (refuseDuringExport()) return false;
     const bool ok = session_.reenableAutomation(laneId);
     const std::string refusal =
         ok ? std::string{} : (session_.error().empty() ? std::string("That automation is not overridden.") : session_.error());
@@ -1276,6 +1480,7 @@ bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
     return ok;
 }
 void ProjectDocument::setAutomationArmed(bool armed) {
+    if (refuseDuringExport()) return;
     if (!armed) closeAutomationWrites();
     session_.setAutomationWriteState(armed, recording_);
 }
@@ -1308,22 +1513,131 @@ bool ProjectDocument::drainParameterEdits(int gestureLimit, std::int64_t quietDe
     return true;
 }
 bool ProjectDocument::settleParameters() {
+    if (refuseDuringExport()) return false;
     // ParamOps closes an unbracketed value after 150 ms with no input.
     constexpr std::int64_t kQuietMs = 150;
     return drainParameterEdits(256, kQuietMs);
 }
 void ProjectDocument::pollParameterEdits() {
+    if (exporting()) return;
     // Configure can follow several completed native gestures from one window update.
     drainParameterEdits(256);
     feed_.publish(session_, realisedGeneration_);
 }
 bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
+    if (refuseDuringExport()) return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
-bool ProjectDocument::requirePluginState() {
-    return capturePluginStateImpl({}, false);
+bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
+    if (refuseDuringExport()) return false;
+    return capturePluginStateImpl(deviceId, false, nullptr, engine::ParamOps::EditorCapture::Open);
 }
-bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort) {
+bool ProjectDocument::endPluginEditorState(std::int64_t deviceId) {
+    if (refuseDuringExport()) return false;
+    return capturePluginStateImpl(deviceId, false, nullptr, engine::ParamOps::EditorCapture::Close);
+}
+void ProjectDocument::abandonPluginEditorState(std::int64_t deviceId) noexcept {
+    parameterOps_.abandonPluginEditor(deviceId);
+}
+bool ProjectDocument::hasPluginEditorState(std::optional<std::int64_t> deviceId) const noexcept {
+    return parameterOps_.hasPluginEditorState(deviceId);
+}
+bool ProjectDocument::settlePluginEditors() {
+    for (const auto deviceId : parameterOps_.openPluginEditors())
+        if (!capturePluginStateImpl(deviceId, false)) return false;
+    return true;
+}
+bool ProjectDocument::requirePluginState() {
+    if (refuseDuringExport()) return false;
+    return settlePluginEditors() && capturePluginStateImpl({}, false);
+}
+bool ProjectDocument::refuseDuringExport() {
+    if (!exporting()) return false;
+    error_ = kExportEditRefusal;
+    return true;
+}
+bool ProjectDocument::beginExport() {
+    if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before exporting.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before exporting.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before exporting.";
+        return false;
+    }
+    if ((mixerDrag_ && !endMixerDrag()) || !closeAutomationWrites())
+        return false;
+    if (!store_->beginFileExport()) {
+        error_ = "Wait for the project save or backup before exporting.";
+        return false;
+    }
+    if (mailbox_.desiredPlaying() && !mailbox_.post(TransportMailbox::Command::Stop)) {
+        store_->endFileExport();
+        error_ = "The transport command queue is full. Try exporting again.";
+        return false;
+    }
+    mailbox_.holdForExport(true);
+    error_.clear();
+    return true;
+}
+bool ProjectDocument::exportReady() const noexcept {
+    return exporting() && (deviceStopped_.load(std::memory_order_acquire) ||
+                           (mailbox_.settled() && !mailbox_.playing()));
+}
+bool ProjectDocument::captureExportState() {
+    if (!exportReady() || store_->exportCaptureActive_) {
+        error_ = "Wait for playback to stop before capturing the export.";
+        return false;
+    }
+    struct Permission {
+        bool &active;
+        ~Permission() { active = false; }
+    } permission{store_->exportCaptureActive_};
+    permission.active = true;
+    try {
+        if (capturePluginStateImpl({}, true))
+            return true;
+    } catch (const std::exception &failure) {
+        error_ = failure.what();
+    }
+    // A detached or unavailable live device can prevent a fresh capture.
+    // The native project still supplies the last stored state for offline load.
+    auto warning = std::string("Used stored plug-in state for the export.");
+    appendWarning(warning, error_);
+    appendWarning(pluginStateWarning_, warning);
+    error_.clear();
+    return true;
+}
+void ProjectDocument::endExport() noexcept {
+    mailbox_.holdForExport(false);
+    store_->endFileExport();
+}
+std::unique_ptr<device::DeviceInstance> ProjectDocument::clonePluginEditorDevice(std::int64_t deviceId,
+                                                                                 std::string &error) {
+    const auto &model = session_.model();
+    const auto row = std::find_if(model.devices.begin(), model.devices.end(),
+                                 [deviceId](const auto &candidate) { return candidate.id == deviceId; });
+    if (!renderLoader_ || row == model.devices.end() || !row->pluginRefId) return {};
+    const auto ref = std::find_if(model.pluginRefs.begin(), model.pluginRefs.end(),
+                                 [reference = *row->pluginRefId](const auto &candidate) { return candidate.id == reference; });
+    if (ref == model.pluginRefs.end()) return {};
+    // The hosted loader can take time and may yield to the owner. Keep its
+    // inputs owned for the whole call even if the Session publishes new rows.
+    const auto deviceRow = *row;
+    const auto pluginRef = *ref;
+    const auto spec = session_.spec();
+    const engine::DeviceRequest request{&deviceRow, &pluginRef, spec.sampleRate, spec.maxFrames,
+                                        spec.channels, false, true, store_.get()};
+    return renderLoader_(request, error);
+}
+bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
+                                            std::vector<engine::ParamOps::PluginEditorState> *fileEditors,
+                                            engine::ParamOps::EditorCapture editorCapture) {
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
@@ -1335,7 +1649,7 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
             return true;
         // Native mix controls already write their edits through the journal.
         // Saving their derived stream here would put a second Undo step before
-        // Copy or Remove. A document-wide save still captures the full state.
+        // Remove. A document-wide save still captures the full state.
         if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
             return true;
     }
@@ -1355,8 +1669,9 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
                             ? Gestures::Completed : Gestures::FinishOpen;
     using Policy = engine::ParamOps::SnapshotPolicy;
     const auto policy = bestEffort ? Policy::UseStoredOnCaptureFailure : Policy::RequireAll;
-    const auto captured = deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish)
-                                   : parameterOps_.snapshotAll(now, finish, policy);
+    const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
+    auto captured = deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish, editorCapture, clone)
+                             : parameterOps_.snapshotAll(now, finish, policy, clone);
     // Several independently committed devices may precede a refusal. Publish those writes too.
     if (captured.journalOps != 0) {
         view_.refresh(*store_, session_.overriddenLanes());
@@ -1382,7 +1697,20 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         error_ += captured.status.message.empty() ? "." : ": " + captured.status.message;
         return false;
     }
-    refreshReportedLatenciesForSave();
+    if (deviceId && (editorCapture == engine::ParamOps::EditorCapture::Close || captured.stateOps != 0)) {
+        try {
+            clearOpenPluginEditorSave(*deviceId);
+        } catch (const std::exception &exception) {
+            error_ = exception.what();
+            return false;
+        }
+    }
+    if (!deviceId) {
+        if (fileEditors) *fileEditors = std::move(captured.openEditors);
+        else if (!saveOpenPluginEditorStates(captured.openEditors)) return false;
+    }
+    if (!deviceId || editorCapture == engine::ParamOps::EditorCapture::Settle)
+        refreshReportedLatenciesForSave();
     error_.clear();
     return true;
 }
@@ -1435,6 +1763,7 @@ bool ProjectDocument::markStalePluginStates(std::span<const std::int64_t> stale,
     }
 }
 void ProjectDocument::tick(std::int64_t milliseconds) {
+    if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
     advanceAutomationWrites();
@@ -1546,6 +1875,7 @@ mix::limiter::ReductionMailbox::Lease ProjectDocument::observeLimiterReduction(
     return lease;
 }
 bool ProjectDocument::autoGainStage(bool lufs) {
+    if (refuseDuringExport()) return false;
     engine::GainStageOptions options;
     options.measure =
         lufs ? engine::GainStageMeasure::IntegratedLufs : engine::GainStageMeasure::GatedRms;
@@ -1579,6 +1909,7 @@ bool ProjectDocument::unfreezeTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::flattenTrack(std::int64_t track) {
+    if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = "Stop recording before flattening a track.";
         return false;
@@ -1602,12 +1933,11 @@ bool ProjectDocument::bounceTrackToNewTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::bounceTrackInPlace(std::int64_t track) {
-    const auto snapshot = view_.committed();
-    const auto *node = snapshot ? snapshot->findTrack(track) : nullptr;
-    return node && node->frozen ? flattenTrack(track) : startTrackRender(TrackRenderKind::BounceInPlace, track);
+    return startTrackRender(TrackRenderKind::BounceInPlace, track);
 }
 
 bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track) {
+    if (refuseDuringExport()) return false;
     try {
         if (trackRender_)
             throw std::runtime_error("A track is already rendering.");
@@ -1615,6 +1945,23 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             throw std::runtime_error("The project is read-only.");
         if (recording_ || landing_)
             throw std::runtime_error("Stop recording before rendering a track.");
+        if (mixerDrag_ || !mixerWrites_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
+            throw std::runtime_error("Finish the current edit before rendering a track.");
+        if (!deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying()))
+            throw std::runtime_error("Stop playback before rendering a track.");
+        const char *label = kind == TrackRenderKind::Freeze ? "Freeze Track"
+                            : kind == TrackRenderKind::BounceToNew ? "Bounce to New Track" : "Bounce Track in Place";
+        auto lease = render::tryStartHeavyJob(label, render::HeavyJobPlayback::stoppedOnly);
+        if (!lease)
+            throw std::runtime_error(render::currentHeavyJob()
+                ? "Wait for the running render to finish before starting another."
+                : "Stop playback and recording before rendering a track.");
+        if (kind == TrackRenderKind::BounceInPlace) {
+            const auto current = view_.committed();
+            const auto *trackNode = current ? current->findTrack(track) : nullptr;
+            if (trackNode && trackNode->frozen)
+                return flattenTrack(track);
+        }
         if (!requirePluginState())
             return false;
         const auto snapshot = view_.committed();
@@ -1626,21 +1973,25 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
 
         auto work = std::make_unique<TrackRenderWork>();
         work->source = appliedSource(*store_);
-        work->generation = work->source.sequence();
-        work->label = kind == TrackRenderKind::Freeze ? "Freeze Track"
-                    : kind == TrackRenderKind::BounceToNew ? "Bounce to New Track" : "Bounce Track in Place";
+        work->generation = work->source.editSequence();
+        work->label = label;
+        work->lease = std::move(lease);
         render::Job job;
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
+        job.session.precision = session_.graph().precision();
+        job.session.delayCompensation = session_.graph().delayCompensation();
         job.encoding.format = audio::WavFormat::Float32;
 
         render::FreezeCaptureSpec freezeSpec;
         clip_edit::TrackBounceOptions newTrack;
         clip_edit::InPlaceBounceOptions inPlace;
         std::int64_t mediaId = 0;
+        std::shared_ptr<const render::PinnedProject> pinned;
         {
             SQLite::Transaction read(store_->db(), SQLite::TransactionBehavior::DEFERRED);
+            work->dataVersion = store_->db().execAndGet("PRAGMA main.data_version").getInt64();
             work->head = OpJournal(*store_).headSeq();
             const auto frames = std::ceil(trackRenderLength(*store_, *node, freezeTailSeconds_) *
                                           job.session.sampleRate);
@@ -1673,23 +2024,32 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 inPlace.documentGeneration = work->generation;
                 inPlace.replaceDevices = true;
             }
+            pinned = render::PinnedProject::capture(*store_);
             read.commit();
         }
         const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count();
         std::packaged_task<TrackRenderWork::Result(std::stop_token)> prepare(
-            [kind, path = std::move(job.project), head = work->head, host = work->host,
-             post = postTrackRenderHost_,
+            [kind, path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
+             pinned = std::move(pinned), post = postTrackRenderHost_,
              loader = renderLoader_, freezeSpec = std::move(freezeSpec), newTrack = std::move(newTrack),
              inPlace = std::move(inPlace), mediaId, now](std::stop_token stop) mutable -> TrackRenderWork::Result {
+                std::stop_callback stopWork(stop, [&] { lease->requestStop(); });
+                if (!render::lowerCurrentWorkerPriority())
+                    return "Could not lower the background render's priority.";
                 StoreError problem{};
-                auto reader = Store::open(path, problem, false);
-                if (!reader || reader->readOnly())
+                // A writable Store checkpoints on close, changing the owner's
+                // data_version even though render preparation only reads rows.
+                auto reader = Store::open(path, problem, true);
+                if (!reader || problem != StoreError::Ok)
                     return "The project could not be opened for rendering: " + std::string(toString(problem));
                 if (OpJournal(*reader).headSeq() != head)
                     return "The project changed before rendering could start.";
                 render::Control control;
-                control.stop = stop;
+                control.stop = lease->stopToken();
+                control.heavyJob = lease;
+                control.offlineAdmission = render::OfflineAdmission::Background;
+                control.pinnedProject = std::move(pinned);
                 control.onHost = [host, post](std::function<void()> action) {
                     host->invoke(std::move(action), [&] {
                         if (post)
@@ -1723,29 +2083,41 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
 void ProjectDocument::pollTrackRender() {
     if (!trackRender_)
         return;
-    trackRender_->host->service();
-    if (trackRender_->completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-        return;
-    auto work = std::move(trackRender_);
-    if (work->worker.get_stop_token().stop_requested()) {
-        trackRenderStatus_ = "Track render cancelled for Save As.";
-        return;
-    }
+    auto &work = *trackRender_;
+    const auto finish = [&](std::string message) {
+        trackRenderStatus_ = std::move(message);
+        trackRender_.reset();
+    };
     try {
-        auto prepared = work->completion.get();
-        const auto source = appliedSource(*store_);
-        if (!source.sameConnection(work->source) || source.sequence() != work->generation ||
-            OpJournal(*store_).headSeq() != work->head || recording_ || landing_) {
-            trackRenderStatus_ = work->label + " stopped because the project changed.";
+        if (!work.ready) {
+            work.host->service();
+            if (work.completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+            work.ready.emplace(work.completion.get());
+        }
+        if (work.lease->stopToken().stop_requested()) {
+            finish(work.cancelledForSaveAs ? "Track render cancelled for Save As." : work.label + " cancelled.");
             return;
         }
-        std::string failure;
+        const auto source = appliedSource(*store_);
+        if (!source.sameConnection(work.source) || source.editSequence() != work.generation ||
+            OpJournal(*store_).headSeq() != work.head || recording_ || landing_ ||
+            store_->db().execAndGet("PRAGMA main.data_version").getInt64() != work.dataVersion) {
+            finish(work.label + " stopped because the project changed.");
+            return;
+        }
+        auto &prepared = *work.ready;
         if (const auto *message = std::get_if<std::string>(&prepared)) {
-            failure = *message;
-        } else if (auto *freezeEdit = std::get_if<freeze::FreezeEdit>(&prepared)) {
+            finish(work.label + " failed. " + *message);
+            return;
+        }
+        auto *freezeEdit = std::get_if<freeze::FreezeEdit>(&prepared);
+        work.lease->setStage(render::HeavyJobPhase::finalizing);
+        std::string failure;
+        if (freezeEdit) {
             if (freezeEdit->ready())
                 failure = ops_.commitPrepared([&](Store &s, Actor) {
-                    return freeze::commitFreeze(s, *freezeEdit, work->generation);
+                    return freeze::commitFreeze(s, *freezeEdit, work.generation);
                 }).error;
             else
                 failure = freezeEdit->error();
@@ -1753,23 +2125,30 @@ void ProjectDocument::pollTrackRender() {
             auto &bounce = std::get<clip_edit::TrackBounce>(prepared);
             if (bounce.ready())
                 failure = ops_.commitPrepared([&](Store &s, Actor actor) {
-                    return clip_edit::commitTrackBounce(s, bounce, work->generation, actor);
+                    return clip_edit::commitTrackBounce(s, bounce, work.generation, actor);
                 }).error;
             else
                 failure = bounce.error();
         }
         if (failure.empty() && !synchronise())
             failure = error_;
-        trackRenderStatus_ = failure.empty() ? work->label + " complete." : work->label + " failed. " + failure;
+        finish(failure.empty() ? work.label + " complete." : work.label + " failed. " + failure);
     } catch (const std::exception &e) {
-        trackRenderStatus_ = work->label + " failed. " + e.what();
+        finish(work.label + " failed. " + e.what());
     }
 }
 
+void ProjectDocument::cancelTrackRender() noexcept {
+    if (trackRender_) {
+        trackRender_->lease->requestStop();
+        trackRender_->worker.request_stop();
+    }
+}
 void ProjectDocument::stopTrackRender() {
     if (trackRender_) {
-        trackRender_->worker.request_stop();
-        trackRender_->host->wait(trackRender_->completion);
+        cancelTrackRender();
+        if (trackRender_->completion.valid())
+            trackRender_->host->wait(trackRender_->completion);
         trackRender_.reset();
     }
 }
@@ -1823,10 +2202,91 @@ bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::st
     error.clear();
     return true;
 }
+
+void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &instance,
+                             engine::ParamOps::DevicePresetState image) {
+    std::map<std::string, Payload> parameters;
+    for (auto &row : copy.insert.at("params")) {
+        auto id = row.at("param").get<std::string>();
+        parameters.emplace(std::move(id), std::move(row));
+    }
+    for (const auto &[id, normalized] : image.parameters) {
+        const auto *descriptor = instance.findParam(id);
+        if (!descriptor)
+            throw std::runtime_error("A parameter changed while the device was being copied.");
+        auto &row = parameters[id];
+        if (row.is_null()) {
+            row = {{"param", id}, {"name", descriptor->name}, {"unit", descriptor->unit},
+                   {"flags", descriptor->flags}};
+        } else if (row.at("norm") == normalized) {
+            continue;
+        }
+        row["norm"] = normalized;
+        row["real"] = descriptor->hasRealRange
+            ? Payload(descriptor->minReal + normalized * (descriptor->maxReal - descriptor->minReal))
+            : Payload(nullptr);
+        row["display"] = "";
+    }
+    auto &parameterRows = copy.insert.at("params");
+    parameterRows = Payload::array();
+    for (auto &entry : parameters)
+        parameterRows.push_back(std::move(entry.second));
+
+    std::map<std::string, Payload> roles;
+    for (auto &row : copy.insert.at("state")) {
+        auto role = row.at("role").get<std::string>();
+        roles.emplace(std::move(role), std::move(row));
+    }
+    std::set<std::string> hashes;
+    for (auto &[role, bytes] : image.state) {
+        if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::runtime_error("The plug-in state is too large to copy.");
+        const auto hash = media::blake3Bytes(bytes);
+        if (!hash)
+            throw std::runtime_error("The plug-in state could not be hashed for Copy.");
+        roles[role] = {{"role", role}, {"hash", hash.hex}, {"hint", instance.identity().format}};
+        if (hashes.insert(hash.hex).second)
+            copy.stateBlobs.push_back({hash.hex, std::move(bytes)});
+    }
+    auto &stateRows = copy.insert.at("state");
+    stateRows = Payload::array();
+    for (auto &entry : roles)
+        stateRows.push_back(std::move(entry.second));
+}
 } // namespace
 
 bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
-    return capturePluginState(id) && readClipboardDevice(*store_, id, out, error_);
+    if (refuseDuringExport()) return false;
+    try {
+        const auto source = appliedSource(*store_);
+        const auto sequence = source.sequence();
+        DeviceCopy copy;
+        if (!readClipboardDevice(*store_, id, copy, error_))
+            return false;
+        const auto *entry = session_.entryFor(id);
+        if (!store_->readOnly() && entry && !entry->placeholder && !entry->parked && !entry->retired &&
+            !mix::functionForReference(entry->resolvedFormat, entry->resolvedUid)) {
+            const auto runtime = session_.deviceRuntimeToken(id);
+            const auto *instance = session_.resolveDevice(runtime);
+            const auto remoteHost = copy.remoteHost ? std::optional(copy.remoteHost->id) : std::nullopt;
+            if (!instance || !copy.reference || entry->resolvedPluginRef != copy.reference->id ||
+                entry->resolvedFormat != copy.reference->format || entry->resolvedUid != copy.reference->uid ||
+                entry->resolvedRemoteHost != remoteHost)
+                throw std::runtime_error("The device changed before Copy.");
+            auto image = parameterOps_.readDeviceCopyState(id, error_);
+            if (!image) return false;
+            if (session_.resolveDevice(runtime) != instance)
+                throw std::runtime_error("The device changed while it was being copied.");
+            setClipboardDeviceState(copy, *instance, std::move(*image));
+        }
+        if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+            throw std::runtime_error("The source project changed while the device was being copied.");
+        out = std::move(copy);
+        return true;
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
 }
 
 std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const DevicePanelData> selected, bool mutation) {
@@ -1878,6 +2338,24 @@ bool ProjectDocument::removeDevices(std::span<const DevicePanelData> selected) {
 bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected, std::vector<DeviceCopy> *clipboard,
                                       bool remove) {
     try {
+        if (!remove) {
+            if (refuseDuringExport()) return false;
+            const auto source = appliedSource(*store_);
+            const auto sequence = source.sequence();
+            const auto devices = deviceRange(selected, false);
+            std::vector<DeviceCopy> copies;
+            copies.reserve(devices.size());
+            for (const auto &device : devices) {
+                DeviceCopy copy;
+                if (!copyDevice(device.device, copy)) return false;
+                copies.push_back(std::move(copy));
+            }
+            if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+                throw std::runtime_error("The source project changed while the devices were being copied.");
+            (void)deviceRange(selected, false);
+            if (clipboard) *clipboard = std::move(copies);
+            return true;
+        }
         // Validate first, then let state capture finish its own journal writes. The range read and
         // removal guards must see that committed state and still name the selected instances.
         for (const auto &device : deviceRange(selected, remove))
@@ -2020,6 +2498,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
 }
 
 std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target) {
+    if (refuseDuringExport()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
         if (error_.empty()) error_ = "The device is no longer current.";
@@ -2179,7 +2658,15 @@ std::int64_t ProjectDocument::hotSwapPlugin(const DevicePanelData &target, const
 
 bool ProjectDocument::hotSwapSample(const DevicePanelData &target, std::int32_t slot,
                                     const std::filesystem::path &file, std::int64_t nowUtc) {
-    return hotSwapTarget(target).has_value() && assignSample(target.id, slot, file, nowUtc);
+    return hotSwapIndexedSample(target, slot, file, nowUtc, {}) == SampleAssignmentResult::Applied;
+}
+
+ProjectDocument::SampleAssignmentResult ProjectDocument::hotSwapIndexedSample(
+    const DevicePanelData &target, std::int32_t slot, const std::filesystem::path &file,
+    std::int64_t nowUtc, std::string_view expectedHash) {
+    if (audio::onAudioThread || !hotSwapTarget(target))
+        return SampleAssignmentResult::Failed;
+    return assignSampleWithIdentity(target.id, slot, file, nowUtc, expectedHash);
 }
 
 std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, preset::Preset presetValue,
@@ -2522,36 +3009,76 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
     // state when it creates the runtime, before that runtime can play a note.
     if (!result.ok || !synchronise())
         return false;
+    // The receipt was enqueued before this runtime existed. Acknowledge it
+    // against the insertion's realised sequence before another edit advances it.
+    (void)parameterOps_.retryApplied(captureNowMs());
     feed_.publish(session_, realisedGeneration_);
     return true;
 }
 bool ProjectDocument::assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file,
                                    std::int64_t nowUtc) {
+    return assignSampleWithIdentity(device, slot, file, nowUtc, {}) == SampleAssignmentResult::Applied;
+}
+
+ProjectDocument::SampleAssignmentResult ProjectDocument::assignSampleWithIdentity(
+    std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc,
+    std::string_view expectedHash) {
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
-    auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc, &audio::defaultDecodeCache());
-    if (!prepared.ok) {
-        error_ = prepared.error.empty() ? "The sample could not be prepared." : prepared.error;
-        return false;
-    }
-    const auto states = loadStates(prepared);
-    const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
-        return commitSampleAssignment(s, p, actor);
-    });
-    error_ = result.error;
-    if (!result.ok)
-        return false;
-    for (const auto &state : states)
-        parameterOps_.appliedState(*store_, state, captureNowMs());
-    if (!synchronise())
-        return false;
-    feed_.publish(session_, realisedGeneration_);
-    return true;
+    auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc,
+                                            &audio::defaultDecodeCache(), expectedHash);
+    const bool sourceChanged = prepared.sourceChanged;
+    if (commitSampleEdit(std::move(prepared)))
+        return SampleAssignmentResult::Applied;
+    return sourceChanged ? SampleAssignmentResult::SourceChanged : SampleAssignmentResult::Failed;
 }
 bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
-    auto prepared = prepareSampleClear(*store_, device, slot);
-    if (!prepared.ok) {
-        error_ = prepared.error.empty() ? "The slot could not be cleared." : prepared.error;
+    return commitSampleEdit(prepareSampleClear(*store_, device, slot));
+}
+ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t device, std::int32_t slot,
+                                                              const std::filesystem::path &file, std::int64_t nowUtc) const {
+    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
+}
+ProjectDocument::SampleEditJob ProjectDocument::colorCabSizeJob(std::int64_t device, std::size_t size) const {
+    auto job = sampleEditJob(device, 1, {}, 0);
+    job.colorCabSize = size;
+    return job;
+}
+PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob &job) {
+    PreparedSampleAssignment refused;
+    StoreError error{};
+    auto store = Store::open(job.project, error, false);
+    if (!store) {
+        refused.error = "The project could not be read for the sample edit: " + std::string(toString(error));
+        return refused;
+    }
+    if (OpJournal(*store).headSeq() != job.head) {
+        refused.error = "The project changed before the sample edit could start.";
+        return refused;
+    }
+    auto prepared = job.colorCabSize ? prepareColorCabSize(*store, job.device, *job.colorCabSize, job.rate)
+                                     : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
+                                                               job.importedUtc, &audio::defaultDecodeCache());
+    if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
+        refused.error = "The project changed while the sample edit was starting.";
+        return refused;
+    }
+    return prepared;
+}
+bool ProjectDocument::applySampleEdit(PreparedSampleAssignment prepared, const SampleEditJob &job) {
+    if (store_->path() != job.project || engineRate_ != job.rate || OpJournal(*store_).headSeq() != job.head) {
+        error_ = "The project or its audio rate changed while the sample edit was prepared.";
         return false;
+    }
+    return commitSampleEdit(std::move(prepared));
+}
+bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
+    if (!prepared.ok) {
+        error_ = prepared.error.empty() ? "The sample edit could not be prepared." : prepared.error;
+        return false;
+    }
+    if (prepared.requests.empty()) {
+        error_.clear();
+        return true;
     }
     const auto states = loadStates(prepared);
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
@@ -2697,43 +3224,65 @@ bool ProjectDocument::relinkMediaFile(std::int64_t mediaId, const std::filesyste
     error_ = "Sample relinked. Playback could not refresh: " + error_;
     return false;
 }
-bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
-                                    const std::filesystem::path &defaultsIndex) {
-    // A new pool row takes the next id; a file already in the pool keeps its own (the capture
-    // reuses it by content).
-    // Past what files captured before it in the same drop took (AudioImport::firstFreeId).
-    // One `RowIds` for the prepared row (DF-E16), past what the drop's earlier files took.
-    RowIds rows(store_->db());
+namespace {
+bool prepareDroppedAudio(Store &store, const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
+                         std::string &why, const std::filesystem::path &defaultsIndex, std::stop_token stop = {}) {
+    // Reserve past earlier files in the same drop. A file already in the pool keeps its id.
+    RowIds rows(store.db());
     if (out.firstFreeId > 1)
         rows.reserve("media_files", out.firstFreeId - 1);
-    const auto id = rows.next("media_files");
     OpRequest captured;
-    const auto result = media::prepareImport(*store_, pathFromUtf8(utf8Path), id, nowUtc, captured);
+    const auto result = media::prepareImport(store, pathFromUtf8(utf8Path), rows.next("media_files"), nowUtc,
+                                             captured, nullptr, stop);
+    if (stop.stop_requested()) {
+        why = "Cancelled.";
+        return false;
+    }
     if (!result.ok) {
-        error_ = result.error.empty() ? "The file could not be read." : result.error;
+        why = result.error.empty() ? "The file could not be read." : result.error;
         return false;
     }
     if (!result.audio || result.audio->frames <= 0 || result.audio->sampleRate <= 0) {
-        error_ = "That file holds no audio ADI can play.";
+        why = "That file holds no audio ADI can play.";
         return false;
     }
     out.savedDefaults.reset();
     try {
         if (auto index = openSampleDefaults(defaultsIndex)) {
-            if (auto saved = clip_edit::loadSampleDefaults(*store_, *index, result, captured))
+            if (auto saved = clip_edit::loadSampleDefaults(store, *index, result, captured))
                 out.savedDefaults = std::make_shared<library::SampleSettings>(std::move(*saved));
         }
     } catch (const std::exception &e) {
-        error_ = utf8Path + " was not imported: " + e.what();
+        why = utf8Path + " was not imported: " + e.what();
         return false;
     }
     out.mediaId = result.mediaId;
     out.sampleRate = result.audio->sampleRate;
     out.frames = result.audio->frames;
     out.media = std::move(captured);
-    error_.clear();
+    why.clear();
     return true;
 }
+} // namespace
+
+bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
+                                    const std::filesystem::path &defaultsIndex) {
+    return prepareDroppedAudio(*store_, utf8Path, nowUtc, out, error_, defaultsIndex);
+}
+
+bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
+                                    std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
+                                    const std::filesystem::path &defaultsIndex) {
+    // The worker owns its connection (SPEC 3.8). Media capture requires a writable store.
+    StoreError error{};
+    auto store = Store::open(project, error, false);
+    if (!store) {
+        why = "The project could not be read for the import: " + std::string(toString(error));
+        return false;
+    }
+    return prepareDroppedAudio(*store, utf8Path, nowUtc, out, why, defaultsIndex, stop);
+}
+
 bool ProjectDocument::saveSampleDefaults(std::int64_t clip, const std::filesystem::path &defaultsIndex) {
     auto index = library::Index::open(defaultsIndex, error_, false);
     if (!index) {
@@ -2781,6 +3330,7 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterial(const MaterialJob &job,
     options.warp = job.choices.warp;
     options.edgeFades = job.choices.edgeFades;
     options.warpMode = job.choices.mode;
+    options.shortSamplePolicy = job.shortSamplePolicy;
     options.stop = stop;
     options.arrangementPlacement = job.placementPolicy;
     try {
@@ -2913,6 +3463,7 @@ bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceR
 bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::string &param,
                                              engine::ParamEventKind kind, double value,
                                              const engine::DeviceRuntimeToken &expected, std::uint64_t stamp) {
+    if (refuseDuringExport()) return false;
     const bool current = deviceTargetCurrent(id, expected, stamp);
     const auto publication = feed_.current();
     const bool available = std::any_of(publication->begin(), publication->end(), [&](const auto &d) {
@@ -2951,6 +3502,7 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
 }
 bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param,
                                        engine::ParamEventKind kind, double normalized) {
+    if (refuseDuringExport()) return false;
     // A drag in the strip is an edit and goes through the capture, so a first touch emits its
     // opener and undo lands on a value (ADR-0124 d4, ADR-0181 d5). The engine's window producer
     // (`ParamOps::uiEvent`, N7, #390) sets the plug-in now and appends the gesture on End. Before
@@ -3056,6 +3608,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
                                                    engine::ParameterPairEvent event,
                                                    const engine::DeviceRuntimeToken &expected, std::uint64_t stamp,
                                                    std::shared_ptr<const gesture::OwnerToken> &owner) {
+    if (refuseDuringExport()) return false;
     using Event = engine::ParameterPairEvent;
     std::vector<OpRequest> requests;
     const auto now = captureNowMs();
@@ -3141,14 +3694,36 @@ void ProjectDocument::prepare(double rate, std::int32_t frames) {
         session_.prepareWithGraphWorkers(rate, frames, graphWorkerCount_(frames), graphWorkerMinimumFrames_);
     else
         session_.prepare(rate, frames);
+    // SC-384: the engine refuses a format outside 44.1 to 768 kHz or above 4096 frames (ADR-0157), and the
+    // reason stayed inside the session while the window showed nothing. It is said in plain words.
+    std::string problem;
+    const auto hz = static_cast<long long>(std::llround(rate));
+    if (!(rate >= 44100.0) || rate > 768000.0)
+        problem = "ADI cannot run at " + std::to_string(hz) + " Hz: it needs 44.1 kHz to 768 kHz. Choose another "
+                  "sample rate in Settings > Audio.";
+    else if (frames > 4096)
+        problem = "ADI cannot run with a buffer of " + std::to_string(frames) + " samples: 4096 at most. Choose a "
+                  "smaller Buffer Size in Settings > Audio.";
+    {
+        const std::lock_guard lock(formatMutex_);
+        if (problem != formatProblem_) {
+            formatProblem_ = problem;
+            formatPending_ = problem;
+        }
+    }
     mailbox_.setSampleRate(rate);
     refreshLimiterReductionSources();
     analysis_->refreshSources(true);
+}
+std::optional<std::string> ProjectDocument::takeFormatProblem() {
+    const std::lock_guard lock(formatMutex_);
+    return std::exchange(formatPending_, std::nullopt);
 }
 void ProjectDocument::release() {
     session_.release(); // stops a running capture; the timer lands what it holds
     externalInputMeter_->clear();
     mailbox_.publish(session_.transport(), {});
+    playbackActivity_.release();
     deviceStopped_.store(true, std::memory_order_release);
 }
 bool ProjectDocument::landTakeHere() {
@@ -3407,6 +3982,7 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
 
 bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &selection, std::optional<double> coordinate,
                                      const std::string &label) {
+    if (refuseDuringExport()) return false;
     if (mixerDrag_)
         endMixerDrag();
     const bool realised = realisedGeneration_ == view_.generation() && view_.storeCurrent(*store_);
@@ -3521,15 +4097,27 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     // One render handle for the callback, so a Record start (`startPlayback`, which applies the saved
     // song start and Count-In) and the block it starts in read the same graph.
     auto block = session_.beginRender();
-    mailbox_.drain(session_.transport(), [&block, this](std::int64_t insertTick) noexcept {
+    auto &transport = session_.transport();
+    const auto rolling = [&transport] { return transport.playing() || transport.countInRemaining() > 0; };
+    const auto admit = [this]() noexcept { return playbackActivity_.tryAcquire(); };
+    if (rolling() && !admit())
+        transport.play(false);
+    mailbox_.drain(transport, [&block, &transport](std::int64_t insertTick) noexcept {
         if (!block.startPlayback(insertTick, true))
-            session_.transport().play(true);
+            transport.play(true);
     }, [&block, &io](std::int64_t sample) noexcept {
         // Keep the first audible block at the held playhead. A source that
         // has already failed is silent and cannot hold otherwise valid clips.
         return block.sourcesReadyAt(sample, io.frames, true);
-    });
+    }, admit);
     (void)block.process(io, captureReady_.load(std::memory_order_acquire));
+    mailbox_.publish(transport, block.countInPosition());
+    if (!rolling())
+        playbackActivity_.release();
+}
+void ProjectDocument::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
+    auto block = session_.beginRender();
+    block.processDropout(streamStart, frames, captureReady_.load(std::memory_order_acquire));
     mailbox_.publish(session_.transport(), block.countInPosition());
 }
 RecordStates ProjectDocument::recordStates() const {
@@ -3541,10 +4129,19 @@ RecordStates ProjectDocument::recordStates() const {
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
                                      audio::WavFormat format, bool overdub) {
+    if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
     }
+    if (!recordingActivity_.tryAcquire()) {
+        error_ = "Wait for the background render before recording.";
+        return false;
+    }
+    struct ReleaseUnused {
+        ProjectDocument &doc;
+        ~ReleaseUnused() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+    } releaseUnused{*this};
     const auto current = view_.current();
     if (!current) {
         error_ = "Recording needs an open project.";
@@ -3587,14 +4184,9 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     engine::AudioRecordingSpec spec;
     const auto playingSample = playing ? std::optional{mailbox_.position()} : std::nullopt;
-    if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample)) {
-        if (!armed.midi.empty()) {
-            error_ = "Loop recording supports audio tracks. Disarm MIDI tracks or turn off the loop.";
-            return false;
-        }
-        if (!armed.audio.empty() && !session_.configureArrangementLoopRecording(spec, error_))
-            return false;
-    }
+    if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample) &&
+        !session_.configureArrangementLoopRecording(spec, error_))
+        return false;
     if (!playing && !mailbox_.hasRoom()) {
         error_ = "Transport command queue is full";
         return false;
@@ -3603,7 +4195,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (!armed.midi.empty()) {
         midi = std::make_unique<MidiRecording>();
         midi->tempo = current->tempo;
-        midi->overdub = overdub;
+        midi->overdub = overdub || spec.loop.has_value();
+        midi->loop = spec.loop;
+        midi->loopBeginTick = current->transport.loopStartTicks;
+        midi->loopEndTick = current->transport.loopEndTicks;
         midi->sampleRate = engineRate_;
         midi->tracks.resize(armed.midi.size());
         midi->preview.resize(armed.midi.size());
@@ -3675,7 +4270,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return false;
     }
     recordingAudio_ = !spec.targets.empty();
-    if (midi && !session_.startMidiInputCapture(armed.midi, why, overdub)) {
+    if (midi && !session_.startMidiInputCapture(armed.midi, why, midi->overdub)) {
         if (recordingAudio_) {
             session_.recording().stop(true);
             cancelTake_ = true;
@@ -3713,6 +4308,8 @@ void ProjectDocument::stopRecording() {
         session_.midiInputCapture().stop();
     landing_ = recordingAudio_ || static_cast<bool>(midiRecording_);
     recording_ = false;
+    if (!landing_)
+        recordingActivity_.release();
     session_.setAutomationWriteState(automationArmed(), false);
     session_.setRecordingForDevices(false);
 }
@@ -3725,8 +4322,13 @@ std::span<const LiveMidiTake> ProjectDocument::liveMidiTakes() const noexcept {
     return midi->preview;
 }
 bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::LaunchTake &take) {
+    if (refuseDuringExport()) return false;
     if (recording_ || landing_ || store_->readOnly()) {
         error_ = store_->readOnly() ? "Project is read-only." : "Finish the current recording first.";
+        return false;
+    }
+    if (!recordingActivity_.tryAcquire()) {
+        error_ = "Wait for the background render before recovering a recording.";
         return false;
     }
     const auto project = store_->path();
@@ -3745,11 +4347,16 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
         error_.clear();
         return true;
     } catch (const std::exception &failure) {
+        recordingActivity_.release();
         error_ = failure.what();
         return false;
     }
 }
 void ProjectDocument::pollRecording(bool deviceStopped) {
+    struct ReleaseSettled {
+        ProjectDocument &doc;
+        ~ReleaseSettled() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+    } releaseSettled{*this};
     if (!recording_ && !landing_)
         return;
     if (takePublication_) {
@@ -3808,6 +4415,9 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::None: return {};
     case F::Overflow: return "the input came faster than it could be written, and the take was stopped";
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
+    case F::UnmeasuredInputGap:
+        return "the driver reported missing input without a reliable frame count. The last verified audio ends at take frame " +
+               std::to_string(r.frames);
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
@@ -3817,6 +4427,15 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::PassLimit: return "the loop recorded more passes than a take can hold";
     }
     return r.error;
+}
+std::string recordingGapNotice(const engine::AudioRecordingResult &recorded) {
+    std::string notice;
+    for (const auto& gap : recorded.gaps()) {
+        notice += " " + std::to_string(gap.frames) + (gap.frames == 1 ? " frame" : " frames") +
+                  " of audio lost at take frame " + std::to_string(gap.sourceStartFrame) +
+                  " and replaced with silence.";
+    }
+    return notice;
 }
 std::string midiRecordingFailure(engine::MidiCaptureState state) {
     using State = engine::MidiCaptureState;
@@ -3845,7 +4464,8 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
     return message;
 }
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
-    return "Could not add the recorded take. " + error + "." + retainedCaptureLocation(recorded);
+    return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
+           retainedCaptureLocation(recorded);
 }
 std::vector<recording::ClipIds> takeClipIds(RowIds &rows, const SnapshotReader &current,
                                            const engine::AudioRecordingResult &take) {
@@ -3875,9 +4495,11 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
     bool keptInTakeLane = false;
     for (std::size_t i = 0; i < edit.midiLandings.size(); ++i) {
         const auto &landing = edit.midiLandings[i];
-        const auto &span = midi.preview[i];
         outcome.clips.push_back(landing.clip);
         keptInTakeLane = keptInTakeLane || landing.inTakeLane;
+        if (midi.loop)
+            continue; // Loop Rec-Q is part of the pass edit.
+        const auto &span = midi.preview[i];
         const auto grid = midi.tracks[i].quantizeGrid;
         if (grid != 0 && !landing.noteIds.empty())
             targets.push_back({landing.clip, landing.sourceStart, span.start, span.end - span.start, grid, landing.noteIds});
@@ -3912,10 +4534,19 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
     try {
         RowIds rows(store_->db());
         const auto placement = midi.placements(rows, SnapshotReader(view_.current()));
-        auto edit = recording::prepareMidiLinearCommit(*store_, placement.takes, midi.sampleRate);
+        auto edit = midi.loop ? recording::prepareMidiLoopOverdub(*store_, placement.loopPasses, midi.sampleRate)
+                              : recording::prepareMidiLinearCommit(*store_, placement.linear(), midi.sampleRate);
         if (!edit.ok)
             return fail(edit.error);
-        outcome.clips.reserve(placement.takes.size());
+        if (edit.requests.empty()) {
+            outcome.message = "No MIDI notes or controllers were recorded.";
+            if (!audioProblem.empty())
+                outcome.message += " Audio recording ended: " + audioProblem + "." + audioLocation;
+            if (const auto problem = midiRecordingFailure(midi.state); !problem.empty())
+                outcome.message += " MIDI recording ended: " + problem + ".";
+            return outcome;
+        }
+        outcome.clips.reserve(edit.midiLandings.size());
         outcome.message = recordedTakeMessage(edit.midiLandings.size(), audioProblem,
                                                midiRecordingFailure(midi.state), false, true, audioLocation);
         const auto committed = ops_.commitPrepared(edit.requests, [&](Store &store, Actor actor) {
@@ -4028,6 +4659,9 @@ void ProjectDocument::landTake() {
     auto midiProblem = midi ? midiRecordingFailure(midi->state) : std::string{};
     const bool hasAudio = audio && audio->hasAttachableAudio();
     const bool hasMidi = midi && midi->started;
+    if (hasMidi && midi->loop)
+        for (std::size_t i = 0; i < midi->tracks.size(); ++i)
+            midi->quantizePass(midi->tracks[i], midi->preview[i].start);
     if (hasAudio && audio->loopSpec()) {
         // Loop recording uses its per-pass Undo groups. The staged linear
         // publisher cannot build the rolling main-lane and take-lane images.
@@ -4044,17 +4678,16 @@ void ProjectDocument::landTake() {
             loopIds.reserve(audio->tracks.size());
             lastPassClips.reserve(audio->tracks.size());
             for (const auto &track : audio->tracks) {
-                auto name = shownTrackName(current, track.trackId);
-                const auto clipName = name.empty() ? std::string("Take") : name;
-                recording::LoopTrackIds target{rows.next("media_files"), {}, std::move(name)};
+                recording::LoopTrackIds target{rows.next("media_files"), {}, shownTrackName(current, track.trackId)};
                 target.passes.reserve(audio->passes().size());
                 for (std::size_t pass = 0; pass < audio->passes().size(); ++pass)
-                    target.passes.push_back({rows.next("lanes"), rows.next("clips"), clipName});
+                    target.passes.push_back({rows.next("lanes"), rows.next("clips"), {}});
                 if (!target.passes.empty())
                     lastPassClips.push_back(target.passes.back().clip);
                 loopIds.push_back(std::move(target));
             }
-            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds);
+            const auto placement = hasMidi ? midi->placements(rows, current) : MidiRecording::Placement{};
+            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds, {}, placement.loopPasses);
             if (!edit.ok) {
                 refuse(edit.error);
                 return;
@@ -4066,6 +4699,8 @@ void ProjectDocument::landTake() {
                 refuse(committed.error);
                 return;
             }
+            if (hasMidi)
+                finishMidiTake(*midi, edit, committed, outcome);
         } catch (const std::exception &error) {
             refuse(error.what());
             return;
@@ -4079,7 +4714,8 @@ void ProjectDocument::landTake() {
                                    "JOIN clips c ON c.track_id=p.track_id AND c.lane_id IS NULL "
                                    "AND c.pos_ticks=p.pos_ticks AND c.length_ticks=p.length_ticks "
                                    "JOIN audio_clips a ON a.clip_id=c.id AND a.media_id=pa.media_id "
-                                   "AND a.src_start_frames=pa.src_start_frames WHERE p.id=?");
+                                   "AND a.src_start_frames=pa.src_start_frames WHERE p.id=?" +
+                                   engine::excludeSlotClips(store_->db(), "c.id"));
             for (const auto id : lastPassClips) {
                 main.bind(1, id);
                 if (main.executeStep())
@@ -4097,6 +4733,7 @@ void ProjectDocument::landTake() {
             }
         }
         outcome.ok = true;
+        const auto midiPlacementNotice = std::move(outcome.message);
         const auto passes = audio->passes().size();
         outcome.message = passes == 1 ? "Recorded one pass of the loop."
                                       : "Recorded " + std::to_string(passes) + " passes of the loop, a take each.";
@@ -4104,6 +4741,10 @@ void ProjectDocument::landTake() {
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
+        if (!midiProblem.empty())
+            outcome.message += " MIDI recording ended because " + midiProblem + ".";
+        outcome.message += recordingGapNotice(*audio);
+        outcome.message += midiPlacementNotice;
         landed_ = std::move(outcome);
         return;
     }
@@ -4164,7 +4805,7 @@ void ProjectDocument::pollTakePublication() {
         take.ids = takeClipIds(rows, current, take.recorded);
         auto midi = take.midi ? take.midi->placements(rows, current) : MidiRecording::Placement{};
         take.outcome.clips.clear();
-        take.outcome.clips.reserve(take.ids.size() + midi.takes.size());
+        take.outcome.clips.reserve(take.ids.size() + midi.linear().size());
         return midi;
     };
     try {
@@ -4186,7 +4827,7 @@ void ProjectDocument::pollTakePublication() {
                 return;
             }
             const auto midi = preparePlacement();
-            auto edit = recording::prepareStagedCommit(*store_, take.staged, take.ids, midi.takes,
+            auto edit = recording::prepareStagedCommit(*store_, take.staged, take.ids, midi.linear(),
                                                        take.recorded.placementOffsetSamples);
             if (!edit.ok) {
                 if (edit.audioOutsidePunch && take.midi)
@@ -4206,7 +4847,7 @@ void ProjectDocument::pollTakePublication() {
         auto edit = take.publication.get();
         if (edit.ok && edit.options.expectHead && *edit.options.expectHead != OpJournal(*store_).headSeq()) {
             const auto midi = preparePlacement();
-            const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.takes,
+            const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
                                                                   take.recorded.placementOffsetSamples);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
                 take.retried = true;
@@ -4226,6 +4867,7 @@ void ProjectDocument::pollTakePublication() {
         take.outcome.message = recordedTakeMessage(take.outcome.clips.size() + edit.midiLandings.size(), recordingFailure(take.recorded),
                                                    take.midiProblem, true, take.midi != nullptr);
         if (take.recorded.recovered()) take.outcome.message = "Recovered the interrupted audio recording.";
+        take.outcome.message += recordingGapNotice(take.recorded);
         if (!take.recorded.recoveryWarning().empty()) take.outcome.message += " " + take.recorded.recoveryWarning();
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {

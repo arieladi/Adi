@@ -294,6 +294,8 @@ static PreparedBuiltinInsert prepareInsert(Store& store,const rows::PluginRef& r
             }
             if (result.newTrack)
                 append("track.setArm", {{"id", track}, {"armed", true}}, "track", track);
+            append("session.clearTrackArmOverrides",
+                   {{"id", track}, {"armed", true}, {"exclusive", true}}, "track", track);
         }
         result.ok=true;
     }catch(const std::exception& exception){result.error=exception.what();}

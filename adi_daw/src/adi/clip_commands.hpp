@@ -4,11 +4,17 @@
 #include <memory>
 #include <utility>
 
+namespace adi::edit {class TimeMap;}
 namespace adi::edit_plan {struct CapturedDescription;struct Options;}
 
 namespace adi::clip_edit {
 /// Input coordinate, never an implicit conversion: 0 musical ticks, 1 ns.
 struct TimePoint {int base=0;std::int64_t value=0;};
+/// Rightmost endpoint for an anchored resize of measured, non-looping audio, in the clip's clock.
+/// Resize leaves a preexisting extension intact. Pass false to find the
+/// measured end of the source itself, including inside a silent extension.
+[[nodiscard]] std::optional<TimePoint> audioResizeLimit(Store&,std::int64_t clipId,const edit::TimeMap&,
+                                                        bool keepExistingExtension = true);
 struct PreparedEdit {
     bool ok=false;
     std::string error,sourceFile;
@@ -74,6 +80,11 @@ struct PreparedSplits {
 /// All selected clips and new pieces commit as one undoable arrangement edit.
 [[nodiscard]] PreparedEdit prepareReverse(Store&,std::span<const std::int64_t> clipIds,
     std::optional<std::pair<std::int64_t,std::int64_t>> range,double referenceRate);
+/// Shift each selected audio clip's own authored volume curve in one Undo.
+/// Grading varies the delta linearly from zero at the first physical project
+/// start to the full delta at the last. Equal starts receive the same change.
+[[nodiscard]] PreparedEdit prepareVolumeLevelMove(Store&,std::span<const std::int64_t> clipIds,
+                                                  double deltaDb,bool gradeByTime=false);
 /// Shift the Set and its global envelopes, splitting material at the boundary.
 /// Musical length; linear objects move by the held tempo immediately before it.
 [[nodiscard]] PreparedEdit prepareInsertSilence(Store&,std::int64_t atTicks,
@@ -128,9 +139,12 @@ struct MidiConsolidation {
     TimePoint at,const edit_plan::Options&);
 [[nodiscard]] PreparedEdit prepareDuplicateRange(Store&,const RangeSelection&,const edit_plan::Options&);
 [[nodiscard]] PreparedEdit prepareMoveRange(Store&,const RangeSelection&,TimePoint destination,const edit_plan::Options&);
-/// Splice the selected portion of a take onto its track's main lane.
+/// Splice a take-lane range onto its track's main lane. Drag and swipe both
+/// pass their two endpoints in the same clock, in either direction.
 [[nodiscard]] PreparedEdit prepareTakeToMain(Store&, std::int64_t track, std::int64_t lane,
                                              TimePoint begin, TimePoint end, double referenceRate);
+/// Choose a single complete audio pass, using its exact stored time bounds.
+[[nodiscard]] PreparedEdit prepareChooseTake(Store&, std::int64_t takeClip, double referenceRate);
 /// Whole-Set clipboard, including global maps and automation. Owner-thread
 /// value; its media/tuning/lane identities are rechecked during preparation.
 struct TimeCopy {

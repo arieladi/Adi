@@ -35,6 +35,23 @@ juce::Colour collectionColour(std::size_t i) {
     const auto palette = kCollectionColours[i].palette;
     return palette >= 0 ? look::paletteColour(palette) : look::textDim;
 }
+// SC-138: the list's columns, in BrowserPanel::Column's order: the word kept in the settings, the
+// header's title and the width.
+struct BrowserColumnName {
+    std::string_view key;
+    const char *title;
+    int width;
+};
+constexpr std::array<BrowserColumnName, BrowserPanel::kColumnCount> kColumnNames{{
+    BrowserColumnName{"name", "Name", 0},
+    {"date", "Date Modified", BrowserPanel::kDateColumnWidth},
+    {"size", "Size", BrowserPanel::kSizeColumnWidth},
+    {"kind", "Kind", BrowserPanel::kKindColumnWidth},
+}};
+// What the Kind column says. A guess until Live's words are read.
+constexpr auto kKindFolder = "Folder", kKindMidi = "MIDI", kKindProject = "Project";
+constexpr auto kDateFormat = "%Y-%m-%d %H:%M";
+constexpr int kColumnTextInset = 4;
 int favoriteMarkWidth(unsigned marks) { return std::popcount(marks) * kFavoriteMarkPitch; }
 void paintFavoriteMarks(juce::Graphics &g, unsigned marks, int width, int height) {
     if (marks == 0)
@@ -337,6 +354,7 @@ void BrowserPanel::setPreviewDisplay(std::shared_ptr<const PreviewPeaks> peaks, 
     }
 }
 void BrowserPanel::enterList() {
+    recordVisit(); // SC-139: a search taken into the list is a visit
     if (firstItem() >= 0) {
         if (list.getSelectedRows().isEmpty())
             list.selectRow(firstItem());
@@ -345,14 +363,14 @@ void BrowserPanel::enterList() {
 }
 int BrowserPanel::firstItem() const {
     for (std::size_t i = 0; i < rows_.size(); ++i)
-        if (rows_[i].heading.isEmpty())
+        if (rows_[i].selectable())
             return static_cast<int>(i);
     return -1;
 }
 void BrowserPanel::selectedRowsChanged(int row) {
     if (restoringListSelection_)
         return;
-    if (row < 0 || row >= static_cast<int>(rows_.size()) || rows_[static_cast<std::size_t>(row)].heading.isEmpty()) {
+    if (row < 0 || row >= static_cast<int>(rows_.size()) || rows_[static_cast<std::size_t>(row)].selectable()) {
         lastSelected_ = row;
         updatePreviewSelection();
         if (labelSettings_)
@@ -362,12 +380,12 @@ void BrowserPanel::selectedRowsChanged(int row) {
     // Past the heading, the way the selection moved; at the list's top, down to the first entry.
     const int step = row < lastSelected_ ? -1 : 1;
     for (int r = row + step; r >= 0 && r < static_cast<int>(rows_.size()); r += step)
-        if (rows_[static_cast<std::size_t>(r)].heading.isEmpty()) {
+        if (rows_[static_cast<std::size_t>(r)].selectable()) {
             list.selectRow(r);
             return;
         }
     for (int r = row - step; r >= 0 && r < static_cast<int>(rows_.size()); r -= step)
-        if (rows_[static_cast<std::size_t>(r)].heading.isEmpty()) {
+        if (rows_[static_cast<std::size_t>(r)].selectable()) {
             list.selectRow(r);
             return;
         }
@@ -424,6 +442,27 @@ int BrowserPanel::findLabel(std::string_view key) const {
 void BrowserPanel::restoreLabel(settings::AppSettings &settings) {
     labelSettings_ = &settings;
     loadFavoriteMarks();
+    // The kept width; the layout narrows what it shows when the Browser is narrower, not the kept value.
+    if (const auto width = labelSettings_->get(settings::kBrowserSidebarWidthKey); width.is_number_integer()) {
+        sidebarWidth_ = std::clamp(width.get<int>(), settings::kBrowserSidebarWidthMin, settings::kBrowserSidebarWidthMax);
+        resized();
+    }
+    // SC-138: the kept columns and extensions. A word this build does not know is passed over.
+    if (const auto columns = labelSettings_->get(settings::kBrowserColumnsKey); columns.is_string()) {
+        const auto &text = columns.get_ref<const std::string &>();
+        for (std::size_t c = 1; c < kColumnNames.size(); ++c)
+            columnsShown_[c] = false;
+        for (std::size_t from = 0; from <= text.size();) {
+            const auto comma = std::min(text.find(',', from), text.size());
+            const auto word = std::string_view(text).substr(from, comma - from);
+            for (std::size_t c = 1; c < kColumnNames.size(); ++c)
+                if (word == kColumnNames[c].key)
+                    columnsShown_[c] = true;
+            from = comma + 1;
+        }
+    }
+    if (const auto extensions = labelSettings_->get(settings::kBrowserShowExtensionsKey); extensions.is_boolean())
+        showExtensions_ = extensions.get<bool>();
     const auto saved = settings.get(kLastLabel).get<std::string>();
     selected_ = findLabel(saved.empty() ? kFirstLabel : std::string_view(saved));
     pendingLabel_.clear();
@@ -453,18 +492,23 @@ void BrowserPanel::setLibrarySnapshot(std::shared_ptr<const BrowserLibrarySnapsh
     auto addFolder = std::move(sidebar_.back());
     sidebar_.resize(baseEntries_ - 1);
     for (auto &e : sidebar_)
-        if (e.name == "User Library" && !e.heading)
+        if (e.name == "User Library" && !e.heading) {
             e.place.clear();
+            e.missing = false;
+        }
     for (const auto &place : listing().places) {
         if (place.starterDrums)
             continue;
         if (place.userLibrary) {
             for (auto &e : sidebar_)
-                if (e.name == "User Library" && !e.heading)
+                if (e.name == "User Library" && !e.heading) {
                     e.place = place.volumeId;
+                    e.missing = !place.problem.empty();
+                }
             continue;
         }
         sidebar_.push_back({juce::String::fromUTF8(place.name.c_str()), User, false, false, place.volumeId});
+        sidebar_.back().missing = !place.problem.empty();
     }
     sidebar_.push_back(addFolder);
     selected_ = findLabel(keep);
@@ -800,6 +844,7 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     }
     refillRows();
     sortRows();
+    noteEmptySearch();
     if (previous) {
         juce::SparseSet<int> selected;
         int primary = -1;
@@ -923,6 +968,22 @@ void BrowserPanel::refillRows() {
         addPresets(presets, depth + 1);
         return true;
     };
+    // SC-147: with no search, Audio Effects' and Plug-Ins' headings are folders that open and close,
+    // closed until opened, as Live's. A typed search shows what it finds under fixed headings, as a
+    // Place's search is flat (SC-126); All and Hot-Swap keep their fixed headings.
+    const bool foldGroups = !hotSwap_ && query.empty() && (chosen.glyph == AudioFx || chosen.glyph == PlugIns);
+    const auto addGroup = [&](juce::String name, std::string key, int depth) {
+        if (!foldGroups) {
+            rows_.push_back({nullptr, nullptr, std::move(name), nullptr, depth});
+            return true;
+        }
+        const bool open = openGroups_.contains(key);
+        Row row{nullptr, nullptr, std::move(name), nullptr, depth};
+        row.folderOpen = open;
+        row.group = std::move(key);
+        rows_.push_back(std::move(row));
+        return open;
+    };
     if (swappingDevices || all || chosen.glyph == AudioFx) {
         for (const char *folder : {"EQ & Filters", "Delay & Loop", "Dynamics", "Drive & Color", "Pitch & Modulation",
                                    "Reverb & Resonance", "Utilities"}) {
@@ -931,6 +992,12 @@ void BrowserPanel::refillRows() {
                 if (d.category == "Audio Effects" && d.group == folder)
                     in.push_back(&d);
             std::sort(in.begin(), in.end(), [](const BuiltinInfo *a, const BuiltinInfo *b) { return a->name < b->name; });
+            if (foldGroups) {
+                if (!in.empty() && addGroup(folder, std::string("effects:") + folder, 0))
+                    for (const auto *d : in)
+                        addBuiltin(*d, 1);
+                continue;
+            }
             const char *heading = folder;
             for (const auto *d : in)
                 if (addBuiltin(*d, 1, heading))
@@ -955,6 +1022,7 @@ void BrowserPanel::refillRows() {
     if (showPlugins) {
         // Live's Plug-Ins: a folder per format, in it a folder per vendor, in that its plug-ins by name.
         std::string format;
+        bool formatOpen = true, vendorOpen = true;
         for (const auto &group : pluginGroups(pluginScan_.listing, {})) {
             bool showVendor = true;
             for (const auto *p : group.entries) {
@@ -973,11 +1041,14 @@ void BrowserPanel::refillRows() {
                 if (showVendor) {
                     if (group.format != format) {
                         format = group.format;
-                        rows_.push_back({nullptr, nullptr, juce::String(formatFolder(format)), nullptr, 0});
+                        formatOpen = addGroup(juce::String(formatFolder(format)), "format:" + format, 0);
                     }
-                    rows_.push_back({nullptr, nullptr, juce::String::fromUTF8(group.vendor.c_str()), nullptr, 1});
+                    vendorOpen = formatOpen && addGroup(juce::String::fromUTF8(group.vendor.c_str()),
+                                                        "vendor:" + format + '\n' + group.vendor, 1);
                     showVendor = false;
                 }
+                if (!vendorOpen)
+                    continue;
                 rows_.push_back({nullptr, nullptr, {}, p, 2});
                 addPresets(presets, 3);
             }
@@ -1000,15 +1071,71 @@ void BrowserPanel::refillRows() {
     if (hotSwap_ && rows_.empty())
         rows_.push_back({nullptr, nullptr, samples ? "No matching samples" : "No matching devices or presets"});
 }
+void BrowserPanel::noteEmptySearch() {
+    // SC-146: a typed search that finds nothing says so in the list, as Hot-Swap's does. An empty
+    // label with no search keeps its Status Bar line, said when the label is chosen.
+    if (hotSwap_ || !rows_.empty() || selected_ < 0 || LibraryQuery{search.getText().toStdString()}.empty())
+        return;
+    const auto &chosen = sidebar_[static_cast<std::size_t>(selected_)];
+    const bool library = chosen.samples || chosen.glyph == All || chosen.glyph == User || chosen.glyph == Drums ||
+                         !chosen.place.empty();
+    rows_.push_back({nullptr, nullptr, !ready_ && library ? juce::String(kNoMatchesWhileIndexing)
+                                                          : kNoMatchesIn + chosen.name});
+}
 void BrowserPanel::sortRows() {
-    if (!nameSortAscending_ || hotSwap_ || rows_.size() < 2)
+    if (!sortAscending_ || hotSwap_ || rows_.size() < 2)
         return;
     const auto count = rows_.size();
     std::vector<std::size_t> ends(count);
-    std::vector<juce::String> names;
+    std::vector<juce::String> names, kinds;
     names.reserve(rows_.size());
     for (const auto &row : rows_)
         names.push_back(rowName(row));
+    std::vector<std::optional<std::int64_t>> dates;
+    std::vector<std::optional<std::uintmax_t>> sizes;
+    for (const auto &row : rows_) {
+        if (sortColumn_ == Column::Kind)
+            kinds.push_back(columnText(row, Column::Kind));
+        else if (sortColumn_ == Column::DateModified)
+            dates.push_back(row.file && row.file->modifiedNs != 0 ? std::optional<std::int64_t>(row.file->modifiedNs)
+                                                                  : std::nullopt);
+        else if (sortColumn_ == Column::Size)
+            sizes.push_back(row.file && row.file->size != 0 ? std::optional<std::uintmax_t>(row.file->size)
+                                                            : std::nullopt);
+    }
+    // SC-138: by the chosen column, then by name. A row with nothing in that column (a folder's size,
+    // a device's date) comes first in name order, whichever way the column runs.
+    const auto before = [&](std::size_t a, std::size_t b) {
+        const bool up = *sortAscending_;
+        const auto byName = [&] {
+            const auto order = names[a].compareIgnoreCase(names[b]);
+            return sortColumn_ == Column::Name && !up ? order > 0 : order < 0;
+        };
+        const auto byValue = [&](const auto &values) {
+            const auto &x = values[a];
+            const auto &y = values[b];
+            if (x.has_value() != y.has_value())
+                return !x.has_value();
+            if (!x || *x == *y)
+                return byName();
+            return up ? *x < *y : *x > *y;
+        };
+        switch (sortColumn_) {
+        case Column::DateModified:
+            return byValue(dates);
+        case Column::Size:
+            return byValue(sizes);
+        case Column::Kind:
+            if (kinds[a].isEmpty() != kinds[b].isEmpty())
+                return kinds[a].isEmpty();
+            if (const auto order = kinds[a].compareIgnoreCase(kinds[b]); order != 0)
+                return up ? order < 0 : order > 0;
+            return byName();
+        case Column::Name:
+            break;
+        }
+        return byName();
+    };
     // Each contiguous branch includes its more deeply indented descendants.
     for (auto index = count; index > 0;) {
         --index;
@@ -1030,10 +1157,7 @@ void BrowserPanel::sortRows() {
         std::vector<std::size_t> siblings;
         for (auto index = first; index < end; index = ends[index])
             siblings.push_back(index);
-        std::stable_sort(siblings.begin(), siblings.end(), [&](std::size_t a, std::size_t b) {
-            const auto order = names[a].compareIgnoreCase(names[b]);
-            return *nameSortAscending_ ? order < 0 : order > 0;
-        });
+        std::stable_sort(siblings.begin(), siblings.end(), before);
         for (const auto index : siblings) {
             append(index);
             if (index + 1 < ends[index])
@@ -1046,12 +1170,157 @@ void BrowserPanel::sortRows() {
         append(0);
     appendSorted(appendSorted, scanNotice ? 1u : 0u, count);
 }
+bool BrowserPanel::columnShown(Column column) const noexcept {
+    return columnsShown_[static_cast<std::size_t>(column)];
+}
+void BrowserPanel::showColumn(Column column, bool shown) {
+    if (column == Column::Name || columnShown(column) == shown)
+        return;
+    columnsShown_[static_cast<std::size_t>(column)] = shown;
+    // A hidden column sorts nothing: the list returns to its order by name.
+    if (!shown && sortColumn_ == column) {
+        sortColumn_ = Column::Name;
+        sortAscending_.reset();
+        refill(-1, true);
+    }
+    keepColumns();
+    list.repaint();
+    repaint(nameHeaderArea());
+}
+void BrowserPanel::setShowExtensions(bool shown) {
+    if (std::exchange(showExtensions_, shown) == shown)
+        return;
+    keepColumns();
+    list.repaint();
+}
+void BrowserPanel::keepColumns() {
+    if (!labelSettings_)
+        return;
+    std::string columns;
+    for (std::size_t c = 1; c < kColumnNames.size(); ++c)
+        if (columnsShown_[c])
+            columns += (columns.empty() ? "" : ",") + std::string(kColumnNames[c].key);
+    std::string why;
+    const auto keptColumns = labelSettings_->get(settings::kBrowserColumnsKey);
+    const auto keptExtensions = labelSettings_->get(settings::kBrowserShowExtensionsKey);
+    const bool same = keptColumns.is_string() && keptColumns.get_ref<const std::string &>() == columns &&
+                      keptExtensions.is_boolean() && keptExtensions.get<bool>() == showExtensions_;
+    if (!same && (!labelSettings_->set(settings::kBrowserColumnsKey, columns, {}, why) ||
+                  !labelSettings_->set(settings::kBrowserShowExtensionsKey, showExtensions_, {}, why) ||
+                  !labelSettings_->save(why)))
+        root_.say(std::move(why));
+}
+std::array<juce::Range<int>, BrowserPanel::kColumnCount> BrowserPanel::columnSpans(int width) const {
+    std::array<juce::Range<int>, kColumnCount> spans{};
+    auto drawn = columnsShown_;
+    int extra = 0;
+    for (std::size_t c = 1; c < kColumnNames.size(); ++c)
+        if (drawn[c])
+            extra += kColumnNames[c].width;
+    // The last columns give way first, so Name keeps its least width.
+    for (std::size_t c = kColumnNames.size() - 1; c >= 1 && width - extra < kNameColumnMinWidth; --c)
+        if (drawn[c]) {
+            drawn[c] = false;
+            extra -= kColumnNames[c].width;
+        }
+    int x = std::max(0, width - extra);
+    spans[0] = {0, x};
+    for (std::size_t c = 1; c < kColumnNames.size(); ++c)
+        if (drawn[c]) {
+            spans[c] = {x, x + kColumnNames[c].width};
+            x += kColumnNames[c].width;
+        }
+    return spans;
+}
+juce::Rectangle<int> BrowserPanel::columnHeaderArea(Column column) const {
+    const auto header = nameHeaderArea();
+    // The rows' width, so the header's columns stand over the rows' when the list has a scroll bar.
+    const int rowWidth = list.getWidth() > 0 ? std::min(header.getWidth(), list.getVisibleRowWidth()) : header.getWidth();
+    auto spans = columnSpans(rowWidth);
+    // The last column drawn takes the header to its end.
+    for (auto c = spans.size(); c-- > 0;)
+        if (!spans[c].isEmpty()) {
+            spans[c].setEnd(header.getWidth());
+            break;
+        }
+    const auto span = spans[static_cast<std::size_t>(column)];
+    if (span.isEmpty())
+        return {};
+    return {header.getX() + span.getStart(), header.getY(), span.getLength(), header.getHeight()};
+}
+juce::String BrowserPanel::columnText(const Row &row, Column column) const {
+    const auto *file = row.file;
+    switch (column) {
+    case Column::Name: {
+        if (!file)
+            return rowName(row);
+        auto name = juce::String::fromUTF8(file->name.c_str());
+        // A name that is all extension (".wav") keeps it.
+        if (const int dot = name.lastIndexOfChar('.'); !showExtensions_ && dot > 0)
+            name = name.substring(0, dot);
+        return name;
+    }
+    case Column::DateModified:
+        if (!file || file->modifiedNs == 0)
+            return {};
+        return juce::Time(static_cast<juce::int64>(file->modifiedNs / 1000000)).formatted(kDateFormat);
+    case Column::Size:
+        if (!file || file->size == 0)
+            return {};
+        return juce::File::descriptionOfSizeInBytes(static_cast<juce::int64>(file->size));
+    case Column::Kind:
+        if (row.folder)
+            return kKindFolder;
+        if (!file)
+            return {};
+        if (file->kind == LibraryFile::Kind::Midi)
+            return kKindMidi;
+        if (file->kind == LibraryFile::Kind::Project)
+            return kKindProject;
+        return juce::String::fromUTF8(media::pathUtf8(file->path.extension()).c_str()).substring(1).toUpperCase();
+    }
+    return {};
+}
+void BrowserPanel::headerClick(const juce::MouseEvent &e) {
+    if (e.mods.isPopupMenu()) {
+        // Live's header menu: the columns to show beside Name, and the file extensions.
+        juce::PopupMenu menu;
+        const SafePointer<BrowserPanel> safe(this);
+        menu.addItem(kColumnNames[0].title, false, true, [] {});
+        for (std::size_t c = 1; c < kColumnNames.size(); ++c) {
+            const auto column = static_cast<Column>(c);
+            menu.addItem(kColumnNames[c].title, true, columnShown(column), [safe, column] {
+                if (safe)
+                    safe->showColumn(column, !safe->columnShown(column));
+            });
+        }
+        menu.addSeparator();
+        menu.addItem("Show File Extensions", true, showExtensions_, [safe] {
+            if (safe)
+                safe->setShowExtensions(!safe->showExtensions());
+        });
+        presentContextMenu(std::move(menu), e);
+        return;
+    }
+    for (std::size_t c = 0; c < kColumnNames.size(); ++c) {
+        const auto column = static_cast<Column>(c);
+        if (!columnHeaderArea(column).contains(e.getPosition()))
+            continue;
+        // The same column turns round; another starts from its lowest (Name's first click turns the
+        // order by name round, as before).
+        sortAscending_ = column == sortColumn_ ? !sortAscending_.value_or(true) : true;
+        sortColumn_ = column;
+        refill(-1, true);
+        repaint(nameHeaderArea());
+        return;
+    }
+}
 int BrowserPanel::getNumRows() { return static_cast<int>(rows_.size()); }
 juce::String BrowserPanel::getNameForRow(int row) {
     if (row >= 0 && row < getNumRows()) {
         const auto &item = rows_[static_cast<std::size_t>(row)];
-        if (item.folder != nullptr)
-            return juce::String::fromUTF8(item.folder->name.c_str()) + (item.folderOpen ? ", expanded" : ", collapsed");
+        if (item.folds())
+            return rowName(item) + (item.folderOpen ? ", expanded" : ", collapsed");
         if (item.file != nullptr)
             return juce::String::fromUTF8(item.file->name.c_str());
     }
@@ -1065,13 +1334,35 @@ juce::String BrowserPanel::getTooltipForRow(int row) {
         return juce::String::fromUTF8(media::pathUtf8(item.file->path).c_str());
     return item.tooltip;
 }
-void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int width, int height, bool selected) {
+void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, int height, bool selected) {
     if (row < 0 || row >= static_cast<int>(rows_.size()))
         return;
     const auto &r = rows_[static_cast<std::size_t>(row)];
-    if (selected && r.heading.isEmpty())
+    if (selected && r.selectable())
         g.fillAll(look::selection);
-    if (r.folder != nullptr) {
+    // A heading or a notice keeps the whole row; an entry keeps its name inside the Name column and
+    // shows the other columns beside it (SC-138).
+    if (r.heading.isNotEmpty() && !r.folds()) {
+        g.setColour(r.tooltip.isEmpty() ? look::textDim : look::error);
+        g.setFont(look::font(look::fontField, true));
+        const int in = 6 + 12 * r.depth;
+        g.drawText(r.heading, in, 0, rowWidth - in - 4, height, juce::Justification::centredLeft, true);
+        return;
+    }
+    const auto spans = columnSpans(rowWidth);
+    const int width = spans[0].getEnd();
+    g.setFont(look::font(look::fontField));
+    for (std::size_t c = 1; c < spans.size(); ++c) {
+        if (spans[c].isEmpty())
+            continue;
+        g.setColour(look::textDim);
+        g.drawText(columnText(r, static_cast<Column>(c)), spans[c].getStart() + kColumnTextInset, 0,
+                   spans[c].getLength() - 2 * kColumnTextInset, height,
+                   c == static_cast<std::size_t>(Column::Size) ? juce::Justification::centredRight
+                                                               : juce::Justification::centredLeft,
+                   true);
+    }
+    if (r.folds()) {
         const int in = kFolderIndent * r.depth;
         const float x = 8.f + static_cast<float>(in), y = static_cast<float>(height) / 2.f;
         juce::Path chevron;
@@ -1082,16 +1373,7 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int width, int h
         g.setColour(look::text);
         g.fillPath(chevron);
         g.setFont(look::font(look::fontHeading));
-        g.drawText(juce::String::fromUTF8(r.folder->name.c_str()), 24 + in, 0, width - 28 - in, height,
-                   juce::Justification::centredLeft, true);
-        return;
-    }
-    if (r.heading.isNotEmpty()) {
-        // Group headings and notices cannot be selected or loaded.
-        g.setColour(r.tooltip.isEmpty() ? look::textDim : look::error);
-        g.setFont(look::font(look::fontField, true));
-        const int in = 6 + 12 * r.depth;
-        g.drawText(r.heading, in, 0, width - in - 4, height, juce::Justification::centredLeft, true);
+        g.drawText(rowName(r), 24 + in, 0, width - 28 - in, height, juce::Justification::centredLeft, true);
         return;
     }
     if (r.savedPreset != nullptr) {
@@ -1136,7 +1418,7 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int width, int h
     // An entry this build cannot load is dimmed (its reason is said when it is chosen).
     g.setColour(device && !unavailable(*r.device).empty() ? look::textDim : look::text);
     g.setFont(look::font(look::fontHeading));
-    const auto name = device ? juce::String(std::string(r.device->name)) : juce::String::fromUTF8(r.file->name.c_str());
+    const auto name = device ? juce::String(std::string(r.device->name)) : columnText(r, Column::Name);
     const auto marks = favoriteMarks(r);
     g.drawText(name, 24 + indent, 0, std::max(0, width - 28 - indent - favoriteMarkWidth(marks)), height,
                juce::Justification::centredLeft, true);
@@ -1293,7 +1575,7 @@ bool BrowserPanel::load(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
     if (hotSwap_)
         return loadHotSwap(entry);
-    if (entry.folder != nullptr)
+    if (entry.folds())
         return toggleFolder(row);
     if (const auto *saved = entry.savedPreset) {
         if (!loadDevicePreset) {
@@ -1364,6 +1646,14 @@ bool BrowserPanel::load(int row) {
 }
 bool BrowserPanel::toggleFolder(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];
+    if (!entry.group.empty()) {
+        if (entry.folderOpen)
+            openGroups_.erase(entry.group);
+        else
+            openGroups_.insert(entry.group);
+        refill(row);
+        return true;
+    }
     auto &open = openFolders_[sidebar_[static_cast<std::size_t>(selected_)].place];
     if (entry.folderOpen)
         open.erase(entry.folder->path);
@@ -1376,10 +1666,10 @@ bool BrowserPanel::folderArrow(int row, bool right) {
     if (row < 0 || row >= getNumRows())
         return false;
     const auto &entry = rows_[static_cast<std::size_t>(row)];
-    if (entry.folder != nullptr && entry.folderOpen != right)
+    if (entry.folds() && entry.folderOpen != right)
         return toggleFolder(row);
     if (right) {
-        if (entry.folder == nullptr)
+        if (!entry.folds())
             return false;
         if (row + 1 < getNumRows() && rows_[static_cast<std::size_t>(row + 1)].depth > entry.depth)
             list.selectRow(row + 1);
@@ -1389,7 +1679,7 @@ bool BrowserPanel::folderArrow(int row, bool right) {
         for (int parent = row - 1; parent >= 0; --parent) {
             const auto &candidate = rows_[static_cast<std::size_t>(parent)];
             if (candidate.depth < entry.depth) {
-                if (candidate.folder == nullptr)
+                if (!candidate.folds())
                     return false;
                 list.selectRow(parent);
                 return true;
@@ -1403,7 +1693,7 @@ bool BrowserPanel::hitFolderDisclosure(int row, int x) const {
         return false;
     const auto &entry = rows_[static_cast<std::size_t>(row)];
     const int indent = kFolderIndent * entry.depth;
-    return entry.folder != nullptr && x >= indent && x < indent + kFolderDisclosureWidth;
+    return entry.folds() && x >= indent && x < indent + kFolderDisclosureWidth;
 }
 void BrowserPanel::listBoxItemClicked(int row, const juce::MouseEvent &event) {
     if (event.getNumberOfClicks() != 1)
@@ -1459,7 +1749,10 @@ void BrowserPanel::resized() {
     const int top = kBarHeight, bottom = r.getHeight() - (previewRowShown_ ? kBarHeight : 0) - edge;
     const bool keepInView = selected_ >= 0 &&
         (sidebarArea_.isEmpty() || sidebarArea_.intersects(sidebarRowBounds(selected_)));
-    sidebarArea_ = {edge, top, kSidebarWidth, std::max(0, bottom - top)};
+    // SC-145: the left list keeps its dragged width while the content pane keeps its least width.
+    const int widest = std::max(settings::kBrowserSidebarWidthMin, r.getWidth() - 2 * edge - 2 - kContentMinWidth);
+    sidebarArea_ = {edge, top, std::clamp(sidebarWidth_, settings::kBrowserSidebarWidthMin, widest),
+                    std::max(0, bottom - top)};
     setSidebarScroll(sidebarScroll_);
     if (keepInView)
         revealSidebarSelection();
@@ -1521,7 +1814,7 @@ void BrowserPanel::paint(juce::Graphics &g) {
                 g.drawText(e.name, row.withTrimmedLeft(5), juce::Justification::centredLeft);
             } else {
                 icon(g, e.glyph, row.withTrimmedLeft(8).withWidth(13).toFloat().withSizeKeepingCentre(13, 13));
-                g.setColour(hotSwap_ ? look::textDim : look::text);
+                g.setColour(hotSwap_ || e.missing ? look::textDim : look::text);
                 g.setFont(look::font(look::fontHeading));
                 g.drawText(e.name, row.withTrimmedLeft(25), juce::Justification::centredLeft);
             }
@@ -1542,12 +1835,28 @@ void BrowserPanel::paint(juce::Graphics &g) {
         g.drawFittedText(target.isEmpty() ? juce::String("Hot-Swap") : "Hot-Swap  " + target,
                          header.reduced(4, 0), juce::Justification::centredLeft, 1);
     } else {
-        g.setColour(look::text);
-        g.drawText("Name", header.withTrimmedLeft(4), juce::Justification::centredLeft);
-        const auto angle = nameSortAscending_.value_or(true) ? juce::MathConstants<float>::halfPi
-                                                           : -juce::MathConstants<float>::halfPi;
-        look::triangle(g, {static_cast<float>(header.getRight()) - 13, static_cast<float>(header.getY()) + 6, 8, 7},
-                       angle, look::textDim);
+        // SC-138: a title over each column drawn, a line between them, the order's triangle on the
+        // column the list is sorted by.
+        for (std::size_t c = 0; c < kColumnNames.size(); ++c) {
+            const auto column = static_cast<Column>(c);
+            const auto area = columnHeaderArea(column);
+            if (area.isEmpty())
+                continue;
+            const bool sorted = column == sortColumn_;
+            if (c > 0) {
+                g.setColour(look::browserEdge);
+                g.fillRect(area.withWidth(1));
+            }
+            g.setColour(look::text);
+            g.drawText(kColumnNames[c].title, area.withTrimmedLeft(4).withTrimmedRight(sorted ? 14 : 0),
+                       juce::Justification::centredLeft);
+            if (!sorted)
+                continue;
+            const auto angle = sortAscending_.value_or(true) ? juce::MathConstants<float>::halfPi
+                                                             : -juce::MathConstants<float>::halfPi;
+            look::triangle(g, {static_cast<float>(area.getRight()) - 13, static_cast<float>(area.getY()) + 6, 8, 7},
+                           angle, look::textDim);
+        }
     }
     // The preview row: Live's headphones switch at its left.
     const auto preview = previewArea();
@@ -1608,18 +1917,53 @@ void BrowserPanel::revealSidebarSelection() {
     const double minimumScroll = top + std::min(height, kRowHeight) - height;
     setSidebarScroll(std::clamp(sidebarScroll_, minimumScroll, static_cast<double>(top)));
 }
+juce::Rectangle<int> BrowserPanel::sidebarDividerArea() const noexcept {
+    if (sidebarArea_.isEmpty())
+        return {};
+    return {sidebarArea_.getRight() - kDividerGrip, sidebarArea_.getY(), kDividerGrip + 2, sidebarArea_.getHeight()};
+}
+void BrowserPanel::setSidebarWidth(int width, bool keep) {
+    const int widest = std::max(settings::kBrowserSidebarWidthMin,
+                                getWidth() - 2 * look::border - 2 - kContentMinWidth);
+    const int next = std::clamp(width, settings::kBrowserSidebarWidthMin,
+                                std::min(widest, settings::kBrowserSidebarWidthMax));
+    if (std::exchange(sidebarWidth_, next) != next) {
+        resized();
+        repaint();
+    }
+    if (!keep || !labelSettings_ || labelSettings_->get(settings::kBrowserSidebarWidthKey) == next)
+        return;
+    std::string why;
+    if (!labelSettings_->set(settings::kBrowserSidebarWidthKey, next, {}, why) || !labelSettings_->save(why))
+        root_.say(std::move(why));
+}
+void BrowserPanel::mouseMove(const juce::MouseEvent &e) {
+    setMouseCursor(sidebarDividerArea().contains(e.getPosition()) ? juce::MouseCursor::LeftRightResizeCursor
+                                                                  : juce::MouseCursor::NormalCursor);
+}
+void BrowserPanel::mouseDrag(const juce::MouseEvent &e) {
+    if (dividerDragFrom_)
+        setSidebarWidth(*dividerDragFrom_ + e.getDistanceFromDragStartX());
+}
+void BrowserPanel::mouseUp(const juce::MouseEvent &e) {
+    if (const auto from = std::exchange(dividerDragFrom_, std::nullopt))
+        setSidebarWidth(*from + e.getDistanceFromDragStartX(), true);
+}
 void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
+    dividerDragFrom_.reset();
+    if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && sidebarDividerArea().contains(e.getPosition())) {
+        dividerDragFrom_ = sidebarArea_.getWidth();
+        return;
+    }
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu()) {
         if (hideButtonArea().contains(e.getPosition())) {
             root_.command(AppCommands::ToggleBrowser);
             return;
         }
-        if (!hotSwap_ && nameHeaderArea().contains(e.getPosition())) {
-            nameSortAscending_ = !nameSortAscending_.value_or(true);
-            refill(-1, true);
-            repaint(nameHeaderArea());
-            return;
-        }
+    }
+    if (!hotSwap_ && nameHeaderArea().contains(e.getPosition()) && (e.mods.isLeftButtonDown() || e.mods.isPopupMenu())) {
+        headerClick(e);
+        return;
     }
     const auto wave = previewWaveformArea();
     if (!e.mods.isPopupMenu() && previewPeaks_ && wave.contains(e.getPosition()) && selectedSample()) {
@@ -1629,6 +1973,19 @@ void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
     const int y = e.y - sidebarRowBounds(0).getY();
     if (sidebarArea_.contains(e.getPosition()) && y >= 0)
         sidebarClick(y / kRowHeight, e);
+}
+bool BrowserPanel::hasInfoAt(juce::Point<int> point) const {
+    if (sidebarArea_.contains(point)) {
+        const int y = point.y - sidebarRowBounds(0).getY();
+        const auto row = static_cast<std::size_t>(std::max(0, y) / kRowHeight);
+        return y >= 0 && row < sidebar_.size() && sidebar_[row].name.isNotEmpty();
+    }
+    if (list.getBounds().contains(point)) {
+        const auto position = point - list.getPosition();
+        return list.getRowContainingPosition(position.x, position.y) >= 0;
+    }
+    return hideButtonArea().contains(point) || (!hotSwap_ && nameHeaderArea().contains(point)) ||
+           (previewPeaks_ && selectedSample() && previewWaveformArea().contains(point));
 }
 void BrowserPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &wheel) {
     if (sidebarArea_.contains(e.getPosition()) && wheel.deltaY != 0) {
@@ -1653,6 +2010,14 @@ void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
     juce::PopupMenu menu;
     if (place != places.end()) {
         addRevealItem(menu, place->root);
+        // SC-142: a Place whose folder has gone is located again in its place.
+        if (!place->problem.empty() && !place->userLibrary && !place->starterDrums && locateFolder) {
+            const SafePointer<BrowserPanel> safe(this);
+            menu.addItem("Locate Folder...", [safe, path = place->root] {
+                if (safe && safe->locateFolder)
+                    safe->locateFolder(path);
+            });
+        }
         if (!place->userLibrary && !place->starterDrums && removeFolder) {
             const SafePointer<BrowserPanel> safe(this);
             menu.addItem("Remove from Places", [safe, path = place->root] {
@@ -1735,9 +2100,65 @@ void BrowserPanel::searchAll() {
     else
         startSearchPluginScan();
 }
+BrowserPanel::Visit BrowserPanel::currentVisit() const {
+    return {labelKey(selected_), search.getText()};
+}
+void BrowserPanel::recordVisit() {
+    if (walkingHistory_ || hotSwap_)
+        return;
+    auto here = currentVisit();
+    if (here.label.empty() || (!history_.empty() && history_[historyAt_] == here))
+        return;
+    // A new visit after going back drops the visits ahead of it, as a web browser's history does.
+    if (!history_.empty())
+        history_.resize(historyAt_ + 1);
+    history_.push_back(std::move(here));
+    if (history_.size() > kHistoryLimit)
+        history_.erase(history_.begin());
+    historyAt_ = history_.size() - 1;
+    root_.commands().manager.commandStatusChanged();
+}
+bool BrowserPanel::canGoBack() const {
+    if (hotSwap_ || history_.empty())
+        return false;
+    return historyAt_ > 0 || !(currentVisit() == history_[historyAt_]);
+}
+bool BrowserPanel::canGoForward() const {
+    return !hotSwap_ && historyAt_ + 1 < history_.size() && currentVisit() == history_[historyAt_];
+}
+bool BrowserPanel::goBack() {
+    if (!canGoBack())
+        return false;
+    // A search typed and not yet taken into the list is a visit too, so Forward comes back to it.
+    recordVisit();
+    return historyAt_ > 0 && revisit(historyAt_ - 1);
+}
+bool BrowserPanel::goForward() {
+    return canGoForward() && revisit(historyAt_ + 1);
+}
+bool BrowserPanel::revisit(std::size_t at) {
+    if (at >= history_.size())
+        return false;
+    historyAt_ = at;
+    const auto visit = history_[at];
+    const juce::ScopedValueSetter walking(walkingHistory_, true);
+    clearRevealedSample();
+    search.setText(visit.search, false);
+    syncSearchClearButton();
+    int label = findLabel(visit.label);
+    if (label < 0)
+        label = findLabel(kAllLabel);
+    choose(label);
+    // The visit is now what it showed: All, where its label has gone.
+    history_[at] = currentVisit();
+    root_.commands().manager.commandStatusChanged();
+    return true;
+}
 void BrowserPanel::choose(int i) {
     if (hotSwap_)
         return;
+    // SC-139: the visit being left, with any search typed in it, before the new one.
+    recordVisit();
     if (i >= 0 && i < static_cast<int>(sidebar_.size()) && !sidebar_[static_cast<std::size_t>(i)].heading) {
         if (sidebar_[static_cast<std::size_t>(i)].glyph == AddFolder) {
             if (requestAddFolder) requestAddFolder();
@@ -1756,6 +2177,7 @@ void BrowserPanel::choose(int i) {
         const bool differentList = selected_ != i;
         selected_ = i;
         pendingLabel_.clear();
+        recordVisit();
         revealSidebarSelection();
         // Plug-Ins lists what the app's scan found; the first time, it asks the app to scan, which runs on
         // a worker and fills the list when it ends (DF-W9, DF-W34): choosing never waits on a scan.
