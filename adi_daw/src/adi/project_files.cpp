@@ -65,9 +65,11 @@ bool localPath(const fs::path& relative) {
 }
 std::string collectionNameKey(const fs::path& filename);
 struct UntitledMedia {
+    struct Reuse { media::FileRevision source, target; };
     struct Move {
         std::optional<media::FileIdentity> identity;
         fs::path destination;
+        std::optional<Reuse> reused;
     };
     struct Publication {
         fs::path path;
@@ -76,6 +78,7 @@ struct UntitledMedia {
     fs::path staged, canonicalSource, targetFolder;
     bool privateFolder;
     bool replacing;
+    const std::map<fs::path,media::FileIdentity>* previousFiles;
     std::map<fs::path,Move> sources;
     std::set<std::string> destinations;
     std::vector<fs::path> createdDirectories;
@@ -83,9 +86,10 @@ struct UntitledMedia {
     bool keepPublished=false;
     bool durable=true;
 
-    UntitledMedia(fs::path stageFolder,fs::path source,fs::path target,bool ownsFolder,bool replace)
+    UntitledMedia(fs::path stageFolder,fs::path source,fs::path target,bool ownsFolder,bool replace,
+                  const std::map<fs::path,media::FileIdentity>* previous)
         :staged(std::move(stageFolder)),canonicalSource(std::move(source)),targetFolder(std::move(target)),
-         privateFolder(ownsFolder),replacing(replace){}
+         privateFolder(ownsFolder),replacing(replace),previousFiles(previous){}
 
     void makeDirectory(const fs::path& directory) {
         if(directory==targetFolder)return;
@@ -94,29 +98,55 @@ struct UntitledMedia {
         else if(!fs::is_directory(fs::symlink_status(directory)))
             throw std::runtime_error("project media folder is not an ordinary directory");
     }
-    Move& reserveDestination(const fs::path& relative) {
+    std::optional<Reuse> reusable(const fs::path& source,const fs::path& target) const {
+        if(!previousFiles)return {};
+        const auto previous=previousFiles->find(target);
+        if(previous==previousFiles->end())return {};
+        std::error_code error;
+        const auto targetRevision=media::readFileRevision(target,error);
+        const auto sourceRevision=media::readFileRevision(source,error);
+        if(!targetRevision || targetRevision->identity!=previous->second || !sourceRevision ||
+           sourceRevision->size!=targetRevision->size)return {};
+        const auto sourceHash=media::blake3File(source), targetHash=media::blake3File(target);
+        if(!sourceHash || !targetHash || sourceHash.hex!=targetHash.hex ||
+           media::readFileRevision(source,error)!=sourceRevision ||
+           media::readFileRevision(target,error)!=targetRevision)return {};
+        return Reuse{*sourceRevision,*targetRevision};
+    }
+    Move& reserveDestination(const fs::path& relative,const fs::path& source) {
         if(const auto found=sources.find(relative);found!=sources.end())return found->second;
         auto candidate=relative;
+        std::optional<Reuse> reused;
         if(replacing){
             const auto exists=[](const fs::path& path){return fs::symlink_status(path).type()!=fs::file_type::not_found;};
-            auto key=collectionNameKey(candidate);
-            // A reservation may be for missing media with no staged file yet.
-            for(unsigned suffix=2;destinations.contains(key) || exists(targetFolder/candidate) || exists(staged/candidate);++suffix){
+            for(unsigned suffix=2;;++suffix){
+                auto key=collectionNameKey(candidate);
+                if(!destinations.contains(key) && !exists(staged/candidate)){
+                    reused=reusable(source,targetFolder/candidate);
+                    if(reused || !exists(targetFolder/candidate)){
+                        destinations.insert(std::move(key));
+                        break;
+                    }
+                }
                 auto name=relative.stem();
                 name+=fs::path(" ("+std::to_string(suffix)+")");
                 name+=relative.extension();
                 candidate=relative.parent_path()/name;
-                key=collectionNameKey(candidate);
             }
-            destinations.insert(std::move(key));
         }
-        return sources.emplace(relative,Move{std::nullopt,std::move(candidate)}).first->second;
+        return sources.emplace(relative,Move{std::nullopt,std::move(candidate),reused}).first->second;
     }
     void stage(const fs::path& source,Move& move) {
         if(move.identity)return;
         std::error_code identityError;
         const auto identity=media::readFileIdentity(source,identityError);
         if(!identity)throw fs::filesystem_error("identify project media",source,identityError);
+        if(move.reused){
+            if(media::readFileRevision(source,identityError)!=move.reused->source)
+                throw std::runtime_error("project media changed during first-save retry");
+            move.identity=move.reused->source.identity;
+            return;
+        }
         const auto copy=staged/move.destination;
         fs::create_directories(copy.parent_path());
         fs::copy_file(source,copy);
@@ -137,7 +167,7 @@ struct UntitledMedia {
         const auto status=fs::symlink_status(primary);
         if(!fs::is_regular_file(status) && status.type()!=fs::file_type::not_found)
             throw std::runtime_error("project media is not an ordinary file: "+media::pathUtf8(primary));
-        auto& move=reserveDestination(relative);
+        auto& move=reserveDestination(relative,primary);
         if(fs::is_regular_file(status))stage(primary,move);
         paths["rel_path"]=media::pathUtf8(move.destination);
         paths["abs_path_hint"]=nullptr;
@@ -148,6 +178,12 @@ struct UntitledMedia {
             (void)relative;
             if(!move.identity)continue;
             const auto destination=targetFolder/move.destination;
+            if(move.reused){
+                std::error_code error;
+                if(media::readFileRevision(destination,error)!=move.reused->target)
+                    throw std::runtime_error("previously saved project media changed during retry");
+                continue;
+            }
             makeDirectory(destination.parent_path());
             published.push_back({destination,{}});
             const auto result=media::publishFile(staged/move.destination,destination);
@@ -487,9 +523,8 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
 struct Store::CopyState : StoreFileResult {
     std::optional<media::FileIdentity> identity;
     std::map<fs::path,media::FileIdentity> originalMedia;
-    // What a first save published beside the project, for a save that is made again (takeStaleCopy).
-    std::vector<std::pair<fs::path,media::FileIdentity>> publishedMedia;
-    std::vector<fs::path> createdMediaFolders;
+    // Owned media that a later attempt can reuse while this copy remains playable.
+    std::map<fs::path,media::FileIdentity> publishedMedia;
     bool durable=false;
     CopyState(bool value,std::string why={},std::string note={},std::optional<media::FileIdentity> file={})
         :StoreFileResult{value,std::move(why),std::move(note)},identity(file){}
@@ -557,6 +592,8 @@ struct StoreFileSave::Data {
     std::unique_ptr<Store> retired;
     bool cancelled = false;
     bool sourceChanged = false;
+    bool retryClaimed = false;
+    std::optional<Store::CopyState> previousCopy;
 };
 
 StoreFileSave::StoreFileSave() = default;
@@ -566,7 +603,7 @@ StoreFileSave& StoreFileSave::operator=(StoreFileSave&&) noexcept = default;
 
 StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kind, StoreFileSave& job,
                                        StoreFileCollision collision, const media::FileIdentity* expectedTarget,
-                                       StoreCopyPolicy copyPolicy) {
+                                       StoreCopyPolicy copyPolicy, const StoreFileSave* previousAttempt) {
     if (audio::onAudioThread) return {false, {}, {}};
     if (job.data_) return {false, "save job was already prepared", {}};
     if (closed_ || !db_) return {false, "project is closed", {}};
@@ -608,6 +645,14 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
                 // Confirmation on an empty path never covers a later arrival.
                 state->collision = StoreFileCollision::Fail;
             }
+        }
+        if(previousAttempt){
+            const auto* previous=previousAttempt->data_.get();
+            if(!previous || !previous->retryClaimed || !previous->copy || !previous->copy->ok ||
+               !state->expectedTarget || previous->copy->identity!=state->expectedTarget ||
+               previous->target!=state->target || previous->kind!=kind || !previous->owner.sameConnection(owner))
+                throw std::runtime_error("the previous save cannot be retried here");
+            state->previousCopy=previous->copy;
         }
         const auto* path = sqlite3_db_filename(db_->getHandle(), "main");
         if (!path || !*path) throw std::runtime_error("cannot locate the project database");
@@ -693,15 +738,7 @@ std::optional<media::FileIdentity> StoreFileSave::takeStaleCopy() {
         !data_->copy->identity)
         return {};
     data_->sourceChanged = false;
-    // The media a first save published go with the stale copy. The save made again publishes them
-    // again from the unnamed folder, which still holds them: its cleanup runs only after an adoption.
-    for (const auto& [path, identity] : data_->copy->publishedMedia)
-        (void)media::removePublishedFile(path, identity);
-    for (auto folder = data_->copy->createdMediaFolders.rbegin(); folder != data_->copy->createdMediaFolders.rend();
-         ++folder) {
-        std::error_code ignored;
-        fs::remove(*folder, ignored);
-    }
+    data_->retryClaimed = true;
     return data_->copy->identity;
 }
 
@@ -1220,13 +1257,15 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         const bool privateFolder = firstSave && sourceFolder.filename() == pending->data_->sourcePath.stem();
         const auto targetFolder=fs::canonical(target.parent_path());
         const auto canonicalSource=firstSave?fs::weakly_canonical(sourceFolder):fs::path{};
+        const auto* previous=pending && pending->data_->previousCopy ? &*pending->data_->previousCopy : nullptr;
         if(privateFolder && localPath(targetFolder.lexically_relative(canonicalSource)))
             return {false,"choose a location outside the temporary project folder",{}};
         Stage stage(target.parent_path());const auto staged=stage.path/"project.adi";
         std::optional<UntitledMedia> mediaToMove;
         if(firstSave && canonicalSource!=targetFolder)
             mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder,
-                                collision==StoreFileCollision::ReplaceConfirmed);
+                                collision==StoreFileCollision::ReplaceConfirmed,
+                                previous ? &previous->publishedMedia : nullptr);
         {
             auto database = std::make_unique<SQLite::Database>(media::pathUtf8(staged),
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
@@ -1334,16 +1373,22 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         if(firstSave && targetFolder.has_relative_path() &&
            media::syncPublishedDirectory(targetFolder.parent_path()))
             copied.durable=false;
-        if(firstSave && !copied.durable)
-            copied.warning=joinedWarning(std::move(copied.warning),"the unnamed file was kept because durability could not be confirmed");
         if(mediaToMove && privateFolder)
             for(const auto& [relative,move]:mediaToMove->sources)
                 if(move.identity)copied.originalMedia.emplace(relative,*move.identity);
         if(mediaToMove) {
             for(const auto& file:mediaToMove->published)
-                if(file.identity)copied.publishedMedia.emplace_back(file.path,*file.identity);
-            copied.createdMediaFolders=mediaToMove->createdDirectories;
+                if(file.identity)copied.publishedMedia.emplace(file.path,*file.identity);
+            for(const auto& [relative,move]:mediaToMove->sources){
+                (void)relative;
+                if(move.reused){
+                    copied.publishedMedia.emplace(targetFolder/move.destination,move.reused->target.identity);
+                    copied.durable=copied.durable && previous && previous->durable;
+                }
+            }
         }
+        if(firstSave && !copied.durable)
+            copied.warning=joinedWarning(std::move(copied.warning),"the unnamed file was kept because durability could not be confirmed");
         return copied;
     } catch (const SaveCancelled&) { throw; }
     catch (const std::exception& e) {

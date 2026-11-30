@@ -1108,13 +1108,15 @@ void firstSaveRetryKeepsPublishedAudio() {
         SQLite::Statement activeStatement(store.db(), "SELECT name FROM project");
         StoreFileSave cannotStart;
         check(!store.prepareFileSave(destination, StoreSaveKind::firstSave, cannotStart,
-                                     StoreFileCollision::ReplaceConfirmed, &*stale).ok &&
+                                     StoreFileCollision::ReplaceConfirmed, &*stale,
+                                     StoreCopyPolicy::preserve, &first).ok &&
                   fs::is_regular_file(savedAudio),
               "first-save retry: refused preflight leaves the initial copy with its audio");
     }
     StoreFileSave retry;
     const auto retryPrepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, retry,
-                                                      StoreFileCollision::ReplaceConfirmed, &*stale);
+                                                      StoreFileCollision::ReplaceConfirmed, &*stale,
+                                                      StoreCopyPolicy::preserve, &first);
     check(retryPrepared.ok, "first-save retry: pin the current image for the same destination");
     if (!retryPrepared.ok) return;
     const auto unsupported = [](const fs::path&, const fs::path&) {

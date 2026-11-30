@@ -118,9 +118,8 @@ public:
     /// Inspect after the file worker returns.
     [[nodiscard]] bool cancelled() const noexcept;
     /// Owner, after a refused adoption. When the only reason was that the project was written to
-    /// after its snapshot was pinned, this returns the published copy's identity, once, and removes
-    /// the media a first save published beside it: the owner may then prepare the same save again
-    /// over exactly that copy (ReplaceConfirmed with this identity). Empty after any other refusal.
+    /// after its snapshot was pinned, this returns the published copy's identity once. The copy
+    /// stays playable while the owner prepares the same save again. Empty after any other refusal.
     [[nodiscard]] std::optional<media::FileIdentity> takeStaleCopy();
     /// File worker, after adoption. Folds the detached source's WAL.
     [[nodiscard]] std::string closeReplacedProject();
@@ -232,7 +231,8 @@ public:
     [[nodiscard]] StoreFileResult prepareFileSave(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
                                                   StoreFileCollision = StoreFileCollision::Fail,
                                                   const media::FileIdentity* expectedTarget = nullptr,
-                                                  StoreCopyPolicy = StoreCopyPolicy::share);
+                                                  StoreCopyPolicy = StoreCopyPolicy::share,
+                                                  const StoreFileSave* previousAttempt = nullptr);
     /// Owner finalization for Save As. Retains the completed copy and the
     /// current Store if the source changed since preflight.
     [[nodiscard]] StoreFileResult adoptFileSave(StoreFileSave&);

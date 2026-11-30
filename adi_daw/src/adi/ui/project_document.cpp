@@ -932,11 +932,23 @@ void ProjectDocument::advanceSave() {
         }
         finish();
     };
+    const auto previousCopyStillSaved = [&] {
+        if (job.repeats == 0 || !job.expectedTarget)
+            return false;
+        std::error_code ignored;
+        const auto revision = media::readFileRevision(job.path, ignored);
+        return revision && revision->identity == *job.expectedTarget;
+    };
+    const auto failCopy = [&](std::string why, std::string warning = {}) {
+        if (previousCopyStillSaved())
+            appendWarning(warning, "A copy was saved. The original project remains active.");
+        fail(std::move(why), std::move(warning));
+    };
     // Pins the project as it stands and hands the copy to a worker. Run again when the project was
     // written to while the last copy was made.
-    const auto startCopy = [&] {
+    const auto startCopy = [&](const StoreFileSave* previousAttempt = nullptr) {
         if (!capturePluginState()) {
-            fail(error_);
+            failCopy(error_);
             return;
         }
         job.stateWarning = pluginStateWarning_;
@@ -945,9 +957,10 @@ void ProjectDocument::advanceSave() {
         const auto prepared = store_->prepareFileSave(job.path, kind, job.file, job.collision,
                                                       job.expectedTarget ? &*job.expectedTarget : nullptr,
                                                       job.keepUndoHistory ? StoreCopyPolicy::shareWithUndo
-                                                                          : StoreCopyPolicy::share);
+                                                                          : StoreCopyPolicy::share,
+                                                      previousAttempt);
         if (!prepared.ok) {
-            fail(prepared.error, prepared.warning);
+            failCopy(prepared.error, prepared.warning);
             return;
         }
         job.copy = std::async(std::launch::async, [saving = &job] {
@@ -988,26 +1001,12 @@ void ProjectDocument::advanceSave() {
         if (job.copy.wait_for(0ms) != std::future_status::ready) return;
         const auto result = job.copy.get();
         if (!result.ok) {
-            // N9: a copy made again that did not finish leaves the one it was replacing at the destination.
-            // After a first save that copy may no longer reach its audio: takeStaleCopy took back the media
-            // it had published, and they are still only in the unnamed folder. It is removed, as no save
-            // happened. Where it cannot be removed (hosts without compare-and-remove keep the media too),
-            // or after Save As, which moves no media, it is a whole copy and stays.
-            const bool staleCopyKept = [&] {
-                if (job.repeats == 0)
-                    return false;
-                if (job.kind != SaveKind::firstSave || !job.expectedTarget)
-                    return true;
-                std::error_code statusError;
-                return media::removePublishedFile(job.path, *job.expectedTarget) ||
-                       std::filesystem::exists(std::filesystem::symlink_status(job.path, statusError));
-            }();
             if (job.file.cancelled()) {
-                warning_ = staleCopyKept ? "A copy was saved. The original project remains active." : "";
+                warning_ = previousCopyStillSaved() ? "A copy was saved. The original project remains active." : "";
                 error_.clear();
                 job.phase = Phase::cancelled;
             } else {
-                fail(result.error, result.warning);
+                failCopy(result.error, result.warning);
             }
             return;
         }
@@ -1037,14 +1036,14 @@ void ProjectDocument::advanceSave() {
             if (job.repeats < SaveJob::repeatsAllowed) {
                 if (const auto stale = job.file.takeStaleCopy()) {
                     ++job.repeats;
-                    job.file = StoreFileSave{};
+                    auto previousAttempt = std::move(job.file);
                     job.collision = StoreFileCollision::ReplaceConfirmed;
                     job.expectedTarget = *stale;
                     {
                         std::lock_guard lock(job.progressMutex);
                         job.progress = {};
                     }
-                    startCopy();
+                    startCopy(&previousAttempt);
                     return;
                 }
             }
@@ -1068,7 +1067,7 @@ void ProjectDocument::advanceSave() {
         if (job.phase == Phase::finishing) {
             finishRetirement(std::string("Saved, but could not close the old project: ") + error.what());
         } else {
-            fail(error.what());
+            failCopy(error.what());
         }
     }
 }
