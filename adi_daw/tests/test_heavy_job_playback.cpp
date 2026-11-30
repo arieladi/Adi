@@ -45,6 +45,31 @@ int main() {
     check(!heavyJobBlocksPlayback() && first.tryAcquire(), "playback resumes admission only after cleanup releases the lease");
     first.release();
 
+    constexpr int stopRaces = 1000;
+    bool primaryStarted = true;
+    bool foreignExcludedExport = second.tryAcquire();
+    {
+        std::barrier start(2), finished(2);
+        std::jthread driver([&] {
+            for (int attempt = 0; attempt < stopRaces; ++attempt) {
+                primaryStarted &= first.tryAcquire();
+                start.arrive_and_wait();
+                first.release();
+                finished.arrive_and_wait();
+            }
+        });
+        for (int attempt = 0; attempt < stopRaces; ++attempt) {
+            start.arrive_and_wait();
+            auto job = tryStartHeavyJob("Racing export", HeavyJobPlayback::foregroundExport, &first);
+            foreignExcludedExport &= !job;
+            job.reset();
+            finished.arrive_and_wait();
+        }
+    }
+    check(primaryStarted && foreignExcludedExport && second.active() && !heavyJobBlocksPlayback(),
+          "a primary Stop racing Export admission never counts the remaining foreign driver as its own");
+    second.release();
+
     bool exclusive = true;
     for (int attempt = 0; attempt < 100; ++attempt) {
         std::barrier start(2), acquired(2);
@@ -61,6 +86,6 @@ int main() {
         exclusive = exclusive && (static_cast<bool>(job) != driverWon);
     }
     check(exclusive, "one side wins simultaneous playback and job admission");
-    if (passed) std::puts("Heavy job stopped-transport admission passed, including 100 races");
+    if (passed) std::puts("Heavy job stopped-transport admission passed, including 1100 races");
     return passed ? 0 : 1;
 }

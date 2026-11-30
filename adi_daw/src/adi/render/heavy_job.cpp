@@ -65,10 +65,12 @@ std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label, HeavyJobPlayb
             if ((state & stoppedJob) != 0) return {};
         } while (!playbackState.compare_exchange_weak(state, state | stoppedJob, std::memory_order_acq_rel));
         admitted->stoppedOnly_ = true;
-        // With starts blocked, only outstanding reservations can disappear.
-        // Do not stop playback or discard a take in a different document.
+        // Compare the count from the admission CAS with our driver's later
+        // state. Reading the count after the flag could mistake a remaining
+        // foreign driver for our own if ours acknowledges Stop between them.
+        const auto reserved = state & ~stoppedJob;
         const auto primary = exportDriver && exportDriver->active() ? 1U : 0U;
-        if ((playbackState.load(std::memory_order_acquire) & ~stoppedJob) > primary) return {};
+        if (reserved > primary && !admitted->readyForRender()) return {};
     }
     jobs.active = admitted;
     return admitted;
