@@ -172,6 +172,8 @@ CI_PATHS = (
     "adi_daw/**",
     "!adi_daw/collab/**",
     "adi_daw/collab/README.md",
+    "adi_daw/collab/win/tools/**",
+    "adi_daw/collab/window/parity-*",
     ".github/workflows/ci.yml",
     ".github/scripts/check_spec_layout.py",
     ".github/scripts/markdown_only.sh",
