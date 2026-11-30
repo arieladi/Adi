@@ -25,7 +25,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
-#include <stdio.h> // renamex_np, RENAME_EXCL; no CRT stream operations
+#include <stdio.h> // renameatx_np, RENAME_EXCL; no CRT stream operations
 #else
 #include <sys/syscall.h>
 #endif
@@ -33,20 +33,27 @@
 namespace adi::media {
 namespace fs = std::filesystem;
 namespace {
+#if !defined(_WIN32)
+std::error_code renameExclusiveAt(int sourceDirectory, const char* source,
+                                  int targetDirectory, const char* target) noexcept {
+#if defined(__APPLE__)
+    if (renameatx_np(sourceDirectory, source, targetDirectory, target, RENAME_EXCL) == 0) return {};
+#else
+    // SYS_renameat2 is available on each Linux ABI we support; 1 is RENAME_NOREPLACE.
+    if (::syscall(SYS_renameat2, sourceDirectory, source, targetDirectory, target, 1U) == 0) return {};
+#endif
+    return {errno, std::generic_category()};
+}
+#endif
+
 std::error_code renameExclusive(const fs::path& source, const fs::path& target) {
 #if defined(_WIN32)
     if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) return {};
     const auto error = GetLastError();
     if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return std::make_error_code(std::errc::file_exists);
     return {static_cast<int>(error), std::system_category()};
-#elif defined(__APPLE__)
-    if (renamex_np(source.c_str(), target.c_str(), RENAME_EXCL) == 0) return {};
-    return {errno, std::generic_category()};
 #else
-    // SYS_renameat2 is available on each Linux ABI we support; 1 is
-    // RENAME_NOREPLACE. Older kernels/filesystems take the exclusive-copy path.
-    if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), 1U) == 0) return {};
-    return {errno, std::generic_category()};
+    return renameExclusiveAt(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str());
 #endif
 }
 struct ExclusiveFile {
@@ -285,6 +292,85 @@ struct NativeOwner {
     NativeFile value=invalidFile;
     ~NativeOwner(){closeNative(value);}
 };
+#if !defined(_WIN32)
+class RollbackDirectory {
+public:
+    explicit RollbackDirectory(int parent) noexcept : parent_(parent) {}
+    ~RollbackDirectory() {
+        // A captured entry still here could not be restored. Keep it under its original basename.
+        if (created_) (void)::unlinkat(parent_, name_.c_str(), AT_REMOVEDIR);
+    }
+    RollbackDirectory(const RollbackDirectory&) = delete;
+    RollbackDirectory& operator=(const RollbackDirectory&) = delete;
+
+    std::error_code create() {
+        static std::atomic<unsigned long long> sequence{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        for (unsigned attempt = 0; attempt < 128; ++attempt) {
+            name_ = ".adi-rollback-" + std::to_string(stamp) + "-" +
+                    std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+            if (::mkdirat(parent_, name_.c_str(), 0700) == 0) {
+                created_ = true;
+                directory_.value = ::openat(parent_, name_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if (directory_.value == invalidFile) return nativeError();
+                struct stat info{};
+                if (::fstat(directory_.value, &info) != 0) return nativeError();
+                if (info.st_uid != ::geteuid() || (info.st_mode & 0077) != 0)
+                    return std::make_error_code(std::errc::permission_denied);
+                return {};
+            }
+            if (errno != EEXIST) return nativeError();
+        }
+        return std::make_error_code(std::errc::file_exists);
+    }
+    int descriptor() const noexcept { return directory_.value; }
+
+private:
+    int parent_;
+    NativeOwner directory_;
+    std::string name_;
+    bool created_ = false;
+};
+
+std::error_code checkPublicationIdentity(int directory, const char* name, const FileIdentity& expected) noexcept {
+    struct stat info{};
+    if (::fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return nativeError();
+    if (!S_ISREG(info.st_mode)) return std::make_error_code(std::errc::state_not_recoverable);
+    const FileIdentity current{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino)};
+    return current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
+}
+
+std::error_code removePublishedPosix(const fs::path& path, const FileIdentity& expected) {
+    const auto leaf = path.filename();
+    if (leaf.empty() || leaf == "." || leaf == "..") return std::make_error_code(std::errc::invalid_argument);
+    const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    NativeOwner directory;
+    directory.value = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory.value == invalidFile) {
+        const auto error = nativeError();
+        return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+    }
+    auto error = checkPublicationIdentity(directory.value, leaf.c_str(), expected);
+    if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+
+    RollbackDirectory stage(directory.value);
+    if (const auto stageError = stage.create()) return stageError;
+    // Capture the actual directory entry, then compare inside the private directory.
+    // A name swap between the first check and the rename must never delete another file.
+    error = renameExclusiveAt(directory.value, leaf.c_str(), stage.descriptor(), leaf.c_str());
+    if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+    error = checkPublicationIdentity(stage.descriptor(), leaf.c_str(), expected);
+    if (!error) {
+        if (::unlinkat(stage.descriptor(), leaf.c_str(), 0) == 0) return {};
+        error = nativeError();
+    }
+
+    // A concurrent arrival at the old name wins. Leave the captured entry in the
+    // sibling rollback directory if there is no safe way to restore its old name.
+    const auto restoreError = renameExclusiveAt(stage.descriptor(), leaf.c_str(), directory.value, leaf.c_str());
+    return restoreError ? restoreError : error;
+}
+#endif
 std::error_code syncStaged(const fs::path& path) noexcept {
     NativeOwner file;
 #if defined(_WIN32)
@@ -750,8 +836,11 @@ std::error_code removePublishedFile(const fs::path& path,const FileIdentity& exp
     if(!CloseHandle(file.value))return nativeError();
     file.value=invalidFile;return {};
 #else
-    (void)path;(void)expected;
-    return std::make_error_code(std::errc::operation_not_supported);
+    try {
+        return removePublishedPosix(path, expected);
+    } catch (...) {
+        return std::make_error_code(std::errc::not_enough_memory);
+    }
 #endif
 }
 PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,PublishPolicy policy) noexcept {

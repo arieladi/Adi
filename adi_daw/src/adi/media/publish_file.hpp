@@ -41,12 +41,13 @@ struct FileRevision {
 /// Like readFileIdentity, but refuses a final symlink or reparse point.
 [[nodiscard]] std::optional<FileRevision> readFileRevision(const std::filesystem::path&,
                                                           std::error_code&) noexcept;
-// Roll back one exposed publication only when a Windows DELETE handle proves
-// its expected identity. The handle denies concurrent opens/rename/delete and
-// never follows a final reparse point. Missing paths are already clean.
-// Other hosts conservatively retain the path: pathname unlink is not a
-// compare-and-remove operation. Errors require the owner to report retention.
-// This verifies object identity, not unchanged contents; owner/off-callback.
+// Roll back a publication by object identity on the owner thread. Missing
+// paths are already clean. Windows uses an exclusive DELETE handle. POSIX
+// atomically captures into a private sibling directory and checks the leaf
+// again before unlinking. Neither follows a final link. A captured mismatch
+// is restored without overwriting a later arrival. If restoration fails, the
+// entry remains under its basename in a sibling .adi-rollback-* directory.
+// Errors require the owner to report retention. This checks identity, not contents.
 [[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
                                                   const FileIdentity&) noexcept;
 [[nodiscard]] std::error_code syncPublishedDirectory(const std::filesystem::path&) noexcept;
