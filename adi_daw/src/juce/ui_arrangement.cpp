@@ -3708,24 +3708,19 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
             // it. A deactivated clip or a clip on a deactivated track is grey.
             const auto ownColour = c->color ? look::paletteColour(*c->color) : colour;
             const auto clipColour = c->muted || t->muted ? look::mutedClip : ownColour;
-            g.setColour(picked ? clipColour.brighter(0.25f) : clipColour);
-            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
             g.setColour(clipColour);
+            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
             g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
-            const auto tintSelectedBody = [&] {
-                if (!selectedRange || geo.selection.start == geo.selection.end)
-                    return;
-                const float s0 = std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
-                const float s1 = std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
-                if (s1 <= s0)
-                    return;
-                g.setColour(look::selection.withAlpha(0.85f));
-                g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
-                           static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
-            };
-            // Keep the loop turns and repeated content readable through the time selection.
-            if (c->loopEnabled)
-                tintSelectedBody();
+            // Selection is the background of the body, with the title retaining its clip colour.
+            if (picked || (selectedRange && geo.selection.start != geo.selection.end)) {
+                const float s0 = picked ? left : std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
+                const float s1 = picked ? right : std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
+                if (s1 > s0) {
+                    g.setColour(look::selection);
+                    g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
+                               static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
+                }
+            }
             const bool offline = view.root.clipMediaOffline(*c);
             const bool unavailable = offline ||
                 (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
@@ -3766,8 +3761,6 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                 const float markX = std::max(left, right - markWidth - 1.f);
                 paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
             }
-            if (!c->loopEnabled)
-                tintSelectedBody();
             if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_)
                 paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                                      static_cast<float>(clipY + clipHeight - 3));

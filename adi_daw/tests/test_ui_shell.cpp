@@ -6475,6 +6475,113 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     commands.detach(root);
     document->release();
 }
+void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "clip-selection-paint.adi", true, {}, error);
+    check(document != nullptr, "a project for painting selected audio and MIDI clips");
+    if (!document)
+        return;
+    const auto wav = dir / "clip-selection-wave.wav";
+    {
+        std::vector<float> frames(96000);
+        for (std::size_t i = 0; i < frames.size(); ++i)
+            frames[i] = i % 2 == 0 ? 0.45f : -0.45f;
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(frames.data(), static_cast<std::uint32_t>(frames.size()));
+    }
+    constexpr std::int64_t midiTrack = 2, audioTrack = 4, midiClip = 50, beat = textproj::kPPQ;
+    AudioImport import;
+    const bool imported = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import);
+    check(imported, "read the waveform fixture");
+    if (!imported)
+        return;
+    auto audio = dropAudio(*document->view().current(), audioTrack, 0, "Wave", import);
+    check(audio.refusal.empty() && document->ops().submit(std::move(audio.ops)).ok,
+          "place an audio clip across the test range");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "clip-selection-paint");
+    root.afterEdit = [&] { document->synchronise(); };
+    check(root.submitEdit("clip.create", {{"id", midiClip}, {"track", midiTrack}, {"kind", "midi"},
+                                         {"pos", 0}, {"length", 4 * beat}}, "Add MIDI Clip") &&
+              root.submitEdit("note.insert", {{"clip", midiClip}, {"note", 1}, {"start", beat},
+                                               {"dur", beat}, {"key", 60}, {"vel", 100}}, "Add Note"),
+          "place a note in the test range on a linear MIDI clip");
+    auto &arrangement = root.arrangement;
+    arrangement.waveforms = &document->waveforms();
+    auto &geo = arrangement.geometry;
+    geo.left = 0.;
+    geo.scale = 64.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 1.;
+    geo.resizeTrack(midiTrack, 72);
+    geo.resizeTrack(audioTrack, 72);
+    root.setSize(1440, 900);
+    root.frame();
+    const auto *row = root.reader().findTrack(audioTrack);
+    const auto *clip = row && row->clips.size() == 1 ? row->clips.front().get() : nullptr;
+    if (!clip || !clip->audio) {
+        check(false, "the audio fixture has sample data");
+        return;
+    }
+    auto &waveforms = document->waveforms();
+    for (int retry = 0; retry < 500 && !waveforms.peaks(*clip->audio); ++retry)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(waveforms.peaks(*clip->audio) != nullptr, "the audio fixture's peaks are ready");
+    auto &canvas = arrangement.canvas;
+    const auto paint = [&] {
+        juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(image);
+            canvas.paintEntireComponent(graphics, true);
+        }
+        return image;
+    };
+    const auto plain = paint();
+    const juce::ModifierKeys primary(juce::ModifierKeys::leftButtonModifier);
+    for (const auto trackId : {midiTrack, audioTrack}) {
+        const int top = laneTop(root, trackId);
+        const int bodyTop = top + 1 + ArrangementCanvas::kClipBarHeight;
+        const int selectedX = static_cast<int>(geo.x(3 * beat / 2));
+        const int outsideX = static_cast<int>(geo.x(3 * beat));
+        const juce::Point<float> from{static_cast<float>(geo.x(beat) + 1.), static_cast<float>(bodyTop + 1)};
+        const juce::Point<float> to{static_cast<float>(geo.x(2 * beat) - 1.), from.y};
+        canvas.mouseDown(pressAt(canvas, from, primary));
+        canvas.mouseDrag(dragAt(canvas, from, to, primary));
+        canvas.mouseUp(dragAt(canvas, from, to));
+        const auto selected = paint();
+        check(selected.getPixelAt(selectedX, bodyTop + 1) == look::selection &&
+                  selected.getPixelAt(outsideX, bodyTop + 1) == plain.getPixelAt(outsideX, bodyTop + 1) &&
+                  selected.getPixelAt(selectedX, top + 3) == plain.getPixelAt(selectedX, top + 3),
+              "a range uses the opaque selection colour only behind the selected clip body");
+        const auto ink = look::selection.overlaidWith(look::ink.withAlpha(0.75f));
+        const auto background = look::selection.getBrightness();
+        const auto contrast = std::abs(ink.getBrightness() - background);
+        bool content = false;
+        for (int y = bodyTop + 2; y < top + geo.heightFor(trackId) - 4; ++y)
+            if (const auto pixel = selected.getPixelAt(selectedX, y);
+                std::abs(pixel.getBrightness() - background) >= contrast) {
+                content = true;
+                break;
+            }
+        check(content, trackId == midiTrack ? "selected MIDI still draws its notes above the background"
+                                           : "selected audio still draws its waveform above the background");
+    }
+    const auto pick = [&](std::int64_t trackId, juce::ModifierKeys mods) {
+        const juce::Point<float> title{96.f, static_cast<float>(laneTop(root, trackId) + 4)};
+        canvas.mouseDown(pressAt(canvas, title, mods));
+        canvas.mouseUp(pressAt(canvas, title));
+    };
+    pick(midiTrack, primary);
+    pick(audioTrack, primary.withFlags(juce::ModifierKeys::commandModifier));
+    const auto picked = paint();
+    check(geo.clipSelected(midiClip) && geo.clipSelected(clip->id), "title clicks pick both clips");
+    for (const auto trackId : {midiTrack, audioTrack}) {
+        const int top = laneTop(root, trackId);
+        check(picked.getPixelAt(192, top + 2 + ArrangementCanvas::kClipBarHeight) == look::selection &&
+                  picked.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3),
+              "a picked clip has the selection background across its body and its own title colour");
+    }
+}
 void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "trim-start.adi", true, {}, error);
@@ -37275,6 +37382,7 @@ int main(int argc, char **argv) {
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
+    trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
