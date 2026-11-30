@@ -6863,8 +6863,9 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         repaint();
         return;
     }
-    // JUCE's held-drag timer can dispatch at the press point before any motion.
-    if (e.mouseWasDraggedSinceMouseDown() && e.position != e.mouseDownPosition)
+    // JUCE also reports a drag for a held press. Require pointer movement before
+    // changing a time selection, even when a tiny slip crosses a grid line.
+    if ((e.position - e.mouseDownPosition).getDistanceSquaredFromOrigin() >= 16.f)
         draggingTimeRange_ = true;
     if (clipTimeBounds_) {
         if (!draggingTimeRange_)

@@ -728,10 +728,11 @@ bool openBrowserGroups(BrowserPanel &browser) {
     return false;
 }
 // The mouse at `at` in a drag that began at `from`.
-juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point<float> at, juce::ModifierKeys mods = {}) {
+juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point<float> at,
+                        juce::ModifierKeys mods = {}, int heldMs = 0) {
     const auto now = juce::Time::getCurrentTime();
     return {juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f, &c, &c, now, from,
-            now, 1, true};
+            now - juce::RelativeTime::milliseconds(heldMs), 1, true};
 }
 void keyboardTimelineZoom(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -6401,6 +6402,33 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     check(sel.track == 2 && sel.insert == emptyTick && sel.start == sel.end && sel.clip == 0 &&
               root.selectionText().startsWith("Insert Mark"),
           "SC-439: a click past the clip also sets an insert marker without marking a grid cell");
+    const auto dragFrom = [&](juce::Point<float> from, float slip, int heldMs) {
+        const auto at = from.translated(slip, 0.f);
+        const auto primary = juce::ModifierKeys::leftButtonModifier;
+        canvas.mouseDown(pressAt(canvas, from, primary));
+        canvas.mouseDrag(dragAt(canvas, from, at, primary, heldMs));
+        canvas.mouseUp(dragAt(canvas, from, at, {}, heldMs));
+    };
+    for (const float slip : {1.f, 2.f, 3.f}) {
+        dragFrom(empty, slip, 350);
+        check(sel.insert == emptyTick && sel.start == sel.end && sel.clip == 0 &&
+                  root.selectionText().startsWith("Insert Mark"),
+              "SC-439: slight motion after a held press on empty time leaves only the insert marker");
+    }
+    dragFrom(body, 3.f, 350);
+    check(sel.insert == bar / 2 && sel.start == sel.end && sel.clip == 0,
+          "SC-439: a held press with slight motion inside a clip leaves only the insert marker");
+    const auto previousView = ArrangementGeometry::View{geo.left, geo.scale};
+    geo.zoom(0.001, 0.);
+    const juce::Point<float> zoomedOut{std::ceil(static_cast<float>(geo.x(20 * bar))) + 1.f, body.y};
+    dragFrom(zoomedOut, 3.f, 0);
+    check(sel.start == sel.end && sel.clip == 0 && root.selectionText().startsWith("Insert Mark"),
+          "SC-439: a three-pixel slip fully zoomed out still leaves only the insert marker");
+    dragFrom(zoomedOut, 5.f, 0);
+    check(sel.start == sel.insert && sel.end > sel.start && sel.clip == 0,
+          "SC-439: motion past the threshold selects time from the insert marker");
+    geo.left = previousView.left;
+    geo.scale = previousView.scale;
     const auto dragInsideClip = [&](std::int64_t track, std::int64_t from, std::int64_t to) {
         const auto y = static_cast<float>(laneTop(root, track) + 20);
         const juce::Point<float> press(static_cast<float>(geo.x(from)) + 1.f, y);
@@ -6558,6 +6586,12 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
                             juce::ModifierKeys::altModifier;
     const juce::Point<float> rangeStart{x(start + beat), y}, pastEnd{x(end + beat), y};
     const auto undoBeforeSelection = root.undoTitle(false);
+    const auto slip = rangeStart.translated(3.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, rangeStart, juce::ModifierKeys(selectMods)));
+    canvas.mouseDrag(dragAt(canvas, rangeStart, slip, juce::ModifierKeys(selectMods), 350));
+    canvas.mouseUp(dragAt(canvas, rangeStart, slip, {}, 350));
+    check(sel.track == track && sel.clip == 0 && sel.start == sel.end && sel.start == sel.insert,
+          "SC-439: a held Shift+Alt press with slight movement inside a title leaves only the insert marker");
     canvas.mouseDown(pressAt(canvas, rangeStart, juce::ModifierKeys(selectMods)));
     canvas.mouseDrag(dragAt(canvas, rangeStart, pastEnd, juce::ModifierKeys(selectMods)));
     canvas.mouseUp(dragAt(canvas, rangeStart, pastEnd));
@@ -16494,6 +16528,14 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     canvas.mouseUp(dragAt(canvas, title, title));
     check(geo.selection.clip == 12 && geo.selection.toTrack == 0 && submitter.nextUndo()->txnId == before,
           "a title click without a drag selects only the clicked clip");
+
+    selectRange();
+    const auto slip = title.translated(3.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, title, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseDrag(dragAt(canvas, title, slip, juce::ModifierKeys::leftButtonModifier, 350));
+    canvas.mouseUp(dragAt(canvas, title, slip, {}, 350));
+    check(geo.selection.clip == 12 && geo.selection.toTrack == 0 && submitter.nextUndo()->txnId == before,
+          "SC-439: a held title press with slight movement selects the clip without moving the range");
 
     selectRange();
     const auto beforeCancel = geo.selection;
