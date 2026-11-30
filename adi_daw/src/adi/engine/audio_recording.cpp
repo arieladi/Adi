@@ -120,14 +120,13 @@ AudioRecordingPreview::Range AudioRecordingPreview::latestPass(std::uint64_t acc
         startSample < 0 || startSample >= loop->endSample || frames > static_cast<std::uint64_t>(
             std::numeric_limits<std::int64_t>::max()) || offset == std::numeric_limits<std::int64_t>::min())
         return {startSample, 0, frames};
-    // The passes as they were heard: the file reads `offset` frames later than the timeline,
-    // so the last `offset` captured frames belong to no pass yet (loopPassPlacement).
+    // A positive correction waits for later file samples before showing them.
+    // A negative correction can use earlier samples, but never advance the
+    // visible pass or its end beyond the current playhead.
     const auto signedFrames = static_cast<std::int64_t>(frames);
     if (offset >= signedFrames)
         return {startSample, 0, 0};
-    if (offset < 0 && signedFrames > std::numeric_limits<std::int64_t>::max() + offset)
-        return {startSample, 0, frames};
-    const auto heard = static_cast<std::uint64_t>(signedFrames - offset);
+    const auto heard = static_cast<std::uint64_t>(signedFrames - std::max(offset, std::int64_t{0}));
     const auto firstFrames = static_cast<std::uint64_t>(loop->endSample - startSample);
     RecordedPass pass{0, heard, startSample, 0};
     if (heard > firstFrames) {
