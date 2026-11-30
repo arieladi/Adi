@@ -1526,7 +1526,15 @@ juce::Rectangle<float> ArrangementView::topButton(TopButton which) const noexcep
     }
     return {hx + 21, top + 15, 12, 12};
 }
+juce::Rectangle<int> ArrangementView::elapsedTimeRulerBounds() const noexcept {
+    return {canvas.getX(), canvas.getBottom(), canvas.getWidth(), kTimeRulerHeight};
+}
 void ArrangementView::mouseDown(const juce::MouseEvent &e) {
+    elapsedTimeRulerDragX_.reset();
+    if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && elapsedTimeRulerBounds().contains(e.getPosition())) {
+        elapsedTimeRulerDragX_ = e.position.x;
+        return;
+    }
     // The window's rule for a control that cannot act yet: a click says what it waits for.
     using B = TopButton;
     // Live's locator controls (manual 6.4).
@@ -1538,6 +1546,17 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
         root.jumpLocator(topButton(B::Next).expanded(1.f).contains(e.position));
         return;
     }
+}
+void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
+    if (elapsedTimeRulerDragX_ && *elapsedTimeRulerDragX_ != e.position.x) {
+        geometry.pan(*elapsedTimeRulerDragX_ - e.position.x);
+        elapsedTimeRulerDragX_ = e.position.x;
+        followPaused = true;
+        changed();
+    }
+}
+void ArrangementView::mouseUp(const juce::MouseEvent &) {
+    elapsedTimeRulerDragX_.reset();
 }
 void ArrangementView::paint(juce::Graphics &g) {
     // The arrangement's frame is Live's dark band; the rulers and the header column's
@@ -1562,15 +1581,14 @@ void ArrangementView::paint(juce::Graphics &g) {
         g.drawLine(cx + 3.f * dir, cy, cx, cy + 3.f, 1.5f);
     }
     // Under the lanes: the time ruler, in minutes and seconds (manual 6.1).
-    const int clipsW = canvas.getWidth();
-    const juce::Rectangle<int> time(canvas.getX(), canvas.getBottom(), clipsW, kTimeRulerHeight);
+    const auto time = elapsedTimeRulerBounds();
     g.setColour(look::band);
     g.fillRect(time);
     juce::Graphics::ScopedSaveState clip(g);
     g.reduceClipRegion(time);
     if (const auto *tempo = reader().tempo()) {
         const double from = tempo->ticksToSeconds(geometry.tick(0));
-        const double to = tempo->ticksToSeconds(geometry.tick(static_cast<double>(clipsW)));
+        const double to = tempo->ticksToSeconds(geometry.tick(static_cast<double>(time.getWidth())));
         const double span = std::max(1e-3, to - from);
         double step = 1;
         for (double s : {1., 5., 15., 30., 60., 300., 900.})

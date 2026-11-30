@@ -732,6 +732,8 @@ class ArrangementView final : public juce::Component {
     enum class TopButton { Set, Previous, Next };
     juce::Rectangle<float> topButton(TopButton) const noexcept;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
     // The colour of the track at `position` down the rows: its own, an index into Live's palette
     // (ADR-0211), else the colour of its place, as Live's auto-assigned colours.
     juce::Colour colourFor(std::size_t position) const;
@@ -908,6 +910,7 @@ class ArrangementView final : public juce::Component {
 
   private:
     friend class ArrangementCanvas;
+    juce::Rectangle<int> elapsedTimeRulerBounds() const noexcept;
     bool assignColourToClips(std::int64_t track, bool grouped);
     juce::PopupMenu clipFadeMenu(const engine::Snapshot &, std::span<const std::int64_t> selected, std::int64_t pointer);
     void enterFadeLength(clip_edit::FadeRelation, clip_edit::FadeEdge, std::vector<std::int64_t> clips);
@@ -927,5 +930,6 @@ class ArrangementView final : public juce::Component {
     std::unique_ptr<juce::LookAndFeel_V4> menuLook_;
     bool namesFirst_ = false;
     int controlsGap_ = 0;
+    std::optional<float> elapsedTimeRulerDragX_;
 };
 } // namespace adi::ui

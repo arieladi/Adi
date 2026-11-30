@@ -889,6 +889,24 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDown(pressAt(ruler, at, primary));
     ruler.mouseDrag(dragAt(ruler, at, below, primary));
     check(geometry.scale > 64., "restoring ruler zoom restores vertical zoom in an open window");
+
+    geometry.left = 4.;
+    geometry.scale = 64.;
+    arrangement.followPaused = false;
+    const juce::Point<float> elapsed{static_cast<float>(canvas.getX()) + at.x,
+                                      static_cast<float>(canvas.getBottom()) + at.y};
+    check(arrangement.getComponentAt(elapsed.toInt()) == &arrangement,
+          "SC-366: the time ruler receives presses below the lanes");
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    const auto elapsedVertical = elapsed.translated(0.f, 7.f);
+    arrangement.mouseDrag(dragAt(arrangement, elapsed, elapsedVertical, primary));
+    check(geometry.left == 4. && geometry.scale == 64. && !arrangement.followPaused,
+          "SC-366: dragging the time ruler vertically leaves the view alone");
+    const auto elapsedSideways = elapsedVertical.translated(-64.f, 0.f);
+    arrangement.mouseDrag(dragAt(arrangement, elapsed, elapsedSideways, primary));
+    check(geometry.left == 5. && geometry.scale == 64. && arrangement.followPaused,
+          "SC-366: dragging the time ruler sideways pans at its current zoom and pauses Follow");
+    arrangement.mouseUp(pressAt(arrangement, elapsedSideways));
 }
 void selectedTrackScrollsIntoView(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
