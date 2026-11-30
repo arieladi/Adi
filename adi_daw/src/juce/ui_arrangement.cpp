@@ -1069,9 +1069,18 @@ ArrangementView::ArrangementView(AdiRootComponent &r)
     waveformZoom_.setTooltip("Waveform Vertical Zoom for all audio clips in the Arrangement");
     waveformZoom_.setSliderStyle(juce::Slider::LinearHorizontal);
     waveformZoom_.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 35, 15);
-    waveformZoom_.setTextValueSuffix(" dB");
-    waveformZoom_.setRange(0., 36., 1.);
-    waveformZoom_.setDoubleClickReturnValue(true, 0.);
+    waveformZoom_.setRange(0., 36., .1);
+    waveformZoom_.enableValueEdits(0., 1.);
+    waveformZoom_.textFromValueFunction = [](double db) {
+        return juce::String(db, std::abs(db - std::round(db)) < 1e-9 ? 0 : 1) + " dB";
+    };
+    waveformZoom_.valueFromTextFunction = [](juce::String input) {
+        input = input.trim();
+        if (input.endsWithIgnoreCase("dB"))
+            input = input.dropLastCharacters(2);
+        return valueNumber(input).value_or(std::numeric_limits<double>::quiet_NaN());
+    };
+    waveformZoom_.setInputSettingsSource([this]() -> const settings::AppSettings & { return root.commandSettings(); });
     waveformZoom_.onValueChange = [this] { canvas.repaint(); };
     addAndMakeVisible(waveformZoom_);
     // The tree the snapshot carries (#299).
@@ -7182,26 +7191,16 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
                         sel.clip = 0;
                         sel.pickedClips.clear();
                         for (std::size_t i = 0; i < places.size(); ++i) {
-                            if (places[i].clip == clip) {
+                            if (places[i].clip == clip)
                                 sel.clip = copies[i];
-                                sel.track = places[i].track;
-                                sel.toTrack = 0;
-                            } else {
+                            else
                                 sel.pickedClips.push_back(copies[i]);
-                            }
                         }
-                        sel.start += delta;
-                        sel.end += delta;
+                        selectPlacedClips(sel.clip);
                     }
                 } else if (!places.empty() && view.root.placeClips(places, edit.ops.front().label.c_str())) {
-                    sel.start += delta;
-                    sel.end += delta;
                     // The selection follows the clip dragged, onto its new track.
-                    for (const auto &[id, target] : across)
-                        if (id == clip) {
-                            sel.track = target;
-                            sel.toTrack = 0;
-                        }
+                    selectPlacedClips(across.empty() ? sel.clip : clip);
                 }
             }
         } else if (selectOnUp_) {
@@ -7224,27 +7223,49 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
         if (to != from || across) {
-            auto &sel = view.geometry.selection;
-            const auto length = sel.end - sel.start;
-            bool landed = false;
             if (!copy) {
-                landed = view.root.placeClips({{clip, track, to}}, "Move Clip");
+                if (view.root.placeClips({{clip, track, to}}, "Move Clip"))
+                    selectPlacedClips(clip);
             } else if (const auto copies = view.root.copyClips({{clip, track, to}}, "Copy Clip"); !copies.empty()) {
-                sel.clip = copies.front();
-                landed = true;
-            }
-            if (landed) {
-                sel.start = to;
-                sel.end = to + length;
-                sel.track = track;
-                sel.toTrack = 0;
-                sel.picked.clear();
+                view.geometry.selection.clip = copies.front();
+                selectPlacedClips(copies.front());
             }
         }
         repaint();
     }
     view.changed();
     view.root.linkLoopToSelection(); // with the setting on, the brace follows a time selection made
+}
+void ArrangementCanvas::selectPlacedClips(std::int64_t primary) {
+    const auto current = view.root.current();
+    if (!current || primary == 0)
+        return;
+    auto &geo = view.geometry;
+    auto &sel = geo.selection;
+    constexpr auto maxTick = std::numeric_limits<std::int64_t>::max();
+    auto start = maxTick;
+    std::int64_t end = 0, track = 0;
+    // Use the committed spans. A clip stored in seconds can change length in ticks across a tempo
+    // change, so its old length or an offset applied to the old selection can overhang the clip.
+    for (const auto &row : current->tracks)
+        for (const auto &clip : row->clips)
+            if (geo.clipSelected(clip->id) && clip->posTicks >= 0 && clip->lengthTicks >= 0 &&
+                clip->lengthTicks <= maxTick - clip->posTicks) {
+                start = std::min(start, clip->posTicks);
+                end = std::max(end, clip->posTicks + clip->lengthTicks);
+                if (clip->id == primary)
+                    track = row->id;
+            }
+    if (track == 0)
+        return;
+    if (const auto picked = std::find(sel.pickedClips.begin(), sel.pickedClips.end(), primary); picked != sel.pickedClips.end())
+        *picked = std::exchange(sel.clip, primary);
+    sel.track = track;
+    sel.toTrack = 0;
+    sel.picked.clear();
+    sel.insert = sel.start = start;
+    sel.end = end;
+    sel.marked = true;
 }
 void ArrangementCanvas::beginResize(const engine::ClipNode &clip, std::int64_t track, ResizeEdge edge, bool stretch) {
     resizing_ = clip.id;
@@ -8167,7 +8188,8 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         return false;
     auto &geo = view.geometry;
     auto &sel = geo.selection;
-    const auto *track = view.reader().findTrack(sel.track);
+    const auto current = view.root.current();
+    const auto *track = current ? current->findTrack(sel.track) : nullptr;
     if (hasAutomationSelection() && !edgeKey) {
         if (mods.isShiftDown()) {
             const auto begin = sel.start == sel.end ? sel.insert : sel.start;
@@ -8233,7 +8255,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         constexpr auto maxTick = std::numeric_limits<std::int64_t>::max();
         auto first = maxTick;
         std::int64_t latestEnd = 0;
-        if (const auto current = view.root.current())
+        if (current)
             for (const auto &row : current->tracks)
                 if (row)
                     for (const auto &clip : row->clips)
@@ -8258,16 +8280,14 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         const auto delta = geo.nextGridLine(first, forward) - first;
         if (delta == 0)
             return true;
-        if (delta > 0 && std::max({latestEnd, sel.start, sel.end}) > maxTick - delta) {
+        if (delta > 0 && latestEnd > maxTick - delta) {
             view.root.say("The clips would move past the end of the timeline.");
             return true;
         }
         for (auto &clip : clips)
             clip.position += delta;
         if (view.root.placeClips(clips, "Move Clips")) {
-            sel.start += delta;
-            sel.end += delta;
-            sel.insert = sel.start;
+            selectPlacedClips(sel.clip);
             view.changed();
             announce(view.root.selectionText());
         }
@@ -8279,11 +8299,10 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         if (track != nullptr)
             for (const auto &c : track->clips)
                 if (c->id == sel.clip) {
-                    const auto id = c->id, from = c->posTicks, length = c->lengthTicks;
+                    const auto id = c->id, from = c->posTicks;
                     const auto target = geo.nextGridLine(from, forward);
                     if (target != from && view.root.placeClips({{id, sel.track, target}}, "Move Clip")) {
-                        sel.insert = sel.start = target;
-                        sel.end = target + length;
+                        selectPlacedClips(id);
                         view.changed();
                         announce(view.root.selectionText());
                     }

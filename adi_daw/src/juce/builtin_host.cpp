@@ -128,6 +128,14 @@ public:
         }
         std::ostringstream text;text<<real;if(!declaration.unit.empty())text<<' '<<declaration.unit;return text.str();
     }
+    ParameterTextValue paramValueFromText(const std::string& id, const std::string& text) const override {
+        const auto index = findIndex(id);
+        if (index == descriptors_.size())
+            return {};
+        const auto& declaration = declarations_.params[index];
+        const auto value = parameterNumber(text, declaration.unit);
+        return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
+    }
     ReactivationGate& gateForTesting()noexcept{return gate_;}
     void prepare(double rate,std::int32_t frames)override {
         if(prepared_ && rate==rate_ && frames==frames_)return;

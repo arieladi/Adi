@@ -29,8 +29,8 @@ inline juce::juce_wchar valueEntryStart(const juce::KeyPress &key) {
 // Created when a value is edited, never during presentation of a control.
 class ValueEntry final : public juce::TextEditor {
   public:
-    ValueEntry(const juce::String &title, std::function<void(const juce::String &)> commit)
-        : commit_(std::move(commit)) {
+    ValueEntry(const juce::String &title, std::function<void(const juce::String &)> commit, bool commitOnFocusLoss = true)
+        : commit_(std::move(commit)), commitOnFocusLoss_(commitOnFocusLoss) {
         setTitle(title);
         setMultiLine(false);
         setScrollbarsShown(false);
@@ -61,7 +61,7 @@ class ValueEntry final : public juce::TextEditor {
 
     void focusLost(FocusChangeType cause) override {
         juce::TextEditor::focusLost(cause);
-        close(true, false);
+        close(commitOnFocusLoss_, false);
     }
 
   private:
@@ -82,6 +82,6 @@ class ValueEntry final : public juce::TextEditor {
 
     std::function<void(const juce::String &)> commit_;
     juce::String original_;
-    bool open_ = false;
+    bool open_ = false, commitOnFocusLoss_;
 };
 } // namespace adi::ui

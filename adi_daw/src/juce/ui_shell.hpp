@@ -1053,7 +1053,7 @@ class AdiRootComponent final : public juce::Component,
     // Solo Switches or Cue Switches; a track's Cue button; Main's Cue Volume; Cue Out's stereo pair.
     bool setCueMode(bool cue);
     bool cueTrack(std::int64_t track);
-    bool setCueVolume(double db);
+    bool setCueVolume(double db, bool undoable = false);
     bool setMainOutput(int firstChannel);
     bool setCueOutput(int firstChannel);
     bool submitCue(TrackEdit edit, const char *needs);
@@ -1099,6 +1099,7 @@ class AdiRootComponent final : public juce::Component,
     bool toggleMetronomeWhileRecording();
     bool setMetronomeEighthNotes(bool eighthNotes);
     bool setMetronomeSound(MetronomeSound sound);
+    bool setMetronomeLevel(double db);
     bool setCountIn(int bars);
     bool togglePunch(bool start);
     // Live's Arrangement Loop (manual 6.6). The switches stay outside Undo, while brace changes

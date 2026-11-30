@@ -74,7 +74,7 @@ std::vector<std::uint8_t> imageBytes(const Tables& rows,const TransportSettings&
     value["@transport"]={transport.metronome,transport.loopEnabled,transport.hasLoop,
         transport.loopStartTicks,transport.loopEndTicks,transport.punchIn,transport.punchOut};
     const auto &click = transport.metronomeOptions;
-    value["@metronomeOptions"]={click.recordingOnly,click.eighthNotes,static_cast<int>(click.sound)};
+    value["@metronomeOptions"]={click.recordingOnly,click.eighthNotes,static_cast<int>(click.sound),click.levelDb};
     value["@cue"]={cue.cueMode,cue.soloInPlace,cue.referenceOn,cue.referenceFromRole,cue.firstOutputChannel,
         cue.volumeDb,cue.referenceTrack,cue.projectReferenceTrack,cue.selectedTracks};
     return Payload::to_cbor(value);

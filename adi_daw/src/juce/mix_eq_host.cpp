@@ -302,6 +302,15 @@ public:
         if(*spec(i).unit)out<<' '<<spec(i).unit;
         return out.str();
     }
+    ParameterTextValue paramValueFromText(const std::string& id, const std::string& text) const override {
+        const auto i = indexFor(id);
+        if (i == count || descriptors_[i].shape != ParamShape::Continuous)
+            return {};
+        const auto& range = spec(i);
+        const auto value = parameterNumber(text, range.unit);
+        return {true, value ? std::optional<double>{normalized(range, static_cast<float>(std::clamp(
+            *value, static_cast<double>(range.low), static_cast<double>(range.high))))} : std::nullopt};
+    }
     std::vector<std::string> stateRoles() const override {return {"state"};}
     std::vector<std::uint8_t> saveState(const std::string& role) const override {
         if(role!="state")return {};

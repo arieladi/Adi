@@ -24,6 +24,7 @@
 #include <functional>
 #include <array>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string>
@@ -503,6 +504,7 @@ class ClipViewPanel final : public juce::Component,
                             public juce::DragAndDropTarget {
   public:
     explicit ClipViewPanel(AdiRootComponent &);
+    ~ClipViewPanel() override;
     // Follows the selected clip and the project; called on the window's frame.
     void frame(const SnapshotReader &);
     void paint(juce::Graphics &) override;
@@ -655,7 +657,8 @@ class ClipViewPanel final : public juce::Component,
     juce::PopupMenu scaleMenu(bool roots) const;
     bool chooseScale(bool roots, int item);
     // The Main panel's fields (manual 8.2). A drag on one changes it by bars, beats or sixteenths,
-    // as the part of the field grabbed; a click opens it for typing; Start, End, Position and
+    // as the part of the field grabbed; a single click opens it for typing after the double-click
+    // interval; Start, End, Position and
     // Length have Live's Set button, which takes the arrangement's insert marker. Each change is
     // one of the clip's own ops (N33), one undo step.
     enum class Field {
@@ -846,11 +849,17 @@ class ClipViewPanel final : public juce::Component,
     std::int64_t fieldTicks(Field) const noexcept;
     std::int64_t adjustedTicks(Field, int part, int steps) const noexcept;
     std::pair<std::int64_t, std::int64_t> adjustedSignature(int part, int steps) const noexcept;
-    void adjustField(Field, int part, int steps);
+    void adjustField(Field, int part, double steps);
+    bool resetField(Field);
     juce::String fieldText(Field);
-    void openEditor(Field, int part = 0);
+    void openEditor(Field, int part = 0, juce::juce_wchar first = 0);
     void closeEditor();
     bool stepEditedField(const juce::KeyPress &);
+    int fieldPart(Field, int x) const noexcept;
+    void layoutValueFields();
+    void cancelFieldDrag();
+    class FieldSlider;
+    std::array<std::unique_ptr<FieldSlider>, static_cast<std::size_t>(Field::Detune) + 1> valueFields_;
     void showScaleMenu(bool roots);
     // A field of the Functions tab: the number it holds and its range; null for any other field.
     int *plainField(Field, int *low = nullptr, int *high = nullptr) noexcept;
@@ -903,9 +912,10 @@ class ClipViewPanel final : public juce::Component,
     Field pressed_ = Field::None, editing_ = Field::None;
     bool dragged_ = false;
     int pressPart_ = 0, dragSteps_ = 0, editPart_ = 0;
+    double dragAmount_ = 0.;
+    bool scalePressed_ = false, scaleRoots_ = false;
     std::size_t chord_ = 0, quantizeValue_ = 0, duration_ = 1; // Grid
     int toolsTab_ = 0;
-    juce::Point<int> pressAt_;
     juce::String editorReading_;
     class FieldEditor final : public juce::TextEditor {
       public:

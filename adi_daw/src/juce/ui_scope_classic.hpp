@@ -3,6 +3,7 @@
 #include "adi/ui/shared_analysis.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 
+namespace adi::settings { class AppSettings; }
 namespace adi::ui {
 struct ClassicScopeControls {
     dsp::TriggeredScope::Trigger trigger = dsp::TriggeredScope::Trigger::Free;
@@ -15,8 +16,9 @@ struct ClassicScopeControls {
 // The Scope page fits the fixed original panel to the available area.
 class ClassicScopePanel final : public juce::Component {
   public:
-    ClassicScopePanel();
+    explicit ClassicScopePanel(bool interactive = true);
     ~ClassicScopePanel() override;
+    void applyInputSettings(const settings::AppSettings &) noexcept;
     void present(const ClassicScopeControls &, bool frozen,
                  const std::shared_ptr<const SharedAnalysis::CaptureResult> &, std::int64_t minimumSequence);
     void resized() override;

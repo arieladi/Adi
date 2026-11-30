@@ -1807,6 +1807,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addAndMakeVisible(arrangement);
     addAndMakeVisible(devices);
     addChildComponent(infoSpectrum);
+    infoSpectrum.applyInputSettings(commandSettings());
+    mixViewPanel.analysis.detail.view.applyInputSettings(commandSettings());
     applyInfoAnalyserMode();
     addAndMakeVisible(dockResizer);
     addChildComponent(clipView);
@@ -6098,9 +6100,12 @@ bool AdiRootComponent::cueTrack(std::int64_t track) {
     return submitCue(current ? cueTrackEdit(*current, track, !cued(*current, track)) : TrackEdit{},
                      "Cueing needs an open project.");
 }
-bool AdiRootComponent::setCueVolume(double db) {
+bool AdiRootComponent::setCueVolume(double db, bool undoable) {
     const auto current = view_.current();
-    return submitCue(current ? cueVolumeEdit(*current, db) : TrackEdit{}, "Cue Volume needs an open project.");
+    auto edit = current ? cueVolumeEdit(*current, db) : TrackEdit{};
+    if (undoable && !edit.ops.empty())
+        edit.ops.front().opType = "cue.changeVolume";
+    return submitCue(std::move(edit), "Cue Volume needs an open project.");
 }
 bool AdiRootComponent::setMainOutput(int firstChannel) {
     const auto current = view_.current();
@@ -6191,6 +6196,17 @@ bool AdiRootComponent::setMetronomeSound(MetronomeSound sound) {
         return fail("The metronome needs an open project.");
     return current->transport.metronomeOptions.sound == sound ||
            submitTransport(::adi::ui::setMetronomeOptions({{"sound", static_cast<int>(sound)}}));
+}
+bool AdiRootComponent::setMetronomeLevel(double db) {
+    const auto current = view_.current();
+    if (!current)
+        return fail("The metronome needs an open project.");
+    if (std::abs(current->transport.metronomeOptions.levelDb - db) < 1e-9)
+        return true;
+    auto edit = ::adi::ui::setMetronomeOptions({{"levelDb", db}});
+    edit.ops.front().opType = "transport.setMetronomeLevel";
+    edit.ops.front().label = "Change Metronome Level";
+    return submitTransport(std::move(edit));
 }
 bool AdiRootComponent::setCountIn(int bars) {
     const auto current = view_.current();

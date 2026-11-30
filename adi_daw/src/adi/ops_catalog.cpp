@@ -1285,14 +1285,28 @@ bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &erro
         error = "Choose a supported metronome sound";
         return false;
     }
+    const auto levelDb = p.value("levelDb", options.levelDb);
+    if (!validMetronomeLevelDb(levelDb)) {
+        error = "Metronome level must be between -70 and +12 dB";
+        return false;
+    }
     const Payload value{{"recordingOnly", p.value("recordingOnly", options.recordingOnly)},
                         {"eighthNotes", p.value("eighthNotes", options.eighthNotes)},
-                        {"sound", sound}};
+                        {"sound", sound},
+                        {"levelDb", levelDb}};
     SQLite::Statement set(
         c.store.db(),
         "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.metronomeOptions',?)");
     set.bind(1, value.dump());
     set.exec();
+    return true;
+}
+bool metronomeLevelInverse(OpContext &c, const Payload &, Payload &inverse, std::string &) {
+    inverse = {{"levelDb", readTransportSettings(c.store).metronomeOptions.levelDb}};
+    return true;
+}
+bool cueVolumeInverse(OpContext &c, const Payload &, Payload &inverse, std::string &) {
+    inverse = {{"db", readCueSettings(c.store).volumeDb}};
     return true;
 }
 bool transportCountIn(OpContext &c, const Payload &p, std::string &error) {
@@ -1524,7 +1538,9 @@ constexpr Field kFTransportSeek[] = {{"pos", FieldType::Int, true}};
 constexpr Field kFTransportFlag[] = {{"on", FieldType::Bool, true}};
 constexpr Field kFMetronomeOptions[] = {{"recordingOnly", FieldType::Bool, false},
                                         {"eighthNotes", FieldType::Bool, false},
-                                        {"sound", FieldType::Int, false}};
+                                        {"sound", FieldType::Int, false},
+                                        {"levelDb", FieldType::Real, false}};
+constexpr Field kFMetronomeLevel[] = {{"levelDb", FieldType::Real, true}};
 constexpr Field kFTransportCountIn[] = {{"bars", FieldType::Int, true}};
 constexpr Field kFTransportQuantization[] = {{"code", FieldType::Int, true}};
 constexpr Field kFTransportPunch[] = {{"in", FieldType::Bool, true}, {"out", FieldType::Bool, true}};
@@ -2643,6 +2659,8 @@ const OpDescriptor kHandWritten[] = {
      kFCueFirst,false,true,cueOutputApply,nullptr,""},
     {"cue.setVolume", "Set Cue Volume", Scope::Transport, EngineImpact::Snapshot,
      kFCueDb,false,true,cueVolumeApply,nullptr,""},
+    {"cue.changeVolume", "Change Cue Volume with Undo", Scope::Transport, EngineImpact::Snapshot,
+     kFCueDb,false,false,cueVolumeApply,cueVolumeInverse,""},
     {"cue.setTrack", "Cue a track without changing its solo", Scope::Transport, EngineImpact::GraphRebuild,
      kFCueTrack,false,true,cueTrackApply,nullptr,""},
     {"cue.setReference", "Select and audition the exclusive reference", Scope::Transport, EngineImpact::GraphRebuild,
@@ -2690,6 +2708,8 @@ const OpDescriptor kHandWritten[] = {
      transportMetronome, nullptr, ""},
     {"transport.setMetronomeOptions", "Set how the metronome clicks", Scope::Transport, EngineImpact::Snapshot,
      kFMetronomeOptions, false, true, transportMetronomeOptions, nullptr, ""},
+    {"transport.setMetronomeLevel", "Change the metronome level with Undo", Scope::Transport, EngineImpact::Snapshot,
+     kFMetronomeLevel, false, false, transportMetronomeOptions, metronomeLevelInverse, ""},
 };
 
 }  // namespace

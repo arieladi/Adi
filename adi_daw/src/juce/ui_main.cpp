@@ -2332,6 +2332,13 @@ class AdiApplication final : public juce::JUCEApplication,
                                             std::uint64_t instance) {
             return document_->deviceTargetCurrent(id, expected, instance);
         };
+        root->devices.parseParameterText = [this](const DevicePanelData &target, const std::string &parameter,
+                                                  const std::string &text) {
+            if (document_ && document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
+                if (const auto *instance = document_->session().instanceFor(target.id))
+                    return instance->paramValueFromText(parameter, text);
+            return device::ParameterTextValue{};
+        };
         root->devices.submit = [this](const std::string &op, Payload p) {
             const bool ok = document_->deviceAction(op, std::move(p));
             if (root_)

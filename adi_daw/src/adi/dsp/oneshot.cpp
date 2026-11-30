@@ -146,6 +146,15 @@ std::string OneShot::paramText(const std::string &id, double n) const {
         }
     return {};
 }
+device::ParameterTextValue OneShot::paramValueFromText(const std::string &id, const std::string &text) const {
+    for (int i = 0; i < Count; ++i)
+        if (const auto &descriptor = params_[static_cast<std::size_t>(i)];
+            descriptor.id == id && descriptor.shape == device::ParamShape::Continuous) {
+            const auto value = device::parameterNumber(text, descriptor.unit);
+            return {true, value ? std::optional{normal(i, *value)} : std::nullopt};
+        }
+    return {};
+}
 void OneShot::prepare(double rate, std::int32_t frames) {
     const double accepted = std::isfinite(rate) && rate >= 1000 && rate <= 768000 ? rate : 48000;
     // DF-E37 (f), ADR-0090 d5: an unchanged rate and block size changes

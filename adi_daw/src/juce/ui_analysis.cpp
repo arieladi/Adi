@@ -419,6 +419,11 @@ SharedSpectrumView::SharedSpectrumView(bool compact) : compact_(compact) {
     describeAnalysisView(*this, mode_);
     setInterceptsMouseClicks(false, false);
 }
+void SharedSpectrumView::applyInputSettings(const settings::AppSettings &settings) noexcept {
+    inputSettings_ = &settings;
+    if (classicPanel_)
+        classicPanel_->applyInputSettings(settings);
+}
 void SharedSpectrumView::setMode(Mode mode) {
     if (mode_ == mode) return;
     if (mode == Mode::Phase) phaseTrail_ = std::make_unique<PhaseTrail>();
@@ -433,7 +438,9 @@ void SharedSpectrumView::setMode(Mode mode) {
     lease_.reset(); resetPicture(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
     sourcePosition_ = {}; historyClearPosition_ = {}; freshRequired_ = false;
     if (mode == Mode::ClassicScope && !classicPanel_) {
-        classicPanel_ = std::make_unique<ClassicScopePanel>();
+        classicPanel_ = std::make_unique<ClassicScopePanel>(!compact_);
+        if (inputSettings_)
+            classicPanel_->applyInputSettings(*inputSettings_);
         classicPanel_->setBounds(getLocalBounds());
         classicPanel_->onChange = [this](const ClassicScopeControls &controls) { setClassicControls(controls); };
         classicPanel_->onFreeze = [this](bool held) {
