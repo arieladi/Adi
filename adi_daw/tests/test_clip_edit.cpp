@@ -1066,6 +1066,48 @@ void pureLoopAndCut() {
     }
 }
 
+void removedTimeSignatureIdentity() {
+    constexpr auto bar = textproj::kWhole;
+    Project project;
+    auto &store = *project.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM clips");
+    OpJournal journal(store);
+    History history(store);
+    const auto submit = [&](const char *op, Payload payload) {
+        OpRequest request;
+        request.opType = op;
+        request.payload = std::move(payload);
+        const auto result = journal.commit(request);
+        if (!result.ok) throw std::runtime_error(result.error);
+    };
+    const auto signatureId = [&](std::int64_t position) {
+        SQLite::Statement row(db, "SELECT id FROM time_signature_map WHERE pos_ticks=?");
+        row.bind(1, position);
+        return row.executeStep() ? row.getColumn(0).getInt64() : std::int64_t{0};
+    };
+    submit("project.insertTimeSignature", {{"pos", bar}, {"num", 3}, {"den", 4}});
+    submit("project.insertTimeSignature", {{"pos", 3 * bar}, {"num", 5}, {"den", 4}});
+    const auto firstId = signatureId(bar);
+    const auto before = digestProject(store).text;
+    const auto insertion = clip_edit::prepareInsertSilence(store, bar, bar, 48000);
+    check(firstId != 0 && insertion.ok && clip_edit::commitPrepared(store, insertion).ok &&
+              signatureId(2 * bar) == firstId,
+          "Insert Silence moves the earlier time signature with its original row identity");
+    const auto afterInsertion = digestProject(store).text;
+    submit("project.removeTimeSignature", {{"pos", 2 * bar}});
+    check(signatureId(2 * bar) == 0 && signatureId(4 * bar) != 0,
+          "Delete Time Signature removes the earlier event while leaving the later event present");
+    const auto afterRemoval = digestProject(store).text;
+    check(history.undo().ok && signatureId(2 * bar) == firstId && digestProject(store).text == afterInsertion,
+          "Undo restores the exact removed time signature identity and project digest");
+    check(history.undo().ok && signatureId(bar) == firstId && digestProject(store).text == before,
+          "Undo of the preceding Insert Silence still finds its captured time signature row");
+    check(history.redo().ok && digestProject(store).text == afterInsertion &&
+              history.redo().ok && digestProject(store).text == afterRemoval,
+          "Redo repeats both the signature move and removal with exact project digests");
+}
+
 // Legacy callers can change both the switch and the brace outside Undo. A
 // time edit that moved the brace must still undo and redo after one of them.
 void loopSetAfterTimeEdit() {
@@ -1222,6 +1264,33 @@ void arrangementTimeLoop() {
     {
         Project p;
         auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("DELETE FROM clips WHERE id<>8");
+        db.exec("UPDATE clips SET pos_ticks=" + std::to_string(4 * q) + " WHERE id=8");
+        const auto legacyLoop = [&](Payload payload) {
+            OpRequest request;
+            request.opType = "transport.setLoop";
+            request.payload = std::move(payload);
+            return OpJournal(store).commit(request).ok;
+        };
+        const auto position = [&] { return db.execAndGet("SELECT pos_ticks FROM clips WHERE id=8").getInt64(); };
+        const auto priorBrace = Payload{{"on", true}, {"start", q}, {"end", 3 * q}};
+        check(legacyLoop(priorBrace), "author the brace before Delete Time");
+        const auto deletion = clip_edit::prepareDeleteTime(store, 0, q, 48000);
+        check(deletion.ok && clip_edit::commitPrepared(store, deletion).ok &&
+                  position() == 3 * q && is(store, true, 0, 2 * q),
+              "Delete Time moves both the kept MIDI clip and the loop brace");
+        check(legacyLoop(priorBrace) && legacyLoop({{"on", false}}) && is(store, false, q, 3 * q),
+              "a later legacy drag places the brace at its pre-delete position before a switch-only change");
+        History history(store);
+        check(history.undo().ok && position() == 4 * q && is(store, false, q, 3 * q),
+              "Undo restores the MIDI position and keeps the later brace placement");
+        check(history.redo().ok && position() == 3 * q && is(store, false, q, 3 * q),
+              "Redo repeats the clip move and keeps a user-authored brace matching the old position");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
         store.db().exec("DELETE FROM clips WHERE id<>8; UPDATE clips SET pos_ticks=11531520 WHERE id=8");
         check(switchLoop(store, true), "enable the default brace above one musical MIDI clip");
         ProjectView view;
@@ -1271,9 +1340,17 @@ void arrangementTimeLoop() {
         replace.bind(3, committed.seqs.front());
         replace.exec();
         History history(store);
-        check(is(store, false, 0, q) && history.undo().ok && is(store, false, q, 2 * q) &&
-                  history.redo().ok && is(store, false, 0, q),
-              "a historical splice with a legacy switch change still undoes and redoes only its saved positions");
+        OpRequest reenable;
+        reenable.opType = "transport.setLoop";
+        reenable.payload = {{"on", true}};
+        const auto storedSwitch = [&] {
+            return Payload::parse(store.db().execAndGet(
+                "SELECT value FROM session_state WHERE key='transport.loop'").getString()).at("on") == true;
+        };
+        check(is(store, false, 0, q) && journal.commit(reenable).ok && is(store, true, 0, q) &&
+                  history.undo().ok && is(store, true, q, 2 * q) && storedSwitch() &&
+                  history.redo().ok && is(store, true, 0, q) && storedSwitch(),
+              "Undo and Redo of a historical collapsed brace keep Loop enabled after a later switch");
     }
 }
 
@@ -2140,4 +2217,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();removedTimeSignatureIdentity();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
