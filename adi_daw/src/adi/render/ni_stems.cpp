@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/aac_codec.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/audio/stem_manifest.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -107,7 +108,7 @@ void validateNiStems(const Job &job) {
 Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobId id, std::uint64_t counter) {
     Result result;
     try {
-        detail::admitHeavyRender(control, "NI Stems render");
+        const detail::RenderAdmission admission(control, "NI Stems render");
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         BackgroundBudget budget;
         const auto service = [&] {

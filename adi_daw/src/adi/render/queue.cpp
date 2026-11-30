@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/render/queue.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
@@ -947,7 +948,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                        JobId id, std::uint64_t counter,const std::function<void(const Result&)>& prepared) {
     Result result;
     try {
-        admitHeavyRender(control, "Audio render");
+        const RenderAdmission admission(control, "Audio render");
         cancellation(control);
         validate(job);
         if (job.niStems) throw std::invalid_argument("renderWav requires a WAV job; use renderNiStems for NI Stems");
@@ -1519,8 +1520,7 @@ std::map<fs::path, BackgroundProjectCapture> captureBackgroundProjects(
 
 void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserver& observer) {
     if (running_) throw std::logic_error("export queue is already running");
-    const bool runWideStop = control.stop.stop_possible();
-    detail::admitHeavyRender(control, "Export queue");
+    const detail::RenderAdmission admission(control, "Export queue", true);
     running_ = true;
     struct Reset { bool& value; ~Reset() {value=false;} } reset{running_};
     // Freeze the run's membership/order. Reentrant callbacks may add jobs for
@@ -1551,7 +1551,7 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
                                         : std::map<fs::path, BackgroundProjectCapture>{};
     // A run-wide stop cancels every staged member until the first native
     // delivery succeeds. Without a run stop, members still settle one at a time.
-    const bool defer = runWideStop && pending.size() > 1;
+    const bool defer = control.stop.stop_possible() && pending.size() > 1;
     detail::DeferredDelivery::Reservations reservations;
     std::vector<detail::DeferredDelivery> deferred(defer ? pending.size() : 0);
     const auto settle = [&](Entry& entry, std::size_t index) {

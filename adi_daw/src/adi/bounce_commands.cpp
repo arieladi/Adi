@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/bounce_commands.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
@@ -92,7 +93,7 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                                     engine::DeviceLoader loader, render::Control control) {
     TrackBounce result;
     try {
-        render::detail::admitHeavyRender(control, "Bounce to New Track");
+        const render::detail::RenderAdmission admission(control, "Bounce to New Track");
         if (options.sourceTrack <= 0 || options.newTrack <= 0 || options.clipId <= 0 ||
             options.mediaId <= 0 || options.sourceTrack == options.newTrack)
             throw std::invalid_argument(
@@ -242,7 +243,7 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                                  engine::DeviceLoader loader, render::Control control) {
     TrackBounce result;
     try {
-        render::detail::admitHeavyRender(control, "Bounce Track in Place");
+        const render::detail::RenderAdmission admission(control, "Bounce Track in Place");
         const auto rate = options.job.session.sampleRate;
         if (options.sourceTrack <= 0 || options.clipId <= 0 || options.mediaId <= 0 ||
             options.job.beginSample != 0 || options.job.endSample <= 0 ||

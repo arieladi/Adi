@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/material_commands.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/sample_defaults.hpp"
 #include "adi/library/index.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -459,7 +460,7 @@ media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const 
 MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::DeviceLoader loader,render::Control control) {
     MaterialEdit result;
     try {
-        render::detail::admitHeavyRender(control, "Bounce");
+        const render::detail::RenderAdmission admission(control, "Bounce");
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
         auto job=options.job;

@@ -632,7 +632,7 @@ void queueEdits() {
     check(entries.back().result.output.filename()=="job-6.wav" && entries.back().result.state==JobState::Completed &&
           fs::exists(j.directory/"job-1.wav"),"removing a completed entry preserves its file and never reuses its counter");
 }
-void queueStopsBeforeBatchCommit() {
+void queueStopsBeforeBatchCommit(bool useLease = false) {
     Fixture f;
     Queue queue;
     auto first = f.job("first-before-cancel");
@@ -642,18 +642,25 @@ void queueStopsBeforeBatchCommit() {
 
     std::stop_source stop;
     Control control;
-    control.stop = stop.get_token();
+    if (!useLease)
+        control.stop = stop.get_token();
     bool reachedSecond = false;
+    bool signalled = false;
     control.progress = [&](JobId id, std::uint64_t written, std::uint64_t) {
         if (id == secondId && written > 0 && !reachedSecond) {
             reachedSecond = true;
-            stop.request_stop();
+            if (!useLease) {
+                signalled = stop.request_stop();
+            } else if (const auto lease = currentHeavyJobLease().lock()) {
+                lease->requestStop();
+                signalled = lease->stopToken().stop_requested();
+            }
         }
     };
     queue.run({}, control);
 
     const auto entries = queue.snapshot();
-    check(reachedSecond && entries.at(0).id == firstId && entries.at(0).result.framesWritten == 866 &&
+    check(reachedSecond && signalled && entries.at(0).id == firstId && entries.at(0).result.framesWritten == 866 &&
           entries.at(1).result.state == JobState::Cancelled &&
           entries.at(2).id == deferredId && entries.at(2).result.state == JobState::Pending,
           "the first job rendered, cancellation reached the second job and the third is still pending");
@@ -664,6 +671,30 @@ void queueStopsBeforeBatchCommit() {
     check(earlier.state == JobState::Cancelled && earlier.result && !earlier.result->publication &&
           !entries.at(0).result.publication,
           "Queue report and snapshot do not claim a delivered file from a cancelled run");
+}
+
+void registryCancelsStandaloneWavWithCallerToken() {
+    Fixture f;
+    const auto job = f.job("stop-standalone-by-registry");
+    std::stop_source caller;
+    Control control;
+    control.stop = caller.get_token();
+    bool registryStopped = false;
+    control.progress = [&](JobId, std::uint64_t written, std::uint64_t) {
+        if (written != 0 && !registryStopped) {
+            if (const auto lease = currentHeavyJobLease().lock()) {
+                lease->requestStop();
+                registryStopped = lease->stopToken().stop_requested();
+            }
+        }
+    };
+
+    const auto result = renderWav(job, {}, control);
+    check(registryStopped && !caller.stop_requested() && result.framesWritten != 0,
+          "registry Cancel reaches the standalone WAV lease during PCM with the caller token still active");
+    check(result.state == JobState::Cancelled && !result.publication &&
+          !fs::exists(job.directory / "stop-standalone-by-registry.wav") && f.noStage(),
+          "registry Cancel stops standalone WAV delivery even with an explicit caller token");
 }
 
 void cancellationAtFinalPublication() {
@@ -2308,15 +2339,20 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "--offline-admission-only") {
             missingSources();
             offlineRouteAdmission();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--implicit-heavy-cancel-only") {
+            queueStopsBeforeBatchCommit(true);
+            registryCancelsStandaloneWavWithCallerToken();
         } else if (argc == 2 && std::string_view(argv[1]) == "--queue-cancel-only") {
             queueStopsBeforeBatchCommit();
+            queueStopsBeforeBatchCommit(true);
+            registryCancelsStandaloneWavWithCallerToken();
             cancellationAtFinalPublication();
             queueCancelDeliveryBoundary();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-batch-snapshot-only") {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

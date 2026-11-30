@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/render/freeze_capture.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
@@ -229,7 +230,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
     try {
         if (audio::onAudioThread)
             throw std::runtime_error("freeze capture requires the document worker");
-        detail::admitHeavyRender(control, "Freeze Track");
+        const detail::RenderAdmission admission(control, "Freeze Track");
         cancellation(control);
         const auto rate = spec.session.sampleRate;
         if (spec.tracks.empty() || spec.tracks.size() > 128 || spec.endSample <= 0 ||
