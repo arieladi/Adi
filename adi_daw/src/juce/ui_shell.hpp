@@ -216,7 +216,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         OpenBackup,
         ConsolidateMidi,
         AudioEngine, // SC-385: Live's audio engine off and on, Ctrl+Alt+Shift+E: frees the interface
-        LastId = AudioEngine
+        BrowserBack,    // SC-139: Live's Browser history, Ctrl+[ and Ctrl+]
+        BrowserForward,
+        ToggleClipVolumeCurve,
+        LastId = ToggleClipVolumeCurve
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -567,7 +570,8 @@ class AdiRootComponent final : public juce::Component,
         if (recordingHoldsHistory())
             return false;
         const bool held = editsHeld && editsHeld();
-        return redo ? submitter_.canRedo() && !held : submitter_.canUndo() || held;
+        return redo ? submitter_.canRedo() && !held
+                    : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
     // What Live's Edit menu shows: "Undo" and the step's own label, or "Nothing to Undo" with no
     // step (Live 12's menu, the director's LK-02 capture; Readings M1-16a); the same for Redo.
@@ -704,6 +708,9 @@ class AdiRootComponent final : public juce::Component,
         if (states != recordStates_)
             recordStates_ = std::move(states);
     }
+    // Waiting input preparation finishes asynchronously with the permission result.
+    enum class RecordingInput { ready, waiting, unavailable };
+    std::function<RecordingInput(std::function<void(bool)>)> prepareRecordingInput;
     std::function<bool(std::int64_t insertTick, bool playing, bool overdub)> startRecording;
     std::function<void()> stopRecording;
     std::function<bool()> recording, capturingAudioTake;
@@ -718,7 +725,7 @@ class AdiRootComponent final : public juce::Component,
     // not known).
     TrackRecordState recordState(std::int64_t track) const;
     bool isRecording() const { return recording && recording(); }
-    bool arrangementRecordEnabled() const { return recordPending_ || isRecording(); }
+    bool arrangementRecordEnabled() const { return recordPending_ || recordingPermissionPending_ || isRecording(); }
     bool clipMediaOffline(const engine::ClipNode &clip) const {
         return clip.audio && (!clip.audio->mediaInfo || clip.audio->mediaInfo->missing ||
                               (unavailableClipMedia && unavailableClipMedia(clip.id)));
@@ -801,8 +808,12 @@ class AdiRootComponent final : public juce::Component,
         // Whether the plug-in says its editor can be resized: its window then is, from its edges and
         // corner, and the plug-in is asked for each size (SC-328).
         bool resizable = false;
+        // A successful window runs this once after editor teardown. A refused install
+        // calls it with false to release the opening state without publishing an edit.
+        std::function<void(bool opened)> onClose;
     };
     std::function<PluginEditorView(std::int64_t device, std::string &error)> pluginEditor;
+    std::function<bool()> pluginEditorStateHeld;
     FloatingHost *pluginHost = nullptr;
     bool openPluginWindow(std::int64_t device);
     bool togglePluginWindow(std::int64_t device, bool several);
@@ -1185,6 +1196,9 @@ class AdiRootComponent final : public juce::Component,
     ProjectDocument *trackRenderDocument_ = nullptr;
     bool beginArrangementRecording(std::int64_t takeStart, bool rolling);
     void setRecordPending(bool pending);
+    void setRecordingPermissionPending(bool pending);
+    bool prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry);
+    bool requestArrangementRecording(std::int64_t takeStart, bool rolling);
     bool deleteTrack();
     // Transport edits leave Follow running and re-read the session after commit (afterEdit).
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
@@ -1209,6 +1223,7 @@ class AdiRootComponent final : public juce::Component,
     std::optional<SnapshotReader> reader_;
     std::uint64_t generation_ = 0;
     bool pluginWindowsShown_ = true;
+    bool openingPluginWindow_ = false;
     std::int64_t autoOpen_ = 0; // a plug-in added, its window to open (WIN-03)
     int autoOpenFrames_ = 0;
     bool vblankFrame_ = false; // the frame running is the window's vblank clock's (A28)
@@ -1221,6 +1236,8 @@ class AdiRootComponent final : public juce::Component,
     unsigned lastDrain_ = 0;
     bool playing_ = false;
     bool recordPending_ = false;
+    bool recordingPermissionPending_ = false;
+    std::uint64_t recordingStartIntent_ = 0;
     bool midiOverdub_ = false; // Live's MIDI Arrangement Overdub, off in a new Set
     RecordStates recordStates_; // the arm and monitoring the application last handed over (MX-09)
     std::int64_t selectionArmedTrack_ = 0;

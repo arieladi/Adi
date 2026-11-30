@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace adi {
+namespace plugin_editor_save { struct Image; }
 
 class Store;
 
@@ -190,7 +191,8 @@ public:
     /// defaultSnapshotName(project name, createdUtc, utcOffsetMinutes), the
     /// local time being UTC plus the offset the CALLER supplies (ADR-0128 d4).
     SnapshotResult takeSnapshot(const std::string &name, std::int64_t createdUtc, int utcOffsetMinutes,
-                                bool automatic = false, const HistorySnapshotPolicy &policy = {});
+                                bool automatic = false, const HistorySnapshotPolicy &policy = {},
+                                const plugin_editor_save::Image* openEditors = nullptr);
 
     /// Explicit user removal of snapshot metadata; never an undo operation.
     Result removeSnapshot(std::int64_t snapshotId);

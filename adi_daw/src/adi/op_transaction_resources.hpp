@@ -106,7 +106,8 @@ private:
 ///
 /// Before mutation: validate closed schemas; reject duplicate hashes, malformed
 /// hashes, mismatched BLAKE3 content, unrepresentable SQLite byte lengths, or
-/// resources not referenced by a submitted nonclear device.loadState packet.
+/// resources not referenced by `hash` or `undoLiveHash` in a submitted
+/// device.loadState packet.
 /// Inside transaction before inverse/apply: existing blobs must have exact data
 /// and size; missing blobs are inserted. A later failure rolls insertion back.
 /// Row equality compares SQLite storage kind and exact typed contents (including

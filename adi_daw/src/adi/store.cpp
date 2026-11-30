@@ -2,6 +2,7 @@
 
 #include "adi/store.hpp"
 #include "adi/appdata.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/gesture_navigation_detail.hpp"
@@ -243,6 +244,11 @@ const std::vector<MigrationStep>& migrationSteps() {
                  "clip_slots_validate_insert", "clip_slots_validate_update",
                  "clips_validate_session_insert", "clips_validate_session_update",
                  "scenes_delete_clips"}});
+        if constexpr (kUserVersion >= kFadeSchemaUserVersion)
+            released.push_back({kFadeSchemaUserVersion % 1000,
+                {"auto_fade_settings", "clip_volume_envelopes", "clip_volume_mark_essential",
+                 "clip_volume_unmark_essential", "clip_fade_shapes", "clip_fade_shapes_mark_essential",
+                 "clip_fade_shapes_unmark_essential"}});
         return released;
     }();
     return steps;
@@ -610,7 +616,8 @@ std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& 
 }
 
 std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, StoreError& err,
-                                           bool readOnly, bool exclusive) {
+                                           bool readOnly, bool exclusive,
+                                           const media::FileIdentity* expectedPublished) {
     if(audio::onAudioThread){err=StoreError::CannotOpen;return nullptr;}
     std::shared_ptr<media::ProjectFileLease> lease;
     std::error_code leaseError;
@@ -622,6 +629,10 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
                 ? StoreError::ExclusiveAccessRequired : StoreError::CannotOpen;
             return nullptr;
         }
+    }
+    if (expectedPublished && (!lease || !lease->adoptPublished(*expectedPublished))) {
+        err = StoreError::CannotOpen;
+        return nullptr;
     }
     std::unique_ptr<SQLite::Database> db;
     try {
@@ -765,6 +776,18 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
+            const char* fadeTable = nullptr;
+            if (ns == "org.adidaw.clip-volume" && key == "envelopes")
+                fadeTable = clip_volume::kTable;
+            else if (ns == "org.adidaw.clip-fade-shapes" && key == "shapes")
+                fadeTable = "clip_fade_shapes";
+            if (fadeTable && readerVersion >= minimum && rows.getColumn(3).getString() == "project" &&
+                rows.getColumn(4).isNull()) {
+                SQLite::Statement schema(*db_, "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");
+                schema.bind(1, fadeTable);
+                if (schema.executeStep())
+                    continue;
+            }
             problem += problem.empty() ? "Unsupported essential project extension " : ", ";
             problem += ns + "/" + key;
             if (minimum > 0)

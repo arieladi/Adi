@@ -14,6 +14,7 @@
 #include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/ui/arm_edits.hpp"
@@ -54,9 +55,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     ~ProjectDocument() override;
     // New (`create`) captures the registry's recording defaults for its four tracks in the history's
     // root (`Store::createNewProject`'s four-argument form, #397, N31) when `defaults` is given.
+    // A template that cannot be opened falls back to that built-in Set and returns a notice in `error`.
     static std::unique_ptr<ProjectDocument> open(const std::filesystem::path &, bool create,
                                                  engine::DeviceLoader, std::string &error,
-                                                 const RecordingDefaults *defaults = nullptr);
+                                                 const RecordingDefaults *defaults = nullptr,
+                                                 const std::filesystem::path &templatePath = {});
     // A candidate remains private until its graph and view agree. Advance and
     // destroy this job on the document owner, between message loop turns.
     class OpenJob {
@@ -72,22 +75,27 @@ class ProjectDocument final : public engine::BlockProcessor {
 
       private:
         friend class ProjectDocument;
-        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *);
+        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *,
+                std::filesystem::path templatePath);
         void prepare();
         void fail(std::string reason);
 
         std::filesystem::path path_;
+        std::filesystem::path templatePath_;
         bool create_;
         engine::DeviceLoader loader_;
         std::optional<RecordingDefaults> defaults_;
         std::unique_ptr<ProjectDocument> document_;
+        std::optional<media::FileIdentity> templateIdentity_;
+        std::string templateProblem_;
         Phase phase_ = Phase::preparing;
         std::size_t completedDevices_ = 0;
         std::size_t totalDevices_ = 0;
         std::string error_;
     };
     static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path &, bool create, engine::DeviceLoader,
-                                              const RecordingDefaults *defaults = nullptr);
+                                              const RecordingDefaults *defaults = nullptr,
+                                              const std::filesystem::path &templatePath = {});
     struct HistoryReload {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
@@ -159,6 +167,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Save, Export and Quit keep stored state for an unreadable plug-in and
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
+    bool beginPluginEditorState(std::int64_t deviceId);
+    bool endPluginEditorState(std::int64_t deviceId);
+    void abandonPluginEditorState(std::int64_t deviceId) noexcept;
+    [[nodiscard]] bool hasPluginEditorState(std::optional<std::int64_t> deviceId = {}) const noexcept;
     const std::string &pluginStateWarning() const noexcept { return pluginStateWarning_; }
     // Stopped export holds the owner gate while awaiting Stop. Wait for the
     // driver's acknowledgement before capturing the device state and pinning.
@@ -401,6 +413,21 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool loadSampleInstrument(std::int64_t track, const std::filesystem::path &file, std::int64_t nowUtc);
     bool assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc);
     bool clearSample(std::int64_t device, std::int32_t slot);
+    struct SampleEditJob {
+        std::filesystem::path project, file;
+        std::int64_t device = 0;
+        std::int32_t slot = 0;
+        std::int64_t importedUtc = 0;
+        double rate = 48000.0;
+        std::optional<std::int64_t> head;
+        std::optional<std::size_t> colorCabSize;
+    };
+    [[nodiscard]] SampleEditJob sampleEditJob(std::int64_t device, std::int32_t slot,
+                                             const std::filesystem::path &file, std::int64_t nowUtc) const;
+    [[nodiscard]] SampleEditJob colorCabSizeJob(std::int64_t device, std::size_t size) const;
+    // Worker only reads its own project connection. Applying the result stays on the owner thread.
+    [[nodiscard]] static PreparedSampleAssignment captureSampleEdit(const SampleEditJob &);
+    bool applySampleEdit(PreparedSampleAssignment, const SampleEditJob &);
     // The parameter glue's counters (for the tests: a sample's state reached the live device).
     const engine::ParamOps::Stats &parameterStats() const noexcept { return parameterOps_.stats(); }
     std::vector<engine::PendingParameterGesture> pendingParameterGestures() const {
@@ -464,6 +491,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     WaveformCache &waveforms() noexcept { return waveforms_; }
 
   private:
+    bool commitSampleEdit(PreparedSampleAssignment);
     SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
                                                     const std::filesystem::path &, std::int64_t nowUtc,
                                                     std::string_view expectedHash);
@@ -485,7 +513,16 @@ class ProjectDocument final : public engine::BlockProcessor {
     // The clock the capture's timers run on: steady milliseconds, the same for the timer's drain
     // and for a gesture, so a gesture's quiet timer and its End agree.
     static std::int64_t captureNowMs() noexcept;
-    bool capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort);
+    bool capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
+                                std::vector<engine::ParamOps::PluginEditorState>* fileEditors = nullptr,
+                                engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle);
+    bool settlePluginEditors();
+    std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);
+    bool saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState>);
+    bool recoverOpenPluginEditorStates();
+    void clearOpenPluginEditorSave(std::int64_t);
+    StoreFileResult prepareFileSaveWithOpenEditors(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
+        StoreFileCollision, const media::FileIdentity*, StoreCopyPolicy = StoreCopyPolicy::share);
     bool markStalePluginStates(std::span<const std::int64_t> stale, bool complete);
     // What the drain and a gesture both do with the requests the capture appended: the state
     // blobs first (ADR-0142), then ONE transaction, then the session follows. Nothing appended

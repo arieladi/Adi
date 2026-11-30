@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/audio/warp_map.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_fade_shapes_schema_sql.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/automation.hpp"
@@ -10,10 +17,14 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/history.hpp"
+#include "adi/history_compaction.hpp"
+#include "adi/freeze_fingerprint.hpp"
+#include "adi/material_commands.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj_store.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/warp_commands.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <array>
@@ -40,6 +51,318 @@ struct Project {
     bool fade(Payload value){OpRequest request;request.opType="clip.setFades";request.payload=std::move(value);return OpJournal(*store).commit(request).ok;}
     const ClipNode& clip(const Snapshot& snapshot,std::size_t index=0){return *snapshot.tracks[0]->clips[index];}
 };
+void authoredManualFadeShapes() {
+    constexpr std::int64_t quarter=5765760;
+    Project fixture;
+    auto& store=*fixture.store;
+    auto& db=store.db();
+    if(!db.tableExists(clip_fade_shapes::kTable))
+        db.exec(std::string(kClipFadeShapesSchemaSql));
+    db.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'fade-shapes',48000,48000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
+    const engine::FadeShape authored{{0,0,0}, {0.2,0.08,-0.9}, {0.4,0.5,0.5},
+                                     {0.8,0.7,-0.25}, {1,1,0}};
+    if(!fixture.fade({{"id",7},{"in",{{"ticks",quarter/2},{"startTicks",quarter/8}}},
+                                  {"out",{{"ticks",quarter/8}}}}))
+        throw std::runtime_error("prepare fixture fade handles");
+    const auto pin=[&] {
+        return db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=7").getInt64();
+    };
+    const auto oldPin=pin();
+    const auto before=SnapshotBuilder::fromStore(store);
+    History history(store);
+    check(fixture.fade({{"id",7},{"in",{{"shape",clip_fade_shapes::payload(authored)}}}}) &&
+          pin()==oldPin && clip_fade_shapes::read(db,7)[0]==authored,
+          "authoring several fade points preserves the existing source clock and handles");
+    const auto withShape=SnapshotBuilder::fromStore(store,*before);
+    check(fixture.clip(*withShape).manualFadeShapes && (*fixture.clip(*withShape).manualFadeShapes)[0]==authored &&
+          fixture.clip(*withShape).fadeInHandles==fixture.clip(*before).fadeInHandles &&
+          history.undo().ok && clip_fade_shapes::read(db,7)[0].empty() &&
+          history.redo().ok && pin()==oldPin && clip_fade_shapes::read(db,7)[0]==authored,
+          "the snapshot publishes custom fade points with exact Undo and Redo");
+    auto bent=authored;
+    bent[1].tension=0.9;
+    const std::array<std::int64_t,1> selected{7};
+    clip_edit::FadeChange bend;
+    bend.in.emplace().shape=bent;
+    const auto shaped=clip_edit::prepareSetFades(store,selected,bend);
+    check(shaped.ok && clip_edit::commitPrepared(store,shaped).ok && pin()==oldPin &&
+          clip_fade_shapes::read(db,7)[0]==bent &&
+          engine::clipFadeShape(0.3,1,{},bent)<engine::clipFadeShape(0.3,1,{},authored) &&
+          engine::clipFadeShape(0.4,1,{},bent)==0.5,
+          "bending one segment changes its ramp between anchors and leaves endpoints and handles in place");
+    auto invalid=bent;
+    invalid[2].position=invalid[1].position;
+    const auto head=OpJournal(store).headSeq();
+    check(!fixture.fade({{"id",7},{"in",{{"shape",clip_fade_shapes::payload(authored)}}},
+                                  {"out",{{"shape",clip_fade_shapes::payload(invalid)}}}}) &&
+          OpJournal(store).headSeq()==head && clip_fade_shapes::read(db,7)[0]==bent,
+          "duplicate points refuse the whole two-sided fade edit");
+    const std::array<std::int64_t,1> other{9};
+    const auto copy=clip_edit::copyFades(store,7);
+    const auto paste=clip_edit::preparePasteFades(store,other,copy);
+    check(copy.ok && paste.ok && clip_edit::commitPrepared(store,paste).ok &&
+          clip_fade_shapes::read(db,9)[0]==bent && history.undo().ok,
+          "Copy and Paste Fades preserve normalized custom points in one edit");
+    const auto split=clip_edit::prepareSplit(store,7,18,{0,quarter/4},48000);
+    check(split.ok && clip_edit::commitPrepared(store,split).ok &&
+          clip_fade_shapes::read(db,7)[0]==bent && clip_fade_shapes::read(db,18)[0]==bent &&
+          history.undo().ok && clip_fade_shapes::read(db,18)[0].empty(),
+          "splitting within a custom fade keeps its original ramp on both source-clock pieces");
+    const auto removed=clip_edit::prepareRemoveFades(store,selected,clip_edit::FadeEdge::In);
+    check(removed.ok && clip_edit::commitPrepared(store,removed).ok && clip_fade_shapes::read(db,7)[0].empty() &&
+          db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=7").getInt64()==quarter/8 &&
+          history.undo().ok && clip_fade_shapes::read(db,7)[0]==bent,
+          "Remove Fade In clears only that side and its custom ramp, which Undo restores");
+}
+void authoredClipVolumeEnvelope() {
+    using namespace clip_volume;
+    constexpr std::int64_t quarter = 5765760;
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    OpJournal journal(store);
+    History history(store);
+    const Envelope shape{{500, -24, 0.8}, {48500, 12}};
+    check(readProject(store).empty() && gain(read(store, 7), 800) == 1.0 &&
+              !journal.commit(set(7, shape)).ok,
+          "legacy schema reads unit clip volume and refuses unsupported writes");
+    db.exec(std::string(kClipVolumeSchemaSql));
+    db.exec("INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+            "VALUES(70,'clip-volume-source','source.wav',48000,1,49000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000);"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Unrelated'),(90,'master','Main');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(10,22,'audio',0,5765760);"
+            "INSERT INTO extensions(id,ns,key) VALUES(40,'example.unrelated','data')");
+    const auto markerCount = [&] {
+        return db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-volume' "
+                             "AND key='envelopes' AND criticality='essential'").getInt();
+    };
+    const auto state = [&] { return history_detail::checkpointState(store); };
+    const auto initial = state();
+    auto invalidShape = shape;
+    invalidShape[1].db = 12.1;
+    const std::array invalidBatch{set(7, shape), set(10, invalidShape)};
+    check(!journal.commit(invalidBatch).ok && !journal.commit(set(8, shape)).ok &&
+              readProject(store).empty() && markerCount() == 0 && state() == initial,
+          "a malformed envelope or non-audio target leaves the whole edit and marker unchanged");
+    freeze::FingerprintSpec spec;
+    spec.root = 21;
+    const auto withoutVolume = freeze::fingerprint(store, spec).hash;
+    const std::array editBoth{set(7, shape), set(10, shape)};
+    const auto edited = journal.commit(editBoth);
+    check(edited.ok && read(store, 7) == shape && readProject(store).size() == 2 &&
+              markerCount() == 1 && store.essentialExtensionProblem().empty() &&
+              freeze::fingerprint(store, spec).hash != withoutVolume,
+          "a batch persists both source curves, one essential marker, and audible freeze provenance");
+    if (!edited.ok) throw std::runtime_error(edited.error);
+    const auto recorded = state();
+    check(history.undo().ok && state() == initial && markerCount() == 0 &&
+              history.redo().ok && state() == recorded,
+          "one Undo and Redo round-trip both envelopes and the derived marker exactly");
+    {
+        SQLite::Transaction restore(db);
+        history_detail::installCheckpoint(store, recorded);
+        restore.commit();
+    }
+    check(state() == recorded && markerCount() == 1,
+          "history checkpoint restores the original marker once, with its original id");
+    check(journal.commit(set(10, {})).ok && markerCount() == 1 && readProject(store).size() == 1,
+          "removing an unrelated curve keeps the clip's own volume and project marker");
+
+    const auto duplicate = clip_edit::prepareDuplicate(store, 7, 17, 21, {0, 3*quarter}, 48000);
+    check(duplicate.ok && clip_edit::commitPrepared(store, duplicate).ok &&
+              read(store, 17) == shape && history.undo().ok && read(store, 17).empty(),
+          "ordinary clip duplication gives the copy its own identical envelope");
+    OpRequest trim;
+    trim.opType = "clip.resize";
+    trim.payload = {{"id", 7}, {"pos", 0}, {"length", quarter/2}};
+    check(journal.commit(trim).ok && read(store, 7) == shape &&
+              history.undo().ok && read(store, 7) == shape,
+          "shortening and re-expanding a clip retain its hidden source points");
+    const auto split = clip_edit::prepareSplit(store, 7, 18, {0, quarter/2}, 48000);
+    const auto divided = clip_edit::commitPrepared(store, split);
+    check(split.ok && divided.ok, "audio split journals a boundary knot beside the clip geometry");
+    if (!divided.ok) throw std::runtime_error(divided.error);
+    const auto first = read(store, 7);
+    const auto second = read(store, 18);
+    bool same = first.size() == 3 && second == first && std::abs(first[1].sourceFrame - 12500) < 1e-6 &&
+                first[0].curveSlice.has_value() && first[1].curveSlice.has_value();
+    for (double frame = 500; frame <= 48500; frame += 100.0)
+        same = same && std::abs(decibels(shape, frame) - decibels(first, frame)) < 1e-9;
+    check(same && history.undo().ok && read(store, 7) == shape && read(store, 18).empty() &&
+              history.redo().ok && read(store, 7) == first && read(store, 18) == second,
+          "the split preserves the complete bend on both pieces and round-trips via history");
+    if (!history.undo().ok) throw std::runtime_error("could not undo fixture split");
+
+    const std::array<std::int64_t, 1> selected{7};
+    const auto reverse = clip_edit::prepareReverse(store, selected, {}, 48000);
+    check(reverse.ok && clip_edit::commitPrepared(store, reverse).ok && read(store, 7) == shape &&
+              db.execAndGet("SELECT reverse FROM audio_clips WHERE clip_id=7").getInt() == 1 &&
+              history.undo().ok,
+          "Reverse traverses the same physical points with the reversed audio");
+
+    const std::array markers{WarpMarker{0,0}, WarpMarker{24000,quarter/4}, WarpMarker{48000,quarter}};
+    const auto map = audio::writeWarpMap(markers, 48000);
+    if (!map) throw std::runtime_error("could not prepare fixture Warp map");
+    SQLite::Statement fixtureMap(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=? WHERE clip_id=7");
+    fixtureMap.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+    fixtureMap.exec();
+    const auto stretch = clip_edit::prepareStretchWarpedClip(store, 7, 0, 2*quarter, 48000);
+    check(stretch.ok && clip_edit::commitPrepared(store, stretch).ok && read(store, 7) == shape &&
+              history.undo().ok && read(store, 7) == shape,
+          "stretching a Warp map retains the authored forward physical coordinates");
+    const auto warpSplit = clip_edit::prepareSplit(store, 7, 18, {0, quarter/4}, 48000);
+    const auto warped = clip_edit::commitPrepared(store, warpSplit);
+    const auto warpedCurve = read(store, 18);
+    check(warpSplit.ok && warped.ok && warpedCurve.size() == 3 && warpedCurve[1].sourceFrame == 24500 &&
+              history.undo().ok && read(store, 7) == shape,
+          "a Warp split resolves the cut through the nonuniform original marker map");
+    OpRequest remove;
+    remove.opType = "track.delete";
+    remove.payload = {{"id", 21}};
+    check(journal.commit(remove).ok && markerCount() == 0 && readProject(store).empty() &&
+              history.undo().ok && read(store, 7) == shape && markerCount() == 1,
+          "track deletion cascades its owned envelope and Undo restores it and the essential marker");
+}
+void clipVolumeThroughFirstBeatWarp() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec(std::string(kClipVolumeSchemaSql));
+    const auto file = project.temporary.path() / "leading.wav";
+    constexpr std::size_t leading = 1234;
+    std::vector<float> pcm(44100 + leading, 0.0f);
+    for (std::size_t beat = 0; beat < 4; ++beat)
+        pcm[leading + 11025 * beat] = 1.0f;
+    {
+        audio::WavWriter writer(file, 44100, 1, audio::WavFormat::Float32);
+        writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
+        writer.close();
+    }
+    clip_edit::ImportOptions import;
+    import.source = file;
+    import.track = 21;
+    import.clipId = 19;
+    import.mediaId = 90;
+    import.at = {0, 5765760};
+    auto preparedImport = clip_edit::prepareImportAudio(store, import, 48000);
+    const auto added = clip_edit::commitMaterial(store, preparedImport);
+    if (!added.ok) throw std::runtime_error(added.error);
+    const clip_volume::Envelope shape{{0, -18}, {static_cast<double>(leading), -6}, {20000, -12}};
+    const auto edited = OpJournal(store).commit(clip_volume::set(19, shape));
+    if (!edited.ok) throw std::runtime_error(edited.error);
+    clip_edit::WarpOptions warp;
+    warp.analysis.tempoHint = 240;
+    const auto warped = clip_edit::commitPrepared(store, clip_edit::prepareSetWarp(store, 19, warp, 48000));
+    check(warped.ok && db.execAndGet("SELECT src_start_frames FROM audio_clips WHERE clip_id=19").getInt64() ==
+              static_cast<std::int64_t>(leading) && clip_volume::read(store, 19) == shape &&
+              clip_volume::decibels(clip_volume::read(store, 19), static_cast<double>(leading)) == -6.0 &&
+              History(store).undo().ok && clip_volume::read(store, 19) == shape,
+          "Auto-Warp's first-beat trim keeps both the first audible knot and hidden leading point at their file frames");
+}
+void selectedClipVolumeLevelMove() {
+    using namespace clip_volume;
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec(std::string(kClipVolumeSchemaSql));
+    db.exec("DELETE FROM tempo_map;"
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(5765760,60,0);"
+            "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'level-move',48000,49000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000),(9,70,1000,48000);"
+            "UPDATE clips SET fade_in_ticks=200,fade_out_ticks=500 WHERE id=7;"
+            "UPDATE clips SET pos_ticks=5765760 WHERE id=9;"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(11,21,'audio',1,500000000,1000);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(12,21,'audio',11531520,1000)");
+    Envelope bent{{500, -18, 0.7}, {20500, 2}};
+    if (!subdivide(bent, 10500)) throw std::runtime_error("could not prepare a fixture bend");
+    const Envelope wide{{50, -149, -0.75}, {510, 10}};
+    const std::array original{set(7, bent), set(11, wide)};
+    OpJournal journal(store);
+    History history(store);
+    if (!journal.commit(original).ok) throw std::runtime_error("could not author fixture clip curves");
+
+    const std::array<std::int64_t, 4> audio{9, 7, 11, 9};
+    const auto move = clip_edit::prepareVolumeLevelMove(store, audio, 6);
+    const auto moved = clip_edit::commitPrepared(store, move);
+    const auto bentUp = read(store, 7);
+    const auto clamped = read(store, 11);
+    const auto unityUp = read(store, 9);
+    check(moved.ok && move.requests.size() == 3 && bentUp.size() == bent.size() &&
+              bentUp[0].curveSlice.has_value() && bentUp[1].curveSlice.has_value() &&
+              std::abs(decibels(bentUp, 8200) - (decibels(bent, 8200) + 6.0)) < 1e-9 &&
+              unityUp == Envelope{{1000, 6}} && clamped.size() == 2 && clamped.back().db == kMaxDb &&
+              decibels(clamped, 200) < decibels(clamped, 400) && read(store, 12).empty() &&
+              db.execAndGet("SELECT fade_in_ticks=200 AND fade_out_ticks=500 FROM clips WHERE id=7").getInt() == 1,
+          "a parallel dB move preserves independent curve shapes, bounds, absolute frames, fades and unselected clips");
+    if (!moved.ok) throw std::runtime_error(moved.error);
+    check(history.undo().ok && read(store, 7) == bent && read(store, 11) == wide && read(store, 9).empty() &&
+              history.redo().ok && read(store, 7) == bentUp && read(store, 11) == clamped && read(store, 9) == unityUp,
+          "one Undo and Redo restore the full selected volume move");
+    if (!history.undo().ok) throw std::runtime_error("could not reset fixture clip volume");
+
+    const std::array<std::int64_t, 4> graded{12, 11, 7, 9};
+    const auto gradedMove = clip_edit::prepareVolumeLevelMove(store, graded, -12, true);
+    const auto gradedResult = clip_edit::commitPrepared(store, gradedMove);
+    check(gradedResult.ok && read(store, 7) == bent && read(store, 9) == Envelope{{1000, -4}} &&
+              read(store, 12) == Envelope{{0, -12}} && decibels(read(store, 11), 510) == 6.0 &&
+              decibels(read(store, 11), 50) == kMinDb &&
+              history.undo().ok && read(store, 7) == bent && read(store, 9).empty() &&
+              read(store, 11) == wide && read(store, 12).empty(),
+          "Shift uses elapsed project time across tempo changes and gives tied musical and linear starts the same delta");
+    const auto stale = clip_edit::prepareVolumeLevelMove(store, audio, 1);
+    const Envelope ceiling{{0, kMaxDb}};
+    if (!journal.commit(set(12, ceiling)).ok) throw std::runtime_error("could not author fixture volume ceiling");
+    const auto head = journal.headSeq();
+    const std::array<std::int64_t, 1> ceilingClip{12};
+    const auto blocked = clip_edit::prepareVolumeLevelMove(store, ceilingClip, 10);
+    const std::array<std::int64_t, 2> invalid{7, 8};
+    check(blocked.ok && blocked.requests.empty() && clip_edit::commitPrepared(store, blocked).ok &&
+              !clip_edit::prepareVolumeLevelMove(store, invalid, 1).ok &&
+              clip_edit::commitPrepared(store, stale).stale && journal.headSeq() == head && read(store, 7) == bent,
+          "saturation no-op, stale preparation and non-audio targets leave the history head and other curves unchanged");
+}
+void copyClipVolumeWindows() {
+    using namespace clip_volume;
+    Project project;
+    auto& store = *project.store;
+    store.db().exec(std::string(kClipVolumeSchemaSql));
+    store.db().exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(11,21,'audio',0,10000);"
+                    "UPDATE clips SET gain_db=-3,fade_in_ticks=200,fade_out_ticks=500 WHERE id=9");
+    Envelope original{{50, -30, 0.6}, {125, -12, -0.3}, {325, 0, 0.9}, {475, 6}, {550, 12}};
+    if (!subdivide(original, 275)) throw std::runtime_error("could not split the fixture bend");
+    OpJournal journal(store);
+    const Envelope former{{900, -5}};
+    const std::array initial{set(7, original), set(9, former)};
+    if (!journal.commit(initial).ok) throw std::runtime_error("could not author copy fixture curves");
+
+    const CopyWindow source{100, 500, 1000};
+    const auto atStart = copy(original, source, {1000, 1150, 500}, CopyMode::FromStart);
+    const auto longer = copy(original, source, {1000, 1400, 500}, CopyMode::FromStart);
+    const auto fit = copy(original, source, {2100, 1700, 500}, CopyMode::FitToClip);
+    bool matches = atStart.droppedPoints == 1 && fit.droppedPoints == 0 && longer.droppedPoints == 0 &&
+        atStart.points.size() == 5 && atStart.points.front().sourceFrame == 1000 &&
+        atStart.points.back().sourceFrame == 1150 && longer.points.back().sourceFrame == 1200 &&
+        fit.points.front().sourceFrame == 1700 && fit.points.back().sourceFrame == 2100;
+    for (double frame = 100; frame <= 500; frame += 5) {
+        if (frame <= 400) {
+            const auto target = 1000 + 0.5 * (frame - 100);
+            matches = matches && std::abs(decibels(atStart.points, target) - decibels(original, frame)) < 1e-9;
+        }
+        const auto reflected = 2100 - (frame - 100);
+        matches = matches && std::abs(decibels(fit.points, reflected) - decibels(original, frame)) < 1e-9;
+    }
+    check(matches, "from-start copy keeps elapsed source distance and counts clipped knots, while fit reflects the complete bent shape");
+    const std::array replacements{set(9, atStart.points), set(11, fit.points)};
+    const auto pasted = journal.commit(replacements);
+    History history(store);
+    check(pasted.ok && read(store, 9) == atStart.points && read(store, 11) == fit.points && read(store, 7) == original &&
+              store.db().execAndGet("SELECT gain_db=-3 AND fade_in_ticks=200 AND fade_out_ticks=500 FROM clips WHERE id=9").getInt() == 1 &&
+              history.undo().ok && read(store, 9) == former && read(store, 11).empty() &&
+              history.redo().ok && read(store, 9) == atStart.points && read(store, 11) == fit.points,
+          "a single copy batch changes only destination volume envelopes and restores them together in Undo and Redo");
+}
 void nativePlacement() {
     Project p;
     auto& db = p.store->db();
@@ -193,6 +516,166 @@ void refusalAndCurves() {
     check(p.fade({{"id",7},{"in",{{"ticks",8000000},{"curve",5},{"tension",0.5}}}}),"linear clip fade bound integrates variable tempo");
     check(!p.fade({{"id",7},{"in",{{"ticks",9000000}}}}),"linear clip fade refuses length beyond integrated span");
 }
+void manualFadeCommands() {
+    using namespace adi::clip_edit;
+    constexpr auto q = textproj::kPPQ;
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM clips; INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Other')");
+    SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(?,?,'audio',?,?)");
+    const auto add = [&](std::int64_t id, std::int64_t track, std::int64_t at, std::int64_t span) {
+        clip.bind(1, id); clip.bind(2, track); clip.bind(3, at); clip.bind(4, span);
+        clip.exec(); clip.reset();
+    };
+    add(40, 21, 0, 8 * q);
+    add(41, 21, 4 * q, 4 * q);
+    add(42, 22, 4 * q, 2 * q);
+    add(43, 22, 12 * q, 5 * q);
+    const auto fade = [&](std::int64_t id, bool in) {
+        SQLite::Statement read(db, in ? "SELECT fade_in_ticks FROM clips WHERE id=?" : "SELECT fade_out_ticks FROM clips WHERE id=?");
+        read.bind(1, id);
+        return read.executeStep() ? read.getColumn(0).getInt64() : std::int64_t{-1};
+    };
+    const auto command = [&](const PreparedEdit &edit) {
+        const auto result = commitPrepared(store, edit);
+        if (!result.ok) std::printf("  fade command: %s\n", result.error.c_str());
+        return result.ok;
+    };
+    const std::array<std::int64_t, 5> selection{43, 42, 40, 41, 41};
+    FadeSideEdit side;
+    side.length = TimePoint{0, q};
+    FadeChange change;
+    change.in = side;
+    const auto before = digestProject(store).text;
+    check(command(prepareSetFades(store, selection, change)) && fade(40, true) == q && fade(41, true) == q &&
+              fade(42, true) == q && fade(43, true) == q &&
+              db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=40").getInt() == 4,
+          "plain fade sharing applies the same length and a smooth curve on every selected audio clip");
+    const auto after = digestProject(store).text;
+    History history(store);
+    check(prepareSetFades(store, selection, change).requests.empty() && history.nextUndo() &&
+              history.nextUndo()->opCount == 4 && history.undo().ok && digestProject(store).text == before &&
+              history.redo().ok && digestProject(store).text == after && history.undo().ok,
+          "duplicate picks change one side once, a no-op adds nothing, and one Undo restores all clip rows");
+
+    change.in->length = TimePoint{0, 3 * q};
+    change.relation = fadeDragRelation(true);
+    check(command(prepareSetFades(store, selection, change)) && fade(40, true) == q &&
+              fade(41, true) == 5 * q / 3 && fade(42, true) == 5 * q / 3 && fade(43, true) == 3 * q,
+          "the factory Shift relation grades by time across tracks, with ties getting the same length");
+    check(history.undo().ok, "undo graded length");
+    change.gradeReversed = true;
+    check(command(prepareSetFades(store, selection, change)) && fade(40, true) == 3 * q &&
+              fade(41, true) == 7 * q / 3 && fade(42, true) == 2 * q && fade(43, true) == q,
+          "grading toward the left reverses the end points and respects each clip's length");
+    check(history.undo().ok, "undo reverse grading");
+    change.gradeReversed = false;
+
+    check(fadeDragRelation(false, FadeRelation::ToNextClip) == FadeRelation::SameLength &&
+              fadeDragRelation(true, FadeRelation::ToPointer) == FadeRelation::ToPointer &&
+              fadeDragRelation(true, FadeRelation::ToNextClip) == FadeRelation::ToNextClip,
+          "the Shift preference affects Shift drags only and can follow the pointer or the next clip");
+    change.relation = fadeDragRelation(true, FadeRelation::SameShare);
+    change.in->length = TimePoint{0, q};
+    check(!prepareSetFades(store, selection, change, 9999).ok && command(prepareSetFades(store, selection, change, 40)) &&
+              fade(40, true) == q && fade(41, true) == q / 2 && fade(42, true) == q / 4,
+          "Same Share uses the selected reference clip's fraction and validates its identity");
+    check(history.undo().ok, "undo fractional fades");
+
+    const std::array<std::int64_t, 2> tied{41, 42};
+    change.relation = FadeRelation::ToPointer;
+    change.pointer = TimePoint{0, 5 * q};
+    change.in->start = TimePoint{0, 0};
+    check(command(prepareSetFades(store, tied, change)) && fade(41, true) == q && fade(42, true) == q &&
+              fade(40, true) == 0 &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 0,
+          "fades to the pointer align their peak and retain each explicit zero handle");
+    check(history.undo().ok, "undo the pointer fade");
+    change.in->start.reset();
+
+    const std::array<std::int64_t, 1> first{40}, last{43};
+    change.out = std::exchange(change.in, std::nullopt);
+    change.relation = FadeRelation::ToNextClip;
+    check(command(prepareSetFades(store, first, change)) && fade(40, false) == 4 * q &&
+              prepareSetFades(store, last, change).requests.empty(),
+          "To Next Clip uses the following clip on the same track and skips clips without a follower");
+    check(history.undo().ok, "undo fade to the next clip");
+
+    change.relation = FadeRelation::SameLength;
+    change.in = side;
+    change.in->start = TimePoint{0, q / 4};
+    change.in->curve = 5;
+    change.in->tension = 0.3;
+    change.out->length = TimePoint{0, q / 2};
+    const auto stale = prepareSetFades(store, first, change);
+    check(command(prepareSetFades(store, first, change)) && !commitPrepared(store, stale).ok,
+          "prepared fade edits cannot overwrite a newer head");
+    const auto copied = copyFades(store, 40);
+    check(copied.ok && command(preparePasteFades(store, tied, copied)) && fade(41, true) == q && fade(42, false) == q / 2 &&
+              db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.3 &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=42").getInt64() == 125000000,
+          "copy/paste keeps both fades, independent handles, and the curve and tension");
+    check(command(prepareRemoveFades(store, tied, FadeEdge::In)) && fade(41, true) == 0 && fade(41, false) == q / 2 &&
+              history.undo().ok && fade(41, true) == q,
+          "Remove Fade In leaves Fade Out intact and the whole removal is one step");
+    check(command(prepareRepeatFade(store, last, change)) && fade(43, true) == q && fade(43, false) == q / 2,
+          "Repeat Fade applies the saved change to a different selection");
+    change.onlyWithoutFades = true;
+    check(prepareSetFades(store, selection, change).requests.empty(), "only clips without fades skips previously faded clips");
+
+    FadeChange linked;
+    linked.out = side;
+    linked.linkLengthsFrom = FadeEdge::Out;
+    check(command(prepareSetFades(store, first, linked)) && fade(40, true) == q + q / 4 && fade(40, false) == q &&
+              db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=40").getDouble() == 0.3,
+          "linked lengths share the ramp width and keep independent zero handles and shapes");
+    check(history.undo().ok && fade(40, true) == q && fade(40, false) == q / 2, "Undo restores both linked lengths");
+    linked.out->length = TimePoint{0, 8 * q};
+    check(command(prepareSetFades(store, first, linked)) && fade(40, true) >= 4 * q - 1 &&
+              fade(40, true) + fade(40, false) <= 8 * q &&
+              std::abs((fade(40, true) - q / 4) - fade(40, false)) <= 1,
+          "linked ramp widths are jointly clamped inside the clip");
+}
+
+void manualCrossfades() {
+    using namespace adi::clip_edit;
+    constexpr auto q = textproj::kPPQ;
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM clips; INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(40,21,'audio',0,23063040),(41,21,'audio',23063040,23063040)");
+    const std::array<std::int64_t, 2> pair{41, 40};
+    const auto touching = prepareCrossfade(store, pair);
+    check(!touching.ok && touching.error.find("only touch") != std::string::npos && !History(store).canUndo(),
+          "touching clips are diagnosed without manufacturing two separate edge fades");
+    db.exec("UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=1000000000,length_ns=2000000000 WHERE id=41");
+    const auto before = digestProject(store).text;
+    const auto crossfade = prepareCrossfade(store, pair, TimePoint{0, 8 * q});
+    const auto committed = commitPrepared(store, crossfade);
+    check(committed.ok && db.execAndGet("SELECT out_begin_ns FROM clip_playback_details WHERE clip_id=40").getInt64() == 1000000000 &&
+              db.execAndGet("SELECT out_end_ns FROM clip_playback_details WHERE clip_id=40").getInt64() == 2000000000 &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 0 &&
+              db.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 1000000000,
+          "the two native ramps align and a longer request clamps to the real mixed-clock overlap");
+    const auto after = digestProject(store).text;
+    History history(store);
+    check(history.nextUndo() && history.nextUndo()->opCount == 2 && history.undo().ok && digestProject(store).text == before &&
+              history.redo().ok && digestProject(store).text == after && history.undo().ok,
+          "one Undo and Redo restores both source intervals exactly");
+    const auto shorter = prepareCrossfade(store, pair, TimePoint{1, 250000000}, 1);
+    check(commitPrepared(store, shorter).ok && db.execAndGet("SELECT out_begin_ns FROM clip_playback_details WHERE clip_id=40").getInt64() == 1375000000 &&
+              db.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 625000000,
+          "a shorter fade shares the same interval inside the overlap at both clip origins");
+    check(history.undo().ok, "undo the shorter crossfade");
+    db.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(27,'measured-edge',48000,96000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(40,27,24000),(41,27,96000)");
+    const auto silent = prepareCrossfade(store, pair);
+    check(!silent.ok && silent.error.find("no audio extends") != std::string::npos && silent.requests.empty(),
+          "silent placement beyond a measured source edge gives a reason and no crossfade");
+}
+
 void independentFadeHandles() {
     constexpr std::int64_t q=5765760;
     Project p;auto& db=p.store->db();
@@ -1657,4 +2140,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise opt-in stock DNS-SD with a UDP peer bound only to loopback."""
 
+import errno
 import socket
 import struct
 import subprocess
@@ -32,6 +33,22 @@ def reply(service, instance_label):
     )
 
 
+# The browser reads at most this many bytes of one datagram (maximumDatagram in
+# net_plugin_server.cpp); a longer one must be ignored.
+MAXIMUM_DATAGRAM = 9000
+
+
+def send_oversized(peer, good, client):
+    # One byte over the browser's limit stays under every system's own UDP
+    # limit (macOS refuses datagrams above 9216 bytes by default). If a system
+    # still refuses it, the packet never arrives, which is what is tested.
+    try:
+        peer.sendto(good + bytes(MAXIMUM_DATAGRAM + 1 - len(good)), client)
+    except OSError as error:
+        if error.errno != errno.EMSGSIZE:
+            raise
+
+
 def check_discovery(executable):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         peer.bind(("127.0.0.1", 0))
@@ -59,7 +76,7 @@ def check_discovery(executable):
                     foreign.sendto(reply(service, b"WrongSource"), client)
                 good = reply(service, b"Loopback")
                 peer.sendto(good[:-1], client)
-                peer.sendto(good + bytes(10000), client)
+                send_oversized(peer, good, client)
                 peer.sendto(good, client)
                 peer.sendto(good, client)
                 if browse.wait(5) != 0:

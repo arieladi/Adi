@@ -67,6 +67,7 @@ void validate(Store &store, bool source) {
     }
     validateGroups(store);
     const auto scopes = groups(store.db());
+    std::vector<std::int64_t> staleTracks;
     for (const auto &row : renders(store.db())) {
         const auto id = detail::signedInteger(row.at("track_id"));
         const auto flags = state(store.db(), id);
@@ -83,29 +84,34 @@ void validate(Store &store, bool source) {
                 media.getColumn(2).getInt64() != detail::signedInteger(row.at("channels")))
                 throw std::runtime_error("frozen media dimensions disagree with capture provenance");
         }
-        if (source) {
-            const auto model = rows::readModel(store);
-            const auto track = std::find_if(model.tracks.begin(), model.tracks.end(),
-                                            [id](const auto &t) { return t.id == id; });
-            const bool wholeGroup = scopes.contains(id);
-            if (track == model.tracks.end() ||
-                (wholeGroup
-                     ? track->kind != "group"
-                     : (track->kind != "audio" && track->kind != "midi" && track->kind != "instrument")))
-                throw std::runtime_error("whole-track cache requires a regular track");
-            const auto plan = engine::planGraph(model);
-            for (const auto &edge : plan.edges)
-                if (!wholeGroup && plan.nodes.at(edge.to).trackId == id)
-                    throw std::runtime_error(
-                        "whole-track freeze cannot retain live incoming audio or sidechain routing");
-            FingerprintSpec spec;
-            spec.root = id;
-            spec.subtree = wholeGroup;
-            if (fingerprint(store, spec).hash != row.at("fingerprint").get<std::string>())
+        const auto model = rows::readModel(store);
+        const auto track = std::find_if(model.tracks.begin(), model.tracks.end(),
+                                        [id](const auto &t) { return t.id == id; });
+        const bool wholeGroup = scopes.contains(id);
+        if (track == model.tracks.end() ||
+            (wholeGroup
+                 ? track->kind != "group"
+                 : (track->kind != "audio" && track->kind != "midi" && track->kind != "instrument")))
+            throw std::runtime_error("whole-track cache requires a regular track");
+        const auto plan = engine::planGraph(model);
+        for (const auto &edge : plan.edges)
+            if (!wholeGroup && plan.nodes.at(edge.to).trackId == id)
                 throw std::runtime_error(
-                    "frozen source changed; unfreeze before editing its material or devices");
-        }
+                    "whole-track freeze cannot retain live incoming audio or sidechain routing");
+        FingerprintSpec spec;
+        spec.root = id;
+        spec.subtree = wholeGroup;
+        const auto status = cacheMatch(row, fingerprint(store, spec));
+        if (status == CacheMatch::SourceChanged)
+            throw std::runtime_error("frozen source changed; unfreeze before editing its material or devices");
+        if (status == CacheMatch::VolumeStale)
+            staleTracks.push_back(id);
     }
+    store.frozenVolumeStaleTracks_ = std::move(staleTracks);
+}
+std::vector<std::int64_t> staleVolumeTracks(Store &store) {
+    validate(store);
+    return store.frozenVolumeStaleTracks_;
 }
 bool liveControlBatch(std::span<const OpRequest> requests) {
     // These controls are outside every ordinary track's Pre/PostFX caches.

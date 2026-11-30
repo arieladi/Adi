@@ -200,8 +200,22 @@ fetch_pinned() {
         printf '  %-18s by commit...  ' "$dir"
         if [ "$(git -C "$path" rev-parse HEAD 2>/dev/null || echo none)" != "$want" ]; then
             [ -d "$path/.git" ] || { git init -q "$path" && git -C "$path" remote add origin "$(repo_url "$repo")"; }
-            git -C "$path" fetch --depth 1 -q origin "$want" 2>/dev/null || true
-            git -C "$path" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD 2>/dev/null || true
+            # A fetch by commit can fail on a passing network fault; try it
+            # three times, and say why when all three fail, so the mismatch
+            # reported below is not the only trace of a failed download.
+            fetched=0
+            for attempt in 1 2 3; do
+                if fetch_error=$(git -C "$path" fetch --depth 1 -q origin "$want" 2>&1); then
+                    fetched=1
+                    break
+                fi
+                [ "$attempt" = 3 ] || sleep 5
+            done
+            if [ "$fetched" = 1 ]; then
+                git -C "$path" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD 2>/dev/null || true
+            else
+                printf '\n  fetch of %s at %s failed three times:\n%s\n' "$repo" "$want" "$fetch_error" >&2
+            fi
         fi
     elif [ -d "$path/.git" ]; then
         printf '  %-18s checking...   ' "$dir"

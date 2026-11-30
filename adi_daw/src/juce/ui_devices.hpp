@@ -25,6 +25,7 @@ class ClockedView : public juce::Component {
 class AdiRootComponent;
 class DeviceChainStrip;
 class SharedAnalysis;
+namespace builtin_card { struct Control; struct Profile; struct View; }
 // One parameter of the DAW-drawn panel (ADR-0150, ADR-0198): its name, a control
 // shaped as the plug-in declares it, and the plug-in's own text for the value.
 class ValueEntry;
@@ -35,7 +36,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     ParameterControl(DeviceChainStrip &, std::int64_t, const panel::Record &,
                      double defaultNormalized);
     ~ParameterControl() override;
-    void present(const panel::Record &, double defaultNormalized);
+    void present(const panel::Record &, double defaultNormalized, const char *authoredHelp = nullptr);
     void resized() override;
     void paint(juce::Graphics &) override;
     // Delete and Backspace remove a hosted Configure control or reset its value outside Configure.
@@ -59,14 +60,23 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     controls::PrimaryMouseControl<juce::ToggleButton> toggle;
     juce::ComboBox menu;
     std::function<bool(const std::string &, engine::ParamEventKind, double)> parameterGesture;
+    void setCardControl(const builtin_card::Control *, std::uint32_t colour = 0,
+                        juce::String readout = {}, std::function<void()> choose = {});
 
   private:
     bool gesture(engine::ParamEventKind, double);
     bool setOnce(double);
+    bool layoutCardControl();
+    void paintCardControl(juce::Graphics &);
+    void refreshCardChoices();
+    void chooseCardControl();
+    struct CardControl;
+    std::shared_ptr<CardControl> cardControl_;
     DeviceChainStrip &strip;
     const panel::Record *record = nullptr;
     double defaultValue = 0;
     juce::Label name, value;
+    const char *authoredHelp_ = nullptr;
     std::unique_ptr<ValueEntry> valueEntry_;
     int presentedMenuId_ = 0;
     std::int32_t menuSteps_ = 0;
@@ -77,6 +87,8 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
 class ActivatorButton final : public juce::ToggleButton {
   public:
     void paintButton(juce::Graphics &, bool over, bool down) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    std::function<bool(const juce::MouseEvent &)> deferMouseClick;
 };
 // Live's wrench in a plug-in device's title bar (manual 23.3): opens and closes the plug-in's own
 // window; lit while it is open.
@@ -104,10 +116,17 @@ class SampleTile final : public juce::Component,
                          public juce::DragAndDropTarget {
   public:
     struct DeclaredSlot { std::int32_t id; juce::String name; };
+    struct CardPlayback {
+        double start = 0., end = 1., length = 1., loopLength = 1.;
+        bool loop = false;
+        bool operator==(const CardPlayback &) const = default;
+    };
     SampleTile(DeviceChainStrip &, std::int64_t device, std::vector<DeclaredSlot>);
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
     bool isInterestedInFileDrag(const juce::StringArray &files) override { return !files.isEmpty(); }
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragExit(const juce::StringArray &) override;
@@ -118,11 +137,13 @@ class SampleTile final : public juce::Component,
     void itemDropped(const SourceDetails &) override;
     // Refresh the selected slot from the project snapshot.
     void refresh();
+    void setCardPresentation(bool compact, std::optional<CardPlayback> playback = {});
     // A file dropped: assigns the slot (one undo step), or says why not.
     bool drop(const juce::String &path);
     enum class State { Empty, Loaded, Missing };
     State state() const noexcept { return state_; }
     const juce::String &fileName() const noexcept { return fileName_; }
+    std::size_t colorCabSize() const noexcept;
     juce::Rectangle<int> fileNameBounds() const noexcept;
     juce::Rectangle<int> waveformBounds() const noexcept;
     juce::TextButton clear{"Clear"};
@@ -130,6 +151,7 @@ class SampleTile final : public juce::Component,
     HotSwapButton hotSwapButton;
     RevealSampleButton reveal;
     std::function<bool()> targetValid;
+    std::function<bool(const std::string &, engine::ParamEventKind, double)> cardTrimGesture;
     const std::int64_t device;
     std::int32_t slot;
     juce::String slotName;
@@ -137,10 +159,16 @@ class SampleTile final : public juce::Component,
   private:
     void choose(const DeclaredSlot &);
     void setDropPreview(bool);
+    void paintCardPlayback(juce::Graphics &) const;
+    int cardSideWidth() const noexcept;
     DeviceChainStrip &strip_;
     std::vector<DeclaredSlot> slots_;
     State state_ = State::Empty;
     bool dropPreview_ = false;
+    bool cardCompact_ = false;
+    std::optional<CardPlayback> cardPlayback_;
+    struct TrimDrag { std::string parameter; double initial; int origin; };
+    std::optional<TrimDrag> trimDrag_;
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
     WaveformCache *waveformsSeen_ = nullptr;
@@ -183,6 +211,8 @@ class DevicePanelView final : public juce::Component,
     juce::String getTooltip() override;
     bool frameEqSpectrum(const std::shared_ptr<SharedAnalysis> &);
     void releaseEqSpectrum();
+    bool setBuiltinCardOpened(bool);
+    bool builtinCardOpened() const noexcept;
     void frameLimiterReduction(
         const std::function<mix::limiter::ReductionMailbox::Lease(const DevicePanelData &)>* observer);
     void releaseLimiterReduction();
@@ -222,7 +252,7 @@ class DevicePanelView final : public juce::Component,
     // Rename (Ctrl/Cmd+R, the menu): edit the name in the title bar, as Live does.
     bool beginRename();
     RenameEditor rename;
-    static constexpr int kTitleHeight = 17, kFoldedWidth = 22;
+    static constexpr int kTitleHeight = 17, kFoldedWidth = 32;
     std::int64_t id;
     juce::TextButton title, configureButton{"Configure"};
     juce::TextButton parameterList{"Parameter List"};
@@ -256,6 +286,8 @@ class DevicePanelView final : public juce::Component,
     std::string_view parameterPageUnavailableReason() const;
     // A built-in's [adi.sample] slot tile beside its controls, initially on the first slot declared.
     std::unique_ptr<SampleTile> sample;
+    juce::ComboBox *colorCabSizeControl() noexcept;
+    const juce::Label *colorCabBuildStatus() const noexcept;
     bool sampleSlotsRead_ = false;
     static constexpr int kTileWidth = 96;
     bool configuring = false;
@@ -307,8 +339,15 @@ class DevicePanelView final : public juce::Component,
     void paintLimiterReduction(juce::Graphics &, juce::Rectangle<int>) const;
     void layoutCompactControls(int top);
     void layoutTitle(bool folded);
+    bool deferFoldedActivator(const juce::MouseEvent &);
+    std::uint64_t activatorClick_ = 0;
     void updateTitleTooltip();
     bool refreshPlaybackProblem();
+    struct ColorCabControls;
+    std::unique_ptr<ColorCabControls> colorCab_;
+    void makeColorCabControls();
+    void refreshColorCabControls();
+    void placeColorCabControls(juce::Rectangle<int> size, juce::Rectangle<int> status);
     bool playbackProblemPresented_ = false;
     bool textInteraction_ = false, menuInteraction_ = false;
     std::uint64_t menuEpoch_ = 0;
@@ -333,6 +372,7 @@ class DevicePanelView final : public juce::Component,
     std::vector<DevicePanelData> draggedDevices_;
     bool selectOnRelease_ = false;
     bool startedDeviceDrag_ = false;
+    bool foldSwitchClick_ = false;
     std::uint64_t dragEpoch_ = 0;
     std::string editingParameter_;
     double editingValue_ = 0;
@@ -358,6 +398,17 @@ class DevicePanelView final : public juce::Component,
     static constexpr int kPageHeight = 22;
     static constexpr int kCompactCardHeight = 144;
     std::unique_ptr<LimiterPreview> limiterPreview_;
+    struct BuiltinCard;
+    std::shared_ptr<BuiltinCard> builtinCard_;
+    void presentBuiltinCard();
+    const builtin_card::View *builtinCardView() const noexcept;
+    int builtinCardWidth(int height) const noexcept;
+    bool layoutBuiltinCard(bool folded);
+    bool paintBuiltinCard(juce::Graphics &);
+    void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
+    bool pressBuiltinGraph(juce::Point<float>);
+    bool dragBuiltinGraph(juce::Point<float>);
+    void endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
 class DeviceChainStrip final : public juce::Component,
@@ -464,6 +515,12 @@ class DeviceChainStrip final : public juce::Component,
     // A plug-in's expression route chosen from its menu, after the project took it (SC-325): the app
     // remembers it for that plug-in, the default of its next instance.
     std::function<void(const DevicePanelData&, engine::RouteChoice)> rememberRoute;
+    // SC-329: a plug-in's own programs (their names and the current one, read as its menu opens), choosing
+    // one, whether it loads a preset file of its own format, and loading one (the app asks for the file).
+    std::function<std::pair<std::vector<std::string>, std::int32_t>(const DevicePanelData&)> programsOf;
+    std::function<bool(const DevicePanelData&, std::int32_t)> selectProgram;
+    std::function<bool(const DevicePanelData&)> loadsPresetFiles;
+    std::function<void(const DevicePanelData&)> loadPresetFile;
     std::function<mix::Availability(mix::Function)> functionAvailability;
     std::function<bool(mix::Function, std::int64_t track)> addFunction;
     std::function<bool(const DevicePanelData &, std::int64_t track,
@@ -486,6 +543,9 @@ class DeviceChainStrip final : public juce::Component,
     // each one undo step, its refusal said in the Status Bar.
     std::function<bool(std::int64_t device, std::int32_t slot, const std::string &path)> assignSample;
     std::function<bool(std::int64_t device, std::int32_t slot)> clearSample;
+    // SC-484: a non-automatable design choice and the owner's worker status.
+    std::function<bool(const DevicePanelData &, std::size_t taps)> resizeColorCab;
+    std::function<bool(std::int64_t device)> colorCabBuilding;
     std::function<void(const std::filesystem::path &)> revealSample;
     std::vector<std::unique_ptr<DevicePanelView>> panels;
 

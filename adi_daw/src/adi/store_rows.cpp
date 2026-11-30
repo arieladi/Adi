@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/store_rows.hpp"
+#include "adi/builtin_catalog.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/ops.hpp"
 #include "adi/controller_lanes.hpp"
 
@@ -10,6 +12,7 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
+#include <algorithm>
 #include <map>
 #include <cstring>
 #include <set>
@@ -346,6 +349,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               if(const auto it=fadeClipOf.find(st.getColumn(0).getInt64());it!=fadeClipOf.end())
                   for(std::size_t side=0;side<4;++side)it->second->fadeClockTicks[side]=optInt(st,1+static_cast<int>(side));
           });
+    for (auto& [clipId, shapes] : clip_fade_shapes::readProject(db))
+        if (const auto target = fadeClipOf.find(clipId); target != fadeClipOf.end())
+            target->second->manualFadeShapes.emplace(std::move(shapes));
 
     // N33 is an independent additive schema branch. Honor a present End
     // marker when a combined file is read; no properties row means legacy.
@@ -483,6 +489,8 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               r.uid = st.getColumn(2).getString();
               r.vendor = st.getColumn(3).getString();
               r.name = st.getColumn(4).getString();
+              if (r.name == kLegacyBuiltinEqName)
+                  r.name = builtinDisplayName(r.format, r.uid, r.name);
               r.version = st.getColumn(5).getString();
               r.subtype = st.getColumn(6).getString();
               r.pathHint = st.getColumn(7).getString();
@@ -521,6 +529,13 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               d.isRack = flag(st, 6);
               d.rackKind = optText(st, 7);
               d.presetName = st.getColumn(8).getString();
+              if (d.pluginRefId && (d.name == kLegacyBuiltinEqName || d.presetName == kLegacyBuiltinEqName)) {
+                  const auto ref = std::ranges::lower_bound(m.pluginRefs, *d.pluginRefId, {}, &PluginRef::id);
+                  if (ref != m.pluginRefs.end() && ref->id == *d.pluginRefId) {
+                      d.name = builtinDisplayName(ref->format, ref->uid, d.name);
+                      d.presetName = builtinDisplayName(ref->format, ref->uid, d.presetName);
+                  }
+              }
               d.latencySamples = st.getColumn(9).getInt64();
               d.remoteHostId = optInt(st, 10);
               d.alwaysProcess = flag(st, 11);

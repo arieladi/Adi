@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <span>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -34,6 +35,17 @@ std::filesystem::path defaultDirectory() {
     return data.empty() ? std::filesystem::path{} : data / "agent-log";
 }
 
+// SQLite's no-follow open refuses a symbolic link anywhere in the path, not
+// only the file itself; on some systems the temporary and home folders sit
+// behind one (for example /var on macOS). Resolve the folder once, so the
+// no-follow rule still guards the log file itself.
+std::filesystem::path resolvedDirectory(std::filesystem::path directory) {
+    if (directory.empty()) return directory;
+    std::error_code error;
+    auto resolved = std::filesystem::weakly_canonical(directory, error);
+    return error || resolved.empty() ? directory : resolved;
+}
+
 std::string pathUtf8(const std::filesystem::path& path) {
     const auto text = path.u8string();
     return {reinterpret_cast<const char*>(text.data()), text.size()};
@@ -53,21 +65,19 @@ bool valid(const AgentLogEvent& event) {
 }
 
 std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& file, bool create) {
-    // The first writer can be establishing the schema, and another ADI
-    // process can be appending here. Retry only a known busy native lock.
-    // The lock is polled, so a writer releasing and retaking it in a loop
-    // wins almost every race; a waiter then waits out the others' whole
-    // runs. Each append is a fresh connection and a FULL-sync commit, which
-    // on a busy Windows disk is tens of milliseconds: three processes of
-    // eight appends overran a one-second budget there and dropped entries.
-    // The budget bounds a stuck holder, not the normal queue behind writers.
-    const auto until = std::chrono::steady_clock::now() + 10s;
+    constexpr auto timeout = 10s;
+#if defined(_WIN32)
+    return detail::waitForPrivateFileLock(file, create, timeout);
+#else
+    // Retry only a known busy native lock while another process may be writing.
+    const auto until = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         auto tried = detail::lockPrivateFile(file, create);
         if (tried.lock || !tried.busy) return std::move(tried.lock);
         if (std::chrono::steady_clock::now() >= until) return {};
         std::this_thread::sleep_for(5ms);
     }
+#endif
 }
 
 bool supported(SQLite::Database& db) {
@@ -96,7 +106,7 @@ bool prepare(SQLite::Database& db) {
 
 AgentLog::AgentLog() : AgentLog(defaultDirectory()) {}
 
-AgentLog::AgentLog(std::filesystem::path directory) : directory_(std::move(directory)) {}
+AgentLog::AgentLog(std::filesystem::path directory) : directory_(resolvedDirectory(std::move(directory))) {}
 
 std::filesystem::path AgentLog::fileFor(std::string_view projectUuid) const {
     if (directory_.empty() || projectUuid.empty() || projectUuid.size() > 128) return {};

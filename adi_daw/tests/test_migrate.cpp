@@ -29,6 +29,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -563,6 +564,55 @@ void testReservedSessionSchema() {
           "open preserves essential and advisory rows");
 }
 
+void testReservedFadeSchema() {
+    section("reserved fade tables and essential reader guards");
+    constexpr bool released = kUserVersion >= kFadeSchemaUserVersion;
+    const auto &steps = migrationSteps();
+    const auto fadeStep = std::find_if(steps.begin(), steps.end(), [](const auto &step) {
+        return step.toMinor == kFadeSchemaUserVersion % 1000;
+    });
+    check((fadeStep != steps.end()) == released, "the fade migration appears only at its released schema minor");
+
+    adi::test::TempDirectory temp("migrate", "fades");
+    const auto file = temp.path() / "fades.adi";
+    StoreError error{};
+    auto project = Store::createEmpty(file, error);
+    check(project != nullptr, "create an empty project before installing the fade fixtures");
+    if (!project) return;
+    auto &db = project->db();
+    check(db.tableExists("auto_fade_settings") == released && db.tableExists("clip_volume_envelopes") == released &&
+              db.tableExists("clip_fade_shapes") == released,
+          "fresh production projects receive all three tables together at activation");
+    if constexpr (!released) {
+        db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.clip-fade-shapes','shapes','essential')");
+        check(project->essentialExtensionProblem().find("org.adidaw.clip-fade-shapes/shapes") != std::string::npos,
+              "a shape marker without its native table remains unsupported");
+        db.exec("DELETE FROM extensions WHERE ns='org.adidaw.clip-fade-shapes'");
+        const auto pending = fs::path(ADI_SCHEMA_HISTORY_DIR).parent_path() / "pending";
+        for (const char *name : {"auto-fades", "clip-volume", "fade-shapes"}) {
+            const auto ddl = readFile(pending / (std::string("adr-0272-") + name + ".sql"));
+            if (ddl.empty()) throw std::runtime_error("cannot read reserved fade DDL");
+            db.exec(ddl);
+        }
+    }
+    check(db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == std::to_string(kSchemaMinor),
+          "the fixture does not advance the production version");
+    db.exec("INSERT INTO tracks(id,kind) VALUES(11,'audio');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(21,11,'audio',0);"
+            "INSERT INTO clip_volume_envelopes VALUES(21,X'00');"
+            "INSERT INTO clip_fade_shapes VALUES(21,NULL,X'00');");
+    check(project->essentialExtensionProblem().empty() &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 2,
+          "the native tables are supported and produce distinct essential markers");
+    SQLite::Statement minimumReader(db, "UPDATE extensions SET min_reader=? WHERE ns='org.adidaw.clip-fade-shapes'");
+    minimumReader.bind(1, kFadeSchemaUserVersion);
+    minimumReader.exec();
+    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).find("org.adidaw.clip-fade-shapes/shapes") != std::string::npos &&
+              project->essentialExtensionProblem(kFadeSchemaUserVersion).empty(),
+          "an older reader is warned about shapes even if it supports volume envelopes");
+}
+
 int runAll() {
     std::printf("adi_migrate_tests -- ADR-0144, SPEC 11\n\n");
     testUpgradeEachMinor();
@@ -578,6 +628,7 @@ int runAll() {
 #endif
     testOrder();
     testReservedSessionSchema();
+    testReservedFadeSchema();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

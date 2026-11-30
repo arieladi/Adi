@@ -248,8 +248,11 @@ public:
     /// chain but kept alive, because a graph the audio thread may still be
     /// rendering holds their nodes. Then rebuild.
     bool refresh(const Store& store);
-    /// Owner-thread audition, exclusive per track. Zero restores the main lane.
+    /// Owner-thread audition, exclusive per track in a live performance session.
+    /// Zero auditions the main lane (the comp). Selection is session-only.
     bool auditionTakeLane(const Store&, std::int64_t track, std::int64_t lane);
+    /// The live take selection for the track; empty means the main lane plays.
+    [[nodiscard]] std::optional<std::int64_t> auditionedTakeLane(std::int64_t track) const noexcept;
     /// Apply a single material edit admitted by the document's current view.
     /// Empty means the ordinary refresh path must handle the edit.
     std::optional<bool> refreshLocalEdit(const Store&, const ProjectView&);

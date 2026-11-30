@@ -361,6 +361,9 @@ subject, say so in your log instead of writing it twice.
 | 0272 | win | `win/adr-0269` | after the night of 28 November: fades off by default and a system of their own, four rulings set against earlier ones, Undo's declared reads, what of the night's chains lands | used |
 | 0273 | win | `win/adr-0273` | the rulings of 29 November: the fade system and the clip's volume curve, the Export page, no onboarding, Warp, what the agent in a song is for | used |
 | 0274 | win | `win/adr-0273` | the audit of 29 November: what slipped after the log, the rules that keep a decision carried (the index `docs/DECIDED.md`, `collab/SEATS.md`), the catch-up of the plan, and what is put to the director | used |
+| 0275 | win | `win/decided-check` | the director's answers of 29 November to the fourteen choices of the audit (ADR-0274 d15) | used |
+| 0276 | win | `win/decided-check` | "A c, B b": a consolidated clip keeps what its pieces were; a setting chooses what Shift does on fades; the repositories are rebuilt later, on his word | used |
+| 0277 | win | `win/decided-check` | grooves and swing: the Groove Pool stays at P2; four small additions from Cubase beside it | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a
@@ -373,6 +376,7 @@ Keep this short. One row per active branch. Delete your row when it merges.
 
 | Path | Agent | Branch | Since |
 |---|---|---|---|
+| Hosted plug-in window Undo (HI-07), its device actions, and fixture tests | engine | `engine/plugin-window-undo` | 2026-11-29 |
 | Utility DSP/builtin/patch, tests/test_utility*.cpp, cmake/devices/utility.cmake | win_codex - mission 5 delegated by win | `codex/utility-pd` | 2026-09-29 |
 | Saturator DSP/builtin/patch, tests/test_saturator*.cpp, cmake/devices/saturator.cmake | win_codex - mission 5 delegated by win | `codex/saturator-pd` | 2026-09-29 |
 | Echo DSP/builtin/patch, tests/test_echo*.cpp, cmake/devices/echo.cmake | win_codex - mission 5 delegated by win | `codex/echo-pd` | 2026-09-29 |

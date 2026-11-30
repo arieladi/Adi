@@ -14,6 +14,7 @@
 #include "adi/midi_capture.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/mix_function_edit.hpp"
+#include "adi/plugin_editor_save.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/device_key_routes.hpp"
@@ -38,6 +39,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <future>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -529,6 +532,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
     ops_.followOverrides(session_.overriddenLanes());
+    ops_.prepareProjectUndo([this](std::string &reason) {
+        if (settlePluginEditors()) return true;
+        reason = error_;
+        return false;
+    });
     const auto lifetime = session_.lifetimeToken();
     analysis_ = std::make_shared<SharedAnalysis>(
         [this, lifetime](engine::ScopeSource source, double seconds) -> std::shared_ptr<const engine::ScopeTap> {
@@ -645,9 +653,10 @@ ProjectDocument::~ProjectDocument() {
 }
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
-                                                       std::string &error, const RecordingDefaults *defaults) {
+                                                       std::string &error, const RecordingDefaults *defaults,
+                                                       const std::filesystem::path &templatePath) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults);
+        auto job = startOpen(path, create, std::move(loader), defaults, templatePath);
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -659,8 +668,8 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults)
-    : path_(std::move(path)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, std::filesystem::path templatePath)
+    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create), loader_(std::move(loader)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -668,8 +677,9 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
-                                                                    const RecordingDefaults *defaults) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults));
+                                                                    const RecordingDefaults *defaults,
+                                                                    const std::filesystem::path &templatePath) {
+    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, templatePath));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
@@ -755,17 +765,46 @@ std::unique_ptr<ProjectDocument> ProjectDocument::OpenJob::takeDocument() {
 }
 
 void ProjectDocument::OpenJob::fail(std::string reason) {
+    document_.reset();
+    if (const auto identity = std::exchange(templateIdentity_, std::nullopt)) {
+        templateProblem_ = reason.empty() ? "the project could not be loaded" : std::move(reason);
+        if (!discardUntouchedProject(path_, *identity))
+            templateProblem_ += ". The provisional project could not be removed";
+        // The template path was consumed in prepare(). Start a fresh session on the built-in Set.
+        completedDevices_ = totalDevices_ = 0;
+        error_.clear();
+        phase_ = Phase::preparing;
+        return;
+    }
+    if (!templateProblem_.empty())
+        reason += ". Could not use the default template: " + templateProblem_;
     error_ = std::move(reason);
     phase_ = Phase::failed;
-    document_.reset();
 }
 
 void ProjectDocument::OpenJob::prepare() {
     StoreError result{};
-    // New starts from the store's default Set and history root.
-    auto store = !create_ ? Store::open(path_, result)
-                 : defaults_ ? Store::createNewProject(path_, result, defaults_->quantize, defaults_->keepMonitoringLatency)
-                             : Store::createNewProject(path_, result);
+    std::unique_ptr<Store> store;
+    if (!create_) {
+        store = Store::open(path_, result);
+    } else {
+        if (const auto templatePath = std::exchange(templatePath_, {}); !templatePath.empty()) {
+            const auto source = Store::open(templatePath, result, true);
+            const auto copy = source ? source->createFromTemplate(path_, store)
+                                     : StoreFileResult{false, std::string(toString(result)), {}};
+            if (copy.ok) {
+                templateIdentity_ = store->fileLease_->identity();
+                error_ = copy.warning;
+            } else {
+                templateProblem_ = copy.error;
+            }
+        }
+        if (!store) {
+            store = defaults_ ? Store::createNewProject(path_, result, defaults_->quantize,
+                                                        defaults_->keepMonitoringLatency)
+                              : Store::createNewProject(path_, result);
+        }
+    }
     if (!store) {
         fail("Cannot open project: " + std::string(toString(result)));
         return;
@@ -774,6 +813,10 @@ void ProjectDocument::OpenJob::prepare() {
     document_.reset(new ProjectDocument(std::move(store),
                                        std::string(reinterpret_cast<const char *>(stem.data()), stem.size())));
     auto &doc = *document_;
+    if (!doc.recoverOpenPluginEditorStates()) {
+        fail(doc.error_);
+        return;
+    }
     doc.view_.refresh(*doc.store_);
     // Legacy projects can keep their initial New project history floor.
     doc.ops_.protectRoot(kNewProjectLabel);
@@ -784,7 +827,8 @@ void ProjectDocument::OpenJob::prepare() {
     engine::SessionSpec spec;
     spec.sampleRate = doc.view_.current()->sampleRate;
     doc.renderLoader_ = loader_;
-    if (!doc.session_.beginLoad(*doc.store_, std::move(loader_), spec)) {
+    // A template attempt gets its own loader copy so a fallback can use the original.
+    if (!doc.session_.beginLoad(*doc.store_, templateIdentity_ ? loader_ : std::move(loader_), spec)) {
         fail(doc.session_.error());
         return;
     }
@@ -828,6 +872,10 @@ void ProjectDocument::OpenJob::advance() {
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
         appendSharedStorageWarning(*doc.store_, doc.warning_);
+        if (!templateProblem_.empty())
+            error_ = "Could not use the default template: " + templateProblem_ +
+                     ". Opened a new project with the built-in layout.";
+        templateIdentity_.reset();
         phase_ = Phase::ready;
     } catch (const std::exception &error) {
         fail(error.what());
@@ -848,16 +896,69 @@ History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
         refused.error = "Project is read-only";
         return refused;
     }
-    if (!capturePluginState()) {
+    std::vector<engine::ParamOps::PluginEditorState> editors;
+    if (refuseDuringExport() || !capturePluginStateImpl({}, true, &editors)) {
         History::SnapshotResult refused;
         refused.error = error_;
         return refused;
     }
-    History history(*store_);
-    return history.takeSnapshot(name, nowUtc, utcOffsetMinutes);
+    try {
+        const auto image = plugin_editor_save::prepare(*store_, editors);
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        History history(*store_);
+        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image);
+        if (result.ok && viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+        return result;
+    } catch (const std::exception& exception) {
+        History::SnapshotResult refused;
+        refused.error = exception.what();
+        return refused;
+    }
 }
 std::string ProjectDocument::snapshotName(std::int64_t nowUtc, int utcOffsetMinutes) const {
     return History::defaultSnapshotName(name_, nowUtc, utcOffsetMinutes);
+}
+bool ProjectDocument::saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState> editors) {
+    if (editors.empty()) return true;
+    try {
+        const auto image = plugin_editor_save::prepare(*store_, editors);
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        SQLite::Transaction transaction(store_->db());
+        plugin_editor_save::write(store_->db(), image);
+        transaction.commit();
+        if (viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+        return true;
+    } catch (const std::exception& exception) {
+        error_ = exception.what();
+        return false;
+    }
+}
+bool ProjectDocument::recoverOpenPluginEditorStates() {
+    try {
+        plugin_editor_save::recover(*store_);
+        return true;
+    } catch (const std::exception& exception) {
+        error_ = std::string("Could not recover saved plug-in state: ") + exception.what();
+        return false;
+    }
+}
+void ProjectDocument::clearOpenPluginEditorSave(std::int64_t device) {
+    const bool viewWasCurrent = view_.storeCurrent(*store_);
+    plugin_editor_save::discard(*store_, device);
+    if (viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+}
+StoreFileResult ProjectDocument::prepareFileSaveWithOpenEditors(const std::filesystem::path& path, StoreSaveKind kind,
+    StoreFileSave& file, StoreFileCollision collision, const media::FileIdentity* expectedTarget, StoreCopyPolicy policy) {
+    try {
+        std::vector<engine::ParamOps::PluginEditorState> editors;
+        if (!capturePluginStateImpl({}, true, &editors)) return {false, error_, {}};
+        std::shared_ptr<const plugin_editor_save::Image> image;
+        if (!editors.empty()) image = std::make_shared<const plugin_editor_save::Image>(
+            plugin_editor_save::prepare(*store_, editors));
+        return store_->prepareFileSave(path, kind, file, collision, expectedTarget, policy, std::move(image));
+    } catch (const std::exception& exception) {
+        return {false, exception.what(), {}};
+    }
 }
 bool ProjectDocument::saveAs(const std::filesystem::path &path, bool firstSave, StoreFileCollision collision,
                              const media::FileIdentity *expectedTarget) {
@@ -885,12 +986,10 @@ bool ProjectDocument::saveAs(const std::filesystem::path &path, bool firstSave, 
         stopTrackRender();
         trackRenderStatus_ = "Track render cancelled for Save As.";
     }
-    if (!capturePluginState())
-        return false;
     StoreFileSave file;
     const auto oldPath = store_->path();
     const auto kind = firstSave ? StoreSaveKind::firstSave : StoreSaveKind::saveAs;
-    auto result = store_->prepareFileSave(path, kind, file, collision, expectedTarget);
+    auto result = prepareFileSaveWithOpenEditors(path, kind, file, collision, expectedTarget);
     if (result.ok) result = file.write();
     if (result.ok) result = store_->adoptFileSave(file);
     if (!result.ok) {
@@ -956,10 +1055,10 @@ bool ProjectDocument::saveCopy(const std::filesystem::path &path, bool keepUndoH
     warning_.clear();
     if (refuseExisting(path, "Save a Copy", error_))
         return false;
-    if (!capturePluginState())
-        return false;
-    const auto result = store_->saveCopy(path, StoreFileCollision::Fail,
+    StoreFileSave file;
+    auto result = prepareFileSaveWithOpenEditors(path, StoreSaveKind::copy, file, StoreFileCollision::Fail, nullptr,
         keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share);
+    if (result.ok) result = file.write();
     if (!result.ok) {
         error_ = "Save a Copy failed: " + result.error;
         return false;
@@ -1043,21 +1142,16 @@ void ProjectDocument::advanceSave() {
                 return;
             }
             job.keptTake = job.wasRecording && landed_ && landed_->ok;
-            if (!capturePluginState()) {
-                fail(error_);
-                return;
-            }
-            job.stateWarning = pluginStateWarning_;
             const auto kind = job.kind == SaveKind::firstSave ? StoreSaveKind::firstSave
                             : switching ? StoreSaveKind::saveAs : StoreSaveKind::copy;
-            const auto prepared = store_->prepareFileSave(job.path, kind, job.file, job.collision,
-                                                          job.expectedTarget ? &*job.expectedTarget : nullptr,
-                                                          job.keepUndoHistory ? StoreCopyPolicy::shareWithUndo
-                                                                              : StoreCopyPolicy::share);
+            const auto prepared = prepareFileSaveWithOpenEditors(job.path, kind, job.file, job.collision,
+                job.expectedTarget ? &*job.expectedTarget : nullptr,
+                job.keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share);
             if (!prepared.ok) {
                 fail(prepared.error, prepared.warning);
                 return;
             }
+            job.stateWarning = pluginStateWarning_;
             job.copy = std::async(std::launch::async, [job = &job] {
                 return job->file.write(job->stop.get_token(), [job](StoreSaveProgress progress) {
                     std::lock_guard lock(job->progressMutex);
@@ -1385,9 +1479,28 @@ bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
     if (refuseDuringExport()) return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
+bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
+    if (refuseDuringExport()) return false;
+    return capturePluginStateImpl(deviceId, false, nullptr, engine::ParamOps::EditorCapture::Open);
+}
+bool ProjectDocument::endPluginEditorState(std::int64_t deviceId) {
+    if (refuseDuringExport()) return false;
+    return capturePluginStateImpl(deviceId, false, nullptr, engine::ParamOps::EditorCapture::Close);
+}
+void ProjectDocument::abandonPluginEditorState(std::int64_t deviceId) noexcept {
+    parameterOps_.abandonPluginEditor(deviceId);
+}
+bool ProjectDocument::hasPluginEditorState(std::optional<std::int64_t> deviceId) const noexcept {
+    return parameterOps_.hasPluginEditorState(deviceId);
+}
+bool ProjectDocument::settlePluginEditors() {
+    for (const auto deviceId : parameterOps_.openPluginEditors())
+        if (!capturePluginStateImpl(deviceId, false)) return false;
+    return true;
+}
 bool ProjectDocument::requirePluginState() {
     if (refuseDuringExport()) return false;
-    return capturePluginStateImpl({}, false);
+    return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
 bool ProjectDocument::refuseDuringExport() {
     if (!exporting()) return false;
@@ -1455,7 +1568,27 @@ void ProjectDocument::endExport() noexcept {
     mailbox_.holdForExport(false);
     store_->endFileExport();
 }
-bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort) {
+std::unique_ptr<device::DeviceInstance> ProjectDocument::clonePluginEditorDevice(std::int64_t deviceId,
+                                                                                 std::string &error) {
+    const auto &model = session_.model();
+    const auto row = std::find_if(model.devices.begin(), model.devices.end(),
+                                 [deviceId](const auto &candidate) { return candidate.id == deviceId; });
+    if (!renderLoader_ || row == model.devices.end() || !row->pluginRefId) return {};
+    const auto ref = std::find_if(model.pluginRefs.begin(), model.pluginRefs.end(),
+                                 [reference = *row->pluginRefId](const auto &candidate) { return candidate.id == reference; });
+    if (ref == model.pluginRefs.end()) return {};
+    // The hosted loader can take time and may yield to the owner. Keep its
+    // inputs owned for the whole call even if the Session publishes new rows.
+    const auto deviceRow = *row;
+    const auto pluginRef = *ref;
+    const auto spec = session_.spec();
+    const engine::DeviceRequest request{&deviceRow, &pluginRef, spec.sampleRate, spec.maxFrames,
+                                        spec.channels, false, true, store_.get()};
+    return renderLoader_(request, error);
+}
+bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
+                                            std::vector<engine::ParamOps::PluginEditorState> *fileEditors,
+                                            engine::ParamOps::EditorCapture editorCapture) {
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
@@ -1467,7 +1600,7 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
             return true;
         // Native mix controls already write their edits through the journal.
         // Saving their derived stream here would put a second Undo step before
-        // Copy or Remove. A document-wide save still captures the full state.
+        // Remove. A document-wide save still captures the full state.
         if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
             return true;
     }
@@ -1487,8 +1620,9 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
                             ? Gestures::Completed : Gestures::FinishOpen;
     using Policy = engine::ParamOps::SnapshotPolicy;
     const auto policy = bestEffort ? Policy::UseStoredOnCaptureFailure : Policy::RequireAll;
-    const auto captured = deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish)
-                                   : parameterOps_.snapshotAll(now, finish, policy);
+    const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
+    auto captured = deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish, editorCapture, clone)
+                             : parameterOps_.snapshotAll(now, finish, policy, clone);
     // Several independently committed devices may precede a refusal. Publish those writes too.
     if (captured.journalOps != 0) {
         view_.refresh(*store_, session_.overriddenLanes());
@@ -1514,7 +1648,20 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         error_ += captured.status.message.empty() ? "." : ": " + captured.status.message;
         return false;
     }
-    refreshReportedLatenciesForSave();
+    if (deviceId && (editorCapture == engine::ParamOps::EditorCapture::Close || captured.stateOps != 0)) {
+        try {
+            clearOpenPluginEditorSave(*deviceId);
+        } catch (const std::exception &exception) {
+            error_ = exception.what();
+            return false;
+        }
+    }
+    if (!deviceId) {
+        if (fileEditors) *fileEditors = std::move(captured.openEditors);
+        else if (!saveOpenPluginEditorStates(captured.openEditors)) return false;
+    }
+    if (!deviceId || editorCapture == engine::ParamOps::EditorCapture::Settle)
+        refreshReportedLatenciesForSave();
     error_.clear();
     return true;
 }
@@ -2006,10 +2153,91 @@ bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::st
     error.clear();
     return true;
 }
+
+void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &instance,
+                             engine::ParamOps::DevicePresetState image) {
+    std::map<std::string, Payload> parameters;
+    for (auto &row : copy.insert.at("params")) {
+        auto id = row.at("param").get<std::string>();
+        parameters.emplace(std::move(id), std::move(row));
+    }
+    for (const auto &[id, normalized] : image.parameters) {
+        const auto *descriptor = instance.findParam(id);
+        if (!descriptor)
+            throw std::runtime_error("A parameter changed while the device was being copied.");
+        auto &row = parameters[id];
+        if (row.is_null()) {
+            row = {{"param", id}, {"name", descriptor->name}, {"unit", descriptor->unit},
+                   {"flags", descriptor->flags}};
+        } else if (row.at("norm") == normalized) {
+            continue;
+        }
+        row["norm"] = normalized;
+        row["real"] = descriptor->hasRealRange
+            ? Payload(descriptor->minReal + normalized * (descriptor->maxReal - descriptor->minReal))
+            : Payload(nullptr);
+        row["display"] = "";
+    }
+    auto &parameterRows = copy.insert.at("params");
+    parameterRows = Payload::array();
+    for (auto &entry : parameters)
+        parameterRows.push_back(std::move(entry.second));
+
+    std::map<std::string, Payload> roles;
+    for (auto &row : copy.insert.at("state")) {
+        auto role = row.at("role").get<std::string>();
+        roles.emplace(std::move(role), std::move(row));
+    }
+    std::set<std::string> hashes;
+    for (auto &[role, bytes] : image.state) {
+        if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::runtime_error("The plug-in state is too large to copy.");
+        const auto hash = media::blake3Bytes(bytes);
+        if (!hash)
+            throw std::runtime_error("The plug-in state could not be hashed for Copy.");
+        roles[role] = {{"role", role}, {"hash", hash.hex}, {"hint", instance.identity().format}};
+        if (hashes.insert(hash.hex).second)
+            copy.stateBlobs.push_back({hash.hex, std::move(bytes)});
+    }
+    auto &stateRows = copy.insert.at("state");
+    stateRows = Payload::array();
+    for (auto &entry : roles)
+        stateRows.push_back(std::move(entry.second));
+}
 } // namespace
 
 bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
-    return capturePluginState(id) && readClipboardDevice(*store_, id, out, error_);
+    if (refuseDuringExport()) return false;
+    try {
+        const auto source = appliedSource(*store_);
+        const auto sequence = source.sequence();
+        DeviceCopy copy;
+        if (!readClipboardDevice(*store_, id, copy, error_))
+            return false;
+        const auto *entry = session_.entryFor(id);
+        if (!store_->readOnly() && entry && !entry->placeholder && !entry->parked && !entry->retired &&
+            !mix::functionForReference(entry->resolvedFormat, entry->resolvedUid)) {
+            const auto runtime = session_.deviceRuntimeToken(id);
+            const auto *instance = session_.resolveDevice(runtime);
+            const auto remoteHost = copy.remoteHost ? std::optional(copy.remoteHost->id) : std::nullopt;
+            if (!instance || !copy.reference || entry->resolvedPluginRef != copy.reference->id ||
+                entry->resolvedFormat != copy.reference->format || entry->resolvedUid != copy.reference->uid ||
+                entry->resolvedRemoteHost != remoteHost)
+                throw std::runtime_error("The device changed before Copy.");
+            auto image = parameterOps_.readDeviceCopyState(id, error_);
+            if (!image) return false;
+            if (session_.resolveDevice(runtime) != instance)
+                throw std::runtime_error("The device changed while it was being copied.");
+            setClipboardDeviceState(copy, *instance, std::move(*image));
+        }
+        if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+            throw std::runtime_error("The source project changed while the device was being copied.");
+        out = std::move(copy);
+        return true;
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
 }
 
 std::vector<DeviceMoveSource> ProjectDocument::deviceRange(std::span<const DevicePanelData> selected, bool mutation) {
@@ -2061,6 +2289,24 @@ bool ProjectDocument::removeDevices(std::span<const DevicePanelData> selected) {
 bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected, std::vector<DeviceCopy> *clipboard,
                                       bool remove) {
     try {
+        if (!remove) {
+            if (refuseDuringExport()) return false;
+            const auto source = appliedSource(*store_);
+            const auto sequence = source.sequence();
+            const auto devices = deviceRange(selected, false);
+            std::vector<DeviceCopy> copies;
+            copies.reserve(devices.size());
+            for (const auto &device : devices) {
+                DeviceCopy copy;
+                if (!copyDevice(device.device, copy)) return false;
+                copies.push_back(std::move(copy));
+            }
+            if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+                throw std::runtime_error("The source project changed while the devices were being copied.");
+            (void)deviceRange(selected, false);
+            if (clipboard) *clipboard = std::move(copies);
+            return true;
+        }
         // Validate first, then let state capture finish its own journal writes. The range read and
         // removal guards must see that committed state and still name the selected instances.
         for (const auto &device : deviceRange(selected, remove))
@@ -2731,29 +2977,59 @@ ProjectDocument::SampleAssignmentResult ProjectDocument::assignSampleWithIdentit
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
     auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc,
                                             &audio::defaultDecodeCache(), expectedHash);
-    if (!prepared.ok) {
-        error_ = prepared.error.empty() ? "The sample could not be prepared." : prepared.error;
-        return prepared.sourceChanged ? SampleAssignmentResult::SourceChanged : SampleAssignmentResult::Failed;
-    }
-    const auto states = loadStates(prepared);
-    const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
-        return commitSampleAssignment(s, p, actor);
-    });
-    error_ = result.error;
-    if (!result.ok)
-        return SampleAssignmentResult::Failed;
-    for (const auto &state : states)
-        parameterOps_.appliedState(*store_, state, captureNowMs());
-    if (!synchronise())
-        return SampleAssignmentResult::Failed;
-    feed_.publish(session_, realisedGeneration_);
-    return SampleAssignmentResult::Applied;
+    const bool sourceChanged = prepared.sourceChanged;
+    if (commitSampleEdit(std::move(prepared)))
+        return SampleAssignmentResult::Applied;
+    return sourceChanged ? SampleAssignmentResult::SourceChanged : SampleAssignmentResult::Failed;
 }
 bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
-    auto prepared = prepareSampleClear(*store_, device, slot);
-    if (!prepared.ok) {
-        error_ = prepared.error.empty() ? "The slot could not be cleared." : prepared.error;
+    return commitSampleEdit(prepareSampleClear(*store_, device, slot));
+}
+ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t device, std::int32_t slot,
+                                                              const std::filesystem::path &file, std::int64_t nowUtc) const {
+    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
+}
+ProjectDocument::SampleEditJob ProjectDocument::colorCabSizeJob(std::int64_t device, std::size_t size) const {
+    auto job = sampleEditJob(device, 1, {}, 0);
+    job.colorCabSize = size;
+    return job;
+}
+PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob &job) {
+    PreparedSampleAssignment refused;
+    StoreError error{};
+    auto store = Store::open(job.project, error, false);
+    if (!store) {
+        refused.error = "The project could not be read for the sample edit: " + std::string(toString(error));
+        return refused;
+    }
+    if (OpJournal(*store).headSeq() != job.head) {
+        refused.error = "The project changed before the sample edit could start.";
+        return refused;
+    }
+    auto prepared = job.colorCabSize ? prepareColorCabSize(*store, job.device, *job.colorCabSize, job.rate)
+                                     : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
+                                                               job.importedUtc, &audio::defaultDecodeCache());
+    if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
+        refused.error = "The project changed while the sample edit was starting.";
+        return refused;
+    }
+    return prepared;
+}
+bool ProjectDocument::applySampleEdit(PreparedSampleAssignment prepared, const SampleEditJob &job) {
+    if (store_->path() != job.project || engineRate_ != job.rate || OpJournal(*store_).headSeq() != job.head) {
+        error_ = "The project or its audio rate changed while the sample edit was prepared.";
         return false;
+    }
+    return commitSampleEdit(std::move(prepared));
+}
+bool ProjectDocument::commitSampleEdit(PreparedSampleAssignment prepared) {
+    if (!prepared.ok) {
+        error_ = prepared.error.empty() ? "The sample edit could not be prepared." : prepared.error;
+        return false;
+    }
+    if (prepared.requests.empty()) {
+        error_.clear();
+        return true;
     }
     const auto states = loadStates(prepared);
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
@@ -4353,12 +4629,10 @@ void ProjectDocument::landTake() {
             loopIds.reserve(audio->tracks.size());
             lastPassClips.reserve(audio->tracks.size());
             for (const auto &track : audio->tracks) {
-                auto name = shownTrackName(current, track.trackId);
-                const auto clipName = name.empty() ? std::string("Take") : name;
-                recording::LoopTrackIds target{rows.next("media_files"), {}, std::move(name)};
+                recording::LoopTrackIds target{rows.next("media_files"), {}, shownTrackName(current, track.trackId)};
                 target.passes.reserve(audio->passes().size());
                 for (std::size_t pass = 0; pass < audio->passes().size(); ++pass)
-                    target.passes.push_back({rows.next("lanes"), rows.next("clips"), clipName});
+                    target.passes.push_back({rows.next("lanes"), rows.next("clips"), {}});
                 if (!target.passes.empty())
                     lastPassClips.push_back(target.passes.back().clip);
                 loopIds.push_back(std::move(target));

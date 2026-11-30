@@ -30,6 +30,7 @@
 #include "adi/midi_output_route.hpp"
 #include "adi/engine/publisher.hpp"
 #include "adi/engine/automation_snapshot.hpp"
+#include "adi/engine/clip_fade.hpp"
 #include "adi/textproj.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/transport_settings.hpp"
@@ -48,6 +49,7 @@
 namespace adi {
 class Store;
 namespace rows { struct TempoEvent; }
+namespace clip_volume { struct Point; }
 }
 
 namespace adi::engine {
@@ -147,6 +149,8 @@ struct ClipNode {
     std::optional<std::int64_t> posNs,lengthNs;
     std::optional<std::int64_t> laneId{}; // null belongs to the main arrangement row
     std::shared_ptr<const MidiClipPreview> midiPreview{};
+    std::optional<FadeShapes> manualFadeShapes{};
+    std::shared_ptr<const std::vector<clip_volume::Point>> volumeCurve{};
 };
 
 struct TakeLaneNode {
@@ -168,6 +172,7 @@ struct TrackNode {
     bool muted = false;
     bool soloed = false;
     bool frozen = false;
+    bool freezeStale = false; // authored clip volume changed since the active cache
     std::int64_t frozenByGroup = 0; // the group whose cache currently replaces this track
     std::optional<std::int64_t> freezeMediaId;
     std::string freezeMode; // wet, unverified legacy flag, or empty
@@ -228,6 +233,10 @@ struct SampleSlotNode {
     std::string name,uid,mediaHash,stateHash,problem,fileName;
     std::optional<std::int64_t> mediaId;
     bool empty=true,missing=false,hasDerivedState=false,filePresent=false;
+    // Display-only, logarithmic 20 Hz to 20 kHz bins of the stored colour target.
+    std::vector<float> colorCabResponse;
+    std::size_t colorCabSize=0;
+
     friend bool operator==(const SampleSlotNode&,const SampleSlotNode&)=default;
 };
 

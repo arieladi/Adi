@@ -271,11 +271,13 @@ bool AppliedBatchBuilder::append(const Store& store, std::string_view recordedTy
             data_->targets.insert(id);
             if (dispatchedType == "device.loadState") {
                 data_->stateTargets.insert(id);
-                if (payload.contains("hash") && !payload.at("hash").is_null()) {
-                    if (!payload.at("hash").is_string()) {
+                const auto retainBlob = [&](const char* key) {
+                    const auto field = payload.find(key);
+                    if (field == payload.end() || field->is_null()) return;
+                    if (!field->is_string()) {
                         throw std::runtime_error("applied state hash is not text");
                     }
-                    const auto& hash = payload.at("hash").get_ref<const std::string&>();
+                    const auto& hash = field->get_ref<const std::string&>();
                     if (!data_->blobs.contains(hash)) {
                         auto bytes = store.getStateBlob(hash);
                         if (!bytes) {
@@ -283,7 +285,9 @@ bool AppliedBatchBuilder::append(const Store& store, std::string_view recordedTy
                         }
                         data_->blobs.emplace(hash, std::move(*bytes));
                     }
-                }
+                };
+                retainBlob("hash");
+                if (inverse) retainBlob("liveHash");
             }
         }
         AppliedOperation operation;
