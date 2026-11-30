@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Navigation headless MSVC verification
+
+on:
+  push:
+    branches: [verify/navigation-headless-msvc]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: navigation-headless-msvc
+  cancel-in-progress: true
+
+jobs:
+  headless:
+    name: Windows headless / MSVC /WX
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAVIGATION_SOURCE: 'e2e36d8840d0346c167d0f718f1b98576039cdab'
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.NAVIGATION_SOURCE }}
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned sources
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build every headless target with warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$NAVIGATION_SOURCE"
+          build="C:/b/nav-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "ADI_HEADLESS_BUILD=$build" >> "$GITHUB_ENV"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          cmake --build "$build" --parallel 4
+      - name: Run every headless CTest suite
+        run: |
+          ctest --test-dir "$ADI_HEADLESS_BUILD" -C Debug --output-on-failure \
+            --no-tests=error --timeout 600 --parallel 4
+      - name: Check repository validators
+        run: |
+          set -euo pipefail
+          for validator in adi_daw/tools/validate_*.py; do python "$validator"; done
+          python .github/scripts/check_spec_layout.py "$ADI_HEADLESS_BUILD/adi_tool.exe"
