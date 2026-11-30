@@ -219,7 +219,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         BrowserBack,    // SC-139: Live's Browser history, Ctrl+[ and Ctrl+]
         BrowserForward,
         ToggleClipVolumeCurve,
-        LastId = ToggleClipVolumeCurve
+        PreviousLocator,
+        NextLocator,
+        LastId = NextLocator
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -274,6 +276,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool arrowKeysMoveClips() const noexcept { return arrowKeysMoveClips_; }
     // Ctrl/Cmd+wheel zooms around the selection, as Live; off, around the cursor.
     bool zoomOnSelection() const noexcept { return zoomOnSelection_; }
+    bool zoomInRuler() const noexcept { return zoomInRuler_; }
     // The Plug-Ins page's window settings (Live 12 manual 23.3.1.1): Multiple Plug-In Windows,
     // Auto-Hide Plug-In Windows and Plug-in windows always on top.
     bool multiplePluginWindows() const noexcept { return multiplePluginWindows_; }
@@ -365,6 +368,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool tooltips_ = true;
     int tooltipDelayMs_ = 600;
     bool zoomOnSelection_ = true;
+    bool zoomInRuler_ = true;
     bool tabMovesFocus_ = false;
     bool delayCompensation_ = true;
     bool envelopesLocked_ = false;
@@ -1049,7 +1053,7 @@ class AdiRootComponent final : public juce::Component,
     // Solo Switches or Cue Switches; a track's Cue button; Main's Cue Volume; Cue Out's stereo pair.
     bool setCueMode(bool cue);
     bool cueTrack(std::int64_t track);
-    bool setCueVolume(double db);
+    bool setCueVolume(double db, bool undoable = false);
     bool setMainOutput(int firstChannel);
     bool setCueOutput(int firstChannel);
     bool submitCue(TrackEdit edit, const char *needs);
@@ -1095,6 +1099,7 @@ class AdiRootComponent final : public juce::Component,
     bool toggleMetronomeWhileRecording();
     bool setMetronomeEighthNotes(bool eighthNotes);
     bool setMetronomeSound(MetronomeSound sound);
+    bool setMetronomeLevel(double db);
     bool setCountIn(int bars);
     bool togglePunch(bool start);
     // Live's Arrangement Loop (manual 6.6). The switches stay outside Undo, while brace changes
@@ -1120,7 +1125,7 @@ class AdiRootComponent final : public juce::Component,
     // locator; Loop to Next Locator loops from a locator to the next, or to the arrangement's end.
     bool setLocator();
     bool setLocatorDeletes() const noexcept;
-    bool jumpLocator(bool forward);
+    bool jumpLocator(bool forward, bool selectTarget = false);
     bool jumpTo(std::int64_t tick);
     bool addLocatorAt(std::int64_t pos, bool select = true);
     bool deleteLocator(std::int64_t id);

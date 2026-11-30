@@ -8,6 +8,11 @@ namespace adi {
 class Store;
 enum class MetronomeSound : std::uint8_t { Classic, Wood, Bell };
 inline constexpr auto kMetronomeEighthNoteTicks = textproj::kWhole / 8;
+inline constexpr double kMetronomeMinLevelDb = -70.0;
+inline constexpr double kMetronomeMaxLevelDb = 12.0;
+[[nodiscard]] constexpr bool validMetronomeLevelDb(double levelDb) noexcept {
+    return levelDb >= kMetronomeMinLevelDb && levelDb <= kMetronomeMaxLevelDb;
+}
 [[nodiscard]] constexpr bool metronomeEighthNotesFit(std::int64_t barTicks) noexcept {
     return barTicks > 0 && barTicks % kMetronomeEighthNoteTicks == 0;
 }
@@ -15,6 +20,7 @@ struct MetronomeOptions {
     bool recordingOnly = false;
     bool eighthNotes = false;
     MetronomeSound sound = MetronomeSound::Classic;
+    double levelDb = 0.0;
     friend bool operator==(const MetronomeOptions&, const MetronomeOptions&) = default;
 };
 /// Saved transport settings in session_state. The shared loop and punch brace is undoable.

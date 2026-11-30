@@ -725,6 +725,11 @@ private:
     // before the driver clears it or acquires the next recorder snapshot.
     std::span<const std::int64_t> recordingAudioTracks_;
     std::string recordingProject_;
+    struct MetronomeVoice {
+        MetronomeSound sound = MetronomeSound::Classic;
+        double amplitude = 0.;
+        double decay = 1.;
+    };
     // Message-thread construction/publication; audio reads one immutable view
     // per block. No model_ or spec_ access from process while refresh rebuilds.
     struct TimingView final : GraphTransportState {
@@ -734,6 +739,7 @@ private:
         Session* session=nullptr; // retained Session owns every published graph
         mutable TransportInfo blockInfo{}; // the single audio driver's scratch
         TransportSettings settings;
+        MetronomeVoice metronomeVoice;
         // Allocated on the owner for exact count-in and punch boundary splits.
         // Input supports 64 physical channels and output covers the full graph.
         mutable std::vector<const float *> inputSlice;
@@ -837,10 +843,11 @@ private:
     bool loopApplied_=false,loopOn_=false;
     std::int64_t loopBegin_=0,loopEnd_=0;
     std::int64_t loopStartTick_=0,loopEndTick_=0;
-    // Driver-thread click state; routing moves to Cue Out when N23 arrives.
+    // Driver-thread click state. Latch each voice at its beat boundary.
     std::int64_t clickLastSample_=-2,clickLastBeat_=-1;
     bool clickWasPlaying_=false;
     double clickPhase_=0,clickEnvelope_=0,clickFrequency_=880;
+    MetronomeVoice clickVoice_;
     struct ClickCaptureEdge {
         std::int64_t streamFrame;
         bool capturing;
@@ -862,9 +869,9 @@ private:
     std::int64_t countInTailTotal_ = 0, countInTailLag_ = 0;
     [[nodiscard]] std::int64_t countInLag(std::int32_t latency) const noexcept;
     [[nodiscard]] bool countInTailActive() const noexcept;
-    void triggerClick(bool accent, MetronomeSound sound) noexcept;
-    double nextClickSample(double rate, double decay, MetronomeSound sound) noexcept;
-    double countInClick(std::int64_t heard, double rate, double decay, MetronomeSound sound) noexcept;
+    void triggerClick(bool accent, const MetronomeVoice &) noexcept;
+    double nextClickSample(double rate) noexcept;
+    double countInClick(std::int64_t heard, const TimingView &) noexcept;
     void renderCountIn(const TimingView &, const AudioIo &) noexcept;
     void noteClickCapture(bool capturing) noexcept;
     [[nodiscard]] bool recordingClickPending() const noexcept;

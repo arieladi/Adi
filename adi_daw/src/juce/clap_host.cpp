@@ -968,6 +968,26 @@ std::string ClapDevice::paramText(const std::string& paramId,
     return buf;
 }
 
+ParameterTextValue ClapDevice::paramValueFromText(const std::string& paramId, const std::string& text) const {
+    const auto index = indexOfParamByText(paramId);
+    if (index < 0 || !plugin_ || !paramsExt_)
+        return {};
+    const auto at = static_cast<std::size_t>(index);
+    const auto& descriptor = params_[at];
+    double plain = 0;
+    if (!paramsExt_->text_to_value || !paramsExt_->text_to_value(plugin_, paramIds_[at], text.c_str(), &plain)) {
+        if (!descriptor.hasRealRange)
+            return {paramsExt_->text_to_value != nullptr, std::nullopt};
+        const auto numeric = parameterNumber(text, descriptor.unit);
+        if (!numeric)
+            return {true, std::nullopt};
+        plain = *numeric;
+    }
+    const auto span = descriptor.maxReal - descriptor.minReal;
+    const auto value = descriptor.hasRealRange && span > 0 ? (plain - descriptor.minReal) / span : plain;
+    return {true, std::isfinite(value) ? std::optional{std::clamp(value, 0., 1.)} : std::nullopt};
+}
+
 std::uint64_t ClapDevice::shapeEpoch() const noexcept {
     // The port changes the plug-in announced, and every activation that found
     // the 64-bit answer moved: the graph asked before that activation, so it

@@ -7,9 +7,29 @@
 #include <stdexcept>
 
 #include <algorithm>
+#include <cmath>
+#include <locale>
+#include <sstream>
 #include <utility>
 
 namespace adi::device {
+
+std::optional<double> parameterNumber(std::string_view text, std::string_view unit) {
+    constexpr auto whitespace = " \t\r\n";
+    const auto last = text.find_last_not_of(whitespace);
+    if (last == std::string_view::npos)
+        return std::nullopt;
+    text = text.substr(0, last + 1);
+    if (text.ends_with(unit))
+        text.remove_suffix(unit.size());
+    std::istringstream input{std::string(text)};
+    input.imbue(std::locale::classic());
+    double number = 0;
+    if (!(input >> number) || !std::isfinite(number))
+        return std::nullopt;
+    input >> std::ws;
+    return input.eof() ? std::optional{number} : std::nullopt;
+}
 
 const char* toString(ParamDomain d) noexcept {
     switch (d) {

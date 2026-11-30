@@ -444,6 +444,8 @@ StackTab::StackTab(AdiRootComponent &r) : root(r), state_(std::make_unique<State
     rowSize.setSliderStyle(juce::Slider::LinearHorizontal);
     rowSize.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     rowSize.setRange(model().constants().baseMin, model().constants().baseMax, 1);
+    rowSize.enableValueEdits(model().constants().baseDefault);
+    rowSize.setInputSettingsSource([this]() -> const settings::AppSettings & { return root.commandSettings(); });
     rowSize.setValue(model().windowView().baseHeight, juce::dontSendNotification);
     rowSize.onValueChange = [this] {
         effects(model().setBaseHeight(static_cast<int>(rowSize.getValue()), now()), false);
@@ -611,7 +613,7 @@ void StackTab::frameAt(const SnapshotReader &reader, stack::TimeMs time) {
         return;
     }
     const auto density = look::densityId();
-    if (state_->appliedDensity != density && !model().capture() && rowSize.getThumbBeingDragged() < 0) {
+    if (state_->appliedDensity != density && !model().capture() && !rowSize.isValueDragging()) {
         state_->appliedDensity = density;
         effects(model().setChannelDensity(density, root.state().mixStackBaseHeight, time), false);
         if (!alive) return;
@@ -809,7 +811,7 @@ void StackTab::effects(const stack::Effects &fx, bool takeFocus) {
     if (fx.repaint) { state_->canvas.repaint(); repaint(); }
     if (fx.windowViewChanged) {
         syncWindowControls();
-        if (rowSize.getThumbBeingDragged() < 0) persistWindowControls();
+        if (!rowSize.isValueDragging()) persistWindowControls();
     }
     if (fx.sharedViewChanged && model().pins() != state_->persistedPins) {
         std::string error;

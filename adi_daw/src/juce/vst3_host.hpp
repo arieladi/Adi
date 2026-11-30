@@ -198,6 +198,7 @@ public:
     [[nodiscard]] ParamValue getParam(const std::string& paramId) const noexcept override;
     [[nodiscard]] std::string paramText(const std::string& paramId,
                                         double normalized) const override;
+    [[nodiscard]] ParameterTextValue paramValueFromText(const std::string&, const std::string&) const override;
     bool setParam(const std::string& paramId, const ParamValue& v) override;
 
     // --- state (ADR-0038) ---------------------------------------------------

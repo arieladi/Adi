@@ -25,6 +25,7 @@
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
 #include "ui_shell.hpp"
+#include "ui_time_navigation.hpp"
 #include "ui_value_entry.hpp"
 #include <array>
 #include <cmath>
@@ -212,6 +213,16 @@ void paintPeakColumns(juce::Graphics &g, const Peaks &peaks, int from, int to, f
     }
 }
 
+// Keep long offscreen spans inside the renderer's pixel range. An outline or a
+// handle can extend past the viewport so its clipped edge stays offscreen.
+std::pair<float, float> visibleTimeSpan(const ArrangementGeometry &geometry, std::int64_t start,
+                                       std::int64_t end, int width, double margin = 0.) noexcept {
+    const auto x = [&](std::int64_t tick) {
+        return static_cast<float>(std::clamp(geometry.x(tick), -margin, width + margin));
+    };
+    return {x(start), x(end)};
+}
+
 // Live's lanes alternate shades every sixteen grid steps. Bar lines have more contrast
 // than beat lines against the underlying lane in both selected and unselected tracks.
 void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, int top, int height,
@@ -226,10 +237,11 @@ void paintLanes(juce::Graphics &g, const ArrangementGeometry &geo, int width, in
     };
     for (double q = std::floor(geo.left / group) * group; q < geo.left + width / geo.scale; q += group) {
         const bool alt = static_cast<std::int64_t>(std::llround(q / group)) % 2 != 0;
-        const double x0 = (q - geo.left) * geo.scale, x1 = x0 + group * geo.scale;
+        const double x = (q - geo.left) * geo.scale;
+        const double left = std::max(0., x), right = std::min(static_cast<double>(width), x + group * geo.scale);
         const auto lane = shade(alt);
         g.setColour(lane);
-        g.fillRect(static_cast<float>(x0), static_cast<float>(top), static_cast<float>(x1 - x0),
+        g.fillRect(static_cast<float>(left), static_cast<float>(top), static_cast<float>(right - left),
                    static_cast<float>(height));
         if (metered)
             continue;
@@ -312,6 +324,13 @@ void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
     view.changed();
 }
 void ArrangementOverview::mouseDoubleClick(const juce::MouseEvent &) { view.fit(false); }
+void ArrangementOverview::mouseMagnify(const juce::MouseEvent &e, float factor) {
+    // The root places the Overview beside the Arrangement rather than inside it.
+    view.mouseMagnify(e, factor);
+}
+void ArrangementOverview::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+    view.mouseWheelMove(e, w);
+}
 ScrubArea::ScrubArea(ArrangementView &v) : view(v) {
     setTitle("Scrub area");
     setTooltip("Click to play from that point. Click a time signature marker to select it; "
@@ -398,8 +417,9 @@ std::int64_t ScrubArea::markerAt(float x) const {
     return -1;
 }
 juce::Rectangle<float> ScrubArea::braceBox(LoopRange r) const {
-    const float x0 = static_cast<float>(view.geometry.x(r.start)), x1 = static_cast<float>(view.geometry.x(r.end));
-    return {x0, 0.f, std::max(2.f, x1 - x0), kBraceHeight};
+    constexpr double margin = kBraceHeight + kBraceEdge + 2.;
+    const auto [left, right] = visibleTimeSpan(view.geometry, r.start, r.end, getWidth(), margin);
+    return {left, 0.f, std::max(2.f, right - left), kBraceHeight};
 }
 ScrubArea::BracePart ScrubArea::bracePart(juce::Point<float> at) const {
     if (at.y < 0 || at.y >= kBraceHeight)
@@ -422,18 +442,24 @@ void ScrubArea::paint(juce::Graphics &g) {
     // Live's fragmentary bars (manual 6.5, its figure): a crosshatched band in the markers' row, from
     // the bar line before a change placed too early to the change.
     forEachFragmentaryBar(meters, [&](std::int64_t start, std::int64_t end) {
-        const float x0 = static_cast<float>(view.geometry.x(start)), x1 = static_cast<float>(view.geometry.x(end));
-        if (x1 < 0 || x0 > static_cast<float>(getWidth()))
+        constexpr float bandHeight = 15.f;
+        constexpr double hatchSpacing = 6.;
+        const auto [left, right] = visibleTimeSpan(view.geometry, start, end, getWidth(), 2.);
+        if (right <= 0.f || left >= static_cast<float>(getWidth()))
             return;
-        const juce::Rectangle<float> band(x0, kBraceHeight, x1 - x0, 15.f);
+        const juce::Rectangle<float> band(left, kBraceHeight, right - left, bandHeight);
         g.setColour(look::loopBand);
         g.fillRect(band);
         {
             juce::Graphics::ScopedSaveState clip(g);
             g.reduceClipRegion(band.getSmallestIntegerContainer());
             g.setColour(look::gridLine);
-            for (float x = x0 - band.getHeight(); x < x1; x += 6.f)
-                g.drawLine(x, band.getBottom(), x + band.getHeight(), band.getY(), 1.5f);
+            const double origin = view.geometry.x(start) - bandHeight;
+            const double visibleStart = -bandHeight;
+            const double first = origin >= visibleStart ? origin :
+                visibleStart - std::fmod(visibleStart - origin, hatchSpacing);
+            for (double x = first; x < right; x += hatchSpacing)
+                g.drawLine(static_cast<float>(x), band.getBottom(), static_cast<float>(x + bandHeight), band.getY(), 1.5f);
         }
         g.setColour(look::separator);
         g.drawRect(band, 1.5f);
@@ -1043,9 +1069,18 @@ ArrangementView::ArrangementView(AdiRootComponent &r)
     waveformZoom_.setTooltip("Waveform Vertical Zoom for all audio clips in the Arrangement");
     waveformZoom_.setSliderStyle(juce::Slider::LinearHorizontal);
     waveformZoom_.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 35, 15);
-    waveformZoom_.setTextValueSuffix(" dB");
-    waveformZoom_.setRange(0., 36., 1.);
-    waveformZoom_.setDoubleClickReturnValue(true, 0.);
+    waveformZoom_.setRange(0., 36., .1);
+    waveformZoom_.enableValueEdits(0., 1.);
+    waveformZoom_.textFromValueFunction = [](double db) {
+        return juce::String(db, std::abs(db - std::round(db)) < 1e-9 ? 0 : 1) + " dB";
+    };
+    waveformZoom_.valueFromTextFunction = [](juce::String input) {
+        input = input.trim();
+        if (input.endsWithIgnoreCase("dB"))
+            input = input.dropLastCharacters(2);
+        return valueNumber(input).value_or(std::numeric_limits<double>::quiet_NaN());
+    };
+    waveformZoom_.setInputSettingsSource([this]() -> const settings::AppSettings & { return root.commandSettings(); });
     waveformZoom_.onValueChange = [this] { canvas.repaint(); };
     addAndMakeVisible(waveformZoom_);
     // The tree the snapshot carries (#299).
@@ -1508,7 +1543,15 @@ juce::Rectangle<float> ArrangementView::topButton(TopButton which) const noexcep
     }
     return {hx + 21, top + 15, 12, 12};
 }
+juce::Rectangle<int> ArrangementView::elapsedTimeRulerBounds() const noexcept {
+    return {canvas.getX(), canvas.getBottom(), canvas.getWidth(), kTimeRulerHeight};
+}
 void ArrangementView::mouseDown(const juce::MouseEvent &e) {
+    elapsedTimeRulerDragX_.reset();
+    if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && elapsedTimeRulerBounds().contains(e.getPosition())) {
+        elapsedTimeRulerDragX_ = e.position.x;
+        return;
+    }
     // The window's rule for a control that cannot act yet: a click says what it waits for.
     using B = TopButton;
     // Live's locator controls (manual 6.4).
@@ -1520,6 +1563,17 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
         root.jumpLocator(topButton(B::Next).expanded(1.f).contains(e.position));
         return;
     }
+}
+void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
+    if (elapsedTimeRulerDragX_ && *elapsedTimeRulerDragX_ != e.position.x) {
+        geometry.pan(*elapsedTimeRulerDragX_ - e.position.x);
+        elapsedTimeRulerDragX_ = e.position.x;
+        followPaused = true;
+        changed();
+    }
+}
+void ArrangementView::mouseUp(const juce::MouseEvent &) {
+    elapsedTimeRulerDragX_.reset();
 }
 void ArrangementView::paint(juce::Graphics &g) {
     // The arrangement's frame is Live's dark band; the rulers and the header column's
@@ -1544,15 +1598,14 @@ void ArrangementView::paint(juce::Graphics &g) {
         g.drawLine(cx + 3.f * dir, cy, cx, cy + 3.f, 1.5f);
     }
     // Under the lanes: the time ruler, in minutes and seconds (manual 6.1).
-    const int clipsW = canvas.getWidth();
-    const juce::Rectangle<int> time(canvas.getX(), canvas.getBottom(), clipsW, kTimeRulerHeight);
+    const auto time = elapsedTimeRulerBounds();
     g.setColour(look::band);
     g.fillRect(time);
     juce::Graphics::ScopedSaveState clip(g);
     g.reduceClipRegion(time);
     if (const auto *tempo = reader().tempo()) {
         const double from = tempo->ticksToSeconds(geometry.tick(0));
-        const double to = tempo->ticksToSeconds(geometry.tick(static_cast<double>(clipsW)));
+        const double to = tempo->ticksToSeconds(geometry.tick(static_cast<double>(time.getWidth())));
         const double span = std::max(1e-3, to - from);
         double step = 1;
         for (double s : {1., 5., 15., 30., 60., 300., 900.})
@@ -1573,7 +1626,7 @@ void ArrangementView::paint(juce::Graphics &g) {
     }
 }
 void ArrangementView::frame(bool modelChanged) noexcept {
-    const int x = static_cast<int>(std::clamp(geometry.x(root.timelineTick()), -1e7, 1e7));
+    const int x = static_cast<int>(geometry.drawableX(root.timelineTick()));
     // Live draws the playhead only while it plays.
     playhead.setVisible(root.playing() && x >= 0 && x < canvas.getWidth());
     playhead.setBounds(canvas.getX() + x, canvas.getY(), 1, canvas.getHeight());
@@ -1679,16 +1732,16 @@ void ArrangementView::fit(bool selection) {
     geometry.fit(selection ? std::min(geometry.selection.start, geometry.selection.end) : 0,
                  selection ? std::max(geometry.selection.start, geometry.selection.end)
                            : geometry.end(reader()),
-                 canvas.getWidth());
+                 canvas.getWidth(), true, selection ? 1. / textproj::kPPQ : 1.);
     changed();
 }
 bool ArrangementView::command(int id) {
     switch (id) {
     case AppCommands::TimeZoomIn:
-        geometry.zoomAround(1.25, geometry.anchor(root.timelineTick()));
+        geometry.zoomAround(ArrangementGeometry::kTimeZoomStep, geometry.anchor(root.timelineTick()));
         break;
     case AppCommands::TimeZoomOut:
-        geometry.zoomAround(.8, geometry.anchor(root.timelineTick()));
+        geometry.zoomAround(1. / ArrangementGeometry::kTimeZoomStep, geometry.anchor(root.timelineTick()));
         break;
     case AppCommands::ZoomToSelection:
         fit(geometry.selection.start != geometry.selection.end);
@@ -2536,27 +2589,46 @@ bool ArrangementView::edgeScroll(int x, int y, bool sideways, bool upAndDown) {
         root.mark(DirtySet::Layout);
     return moved;
 }
-void ArrangementView::wheel(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
-    if (e.mods.isCommandDown()) {
-        // Live zooms around the selection (manual 6.2, ADR-0203 d7); around the
-        // cursor only when Zoom on Selection is switched off.
-        const double factor = std::exp(w.deltaY * 2);
-        if (root.commands().zoomOnSelection())
-            geometry.zoomAround(factor, geometry.anchor(root.timelineTick()));
-        else
-            geometry.zoom(factor, e.position.x);
+void ArrangementView::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+    const auto inLanes = e.getEventRelativeTo(&canvas);
+    if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
+        const auto selected = zoom == WheelTimeZoom::Selection && root.commands().zoomOnSelection()
+            ? std::optional{geometry.anchor(root.timelineTick())} : std::nullopt;
+        zoomTimeWithWheel(geometry, w, inLanes.position.x, canvas.getWidth(), selected);
     } else if (e.mods.isAltDown()) {
-        if (const auto *track = geometry.trackAt(reader(), e.y))
+        if (const auto *track = geometry.trackAt(reader(), inLanes.y))
             geometry.wheelHeight(reader(), track->id, static_cast<int>(w.deltaY * 100));
     } else if (e.mods.isShiftDown()) {
-        geometry.pan(-w.deltaY * 300);
-        followPaused = true; // a sideways scroll pauses Follow (§6.2)
+        const float delta = shiftedWheelDelta(w);
+        geometry.pan(-static_cast<double>(delta) * 300.);
+        if (delta != 0.f)
+            followPaused = true; // a sideways scroll pauses Follow (§6.2)
     } else {
         geometry.pan(-w.deltaX * 300);
         if (w.deltaX != 0)
             followPaused = true;
         geometry.scrollY =
             std::clamp(geometry.scrollY - static_cast<int>(w.deltaY * 300), 0, geometry.maxScroll(reader()));
+    }
+    changed();
+}
+void ArrangementView::mouseMagnify(const juce::MouseEvent &e, float factor) {
+    if (!std::isfinite(factor) || factor <= 0.f || factor == 1.f)
+        return;
+    // JUCE forwards magnify from the child under the pointer. The track names and
+    // the Overview may start at a different x than the lanes.
+    const auto inLanes = e.getEventRelativeTo(&canvas);
+    if (e.mods.isAltDown()) {
+        if (const auto *track = geometry.trackAt(reader(), inLanes.y)) {
+            const auto height = std::clamp(static_cast<double>(geometry.heightFor(track->id)) * factor,
+                                           static_cast<double>(ArrangementGeometry::kMinTrackHeight),
+                                           static_cast<double>(ArrangementGeometry::kMaxTrackHeight));
+            geometry.resizeTrack(track->id, static_cast<int>(std::lround(height)));
+        } else {
+            return;
+        }
+    } else {
+        geometry.zoom(factor, inLanes.position.x);
     }
     changed();
 }
@@ -2592,7 +2664,7 @@ void TimelineRuler::paint(juce::Graphics &g) {
     };
     // From a bar before the left edge, so a bar's later beats still show.
     forEachBar(from - first.barTicks(), to, meters, [&](std::int64_t tick, std::int64_t bar) {
-        const int x = static_cast<int>(geo.x(tick));
+        const int x = static_cast<int>(geo.drawableX(tick));
         if (beats || (bar - 1) % barStep == 0) {
             label(x, juce::String(bar));
             tickMark(x, 12);
@@ -2611,13 +2683,13 @@ void TimelineRuler::paint(juce::Graphics &g) {
                 break;
             }
         for (std::int64_t b = beatStep; b < m.numerator && tick + b * beatTicks < until; b += beatStep) {
-            const int beatX = static_cast<int>(geo.x(tick + b * beatTicks));
+            const int beatX = static_cast<int>(geo.drawableX(tick + b * beatTicks));
             label(beatX, juce::String(bar) + "." + juce::String(b + 1));
             tickMark(beatX, 5);
         }
     });
     geo.forEachRulerSubdivision(from, to, meters, [&](std::int64_t tick, const std::optional<BarPosition> &at) {
-        const int x = static_cast<int>(geo.x(tick));
+        const int x = static_cast<int>(geo.drawableX(tick));
         if (at)
             label(x, juce::String(at->bar) + "." + juce::String(at->beat) + "." + juce::String(at->sixteenth));
         tickMark(x, at ? 5 : 3);
@@ -2693,7 +2765,8 @@ void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     if (tempoMenuPressed_) return;
     auto d = e.position - last;
     view.geometry.pan(-d.x);
-    view.geometry.zoom(std::exp(-d.y * .02), e.position.x);
+    if (d.y != 0.f && view.root.commands().zoomInRuler())
+        view.geometry.zoom(std::exp(d.y * .02), e.position.x);
     last = e.position;
     view.changed();
 }
@@ -3507,14 +3580,25 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         view.root.moveTracks(dragged, (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
     }
 }
-void TrackHeaderList::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
-    view.wheel(e, w);
-}
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
     const auto &selection = view.geometry.selection;
+    // The track titles own Left/Right for folding. In the lanes the same keys edit time or clips.
+    if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
+        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && !view.loopSelected &&
+        view.selectedLocator == 0 && view.selectedMeter < 0 && selection.track != 0 && selection.clip == 0 &&
+        selection.pickedClips.empty() && selection.start == selection.end && !view.takeSelection) {
+        const bool fold = code == juce::KeyPress::leftKey;
+        const auto &groups = view.root.state().foldedGroups;
+        const auto &tracks = view.geometry.foldedTracks;
+        const auto selected = view.geometry.selectedTracks(view.reader());
+        for (const auto id : selected)
+            if (view.geometry.shown(id) && (view.tree().isGroup(id) ? groups : tracks).contains(id) != fold)
+                view.toggleFold(id);
+        return true;
+    }
     if ((code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) &&
         key.getModifiers().getRawFlags() == juce::ModifierKeys::commandModifier &&
         renaming_ == 0 && !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0 &&
@@ -3628,8 +3712,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         g.setColour(look::separator);
         g.fillRect(0, y + h - 2, getWidth(), 2);
         if (selected && geo.selection.start != geo.selection.end) {
-            const float x0 = static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end)));
-            const float x1 = static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end)));
+            const auto [x0, x1] = visibleTimeSpan(geo, std::min(geo.selection.start, geo.selection.end),
+                                                  std::max(geo.selection.start, geo.selection.end), getWidth());
             g.setColour(look::selection.withAlpha(0.85f));
             g.fillRect(x0, static_cast<float>(y), x1 - x0, static_cast<float>(h - 2));
         }
@@ -3657,24 +3741,19 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
             // it. A deactivated clip or a clip on a deactivated track is grey.
             const auto ownColour = c->color ? look::paletteColour(*c->color) : colour;
             const auto clipColour = c->muted || t->muted ? look::mutedClip : ownColour;
-            g.setColour(picked ? clipColour.brighter(0.25f) : clipColour);
-            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
             g.setColour(clipColour);
+            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
             g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
-            const auto tintSelectedBody = [&] {
-                if (!selectedRange || geo.selection.start == geo.selection.end)
-                    return;
-                const float s0 = std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
-                const float s1 = std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
-                if (s1 <= s0)
-                    return;
-                g.setColour(look::selection.withAlpha(0.85f));
-                g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
-                           static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
-            };
-            // Keep the loop turns and repeated content readable through the time selection.
-            if (c->loopEnabled)
-                tintSelectedBody();
+            // Selection is the background of the body, with the title retaining its clip colour.
+            if (picked || (selectedRange && geo.selection.start != geo.selection.end)) {
+                const float s0 = picked ? left : std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
+                const float s1 = picked ? right : std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
+                if (s1 > s0) {
+                    g.setColour(look::selection);
+                    g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
+                               static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
+                }
+            }
             const bool offline = view.root.clipMediaOffline(*c);
             const bool unavailable = offline ||
                 (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
@@ -3715,8 +3794,6 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                 const float markX = std::max(left, right - markWidth - 1.f);
                 paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
             }
-            if (!c->loopEnabled)
-                tintSelectedBody();
             if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_)
                 paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                                      static_cast<float>(clipY + clipHeight - 3));
@@ -3756,8 +3833,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
             const auto [start, end] = std::minmax(rangeDrag_->from.start, rangeDrag_->from.end);
             const auto length = end - start;
             if (const auto to = rangeDrag_->to; to != start && to <= std::numeric_limits<std::int64_t>::max() - length) {
-                const auto left = static_cast<float>(geo.x(to));
-                const auto right = static_cast<float>(geo.x(to + length));
+                const auto [left, right] = visibleTimeSpan(geo, to, to + length, getWidth(), 2.);
                 g.setColour(look::selection);
                 g.drawRect(left, static_cast<float>(y + 1), right - left, static_cast<float>(h - 4), 1.f);
             }
@@ -3863,8 +3939,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                             drawClip(*clip, takeTop, laneHeight, false);
                     if (selectedTake) {
                         const auto &range = *view.takeSelection;
-                        const float left = static_cast<float>(geo.x(std::min(range.start, range.end)));
-                        const float right = static_cast<float>(geo.x(std::max(range.start, range.end)));
+                        const auto [left, right] = visibleTimeSpan(geo, std::min(range.start, range.end),
+                                                                   std::max(range.start, range.end), getWidth(), 2.);
                         g.setColour(look::handleChosen.withAlpha(0.4f));
                         g.fillRect(left, static_cast<float>(takeTop + 1), std::max(1.f, right - left),
                                    static_cast<float>(laneHeight - 3));
@@ -3894,7 +3970,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                                        ? std::min(top + geo.heightFor(id), footY) - 2
                                        : top + geo.heightFor(id) - 2;
                 if (bottom > top) {
-                    const auto x = static_cast<int>(geo.x(geo.selection.insert));
+                    const auto x = static_cast<int>(geo.drawableX(geo.selection.insert));
                     g.setColour(look::handleChosen);
                     g.fillRect(x, top, 1, bottom - top);
                     const auto flagTop = static_cast<float>(top);
@@ -4189,13 +4265,12 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
         g.reduceClipRegion(0, static_cast<int>(body.top) - 4, getWidth(), static_cast<int>(body.bottom - body.top) + 8);
         if (selectedLane) {
             if (from != to) {
-                const float x0 = static_cast<float>(geo.x(from));
-                const float x1 = static_cast<float>(geo.x(to));
+                const auto [x0, x1] = visibleTimeSpan(geo, from, to, getWidth());
                 g.setColour(look::selection.withAlpha(.85f));
                 g.fillRect(x0, body.top, x1 - x0, body.bottom - body.top);
             } else if (geo.selection.marked) {
                 g.setColour(look::handleChosen);
-                g.drawVerticalLine(juce::roundToInt(geo.x(geo.selection.insert)), body.top, body.bottom);
+                g.drawVerticalLine(juce::roundToInt(geo.drawableX(geo.selection.insert)), body.top, body.bottom);
             }
         }
         std::vector<AutomationMark> points;
@@ -5869,15 +5944,24 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     const float xIn = x(true, in.peakTicks), xOut = x(false, out.peakTicks);
     const float startIn = x(true, in.zeroTicks), startOut = x(false, out.zeroTicks);
     const auto curveY = [&](double shape) { return bottom - static_cast<float>(shape) * (bottom - top); };
+    constexpr float visibleLeft = -2.f;
+    const float visibleRight = static_cast<float>(getWidth()) + 2.f;
+    const auto nearView = [&](float at, float radius) {
+        return at + radius >= visibleLeft && at - radius <= visibleRight;
+    };
     const auto draw = [&](float x0, float x1, bool fadeIn, std::int64_t curve, const std::optional<double> &tension) {
-        if (x1 - x0 < 1.f)
+        const auto width = static_cast<double>(x1) - x0;
+        const float from = std::max(x0, visibleLeft), to = std::min(x1, visibleRight);
+        if (width < 1. || to <= from)
             return;
         juce::Path line, shade;
         const auto points = fadeShapeOf(c, fadeIn);
-        const int steps = std::max(2, static_cast<int>((x1 - x0) / 3.f));
+        // At close zoom even a short fade can span millions of pixels. Sample the visible
+        // section only, using the original endpoints to evaluate its shape.
+        const int steps = std::max(2, static_cast<int>((to - from) / 3.f));
         for (int i = 0; i <= steps; ++i) {
-            const double u = static_cast<double>(i) / steps;
-            const float px = x0 + static_cast<float>(u) * (x1 - x0);
+            const float px = from + (static_cast<float>(i) / static_cast<float>(steps)) * (to - from);
+            const double u = (static_cast<double>(px) - x0) / width;
             const float py = curveY(engine::clipFadeShape(fadeIn ? u : 1.0 - u, curve, tension, points));
             if (i == 0)
                 line.startNewSubPath(px, py);
@@ -5885,8 +5969,8 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
                 line.lineTo(px, py);
         }
         shade = line;
-        shade.lineTo(x1, top);
-        shade.lineTo(x0, top);
+        shade.lineTo(to, top);
+        shade.lineTo(from, top);
         shade.closeSubPath();
         g.setColour(look::ink.withAlpha(0.22f));
         g.fillPath(shade);
@@ -5897,10 +5981,14 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     const bool bendingOut = fadeDrag_ && fadeDrag_->curve && !fadeDrag_->in && outTension != c.fadeOutTension;
     const auto inCurve = bendingIn ? kBentFadeCurve : c.fadeInCurve, outCurve = bendingOut ? kBentFadeCurve : c.fadeOutCurve;
     g.setColour(look::ink.withAlpha(0.22f));
-    if (startIn > left)
-        g.fillRect(left, top, startIn - left, bottom - top);
-    if (right > startOut)
-        g.fillRect(startOut, top, right - startOut, bottom - top);
+    const auto shadeOutside = [&](float from, float to) {
+        from = std::max(from, visibleLeft);
+        to = std::min(to, visibleRight);
+        if (to > from)
+            g.fillRect(from, top, to - from, bottom - top);
+    };
+    shadeOutside(left, startIn);
+    shadeOutside(startOut, right);
     draw(startIn, xIn, true, inCurve, inTension);
     draw(xOut, startOut, false, outCurve, outTension);
     if (!fadeHandlesShown(c))
@@ -5909,11 +5997,15 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
     if (active && active->clip == c.id) {
         const auto limit = active->start ? (active->in ? in.peakTicks : out.peakTicks) : fadePeakLimit(c, active->in);
         const float at = x(active->in, limit);
-        constexpr float dashes[] = {2.f, 2.f};
-        g.setColour(look::ink.withAlpha(.8f));
-        g.drawDashedLine({at, top, at, bottom}, dashes, 2);
+        if (nearView(at, 1.f)) {
+            constexpr float dashes[] = {2.f, 2.f};
+            g.setColour(look::ink.withAlpha(.8f));
+            g.drawDashedLine({at, top, at, bottom}, dashes, 2);
+        }
     }
     const auto square = [&](float horizontal, float y, bool chosen) {
+        if (!nearView(horizontal, 4.f))
+            return;
         const auto box = juce::Rectangle<float>(horizontal - 3.5f, y, 7.f, 7.f);
         g.setColour(chosen ? look::handleChosen : look::handle);
         g.fillRect(box);
@@ -5921,6 +6013,8 @@ void ArrangementCanvas::paintFades(juce::Graphics &g, const engine::ClipNode &c,
         g.drawRect(box, 1.f);
     };
     const auto diamond = [&](float horizontal, float y, bool chosen) {
+        if (!nearView(horizontal, 5.f))
+            return;
         juce::Path d;
         d.addQuadrilateral(horizontal, y - 4.f, horizontal + 4.f, y, horizontal, y + 4.f, horizontal - 4.f, y);
         g.setColour(chosen ? look::handleChosen : look::handle);
@@ -6027,8 +6121,8 @@ bool ArrangementCanvas::beginClipRename(std::int64_t clip) {
     const int top = geo.rowTop(view.reader(), track->id);
     if (top < -kClipBarHeight || top >= getHeight())
         return false;
-    const int left = std::max(0, static_cast<int>(geo.x(node->posTicks)));
-    const int right = std::min(getWidth(), static_cast<int>(geo.x(node->posTicks + node->lengthTicks)));
+    const int left = std::max(0, static_cast<int>(geo.drawableX(node->posTicks)));
+    const int right = std::min(getWidth(), static_cast<int>(geo.drawableX(node->posTicks + node->lengthTicks)));
     renamingClip_ = clip;
     clipEditor.setBounds(left, top + 1, std::max(120, right - left), 20);
     clipEditor.setText(juce::String::fromUTF8(node->name.c_str()), false);
@@ -6250,7 +6344,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
     if (period > 0) {
         const auto firstTurn = pos + (firstRepeat > 0 ? firstRepeat : firstRepeat + period);
         for (auto turn = firstTurn + firstVisiblePass(firstTurn) * period; turn < visibleEnd; turn += period * stride) {
-            const int x = juce::roundToInt(geo.x(turn));
+            const int x = juce::roundToInt(geo.drawableX(turn));
             if (static_cast<float>(x) > left && static_cast<float>(x) < right)
                 paintLoopTurn(g, x, top, bottom, clip.muted);
         }
@@ -6375,7 +6469,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     keyboardAutomationFocus_.reset();
     keyboardAutomationDraft_.reset();
     contextMenuPress_ = e.mods.isPopupMenu();
-    if (!contextMenuPress_)
+    if (!contextMenuPress_ && !panning)
         view.followPaused = false; // a primary press in the Arrangement starts Follow again (§6.2)
     if (const auto take = view.geometry.takeLaneAt(view.reader(), e.y); take && !panning) {
         clearAutomationSelection();
@@ -6631,8 +6725,8 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
         if (!covered && geo.shown(t->id) && y >= top + 1 && y < top + 1 + kClipBarHeight) {
             const engine::ClipNode *outside = nullptr;
             for (const auto &c : t->clips) {
-                const int left = static_cast<int>(geo.x(c->posTicks));
-                const int right = static_cast<int>(geo.x(c->posTicks + c->lengthTicks));
+                const int left = static_cast<int>(geo.drawableX(c->posTicks));
+                const int right = static_cast<int>(geo.drawableX(c->posTicks + c->lengthTicks));
                 if (x >= left && x < right) {
                     const auto fromLeft = x - left, fromRight = right - x;
                     edge = ResizeEdge::None;
@@ -6795,8 +6889,9 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         repaint();
         return;
     }
-    // JUCE's held-drag timer can dispatch at the press point before any motion.
-    if (e.mouseWasDraggedSinceMouseDown() && e.position != e.mouseDownPosition)
+    // JUCE also reports a drag for a held press. Require pointer movement before
+    // changing a time selection, even when a tiny slip crosses a grid line.
+    if ((e.position - e.mouseDownPosition).getDistanceSquaredFromOrigin() >= 16.f)
         draggingTimeRange_ = true;
     if (clipTimeBounds_) {
         if (!draggingTimeRange_)
@@ -6895,7 +6990,10 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (panning) {
-        view.geometry.pan(last.x - e.position.x);
+        if (const auto sideways = last.x - e.position.x; sideways != 0.f) {
+            view.geometry.pan(sideways);
+            view.followPaused = true;
+        }
         view.geometry.scrollY = std::clamp(view.geometry.scrollY + static_cast<int>(last.y - e.position.y), 0,
                                            view.geometry.maxScroll(view.reader()));
         last = e.position;
@@ -7093,26 +7191,16 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
                         sel.clip = 0;
                         sel.pickedClips.clear();
                         for (std::size_t i = 0; i < places.size(); ++i) {
-                            if (places[i].clip == clip) {
+                            if (places[i].clip == clip)
                                 sel.clip = copies[i];
-                                sel.track = places[i].track;
-                                sel.toTrack = 0;
-                            } else {
+                            else
                                 sel.pickedClips.push_back(copies[i]);
-                            }
                         }
-                        sel.start += delta;
-                        sel.end += delta;
+                        selectPlacedClips(sel.clip);
                     }
                 } else if (!places.empty() && view.root.placeClips(places, edit.ops.front().label.c_str())) {
-                    sel.start += delta;
-                    sel.end += delta;
                     // The selection follows the clip dragged, onto its new track.
-                    for (const auto &[id, target] : across)
-                        if (id == clip) {
-                            sel.track = target;
-                            sel.toTrack = 0;
-                        }
+                    selectPlacedClips(across.empty() ? sel.clip : clip);
                 }
             }
         } else if (selectOnUp_) {
@@ -7135,27 +7223,49 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
         if (to != from || across) {
-            auto &sel = view.geometry.selection;
-            const auto length = sel.end - sel.start;
-            bool landed = false;
             if (!copy) {
-                landed = view.root.placeClips({{clip, track, to}}, "Move Clip");
+                if (view.root.placeClips({{clip, track, to}}, "Move Clip"))
+                    selectPlacedClips(clip);
             } else if (const auto copies = view.root.copyClips({{clip, track, to}}, "Copy Clip"); !copies.empty()) {
-                sel.clip = copies.front();
-                landed = true;
-            }
-            if (landed) {
-                sel.start = to;
-                sel.end = to + length;
-                sel.track = track;
-                sel.toTrack = 0;
-                sel.picked.clear();
+                view.geometry.selection.clip = copies.front();
+                selectPlacedClips(copies.front());
             }
         }
         repaint();
     }
     view.changed();
     view.root.linkLoopToSelection(); // with the setting on, the brace follows a time selection made
+}
+void ArrangementCanvas::selectPlacedClips(std::int64_t primary) {
+    const auto current = view.root.current();
+    if (!current || primary == 0)
+        return;
+    auto &geo = view.geometry;
+    auto &sel = geo.selection;
+    constexpr auto maxTick = std::numeric_limits<std::int64_t>::max();
+    auto start = maxTick;
+    std::int64_t end = 0, track = 0;
+    // Use the committed spans. A clip stored in seconds can change length in ticks across a tempo
+    // change, so its old length or an offset applied to the old selection can overhang the clip.
+    for (const auto &row : current->tracks)
+        for (const auto &clip : row->clips)
+            if (geo.clipSelected(clip->id) && clip->posTicks >= 0 && clip->lengthTicks >= 0 &&
+                clip->lengthTicks <= maxTick - clip->posTicks) {
+                start = std::min(start, clip->posTicks);
+                end = std::max(end, clip->posTicks + clip->lengthTicks);
+                if (clip->id == primary)
+                    track = row->id;
+            }
+    if (track == 0)
+        return;
+    if (const auto picked = std::find(sel.pickedClips.begin(), sel.pickedClips.end(), primary); picked != sel.pickedClips.end())
+        *picked = std::exchange(sel.clip, primary);
+    sel.track = track;
+    sel.toTrack = 0;
+    sel.picked.clear();
+    sel.insert = sel.start = start;
+    sel.end = end;
+    sel.marked = true;
 }
 void ArrangementCanvas::beginResize(const engine::ClipNode &clip, std::int64_t track, ResizeEdge edge, bool stretch) {
     resizing_ = clip.id;
@@ -7479,20 +7589,6 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     if (view.geometry.selection.clip != c->id)
         view.selectClip(t->id, c->id);
     view.root.showClipView();
-}
-void ArrangementCanvas::mouseWheelMove(const juce::MouseEvent &e,
-                                       const juce::MouseWheelDetails &w) {
-    view.wheel(e, w);
-}
-void ArrangementCanvas::mouseMagnify(const juce::MouseEvent &e, float factor) {
-    if (e.mods.isAltDown()) {
-        if (const auto *t = view.geometry.trackAt(view.reader(), e.y))
-            view.geometry.resizeTrack(
-                t->id,
-                static_cast<int>(static_cast<float>(view.geometry.heightFor(t->id)) * factor));
-    } else
-        view.geometry.zoom(factor, e.position.x);
-    view.changed();
 }
 std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automationKeyboardLane() const {
     if (!view.root.automationMode() || view.root.drawMode() || view.loopSelected ||
@@ -8092,7 +8188,8 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         return false;
     auto &geo = view.geometry;
     auto &sel = geo.selection;
-    const auto *track = view.reader().findTrack(sel.track);
+    const auto current = view.root.current();
+    const auto *track = current ? current->findTrack(sel.track) : nullptr;
     if (hasAutomationSelection() && !edgeKey) {
         if (mods.isShiftDown()) {
             const auto begin = sel.start == sel.end ? sel.insert : sel.start;
@@ -8158,7 +8255,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         constexpr auto maxTick = std::numeric_limits<std::int64_t>::max();
         auto first = maxTick;
         std::int64_t latestEnd = 0;
-        if (const auto current = view.root.current())
+        if (current)
             for (const auto &row : current->tracks)
                 if (row)
                     for (const auto &clip : row->clips)
@@ -8183,16 +8280,14 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         const auto delta = geo.nextGridLine(first, forward) - first;
         if (delta == 0)
             return true;
-        if (delta > 0 && std::max({latestEnd, sel.start, sel.end}) > maxTick - delta) {
+        if (delta > 0 && latestEnd > maxTick - delta) {
             view.root.say("The clips would move past the end of the timeline.");
             return true;
         }
         for (auto &clip : clips)
             clip.position += delta;
         if (view.root.placeClips(clips, "Move Clips")) {
-            sel.start += delta;
-            sel.end += delta;
-            sel.insert = sel.start;
+            selectPlacedClips(sel.clip);
             view.changed();
             announce(view.root.selectionText());
         }
@@ -8204,11 +8299,10 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         if (track != nullptr)
             for (const auto &c : track->clips)
                 if (c->id == sel.clip) {
-                    const auto id = c->id, from = c->posTicks, length = c->lengthTicks;
+                    const auto id = c->id, from = c->posTicks;
                     const auto target = geo.nextGridLine(from, forward);
                     if (target != from && view.root.placeClips({{id, sel.track, target}}, "Move Clip")) {
-                        sel.insert = sel.start = target;
-                        sel.end = target + length;
+                        selectPlacedClips(id);
                         view.changed();
                         announce(view.root.selectionText());
                     }
@@ -8351,7 +8445,7 @@ void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int 
     if (midiFiles > 0 && view.reader().get()) {
         const auto [track, lane] = dropLane(y);
         if (!track || isMidiTrack(*track)) {
-            const int left = static_cast<int>(view.geometry.x(tick));
+            const int left = static_cast<int>(view.geometry.drawableX(tick));
             setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
             return;
         }
@@ -8371,7 +8465,7 @@ void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, b
             clearDropPreview();
         return;
     }
-    const int left = static_cast<int>(view.geometry.x(tick));
+    const int left = static_cast<int>(view.geometry.drawableX(tick));
     setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds())});
 }
 void ArrangementCanvas::previewDeviceDrop(int y, bool existingTrackOnly) {

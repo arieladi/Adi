@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/track_image.hpp"
 #include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -207,6 +208,10 @@ public:
             const auto& id=removed.before.at(idColumn);
             if(kind=="track" || kind=="device")matching("routing","(src_kind=? AND src_id=?) OR (dst_kind=? AND dst_id=?)",Payload::array({kind,id,kind,id}));
             matching("automation_lanes","owner_kind=? AND owner_id=?",Payload::array({kind,id}));
+            if(kind=="clip" && !sourceRead)
+                matching("extensions","scope_kind='clip' AND scope_id=? AND ns=? AND key=? AND criticality='advisory' "
+                    "AND mime='application/json' AND min_reader=0",Payload::array({
+                    id,clip_properties::scaleMemoryNamespace,clip_properties::scaleMemoryKey}));
             matching("controller_maps","target_kind=? AND target_id=?",Payload::array({kind,id}));
         }
     }
@@ -496,6 +501,8 @@ class TrackCopyImage {
             return identityOf(endpointTable(row.before.at("owner_kind")), row.before.at("owner_id"));
         if (row.table == "controller_maps")
             return identityOf(endpointTable(row.before.at("target_kind")), row.before.at("target_id"));
+        if (row.table == "extensions" && clip_properties::isScaleMemoryRow(row.before))
+            return identityOf("clips", row.before.at("scope_id"));
         return std::nullopt;
     }
     Payload remapCell(const Identity &identity, const Row &row, const std::string &column, std::size_t depth) const {
@@ -516,7 +523,8 @@ class TrackCopyImage {
             polymorphic = identityOf(endpointTable(row.before.at(column == "src_id" ? "src_kind" : "dst_kind")),
                                      row.before.at(column));
         else if ((row.table == "automation_lanes" && column == "owner_id") ||
-                 (row.table == "controller_maps" && column == "target_id"))
+                 (row.table == "controller_maps" && column == "target_id") ||
+                 (row.table == "extensions" && column == "scope_id"))
             polymorphic = polymorphicOwner(row);
         if (polymorphic)
             if (const auto id = keys_.find(*polymorphic); id != keys_.end())

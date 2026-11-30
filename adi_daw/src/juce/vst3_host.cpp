@@ -695,6 +695,25 @@ std::string Vst3Device::paramText(const std::string& paramId,
     return {};
 }
 
+ParameterTextValue Vst3Device::paramValueFromText(const std::string& paramId, const std::string& text) const {
+    for (std::size_t i = 0; i < params_.size() && i < handles_.size(); ++i) {
+        if (params_[i].id != paramId || handles_[i] == nullptr)
+            continue;
+        const auto input = juce::String::fromUTF8(text.c_str()).trim();
+        if (input.isEmpty())
+            return {true, std::nullopt};
+        // JUCE asks the actual controller, including a separate edit controller. Its
+        // fallback may read a nonnumeric string as zero, so verify that special value.
+        const auto value = handles_[i]->getValueForText(input);
+        if (!std::isfinite(value) || value < 0.f || value > 1.f ||
+            (value == 0.f && !input.containsAnyOf("0123456789") &&
+             !input.equalsIgnoreCase(handles_[i]->getText(value, 128).trim())))
+            return {true, std::nullopt};
+        return {true, static_cast<double>(value)};
+    }
+    return {};
+}
+
 void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
     if (inst_ == nullptr) return;
 

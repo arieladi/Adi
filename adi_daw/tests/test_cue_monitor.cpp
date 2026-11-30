@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -171,13 +172,83 @@ void compensatedAndClick() {
     check(click.load(),"Cue metronome fixture loads");click.session.transport().play();click.process(b);
     check(std::all_of(b.wide[0].begin(),b.wide[0].end(),[](double v){return v==0;}) && std::any_of(b.wide[2].begin(),b.wide[2].end(),[](double v){return std::abs(v)>0.01;}),"metronome follows Cue Out and leaves Main untouched");
 }
+void metronomeLevel() {
+    Fixture f;
+    f.main.value = f.reference.value = 0.;
+    f.store->db().exec("INSERT INTO session_state(key,value) VALUES('transport.metronomeOptions',"
+                      "'{\"recordingOnly\":false,\"eighthNotes\":true,\"sound\":0}')");
+    const auto legacy = readTransportSettings(*f.store).metronomeOptions;
+    check(legacy.eighthNotes && legacy.levelDb == 0., "a legacy metronome row retains its options and defaults to 0 dB");
+    check(f.op("cue.setOutput", {{"first", 2}}) && f.op("transport.setMetronome", {{"on", true}}) &&
+              f.load(Precision::Float64), "load a rolling click on a separate Cue pair");
+    Block block;
+    const auto restart = [&] {
+        f.session.transport().play(false);
+        f.process(block);
+        f.session.transport().locate(0);
+        f.session.transport().play();
+        f.process(block);
+        return block.wide[2];
+    };
+    const auto saveLevel = [&](double levelDb) {
+        return f.op("transport.setMetronomeOptions", {{"levelDb", levelDb}});
+    };
+    const auto peak = [](std::span<const double> audio) {
+        double maximum = 0.;
+        for (const auto value : audio)
+            maximum = std::max(maximum, std::abs(value));
+        return maximum;
+    };
+
+    const auto nominal = restart();
+    check(peak(nominal) > .75 && peak(nominal) < .8, "the nominal rolling click uses the raised 0.8 envelope");
+    check(saveLevel(kMetronomeMinLevelDb), "the level accepts its -70 dB floor");
+    const auto floor = restart();
+    check(near(peak(floor), peak(nominal) * std::pow(10., -70. / 20.), 1e-10),
+          "the floor is a -70 dB click");
+    check(saveLevel(kMetronomeMaxLevelDb), "the level accepts its +12 dB maximum");
+    const auto loud = restart();
+    f.process(block);
+    const auto loudTail = block.wide[2];
+    check(peak(loud) > .98 && peak(loud) < 1., "the boosted rolling click approaches full scale without hard clipping");
+    check(peak(std::span{loud}.last(32)) > 5. * peak(std::span{nominal}.last(32)),
+          "at maximum level the click decays more slowly as well as starting louder");
+
+    restart();
+    check(saveLevel(-12.25), "a fractional level can change between callbacks inside a click");
+    f.process(block);
+    check(block.wide[2] == loudTail, "level and decay are latched for the click already in flight");
+    f.session.transport().locate(96000);
+    f.process(block);
+    const auto next = block.wide[2];
+    const double attenuation = std::pow(10., -12.25 / 20.);
+    check(std::equal(next.begin(), next.end(), nominal.begin(), [&](double actual, double before) {
+              return near(actual, before * attenuation, 1e-10);
+          }), "the next beat uses the new click-only level");
+
+    const auto saved = readTransportSettings(*f.store).metronomeOptions;
+    check(saved.levelDb == -12.25 && saved.eighthNotes && !saved.recordingOnly &&
+              saved.sound == MetronomeSound::Classic && readCueSettings(*f.store).volumeDb == 0.,
+          "saving the click level preserves the other metronome options and Cue Volume");
+    const auto head = OpJournal(*f.store).headSeq();
+    for (const auto invalidLevel : {-70.01, 12.01, std::numeric_limits<double>::infinity(),
+                                    std::numeric_limits<double>::quiet_NaN()}) {
+        OpRequest invalid;
+        invalid.opType = "transport.setMetronomeOptions";
+        invalid.payload = {{"levelDb", invalidLevel}, {"recordingOnly", true}};
+        check(!OpJournal(*f.store).commit(invalid).ok && OpJournal(*f.store).headSeq() == head &&
+                  readTransportSettings(*f.store).metronomeOptions == saved,
+              "an invalid level leaves the saved options and journal intact");
+    }
+}
 void samplePreview() {
     SamplePreview preview;
     Fixture f;
     f.main.value = f.reference.value = 0;
     f.store->db().exec("UPDATE tracks SET record_armed=1 WHERE id=1");
     f.session.setSamplePreview(&preview);
-    check(f.op("cue.setOutput", {{"first", 6}}) && f.op("cue.setVolume", {{"db", -6.020599913279624}}) && f.load(),
+    check(f.op("cue.setOutput", {{"first", 6}}) && f.op("cue.setVolume", {{"db", -6.020599913279624}}) &&
+              f.op("transport.setMetronomeOptions", {{"levelDb", 12.0}}) && f.load(),
           "sample preview uses the song's Cue Out and Cue Volume");
     const auto source = f.temp.path() / "audition.wav";
     std::array<float, 8192> pcm;
@@ -780,5 +851,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();hardwareMainOut();inactiveBits();coldReference();allocation();}
+int main(){try{settings();referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();metronomeLevel();samplePreview();sparseCueOutput();metronomeOptions();automationOnlyRecordingClick();compensatedPunchClick();locateOutsideMidiPunchSilencesClick();formatChangeClearsPendingRecordingClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }filterListenLifecycle();automationLifetime();automationPlays();hardwareMainOut();inactiveBits();coldReference();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

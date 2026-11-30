@@ -271,16 +271,75 @@ struct SharedSpectrumView::BandDisplay {
     }
 };
 
+namespace {
+using SpectrogramScale = SharedSpectrumView::SpectrogramScale;
+
+double spectrogramPosition(SpectrogramScale scale, double hz) noexcept {
+    switch (scale) {
+    case SpectrogramScale::Linear: return hz;
+    case SpectrogramScale::Log: return std::log(hz);
+    case SpectrogramScale::Mel: return std::log1p(hz / 700.);
+    case SpectrogramScale::Bark: return 26.81 * hz / (1960. + hz) - .53;
+    case SpectrogramScale::Erb: return std::log1p(.00437 * hz);
+    }
+    return hz;
+}
+
+double spectrogramFrequency(SpectrogramScale scale, double position) noexcept {
+    switch (scale) {
+    case SpectrogramScale::Linear: return position;
+    case SpectrogramScale::Log: return std::exp(position);
+    case SpectrogramScale::Mel: return 700. * std::expm1(position);
+    case SpectrogramScale::Bark:
+        return 1960. * (position + .53) / (26.81 - (position + .53));
+    case SpectrogramScale::Erb: return std::expm1(position) / .00437;
+    }
+    return position;
+}
+} // namespace
+
 struct SharedSpectrumView::Raster {
     static constexpr int width = 128, height = 256;
     static constexpr std::uint16_t gap = 256;
+    static constexpr double lowestHz = 20.;
     std::array<std::uint16_t, static_cast<std::size_t>(width * height)> intensity{};
     std::array<juce::Colour, 256> colors{};
+    std::array<std::size_t, height> firstBin{}, lastBin{};
+    SpectrogramScale scale = SpectrogramScale::Log;
+    double sampleRate = 0., topHz = 0., lowPosition = 0., highPosition = 0.;
+    std::int32_t fftSize = 0;
     juce::Image image;
     std::uint64_t revision = 0, epoch = 0, column = 0, sweepOrigin = 0;
     ThemeId theme = ThemeId::Dark;
     bool paletteDirty = true;
     Raster() { intensity.fill(gap); }
+    bool matchesFrequencyMap(SpectrogramScale next, double rate, std::int32_t size) const noexcept {
+        return scale == next && sampleRate == rate && fftSize == size;
+    }
+    double frequencyAt(double fraction) const noexcept {
+        // Keep the endpoint computation of the default grid.
+        return scale == SpectrogramScale::Log ? lowestHz * std::pow(topHz / lowestHz, fraction) :
+            spectrogramFrequency(scale, std::lerp(lowPosition, highPosition, fraction));
+    }
+    void prepareFrequencyMap(SpectrogramScale next, double rate, std::int32_t size, double upperHz) noexcept {
+        scale = next;
+        sampleRate = rate;
+        fftSize = size;
+        topHz = upperHz;
+        lowPosition = spectrogramPosition(scale, lowestHz);
+        highPosition = spectrogramPosition(scale, topHz);
+        const auto edgeBin = [&](int row) {
+            return static_cast<std::size_t>(frequencyAt(static_cast<double>(row) / height) * size / rate);
+        };
+        auto low = edgeBin(0);
+        for (int row = 0; row < height; ++row) {
+            const auto y = static_cast<std::size_t>(row);
+            const auto high = edgeBin(row + 1);
+            firstBin[y] = std::max<std::size_t>(1, low);
+            lastBin[y] = std::max(firstBin[y] + 1, high + 1);
+            low = high;
+        }
+    }
     void setPalette(std::size_t index, bool reverse) noexcept {
         theme = look::themeId();
         for (std::size_t i = 0; i < colors.size(); ++i)
@@ -302,13 +361,22 @@ struct SharedSpectrumView::Raster {
         image.moveImageSection(0, 0, added, 0, width - added, height);
         clearColumns(width - added, added);
     }
+    int sweepRotation() const noexcept {
+        return sweepOrigin && column >= sweepOrigin ? static_cast<int>((column - sweepOrigin + 1) % width) : 0;
+    }
+    float rowPeak(std::span<const float> bins, std::size_t row) const noexcept {
+        float peak = dsp::kDbFloor;
+        for (auto i = firstBin[row]; i < std::min(bins.size(), lastBin[row]); ++i)
+            peak = std::max(peak, bins[i]);
+        return peak;
+    }
     void paintSweep(juce::Graphics &g, juce::Rectangle<float> plot) const {
         if (!sweepOrigin || column < sweepOrigin) {
             g.drawImage(image, plot);
             return;
         }
         const auto head = (column - sweepOrigin) % width;
-        const auto rotation = static_cast<float>((head + 1) % width) * (plot.getWidth() / width);
+        const auto rotation = static_cast<float>(sweepRotation()) * (plot.getWidth() / width);
         const auto clip = plot.toNearestInt();
         if (clip.isEmpty()) return;
         if (rotation == 0.f) {
@@ -419,6 +487,11 @@ SharedSpectrumView::SharedSpectrumView(bool compact) : compact_(compact) {
     describeAnalysisView(*this, mode_);
     setInterceptsMouseClicks(false, false);
 }
+void SharedSpectrumView::applyInputSettings(const settings::AppSettings &settings) noexcept {
+    inputSettings_ = &settings;
+    if (classicPanel_)
+        classicPanel_->applyInputSettings(settings);
+}
 void SharedSpectrumView::setMode(Mode mode) {
     if (mode_ == mode) return;
     if (mode == Mode::Phase) phaseTrail_ = std::make_unique<PhaseTrail>();
@@ -433,7 +506,9 @@ void SharedSpectrumView::setMode(Mode mode) {
     lease_.reset(); resetPicture(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
     sourcePosition_ = {}; historyClearPosition_ = {}; freshRequired_ = false;
     if (mode == Mode::ClassicScope && !classicPanel_) {
-        classicPanel_ = std::make_unique<ClassicScopePanel>();
+        classicPanel_ = std::make_unique<ClassicScopePanel>(!compact_);
+        if (inputSettings_)
+            classicPanel_->applyInputSettings(*inputSettings_);
         classicPanel_->setBounds(getLocalBounds());
         classicPanel_->onChange = [this](const ClassicScopeControls &controls) { setClassicControls(controls); };
         classicPanel_->onFreeze = [this](bool held) {
@@ -452,8 +527,8 @@ void SharedSpectrumView::setMode(Mode mode) {
     if (classicPanel_) {
         resetClassic(false);
         classicPanel_->setVisible(mode_ == Mode::ClassicScope);
-        setInterceptsMouseClicks(false, mode_ == Mode::ClassicScope && !compact_);
     }
+    updateSpectrumCursorInput();
     updateDemand();
     repaint();
 }
@@ -503,6 +578,7 @@ void SharedSpectrumView::setFilledSpectrumCurve(SharedAnalysis::FilledCurve curv
 void SharedSpectrumView::setSpectrumScale(SpectrumScale scale) {
     if (spectrumScale_ == scale) return;
     spectrumScale_ = scale;
+    updateSpectrumCursorInput();
     if (!spectrumMode() || !eligible()) return;
     updateScaledSpectrum();
     repaint();
@@ -548,6 +624,7 @@ void SharedSpectrumView::resetPicture() noexcept {
     filledDisplaySlot_ = -1.;
     if (phaseTrail_) phaseTrail_->clear();
     if (bandDisplay_) bandDisplay_->clear();
+    spectrumCursorPosition_.reset();
 }
 SharedSpectrumView::Status SharedSpectrumView::pictureStatus() const noexcept {
     if (averageStatus_ == SharedAnalysis::AverageStatus::InvalidInput ||
@@ -820,6 +897,13 @@ void SharedSpectrumView::frame() noexcept {
         classicFrame();
         return;
     }
+    if (compact_ && mode_ == Mode::Spectrogram) {
+        std::optional<juce::Point<float>> pointer;
+        // The Info box owns the mouse events. Sample the pointer on the window's existing clock.
+        if (const auto *peer = getPeer(); isShowing() && peer && peer->getNativeHandle())
+            pointer = getMouseXYRelative().toFloat();
+        updateSpectrumCursorPosition(pointer);
+    }
     const bool updateFilled = mode_ != Mode::FilledSpectrum || updateFilledDisplay();
     if (raster_ && raster_->theme != look::themeId()) {
         raster_->setPalette(paletteIndex_, paletteReversed_);
@@ -915,9 +999,20 @@ bool SharedSpectrumView::updateFilledDisplay() noexcept {
     }
     return true;
 }
+void SharedSpectrumView::setSpectrogramScale(SpectrogramScale scale) {
+    if (spectrogramScale_ == scale) return;
+    spectrogramScale_ = scale;
+    if (mode_ != Mode::Spectrogram || !shown_) return;
+    try { updateRaster(); } catch (...) { raster_.reset(); }
+    repaint();
+}
+
 void SharedSpectrumView::updateRaster() {
     if (mode_ != Mode::Spectrogram || !shown_) return;
-    const bool needsColumns = !raster_ || raster_->image.isNull() ||
+    const auto rate = shown_->sampleRate;
+    const auto fftSize = shown_->request.fftSize;
+    const bool frequencyChanged = !raster_ || !raster_->matchesFrequencyMap(spectrogramScale_, rate, fftSize);
+    const bool needsColumns = frequencyChanged || raster_->image.isNull() ||
         raster_->revision != shown_->revision || raster_->epoch != shown_->sourceEpoch;
     if (needsColumns) {
         const auto &columns = shown_->columns;
@@ -939,13 +1034,14 @@ void SharedSpectrumView::updateRaster() {
         }
         const auto skipped = static_cast<std::size_t>(firstVisible - columns.begin());
         const auto count = columns.size() - skipped;
-        const auto topHz = std::min(20000., shown_->sampleRate * .5);
-        if ((!count && !shown_->historySerial) || topHz <= 20) return;
+        const auto topHz = std::min(20000., rate * .5);
+        if ((!count && !shown_->historySerial) || !std::isfinite(rate) || topHz <= 20 || fftSize <= 0) return;
         if (!raster_) {
             raster_ = std::make_unique<Raster>();
             raster_->setPalette(paletteIndex_, paletteReversed_);
         }
         auto &raster = *raster_;
+        if (frequencyChanged) raster.prepareFrequencyMap(spectrogramScale_, rate, fftSize, topHz);
         auto firstColumn = skipped;
         const bool newSweep = raster.image.isNull() || raster.epoch != shown_->sourceEpoch ||
             shown_->historySerial < raster.column;
@@ -957,7 +1053,7 @@ void SharedSpectrumView::updateRaster() {
             else
                 raster.sweepOrigin = count ? columns[skipped].serial : shown_->historySerial;
         }
-        if (newSweep || shown_->historySerial - raster.column >= Raster::width) {
+        if (newSweep || frequencyChanged || shown_->historySerial - raster.column >= Raster::width) {
             // History scrolls and changes individual pixels on the message thread.
             // Keep those edits in memory so shifts and clears never read back a GPU surface.
             if (raster.image.isNull())
@@ -975,32 +1071,25 @@ void SharedSpectrumView::updateRaster() {
             for (auto column = skipped; column < columns.size(); ++column) {
                 const auto serial = columns[column].serial;
                 if (serial <= shown_->historySerial && shown_->historySerial - serial < Raster::width)
-                    retained[127 - static_cast<std::size_t>(shown_->historySerial - serial)] = true;
+                    retained[Raster::width - 1 - static_cast<std::size_t>(shown_->historySerial - serial)] = true;
             }
             for (std::size_t x = 0; x < retained.size(); ++x)
                 if (!retained[x]) raster.clearColumns(static_cast<int>(x), 1);
         }
-        std::array<std::size_t, Raster::height> firstBin{}, lastBin{};
-        for (int row = 0; row < Raster::height; ++row) {
-            const auto low = 20. * std::pow(topHz / 20., static_cast<double>(row) / Raster::height);
-            const auto high = 20. * std::pow(topHz / 20., static_cast<double>(row + 1) / Raster::height);
-            firstBin[static_cast<std::size_t>(row)] = std::max<std::size_t>(1, static_cast<std::size_t>(low * shown_->request.fftSize / shown_->sampleRate));
-            lastBin[static_cast<std::size_t>(row)] = std::max(firstBin[static_cast<std::size_t>(row)] + 1,
-                static_cast<std::size_t>(high * shown_->request.fftSize / shown_->sampleRate) + 1);
-        }
         juce::Image::BitmapData pixels(raster.image, juce::Image::BitmapData::writeOnly);
-        for (auto column = firstColumn; column < columns.size(); ++column) for (int row = 0; row < Raster::height; ++row) {
+        for (auto column = firstColumn; column < columns.size(); ++column) {
             const auto &entry = columns[column];
             if (!entry.binsDbfs || entry.serial > shown_->historySerial || shown_->historySerial - entry.serial >= Raster::width) continue;
             const auto &bins = *entry.binsDbfs;
-            float peak = floorDb;
-            for (auto i = firstBin[static_cast<std::size_t>(row)]; i < std::min(bins.size(), lastBin[static_cast<std::size_t>(row)]); ++i)
-                peak = std::max(peak, bins[i]);
-            const auto strength = std::clamp((peak - floorDb) / -floorDb, 0.f, 1.f);
-            const auto value = static_cast<std::uint16_t>(strength * 255.f);
-            const int x = 127 - static_cast<int>(shown_->historySerial - entry.serial), y = Raster::height - row - 1;
-            raster.intensity[static_cast<std::size_t>(y * Raster::width + x)] = value;
-            pixels.setPixelColour(x, y, raster.colors[value]);
+            const int x = Raster::width - 1 - static_cast<int>(shown_->historySerial - entry.serial);
+            for (int row = 0; row < Raster::height; ++row) {
+                const auto peak = raster.rowPeak(bins, static_cast<std::size_t>(row));
+                const auto strength = std::clamp((peak - floorDb) / -floorDb, 0.f, 1.f);
+                const auto value = static_cast<std::uint16_t>(strength * 255.f);
+                const int y = Raster::height - row - 1;
+                raster.intensity[static_cast<std::size_t>(y * Raster::width + x)] = value;
+                pixels.setPixelColour(x, y, raster.colors[value]);
+            }
         }
         raster.revision = shown_->revision; raster.epoch = shown_->sourceEpoch; raster.column = shown_->historySerial;
     }
@@ -1030,6 +1119,7 @@ void SharedSpectrumView::suspend(bool value) noexcept {
 void SharedSpectrumView::visibilityChanged() { updateDemand(); }
 void SharedSpectrumView::parentHierarchyChanged() { watchAncestors(); updateDemand(); }
 void SharedSpectrumView::resized() {
+    spectrumCursorPosition_.reset();
     if (classicPanel_) classicPanel_->setBounds(getLocalBounds());
     updateDemand();
 }
@@ -1083,15 +1173,29 @@ void SharedSpectrumView::paintChannelReadout(juce::Graphics &g) const {
         g.drawText(values[i], row.withX(x).withWidth(end - x).reduced(look::border, 0), juce::Justification::centredLeft, true);
     }
 }
-juce::Rectangle<float> paintSpectrumGrid(juce::Graphics &g, juce::Rectangle<float> area, SpectrumScale scale) {
+namespace {
+juce::Rectangle<float> analysisArea(juce::Rectangle<int> bounds) noexcept {
+    return bounds.toFloat().reduced(5.f);
+}
+juce::Rectangle<float> analysisPlot(juce::Rectangle<float> area, float meterHeight = 0.f) noexcept {
+    return area.withTrimmedTop(16.f).withTrimmedBottom(29.f + meterHeight).withTrimmedRight(18.f);
+}
+juce::Rectangle<float> spectrumGridPlot(juce::Rectangle<float> area, SpectrumScale scale) {
     const auto &axis = spectrumAxis(scale);
     const auto scaleWidth = look::fontCaption * 3.f;
     const auto stepHeight = area.getHeight() / static_cast<float>((axis.topDb - axis.bottomDb) / axis.divisionDb);
-    const bool labels = area.getWidth() >= scaleWidth * 4.f && stepHeight > look::fontCaption;
+    if (area.getWidth() < scaleWidth * 4.f || stepHeight <= look::fontCaption) return area;
+    if (scale == SpectrumScale::Device) return area.withTrimmedLeft(scaleWidth).withTrimmedTop(look::fontCaption);
+    return area.withTrimmedRight(scaleWidth).withTrimmedBottom(look::fontCaption);
+}
+} // namespace
+
+juce::Rectangle<float> paintSpectrumGrid(juce::Graphics &g, juce::Rectangle<float> area, SpectrumScale scale) {
+    const auto &axis = spectrumAxis(scale);
+    const auto plot = spectrumGridPlot(area, scale);
+    const auto scaleWidth = look::fontCaption * 3.f;
+    const bool labels = plot != area;
     const bool topRuler = scale == SpectrumScale::Device;
-    const auto plot = labels ? (topRuler ? area.withTrimmedLeft(scaleWidth).withTrimmedTop(look::fontCaption)
-                                         : area.withTrimmedRight(scaleWidth).withTrimmedBottom(look::fontCaption))
-                             : area;
     if (plot.getWidth() <= 1.f || plot.getHeight() <= 1.f) return {};
     const auto xAt = [&](double hz) { return plot.getX() + (plot.getWidth() - 1.f) * axis.x(hz); };
     g.setFont(look::font(look::fontCaption));
@@ -1414,6 +1518,115 @@ void SharedSpectrumView::paintColourWaveform(juce::Graphics &g) const {
     }
 }
 
+void SharedSpectrumView::enableSpectrumCursor() {
+    spectrumCursorEnabled_ = true;
+    updateSpectrumCursorInput();
+}
+bool SharedSpectrumView::spectrumCursorActive() const noexcept {
+    if (compact_) return mode_ == Mode::Spectrogram;
+    return spectrumCursorEnabled_ && (mode_ == Mode::Spectrogram ||
+                                     (spectrumMode() && spectrumScale_ == SpectrumScale::Device));
+}
+juce::Rectangle<float> SharedSpectrumView::spectrumCursorBounds() const noexcept {
+    if (mode_ == Mode::Spectrogram)
+        return compact_ ? getLocalBounds().toFloat() : analysisPlot(analysisArea(getLocalBounds()));
+    return spectrumGridPlot(analysisPlot(analysisArea(getLocalBounds())), spectrumScale_);
+}
+void SharedSpectrumView::updateSpectrumCursorInput() {
+    const bool active = spectrumCursorActive();
+    if (!active) spectrumCursorPosition_.reset();
+    setInterceptsMouseClicks(active && !compact_, mode_ == Mode::ClassicScope && !compact_);
+    if (active && !compact_) setTooltip({});
+    else if (getTooltip().isEmpty()) describeAnalysisView(*this, mode_);
+}
+juce::String SharedSpectrumView::SpectrumCursorReading::text(bool showTime) const {
+    const auto note = filled_spectrum::noteAt(frequency);
+    auto reading = juce::String(frequency, 1) + " Hz   " + note.name + juce::String(note.octave) +
+        (note.cents >= 0 ? " +" : " ") + juce::String(note.cents) + "c   " + juce::String(level, 1) + " dBFS";
+    if (showTime && time) {
+        const auto milliseconds = 1000. * (static_cast<double>(time->sample) / time->sampleRate);
+        reading << (time->heard ? "   Heard " : "   Capture ") << static_cast<juce::int64>(time->sample)
+                << " samples   " << juce::String(milliseconds, 1) << " ms";
+    }
+    return reading;
+}
+std::optional<SharedSpectrumView::SpectrumCursorReading>
+SharedSpectrumView::spectrumCursorReading(juce::Point<float> point) const noexcept {
+    if (!spectrumCursorActive() || !shown_ || !std::isfinite(shown_->sampleRate)) return std::nullopt;
+    const auto plot = spectrumCursorBounds();
+    if (plot.getWidth() <= 1.f || plot.getHeight() <= 1.f || !plot.contains(point)) return std::nullopt;
+    if (mode_ == Mode::Spectrogram) return spectrogramCursorReading(point, plot);
+    if (!scaledSpectrum_) return std::nullopt;
+    const auto &axis = spectrumAxis(spectrumScale_);
+    // Invert the same first and last pixel coordinates that paintSpectrumGrid uses.
+    const auto x = std::min(1.f, (point.x - plot.getX()) / (plot.getWidth() - 1.f));
+    const auto y = std::min(1.f, (point.y - plot.getY()) / (plot.getHeight() - 1.f));
+    const auto frequency = std::min(axis.highHz, axis.lowHz * std::exp(static_cast<double>(x) * axis.logWidth));
+    if (frequency > shown_->sampleRate * .5) return std::nullopt;
+    const auto db = static_cast<float>(axis.topDb) - y * static_cast<float>(axis.topDb - axis.bottomDb);
+    return SpectrumCursorReading{frequency, db, std::nullopt};
+}
+std::optional<SharedSpectrumView::SpectrumCursorReading>
+SharedSpectrumView::spectrogramCursorReading(juce::Point<float> point, juce::Rectangle<float> plot) const noexcept {
+    if (!raster_ || raster_->image.isNull() || raster_->epoch != shown_->sourceEpoch ||
+        raster_->revision != shown_->revision || raster_->sampleRate <= 0.) return std::nullopt;
+    const auto visibleX = std::min(static_cast<int>((point.x - plot.getX()) / plot.getWidth() * Raster::width),
+                                   Raster::width - 1);
+    const auto rotation = !compact_ && historyMotion_ == HistoryMotion::Sweep ? raster_->sweepRotation() : 0;
+    const auto x = (visibleX + Raster::width - rotation) % Raster::width;
+    const auto downward = (static_cast<double>(point.y) - plot.getY()) / plot.getHeight();
+    const auto y = std::min(static_cast<int>(downward * Raster::height), Raster::height - 1);
+    if (raster_->intensity[static_cast<std::size_t>(y * Raster::width + x)] == Raster::gap) return std::nullopt;
+    const auto behind = static_cast<std::uint64_t>(Raster::width - 1 - x);
+    if (behind >= raster_->column) return std::nullopt;
+    const auto serial = raster_->column - behind;
+    const auto &columns = shown_->columns;
+    const auto found = std::lower_bound(columns.begin(), columns.end(), serial,
+                                         [](const auto &column, auto at) { return column.serial < at; });
+    if (found == columns.end() || found->serial != serial || !found->binsDbfs) return std::nullopt;
+    const auto frequency = raster_->frequencyAt(1. - downward);
+    const auto peak = raster_->rowPeak(*found->binsDbfs, static_cast<std::size_t>(Raster::height - 1 - y));
+    // Monitoring can fill several columns at one stopped transport position.
+    // The capture sequence still records where those samples entered the tap.
+    const auto sample = shown_->advancing ? found->firstStamp : found->firstSequence;
+    return SpectrumCursorReading{frequency, peak, SpectrumCursorReading::Time{sample, raster_->sampleRate, shown_->advancing}};
+}
+void SharedSpectrumView::mouseEnter(const juce::MouseEvent &event) { mouseMove(event); }
+void SharedSpectrumView::mouseMove(const juce::MouseEvent &event) {
+    if (!compact_) updateSpectrumCursorPosition(event.position);
+}
+void SharedSpectrumView::updateSpectrumCursorPosition(std::optional<juce::Point<float>> position) noexcept {
+    if (position && (!spectrumCursorActive() || !spectrumCursorBounds().contains(*position))) position.reset();
+    if (spectrumCursorPosition_ == position) return;
+    spectrumCursorPosition_ = position;
+    if (shown_) repaint();
+}
+void SharedSpectrumView::mouseExit(const juce::MouseEvent &) {
+    if (!compact_) updateSpectrumCursorPosition(std::nullopt);
+}
+void SharedSpectrumView::paintCompactSpectrogramCursor(juce::Graphics &g) const {
+    if (!spectrumCursorPosition_) return;
+    const auto reading = spectrumCursorReading(*spectrumCursorPosition_);
+    if (!reading) return;
+    const auto point = spectrumCursorPosition_->roundToInt();
+    const auto plot = getLocalBounds();
+    g.setColour(juce::Colour(216, 216, 216).withAlpha(.35f));
+    g.drawVerticalLine(point.x, 0.f, static_cast<float>(plot.getBottom()));
+    g.drawHorizontalLine(point.y, 0.f, static_cast<float>(plot.getRight()));
+    constexpr int height = 15;
+    if (plot.getHeight() < height) return;
+    const auto width = std::min(172, plot.getWidth());
+    const auto left = point.x + 5 + width <= plot.getRight() ? point.x + 5 : point.x - 5 - width;
+    const auto top = point.y + 7 + height <= plot.getBottom() ? point.y + 7 : point.y - 7 - height;
+    const juce::Rectangle<int> box{std::clamp(left, 0, plot.getRight() - width),
+                                   std::clamp(top, 0, plot.getBottom() - height), width, height};
+    g.setColour(juce::Colour(27, 27, 27).withAlpha(.9f));
+    g.fillRect(box);
+    g.setColour(juce::Colour(237, 237, 237));
+    g.setFont(look::font(look::fontCaption));
+    g.drawFittedText(reading->text(false), box.reduced(3, 0), juce::Justification::centredLeft, 1);
+}
+
 void SharedSpectrumView::paint(juce::Graphics &g) {
     if (mode_ == Mode::ChannelReadout) { paintChannelReadout(g); return; }
     if (mode_ == Mode::FilledSpectrum) { paintFilledSpectrum(g); return; }
@@ -1429,6 +1642,7 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
                 g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
                 g.drawImage(raster_->image, bounds);
             }
+            paintCompactSpectrogramCursor(g);
         } else if (spectrumMode()) {
             const auto grid = paintSpectrumGrid(g, bounds, spectrumScale_);
             if (shown_ && scaledSpectrum_) scaledSpectrum_->paint(g, grid);
@@ -1446,7 +1660,7 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
                    (frozen_ ? " / Frozen" : ""), area.withHeight(14.f), juce::Justification::centredLeft, true);
     const bool mainMeter = mode_ == Mode::Meters && mainMeter_.has_value();
     const auto meterHeight = mainMeter ? 38.f : 0.f;
-    auto plot = area.withTrimmedTop(16.f).withTrimmedBottom(29.f + meterHeight).withTrimmedRight(18.f);
+    const auto plot = analysisPlot(area, meterHeight);
     if (plot.getHeight() <= 4 || plot.getWidth() <= 4) return;
     g.setFont(look::font(9.f));
     const bool scaled = spectrumMode() && spectrumScale_ != SpectrumScale::Wide;
@@ -1535,6 +1749,19 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
         g.setColour(look::value);
         g.strokePath(curve, juce::PathStrokeType(1.4f));
     }
+    if (spectrumCursorPosition_) {
+        const auto pointer = *spectrumCursorPosition_;
+        if (const auto reading = spectrumCursorReading(pointer)) {
+            g.setColour(look::gridLine);
+            g.drawVerticalLine(juce::roundToInt(pointer.x), scaledPlot.getY(), scaledPlot.getBottom());
+            g.drawHorizontalLine(juce::roundToInt(pointer.y), scaledPlot.getX(), scaledPlot.getRight());
+            g.setColour(look::textOnBand);
+            g.setFont(look::font(look::fontCaption));
+            const auto textRow = scaledPlot.withTrimmedTop(scaledPlot.getHeight() - look::fontCaption)
+                                           .reduced(static_cast<float>(look::border), 0.f);
+            g.drawText(reading->text(), textRow, juce::Justification::centredRight, true);
+        }
+    }
     if (spectrumMode() && tilted) {
         g.setFont(look::font(9.f));
         g.drawText(projectionReady ? "Display +4.5 dB/oct @ 1 kHz" : "Spectrum display unavailable",
@@ -1603,6 +1830,15 @@ AnalysisPane::AnalysisPane() {
     };
     setHistoryMotion(SharedSpectrumView::HistoryMotion::Scroll);
     addAndMakeVisible(historyBox);
+    spectrogramScaleBox.setTitle("Spectrogram frequency scale");
+    spectrogramScaleBox.addItemList({"Linear", "Log", "Mel", "Bark", "ERB"}, 1);
+    spectrogramScaleBox.setSelectedId(static_cast<int>(SharedSpectrumView::SpectrogramScale::Log) + 1,
+                                     juce::dontSendNotification);
+    spectrogramScaleBox.onChange = [this] {
+        const auto id = spectrogramScaleBox.getSelectedId();
+        if (id > 0) view.setSpectrogramScale(static_cast<SharedSpectrumView::SpectrogramScale>(id - 1));
+    };
+    addAndMakeVisible(spectrogramScaleBox);
     slopeBox.addItemList({"Slope: Flat", "+4.5 dB/oct @ 1k"}, 1);
     slopeBox.setTitle("Spectrum display slope");
     slopeBox.setTooltip("Display tilt around 1 kHz only. Raw sine-calibrated dBFS, peak/RMS and comparison bins are unchanged.");
@@ -1641,6 +1877,7 @@ AnalysisPane::AnalysisPane() {
     resetButton.onClick = [this] { view.clear(); };
     expandButton.onClick = [this] { if (onExpand) onExpand(view.track()); };
     addAndMakeVisible(freezeButton); addAndMakeVisible(resetButton); addAndMakeVisible(expandButton); addAndMakeVisible(view);
+    view.enableSpectrumCursor();
     setMode(view.mode());
 }
 bool AnalysisPane::anyControlsFocused() noexcept {
@@ -1660,6 +1897,7 @@ void AnalysisPane::setMode(SharedSpectrumView::Mode mode) {
     channelBox.setEnabled(spectral || filled || mode == SharedSpectrumView::Mode::Spectrogram);
     const bool spectrogram = mode == SharedSpectrumView::Mode::Spectrogram;
     historyBox.setVisible(spectrogram);
+    spectrogramScaleBox.setVisible(spectrogram);
     paletteBox.setVisible(spectrogram);
     paletteBox.setEnabled(spectrogram);
     reverseButton.setVisible(spectrogram);
@@ -1725,8 +1963,8 @@ void AnalysisPane::usePageControls() {
     resized();
 }
 void AnalysisPane::resized() {
-    const std::array<juce::Component *, 12> controls{&modeBox, &sourceBox, &pointBox, &channelBox, &paletteBox, &slopeBox,
-        &scaleBox, &historyBox, &reverseButton, &freezeButton, &resetButton, &expandButton};
+    const std::array<juce::Component *, 13> controls{&modeBox, &sourceBox, &pointBox, &channelBox, &paletteBox, &slopeBox,
+        &scaleBox, &spectrogramScaleBox, &historyBox, &reverseButton, &freezeButton, &resetButton, &expandButton};
     const bool pageControls = !modeBox.isVisible();
     const int columns = std::clamp(getWidth() / (pageControls ? look::mixPageWidth : 96), 1, 4);
     const int count = static_cast<int>(std::ranges::count_if(controls, [](const auto *control) { return control->isVisible(); }));

@@ -101,6 +101,10 @@ inline std::string gridLabel(double quarters, bool triplet) {
 // pinned at the bottom of the lanes, whatever the scroll, with the drop area between them and the
 // tracks above (Live 12 manual 6.1, its demo arrangement; parity-7.3 row 17).
 struct ArrangementGeometry {
+    static constexpr double kTimeZoomStep = 1.6;
+    static constexpr double kMinScale = 1.;
+    // Live 12.4 reading R3 ends near 20.8 million pixels per four-quarter bar.
+    static constexpr double kMaxScale = 5.2e6;
     double left = 0, scale = 48; // quarter notes at the left edge; pixels per quarter
     int height = 88, scrollY = 0;
     // The lanes' height as the view shows them, which the foot stands at the bottom of. Zero for a
@@ -449,6 +453,8 @@ struct ArrangementGeometry {
     double x(std::int64_t tick) const noexcept {
         return (static_cast<double>(tick) / textproj::kPPQ - left) * scale;
     }
+    // Offscreen positions can be farther away than an integer pixel can represent.
+    double drawableX(std::int64_t tick) const noexcept { return std::clamp(x(tick), -1e7, 1e7); }
     std::int64_t tick(double pixel) const noexcept {
         return static_cast<std::int64_t>(std::clamp(left + pixel / scale, 0., 1e9) *
                                          textproj::kPPQ);
@@ -463,7 +469,7 @@ struct ArrangementGeometry {
     void pan(double pixels) noexcept { left = std::clamp(left + pixels / scale, 0., 1e9); }
     void zoom(double factor, double pixel) noexcept {
         const double at = left + pixel / scale;
-        scale = std::clamp(scale * factor, 1., 4096.);
+        scale = std::clamp(scale * factor, kMinScale, kMaxScale);
         left = std::max(0., at - pixel / scale);
     }
     void zoomAround(double factor, std::int64_t at) noexcept { zoom(factor, x(at)); }
@@ -478,7 +484,7 @@ struct ArrangementGeometry {
         left = static_cast<double>(start) / textproj::kPPQ;
         scale = std::clamp(static_cast<double>(std::max(width, 1)) /
                                std::max(minimumQuarters, static_cast<double>(end - start) / textproj::kPPQ),
-                           1., 4096.);
+                           kMinScale, kMaxScale);
     }
     void back() noexcept {
         if (historySize) {
