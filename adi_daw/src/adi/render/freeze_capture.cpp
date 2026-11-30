@@ -230,6 +230,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
     try {
         if (audio::onAudioThread)
             throw std::runtime_error("freeze capture requires the document worker");
+        const auto callerStop = control.stop;
         const detail::RenderAdmission admission(control, "Freeze Track");
         cancellation(control);
         const auto rate = spec.session.sampleRate;
@@ -251,7 +252,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto data = std::make_shared<FreezeAudioCapture::Data>();
         data->sourceFile = identity(store);
         data->generation = spec.documentGeneration;
-        data->stop = control.stop;
+        // The caller can still cancel this staged capture before applying it.
+        data->stop = callerStop.stop_possible() ? callerStop : control.stop;
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         const auto folder = media::projectFolder(store);
         std::uint64_t outputBytes = 0;
