@@ -243,13 +243,25 @@ void mixedSequence(int reopenAt) {
     keepsControls("a move to the last edit",
                   [&] { visitHead("a move to the last edit", History(*song.store).moveTo(heads.back())); });
     controlsFlip(12);
-    while (History(*song.store).canUndo())
+    while (History(*song.store).canUndo()) {
+        const auto previous = headKey(*song.store);
         keepsControls("Undo to the start", [&] { visitHead("Undo to the start", History(*song.store).undo()); });
+        if (headKey(*song.store) == previous) {
+            check(false, run + "Undo to the start did not advance");
+            return;
+        }
+    }
     check(headKey(*song.store) == heads.front() && rows[heads.front()] == digestProject(*song.store).text,
           run + "Undo all the way restores the song before the first edit");
     controlsFlip(13);
-    while (History(*song.store).canRedo())
+    while (History(*song.store).canRedo()) {
+        const auto previous = headKey(*song.store);
         keepsControls("Redo to the end", [&] { visitHead("Redo to the end", History(*song.store).redo()); });
+        if (headKey(*song.store) == previous) {
+            check(false, run + "Redo to the end did not advance");
+            return;
+        }
+    }
     check(headKey(*song.store) == heads.back() && rows[heads.back()] == digestProject(*song.store).text,
           run + "Redo all the way repeats every edit");
 
@@ -315,8 +327,14 @@ void sessionLayerStaysOutside() {
     const auto split = clip_edit::prepareSplit(*song.store, 9, 90, clip_edit::TimePoint{0, 6 * kBar + kBar / 2}, 48000);
     check(split.ok, "Split prepares: " + split.error);
     guarded("Split", [&] { return split.ok && clip_edit::commitPrepared(*song.store, split).ok; });
-    check(net.touched().empty(), "the watched edits and Redo avoid session state, and Undo writes none");
-    for (const auto& who : net.touched()) std::printf("        touched: %s\n", who.c_str());
+    auto unexpected = net.touched();
+    // Deleting a track discards its ephemeral manual Arm override. The same
+    // cleanup runs when a track creation is undone or a deletion is redone.
+    unexpected.erase("Undo of track.create -> session_state");
+    unexpected.erase("track.delete -> session_state");
+    unexpected.erase("Redo of track.delete -> session_state");
+    check(unexpected.empty(), "the watched edits avoid session state apart from deleted tracks' Arm cleanup");
+    for (const auto& who : unexpected) std::printf("        touched: %s\n", who.c_str());
 }
 
 // --- does the net see a cascade? ------------------------------------------------
