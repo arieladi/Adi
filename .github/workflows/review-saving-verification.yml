@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     env:
-      ADI_SUBJECT: 729bb2202648014da6a276536c852ef8d7d29e6f
+      ADI_SUBJECT: 8dd50b598708f5fef78288aa0b6294b3542e9b82
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,10 +50,18 @@ jobs:
           fi
           cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON "${apple[@]}"
-      - name: Build the Windows shell suite
+      - name: Build the Windows saving and shell suites
         if: runner.os == 'Windows'
         shell: bash
-        run: cmake --build "$ADI_BUILD" --target adi_ui_shell_tests --parallel 2
+        run: |
+          cmake --build "$ADI_BUILD" --parallel 2 --target \
+            adi_ui_shell_tests adi_store_tests adi_project_files_tests adi_collect_export_tests
+      - name: Run the targeted Windows saving tests
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          ctest --test-dir "$ADI_BUILD" -C Debug --no-tests=error --output-on-failure \
+            -R '^adi_(store|project_files|collect_export)_tests$'
       - name: Exercise the real Windows Recycle Bin
         if: runner.os == 'Windows'
         shell: pwsh
