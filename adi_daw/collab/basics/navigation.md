@@ -17,14 +17,15 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 | Track folding | `7170a1c6` | Left folds and Right unfolds the tracks selected in the names. | Synthesized title clicks and key presses cover multiple rows and lane arrow keys. | Test run pending |
 | SC-371 | `05b5fefa` | Mappable previous and next locator commands jump to and select a locator. | Synthesized mapped key presses step and Delete removes the selected locator. | Test run pending |
 | 10 / SC-439 | `855ff7fe` | A time range needs at least four logical pixels of movement. | Synthesized 350 ms holds, 1–3 px wobble, a zoomed-out slip and a longer drag cover lanes and clips. | Test run pending |
-| 11 | `028c0240` | Selected clip bodies are painted with an opaque selection background below their notes and waveform. The title uses the clip colour. | Synthesized clip selection and software image checks cover audio and MIDI. | Test run pending |
+| 11 | `028c0240`, references `91c9082b` | Selected clip bodies are painted with an opaque selection background below their notes and waveform. The title uses the clip colour. | Synthesized clip selection and software image checks cover audio and MIDI. | Test run pending |
 | 12 | `c51e41a0` | Delete selects the next surviving visible track or the preceding row if it was last. | Synthesized header selection and repeat Delete cover single and multiple tracks. | Test run pending |
 
 ## Verification
 
 - Debug GCC syntax checks with the JUCE window target's warnings-as-errors flags and all six repository validators passed. Full Linux headless and window builds are running.
-- The Windows MSVC Debug window workflow was dispatched for `e2e36d8840d0346c167d0f718f1b98576039cdab` with `ADI_WERROR=ON`. [Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46480709700)
-- Windows full headless verification uses `verify/navigation-headless-msvc` to build and test that exact code SHA with `ADI_WERROR=ON`. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46480747279)
+- The first macOS window build passed. The shell suite reported 6,070 checks and two failures, both reference renders changed by item 11. Pixel comparison found the same 3,381 changed pixels in the selected clip body of each fixture. `91c9082b` updates those pixels in the two expected images. [First Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46480709700)
+- Windows MSVC Debug, macOS and Linux window verification was dispatched again with `ADI_WERROR=ON` at `91c9082bef8b78d96de4f77bc2d1195316f29d01`. [Updated Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46484044719)
+- Windows full headless verification uses `verify/navigation-headless-msvc` to build and test source SHA `e2e36d8840d0346c167d0f718f1b98576039cdab` with `ADI_WERROR=ON`. The following commit updates two PNGs used by the JUCE window suite. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46480747279)
 
 ## For win
 
