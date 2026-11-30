@@ -1289,6 +1289,35 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
                   root.state().foldedGroups.empty() && lanes.heightFor(14) > 0 && lanes.heightFor(1) == mainHeight,
               "Alt+U unfolds Main as well as every group");
     }
+    {
+        auto &headers = root.arrangement.headers;
+        const auto clickTitle = [&](std::int64_t track, int mods) {
+            const juce::Point<float> title{52.f, static_cast<float>(topOf(track) + 9)};
+            headers.mouseDown(pressAt(headers, title, mods | juce::ModifierKeys::leftButtonModifier));
+            headers.mouseUp(pressAt(headers, title, mods));
+        };
+        const auto bassHeight = lanes.heightFor(14);
+        const auto undo = root.undoTitle(false);
+        const auto originalSelection = lanes.selection;
+        const juce::KeyPress left(juce::KeyPress::leftKey), right(juce::KeyPress::rightKey);
+        clickTitle(14, 0);
+        clickTitle(10, juce::ModifierKeys::commandModifier);
+        const auto selection = lanes.selection;
+        check(selection.track == 14 && selection.picked == std::vector<std::int64_t>{10},
+              "track-header clicks select Bass and Drums");
+        check(headers.keyPressed(left) && headers.keyPressed(left) && lanes.heightFor(11) == 0 &&
+                  lanes.heightFor(14) == ArrangementGeometry::kMinTrackHeight && lanes.heightFor(15) > 0,
+              "Left folds the selected group and track and a second Left keeps them folded");
+        check(headers.keyPressed(right) && headers.keyPressed(right) && lanes.heightFor(11) > 0 &&
+                  lanes.heightFor(14) == bassHeight && lanes.selection == selection && root.undoTitle(false) == undo,
+              "Right unfolds the selected tracks and preserves the selection and Undo history");
+        const auto tick = lanes.selection.insert;
+        check(root.arrangement.canvas.keyPressed(right) && lanes.selection.insert > tick &&
+                  root.state().foldedGroups.empty() && lanes.foldedTracks.empty(),
+              "Right in the lanes still advances the insert marker");
+        lanes.selection = originalSelection;
+        root.arrangement.changed();
+    }
     // On the bar over the names: Automation Mode switches on and off (AU-01).
     {
         root.namesBar.automation.onClick();

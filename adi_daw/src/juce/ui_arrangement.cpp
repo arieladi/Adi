@@ -3552,6 +3552,20 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
     const auto &selection = view.geometry.selection;
+    // The track titles own Left/Right for folding. In the lanes the same keys edit time or clips.
+    if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
+        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && !view.loopSelected &&
+        view.selectedLocator == 0 && view.selectedMeter < 0 && selection.track != 0 && selection.clip == 0 &&
+        selection.pickedClips.empty() && selection.start == selection.end && !view.takeSelection) {
+        const bool fold = code == juce::KeyPress::leftKey;
+        const auto &groups = view.root.state().foldedGroups;
+        const auto &tracks = view.geometry.foldedTracks;
+        const auto selected = view.geometry.selectedTracks(view.reader());
+        for (const auto id : selected)
+            if (view.geometry.shown(id) && (view.tree().isGroup(id) ? groups : tracks).contains(id) != fold)
+                view.toggleFold(id);
+        return true;
+    }
     if ((code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) &&
         key.getModifiers().getRawFlags() == juce::ModifierKeys::commandModifier &&
         renaming_ == 0 && !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0 &&
