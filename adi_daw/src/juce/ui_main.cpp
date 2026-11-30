@@ -4085,11 +4085,12 @@ class AdiApplication final : public juce::JUCEApplication,
         ExportChoices initial;
         initial.lengthTicks = textproj::kWhole;
         const std::array outboardSource{render::Source{outboard, engine::OfflineTap::PostFader}};
-        if (!check(track && track->midiOutput && named(render::offlineAdmissionError(document_->session().model(), outboardSource)) &&
-                      exportAdmissionError(initial).empty(), "outboard requires real time and is outside the local Main signal")) {
+        if (!check(track && track->midiOutput && named(render::offlineAdmissionError(document_->session().model(), outboardSource)),
+                   "outboard MIDI directly requires real time")) {
             finish();
             return;
         }
+        check(named(exportAdmissionError(initial)), "Main names outboard MIDI outside its local audio signal");
         const auto openPage = [&, this](std::int64_t selected, std::vector<std::int64_t> alsoSelected = {}) {
             closeExport();
             auto &selection = root_->arrangement.geometry.selection;

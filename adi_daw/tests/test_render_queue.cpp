@@ -445,10 +445,11 @@ void offlineRouteAdmission() {
     Fixture f;
     f.effect();
     f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode,input_ref) VALUES"
-                      "(4,'midi','Outboard Synth',4,0,NULL),(6,'audio','Hardware Return',6,1,'ext:mono:1'),"
-                      "(7,'return','Focused Return',7,0,NULL);"
+                      "(4,'midi','Outboard Synth',4,0,NULL),(5,'midi','Muted local destination',5,0,NULL),"
+                      "(6,'audio','Hardware Return',6,1,'ext:mono:1'),(7,'return','Focused Return',7,0,NULL);"
+                      "UPDATE tracks SET muted=1 WHERE id=5;"
                       "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled)"
-                      "VALUES(42,'track',6,'track',7,'send',0,0);");
+                      "VALUES(40,'track',4,'track',5,'main',0,1),(42,'track',6,'track',7,'send',0,0);");
     const std::array edits{
         request("clip.create", {{"id",4},{"track",4},{"kind","midi"},{"pos",0},{"length",5765760}}),
         request("note.insert", {{"clip",4},{"note",1},{"start",0},{"dur",2882880},{"key",60}}),
@@ -457,20 +458,51 @@ void offlineRouteAdmission() {
     (void)commit(*f.store, edits);
     int loads = 0;
     const DeviceLoader loader = [&](const DeviceRequest&, std::string&) { ++loads; return std::make_unique<Delay>(); };
+    const auto namesMidi = [](const std::string& message) {
+        return message.find("Outboard Synth sends MIDI to hardware") != std::string::npos;
+    };
+    const auto namesReturn = [](const std::string& message) {
+        return message.find("Hardware Return monitors live audio input") != std::string::npos;
+    };
     const std::array mainSource{Source{}};
+    const std::array explicitMain{Source{9, OfflineTap::PostFader}};
     const auto foreground = offlineAdmissionError(rows::readModel(*f.store), mainSource);
-    check(foreground.find("Outboard Synth") != std::string::npos && foreground.find("Hardware Return") != std::string::npos,
-          "foreground admission names routed hardware MIDI and monitored audio before the export starts");
+    check(namesMidi(foreground) && namesReturn(foreground) &&
+          namesMidi(offlineAdmissionError(rows::readModel(*f.store), explicitMain)),
+          "both forms of Main name hardware MIDI even when its local destination is muted");
     const auto refused = renderWav(f.job("hardware-main"), loader);
-    check(refused.state == JobState::Failed && refused.error.find("Outboard Synth") != std::string::npos &&
+    check(refused.state == JobState::Failed && namesMidi(refused.error) && namesReturn(refused.error) &&
           refused.framesWritten == 0 && loads == 0 && f.noStage(),
-          "Main hardware MIDI is refused before loading any export plug-in or staging a file");
+          "Main names both live paths before loading an export plug-in or staging a file");
+
+    auto liveReturn = f.job("just-hardware-return");
+    liveReturn.source.trackId = 6;
+    const auto returnPreflight = offlineAdmissionError(rows::readModel(*f.store), std::span(&liveReturn.source, 1));
+    const auto returnRender = renderWav(liveReturn, loader);
+    check(namesMidi(returnPreflight) && namesReturn(returnPreflight) && returnRender.state == JobState::Failed &&
+          namesMidi(returnRender.error) && namesReturn(returnRender.error) && returnRender.framesWritten == 0 &&
+          loads == 0 && f.noStage() && !fs::exists(liveReturn.directory / "just-hardware-return.wav"),
+          "selecting only the live hardware return names the MIDI output and monitored input separately");
+
     auto cleanStem = f.job("hardware-elsewhere");
     cleanStem.source.trackId = 1;
-    check(renderWav(cleanStem, loader).state == JobState::Completed,
-          "hardware MIDI elsewhere does not refuse an independent stem");
-
-    f.store->db().exec("UPDATE routing SET enabled=0 WHERE id=41");
+    check(matches(read(renderWav(cleanStem, loader), 866), 137),
+          "an independent stem still renders PCM while hardware MIDI and a monitored return exist elsewhere");
+    f.store->db().exec("UPDATE tracks SET monitor_mode=0 WHERE id=6");
+    liveReturn.nameTemplate = "return-monitor-off";
+    check(renderWav(liveReturn, loader).state == JobState::Completed,
+          "the return with monitoring off is independent of the hardware MIDI output");
+    const auto priorLoads = loads;
+    const auto mainWithNoReturn = f.job("hardware-main-no-return");
+    const auto withoutReturn = renderWav(mainWithNoReturn, loader);
+    check(withoutReturn.state == JobState::Failed && namesMidi(withoutReturn.error) && !namesReturn(withoutReturn.error) &&
+          withoutReturn.framesWritten == 0 && loads == priorLoads && f.noStage() &&
+          !fs::exists(mainWithNoReturn.directory / "hardware-main-no-return.wav"),
+          "Main with no monitored return still refuses the active hardware MIDI output by name");
+    f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=6; UPDATE tracks SET muted=1 WHERE id=4;");
+    const auto mutedMidi = offlineAdmissionError(rows::readModel(*f.store), mainSource);
+    check(!namesMidi(mutedMidi) && namesReturn(mutedMidi), "muting the MIDI source itself excludes its hardware output");
+    f.store->db().exec("UPDATE tracks SET muted=0 WHERE id=4; UPDATE routing SET enabled=0 WHERE id=41;");
     const auto foregroundMonitor = renderWav(f.job("foreground-monitor"), loader);
     check(foregroundMonitor.state == JobState::Failed && foregroundMonitor.error.find("Hardware Return") != std::string::npos &&
           foregroundMonitor.error.find("Outboard Synth") == std::string::npos && f.noStage(),

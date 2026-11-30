@@ -486,9 +486,46 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
         return {};
     const auto tracks = offlineTracks(model, sources);
+    bool includeExternalMidi = false;
+    std::map<std::int64_t, const rows::Track*> byId;
+    if (std::any_of(hardwareOutputs.begin(), hardwareOutputs.end(), [](const auto& output) {
+            return output.second.midi;
+        })) {
+        std::optional<std::int64_t> mainId;
+        for (const auto& track : model.tracks)
+            if (track.kind == "master" && (!mainId || track.id < *mainId)) mainId = track.id;
+        const bool includesMain = mainId && std::any_of(sources.begin(), sources.end(), [&](const auto& source) {
+            return source.trackId == 0 || source.trackId == *mainId;
+        });
+        const bool includesLiveAudio = std::any_of(model.tracks.begin(), model.tracks.end(), [&](const auto& track) {
+            return track.kind == "audio" && tracks.contains(track.id) && inputMonitor(track);
+        });
+        // Hardware MIDI can send even when its local PCM path never reaches the mix.
+        // A live hardware return may also depend on outboard MIDI. The project
+        // stores the two endpoints independently, with no record of the physical patch.
+        includeExternalMidi = includesMain || includesLiveAudio;
+        if (includeExternalMidi)
+            for (const auto& track : model.tracks) byId.emplace(track.id, &track);
+    }
+    const auto inFrozenGroup = [&](const rows::Track& track) {
+        auto parent = track.parentId;
+        for (std::size_t depth = 0; parent && depth < byId.size(); ++depth) {
+            const auto found = byId.find(*parent);
+            if (found == byId.end()) break;
+            const auto& ancestor = *found->second;
+            if (ancestor.kind == "group" && ancestor.frozen) return true;
+            parent = ancestor.parentId;
+        }
+        return false;
+    };
     std::string error;
     for (const auto& track : model.tracks) {
-        if (!tracks.contains(track.id)) continue;
+        const bool inAudioPath = tracks.contains(track.id);
+        const bool midi = track.kind == "midi" || track.kind == "instrument";
+        const auto output = hardwareOutputs.find(track.id);
+        const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
+        const bool hardwareMidi = activeOutput && midi && output->second.midi;
+        if (!inAudioPath && !(includeExternalMidi && hardwareMidi && !track.frozen && !inFrozenGroup(track))) continue;
         if (std::binary_search(model.staleFrozenTracks.begin(), model.staleFrozenTracks.end(), track.id)) {
             if (!error.empty()) error.push_back('\n');
             error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
@@ -496,13 +533,9 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
             continue;
         }
         if (track.frozen) continue;
-        const bool midi = track.kind == "midi" || track.kind == "instrument";
-        const auto output = hardwareOutputs.find(track.id);
-        const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
-        const bool hardwareMidi = activeOutput && midi && output->second.midi;
-        const bool hardwareAudio = activeOutput && track.kind != "vca" && output->second.audio;
+        const bool hardwareAudio = inAudioPath && activeOutput && track.kind != "vca" && output->second.audio;
         const bool hardware = hardwareMidi || hardwareAudio;
-        const bool monitoring = inputMonitor(track);
+        const bool monitoring = inAudioPath && inputMonitor(track);
         if (!hardware && !monitoring) continue;
         if (!error.empty()) error.push_back('\n');
         error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
