@@ -3675,6 +3675,12 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say("Collect and Export is already running.");
             return;
         }
+        auto lease = render::tryStartHeavyJob("Collect and Export");
+        if (!lease) {
+            const auto running = render::currentHeavyJob();
+            root_->say((running ? running->label : std::string("Another job")) + " is already running.");
+            return;
+        }
         ProjectDocument::ExportJob job;
         if (!document_->prepareCollectAndExport(pathFromUtf8(file.getFullPathName().toStdString()), job, keepUndoHistory)) {
             root_->say(document_->error());
@@ -3684,8 +3690,11 @@ class AdiApplication final : public juce::JUCEApplication,
         std::promise<StoreFileResult> completion;
         auto result = completion.get_future();
         try {
-            export_ = std::thread([job = std::move(job), control = std::move(control),
+            export_ = std::thread([job = std::move(job), control = std::move(control), lease = std::move(lease),
                                    completion = std::move(completion)]() mutable {
+                const std::stop_callback cancel(control.stop, [&] { lease->requestStop(); });
+                control.stop = lease->stopToken();
+                lease->setStage(render::HeavyJobPhase::rendering);
                 completion.set_value_at_thread_exit(ProjectDocument::runCollectAndExport(job, control));
             });
         } catch (const std::system_error &error) {
@@ -3917,8 +3926,13 @@ class AdiApplication final : public juce::JUCEApplication,
             const bool held = archive->checkpoint.load();
             check(held, "Collect and Export is held in the archive worker");
             if (held) {
+                auto competingRender = render::tryStartHeavyJob("Competing Render");
+                check(!competingRender, "Collect and Export occupies the shared heavy-job slot");
+                competingRender.reset();
                 accept();
-                check(refused("Collect and Export"), "an active Collect and Export excludes Audio Export");
+                check(!audioExport_ && !document_->exporting() &&
+                          root_->error().find("Collect and Export") != std::string::npos,
+                      "an active Collect and Export excludes Audio Export");
                 cancelAttempt();
             }
             archive->resume.release();
