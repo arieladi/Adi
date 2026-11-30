@@ -7542,11 +7542,16 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
     std::vector<ImportChoices> asked;
     root.importMaterial = [&](const std::vector<std::pair<std::string, std::string>> &files,
                               std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &choices,
-                              AdiRootComponent::MaterialDone done) {
+                              AdiRootComponent::StageDrop stageDrop, AdiRootComponent::MaterialDone done) {
         asked.push_back(choices);
         const auto job = document->materialBatchJob(files, track, pos, separate, choices,
                                                      commands.recordingDefaults(), 1'700'000'000'000'000);
         auto prepared = ProjectDocument::prepareMaterialBatch(job);
+        std::string failure;
+        if (prepared.edit.ok && stageDrop && !stageDrop(prepared.edit.requests, failure)) {
+            done(0, 0, failure);
+            return true;
+        }
         const bool committed = document->commitMaterialBatch(prepared, job);
         document->synchronise();
         const auto &first = job.batch.imports.front();
@@ -7663,7 +7668,7 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
     auto material = root.importMaterial;
     root.importMaterial = [](const std::vector<std::pair<std::string, std::string>> &,
                              std::int64_t, std::int64_t, bool, const ImportChoices &,
-                             AdiRootComponent::MaterialDone) { return false; };
+                             AdiRootComponent::StageDrop, AdiRootComponent::MaterialDone) { return false; };
     root.dropAudio(media::pathUtf8(wav), audioTrack, 20 * textproj::kWhole, "Prompted");
     check(!root.importing() && root.error().find("still being prepared") != std::string::npos && clipsOn() == 4,
           "a worker still busy: the drop says to drop it again");
@@ -8272,6 +8277,53 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     const auto restored = engine::readClipDetails(document->store(), original);
     check(restored.clip && restored.clip->posTicks == 0 && restored.clip->lengthTicks == 4 * beat,
           "Undo restores the exact original MIDI clip interval");
+
+    const auto wave = dir / "Mixed Drop Audio.wav";
+    {
+        const std::vector<float> samples(24000, .25f);
+        audio::WavWriter writer(wave, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 24000);
+    }
+    AdiRootComponent::CaptureDone audioReady;
+    root.captureAudio = [&](std::vector<std::string> paths, AdiRootComponent::CaptureDone done) {
+        check(paths == std::vector<std::string>{media::pathUtf8(wave)}, "the mixed drop sends audio to the capture worker");
+        audioReady = std::move(done);
+        return true;
+    };
+    const auto beforeMixed = History(document->store()).head();
+    const auto clipsNamed = [&](const char *query) { return document->store().db().execAndGet(query).getInt(); };
+    const auto tracksBeforeMixed = root.reader().tracks().size();
+    const juce::String audioPath = juce::String::fromUTF8(media::pathUtf8(wave).c_str());
+    arrangement.canvas.filesDropped({drop[0], audioPath}, x, laneTop(root, 2) + 10);
+    check(audioReady && History(document->store()).head() == beforeMixed && count() == 1,
+          "a mixed Arrangement drop waits for audio capture before changing the MIDI track");
+    AudioImport captured;
+    const bool readAudio = document->prepareImport(media::pathUtf8(wave), 1'700'000'000'000'000, captured);
+    check(readAudio, "prepare the mixed drop's captured audio");
+    if (audioReady) {
+        if (readAudio)
+            audioReady({{std::move(captured), {}}}, {});
+        else
+            audioReady({}, "Could not read the fixture audio.");
+    }
+    root.captureAudio = {};
+    root.frame();
+    const auto bothLanded = [&] {
+        return clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio' AND kind='audio' AND track_id<>2") == 1 &&
+               clipsNamed("SELECT count(*) FROM clips WHERE name='Scale' AND kind='midi' AND track_id=2") == 1 &&
+               count() == 3 && root.reader().tracks().size() == tracksBeforeMixed + 1;
+    };
+    check(bothLanded(), "the mixed drop lands both kinds and preserves the two MIDI overlap survivors");
+    check(root.command(AppCommands::Undo), "undo the mixed drop once");
+    root.frame();
+    check(History(document->store()).head() == beforeMixed && count() == 1 &&
+              clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio'") == 0 &&
+              root.reader().tracks().size() == tracksBeforeMixed,
+          "one Undo removes both imports and the new audio track and restores the MIDI clip");
+    check(root.command(AppCommands::Redo), "redo the mixed drop once");
+    root.frame();
+    check(bothLanded(), "one Redo restores both parts of the mixed drop");
+    check(root.command(AppCommands::Undo), "restore the MIDI fixture before the Browser drop");
 
     // A MIDI file the Browser lists loads by a double-click, where Create > Import MIDI File puts it.
     auto &browser = root.browser;

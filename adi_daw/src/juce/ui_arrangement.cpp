@@ -8437,9 +8437,11 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
     const bool onMidi = track != nullptr && isMidiTrack(*track);
     const auto at = audioDropTick(x);
     const bool separate = juce::ModifierKeys::currentModifiers.isCommandDown();
-    if (!audio.isEmpty())
-        view.root.dropAudioPaths(audio, !midi.empty() && onMidi ? 0 : on, at, separate);
-    if (!midi.empty())
-        view.root.dropMidiFiles(midi, !audio.isEmpty() && !onMidi ? 0 : on, at, separate);
+    if (!audio.isEmpty() && !midi.empty())
+        view.root.dropMixedFiles(audio, midi, onMidi ? 0 : on, onMidi ? on : 0, at, separate);
+    else if (!audio.isEmpty())
+        view.root.dropAudioPaths(audio, on, at, separate);
+    else if (!midi.empty())
+        view.root.dropMidiFiles(midi, on, at, separate);
 }
 } // namespace adi::ui

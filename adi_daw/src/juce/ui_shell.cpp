@@ -39,6 +39,7 @@
 #include <limits>
 #include <map>
 #include <sqlite3.h>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -4294,123 +4295,157 @@ bool AdiRootComponent::deleteTrack() {
     publishSelection();
     return true;
 }
-bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                     std::int64_t track, std::int64_t position, bool separate) {
+AdiRootComponent::MidiDropEdit AdiRootComponent::prepareMidiDrop(
+    const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t position,
+    bool separate, std::span<const OpRequest> preceding) const {
     const auto current = view_.current();
     if (!current || files.empty())
-        return fail("Choose a MIDI file to import.");
+        throw std::runtime_error("Choose a MIDI file to import.");
     if (track != 0) {
         const auto *destination = current->findTrack(track);
         if (destination == nullptr || !isMidiTrack(*destination))
-            return fail("Drop the MIDI file on a MIDI track or below the tracks.");
+            throw std::runtime_error("Drop the MIDI file on a MIDI track or below the tracks.");
     }
     const char *label = "Import MIDI File";
     constexpr std::int64_t limit = std::int64_t{1} << 50;
+    auto &store = submitter_.store();
+    // Imported clips and any split survivors share the same ID allocator.
+    clip_edit::CopyIds ids(store.db());
+    RowIds trackIds(store.db());
+    std::vector<OpRequest> batch;
+    edit_plan::detail::PlacementBatch overlaps;
+    auto tracks = current->tracks;
+    const auto projectTrack = [&](const OpRequest &request) {
+        if (request.opType == "track.create") {
+            auto added = std::make_shared<engine::TrackNode>();
+            added->id = request.payload.at("id").get<std::int64_t>();
+            added->kind = request.payload.at("kind").get<std::string>();
+            const auto parent = request.payload.find("parent");
+            added->parent = parent == request.payload.end() || parent->is_null() ? 0 : parent->get<std::int64_t>();
+            added->indexInParent = request.payload.at("index").get<std::int64_t>();
+            tracks.push_back(std::move(added));
+        } else if (request.opType == "track.reorder") {
+            const auto id = request.payload.at("id").get<std::int64_t>();
+            for (auto &existing : tracks)
+                if (existing && existing->id == id) {
+                    auto ordered = std::make_shared<engine::TrackNode>(*existing);
+                    ordered->indexInParent = request.payload.at("index").get<std::int64_t>();
+                    existing = std::move(ordered);
+                    break;
+                }
+        }
+    };
+    // A mixed drop already has audio track and clip requests, including any
+    // split survivors. Keep their identities out of the MIDI allocator.
+    for (const auto &request : preceding) {
+        projectTrack(request);
+        if (request.opType == "track.create")
+            trackIds.reserve("tracks", request.payload.at("id").get<std::int64_t>());
+        if (request.opType == "clip.create")
+            ids.reserve("clips", request.payload.at("id").get<std::int64_t>());
+        if (request.opType == "clip.duplicate" || request.opType == "arranger.splice")
+            for (const auto &change : request.payload.at("changes")) {
+                if (!change.at("before").is_null() || change.at("after").is_null())
+                    continue;
+                const auto &table = change.at("table").get_ref<const std::string &>();
+                if (table == "clips" || std::ranges::any_of(clip_edit::childTables(), [&](const auto &child) {
+                        return table == child.table && std::string_view(child.key) == "id";
+                    }))
+                    ids.reserve(table, change.at("id").get<std::int64_t>());
+            }
+    }
+    const auto existingTrack = track;
+    std::int64_t clearUntil = 0;
+    auto insertAfter = track;
+    auto newTrack = [&]() {
+        auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
+        for (auto &request : made.ops) {
+            projectTrack(request);
+            request.label = label;
+            batch.push_back(std::move(request));
+        }
+        insertAfter = made.select;
+        return made.select;
+    };
+    std::int64_t firstTrack = 0, firstClip = 0, firstLength = 0;
+    position = std::max<std::int64_t>(0, position);
+    auto at = position;
+    for (std::size_t fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
+        const auto &[path, name] = files[fileIndex];
+        const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path));
+        if (!midi.error.empty())
+            throw std::runtime_error(midi.error);
+        if (track == 0)
+            track = newTrack();
+        auto on = separate && fileIndex > 0 ? newTrack() : track;
+        const auto first = separate ? position : at;
+        std::int64_t longest = 0;
+        for (std::size_t channelTrack = 0; channelTrack < midi.tracks.size(); ++channelTrack) {
+            const auto &source = midi.tracks[channelTrack];
+            if (channelTrack != 0)
+                on = newTrack();
+            if (first > limit || source.length > limit - first)
+                throw std::runtime_error("The MIDI file extends past the Arrangement time range.");
+            const auto clip = ids.next("clips");
+            const auto title = midi.tracks.size() == 1 ? name : name + " " + std::to_string(channelTrack + 1);
+            batch.push_back(interchange::createImportedMidiClip(ids, source, on, clip, first, title));
+            if (existingTrack != 0 && on == existingTrack) {
+                const auto end = first + source.length;
+                overlaps.clear.push_back({{on, std::nullopt}, {first, end}});
+                clearUntil = std::max(clearUntil, end);
+            }
+            longest = std::max(longest, source.length);
+            if (firstClip == 0) {
+                firstTrack = on;
+                firstClip = clip;
+                firstLength = source.length;
+            }
+        }
+        at = first + longest;
+    }
+    if (!overlaps.clear.empty()) {
+        // Replace only the landed spans on the existing main lane. Track
+        // automation stays where it was, as for a recording.
+        const std::array targets{existingTrack};
+        auto scope = edit_plan::materialScope(targets, edit_plan::PlacementClock::Ticks,
+                                               {position, clearUntil});
+        scope.domains = edit_plan::Domains::Clips;
+        edit_plan::Options placement{editRate(), {}};
+        placement.policy.automationFollowsClips = false;
+        auto splice = edit_plan::detail::prepareCaptured(store, scope, std::move(overlaps), placement, ids, label);
+        if (!splice.ok)
+            throw std::runtime_error(splice.error);
+        batch.insert(batch.begin(), std::make_move_iterator(splice.requests.begin()),
+                     std::make_move_iterator(splice.requests.end()));
+    }
+    MidiDropEdit edit;
+    edit.ops = std::move(batch);
+    edit.select = firstTrack;
+    edit.clip = firstClip;
+    edit.start = position;
+    edit.end = position + firstLength;
+    return edit;
+}
+bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
+                                     std::int64_t track, std::int64_t position, bool separate) {
     try {
-        auto &store = submitter_.store();
         CommitOptions options;
-        options.expectHead.emplace(OpJournal(store).headSeq());
-        // Imported clips and any split survivors share the same ID allocator.
-        clip_edit::CopyIds ids(store.db());
-        RowIds trackIds(store.db());
-        std::vector<OpRequest> batch;
-        edit_plan::detail::PlacementBatch overlaps;
-        const auto existingTrack = track;
-        std::int64_t clearUntil = 0;
-        auto tracks = current->tracks;
-        auto insertAfter = track;
-        auto newTrack = [&]() {
-            auto made = ::adi::ui::insertTrack(tracks, insertAfter, true, &commands_.recordingDefaults(), trackIds.next("tracks"));
-            for (auto &request : made.ops) {
-                if (request.opType == "track.create") {
-                    auto added = std::make_shared<engine::TrackNode>();
-                    added->id = made.select;
-                    added->kind = "midi";
-                    const auto &parent = request.payload.at("parent");
-                    added->parent = parent.is_null() ? 0 : parent.get<std::int64_t>();
-                    added->indexInParent = request.payload.at("index").get<std::int64_t>();
-                    tracks.push_back(std::move(added));
-                } else if (request.opType == "track.reorder") {
-                    const auto id = request.payload.at("id").get<std::int64_t>();
-                    for (auto &existing : tracks)
-                        if (existing != nullptr && existing->id == id) {
-                            auto ordered = std::make_shared<engine::TrackNode>(*existing);
-                            ordered->indexInParent = request.payload.at("index").get<std::int64_t>();
-                            existing = std::move(ordered);
-                            break;
-                        }
-                }
-                request.label = label;
-                batch.push_back(std::move(request));
-            }
-            insertAfter = made.select;
-            return made.select;
-        };
-        std::int64_t firstTrack = 0, firstClip = 0, firstLength = 0;
-        position = std::max<std::int64_t>(0, position);
-        auto at = position;
-        for (std::size_t fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
-            const auto &[path, name] = files[fileIndex];
-            const auto midi = interchange::readMidiClipFile(media::pathFromUtf8(path));
-            if (!midi.error.empty())
-                return fail(midi.error);
-            if (track == 0)
-                track = newTrack();
-            auto on = separate && fileIndex > 0 ? newTrack() : track;
-            const auto first = separate ? position : at;
-            std::int64_t longest = 0;
-            for (std::size_t channelTrack = 0; channelTrack < midi.tracks.size(); ++channelTrack) {
-                const auto &source = midi.tracks[channelTrack];
-                if (channelTrack != 0)
-                    on = newTrack();
-                if (first > limit || source.length > limit - first)
-                    return fail("The MIDI file extends past the Arrangement time range.");
-                const auto clip = ids.next("clips");
-                const auto title = midi.tracks.size() == 1 ? name : name + " " + std::to_string(channelTrack + 1);
-                batch.push_back(interchange::createImportedMidiClip(ids, source, on, clip, first, title));
-                if (existingTrack != 0 && on == existingTrack) {
-                    const auto end = first + source.length;
-                    overlaps.clear.push_back({{on, std::nullopt}, {first, end}});
-                    clearUntil = std::max(clearUntil, end);
-                }
-                longest = std::max(longest, source.length);
-                if (firstClip == 0) {
-                    firstTrack = on;
-                    firstClip = clip;
-                    firstLength = source.length;
-                }
-            }
-            at = first + longest;
-        }
-        if (!overlaps.clear.empty()) {
-            // Replace only the landed spans on the existing main lane. Track
-            // automation stays where it was, as for a recording.
-            const std::array targets{existingTrack};
-            auto scope = edit_plan::materialScope(targets, edit_plan::PlacementClock::Ticks,
-                                                   {position, clearUntil});
-            scope.domains = edit_plan::Domains::Clips;
-            edit_plan::Options placement{editRate(), {}};
-            placement.policy.automationFollowsClips = false;
-            auto splice = edit_plan::detail::prepareCaptured(store, scope, std::move(overlaps), placement, ids, label);
-            if (!splice.ok)
-                return fail(splice.error);
-            batch.insert(batch.begin(), std::make_move_iterator(splice.requests.begin()),
-                         std::make_move_iterator(splice.requests.end()));
-        }
-        batch.front().selBefore = session_.advisory();
-        if (!edited(submitter_.commitPrepared(batch, [&](Store &destination, Actor) {
-                return OpJournal(destination).commit(batch, options);
+        options.expectHead.emplace(OpJournal(submitter_.store()).headSeq());
+        auto edit = prepareMidiDrop(files, track, position, separate);
+        edit.ops.front().selBefore = session_.advisory();
+        if (!edited(submitter_.commitPrepared(edit.ops, [&](Store &destination, Actor) {
+                return OpJournal(destination).commit(edit.ops, options);
             })))
             return false;
         auto &selection = arrangement.geometry.selection;
-        selection.track = firstTrack;
+        selection.track = edit.select;
         selection.toTrack = 0;
-        selection.clip = firstClip;
-        selection.start = position;
-        selection.end = position + firstLength;
+        selection.clip = edit.clip;
+        selection.start = edit.start;
+        selection.end = edit.end;
         selection.picked.clear();
         selection.pickedClips.clear();
-        arrangement.revealTrack = firstTrack;
+        arrangement.revealTrack = edit.select;
         publishSelection();
         return true;
     } catch (const std::exception &exception) {
@@ -4473,7 +4508,7 @@ bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track
     return dropAudioFiles({{utf8Path, name}}, track, pos, false);
 }
 bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64_t track, std::int64_t pos,
-                                     bool separate) {
+                                     bool separate, StageDrop stageDrop) {
     if (paths.isEmpty())
         return false;
     std::vector<std::pair<std::string, std::string>> files;
@@ -4484,7 +4519,26 @@ bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64
         const auto utf8 = path.toStdString();
         files.emplace_back(utf8, media::pathUtf8(media::pathFromUtf8(utf8).stem()));
     }
-    return dropAudioFiles(files, track, pos, separate);
+    return dropAudioFiles(files, track, pos, separate, std::move(stageDrop));
+}
+bool AdiRootComponent::dropMixedFiles(const juce::StringArray &audio,
+                                     const std::vector<std::pair<std::string, std::string>> &midi,
+                                     std::int64_t audioTrack, std::int64_t midiTrack, std::int64_t pos, bool separate) {
+    return dropAudioPaths(audio, audioTrack, pos, separate,
+        [this, midi, midiTrack, pos, separate](std::vector<OpRequest> &batch, std::string &why) {
+            try {
+                auto edit = prepareMidiDrop(midi, midiTrack, pos, separate, batch);
+                batch.insert(batch.end(), std::make_move_iterator(edit.ops.begin()),
+                             std::make_move_iterator(edit.ops.end()));
+                batch.front().selBefore = session_.advisory();
+                for (auto &request : batch)
+                    request.label = "Import Audio and MIDI Files";
+                return true;
+            } catch (const std::exception &error) {
+                why = error.what();
+                return false;
+            }
+        });
 }
 bool AdiRootComponent::sampleInstrumentTarget(std::int64_t track) const {
     const auto current = view_.current();
@@ -4505,7 +4559,7 @@ bool AdiRootComponent::loadSampleAsInstrument(std::int64_t track, const std::fil
     return true;
 }
 bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                      std::int64_t track, std::int64_t pos, bool separate) {
+                                      std::int64_t track, std::int64_t pos, bool separate, StageDrop stageDrop) {
     // Where it lands is checked before anything is asked or read.
     const auto current = view_.current();
     if (!current)
@@ -4527,7 +4581,8 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, stageDrop = std::move(stageDrop)](std::optional<ImportChoices> answer,
+                                                                                 bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
@@ -4550,7 +4605,7 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
                 std::string why;
                 const bool kept = keepImportChoices(commands_.writableSettings(), *answer, why,
                                                     juce::Time::currentTimeMillis() * 1000, stopAsking);
-                dropWithChoices(files, track, pos, separate, *answer);
+                dropWithChoices(files, track, pos, separate, *answer, stageDrop);
                 if (!kept) {
                     const auto warning = "The import's choices were used but not saved: " + why;
                     if (importing_)
@@ -4564,19 +4619,19 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
         importPrompt_->toFront(true);
         return true;
     }
-    return dropWithChoices(files, track, pos, separate, last);
+    return dropWithChoices(files, track, pos, separate, last, std::move(stageDrop));
 }
 bool AdiRootComponent::dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files,
                                        std::int64_t track, std::int64_t pos, bool separate,
-                                       const ImportChoices &choices) {
+                                       const ImportChoices &choices, StageDrop stageDrop) {
     if (!choices.any() || !importMaterial)
-        return dropPlain(files, track, pos, separate);
+        return dropPlain(files, track, pos, separate, std::move(stageDrop));
     if (files.empty())
         return fail("Drop an audio file.");
     importing_.emplace();
     say(files.size() == 1 ? "Importing " + files.front().second + "..."
                           : "Importing " + std::to_string(files.size()) + " audio files...");
-    const bool started = importMaterial(files, track, pos, separate, choices, [this](std::int64_t clip,
+    const bool started = importMaterial(files, track, pos, separate, choices, std::move(stageDrop), [this](std::int64_t clip,
                                                                                       std::int64_t on,
                                                                                       const std::string &why) {
         finishImport(clip, on, clip == 0 && why.empty() ? "The files were not imported." : why);
@@ -4616,7 +4671,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
     dirty_.mark(DirtySet::Status);
 }
 bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::string>> &files,
-                                 std::int64_t track, std::int64_t pos, bool separate) {
+                                 std::int64_t track, std::int64_t pos, bool separate, StageDrop stageDrop) {
     // The batch is built from the CURRENT cell.
     if (captureAudio) {
         // SC-377: the files are read (hashed, decoded) on the app's worker; the window stays alive, says
@@ -4628,7 +4683,8 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                 unique.push_back(path);
         const auto generation = view_.generation();
         const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
-        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation](
+        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation,
+                                                   stageDrop = std::move(stageDrop)](
                                                       std::vector<CapturedFile> captured, const std::string &why) {
             if (!safe)
                 return;
@@ -4659,7 +4715,7 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                     file.import.media = {}; // a file dropped twice is captured, and imported, once
                 dropped.push_back(std::move(file));
             }
-            (void)safe->landWhatRead(files, track, pos, separate, std::move(dropped), failed);
+            (void)safe->landWhatRead(files, track, pos, separate, std::move(dropped), failed, stageDrop);
         });
         if (!started)
             return fail("The last drop is still being read.");
@@ -4695,11 +4751,11 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
         }
         dropped.push_back(std::move(file));
     }
-    return landWhatRead(files, track, pos, separate, std::move(dropped), failed);
+    return landWhatRead(files, track, pos, separate, std::move(dropped), failed, stageDrop);
 }
 bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                                     std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped,
-                                    const std::vector<std::pair<std::string, std::string>> &failed) {
+                                    const std::vector<std::pair<std::string, std::string>> &failed, const StageDrop &stageDrop) {
     // SC-389: what was read lands, one undo step; what was not is named, with why.
     const auto said = [&failed](std::size_t landed) {
         std::string line;
@@ -4715,10 +4771,21 @@ bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std
                                 : ". The other " + std::to_string(landed) + " came in.";
         return line;
     };
-    if (dropped.empty())
-        return failed.empty() ? fail("Drop an audio file.") : fail(said(0));
+    if (dropped.empty()) {
+        if (!stageDrop)
+            return failed.empty() ? fail("Drop an audio file.") : fail(said(0));
+        std::vector<OpRequest> batch;
+        std::string why;
+        if (!stageDrop(batch, why))
+            return fail(std::move(why));
+        if (!submitEdits(std::move(batch)))
+            return false;
+        if (!failed.empty())
+            say(said(0) + ". The MIDI files came in.");
+        return true;
+    }
     const auto landed = dropped.size();
-    if (!landPlainDrop(files, track, pos, separate, std::move(dropped)))
+    if (!landPlainDrop(files, track, pos, separate, std::move(dropped), stageDrop))
         return false;
     if (!failed.empty())
         say(said(landed));
@@ -4726,7 +4793,7 @@ bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std
 }
 bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, std::string>> &files,
                                      std::int64_t track, std::int64_t pos, bool separate,
-                                     std::vector<DroppedAudio> dropped) {
+                                     std::vector<DroppedAudio> dropped, const StageDrop &stageDrop) {
     (void)files;
     if (!view_.current())
         return fail("Dropping audio needs an open project.");
@@ -4752,6 +4819,10 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                                    &commands_.recordingDefaults(), &submitter_.store(), editRate());
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    const auto stage = [&](std::vector<OpRequest> &batch) {
+        std::string why;
+        return !stageDrop || stageDrop(batch, why) || fail(std::move(why));
+    };
     if (track != 0) {
         const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commandSettings())};
         auto cleared = clip_edit::prepareAudioDropReplacement(submitter_.store(), track,
@@ -4763,12 +4834,12 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                 request.label = edit.ops.front().label;
             cleared.requests.insert(cleared.requests.end(), std::make_move_iterator(edit.ops.begin()),
                                     std::make_move_iterator(edit.ops.end()));
-            if (!commitEdit(std::move(cleared)))
+            if (!stage(cleared.requests) || !commitEdit(std::move(cleared)))
                 return false;
-        } else if (!submitEdits(std::move(edit.ops))) {
+        } else if (!stage(edit.ops) || !submitEdits(std::move(edit.ops))) {
             return false;
         }
-    } else if (!submitEdits(std::move(edit.ops))) {
+    } else if (!stage(edit.ops) || !submitEdits(std::move(edit.ops))) {
         return false;
     }
     // The first clip selected, as a click on it selects it: its track, and its time.
