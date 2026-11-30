@@ -363,9 +363,9 @@ void setAmbience(Store& s, int variant) {
     // The transport's step-free controls too (the declared-reads inventory's
     // W2): the loop, the metronome and its options, count-in, punch and the
     // song start, each set by its own operation and different in each project.
-    // No undoable operation may read them (ADR-0269 d10). The corpus has no time
-    // edit; a time edit under another loop is test_undo_declared_reads.cpp's,
-    // which fails until the loop's positions are journaled (d9).
+    // No undoable operation may read them (ADR-0269 d10). The corpus has no
+    // time edits. Replay against a different legacy loop row has its own
+    // pending probe in test_undo_declared_reads.cpp.
     const bool on = variant != 0;
     const std::int64_t bar = 5765760;
     const std::array<std::pair<const char*, Payload>, 6> controls{{

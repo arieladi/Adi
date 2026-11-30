@@ -2779,6 +2779,14 @@ add_executable(adi_freeze_group_tests tests/test_freeze_group.cpp)
 target_link_libraries(adi_freeze_group_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_freeze_group_tests COMMAND adi_freeze_group_tests)
 
+add_executable(adi_undo_sequence_tests tests/test_undo_sequences.cpp)
+target_link_libraries(adi_undo_sequence_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_undo_sequence_tests COMMAND adi_undo_sequence_tests sequences)
+add_test(NAME adi_undo_walk_tests COMMAND adi_undo_sequence_tests walks)
+add_test(NAME adi_undo_walk_budget_tests COMMAND adi_undo_sequence_tests budget)
+set_tests_properties(adi_undo_sequence_tests adi_undo_walk_tests adi_undo_walk_budget_tests
+    PROPERTIES TIMEOUT 600)
+
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_track_bounce_tests COMMAND adi_track_bounce_tests)
