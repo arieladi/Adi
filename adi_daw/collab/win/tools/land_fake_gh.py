@@ -25,6 +25,9 @@ The state file:
                 the head is not the commit asked for
     on_retarget false: `gh pr edit --base main` changes nothing and says nothing
     on_rerun    a statusCheckRollup that replaces the pull request's after a rerun
+    polls_then  [k, rollup]: the pull request's checks are as written for their
+                first k reads, then rollup replaces them (checks that finish
+                while polled)
     on_dispatch a run that appears among `dispatched` after `gh workflow run`
     jobs, logs, annotations   by job id, for land_read.py why
     compare     {"<base>...<head>": answer} for gh api .../compare/...
@@ -74,6 +77,13 @@ def peek(run: dict) -> dict:
 def pr_view(st: dict, args: list[str]) -> tuple[int, str]:
     pr = st["pr"]
     fields = opt(args, "--json", "")
+    if "statusCheckRollup" in fields.split(",") and st.get("polls_then"):
+        left, then = st["polls_then"]
+        if left > 0:
+            st["polls_then"] = [left - 1, then]
+        else:
+            pr["statusCheckRollup"] = then
+            del st["polls_then"]
     if "--jq" not in args:
         return 0, json.dumps({f: pr.get(f) for f in fields.split(",")})
     draft = "true" if pr.get("isDraft") else "false"

@@ -345,6 +345,29 @@ def cases():
                ("it says so", "has had no check at all for 10 polls" in r.out),
            ], 3)
 
+    ui_only = [c for c in t.full_run() if c["workflowName"] == t.UI]
+    yield ("only ui.yml changed, so Step 7 UI passed and no gate will come: stops after ten polls",
+           "land_top.sh", [N],
+           state(pr=dict(statusCheckRollup=ui_only, **files([".github/workflows/ui.yml"]))), lambda r: [
+               ("exit 1", r.rc == 1), ("no call changed anything", r.writes == []),
+               ("its checks were read ten times and no more",
+                len(r.index("pr", "view", N, "--repo", R, "--json",
+                            "statusCheckRollup,baseRefName,headRefOid,files,changedFiles")) == 10),
+               ("it says why, and names the checks it has",
+                "its 4 checks have all ended and do not decide it (WAIT, gate none), 10 polls in a row" in r.out
+                and f"    SUCCESS     {t.UI}: {t.GUI[0]}" in r.out),
+           ], 3)
+    running = t.full_run(gate=None, **{LEGS[12]: None})
+    yield ("a check still running: waited for, however many polls it takes",
+           "land_top.sh", [N], state(pr={"statusCheckRollup": running}, polls_then=[14, t.full_run()]),
+           lambda r: [
+               ("exit 0", r.rc == 0), ("merged once, after the wait", r.writes == [MERGE]),
+               ("its checks were read fifteen times before the merge",
+                len([i for i in r.index("pr", "view", N, "--repo", R, "--json",
+                                        "statusCheckRollup,baseRefName,headRefOid,files,changedFiles")
+                     if i < r.index("pr", "merge")[0]]) == 15),
+           ], 3)
+
     # --- a stack top ---------------------------------------------------------
     top = {"baseRefName": t.STACK}
     yield ("stack top: retargeted, its base read back as main, then merged into main",
@@ -480,7 +503,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 168
+CHECKS_PER_SHELL = 179
 
 
 if __name__ == "__main__":

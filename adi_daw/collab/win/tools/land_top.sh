@@ -46,6 +46,10 @@
 # lands, said loudly, when that answer came twice in a row (verdict UNWATCHED).
 # A draft runs no CI, so a draft N is marked ready first.
 #
+# NO WAIT IS WITHOUT AN END. A check still running is waited for. Three things are not, past ten
+# polls in a row: a read of N that fails; no check at all; and checks that have all ended without
+# deciding it (a PR that changes only ui.yml has Step 7 UI and never a gate). Each stops and says so.
+#
 # RERUNS LEAVE A RECORD. When this reruns a job, and when it stops on a failed one, it prints a
 # row for collab/win/RERUNS.md: the run, the leg, the failing test. The rule is in that file.
 #
@@ -205,7 +209,7 @@ would_stop=""
 main_gate
 case $? in 2) [ -n "$dry" ] || exit 1; would_stop=1; echo "DRY RUN: would STOP here; reading on" ;; esac
 
-rerun_done=""; cancel_rerun_done=""; twice=""; ui_sha=""; ui_waits=0; empty=0; merged=""; said=""
+rerun_done=""; cancel_rerun_done=""; twice=""; ui_sha=""; ui_waits=0; empty=0; idle=0; merged=""; said=""
 while :; do
   s=$(gh pr view "$n" --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid --jq '"\(.state) \(.isDraft) \(.baseRefName) \(.headRefName) \(.headRefOid)"' 2>/dev/null)
   # Git forbids * ? [ in a ref name, so the unquoted split cannot glob.
@@ -241,6 +245,7 @@ while :; do
   fails=0
   legs=$(printf '%s\n' "$j" | grep -c "^LEG$TAB")
   case "$v" in LEGACY|UNWATCHED) ;; *) twice="" ;; esac
+  case "$v" in UI|CANCELLED|FAILED|GATE|HEAVY|LAND|LEGACY|UNWATCHED) idle=0 ;; esac
   [ -z "$dry" ] || { echo "#$n: head $sha, base $base, verdict $v, $legs checks counted:"; show_legs; }
   case "$v" in
   UI)
@@ -345,7 +350,21 @@ while :; do
       empty=$((empty + 1))
       [ $empty -lt 10 ] || { echo "STOP: #$n has had no check at all for $empty polls. No run started: its files may be ones no workflow watches while it is a stack top, or GitHub is not starting runs."; exit 1; }
     else empty=0; fi
-    if [ -n "$dry" ]; then echo "DRY RUN: #$n is not decided yet ($v, gate $gate): would wait"; ng=$(not_green_legs); [ -z "$ng" ] || echo "$ng"; exit 3; fi ;;
+    if [ -n "$dry" ]; then echo "DRY RUN: #$n is not decided yet ($v, gate $gate): would wait"; ng=$(not_green_legs); [ -z "$ng" ] || echo "$ng"; exit 3; fi
+    # Checks there, none of them running, and still no verdict: nothing left can change the answer
+    # but a new run, and none is coming. A pull request that changes only ui.yml is one: Step 7 UI
+    # passes, ci.yml does not watch the file, so there is no gate and never will be.
+    if [ "$legs" != 0 ] && [ "$(field "$j" 2)" = 0 ]; then
+      idle=$((idle + 1))
+      if [ $idle -ge 10 ]; then
+        echo "STOP: #$n: its $legs checks have all ended and do not decide it ($v, gate $gate), $idle polls in a row."
+        echo "  Nothing is running that could. Gate 'none' means ci.yml has no run on this head: no file"
+        echo "  it changes is in ci.yml's paths, or GitHub started none. Its checks:"
+        show_legs
+        echo "  The lead's override, when no gate is owed: merge_stack.sh --checks-not-read $n"
+        exit 1
+      fi
+    else idle=0; fi ;;
   esac
   sleep 180
 done
