@@ -714,6 +714,18 @@ juce::MouseEvent pressAt(juce::Component &c, juce::Point<float> at, juce::Modifi
     return {juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f, &c, &c, now, at,
             now, 1, false};
 }
+// One discrete notch delivered by the platform's JUCE peer.
+constexpr float nativeWheelNotch() {
+#if JUCE_MAC
+    return 10.f / 256.f;
+#elif JUCE_WINDOWS
+    return 60.f / 256.f;
+#elif JUCE_LINUX || JUCE_BSD
+    return 50.f / 256.f;
+#else
+    return 1.f;
+#endif
+}
 // SC-147: opens every closed heading of Audio Effects or Plug-Ins, as a user's clicks would.
 bool openBrowserGroups(BrowserPanel &browser) {
     for (int guard = 0; guard < 1000; ++guard) {
@@ -11313,9 +11325,9 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     editor.mouseWheelMove(pressAt(editor, inNotes, juce::ModifierKeys(juce::ModifierKeys::altModifier)), wheel);
     check(editor.keys.keyHeight == KeyTracks::kDefaultHeight - 2, "Alt and the wheel zoom the key tracks");
     const double scale = editor.time.scale;
-    wheel.deltaY = 0.5f;
+    wheel.deltaY = nativeWheelNotch();
     editor.mouseWheelMove(pressAt(editor, inNotes, juce::ModifierKeys(juce::ModifierKeys::commandModifier)), wheel);
-    check(editor.time.scale == 2 * scale, "Ctrl/Cmd and the wheel zoom time");
+    check(std::abs(editor.time.scale / scale - 1.6) < 1e-9, "Ctrl/Cmd and one wheel notch zoom time by 1.6");
 
     // The Clip Activator: one click, one undo step, and Undo brings the clip back on.
     const auto dot = panel.activatorArea().getCentre().toFloat();
@@ -12038,6 +12050,27 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
         check(settings.set(key, saved, {}, error), "restore Zoom on Selection after the wheel anchor test");
         commands.reload();
     };
+    const auto wheelNotches = [&](juce::Component &component, ArrangementGeometry &geometry, double left,
+                                  juce::Point<float> at, double pointer, std::string_view label) {
+        const auto event = pressAt(component, at, juce::ModifierKeys::commandModifier);
+        geometry.left = left;
+        geometry.scale = 64.;
+        const auto underPointer = geometry.tick(pointer);
+        const auto close = [&](double ratio) {
+            return std::abs(geometry.scale / 64. - ratio) < 1e-9 &&
+                   std::abs(geometry.x(underPointer) - pointer) < .01;
+        };
+        component.mouseWheelMove(event, {0.f, nativeWheelNotch(), false, false, false});
+        check(close(1.6), (std::string(label) + ": one notch keeps the pointer anchored when the selection is off screen").c_str());
+        component.mouseWheelMove(event, {0.f, -nativeWheelNotch(), false, false, false});
+        check(close(1.), (std::string(label) + ": the opposite notch restores the zoom").c_str());
+        component.mouseWheelMove(event, {0.f, 2 * nativeWheelNotch(), false, false, false});
+        check(close(1.6 * 1.6), (std::string(label) + ": a batched two-notch event changes zoom twice").c_str());
+        component.mouseWheelMove(event, {0.f, .015625f, false, true, false});
+        check(geometry.scale > 64. * 1.6 * 1.6 && geometry.scale < 64. * 1.6 * 1.6 * 1.6 &&
+                  std::abs(geometry.x(underPointer) - pointer) < .01,
+              (std::string(label) + ": smooth wheel input keeps a fractional zoom step").c_str());
+    };
     const auto pinch = [&](juce::Component &component, ArrangementGeometry &geometry, juce::Point<float> at,
                            double pixel, std::string_view label, bool pauseFollow) {
         geometry.left = 12.;
@@ -12064,6 +12097,10 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     wheelAnchors(arrange.canvas, arrange.geometry, 4., lanesAt, lanesAt.x, 6 * beat, "Arrangement lanes wheel");
     wheelAnchors(arrange.headers, arrange.geometry, 4., namesAt,
                  arrange.canvas.getLocalPoint(&arrange.headers, namesAt).x, 6 * beat, "Track names wheel");
+    arrange.geometry.selection.start = arrange.geometry.selection.end = 2 * beat;
+    arrange.geometry.selection.insert = 2 * beat;
+    arrange.geometry.selection.marked = true;
+    wheelNotches(arrange.canvas, arrange.geometry, 4., lanesAt, lanesAt.x, "Arrangement wheel notch");
     arrange.geometry.selection = original;
     arrange.changed();
     const auto pinchArrangement = [&](juce::Component &component, juce::Point<float> at, std::string_view label) {
@@ -12095,10 +12132,11 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-451: the note grid is showing under the test pointer");
     note.selectTime(5 * beat, 7 * beat);
     const auto noteArea = note.notesArea();
-    wheelAnchors(note, note.time, 4., {static_cast<float>(noteArea.getX()) + anchorX, static_cast<float>(noteArea.getCentreY())},
-                 anchorX, 6 * beat, "Note Editor wheel");
-    pinch(note, note.time, {static_cast<float>(noteArea.getX()) + anchorX, static_cast<float>(noteArea.getCentreY())},
-          anchorX, "SC-451 Note Editor", true);
+    const juce::Point<float> notesAt{static_cast<float>(noteArea.getX()) + anchorX, static_cast<float>(noteArea.getCentreY())};
+    wheelAnchors(note, note.time, 4., notesAt, anchorX, 6 * beat, "Note Editor wheel");
+    note.selectTime(100 * beat, 104 * beat);
+    wheelNotches(note, note.time, 4., notesAt, anchorX, "Note Editor wheel notch");
+    pinch(note, note.time, notesAt, anchorX, "SC-451 Note Editor", true);
     const auto neutral = pressAt(note, note.notesArea().getCentre().toFloat());
     const auto noteLeft = note.time.left;
     root.arrangement.followPaused = false;
@@ -12143,6 +12181,7 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     sample.mouseUp(marker);
     check(sample.insert() == 2 * beat, "place a Sample Editor insert marker away from the wheel pointer");
     wheelAnchors(sample, sample.time, 1., {128.f, sampleY}, 128., 2 * beat, "Sample Editor wheel");
+    wheelNotches(sample, sample.time, 4., {anchorX, sampleY}, anchorX, "Sample Editor wheel notch");
     pinch(sample, sample.time, {anchorX, sampleY}, anchorX, "SC-451 Sample Editor", true);
 }
 void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &dir) {

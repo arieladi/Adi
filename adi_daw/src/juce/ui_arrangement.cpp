@@ -2580,11 +2580,9 @@ bool ArrangementView::edgeScroll(int x, int y, bool sideways, bool upAndDown) {
 void ArrangementView::wheel(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     const auto inLanes = e.getEventRelativeTo(&canvas);
     if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
-        const double factor = std::exp(w.deltaY * 2);
-        if (zoom == WheelTimeZoom::Selection && root.commands().zoomOnSelection())
-            geometry.zoomAround(factor, geometry.anchor(root.timelineTick()));
-        else
-            geometry.zoom(factor, inLanes.position.x);
+        const auto selected = zoom == WheelTimeZoom::Selection && root.commands().zoomOnSelection()
+            ? std::optional{geometry.anchor(root.timelineTick())} : std::nullopt;
+        zoomTimeWithWheel(geometry, w, inLanes.position.x, canvas.getWidth(), selected);
     } else if (e.mods.isAltDown()) {
         if (const auto *track = geometry.trackAt(reader(), inLanes.y))
             geometry.wheelHeight(reader(), track->id, static_cast<int>(w.deltaY * 100));

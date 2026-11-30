@@ -166,12 +166,11 @@ bool alternateNoteGesture(const juce::ModifierKeys &mods) noexcept {
 }
 // Shift (or a sideways wheel) scrolls time, as in the Arrangement (manual 10.2).
 bool timeWheel(ArrangementGeometry &time, const juce::MouseEvent &e, const juce::MouseWheelDetails &w,
-               int originX, bool zoomOnSelection, auto selectionAnchor) {
+               juce::Rectangle<int> area, bool zoomOnSelection, auto selectionAnchor) {
     if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
         const auto selected = zoom == WheelTimeZoom::Selection && zoomOnSelection ? selectionAnchor() : std::nullopt;
-        const double pointer = std::max(0., static_cast<double>(e.position.x) - originX);
-        const double factor = std::pow(2., static_cast<double>(w.deltaY) * 2.);
-        time.zoom(factor, selected ? time.x(*selected) : pointer);
+        const double pointer = std::max(0., static_cast<double>(e.position.x) - area.getX());
+        zoomTimeWithWheel(time, w, pointer, area.getWidth(), selected);
         return true;
     }
     if (e.mods.isShiftDown() || std::abs(w.deltaX) > std::abs(w.deltaY)) {
@@ -2919,7 +2918,7 @@ void NoteEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWhee
     if (e.mods.isAltDown())
         // Alt/Option and the wheel zoom the key tracks (manual 10.2).
         keys.zoom(keys.keyHeight + (w.deltaY > 0 ? 2 : -2), e.y - area.getY(), area.getHeight());
-    else if (!timeWheel(time, e, w, area.getX(), panel.root.commands().zoomOnSelection(),
+    else if (!timeWheel(time, e, w, area, panel.root.commands().zoomOnSelection(),
                         [this] { return wheelZoomAnchor(); }))
         keys.scrollBy(static_cast<int>(std::lround(-w.deltaY * 180.f)), area.getHeight());
     else {
@@ -3895,7 +3894,7 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void SampleEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
-    if (timeWheel(time, e, w, waveArea().getX(), panel.root.commands().zoomOnSelection(),
+    if (timeWheel(time, e, w, waveArea(), panel.root.commands().zoomOnSelection(),
                   [this] { return wheelZoomAnchor(); })) {
         panel.root.arrangement.followPaused = true;
         panel.repaint(panel.headerArea());
