@@ -7,6 +7,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/applied_batches_detail.hpp"
+#include "adi/history_manifest_memo.hpp"
 #include "adi/track_recording.hpp"
 
 #include "adi/schema_sql.hpp"  // generated from docs/format/schema.sql
@@ -819,6 +820,7 @@ bool Store::closeFinalized() {
     if (closed_ || !db_) return true;
     // Release the export's native admission before dropping its file lease.
     endFileExport();
+    checkpointManifestMemo_.reset();
     closed_ = true;
 
     if (readOnly_ || synchronizedLocation_) {
