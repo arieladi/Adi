@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Export safety native verification
+
+on:
+  push:
+    branches: [verify/export-safety-1130]
+
+permissions:
+  contents: read
+
+jobs:
+  msvc:
+    name: Export safety / Windows x64 MSVC Debug
+    runs-on: windows-latest
+    timeout-minutes: 115
+    defaults:
+      run:
+        shell: bash
+    env:
+      ADI_SUBJECT: bcc381958fa3c0e23f1629d9ac2416c1dedc3b29
+      ADI_BUILD: C:/b/adi-export-safety
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ADI_SUBJECT }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Verify revision and fetch pinned sources
+        run: |
+          set -euo pipefail
+          printf 'Verified checkout: %s\n' "$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$ADI_SUBJECT"
+          bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Configure and build with warnings as errors
+        id: build
+        run: |
+          set -euo pipefail
+          export CXXFLAGS=/bigobj
+          export MSYS2_ENV_CONV_EXCL=CXXFLAGS
+          cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON
+          cmake --build "$ADI_BUILD" --parallel 2 --target \
+            adi_app adi_ui_param_capture_tests adi_ui_seams_tests adi_ui_analysis_comparison_tests \
+            adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_shared_analysis_tests \
+            adi_ui_document_tests adi_ui_window_state_tests adi_ui_stack_model_tests adi_ui_note_geometry_tests \
+            adi_ui_note_edits_tests adi_ui_shell_tests adi_ui_shared_spectrum_tests adi_ui_mix_functions_tests \
+            adi_ui_eq_pages_tests adi_ui_triggered_scope_tests adi_export_destination_tests adi_render_queue_tests \
+            adi_export_while_playing_tests adi_foreground_export_exclusion_tests adi_tracked_render_queue_tests \
+            adi_separated_stems_tests adi_heavy_job_playback_tests adi_project_files_tests adi_track_bounce_tests \
+            adi_freeze_capture_tests adi_freeze_commands_tests adi_ni_stems_tests adi_remote_session_tests \
+            adi_background_render_budget_tests adi_material_commands_tests
+      - name: Run native delivery including the Windows reader
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --verbose --timeout 600 -R '^adi_export_destination_tests$' \
+            | tee "$ADI_BUILD/export-destination.txt"
+      - name: Run the peerless window suites
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --output-on-failure --timeout 600 --parallel 2 -R '^adi_ui_' \
+            | tee "$ADI_BUILD/window-suites.txt"
+      - name: Run the affected non-window suites
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --output-on-failure --timeout 600 --parallel 2 \
+            -R '^adi_(render_queue|export_while_playing|foreground_export_exclusion|tracked_render_queue|separated_stems|heavy_job_playback|project_files|track_bounce|freeze_capture|freeze_commands|ni_stems|remote_session|background_render_budget|material_commands)_tests$' \
+            | tee "$ADI_BUILD/export-suites.txt"
+      - name: Build the remaining targets
+        id: build_full
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: cmake --build "$ADI_BUILD" --parallel 2
+      - name: Run the full headless set
+        if: always() && steps.build_full.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --output-on-failure --timeout 600 --parallel 2 -LE performance \
+            | tee "$ADI_BUILD/headless-suites.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: export-safety-msvc-evidence
+          path: |
+            ${{ env.ADI_BUILD }}/export-destination.txt
+            ${{ env.ADI_BUILD }}/window-suites.txt
+            ${{ env.ADI_BUILD }}/export-suites.txt
+            ${{ env.ADI_BUILD }}/headless-suites.txt
+            ${{ env.ADI_BUILD }}/Testing/Temporary/*.log
+          if-no-files-found: ignore
