@@ -179,6 +179,14 @@ def cases():
                ("said in capitals", f"LANDING #{N} ON A RED MAIN, BY THE LEAD'S WORD (--fixes-main)." in r.out),
                ("the red legs are still printed", f"NOT GREEN (2): {HEAVY[0]} (failure)" in r.out),
            ], 0)
+    busy = copy.deepcopy(st)
+    busy["pr"]["statusCheckRollup"] = t.full_run(gate=None, **{LEGS[12]: None})
+    yield ("red main and a pull request whose checks still run: stops, and a dry run says stop, not wait",
+           "land_top.sh", [N], busy, lambda r: [
+               ("exit 1", r.rc == 1),
+               ("no call changed anything", r.writes == []),
+               ("the pull request was not even read", r.index("pr", "view") == []),
+           ], 1)
 
     slow = dict(t.main_run(status="in_progress", conclusion="", drop=("gate",), **{HEAVY[1]: None}),
                 _views=3, _then=t.main_run())
@@ -503,7 +511,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 179
+CHECKS_PER_SHELL = 184
 
 
 if __name__ == "__main__":

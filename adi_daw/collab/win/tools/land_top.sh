@@ -56,7 +56,8 @@
 # --dry-run reads everything and changes nothing: no ready, no dispatch, no rerun, no retarget, no
 # merge, no waiting. It prints what it would do. It also reads a PR that is merged already, and
 # then main's run on its merge commit. Exit status: 0 would land now (or landed and main is green
-# on it), 1 would stop, 3 would wait.
+# on it), 1 would stop, 3 would wait. On a red main it is 1 whatever N's checks are doing: the
+# real run stops there.
 R=arieladi/Adi
 SP="$(cd "$(dirname "$0")" && pwd)"
 # python3 where it is a real one; on Windows it can be the Store's stub, which only fails.
@@ -204,6 +205,13 @@ again() {
   sleep 120
 }
 
+# How a dry run that would wait ends: 3, unless main was red above. The real run stopped there
+# and never read N, so the answer is 1, "would stop", whatever N's checks are doing.
+dry_wait() {
+  [ -z "$would_stop" ] || { echo "DRY RUN: the real run stopped at the red main above: would STOP, not wait"; exit 1; }
+  exit 3
+}
+
 echo "$(now) land_top.sh #$n${fixes:+ --fixes-main}${dry:+ (DRY RUN: it reads, and changes nothing)}"
 would_stop=""
 main_gate
@@ -222,7 +230,7 @@ while :; do
   CLOSED) echo "STOP: #$n is closed, not merged"; exit 1 ;;
   esac
   if [ "$state $draft" = "OPEN true" ]; then
-    if [ -n "$dry" ]; then echo "DRY RUN: #$n is a draft: would mark it ready (a draft runs no CI) and wait for its run"; exit 3; fi
+    if [ -n "$dry" ]; then echo "DRY RUN: #$n is a draft: would mark it ready (a draft runs no CI) and wait for its run"; dry_wait; fi
     gh pr ready "$n" --repo $R >/dev/null 2>&1 || { echo "STOP: $n is a draft and could not be marked ready"; exit 1; }
     echo "$(now) $n marked ready (a draft runs no CI)"
     sleep 120; continue
@@ -252,7 +260,7 @@ while :; do
     # Everything else is green, but this head has no Step 7 UI run and should have one: the GUI
     # code it carries was never built. Dispatch one on the head branch, once per head commit;
     # workflow_dispatch makes markdown_only.sh answer code=true, so every shell builds.
-    if [ -n "$dry" ]; then echo "DRY RUN: #$n has no Step 7 UI run on $sha and is owed one: would dispatch ui.yml on $head and wait for it"; exit 3; fi
+    if [ -n "$dry" ]; then echo "DRY RUN: #$n has no Step 7 UI run on $sha and is owed one: would dispatch ui.yml on $head and wait for it"; dry_wait; fi
     if [ "$ui_sha" != "$sha" ]; then
       gh workflow run ui.yml --repo $R --ref "$head" >/dev/null 2>&1 || { echo "STOP: $n: could not dispatch Step 7 UI on $head"; exit 1; }
       echo "$(now) $n: Step 7 UI dispatched on $head (its head had no GUI shell run, and its change is one Step 7 UI builds)"
@@ -269,7 +277,7 @@ while :; do
     w=$("$PY" -I "$SP/land_read.py" why --repo "$R" --label "#$n" $cancelled | tr -d '\r')
     echo "$(now) #$n has cancelled checks:"; account "$w"
     if [ -z "$cancel_rerun_done" ]; then
-      if [ -n "$dry" ]; then echo "DRY RUN: would rerun the cancelled jobs once (runs $(field "$w" 3)) and print these rows for collab/win/RERUNS.md:"; rows "$w" "land_top.sh would rerun the cancelled jobs once"; exit 3; fi
+      if [ -n "$dry" ]; then echo "DRY RUN: would rerun the cancelled jobs once (runs $(field "$w" 3)) and print these rows for collab/win/RERUNS.md:"; rows "$w" "land_top.sh would rerun the cancelled jobs once"; dry_wait; fi
       for r in $(echo "$cancelled" | tr ' ' '\n' | grep -oE "runs/[0-9]+" | cut -d/ -f2 | sort -u); do gh run rerun $r --repo $R --failed >/dev/null 2>&1 && echo "$(now) rerun $r (cancelled job)"; done
       echo "for collab/win/RERUNS.md:"; rows "$w" "land_top.sh reran the cancelled jobs once"
       cancel_rerun_done=1; sleep 300; continue
@@ -281,7 +289,7 @@ while :; do
     w=$("$PY" -I "$SP/land_read.py" why --repo "$R" --label "#$n" $bad | tr -d '\r')
     echo "$(now) #$n has failed checks:"; account "$w"
     if [ "$(field "$w" 2)" = 1 ] && [ -z "$rerun_done" ]; then
-      if [ -n "$dry" ]; then echo "DRY RUN: every failure is a runner fault: would rerun once (runs $(field "$w" 3)) and print these rows for collab/win/RERUNS.md:"; rows "$w" "land_top.sh would rerun the failed jobs once (runner fault)"; exit 3; fi
+      if [ -n "$dry" ]; then echo "DRY RUN: every failure is a runner fault: would rerun once (runs $(field "$w" 3)) and print these rows for collab/win/RERUNS.md:"; rows "$w" "land_top.sh would rerun the failed jobs once (runner fault)"; dry_wait; fi
       for r in $(field "$w" 3); do gh run rerun $r --repo $R --failed >/dev/null 2>&1 && echo "$(now) rerun $r (runner fault)"; done
       echo "for collab/win/RERUNS.md:"; rows "$w" "land_top.sh reran the failed jobs once (runner fault)"
       rerun_done=1; sleep 300; continue
@@ -332,7 +340,7 @@ while :; do
     fi
     main_gate
     case $? in
-    1) if [ -n "$dry" ]; then echo "DRY RUN: would wait for main's own run, then read #$n again"; exit 3; fi
+    1) if [ -n "$dry" ]; then echo "DRY RUN: would wait for main's own run, then read #$n again"; dry_wait; fi
        sleep 180; continue ;;
     2) [ -n "$dry" ] || exit 1; would_stop=1; echo "DRY RUN: would STOP here; reading on" ;;
     esac
@@ -350,7 +358,7 @@ while :; do
       empty=$((empty + 1))
       [ $empty -lt 10 ] || { echo "STOP: #$n has had no check at all for $empty polls. No run started: its files may be ones no workflow watches while it is a stack top, or GitHub is not starting runs."; exit 1; }
     else empty=0; fi
-    if [ -n "$dry" ]; then echo "DRY RUN: #$n is not decided yet ($v, gate $gate): would wait"; ng=$(not_green_legs); [ -z "$ng" ] || echo "$ng"; exit 3; fi
+    if [ -n "$dry" ]; then echo "DRY RUN: #$n is not decided yet ($v, gate $gate): would wait"; ng=$(not_green_legs); [ -z "$ng" ] || echo "$ng"; dry_wait; fi
     # Checks there, none of them running, and still no verdict: nothing left can change the answer
     # but a new run, and none is coming. A pull request that changes only ui.yml is one: Step 7 UI
     # passes, ci.yml does not watch the file, so there is no gate and never will be.
