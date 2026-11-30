@@ -33,9 +33,15 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 
 | Item | Code commit | Change | Verification | State |
 |---|---|---|---|---|
-| A | `b321bbab` | Shared slider precision, focus, delayed click entry, resets and steps across device knobs, mixer controls, Settings, transport, Clip View, Rows, waveform zoom, Quantize Amount, Cue Volume and Classic Scope. | Isolated shared-input probe passed 37 checks. Integrated Debug/Werror suites are building. | Verification running |
-| B | `bf50f423` | Nominal click amplitude 0.8. The Metronome row controls a per-click latched level from −70 to +12 dB. The click soft knee starts at 0.95 amplitude and approaches full scale. Decay grows from nominal above +2 dB to twice nominal at +12 dB. The menu offers keyboard entry for both level rows. | Focused Linux Cue Monitor and Transport Settings passed 620 checks. They cover count-in, tail, rolling clicks, level changes in flight and Cue preview gain. | Verification running |
-| Move selection | `fa95e8b0` | Drag and arrow-key moves use committed clip bounds for the selected range and insert marker. Multi-clip selections span the earliest start to the latest end. | Fourteen focused Linux checks passed, including one and two audio tracks moved two bars in both directions across a tempo change. The old code failed eight movement assertions. | Verification running |
+| A | `a158335b` | Shared slider precision, focus, delayed click entry, resets and steps across device knobs, mixer controls, Settings, transport, Clip View, Rows, waveform zoom, Quantize Amount, Cue Volume and Classic Scope. | Isolated shared-input probe passed 37 checks. Integrated Debug/Werror shell passed. | Linux checks passed |
+| B | `b24f09c6` | Nominal click amplitude 0.8. The Metronome row controls a per-click latched level from −70 to +12 dB. The click soft knee starts at 0.95 amplitude and approaches full scale. Decay grows from nominal above +2 dB to twice nominal at +12 dB. The menu offers keyboard entry for both level rows. | Focused Linux Cue Monitor and Transport Settings passed 620 checks. They cover count-in, tail, rolling clicks, level changes in flight and Cue preview gain. | Linux checks passed |
+| Move selection | `bdb5ab59` | Drag and arrow-key moves use committed clip bounds for the selected range and insert marker. Multi-clip selections span the earliest start to the latest end. | Fourteen focused Linux checks passed, including one and two audio tracks moved two bars in both directions across a tempo change. The old code failed eight movement assertions. | Linux checks passed |
+
+## Second-part verification
+
+- The final Linux Debug GCC/Werror source passed 372 headless CTests and 6,221 shell checks. The first shell attempt caught JUCE cursor warping on a software peer. The shared slider now requires a native peer handle before warping. The Clip Gain keyboard test then passed with its software host visible. Full Linux window suites are running on this exact source.
+- The Windows MSVC headless build passed compilation and is running all CTests with Debug and `ADI_WERROR=ON`. Its pinned source `fa95e8b0` differs from the final source in two JUCE-only changes, the cursor-warp guard and the Clip Gain test host visibility. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46496605786)
+- The full Step 7 UI workflow is running at `bdb5ab599821c0476e700aff7bcb8a9f8a994956`. [Final window run](https://github.com/arieladi/Adi/actions/runs/46500361271)
 
 ## For win
 
