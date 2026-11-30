@@ -4,6 +4,7 @@
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
 #include "ui_shell.hpp"
+#include "ui_time_navigation.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ui/import_choices.hpp"
 #include "adi/ui/library_listing.hpp"
@@ -14,6 +15,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <string_view>
 #include <utility>
 namespace adi::ui {
@@ -162,11 +164,14 @@ bool alternateNoteGesture(const juce::ModifierKeys &mods) noexcept {
     return mods.isAltDown();
 #endif
 }
-// The wheel in an editor: Ctrl/Cmd zooms time around the pointer, Shift (or a sideways wheel)
-// scrolls time, as in the arrangement (manual 10.2).
-bool timeWheel(ArrangementGeometry &time, const juce::MouseEvent &e, const juce::MouseWheelDetails &w, int originX) {
-    if (e.mods.isCommandDown()) {
-        time.zoom(std::pow(2., static_cast<double>(w.deltaY) * 2.), static_cast<double>(e.x - originX));
+// Shift (or a sideways wheel) scrolls time, as in the Arrangement (manual 10.2).
+bool timeWheel(ArrangementGeometry &time, const juce::MouseEvent &e, const juce::MouseWheelDetails &w,
+               int originX, bool zoomOnSelection, auto selectionAnchor) {
+    if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
+        const auto selected = zoom == WheelTimeZoom::Selection && zoomOnSelection ? selectionAnchor() : std::nullopt;
+        const double pointer = std::max(0., static_cast<double>(e.position.x) - originX);
+        const double factor = std::pow(2., static_cast<double>(w.deltaY) * 2.);
+        time.zoom(factor, selected ? time.x(*selected) : pointer);
         return true;
     }
     if (e.mods.isShiftDown() || std::abs(w.deltaX) > std::abs(w.deltaY)) {
@@ -592,33 +597,36 @@ bool NoteEditor::join() {
 bool NoteEditor::canFitToRange() const {
     return panel.details() != nullptr && (anySelected() || timeSelection().has_value());
 }
+std::optional<std::pair<std::int64_t, std::int64_t>> NoteEditor::selectedNoteSpan() const {
+    std::int64_t from = std::numeric_limits<std::int64_t>::max(), to = std::numeric_limits<std::int64_t>::min();
+    const auto take = [&](const engine::ClipDetails &of) {
+        const auto *selection = selectionFor(of.id);
+        if (!selection || selection->empty())
+            return;
+        const auto window = ClipWindow::of(of);
+        for (const auto &n : of.notes)
+            if (selection->contains(n.id)) {
+                from = std::min(from, window.toArrangement(n.startTicks));
+                to = std::max(to, window.toArrangement(n.startTicks + n.durationTicks));
+            }
+    };
+    if (const auto *clip = panel.details())
+        take(*clip);
+    if (!panel.focus())
+        for (const auto &layer : panel.others())
+            take(layer.details);
+    return from < to ? std::optional{std::pair{from, to}} : std::nullopt;
+}
 bool NoteEditor::fitToRange() {
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
     // The range, in the song's time: the time selection, else what the selected notes span together.
     auto range = timeSelection();
-    if (!range) {
-        std::int64_t from = std::numeric_limits<std::int64_t>::max(), to = std::numeric_limits<std::int64_t>::min();
-        const auto take = [&](const engine::ClipDetails &of) {
-            const auto *selection = selectionFor(of.id);
-            if (!selection || selection->empty())
-                return;
-            const auto window = ClipWindow::of(of);
-            for (const auto &n : of.notes)
-                if (selection->contains(n.id)) {
-                    from = std::min(from, window.toArrangement(n.startTicks));
-                    to = std::max(to, window.toArrangement(n.startTicks + n.durationTicks));
-                }
-        };
-        take(*clip);
-        if (!panel.focus())
-            for (const auto &layer : panel.others())
-                take(layer.details);
-        if (from >= to)
-            return false;
-        range = std::pair{from, to};
-    }
+    if (!range)
+        range = selectedNoteSpan();
+    if (!range)
+        return false;
     const bool chosen = anySelected();
     return commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
         const auto window = ClipWindow::of(of);
@@ -2911,7 +2919,8 @@ void NoteEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWhee
     if (e.mods.isAltDown())
         // Alt/Option and the wheel zoom the key tracks (manual 10.2).
         keys.zoom(keys.keyHeight + (w.deltaY > 0 ? 2 : -2), e.y - area.getY(), area.getHeight());
-    else if (!timeWheel(time, e, w, area.getX()))
+    else if (!timeWheel(time, e, w, area.getX(), panel.root.commands().zoomOnSelection(),
+                        [this] { return wheelZoomAnchor(); }))
         keys.scrollBy(static_cast<int>(std::lround(-w.deltaY * 180.f)), area.getHeight());
     else {
         panel.root.arrangement.followPaused = true; // a scroll or zoom in time pauses Follow
@@ -2919,6 +2928,13 @@ void NoteEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWhee
     }
     mouseMove(e);
     repaint();
+}
+std::optional<std::int64_t> NoteEditor::wheelZoomAnchor() const {
+    if (const auto span = timeSelection())
+        return std::midpoint(span->first, span->second);
+    if (const auto span = selectedNoteSpan())
+        return std::midpoint(span->first, span->second);
+    return insert_;
 }
 void NoteEditor::mouseMagnify(const juce::MouseEvent &e, float factor) {
     if (timeMagnify(time, factor, static_cast<double>(e.position.x) - notesArea().getX())) {
@@ -3879,11 +3895,17 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     return false;
 }
 void SampleEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
-    if (timeWheel(time, e, w, 0)) {
+    if (timeWheel(time, e, w, waveArea().getX(), panel.root.commands().zoomOnSelection(),
+                  [this] { return wheelZoomAnchor(); })) {
         panel.root.arrangement.followPaused = true;
         panel.repaint(panel.headerArea());
         repaint();
     }
+}
+std::optional<std::int64_t> SampleEditor::wheelZoomAnchor() const noexcept {
+    if (sourceRange_)
+        return std::midpoint(sourceRange_->first, sourceRange_->second);
+    return insert_;
 }
 void SampleEditor::mouseMagnify(const juce::MouseEvent &e, float factor) {
     if (timeMagnify(time, factor, e.position.x)) {

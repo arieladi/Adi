@@ -25,6 +25,7 @@
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
 #include "ui_shell.hpp"
+#include "ui_time_navigation.hpp"
 #include "ui_value_entry.hpp"
 #include <array>
 #include <cmath>
@@ -2573,16 +2574,15 @@ bool ArrangementView::edgeScroll(int x, int y, bool sideways, bool upAndDown) {
     return moved;
 }
 void ArrangementView::wheel(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
-    if (e.mods.isCommandDown()) {
-        // Live zooms around the selection (manual 6.2, ADR-0203 d7); around the
-        // cursor only when Zoom on Selection is switched off.
+    const auto inLanes = e.getEventRelativeTo(&canvas);
+    if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
         const double factor = std::exp(w.deltaY * 2);
-        if (root.commands().zoomOnSelection())
+        if (zoom == WheelTimeZoom::Selection && root.commands().zoomOnSelection())
             geometry.zoomAround(factor, geometry.anchor(root.timelineTick()));
         else
-            geometry.zoom(factor, e.position.x);
+            geometry.zoom(factor, inLanes.position.x);
     } else if (e.mods.isAltDown()) {
-        if (const auto *track = geometry.trackAt(reader(), e.y))
+        if (const auto *track = geometry.trackAt(reader(), inLanes.y))
             geometry.wheelHeight(reader(), track->id, static_cast<int>(w.deltaY * 100));
     } else if (e.mods.isShiftDown()) {
         geometry.pan(-w.deltaY * 300);

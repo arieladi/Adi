@@ -391,6 +391,8 @@ class NoteEditor final : public juce::Component {
     std::vector<std::uint64_t> bandBase_, bandHits_;
     std::map<std::int64_t, Selection> otherSelected_;
     std::optional<std::int64_t> insert_, head_;
+    std::optional<std::pair<std::int64_t, std::int64_t>> selectedNoteSpan() const;
+    std::optional<std::int64_t> wheelZoomAnchor() const;
     // The insert marker, or with `extend` the time selection's moving end, put at `at` and kept in view.
     void placeMarker(std::int64_t at, bool extend);
     // Alt and an arrow (manual 10.5.2, 41.12): with no note selected, left and right take the marker
@@ -471,6 +473,7 @@ class SampleEditor final : public juce::Component {
     juce::Point<int> last_;
     std::optional<std::int64_t> insert_;
     std::optional<std::pair<std::int64_t, std::int64_t>> sourceRange_;
+    std::optional<std::int64_t> wheelZoomAnchor() const noexcept;
     std::vector<WarpMarker> markers_;
     std::optional<std::int64_t> selectedWarpFrame_, warpContextTick_;
     bool markerRegionSelected_ = false;

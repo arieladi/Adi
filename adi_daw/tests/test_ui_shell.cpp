@@ -12007,6 +12007,37 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
 
     constexpr float anchorX = 192.f; // time-local x for tick 7 * PPQ at the starting scale
+    const auto wheelAnchors = [&](juce::Component &component, ArrangementGeometry &geometry, double left,
+                                  juce::Point<float> at, double pointer, std::int64_t selected,
+                                  std::string_view label) {
+        constexpr juce::MouseWheelDetails wheel{0.f, .25f, false, true, false};
+        geometry.left = left;
+        geometry.scale = 64.;
+        const auto selectionX = geometry.x(selected);
+        component.mouseWheelMove(pressAt(component, at, juce::ModifierKeys::commandModifier), wheel);
+        check(geometry.scale > 64. && std::abs(geometry.x(selected) - selectionX) < 1e-6,
+              (std::string(label) + ": Cmd on Mac or Ctrl on Windows keeps the selection under its pixel").c_str());
+
+        const auto key = "lookfeel.zoomOnSelection";
+        auto &settings = commands.writableSettings();
+        const auto saved = settings.get(key);
+        const auto wheelAtPointer = [&](juce::ModifierKeys mods, const char *description) {
+            geometry.left = left;
+            geometry.scale = 64.;
+            const auto tick = geometry.tick(pointer);
+            component.mouseWheelMove(pressAt(component, at, mods), wheel);
+            check(geometry.scale > 64. && std::abs(geometry.x(tick) - pointer) < .01,
+                  (std::string(label) + description).c_str());
+        };
+#if JUCE_MAC
+        wheelAtPointer(juce::ModifierKeys::ctrlModifier, ": the physical Mac Control key keeps time under the pointer");
+#endif
+        check(settings.set(key, false, {}, error), "turn off Zoom on Selection for the wheel anchor test");
+        commands.reload();
+        wheelAtPointer(juce::ModifierKeys::commandModifier, ": pointer zoom follows the surface's time coordinates");
+        check(settings.set(key, saved, {}, error), "restore Zoom on Selection after the wheel anchor test");
+        commands.reload();
+    };
     const auto pinch = [&](juce::Component &component, ArrangementGeometry &geometry, int originX, int y,
                            std::string_view label, bool pauseFollow) {
         geometry.left = 4.;
@@ -12024,6 +12055,16 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     };
     auto &arrange = root.arrangement;
     const int rowY = arrange.geometry.rowTop(root.reader(), midiTrack) + 12;
+    const auto original = arrange.geometry.selection;
+    arrange.geometry.selection.start = 5 * beat;
+    arrange.geometry.selection.end = 7 * beat;
+    const juce::Point<float> lanesAt{anchorX, static_cast<float>(rowY)};
+    const juce::Point<float> namesAt{40.f, lanesAt.y};
+    wheelAnchors(arrange.canvas, arrange.geometry, 4., lanesAt, lanesAt.x, 6 * beat, "Arrangement lanes wheel");
+    wheelAnchors(arrange.headers, arrange.geometry, 4., namesAt,
+                 arrange.canvas.getLocalPoint(&arrange.headers, namesAt).x, 6 * beat, "Track names wheel");
+    arrange.geometry.selection = original;
+    arrange.changed();
     pinch(arrange.canvas, arrange.geometry, 0, rowY, "SC-451 Arrangement", false);
     arrange.geometry.resizeTrack(midiTrack, 88);
     arrange.canvas.mouseMagnify(pressAt(arrange.canvas, {anchorX, static_cast<float>(rowY)},
@@ -12034,6 +12075,10 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     auto &note = root.clipView.notes;
     check(note.isVisible() && note.notesArea().getWidth() > static_cast<int>(anchorX),
           "SC-451: the note grid is showing under the test pointer");
+    note.selectTime(5 * beat, 7 * beat);
+    const auto noteArea = note.notesArea();
+    wheelAnchors(note, note.time, 4., {static_cast<float>(noteArea.getX()) + anchorX, static_cast<float>(noteArea.getCentreY())},
+                 anchorX, 6 * beat, "Note Editor wheel");
     pinch(note, note.time, note.notesArea().getX(), note.notesArea().getCentreY(), "SC-451 Note Editor", true);
     const auto neutral = pressAt(note, note.notesArea().getCentre().toFloat());
     root.arrangement.followPaused = false;
@@ -12069,6 +12114,15 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     auto &sample = root.clipView.sample;
     check(sample.isVisible() && sample.waveArea().getWidth() > static_cast<int>(anchorX),
           "SC-451: the sample waveform is showing under the test pointer");
+    sample.time.left = 1.;
+    sample.time.scale = 64.;
+    sample.time.grid.snap = false;
+    const auto sampleY = static_cast<float>(sample.waveArea().getCentreY());
+    const auto marker = pressAt(sample, {64.f, sampleY}, juce::ModifierKeys::leftButtonModifier);
+    sample.mouseDown(marker);
+    sample.mouseUp(marker);
+    check(sample.insert() == 2 * beat, "place a Sample Editor insert marker away from the wheel pointer");
+    wheelAnchors(sample, sample.time, 1., {128.f, sampleY}, 128., 2 * beat, "Sample Editor wheel");
     pinch(sample, sample.time, 0, sample.waveArea().getCentreY(), "SC-451 Sample Editor", true);
 }
 void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &dir) {
