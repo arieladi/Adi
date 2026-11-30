@@ -125,3 +125,63 @@ The stock and candidate runs processed 1,906 and 2,061 offline device blocks dur
 The historical [overlap fixture](https://github.com/arieladi/Adi/blob/bf6bfae145e4d3c5bda72ffc599a5ce42eb1fd42/adi_daw/tests/test_background_render_budget.cpp) precedes the [stopped-transport policy](https://github.com/arieladi/Adi/commit/40593a09d5e3299f1afd1e06136b03828377af9b). The current fixture exercises refusal during playback and completion after Stop. [Original measurement report](https://github.com/arieladi/Adi/blob/023615f8f065be067fe93ff013c1374cc5fa38a9/adi_daw/collab/basics/export-safety.md#L19-L32)
 
 The stopped-transport fixture passed on `e727360df`, including its 100 admission races. That is the chain head for this review.
+
+## 30 November 2026 · Open claims after #853
+
+The tests started on `787c4ebe3` (main, after #853 and #857). The published review is the 29 November entry at `a5fec5331`. [Review sections 1–5](https://github.com/arieladi/Adi/blob/a5fec5331/adi_daw/collab/gemini.md#L7-L74)
+
+| Claim | Result on the Linux Debug baseline with DISPLAY unset |
+|---|---|
+| 1.3 · Open MIDI Export chooser | The real chooser path uses the shared admission gate. The peerless probe passed on main. |
+| 1.3 · Save As | The probe counted a folder creation attempt before the save was refused. The temporary folder was already removed on failure, so checking only the final layout missed this. |
+| 1.4–1.6 · Direct entry points and global playback | 14 failures in 24 checks. Seven direct rendering, Freeze and Bounce calls entered during Export. A second document could keep playing or recording, start Play or Continue, or start a take. Direct native Play also bypassed the gate. The owned render and standalone clock controls passed. |
+| 1.5 · Browser audition | The existing audition stopped as Export opened. A direct audition could still start while Export held the edit lock. |
+| 2.2 · Windows reader | Main already includes the Windows check with a real reader sharing delete access. For exact `787c4ebe3`, the MSVC x64 Debug job's complete CTest step and the independent Windows GUI shell job passed. [MSVC core job](https://github.com/arieladi/Adi/actions/runs/46399176291/job/141820925718) · [MSVC window job](https://github.com/arieladi/Adi/actions/runs/46399176152/job/141780921292) |
+| 2.3(a) · File identity and attributes | 2 failures in 60 destination checks. Copying back lost the original hard link and extended attribute. The symlink control passed. Main already refused a symlink without touching its target. |
+| 2.3(b) · Exclusive rename | 1 failure in 3 checks. An unprivileged Linux seccomp launcher refused only the native exclusive rename call. The negative control proved the old primitive refused, and rollback then failed to restore the former bytes. |
+| 2.5 · Batch and final publication | 3 failures in 5 direct-queue checks. The earlier member stayed public, the report still showed it delivered, and a direct WAV was committed after Cancel during its final sync. The tracked cancellation probe independently left the first output behind. |
+| 3.3 · Hardware MIDI outside PCM routing | 4 failures in 44 renderer checks and one app admission failure. The affected Main and live return omitted the MIDI track name. Independent stems and disabled-route controls passed. |
+| 3.5(a) and (b) · Plug-in availability and loader allocation | 3 failures in 69 checks. Both direct WAV and NI Stems wrote without an audible plug-in or a warning observer. Freeze lost the plug-in's name when the loader threw. The native AAC encoder ran. |
+| Stop 1 · Project revision | The second of two direct background tracks read the later journal revision after a live edit in the first track's final PCM callback. |
+| Stops 1–3 · Stem proposal model | All 67 checks passed on main, including stale-source refusal before offer, Drop blocking later Apply, and explicit Apply in one Undo step. |
+| Stop 3 · Tracked render freshness | A raw external SQLite change kept the journal head and still let the complete tracked preview publish. |
+| Stop 7 · Heavy job slot | Collect and Export left the slot free, and a timed backup started while another job held it. |
+| Stop 7 · Owner turns | Successful and cancelled loads still loaded one plug-in per host turn. Teardown destroyed all 20 or all 4 plug-ins in a single turn. |
+
+The review was wrong on this baseline about the already-open MIDI chooser and symlink replacement. Both passing controls stay. The Windows reader claim was already covered by the native fixture that passed on main.
+
+### Changes on the candidate
+
+- Save As checks the export admission before any directory operation. The shared slot also covers Collect and Export and timed backups. The normal Status Bar Cancel reaches those workers.
+- Audio Export reserves stopped playback for all open projects. It can stop its own running transport and waits for that driver's acknowledgement. Another playing or recording project refuses admission, and Play, Continue, recording and Browser audition cannot start during Export. The exact owner lease lets Export's own pinned worker render while direct WAV, NI Stems, Queue, Freeze and Bounce calls are refused.
+- Rollback pins the existing output by a same-volume hard link before Trash and can restore its original identity without exclusive rename. A volume that cannot preserve a recovery link refuses the replacement before Trash. Existing symlinks and paths claimed by other writers are preserved.
+- A cancelled queue keeps final deliveries private up to the first successful native delivery. Staging discards the intermediate float capture and conversion WAV before the next member. Run-wide Cancel reaches direct calls through the public job lease, including callers supplying a separate token. The tests also cover allowing a settled late delivery to finish, member-specific cancellation, and cancellation after Freeze has prepared but before it applies.
+- Main and selected live hardware returns name active hardware MIDI even outside the PCM edge graph. Independent offline stems still render. A participating missing plug-in is named before WAV or NI Stems starts writing PCM, and Freeze names the plug-in if its loader runs out of memory.
+- Direct background batches reuse one pinned project revision across their tracks. Tracked previews compare the capture connection's SQLite data version and check it again after staging sync immediately before a native rename. WAV and Freeze release one SDK instance per owner turn on completion or Cancel.
+
+### Admission race found during verification
+
+A test drove the primary project's Stop between reading its reservation and reading the process-wide driver count, while a second project stayed playing. At `cd27b97ed` Export admitted the request and waited on the remaining foreign driver. It never became ready to write. `cab5e7d5f` takes the count atomically when it blocks new starts and then checks its own driver's flag. The forced interleave now refuses and clears the temporary block, and the checked-in regression passes 1,000 primary Stop races and 100 simultaneous Play races.
+
+### Earlier proof on `cd27b97ede2f71faeb2b8d8bec56c429fc196c29`
+
+The Linux GCC 14.2 Debug build completed with `ADI_WERROR=ON`. With `DISPLAY` unset, the focused run passed 21/21, and the exclusive-rename fault injection passed 3/3. The first complete `ctest -LE performance` run finished in 660.35 seconds with 386/387 passing, including all 21 window suites. Complex Warp in the Link playback fixture missed its deadline under three-way test load. The same binary passed its immediate isolated rerun in 10.27 seconds. A second complete run with `--parallel 2 --repeat until-pass:2` passed 387/387 in 868.27 seconds. Every suite passed on its first attempt.
+
+The GitHub-hosted Windows x64 MSVC 19.52.37029 Debug job asserted the same source SHA before building the application and affected targets with `ADI_WERROR=ON`. With `DISPLAY` and `WAYLAND_DISPLAY` unset, the native shared-delete reader ran in `^adi_export_destination_tests$` with 57/57 checks. All 21 `^adi_ui_` suites and 14 affected non-window suites passed. The subsequent full build stopped at `LNK1201` writing `adi_mix_parameter_feed_tests.pdb`, before the full CTest step. [Windows MSVC job](https://github.com/arieladi/Adi/actions/runs/46427006722/job/141876436655)
+
+### Final proof on `cab5e7d5f8a3c1b8b8b89df46d712884f1aa8b12`
+
+**PR requested** for the verified fixes at `cab5e7d5f` on `basics/export-safety-chain`. The remaining ADR work is under **For win**.
+
+The full Linux GCC 14.2 Debug build completed with `ADI_WERROR=ON`. With `DISPLAY` unset, 6/6 focused suites passed, followed by 387/387 in `ctest -LE performance --parallel 2 --repeat until-pass:2` in 918.13 seconds. All 21 window suites passed. Session Warp reported 15/16 attacks in its cold one-shot fixture on the first attempt and passed its immediate retry. The other suites passed on the first attempt. The same build passed all three rollback checks with the native exclusive rename call forced to fail.
+
+The GitHub-hosted Windows x64 MSVC 19.52.37029 Debug job asserted `cab5e7d5f8a3c1b8b8b89df46d712884f1aa8b12` before building the application and affected targets with `ADI_WERROR=ON`. With `DISPLAY` and `WAYLAND_DISPLAY` unset, the destination suite passed 57/57 checks including the native shared-delete reader, all 21 `^adi_ui_` window suites passed, and all 14 affected non-window suites passed. Those suites include the updated heavy-job admission test. The full build in this configuration hit linker PDB limits (`LNK1318`, `LNK1140`) before the full CTest step. [Windows MSVC job](https://github.com/arieladi/Adi/actions/runs/46436834401/job/141910972079)
+
+The follow-up Windows x64 MSVC 19.52.37029 Debug job verified the same source SHA and completed **all** targets with `ADI_WERROR=ON`, `/DEBUG:NONE` and `/INCREMENTAL:NO` at link time. With both display variables unset, its separate native destination, window and affected non-window runs passed 1/1, 21/21 and 14/14. Full `ctest -C Debug -LE performance --parallel 2` passed **392/392** in 1,639.06 seconds. [Full Windows MSVC job and test logs](https://github.com/arieladi/Adi/actions/runs/46439038412/job/141918756689)
+
+### For win
+
+- ADR-0271 d10 source-file retention still needs the media collector to honor a running job's references, and a producer-facing read lease. Freeze privately captures its selected assets. WAV and NI Stems verify input identity and bytes at the start and at publication. The stem job checks the registered source and its bytes at start, offer and Apply. A real producer still needs a handoff of held audio. An unrelated track edit leaves a raw stem result valid under ADR-0222 d2. [File retention ruling](https://github.com/arieladi/Adi/blob/cd27b97ed/adi_daw/docs/DECISIONS.md#L21421)
+- A Linux scratch test of the direct stem import gateway reproduced two failures in four checks with rewritten source bytes and an unchanged project head, size and mtime. The proposal controller already catches this source change. An isolated guard passed all four checks, but adds two complete source reads to the controller's Apply path, including one inside the native transaction. Share the verification at that boundary before adding the guard to the chain. There is no application caller of the direct gateway outside the proposal controller today.
+- Tracked renders currently deliver a preview to the requested destination. Applying rendered proposals in the app needs a caller and an audition/Apply surface. Reuse the existing explicit proposal and one-Undo contract proved for stems.
+- A separate Linux probe against `cab5e7d5f` failed 2/23 checks for SDK activation. Completion called all 20 SDK `prepare()` methods in one owner turn. A Cancel posted at the first turn after four preparations also saw all 20, with zero processing calls and no output. Cancel during construction made zero activation calls. Construction and teardown used one device per turn. Keep a detached graph candidate and split setup, per-device activation and final shape, precision and latency validation. The renderer also synchronizes its owner-side latency and topology checks between blocks. A hanging in-process SDK call needs isolation outside the window process.
