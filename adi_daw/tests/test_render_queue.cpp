@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/render/queue.hpp"
+#include "adi/render/background_budget.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
@@ -802,7 +803,48 @@ void addDevice(Fixture& f,int track,int id) {
     f.store->db().exec("INSERT INTO device_chains(id,track_id) VALUES("+std::to_string(id)+","+std::to_string(track)+");"
         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES("+std::to_string(id)+","+std::to_string(id)+",0,1,'Effect');");
 }
+void backgroundBatchSnapshot() {
+    Fixture f;
+    f.parallel();
+    const std::array start{request("project.setName", {{"name", "At capture"}})};
+    const auto startHead = commit(*f.store, start);
+    auto first = f.job("{project}-first");
+    first.source = {1, OfflineTap::PreFader};
+    auto second = f.job("{project}-second");
+    second.source = {2, OfflineTap::PreFader};
+
+    Queue queue;
+    const auto firstId = queue.add(first);
+    queue.add(second);
+    bool edited = false;
+    Control control;
+    control.offlineAdmission = OfflineAdmission::Background;
+    control.progress = [&](JobId id, std::uint64_t written, std::uint64_t total) {
+        if (id != firstId || edited || written == 0 || written != total) return;
+        StoreError error{};
+        auto writer = Store::open(first.project, error, false);
+        if (!writer || error != StoreError::Ok) throw std::runtime_error("open the live project for editing");
+        const std::array change{request("project.setName", {{"name", "After first track"}})};
+        edited = commit(*writer, change) > startHead;
+    };
+    std::async(std::launch::async, [&] {
+        if (!lowerCurrentWorkerPriority()) throw std::runtime_error("lower background batch worker priority");
+        queue.run({}, std::move(control));
+    }).get();
+
+    const auto entries = queue.snapshot();
+    const auto& a = entries.at(0).result;
+    const auto& b = entries.at(1).result;
+    check(edited && a.framesWritten == 866 && a.snapshot && a.snapshot->source.trackId == 1 &&
+          a.snapshot->journalHead == startHead && a.snapshot->names.project == "At capture",
+          "the first background source uses the captured revision before the live edit");
+    check(b.snapshot && b.snapshot->source.trackId == 2 &&
+          b.snapshot->journalHead == startHead && b.snapshot->names.project == "At capture",
+          "the second background source reads the same pinned start revision after the live edit");
+}
+
 void queuedRevisionRegions() {
+    backgroundBatchSnapshot();
     Fixture f;
     f.store->db().exec("INSERT INTO markers(id,time_base,pos_ns,length_ns,name,kind) VALUES(1,1,0,1000000,'Queued region','cycle');");
     auto job=f.job("{project}-{region}-{track}-{counter}");
@@ -2270,6 +2312,8 @@ int main(int argc, char** argv) {
             queueStopsBeforeBatchCommit();
             cancellationAtFinalPublication();
             queueCancelDeliveryBoundary();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--background-batch-snapshot-only") {
+            backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
         } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}

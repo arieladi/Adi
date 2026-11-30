@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1463,6 +1464,47 @@ std::string serializeRunManifest(const RunReport& run) {
     return manifest.dump(2);
 }
 
+namespace {
+struct BackgroundProjectCapture {
+    std::shared_ptr<const PinnedProject> snapshot;
+    std::exception_ptr failure;
+};
+
+std::map<fs::path, BackgroundProjectCapture> captureBackgroundProjects(
+    std::span<const Entry> entries, std::stop_token stop) {
+    std::map<fs::path, BackgroundProjectCapture> captures;
+    // The same database reached through aliases may have different relative media roots.
+    std::map<std::pair<media::FileIdentity, fs::path>, std::shared_ptr<const PinnedProject>> shared;
+    for (const auto& entry : entries) {
+        if (stop.stop_requested()) break;
+        if (entry.result.state != JobState::Pending) continue;
+        const auto& path = entry.job.project;
+        auto [at, inserted] = captures.try_emplace(path);
+        if (!inserted) continue;
+        auto& capture = at->second;
+        try {
+            std::error_code identityError;
+            const auto identity = media::readFileIdentity(path, identityError);
+            if (!identity) throw std::runtime_error("cannot identify the background render project");
+            StoreError error{};
+            auto source = Store::open(path, error, true);
+            if (!source || error != StoreError::Ok)
+                throw std::runtime_error(std::string("open background render project: ") + toString(error));
+            const auto key = std::pair(*identity, media::projectFolder(*source));
+            const auto existing = shared.find(key);
+            auto snapshot = existing == shared.end() ? PinnedProject::capture(*source) : existing->second;
+            if (media::readFileIdentity(path, identityError) != identity)
+                throw std::runtime_error("the background render project was replaced during capture");
+            if (existing == shared.end()) shared.emplace(key, snapshot);
+            capture.snapshot = std::move(snapshot);
+        } catch (...) {
+            capture.failure = std::current_exception();
+        }
+    }
+    return captures;
+}
+} // namespace
+
 void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserver& observer) {
     if (running_) throw std::logic_error("export queue is already running");
     const bool runWideStop = control.stop.stop_possible();
@@ -1489,6 +1531,12 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         lastRun_.members.clear();
         lastRun_.captureComplete = false;
     }
+    // A direct background run pins its projects before any member can render
+    // or invoke a callback. Foreground callers may choose their own snapshot.
+    const bool pinBackground = control.offlineAdmission == OfflineAdmission::Background &&
+                               !control.pinnedProject && !observer.pinnedProject;
+    const auto captures = pinBackground ? captureBackgroundProjects(jobs_, control.stop)
+                                        : std::map<fs::path, BackgroundProjectCapture>{};
     // A run-wide stop cancels every staged member until the first native
     // delivery succeeds. Without a run stop, members still settle one at a time.
     const bool defer = runWideStop && pending.size() > 1;
@@ -1530,9 +1578,20 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         Result result;
         try {
             Control active = control;
-            if (observer.pinnedProject) {
-                try { active.pinnedProject = observer.pinnedProject(id); }
-                catch (...) {
+            if (observer.pinnedProject || pinBackground) {
+                try {
+                    if (observer.pinnedProject) {
+                        active.pinnedProject = observer.pinnedProject(id);
+                    } else {
+                        const auto at = captures.find(job.project);
+                        if (at == captures.end())
+                            throw std::runtime_error("the background render project changed after the batch started");
+                        if (at->second.failure) std::rethrow_exception(at->second.failure);
+                        active.pinnedProject = at->second.snapshot;
+                    }
+                    if (control.offlineAdmission == OfflineAdmission::Background && !active.pinnedProject)
+                        throw std::runtime_error("the background render project has no captured snapshot");
+                } catch (...) {
                     result.admissionError = "The project could not be captured for the render.";
                     throw;
                 }
