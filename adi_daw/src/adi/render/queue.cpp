@@ -776,6 +776,19 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publica
         result.publication->warning.clear();
 }
 
+void detail::destroyOfflineSession(engine::Session* session, const Control& control) {
+    if (!control.onHost) {
+        delete session;
+        return;
+    }
+    device::DeviceHost::OfflineTeardown teardown;
+    control.onHost([session, &teardown] {
+        session->devices().deferOfflineTeardownTo(teardown);
+        delete session;
+    });
+    while (!teardown.empty()) control.onHost([&] { teardown.destroyLast(); });
+}
+
 void detail::loadOfflineSession(engine::Session& session, const Store& store, engine::DeviceLoader loader,
                                 engine::SessionSpec spec, const Control& control,
                                 const std::function<void(const engine::Session&)>& afterModel) {
@@ -834,9 +847,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             if (control.onHost) control.onHost(std::move(action));
             else action();
         };
-        const auto destroy = [&](engine::Session* value) {
-            onHost([value] { delete value; });
-        };
+        const auto destroy = [&](engine::Session* value) { detail::destroyOfflineSession(value, control); };
         std::unique_ptr<engine::Session, decltype(destroy)> owned(nullptr, destroy);
         onHost([&] {
             owned.reset(new engine::Session);

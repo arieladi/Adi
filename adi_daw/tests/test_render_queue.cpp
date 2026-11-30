@@ -1060,6 +1060,7 @@ void stagedOfflineDevices() {
         struct Trace {
             std::thread::id owner = std::this_thread::get_id();
             int created = 0, destroyed = 0, maxDevicesPerTurn = 0, turns = 0;
+            int maxDestroyedPerTurn = 0, teardownTurns = 0;
             double longestLoadTurn = 0;
             bool onOwner = true, visibleProgress = true;
         } trace;
@@ -1088,7 +1089,13 @@ void stagedOfflineDevices() {
                 const auto start = Clock::now();
                 const auto status = admitted->status();
                 const auto before = trace.created;
+                const auto destroyedBefore = trace.destroyed;
                 action();
+                const int destroyed = trace.destroyed - destroyedBefore;
+                if (destroyed != 0) {
+                    ++trace.teardownTurns;
+                    trace.maxDestroyedPerTurn = std::max(trace.maxDestroyedPerTurn, destroyed);
+                }
                 const int loaded = trace.created - before;
                 if (loaded != 0) {
                     trace.visibleProgress = trace.visibleProgress && status.phase == HeavyJobPhase::loadingDevices &&
@@ -1117,7 +1124,11 @@ void stagedOfflineDevices() {
         const auto result = done.get();
         std::printf("Offline devices (%s): %d loaded in %d owner turns, %d most per turn, %.2f ms longest load turn\n",
                     cancel ? "cancel" : "complete", trace.created, trace.turns, trace.maxDevicesPerTurn, trace.longestLoadTurn);
+        std::printf("Offline teardown: %d destroyed in %d owner turns, %d most per turn\n",
+                    trace.destroyed, trace.teardownTurns, trace.maxDestroyedPerTurn);
         check(trace.onOwner && trace.created == trace.destroyed, "offline construction and teardown stay on the host owner");
+        check(trace.maxDestroyedPerTurn == 1 && trace.teardownTurns == trace.destroyed,
+              "each offline device teardown gives the host owner a turn before the next device");
         check(trace.maxDevicesPerTurn == 1 && trace.turns == trace.created,
               "each offline device load yields to the owner before the next device");
         check(trace.visibleProgress, "each load publishes the device name and completed count before invoking its SDK");

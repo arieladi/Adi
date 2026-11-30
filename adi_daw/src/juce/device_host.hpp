@@ -45,8 +45,31 @@ namespace adi::device {
 /// Message thread only. Nothing here is called from the audio thread — the
 /// audio thread sees `DeviceNode`s through the graph and never this.
 class DeviceHost {
+    struct Placed {
+        std::unique_ptr<DeviceInstance> device;
+        std::unique_ptr<DeviceNode> node;
+        std::int64_t trackId = 0;
+    };
+
 public:
     DeviceHost();
+    ~DeviceHost();
+
+    // After a detached session's graph is gone, retain its nodes and instances
+    // here so the owner can destroy one placement per dispatch turn.
+    class OfflineTeardown {
+    public:
+        [[nodiscard]] bool empty() const noexcept { return devices_.empty(); }
+        void destroyLast() noexcept { devices_.pop_back(); }
+
+    private:
+        friend class DeviceHost;
+        std::vector<Placed> devices_;
+    };
+
+    // Use only immediately before destroying the offline session on its owner.
+    // The initially empty carrier outlives DeviceHost.
+    void deferOfflineTeardownTo(OfflineTeardown& teardown) noexcept { offlineTeardown_ = &teardown; }
 
     /// Point the coalescer at ONE graph. Fine for a test that never
     /// rebuilds; wrong for a session that can, because `GraphHost::collect`
@@ -181,13 +204,8 @@ public:
     void dispatchPluginCallbacks();
 
 private:
-    struct Placed {
-        std::unique_ptr<DeviceInstance> device;
-        std::unique_ptr<DeviceNode> node;
-        std::int64_t trackId = 0;
-    };
-
     std::vector<Placed> devices_;
+    OfflineTeardown* offlineTeardown_ = nullptr;
     std::vector<ClapHostGlue*> glues_;
     engine::LatencyCoalescer coalescer_;
 

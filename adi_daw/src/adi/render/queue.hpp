@@ -77,8 +77,8 @@ struct Job {
     // SC-479: the device rows the playing engine has loaded when Export is
     // pressed. The export loads its own instances; one of these it cannot
     // load a second time stops the export and is named, because leaving it
-    // out would make the file differ from what plays. A row missing in the
-    // playing engine too is bypassed in the file as it is in playback (SC-395).
+    // out would make the file differ from what plays. Foreground export may
+    // bypass a row missing in playback after warning the caller (SC-395).
     std::vector<std::int64_t> playingDevices{};
 };
 
@@ -235,6 +235,8 @@ struct Control {
     std::shared_ptr<const PinnedProject> pinnedProject{};
     OfflineAdmission offlineAdmission = OfflineAdmission::Foreground;
     // Called on the render worker before it starts PCM for a delivery.
+    // Foreground export may bypass an unavailable device after reporting it
+    // here. With no observer a missing participating device fails admission.
     std::function<void(const std::string&)> onWarning{};
     // Optional application admission held through worker and owner completion.
     // The caller passes its cancellation token in stop or bridges the tokens.
@@ -254,6 +256,8 @@ struct Control {
 void validateNiStems(const Job&);
 namespace detail {
 struct Cancelled {};
+// Offline cleanup runs on the owner even after cancellation.
+void destroyOfflineSession(engine::Session*, const Control&);
 // The caller pins the read-only store through every owner turn. The model
 // hook runs after rows are read and before loading any SDK instances.
 void loadOfflineSession(engine::Session&, const Store&, engine::DeviceLoader, engine::SessionSpec,

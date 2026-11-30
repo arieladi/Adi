@@ -307,7 +307,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             else
                 action();
         };
-        const auto destroy = [&](engine::Session *value) { onHost([value] { delete value; }); };
+        const auto destroy = [&](engine::Session *value) { detail::destroyOfflineSession(value, control); };
         std::unique_ptr<engine::Session, decltype(destroy)> owned(nullptr, destroy);
         onHost([&] {
             owned.reset(new engine::Session);
