@@ -1100,6 +1100,7 @@ jobs:
       # exist. On the build PC, on main of 30 November, it ran 12 cases and
       # 197018 checks with none failing.
       - name: Configure and build the probe
+        id: build
         run: |
           set -euo pipefail
           e21=-DADI_ENABLE_DF_E21_ACCEPTANCE=OFF
@@ -1135,51 +1136,6 @@ jobs:
           fi
           ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
                 -R "$re"
-
-      # Counted: five tests. Before 30 November the filter matched four and
-      # the step passed, the position-and-tempo acceptance being the one that
-      # never ran (see the Configure step).
-      - name: Build and check research diagnostics and transport oracle
-        if: runner.os == 'Windows'
-        run: |
-          set -euo pipefail
-          cmake --build adi_daw/build-juce --config Debug \
-                --target adi_research_probe_targets adi_df_e21_acceptance --parallel "$ADI_JOBS"
-          re='^(adi_research_(clap|vst3|time)_selftest|adi_df_e21_(oracle|host_acceptance))$'
-          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
-          if [ "$n" -ne 5 ]; then
-            echo "::error::expected 5 tests to match, found $n"
-            exit 1
-          fi
-          ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
-                -R "$re"
-
-      # The four plug-in suites: the VST3 key and its events (adi_vst3_key_tests),
-      # the scanner against the fixture VST3 (adi_vst3_scanner_tests), the
-      # scanner's Windows path and replacement cases
-      # (adi_scanner_case_sequence_tests, registered on Windows only) and the
-      # player's render (adi_play_render_tests). They need JUCE, so the legs
-      # without it never register them, and before 30 November no step here
-      # built or ran them. On Windows, where the build PC proved all four on
-      # main; the Mac's run of the three it registers is owed. Counted, as the
-      # ASan leg's suites are.
-      - name: Build and run the four plug-in suites
-        if: runner.os == 'Windows'
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          cmake --build adi_daw/build-juce --config Debug \
-                --target adi_vst3_key_tests adi_vst3_scanner_tests \
-                         adi_scanner_case_sequence_tests adi_play_render_tests \
-                --parallel "$ADI_JOBS"
-          re='^adi_(vst3_key|vst3_scanner|scanner_case_sequence|play_render)_tests$'
-          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
-          if [ "$n" -ne 4 ]; then
-            echo "::error::expected 4 plug-in suites to match, found $n"
-            exit 1
-          fi
-          ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
-                --timeout 600 -R "$re"
 
       - name: Locate the probe
         run: |
@@ -1459,6 +1415,59 @@ jobs:
             exit 1
           fi
           echo "ok -- devices loaded and nothing heard is a failure"
+
+      # THE TWO TEST STEPS BELOW STAND LAST, and run although a step above them
+      # failed. Where they stood until 30 November, ahead of "Locate the
+      # probe", a red test in either skipped the ten steps after it: the
+      # host-format rule, the device open and every render. Both hold tests
+      # that no workflow had run before that day. They need the configure and
+      # build step, not the steps between: they run when it passed and the run
+      # was not cancelled. The job still ends red on a failed step.
+      #
+      # Counted: five tests. Before 30 November the filter matched four and
+      # the step passed, the position-and-tempo acceptance being the one that
+      # never ran (see the Configure step).
+      - name: Build and check research diagnostics and transport oracle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
+        run: |
+          set -euo pipefail
+          cmake --build adi_daw/build-juce --config Debug \
+                --target adi_research_probe_targets adi_df_e21_acceptance --parallel "$ADI_JOBS"
+          re='^(adi_research_(clap|vst3|time)_selftest|adi_df_e21_(oracle|host_acceptance))$'
+          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 5 ]; then
+            echo "::error::expected 5 tests to match, found $n"
+            exit 1
+          fi
+          ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
+                -R "$re"
+
+      # The four plug-in suites: the VST3 key and its events (adi_vst3_key_tests),
+      # the scanner against the fixture VST3 (adi_vst3_scanner_tests), the
+      # scanner's Windows path and replacement cases
+      # (adi_scanner_case_sequence_tests, registered on Windows only) and the
+      # player's render (adi_play_render_tests). They need JUCE, so the legs
+      # without it never register them, and before 30 November no step here
+      # built or ran them. On Windows, where the build PC proved all four on
+      # main; the Mac's run of the three it registers is owed. Counted, as the
+      # ASan leg's suites are.
+      - name: Build and run the four plug-in suites
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cmake --build adi_daw/build-juce --config Debug \
+                --target adi_vst3_key_tests adi_vst3_scanner_tests \
+                         adi_scanner_case_sequence_tests adi_play_render_tests \
+                --parallel "$ADI_JOBS"
+          re='^adi_(vst3_key|vst3_scanner|scanner_case_sequence|play_render)_tests$'
+          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 4 ]; then
+            echo "::error::expected 4 plug-in suites to match, found $n"
+            exit 1
+          fi
+          ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
+                --timeout 600 -R "$re"
 
   # ---------------------------------------------------------------------------
   # The Pd tier in double: PD_FLOATSIZE=64 (DEV-09 AR17, ADR-0207 d2).

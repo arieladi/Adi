@@ -875,13 +875,16 @@ def main() -> int:
     for job, step in (("build", "Locate adi_tool"),
                       ("build", "Record the layouts this ABI compiled"),
                       ("build", "SPEC 6.3 sizes match this build"),
-                      ("strict", "Fuzz harnesses compile on this standard library")):
+                      ("strict", "Fuzz harnesses compile on this standard library"),
+                      ("juce", "Build and check research diagnostics and transport oracle"),
+                      ("juce", "Build and run the four plug-in suites")):
         txt = step_text(jobs, job, step)
         if txt is not None and survive not in txt:
             problems.append(f"job '{job}' step '{step}' must carry if: {survive} -- without it a "
                             f"failed suite skips the step")
     for job, step in (("build", "Build"),
-                      ("strict", "No warnings in our own code, and a hardened library under it")):
+                      ("strict", "No warnings in our own code, and a hardened library under it"),
+                      ("juce", "Configure and build the probe")):
         txt = step_text(jobs, job, step)
         if txt is not None and not re.search(r"^        id: build\s*$", txt, re.M):
             problems.append(f"job '{job}' step '{step}' must carry id: build -- the steps after "
@@ -890,6 +893,13 @@ def main() -> int:
     if not re.search(r"^    timeout-minutes: \d+", strict_block, re.M):
         problems.append("job 'strict' has no timeout-minutes of its own -- a hang would hold "
                         "the runner for six hours")
+    # The two test steps of the juce job that were new on 30 November stand
+    # after every other step of that job, so that a red one hides nothing.
+    juce_steps = [name for name, _ in jobs.get("juce", [])]
+    if juce_steps[-2:] != ["Build and check research diagnostics and transport oracle",
+                           "Build and run the four plug-in suites"]:
+        problems.append("job 'juce': the research step and the plug-in suites step must be its "
+                        "last two steps -- a red test ahead of the renders would skip them")
     txt = step_text(jobs, "strict", "Every registered test, on the hardened library")
     if txt is not None and ("timeout-minutes:" not in txt or "--timeout" not in txt):
         problems.append("job 'strict': the suites need a step timeout-minutes and ctest --timeout")
