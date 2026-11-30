@@ -658,23 +658,27 @@ void testFadeMigration() {
 
     db.exec("INSERT INTO clip_volume_envelopes VALUES(21,X'00');"
             "INSERT INTO clip_fade_shapes VALUES(21,NULL,X'00');");
-    check(db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential' AND min_reader=1024 "
-                        "AND ns IN ('org.adidaw.clip-volume','org.adidaw.clip-fade-shapes')").getInt() == 2,
-          "the first curve and the first shape each write a marker that names 1.24 as the minimum reader");
-    const auto older = project->essentialExtensionProblem(kFadeSchemaUserVersion - 1);
-    check(older.find("org.adidaw.clip-volume/envelopes (minimum reader 1.24)") != std::string::npos &&
-              older.find("org.adidaw.clip-fade-shapes/shapes (minimum reader 1.24)") != std::string::npos &&
+    // The markers leave min_reader at 0: a reader that has the tables keeps editing the song,
+    // and one without them still finds an essential marker it does not know.
+    const auto markers = [&](const char* ns) {
+        SQLite::Statement count(db, "SELECT count(*) FROM extensions WHERE criticality='essential' AND ns=? "
+                                    "AND min_reader=0 AND scope_kind='project' AND scope_id IS NULL");
+        count.bind(1, ns);
+        return count.executeStep() ? count.getColumn(0).getInt() : -1;
+    };
+    check(markers("org.adidaw.clip-volume") == 1 && markers("org.adidaw.clip-fade-shapes") == 1 &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 2,
+          "the first curve and the first shape each write a marker that names no minimum reader");
+    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty() &&
               project->essentialExtensionProblem().empty(),
-          "a 1.23 reader is told of both markers and the minor it needs; this build reads them");
+          "a 1.23 reader that has the tables finds nothing to refuse; this build reads them");
     db.exec("DELETE FROM clip_volume_envelopes");
-    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).find("org.adidaw.clip-volume") ==
-                  std::string::npos &&
-              project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).find("org.adidaw.clip-fade-shapes") !=
-                  std::string::npos,
+    check(markers("org.adidaw.clip-volume") == 0 && markers("org.adidaw.clip-fade-shapes") == 1,
           "the volume marker leaves with the last curve; the shape marker stays");
     db.exec("DELETE FROM clip_fade_shapes");
-    check(project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
-          "with no curve and no shape an older reader has nothing to refuse");
+    check(db.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 0 &&
+              project->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
+          "with no curve and no shape no marker is left");
 
     db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.clip-fade-shapes','shapes','essential');"
             "DROP TABLE clip_fade_shapes");

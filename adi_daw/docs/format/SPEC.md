@@ -1664,8 +1664,9 @@ preserve those coordinates. An absent row gives unity gain. Authored volume
 contributes to playback, Freeze, bounce, and export before track devices.
 
 The first envelope creates the essential project extension
-`org.adidaw.clip-volume/envelopes` with minimum reader `1024` (§9.1). Deleting
-the last envelope removes the marker. The triggers also cover replacement,
+`org.adidaw.clip-volume/envelopes`. Its `min_reader` stays `0`, so a reader
+that has the table keeps editing the song (§9.1). Deleting the last envelope
+removes the marker. The triggers also cover replacement,
 history replay, and clip deletion. Readers without envelope support warn
 before rendering or exporting.
 
@@ -1673,8 +1674,8 @@ before rendering or exporting.
 side. Null uses that side's existing fade law. An absent row uses the
 existing laws on both sides. Deleting the clip removes its shape row. The
 first authored shape creates `org.adidaw.clip-fade-shapes/shapes` as a
-separate essential marker, also with minimum reader `1024`. It is removed when
-the last shape row is deleted.
+separate essential marker, also with `min_reader` `0`. It is removed when the
+last shape row is deleted.
 
 `auto_fade_settings` holds an optional project row at `id=0` with no track
 owner and optional track rows with `id=track_id`. The primary key allows one

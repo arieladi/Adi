@@ -118,10 +118,10 @@ State stateOf(Store& store) {
     auto& db = store.db();
     const auto autoFades = readAutoFades(store);
     const auto marker = [&](const char* ns) {
+        // The marker leaves min_reader at 0, so a reader that has the tables keeps editing the song.
         SQLite::Statement count(db, "SELECT count(*) FROM extensions WHERE ns=? AND criticality='essential' "
-                                    "AND min_reader=?");
+                                    "AND min_reader=0");
         count.bind(1, ns);
-        count.bind(2, kFadeSchemaUserVersion);
         return count.executeStep() ? count.getColumn(0).getInt() : -1;
     };
     return {clip_volume::read(store, kClip), clip_fade_shapes::read(db, kClip), autoFades.project, autoFades.tracks,
@@ -189,8 +189,9 @@ void exercise(const fs::path& file, const std::string& label, std::optional<int>
                   saved.song == authored.song && saved.tracks.size() == 1 && saved.tracks.at(kTrack) == authored.track,
               label + ": each edit reads back as written");
         check(saved.volumeMarkers == 1 && saved.shapeMarkers == 1 && store->essentialExtensionProblem().empty() &&
-                  !store->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
-              label + ": the curve and the shape each mark the file for a 1.23 reader; this build reads both");
+                  store->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
+              label + ": the curve and the shape each write a marker that names no minimum reader; "
+                      "a 1.23 reader that has the tables finds nothing to refuse");
         check(store->close(), label + ": the file closes");
     }
 

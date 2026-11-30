@@ -1203,9 +1203,10 @@ CREATE TABLE auto_fade_settings (
 -- unit gain.
 --
 -- The project marker tells a reader without this table that ignoring the rows
--- would change playback, and its min_reader names this minor (SPEC 9.1). The
--- side-table triggers cover captured row edits, Undo/Redo and cascade deletes
--- as well as the direct set-volume operation.
+-- would change playback. It leaves min_reader at 0, so a reader that has the
+-- table keeps editing the song. The side-table triggers cover captured row
+-- edits, Undo/Redo and cascade deletes as well as the direct set-volume
+-- operation.
 CREATE TABLE clip_volume_envelopes (
     clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
     data BLOB NOT NULL
@@ -1214,10 +1215,9 @@ CREATE TABLE clip_volume_envelopes (
 CREATE TRIGGER clip_volume_mark_essential
 AFTER INSERT ON clip_volume_envelopes
 BEGIN
-    INSERT INTO extensions(ns,key,criticality,min_reader)
-    VALUES('org.adidaw.clip-volume','envelopes','essential',1024)
-    ON CONFLICT DO UPDATE SET criticality=excluded.criticality,
-        min_reader=max(extensions.min_reader,excluded.min_reader)
+    INSERT INTO extensions(ns,key,criticality)
+    VALUES('org.adidaw.clip-volume','envelopes','essential')
+    ON CONFLICT DO UPDATE SET criticality=excluded.criticality
     WHERE extensions.criticality<>excluded.criticality;
 END;
 
@@ -1245,10 +1245,9 @@ CREATE TABLE clip_fade_shapes (
 CREATE TRIGGER clip_fade_shapes_mark_essential
 AFTER INSERT ON clip_fade_shapes
 BEGIN
-    INSERT INTO extensions(ns,key,criticality,min_reader)
-    VALUES('org.adidaw.clip-fade-shapes','shapes','essential',1024)
-    ON CONFLICT DO UPDATE SET criticality=excluded.criticality,
-        min_reader=max(extensions.min_reader,excluded.min_reader)
+    INSERT INTO extensions(ns,key,criticality)
+    VALUES('org.adidaw.clip-fade-shapes','shapes','essential')
+    ON CONFLICT DO UPDATE SET criticality=excluded.criticality
     WHERE extensions.criticality<>excluded.criticality;
 END;
 

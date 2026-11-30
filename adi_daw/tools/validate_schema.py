@@ -950,12 +950,13 @@ def main() -> int:
             shape_marker = ("org.adidaw.clip-fade-shapes", "shapes")
             if markers() != {volume_marker, shape_marker}:
                 fail("authored volume and shape rows did not create independent essential markers")
-            # SPEC 9.1 rule 4: the marker names the first format that can read the rows,
-            # so a 1.23 reader says "newer than me" and names the minor it needs.
+            # The markers leave min_reader at 0, as the fades seat staged them: a
+            # reader that has the fade tables keeps editing the song, and a reader
+            # without them still meets an essential marker it does not know.
             readers = {r[0] for r in fades.execute(
                 "SELECT min_reader FROM extensions WHERE criticality='essential'")}
-            if readers != {1000 + fade_minor}:
-                fail(f"the fade markers name minimum reader(s) {sorted(readers)}, not {1000 + fade_minor}")
+            if readers != {0}:
+                fail(f"the fade markers name minimum reader(s) {sorted(readers)}, not 0")
             with fades:
                 fades.execute("DELETE FROM tracks WHERE id=11")
             policies = fades.execute("SELECT id FROM auto_fade_settings ORDER BY id").fetchall()
@@ -972,7 +973,7 @@ def main() -> int:
         if (SCHEMA.parent / "pending").is_dir() and list((SCHEMA.parent / "pending").glob("adr-0272-*.sql")):
             fail("docs/format/pending still holds fade SQL: since 1.24 schema.sql is its only home")
         if fail.count == before_fades:  # type: ignore[attr-defined]
-            ok("fade tables are additive over 1.23, ownership cascades cleanly, and the markers name 1.24")
+            ok("fade tables are additive over 1.23, ownership cascades cleanly, and the markers name no minimum reader")
     except (OSError, sqlite3.Error) as exc:
         fail(f"fade schema could not be validated: {exc}")
 

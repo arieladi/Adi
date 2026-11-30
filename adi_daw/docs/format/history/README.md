@@ -37,7 +37,8 @@ fragments moved from `../pending/` into `schema.sql`, and the 1.24 entry of
 `migrationSteps()` creates the three tables and both pairs of marker triggers
 in an existing project. Check 9 and `adi_migrate_tests` prove the migration
 from every frozen minor. Check 9c proves that 1.24 only adds, that the rows
-follow their owners, and that the markers name 1.24 as the minimum reader.
+follow their owners, and that the markers leave `min_reader` at 0 as the fades
+seat staged them, so a reader that has the tables keeps editing the song.
 
 **1.25 is reserved for Session View.** Its staged `../schema-session-1.26.sql`
 keeps the name it was first reserved under and is tested over the current
