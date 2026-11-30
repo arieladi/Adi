@@ -34872,8 +34872,13 @@ int main(int argc, char **argv) {
         const auto centre = a.infoArea().getCentre().toFloat();
         bool analyserTakesClick = true, analyserChildrenTakeClick = true;
         infoView.getInterceptsMouseClicks(analyserTakesClick, analyserChildrenTakeClick);
+        // JUCE hit-tests visible components. This fixture's root normally stays hidden.
+        const auto wasVisible = a.isVisible();
+        a.setVisible(true);
+        const bool rootReceivesHit = a.getComponentAt(centre.roundToInt()) == &a;
+        a.setVisible(wasVisible);
         check(centre.x > static_cast<float>(previousCentre.x) && infoView.getBounds().contains(centre.roundToInt()) &&
-                  !analyserTakesClick && !analyserChildrenTakeClick,
+                  !analyserTakesClick && !analyserChildrenTakeClick && rootReceivesHit,
               "SC-424: the relocated Info display forwards hits to its root gesture handler");
         int obsoleteMenus = 0;
         a.onInfoMenu = [&](const juce::PopupMenu &) { ++obsoleteMenus; };

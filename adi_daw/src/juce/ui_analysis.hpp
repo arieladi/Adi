@@ -67,9 +67,13 @@ class SharedSpectrumView final : public juce::Component,
     enum class SpectrumScale { Wide, Detail, Extended, Device };
     void setSpectrumScale(SpectrumScale);
     SpectrumScale spectrumScale() const noexcept { return spectrumScale_; }
+    void enableSpectrumCursor();
     enum class HistoryMotion { Scroll, Sweep };
     void setHistoryMotion(HistoryMotion);
     HistoryMotion historyMotion() const noexcept { return historyMotion_; }
+    enum class SpectrogramScale { Linear, Log, Mel, Bark, Erb };
+    void setSpectrogramScale(SpectrogramScale);
+    SpectrogramScale spectrogramScale() const noexcept { return spectrogramScale_; }
     // Weak owner token: closing/replacing the document revokes future reads.
     // Main-only eligibility is checked before invoking the callback.
     void setMainMeterSource(const std::shared_ptr<const MainMeterSource> &);
@@ -87,6 +91,9 @@ class SharedSpectrumView final : public juce::Component,
     // window calls this in its minimisation callback, then clears it on restore.
     void suspend(bool) noexcept;
     void paint(juce::Graphics &) override;
+    void mouseEnter(const juce::MouseEvent &) override;
+    void mouseMove(const juce::MouseEvent &) override;
+    void mouseExit(const juce::MouseEvent &) override;
     void visibilityChanged() override;
     void parentHierarchyChanged() override;
     void resized() override;
@@ -127,6 +134,25 @@ class SharedSpectrumView final : public juce::Component,
     }
     Status pictureStatus() const noexcept;
     void resetPicture() noexcept;
+    [[nodiscard]] bool spectrumCursorActive() const noexcept;
+    [[nodiscard]] juce::Rectangle<float> spectrumCursorBounds() const noexcept;
+    void updateSpectrumCursorInput();
+    void updateSpectrumCursorPosition(std::optional<juce::Point<float>>) noexcept;
+    void paintCompactSpectrogramCursor(juce::Graphics &) const;
+    struct SpectrumCursorReading {
+        struct Time {
+            std::int64_t sample;
+            double sampleRate;
+            bool heard;
+        };
+        double frequency;
+        float level;
+        std::optional<Time> time;
+        juce::String text(bool showTime = true) const;
+    };
+    std::optional<SpectrumCursorReading> spectrumCursorReading(juce::Point<float>) const noexcept;
+    std::optional<SpectrumCursorReading> spectrogramCursorReading(juce::Point<float>,
+                                                                  juce::Rectangle<float>) const noexcept;
     void paintChannelReadout(juce::Graphics &) const;
     std::shared_ptr<SharedAnalysis> broker_;
     std::int64_t track_ = 0;
@@ -157,6 +183,7 @@ class SharedSpectrumView final : public juce::Component,
     std::size_t paletteIndex_ = palettes::defaultIndex;
     bool paletteReversed_ = false;
     HistoryMotion historyMotion_ = HistoryMotion::Scroll;
+    SpectrogramScale spectrogramScale_ = SpectrogramScale::Log;
     std::uint64_t clearedRevision_ = 0, clearedEpoch_ = 0, clearedColumn_ = 0;
     // Owner-only source position, independent of parked stamps and worker backlog.
     // Initial compatible pictures may be reused; explicit fresh actions fence them.
@@ -175,6 +202,8 @@ class SharedSpectrumView final : public juce::Component,
     std::unique_ptr<PhaseTrail> phaseTrail_;
     struct BandDisplay;
     std::unique_ptr<BandDisplay> bandDisplay_;
+    bool spectrumCursorEnabled_ = false;
+    std::optional<juce::Point<float>> spectrumCursorPosition_;
 };
 
 // Fixed display coordinates used by the spectrum and the A/B overlay. The
@@ -224,7 +253,8 @@ class AnalysisPane final : public juce::Component {
     std::function<void()> onSpectrumSlopeChange;
     std::function<void(std::int64_t)> onExpand;
     SharedSpectrumView view;
-    juce::ComboBox modeBox, sourceBox, pointBox, channelBox, paletteBox, slopeBox, scaleBox, historyBox;
+    juce::ComboBox modeBox, sourceBox, pointBox, channelBox, paletteBox, slopeBox, scaleBox, historyBox,
+        spectrogramScaleBox;
     juce::ToggleButton reverseButton{"Reverse"};
     juce::TextButton freezeButton{"Freeze"}, resetButton{"Reset"}, expandButton{"Window"};
   private:
