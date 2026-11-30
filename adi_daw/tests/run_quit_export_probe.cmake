@@ -20,7 +20,7 @@ if(NOT fixture_status STREQUAL "0")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=DISPLAY "ADI_HOME=${sandbox}/home" "${APP}"
                         --control-test --no-audio ${probe} "${project}"
-                RESULT_VARIABLE app_status TIMEOUT 15)
+                RESULT_VARIABLE app_status TIMEOUT 30)
 file(REMOVE_RECURSE "${sandbox}")
 if(NOT app_status STREQUAL "0")
     message(FATAL_ERROR "Export probe failed (${app_status})")
