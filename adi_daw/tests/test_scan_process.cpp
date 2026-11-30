@@ -272,6 +272,25 @@ void contract(const fs::path& self) {
 #else
     int status=0;errno=0;const auto remaining=waitpid(-1,&status,WNOHANG);
     check(remaining==-1 && errno==ECHILD,"all directly spawned children are reaped, including failed runs");
+#if !defined(__linux__)
+    {
+        // Outside Linux the runner signals a child's group until kill() finds
+        // no live member, with the exited child kept unreaped meanwhile. That
+        // ends at once only because kill() does not count such a process as a
+        // member. Were the system to change that, every run would last about
+        // a second longer and nothing else would say why.
+        const pid_t probe=fork();
+        if(probe==0){setpgid(0,0);_exit(0);}
+        bool uncounted=false;
+        if(probe>0) {
+            siginfo_t ended{};
+            while(waitid(P_PID,static_cast<id_t>(probe),&ended,WEXITED|WNOWAIT)!=0 && errno==EINTR){}
+            uncounted=::kill(-probe,SIGKILL)!=0;
+            while(waitpid(probe,&status,0)<0 && errno==EINTR){}
+        }
+        check(uncounted,"kill() finds no member in a group whose only process has exited and is not yet reaped");
+    }
+#endif
 #endif
 }
 } // namespace
