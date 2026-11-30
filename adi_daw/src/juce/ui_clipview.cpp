@@ -1759,9 +1759,9 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
     case kFoldToNotes:
         return {"Fold to Notes", true, folded_};
     case kFoldToScale:
-        return {"Fold to Scale", scaleOn(), scaleFolded_};
+        return {"Fold to Scale", scaleOn(), scaleOn() && scaleFolded_};
     case kHighlightScale:
-        return {"Highlight Scales", true, highlightScale};
+        return {"Highlight Scales", scaleOn(), scaleOn() && highlightScale};
     default:
         return {{}, false, false};
     }
@@ -1835,11 +1835,19 @@ bool NoteEditor::chooseContextItem(int item) {
         panel.repaint();
         return true;
     case kFoldToScale:
+        if (!scaleOn())
+            return false;
         setScaleFold(!scaleFolded_);
         panel.repaint();
         return true;
     case kHighlightScale:
-        return key('k');
+        if (!scaleOn())
+            return false;
+        highlightScale = !highlightScale;
+        repaint();
+        panel.repaint();
+        panel.keepSettings();
+        return true;
     default:
         return item >= kGridItems && panel.chooseGrid(item - kGridItems);
     }
@@ -2733,19 +2741,10 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         setFold(!folded_);
         return true;
     }
-    if (!mods.isAnyModifierKeyDown() && (code == 'g' || code == 'G')) {
-        // Fold to Scale: only with a scale of the clip's own.
-        setScaleFold(!scaleFolded_);
-        panel.repaint();
-        return true;
-    }
-    if (!mods.isAnyModifierKeyDown() && (code == 'k' || code == 'K')) {
-        highlightScale = !highlightScale;
-        repaint();
-        panel.repaint();
-        panel.keepSettings();
-        return true;
-    }
+    if (!mods.isAnyModifierKeyDown() && (code == 'g' || code == 'G'))
+        return chooseContextItem(kFoldToScale);
+    if (!mods.isAnyModifierKeyDown() && (code == 'k' || code == 'K'))
+        return chooseContextItem(kHighlightScale);
     if (code == juce::KeyPress::pageUpKey || code == juce::KeyPress::pageDownKey) {
         const bool up = code == juce::KeyPress::pageUpKey;
         const auto view = notesArea();
@@ -3011,7 +3010,7 @@ void NoteEditor::paint(juce::Graphics &g) {
     const int rows = keys.rowCount();
     const int firstRow = std::max(0, keys.scrollY / std::max(1, keys.keyHeight));
     {
-        // The key tracks: a black key's track is the darker (manual 10.1), an octave ends in a line.
+        // Black-key tracks are darker. An octave line marks the lower edge of each C track (manual 10.1).
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(area);
         for (int row = firstRow; row < rows; ++row) {
@@ -3019,7 +3018,7 @@ void NoteEditor::paint(juce::Graphics &g) {
             if (y >= area.getBottom())
                 break;
             const int key = *keys.keyOfRow(row);
-            g.setColour(blackKey(key) ? look::lane : look::laneAlt);
+            g.setColour(blackKey(key) ? look::noteBlackRow : look::noteWhiteRow);
             g.fillRect(area.getX(), y, area.getWidth(), keys.keyHeight);
             if (highlightScale && clip->scale.local && inScale(key, static_cast<int>(clip->scale.root), clip->scale.mask)) {
                 // Highlight Scale (manual 10.6): the scale's key tracks are tinted.
@@ -3027,7 +3026,7 @@ void NoteEditor::paint(juce::Graphics &g) {
                 g.fillRect(area.getX(), y, area.getWidth(), keys.keyHeight);
             }
             if (key % 12 == 0 && !keys.isFolded()) {
-                g.setColour(look::lane.darker(0.25f));
+                g.setColour(look::noteOctaveLine);
                 g.fillRect(area.getX(), y + keys.keyHeight - 1, area.getWidth(), 1);
             }
         }
@@ -4286,8 +4285,8 @@ juce::Rectangle<int> ClipViewPanel::filterArea() const noexcept {
     return midi() && filtersShown_ ? area.withHeight(std::min(kStripHeight, area.getHeight())) : juce::Rectangle<int>();
 }
 juce::Rectangle<int> ClipViewPanel::findBox() const noexcept {
-    const auto highlight = highlightBox();
-    return highlight.isEmpty() ? highlight : highlight.withX(highlight.getRight() + 4).withWidth(34);
+    const auto scale = scaleFoldSlot();
+    return scale.isEmpty() ? scale : scale.withX(scale.getRight() + kHighlightWidth + 2 * kScaleHeaderGap).withWidth(34);
 }
 void ClipViewPanel::selectorDrag(double clipShare, int downBy) {
     if (!details_)
@@ -4837,13 +4836,16 @@ void ClipViewPanel::setFocus(bool on) {
     focus_ = on;
     repaint();
 }
-juce::Rectangle<int> ClipViewPanel::scaleFoldBox() const noexcept {
+juce::Rectangle<int> ClipViewPanel::scaleFoldSlot() const noexcept {
     const auto trim = trimBox(), focus = focusBox();
     return trim.isEmpty() ? trim : trim.withX((focus.isEmpty() ? trim : focus).getRight() + 4).withWidth(38);
 }
+juce::Rectangle<int> ClipViewPanel::scaleFoldBox() const noexcept {
+    return notes.scaleOn() && !envelopesShown() ? scaleFoldSlot() : juce::Rectangle<int>();
+}
 juce::Rectangle<int> ClipViewPanel::highlightBox() const noexcept {
     const auto fold = scaleFoldBox();
-    return fold.isEmpty() ? fold : fold.withX(fold.getRight() + 4).withWidth(54);
+    return fold.isEmpty() ? fold : fold.withX(fold.getRight() + kScaleHeaderGap).withWidth(kHighlightWidth);
 }
 juce::Rectangle<int> ClipViewPanel::scaleModeBox() const noexcept {
     const auto box = fieldBox(Field::Scale);
@@ -6434,15 +6436,11 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (scaleFoldBox().contains(at)) {
-        notes.setScaleFold(!notes.scaleFolded());
-        repaint();
+        notes.chooseContextItem(NoteEditor::kFoldToScale);
         return;
     }
     if (highlightBox().contains(at)) {
-        notes.highlightScale = !notes.highlightScale;
-        notes.repaint();
-        repaint();
-        keepSettings();
+        notes.chooseContextItem(NoteEditor::kHighlightScale);
         return;
     }
     if (scaleModeBox().contains(at)) {
@@ -6910,16 +6908,10 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         onOff(trimBox(), notes.trimMode(), "Trim");
         if (const auto focus = focusBox(); !focus.isEmpty())
             onOff(focus, focus_, "Focus");
-        // Fold to Scale and Highlight Scale; Fold to Scale is dimmed (the shared button's disabled
-        // state) while the clip holds no scale of its own, unless it is folded, when it stays lit.
-        const auto scaleFold = scaleFoldBox();
-        controls::button(g, scaleFold.toFloat(),
-                         notes.scaleFolded() ? controls::ButtonState::On
-                         : notes.scaleOn()   ? controls::ButtonState::Rest
-                                             : controls::ButtonState::Disabled,
-                         "Scale", look::fontSmall);
-        labels_.push_back(scaleFold);
-        onOff(highlightBox(), notes.highlightScale, "Highlight");
+        if (const auto scale = scaleFoldBox(); !scale.isEmpty()) {
+            onOff(scale, notes.scaleFolded(), "Scale");
+            onOff(highlightBox(), notes.highlightScale, "Highlight");
+        }
         onOff(findBox(), filtersShown_, "Find");
         // What the notes are coloured by (ADI's addition): the shared chooser.
         const auto colours = coloursBox();

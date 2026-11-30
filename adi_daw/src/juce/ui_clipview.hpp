@@ -203,7 +203,7 @@ class NoteEditor final : public juce::Component {
     bool scaleOn() const noexcept;
     bool scaleFolded() const noexcept { return scaleFolded_; }
     void setScaleFold(bool);
-    bool highlightScale = true;
+    bool highlightScale = false;
     // Z zooms to the selected notes, or to all of them; X goes back (manual 10.2).
     void zoomToNotes();
     void zoomBack();
@@ -838,6 +838,8 @@ class ClipViewPanel final : public juce::Component,
     bool unwarpedTimeField(Field) const noexcept;
     std::int64_t fieldMilliseconds(Field) const noexcept;
     std::int64_t adjustedMilliseconds(Field, int part, int steps) const noexcept;
+    static constexpr int kScaleHeaderGap = 4, kHighlightWidth = 54;
+    juce::Rectangle<int> scaleFoldSlot() const noexcept;
     juce::Rectangle<int> sampleMetadataArea() const noexcept;
     int sampleToolsRight() const noexcept;
     void editSample();

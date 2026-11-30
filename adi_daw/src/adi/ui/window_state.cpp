@@ -165,7 +165,7 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.noteGridNarrow = std::clamp(j.value("noteGridNarrow", 0), -2, 2);
         if (const double quarters = j.value("noteGridFixedQuarters", .25); std::isfinite(quarters))
             state.noteGridFixedQuarters = std::clamp(quarters, 1. / 8, 32.);
-        state.highlightScale = j.value("highlightScale", true);
+        state.highlightScale = j.value("highlightScale", state.highlightScale);
         state.noteColours = std::clamp(j.value("noteColours", 0), 0, 4);
         state.noteLaneHeight = std::clamp(j.value("noteLaneHeight", 56), 50, 2000);
         state.noteSpelling = std::clamp(j.value("noteSpelling", 0), 0, 4);

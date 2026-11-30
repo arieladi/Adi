@@ -14087,6 +14087,61 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
 // Multi-clip editing (Live 12 manual 10.8; ADR-0242 d5): several selected MIDI clips are shown in one
 // Note Editor, each clip's notes in its own colour, a loop bar for each above the ruler; a click on
 // another clip's note or bar makes it the clip being edited; Focus (N) greys the others.
+void noteEditorThemeRows(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "note-editor-theme-rows.adi", true, {}, error);
+    check(document != nullptr, "a new project for Note Editor theme rows");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "note-editor-theme-rows");
+    root.setSize(1400, 900);
+    const bool opened = root.insertMidiClips({2}, 0, textproj::kWhole) && root.showClipView();
+    check(opened, "open an empty MIDI clip in the Note Editor");
+    if (!opened)
+        return;
+    root.frame();
+    auto &notes = root.clipView.notes;
+    const auto area = notes.notesArea();
+    notes.keys.show(60, 61, area.getHeight());
+    const int c = area.getY() + notes.keys.y(60).value_or(-1);
+    const int cSharp = area.getY() + notes.keys.y(61).value_or(-1);
+    const int height = notes.keys.keyHeight;
+    const int x = area.getX() + 17;
+    const bool rowsVisible = area.contains(x, c) && area.contains(x, c + height - 1) && area.contains(x, cSharp);
+    check(rowsVisible && !notes.highlightScale, "the C and C sharp rows are visible with highlighting off by default");
+    if (!rowsVisible)
+        return;
+
+    const auto oldTheme = look::themeId();
+    const auto density = look::densityId();
+    for (const auto theme : kThemes) {
+        look::apply(theme, density);
+        juce::Image image(juce::Image::RGB, notes.getWidth(), notes.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(image);
+            notes.paintEntireComponent(graphics, true);
+        }
+        const auto white = image.getPixelAt(x, c + height / 2);
+        const auto black = image.getPixelAt(x, cSharp + height / 2);
+        check(white == look::noteWhiteRow && black == look::noteBlackRow && black.getBrightness() < white.getBrightness() &&
+                  image.getPixelAt(x, c + height - 1) == look::noteOctaveLine,
+              ("black-key tracks are darker and the octave edge has its own ink in " + std::string(themeName(theme))).c_str());
+    }
+    look::apply(oldTheme, density);
+
+    WindowState ofPriorVersion;
+    ofPriorVersion.highlightScale = true;
+    const auto saved = document->views().save("note-editor-older-view", ofPriorVersion, error);
+    check(saved && document->views().load("note-editor-older-view").highlightScale,
+          "an explicit saved Highlight Scale preference is still read");
+    if (saved) {
+        document->store().db().exec("UPDATE ui_view SET value=json_remove(value, '$.highlightScale') "
+                                    "WHERE key='shell.note-editor-older-view'");
+        check(!document->views().load("note-editor-older-view").highlightScale,
+              "a saved window with no Highlight Scale field opens with it off");
+    }
+}
 // The Note Editor's time selection, the insert marker's keys and the note-selection keys (manual 10.5.2).
 void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -14558,14 +14613,19 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
             panel.mouseUp(pressAt(panel, box.getCentre().toFloat()));
         };
         ed.select({});
-        check(!details().scale.local && !ed.scaleOn() && !panel.scaleModeBox().isEmpty() && !panel.scaleFoldBox().isEmpty() &&
-                  !panel.highlightBox().isEmpty() && !panel.scaleFoldBox().intersects(panel.trimBox()) &&
-                  !panel.scaleFoldBox().intersects(panel.highlightBox()) && panel.headerArea().contains(panel.highlightBox()),
-              "the clip holds no scale of its own; the header has a Scale and a Highlight switch, the Main panel a Scale Mode switch");
-        check(ed.keyPressed(key('g')) && !ed.scaleFolded() && !ed.keys.isFolded(), "G with no scale of the clip's own folds nothing");
+        check(!details().scale.local && !ed.scaleOn() && !panel.scaleModeBox().isEmpty() && panel.scaleFoldBox().isEmpty() &&
+                  panel.highlightBox().isEmpty() && !panel.findBox().isEmpty(),
+              "only the two scale-specific header buttons are hidden while Scale Mode is off");
+        check(!ed.keyPressed(key('g')) && !ed.keyPressed(key('k')) && !ed.scaleFolded() && !ed.keys.isFolded() && !ed.highlightScale,
+              "G and K leave the Note Editor unchanged while Scale Mode is off");
+        const auto find = panel.findBox();
         click(panel.scaleModeBox());
         check(details().scale.local && ed.scaleOn() && details().scale.root == 0 && undoIs("Activate Scale", 1),
               "the Scale Mode switch gives the clip the scale it shows, C Major, as its own: one undo step");
+        const auto scaleBox = panel.scaleFoldBox(), highlight = panel.highlightBox();
+        check(!scaleBox.isEmpty() && !highlight.isEmpty() && !scaleBox.intersects(panel.trimBox()) &&
+                  !scaleBox.intersects(highlight) && panel.headerArea().contains(highlight) && panel.findBox() == find,
+              "Scale and Highlight are shown while Scale Mode is on and the other header controls keep their positions");
         check(ed.keyPressed(key('g')) && ed.scaleFolded() && ed.keys.isFolded() && ed.keys.rowCount() == 75 && ed.keys.rowOf(60) && ed.keys.rowOf(62) &&
                   !ed.keys.rowOf(61) && ed.keys.y(60).value_or(-1) >= 0 && ed.keys.y(67).value_or(-1) >= 0,
               "G folds the editor to the scale's 75 key tracks: no C#3; the notes stay in view");
@@ -14577,14 +14637,22 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
               "Fold to Notes over it shows the four keys in use; switched off, the scale's fold is back");
         click(panel.scaleFoldBox());
         check(!ed.scaleFolded() && !ed.keys.isFolded() && ed.keys.y(60).value_or(-1) >= 0, "the header's Scale switch unfolds; the notes are in view");
-        check(ed.highlightScale && ed.keyPressed(key('k')) && !ed.highlightScale, "K switches Highlight Scale off");
+        check(!ed.highlightScale && ed.keyPressed(key('k')) && ed.highlightScale, "K switches Highlight Scale on");
         click(panel.highlightBox());
-        check(ed.highlightScale, "and the header's Highlight switch, on again");
+        check(!ed.highlightScale, "the header's Highlight switch turns it off again");
+        click(panel.highlightBox());
         click(panel.scaleFoldBox());
-        check(ed.scaleFolded(), "folded to the scale again");
+        check(ed.scaleFolded() && ed.highlightScale, "both scale-dependent header controls are active in Scale Mode");
+        const auto sample = highlight.getTopLeft().translated(3, 4);
+        const auto shownPixel = renderedPixel(panel, sample);
         click(panel.scaleModeBox());
-        check(!details().scale.local && !ed.scaleOn() && !ed.scaleFolded() && !ed.keys.isFolded() && undoIs("Deactivate Scale", 1),
-              "Scale Mode switched off: the clip holds no scale, and the fold to it is gone");
+        check(!details().scale.local && !ed.scaleOn() && !ed.scaleFolded() && !ed.keys.isFolded() && undoIs("Deactivate Scale", 1) &&
+                  panel.scaleFoldBox().isEmpty() && panel.highlightBox().isEmpty() && renderedPixel(panel, sample) != shownPixel,
+              "turning Scale Mode off unfolds the notes and removes both scale controls from the header");
+        click(scaleBox);
+        click(highlight);
+        check(!ed.scaleFolded() && ed.highlightScale && !ed.keyPressed(key('k')),
+              "the old header hit areas and K do not change the saved Highlight preference while Scale Mode is off");
         check(root.command(AppCommands::Undo), "undo");
         root.frame();
         check(details().scale.local && ed.scaleOn(), "Undo gives the clip its scale back");
@@ -15274,14 +15342,16 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     {
         using Field = ClipViewPanel::Field;
         const auto kept = [&] { return ViewStateStore(*store).load("clip-view-clip-time"); };
-        check(kept().noteGridNarrow == 0 && kept().highlightScale && kept().noteColours == 0 && kept().quantizeAmount == 100 && kept().quantizeStarts,
+        check(kept().noteGridNarrow == 0 && !kept().highlightScale && kept().noteColours == 0 && kept().quantizeAmount == 100 && kept().quantizeStarts,
               "a window that changed none of the editor's settings holds their defaults");
         ed.time.grid.fixed = false;
         check(ed.keyPressed(key('1', command)) && kept().noteGridNarrow == 1 && ed.keyPressed(key('3', command)) && kept().noteGridTriplet &&
                   ed.keyPressed(key('4', command)) && !kept().noteGridSnap,
               "the grid's keys in the editor are kept as they are pressed");
         check(panel.chooseGrid(16) && kept().noteGridFixed && kept().noteGridFixedQuarters == 0.5, "and the grid's chooser");
-        check(ed.keyPressed(key('k')) && !kept().highlightScale && panel.chooseColours(3) && kept().noteColours == 2, "Highlight Scale and the notes' colours");
+        check(panel.toggleScaleMode() && ed.keyPressed(key('k')) && kept().highlightScale && panel.chooseColours(3) && kept().noteColours == 2,
+              "Highlight Scale in Scale Mode and the notes' colours are kept");
+        check(undo() && !ed.scaleOn(), "restore the clip's original Scale Mode");
         panel.setToolsTab(1);
         panel.mouseDown(pressAt(panel, panel.quantizeEndBox().getCentre().toFloat()));
         panel.mouseUp(pressAt(panel, panel.quantizeEndBox().getCentre().toFloat()));
@@ -15292,11 +15362,11 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         const auto saved = kept();
         WindowState fresh;
         panel.applyState(fresh);
-        check(ed.time.grid.snap && !ed.time.grid.triplet && ed.highlightScale && ed.noteColours == NoteEditor::NoteColours::Clip && panel.quantizeAmount == 100 &&
+        check(ed.time.grid.snap && !ed.time.grid.triplet && !ed.highlightScale && ed.noteColours == NoteEditor::NoteColours::Clip && panel.quantizeAmount == 100 &&
                   panel.quantizeValue() == 0 && !panel.quantizeEnds,
               "the defaults put back in the editor");
         panel.applyState(saved);
-        check(!ed.time.grid.snap && ed.time.grid.triplet && ed.time.grid.fixed && ed.time.grid.fixedQuarters == 0.5 && !ed.highlightScale &&
+        check(!ed.time.grid.snap && ed.time.grid.triplet && ed.time.grid.fixed && ed.time.grid.fixedQuarters == 0.5 && ed.highlightScale &&
                   ed.noteColours == NoteEditor::NoteColours::Pitch && panel.quantizeValue() == 4 && panel.quantizeAmount == 60 && panel.quantizeSwing == 25 &&
                   panel.quantizeEnds && panel.quantizeStarts,
               "a window opening on the kept state has every one of them back");
@@ -15390,11 +15460,11 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         panel.onQuantizeSettings = [&](std::unique_ptr<juce::Component>) { requestedQuantizeSettings = true; };
         check(ed.chooseContextItem(NoteEditor::kGridItems + 31) && !ed.time.grid.snap && ed.chooseContextItem(NoteEditor::kGridItems + 31) && ed.time.grid.snap &&
                   ed.time.grid.narrow == narrow && ed.chooseContextItem(NoteEditor::kFoldToNotes) && ed.folded() &&
-                  ed.chooseContextItem(NoteEditor::kFoldToNotes) && !ed.folded() && ed.chooseContextItem(NoteEditor::kHighlightScale) &&
-                  ed.chooseContextItem(NoteEditor::kHighlightScale) && ed.chooseContextItem(NoteEditor::kQuantizeSettings) &&
+                  ed.chooseContextItem(NoteEditor::kFoldToNotes) && !ed.folded() && !enabled(NoteEditor::kHighlightScale) &&
+                  !ed.chooseContextItem(NoteEditor::kHighlightScale) && ed.chooseContextItem(NoteEditor::kQuantizeSettings) &&
                   requestedQuantizeSettings &&
                   !ed.chooseContextItem(999),
-              "the grid's submenu, the folds, Highlight Scales and Quantize Settings from the menu");
+              "the note menu acts on grid, Fold and Quantize, with Highlight disabled outside Scale Mode");
         panel.onQuantizeSettings = {};
         panel.setToolsTab(0);
         ed.select({});
@@ -15521,9 +15591,9 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         check(active(C::FoldToNotes) && ticked(C::FoldToNotes) == wasFolded && root.command(C::FoldToNotes) && ed.folded() != wasFolded &&
                   ticked(C::FoldToNotes) != wasFolded && root.command(C::FoldToNotes) && ed.folded() == wasFolded,
               "View > Fold to Notes folds the editor on screen, with the keyboard anywhere, and is ticked while it is folded");
-        check(active(C::FoldToScale) == ed.scaleOn() && active(C::HighlightScales) && ticked(C::HighlightScales) == wasHighlit &&
-                  root.command(C::HighlightScales) && ed.highlightScale != wasHighlit && root.command(C::HighlightScales) && ed.highlightScale == wasHighlit,
-              "Fold to Scale is greyed without a scale of the clip's own; Highlight Scales is thrown and ticked the same way");
+        check(!ed.scaleOn() && !active(C::FoldToScale) && !active(C::HighlightScales) && !ticked(C::HighlightScales) &&
+                  !root.command(C::FoldToScale) && !root.command(C::HighlightScales) && ed.highlightScale == wasHighlit,
+              "both View menu commands are disabled while Scale Mode is off");
         check(active(C::DrawMode) && ticked(C::DrawMode) == wasDrawing && root.command(C::DrawMode) && ed.drawMode() != wasDrawing && ticked(C::DrawMode) != wasDrawing &&
                   root.command(C::DrawMode) && ed.drawMode() == wasDrawing,
               "Options > Draw Mode switches the editor's Draw Mode and is ticked while it is on");
@@ -38187,6 +38257,7 @@ int main(int argc, char **argv) {
     trace("clipViewFields", [&] { clipViewFields(commands, temp.path()); });
     trace("clipViewTools", [&] { clipViewTools(commands, temp.path()); });
     trace("clipViewMore", [&] { clipViewMore(commands, temp.path()); });
+    trace("noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
     trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
     trace("clipViewClipTime", [&] { clipViewClipTime(commands, temp.path()); });
     trace("clipViewMulti", [&] { clipViewMulti(commands, temp.path()); });
