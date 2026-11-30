@@ -21,7 +21,6 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/warp_commands.hpp"
@@ -20368,8 +20367,8 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     if (!document)
         return;
     auto &store = document->store();
-    if (store.db().execAndGet("SELECT count(*) FROM sqlite_master WHERE name='clip_volume_envelopes'").getInt() == 0)
-        store.db().exec(std::string(kClipVolumeSchemaSql));
+    check(store.db().execAndGet("SELECT count(*) FROM sqlite_master WHERE name='clip_volume_envelopes'").getInt() == 1,
+          "a project made by the window stores clip volume curves");
     const auto wav = dir / "curve-source.wav";
     {
         std::vector<float> samples(48000);

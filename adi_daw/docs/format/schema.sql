@@ -1,6 +1,6 @@
 -- ============================================================================
 --  ADI DAW  —  .adi project format
---  Normative schema, version 1.23 (prior minors frozen under history/)
+--  Normative schema, version 1.24 (prior minors frozen under history/)
 --
 --  This file is executable and is verified by tools/validate_schema.py on
 --  every commit. If you change it, run that script.
@@ -24,7 +24,7 @@
 -- ============================================================================
 
 PRAGMA application_id = 1094994225;   -- 0x41444931 = 'ADI1'
-PRAGMA user_version   = 1023;         -- schema_major*1000 + schema_minor
+PRAGMA user_version   = 1024;         -- schema_major*1000 + schema_minor
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
 
@@ -41,7 +41,7 @@ CREATE TABLE adi_meta (
 -- user_version remains authoritative.
 INSERT INTO adi_meta(key, value) VALUES
     ('schema_major',        '1'),
-    ('schema_minor',        '23'),
+    ('schema_minor',        '24'),
     ('project_uuid',        ''),      -- stable identity across Save As
     ('created_utc',         ''),
     ('created_by',          ''),      -- "ADI DAW 0.1.0 (win32-x64)"
@@ -1176,3 +1176,86 @@ CREATE TABLE history_origin_root (
     id INTEGER PRIMARY KEY CHECK(id=1),
     root_seq INTEGER NOT NULL REFERENCES history_roots(seq)
 ) STRICT;
+
+-- ============================================================================
+--  Schema 1.24: the fade system's stored part (ADR-0272, ADR-0273, ADR-0278)
+-- ============================================================================
+
+-- Auto Fades. An optional project row at id=0 with no track, and optional
+-- track rows with id=track_id. An absent track row inherits the project; with
+-- no project row all three switches are off. A track's row goes with the track.
+CREATE TABLE auto_fade_settings (
+    id                   INTEGER PRIMARY KEY,
+    track_id             INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
+    fade_in              INTEGER NOT NULL CHECK(fade_in IN (0,1)),
+    fade_out             INTEGER NOT NULL CHECK(fade_out IN (0,1)),
+    crossfade            INTEGER NOT NULL CHECK(crossfade IN (0,1)),
+    in_milliseconds      REAL NOT NULL CHECK(in_milliseconds > 0 AND in_milliseconds <= 1.7976931348623157e308),
+    out_milliseconds     REAL NOT NULL CHECK(out_milliseconds > 0 AND out_milliseconds <= 1.7976931348623157e308),
+    law                  TEXT NOT NULL CHECK(law IN ('equalPower','equalGain')),
+    CHECK(id = coalesce(track_id,0) AND (track_id IS NULL OR track_id > 0))
+) STRICT;
+
+-- Clip Volume. One versioned CBOR record per clip with authored points. Gain
+-- is in dB; increasing fractional frame coordinates refer to the forward
+-- original file. Trim, placement and Warp changes keep those file coordinates,
+-- including when Auto-Warp changes the playback window. An absent row means
+-- unit gain.
+--
+-- The project marker tells a reader without this table that ignoring the rows
+-- would change playback, and its min_reader names this minor (SPEC 9.1). The
+-- side-table triggers cover captured row edits, Undo/Redo and cascade deletes
+-- as well as the direct set-volume operation.
+CREATE TABLE clip_volume_envelopes (
+    clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+    data BLOB NOT NULL
+) STRICT;
+
+CREATE TRIGGER clip_volume_mark_essential
+AFTER INSERT ON clip_volume_envelopes
+BEGIN
+    INSERT INTO extensions(ns,key,criticality,min_reader)
+    VALUES('org.adidaw.clip-volume','envelopes','essential',1024)
+    ON CONFLICT DO UPDATE SET criticality=excluded.criticality,
+        min_reader=max(extensions.min_reader,excluded.min_reader)
+    WHERE extensions.criticality<>excluded.criticality;
+END;
+
+CREATE TRIGGER clip_volume_unmark_essential
+AFTER DELETE ON clip_volume_envelopes
+WHEN NOT EXISTS (SELECT 1 FROM clip_volume_envelopes)
+BEGIN
+    DELETE FROM extensions
+    WHERE ns='org.adidaw.clip-volume' AND key='envelopes' AND scope_kind='project' AND scope_id IS NULL;
+END;
+
+-- Authored fade shapes. No un-authored shape needs a row, and either side can
+-- keep the legacy fade law while the opposite side has its own shape.
+--
+-- The essential marker warns a reader that would omit the authored shapes. It
+-- follows the rows through captured edits and cascaded clip deletion as well
+-- as direct fades. While either side remains on any clip, the marker stays.
+CREATE TABLE clip_fade_shapes (
+    clip_id   INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+    in_shape  BLOB,
+    out_shape BLOB,
+    CHECK(in_shape IS NOT NULL OR out_shape IS NOT NULL)
+) STRICT;
+
+CREATE TRIGGER clip_fade_shapes_mark_essential
+AFTER INSERT ON clip_fade_shapes
+BEGIN
+    INSERT INTO extensions(ns,key,criticality,min_reader)
+    VALUES('org.adidaw.clip-fade-shapes','shapes','essential',1024)
+    ON CONFLICT DO UPDATE SET criticality=excluded.criticality,
+        min_reader=max(extensions.min_reader,excluded.min_reader)
+    WHERE extensions.criticality<>excluded.criticality;
+END;
+
+CREATE TRIGGER clip_fade_shapes_unmark_essential
+AFTER DELETE ON clip_fade_shapes
+WHEN NOT EXISTS (SELECT 1 FROM clip_fade_shapes)
+BEGIN
+    DELETE FROM extensions
+    WHERE ns='org.adidaw.clip-fade-shapes' AND key='shapes' AND scope_kind='project' AND scope_id IS NULL;
+END;

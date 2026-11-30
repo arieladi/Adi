@@ -234,21 +234,21 @@ const std::vector<MigrationStep>& migrationSteps() {
         {21, {"history_roots", "history_origin_root"}},
         {22, {"routing_key_taps"}},
         {23, {"routing_send_taps"}}, // ADR-0245 d10: a tap on an individual send
+        // 1.24 (ADR-0272, ADR-0278): the fade system's stored part. Three
+        // empty tables and the two pairs of marker triggers; no existing
+        // clip gains a curve, a shape or an Auto Fades setting.
+        {24, {"auto_fade_settings", "clip_volume_envelopes", "clip_volume_mark_essential",
+              "clip_volume_unmark_essential", "clip_fade_shapes", "clip_fade_shapes_mark_essential",
+              "clip_fade_shapes_unmark_essential"}},
         };
-        // The Session branch stages the exact 1.26 DDL over 1.23 in tests.
-        // Only the real format bump activates this step. The contiguous
-        // registry and frozen-history checks still require 1.24 and 1.25.
+        // The Session branch stages its exact DDL over the released schema in
+        // tests. Only the real format bump to its minor activates this step.
         if constexpr (kUserVersion >= kSessionSchemaUserVersion)
             released.push_back({kSessionSchemaUserVersion % 1000,
                 {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
                  "clip_slots_validate_insert", "clip_slots_validate_update",
                  "clips_validate_session_insert", "clips_validate_session_update",
                  "scenes_delete_clips"}});
-        if constexpr (kUserVersion >= kFadeSchemaUserVersion)
-            released.push_back({kFadeSchemaUserVersion % 1000,
-                {"auto_fade_settings", "clip_volume_envelopes", "clip_volume_mark_essential",
-                 "clip_volume_unmark_essential", "clip_fade_shapes", "clip_fade_shapes_mark_essential",
-                 "clip_fade_shapes_unmark_essential"}});
         return released;
     }();
     return steps;

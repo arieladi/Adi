@@ -7,7 +7,6 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/engine/clip_update_rate.hpp"
 #include "adi/engine/launch_capture.hpp"
 #include "adi/engine/launch_gain_edits.hpp"
@@ -231,7 +230,6 @@ void proof(bool captureClock, bool clipVolume = false) {
     }
     const clip_volume::Envelope volume{{0, -12, .7}, {150, 4, -0.5}, {300, 12}};
     if (clipVolume) {
-        project.store->db().exec(std::string(kClipVolumeSchemaSql));
         require(OpJournal(*project.store).commit(clip_volume::set(11, volume)).ok,
                 "author an editable Session curve before capturing the performance");
     }

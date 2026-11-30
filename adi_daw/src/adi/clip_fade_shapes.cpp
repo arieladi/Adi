@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_fade_shapes.hpp"
 
-#include "adi/clip_fade_shapes_schema_sql.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/schema_trigger.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <limits>
 #include <stdexcept>
@@ -108,11 +108,6 @@ void write(SQLite::Database& db, std::int64_t clipId, const Sides& shapes) {
 
 bool isKnownTrigger(std::string_view name, std::string_view sql) noexcept {
     if (name != "clip_fade_shapes_mark_essential" && name != "clip_fade_shapes_unmark_essential") return false;
-    constexpr std::string_view prefix = "CREATE TRIGGER ";
-    const auto position = kClipFadeShapesSchemaSql.find(name);
-    if (position == std::string_view::npos || position < prefix.size()) return false;
-    const auto start = position - prefix.size();
-    const auto finish = kClipFadeShapesSchemaSql.find("END;", position);
-    return finish != std::string_view::npos && sql == kClipFadeShapesSchemaSql.substr(start, finish + 3 - start);
+    return detail::matchesSchemaTrigger(name, sql);
 }
 } // namespace adi::clip_fade_shapes

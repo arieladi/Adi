@@ -297,26 +297,6 @@ add_custom_command(
     COMMENT "Embedding reserved Session schema"
     VERBATIM)
 
-set(ADI_CLIP_VOLUME_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
-set(ADI_CLIP_VOLUME_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_volume_schema_sql.hpp")
-add_custom_command(
-    OUTPUT "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
-    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_VOLUME_SCHEMA_SQL} -DOUT=${ADI_CLIP_VOLUME_SCHEMA_HPP}
-            -DSYMBOL=kClipVolumeSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    DEPENDS "${ADI_CLIP_VOLUME_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    COMMENT "Embedding pending clip volume schema"
-    VERBATIM)
-
-set(ADI_CLIP_FADE_SHAPES_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-fade-shapes.sql")
-set(ADI_CLIP_FADE_SHAPES_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_fade_shapes_schema_sql.hpp")
-add_custom_command(
-    OUTPUT "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
-    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL} -DOUT=${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}
-            -DSYMBOL=kClipFadeShapesSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    DEPENDS "${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    COMMENT "Embedding pending manual fade shape schema"
-    VERBATIM)
-
 add_library(adi_core STATIC
     src/adi/applied_batches.cpp
     src/adi/appdata.cpp
@@ -508,8 +488,6 @@ add_library(adi_core STATIC
     src/adi/textproj_store.cpp
     "${ADI_SCHEMA_HPP}"
     "${ADI_SESSION_SCHEMA_HPP}"
-    "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
-    "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
 )
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)
@@ -2501,9 +2479,7 @@ add_executable(adi_clip_playback_tests tests/test_clip_playback.cpp)
 target_link_libraries(adi_clip_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_clip_playback_tests COMMAND adi_clip_playback_tests)
 target_compile_definitions(adi_clip_playback_tests PRIVATE
-    ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode"
-    ADI_AUTO_FADES_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-auto-fades.sql"
-    ADI_SMOOTH_COMP_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
+    ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode")
 set_tests_properties(adi_clip_playback_tests PROPERTIES TIMEOUT 600)
 
 # ADR-0207 d2: 64-bit summing at every mix point, Live's Fact Sheet case.
