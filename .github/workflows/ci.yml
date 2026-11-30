@@ -58,6 +58,11 @@ on:
       # ADR reservation table that validate_schema.py reads (check 8)
       - '!adi_daw/collab/**'
       - 'adi_daw/collab/README.md'
+      # and except the landing tools, which decide what reaches main, and the
+      # parity sheets with their floors, which validate_parity.py reads: a
+      # change to either starts this workflow (the `validators` job tests both)
+      - 'adi_daw/collab/win/tools/**'
+      - 'adi_daw/collab/window/parity-*'
       - '.github/workflows/ci.yml'
       - '.github/scripts/check_spec_layout.py'
       - '.github/scripts/markdown_only.sh'
@@ -72,6 +77,11 @@ on:
       # ADR reservation table that validate_schema.py reads (check 8)
       - '!adi_daw/collab/**'
       - 'adi_daw/collab/README.md'
+      # and except the landing tools, which decide what reaches main, and the
+      # parity sheets with their floors, which validate_parity.py reads: a
+      # change to either starts this workflow (the `validators` job tests both)
+      - 'adi_daw/collab/win/tools/**'
+      - 'adi_daw/collab/window/parity-*'
       - '.github/workflows/ci.yml'
       - '.github/scripts/check_spec_layout.py'
       - '.github/scripts/markdown_only.sh'
@@ -279,6 +289,14 @@ jobs:
           fi
           echo "ran $found validators"
 
+      # The landing tools decide which pull request reaches main, and nothing
+      # tested them on a change: collab/ is outside this workflow's paths,
+      # except for the two lines `on:` now carries for them. The table is
+      # plain Python with no network. One Python per system is enough for it.
+      - name: the landing tools pass their own test table
+        if: matrix.python == '3.13'
+        run: python adi_daw/collab/win/tools/test_land_checks.py
+
   # ---------------------------------------------------------------------------
   # The real build: configure, compile, run adi_tests, then check the sizes this
   # compiler produced against the sizes SPEC.md publishes.
@@ -363,6 +381,7 @@ jobs:
       # #421), while the clang legs, lighter per file, still passed. One
       # compiler per processor builds the same tree without the cliff.
       - name: Build
+        id: build
         run: |
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
           cmake --build adi_daw/build --config Debug --parallel "$jobs"
@@ -451,12 +470,19 @@ jobs:
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
           echo "running the suites $jobs at a time"
           ctest --test-dir adi_daw/build --build-config Debug --output-on-failure \
-                --timeout 600 --parallel "$jobs"
+                --no-tests=error --timeout 600 --parallel "$jobs"
 
       # The Visual Studio generator puts binaries in build/Debug/, everything
       # else puts them in build/. Resolve it once, loudly, rather than letting a
       # later step skip silently because its `if [ -x ... ]` was false.
+      #
+      # THE THREE STEPS BELOW RUN EVEN WHEN adi_tests FAILED. A red suite used
+      # to skip them, so for the days main's suites were red nothing compared
+      # SPEC 6.3 with any binary. They need the build, not the suites: they run
+      # when the Build step passed and the run was not cancelled. The job still
+      # ends red, because the failed step stays failed.
       - name: Locate adi_tool
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           for cand in adi_daw/build/adi_tool \
@@ -474,6 +500,7 @@ jobs:
           exit 1
 
       - name: Record the layouts this ABI compiled
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           "$ADI_TOOL" layout
@@ -485,6 +512,7 @@ jobs:
       # a third-party implementer reads. This step is the only thing in the tree
       # that compares the document against the binary.
       - name: SPEC 6.3 sizes match this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           python3 .github/scripts/check_spec_layout.py "$ADI_TOOL"
@@ -601,6 +629,9 @@ jobs:
   strict:
     name: '${{ matrix.name }}'
     runs-on: ${{ matrix.os }}
+    # A healthy sweep takes 31 to 41 minutes (main, 30 November). Before this
+    # line a hang held the runner to GitHub's six-hour limit.
+    timeout-minutes: 120
     needs: plan
     # Skipped for a pull request of Markdown no leg reads (plan's `code` is 'false').
     if: needs.plan.outputs.code != 'false'
@@ -638,7 +669,14 @@ jobs:
       # to third_party/ too, and sqlite3.c is a 250k-line amalgamation that has
       # never promised to be warning-free under our flag set. Our code is what
       # this gates.
+      #
+      # THREE STEPS SINCE 30 NOVEMBER, where there was one. In one step a red
+      # suite ended the script, and the fuzz harnesses below it were never
+      # compiled. Now the build, the suites and the fuzz compile each report,
+      # and each has a time limit of its own.
       - name: No warnings in our own code, and a hardened library under it
+        id: build
+        timeout-minutes: 60
         env:
           CXX: ${{ matrix.cxx }}
           HARDEN: ${{ matrix.harden }}
@@ -654,26 +692,43 @@ jobs:
           # Counted, as the Build step above says why.
           cmake --build build-strict --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 
-          # Every registered test, run -- not merely compiled. In parallel and
-          # counted, as the adi_tests step in the build job says why.
-          ctest --test-dir build-strict --output-on-failure \
-                --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+      # Every registered test, run -- not merely compiled. In parallel and
+      # counted, as the adi_tests step in the build job says why, and bounded
+      # the same way: --timeout names a hung test, timeout-minutes ends a hang
+      # outside any test.
+      - name: Every registered test, on the hardened library
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          ctest --test-dir build-strict --output-on-failure --no-tests=error \
+                --timeout 600 --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 
           # The gate is only as good as its coverage, so say what it covered.
           # A target count that quietly drops is the failure mode this job has
           # already had once.
-          n=$(ctest --test-dir build-strict -N | grep -c "^  Test +#" || true)
+          n=$(ctest --test-dir build-strict -N | grep -c 'Test *#' || true)
           echo "ok    every target built warning-free at -Werror; $n test binaries run"
 
-          # Fuzz harnesses are NOT in that build: ADI_BUILD_FUZZERS is off by
-          # default and clang-gated, so they are compiled by exactly one job, on
-          # one compiler, against one standard library. That is how a
-          # `std::memcpy` with no <cstring> reached CI -- fine on libc++, a hard
-          # error on libstdc++, and invisible to every leg but the fuzz one.
-          #
-          # They define LLVMFuzzerTestOneInput rather than main, so they cannot
-          # be linked here. They can be compiled, and that is the half that
-          # catches this.
+      # Fuzz harnesses are NOT in that build: ADI_BUILD_FUZZERS is off by
+      # default and clang-gated, so they are compiled by exactly one job, on
+      # one compiler, against one standard library. That is how a
+      # `std::memcpy` with no <cstring> reached CI -- fine on libc++, a hard
+      # error on libstdc++, and invisible to every leg but the fuzz one.
+      #
+      # They define LLVMFuzzerTestOneInput rather than main, so they cannot
+      # be linked here. They can be compiled, and that is the half that
+      # catches this.
+      #
+      # It runs although a suite above failed, and not when the build failed
+      # or the run was cancelled. The job still ends red on a failed suite.
+      - name: Fuzz harnesses compile on this standard library
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          CXX: ${{ matrix.cxx }}
+          HARDEN: ${{ matrix.harden }}
+        run: |
+          set -euo pipefail
           W="-std=c++20 -Wall -Wextra -Wpedantic -Wcast-align -Wconversion"
           W="$W -Wsign-conversion -Wno-unused-parameter -Werror -Iadi_daw/src"
           harnesses=0
@@ -981,7 +1036,7 @@ jobs:
           fi
           ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=1 \
             ctest --test-dir adi_daw/build-asan -R "$re" --output-on-failure \
-                  --timeout 900
+                  --no-tests=error --timeout 900
 
   # ---------------------------------------------------------------------------
   # JUCE-ON. One job, deliberately, and NOT required.
@@ -1038,11 +1093,19 @@ jobs:
           echo "ADI_JOBS=$jobs" >> "$GITHUB_ENV"
           echo "building with -j$jobs"
 
+      # ADI_ENABLE_DF_E21_ACCEPTANCE registers adi_df_e21_host_acceptance, the
+      # plug-in position-and-tempo acceptance. Windows only: its CMake file
+      # stops the configure anywhere else. It was never switched on here, so
+      # the filter of the research step below named a test that did not
+      # exist. On the build PC, on main of 30 November, it ran 12 cases and
+      # 197018 checks with none failing.
       - name: Configure and build the probe
         run: |
           set -euo pipefail
+          e21=-DADI_ENABLE_DF_E21_ACCEPTANCE=OFF
+          if [ "$RUNNER_OS" = Windows ]; then e21=-DADI_ENABLE_DF_E21_ACCEPTANCE=ON; fi
           cmake -S adi_daw -B adi_daw/build-juce \
-                -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_ACCEPTANCE=ON
+                -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_ACCEPTANCE=ON "$e21"
           cmake --build adi_daw/build-juce --config Debug \
                 --target adi_audio_probe --parallel "$ADI_JOBS"
           cmake --build adi_daw/build-juce --config Debug \
@@ -1064,17 +1127,59 @@ jobs:
           set -euo pipefail
           cmake --build adi_daw/build-juce --config Debug \
                 --target adi_acceptance_wts01_vst3 --parallel "$ADI_JOBS"
+          re='^adi_acceptance_wts01_vst3$'
+          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 1 ]; then
+            echo "::error::expected 1 test to match, found $n"
+            exit 1
+          fi
           ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
-                -R '^adi_acceptance_wts01_vst3$'
+                -R "$re"
 
+      # Counted: five tests. Before 30 November the filter matched four and
+      # the step passed, the position-and-tempo acceptance being the one that
+      # never ran (see the Configure step).
       - name: Build and check research diagnostics and transport oracle
         if: runner.os == 'Windows'
         run: |
           set -euo pipefail
           cmake --build adi_daw/build-juce --config Debug \
                 --target adi_research_probe_targets adi_df_e21_acceptance --parallel "$ADI_JOBS"
+          re='^(adi_research_(clap|vst3|time)_selftest|adi_df_e21_(oracle|host_acceptance))$'
+          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 5 ]; then
+            echo "::error::expected 5 tests to match, found $n"
+            exit 1
+          fi
           ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
-                -R '^(adi_research_(clap|vst3|time)_selftest|adi_df_e21_(oracle|host_acceptance))$'
+                -R "$re"
+
+      # The four plug-in suites: the VST3 key and its events (adi_vst3_key_tests),
+      # the scanner against the fixture VST3 (adi_vst3_scanner_tests), the
+      # scanner's Windows path and replacement cases
+      # (adi_scanner_case_sequence_tests, registered on Windows only) and the
+      # player's render (adi_play_render_tests). They need JUCE, so the legs
+      # without it never register them, and before 30 November no step here
+      # built or ran them. On Windows, where the build PC proved all four on
+      # main; the Mac's run of the three it registers is owed. Counted, as the
+      # ASan leg's suites are.
+      - name: Build and run the four plug-in suites
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cmake --build adi_daw/build-juce --config Debug \
+                --target adi_vst3_key_tests adi_vst3_scanner_tests \
+                         adi_scanner_case_sequence_tests adi_play_render_tests \
+                --parallel "$ADI_JOBS"
+          re='^adi_(vst3_key|vst3_scanner|scanner_case_sequence|play_render)_tests$'
+          n=$(ctest --test-dir adi_daw/build-juce -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 4 ]; then
+            echo "::error::expected 4 plug-in suites to match, found $n"
+            exit 1
+          fi
+          ctest --test-dir adi_daw/build-juce -C Debug --output-on-failure --no-tests=error \
+                --timeout 600 -R "$re"
 
       - name: Locate the probe
         run: |
@@ -1411,7 +1516,7 @@ jobs:
         run: |
           jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
           ctest --test-dir adi_daw/build-pd64 --output-on-failure \
-                --timeout 600 --parallel "$jobs"
+                --no-tests=error --timeout 600 --parallel "$jobs"
 
   # ---------------------------------------------------------------------------
   # gate -- the one check that says whether this run proved the change.

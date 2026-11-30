@@ -90,7 +90,9 @@ jobs:
           cmake --build build-probe --parallel "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" \
                 --target "${targets[@]}"
 
+      # --no-tests=error: an expression that matches no test fails the run. Without
+      # it a mistyped expression ran nothing and the probe reported success.
       - name: Run the matching tests
         env:
           TESTS: ${{ inputs.tests }}
-        run: ctest --test-dir build-probe --output-on-failure --timeout 600 -R "$TESTS"
+        run: ctest --test-dir build-probe --output-on-failure --no-tests=error --timeout 600 -R "$TESTS"
