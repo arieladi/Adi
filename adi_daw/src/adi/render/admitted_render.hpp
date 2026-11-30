@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
 
 namespace adi::render::detail {
