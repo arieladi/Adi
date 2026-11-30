@@ -345,7 +345,9 @@ while :; do
     2) [ -n "$dry" ] || exit 1; would_stop=1; echo "DRY RUN: would STOP here; reading on" ;;
     esac
     if [ -n "$dry" ]; then
-      sh "$SP/merge_stack.sh" --dry-run --sha "$sha" "$n"
+      # Its dry run ends non-zero when it can see that the real one would stop: the head moved, or
+      # N conflicts with main. Then nothing would merge, and this must not answer "would land".
+      sh "$SP/merge_stack.sh" --dry-run --sha "$sha" "$n" || { echo "DRY RUN: merge_stack.sh would stop, so #$n would not merge"; exit 1; }
       echo "DRY RUN: after the merge it would wait for main's own run on the merge commit, print it leg by leg, and exit non-zero unless every leg is green"
       [ -z "$would_stop" ] || exit 1
       exit 0

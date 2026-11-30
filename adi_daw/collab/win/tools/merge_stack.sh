@@ -24,7 +24,8 @@
 # many commits of main the head lacks, and waits for main's own run after the merge, which is the
 # first build of the two together.
 #
-# --dry-run prints what it would do and changes nothing.
+# --dry-run prints what it would do and changes nothing. It ends 1 where it can see that the real
+# run would stop: another head than SHA, or a pull request into main that conflicts with main.
 R=arieladi/Adi
 usage() {
   echo "usage: merge_stack.sh [--dry-run] --sha SHA N" >&2
@@ -117,6 +118,12 @@ for n in $prs; do
   done
   if [ -n "$dry" ]; then
     echo "DRY RUN: $n reads ${m:-unreadable} against its base $base; anything but MERGEABLE against main would stop"
+    # Against main that answer is the one the real run gets, so a conflict is a stop to say now.
+    # Against another base it says nothing about main, and UNKNOWN is GitHub still working it out.
+    if [ "$base" = main ] && [ -n "$m" ] && [ "$m" != MERGEABLE ] && [ "$m" != UNKNOWN ]; then
+      echo "DRY RUN: would STOP: $n is $m against main, so nothing would merge"
+      exit 1
+    fi
     echo "DRY RUN: would run: gh pr merge $n --repo $R --merge --delete-branch=false --match-head-commit $want"
     echo "DRY RUN: would then read its state, its base and its merge commit, and stop unless MERGED into main"
     continue

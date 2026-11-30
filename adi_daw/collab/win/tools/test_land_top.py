@@ -437,6 +437,27 @@ def cases():
                 f"would retarget {N} from {t.STACK} to main" in r.out
                 and f"--match-head-commit {HEAD}" in r.out),
            ], None)
+    clash = {"mergeable": "CONFLICTING"}
+    yield ("merge_stack.sh on a pull request that conflicts with main: stops, and its dry run says stop",
+           "merge_stack.sh", ["--sha", HEAD, N], state(pr=clash), lambda r: [
+               ("exit 1", r.rc == 1), ("no call changed anything", r.writes == []),
+               ("it says why", f"STOP: {N} is CONFLICTING" in r.out),
+           ], 1)
+    yield ("green checks on a pull request that conflicts with main: nothing merges, and a dry run "
+           "does not answer 'would land'",
+           "land_top.sh", [N], state(pr=clash), lambda r: [
+               ("exit 1", r.rc == 1), ("no call changed anything", r.writes == []),
+               ("it says why", f"STOP: {N} is CONFLICTING" in r.out
+                and f"STOP: {N} did not merge (OPEN)" in r.out),
+           ], 1)
+    yield ("a stack top that reads CONFLICTING against the branch below: a dry run cannot tell, and "
+           "does not say stop",
+           "merge_stack.sh", ["--dry-run", "--sha", HEAD, N], state(pr=dict(top, **clash)), lambda r: [
+               ("exit 0", r.rc == 0), ("no call changed anything", r.writes == []),
+               ("it says what it read, and the retarget it would make",
+                f"reads CONFLICTING against its base {t.STACK}" in r.out
+                and f"would retarget {N} from {t.STACK} to main" in r.out),
+           ], None)
 
     # --- already merged, and usage -------------------------------------------
     merged = state(pr={"state": "MERGED", "mergeCommit": {"oid": t.SHA_B}})
@@ -511,7 +532,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 184
+CHECKS_PER_SHELL = 198
 
 
 if __name__ == "__main__":
