@@ -243,8 +243,14 @@ int testRender(const std::string& path, std::uint16_t port, bool expectDisconnec
     leading.beginSample = 0;
     leading.endSample = 32;
     leading.source.trackId = 1;
-    const auto localPlaceholder = render::renderWav(leading, {});
+    bool warnedAboutLocal = false;
+    render::Control observed;
+    observed.onWarning = [&](const std::string& warning) {
+        warnedAboutLocal = warning.find(fixtureName) != std::string::npos;
+    };
+    const auto localPlaceholder = render::renderWav(leading, {}, observed);
     require(localPlaceholder.state == render::JobState::Completed, localPlaceholder.error);
+    require(warnedAboutLocal, "the leading-silence export names the unavailable local effect");
     {
         audio::WavReader wave(localPlaceholder.output);
         std::array<float, 64> pcm{};

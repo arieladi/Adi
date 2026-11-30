@@ -9,6 +9,7 @@
 #include "adi/render/queue.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/render/host_dispatch.hpp"
+#include "adi/audio/aac_codec.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/history.hpp"
@@ -112,8 +113,10 @@ struct Fixture {
             const auto name = media::pathUtf8(p.path().filename());
             if (name.starts_with(".adi-export-") || name.starts_with(".adi-freeze-")) return false;
         }
-        for (const auto& p : fs::directory_iterator(dir.path()/"out"))
-            if (media::pathUtf8(p.path().filename()).starts_with(".adi-render-")) return false;
+        for (const auto& p : fs::directory_iterator(dir.path()/"out")) {
+            const auto name = media::pathUtf8(p.path().filename());
+            if (name.starts_with(".adi-render-") || name.starts_with(".adi-ni-")) return false;
+        }
         return true;
     }
 };
@@ -322,6 +325,7 @@ void openEditorState() {
 // A plug-in that plays but cannot be loaded a second time is named.
 void secondInstance() {
     Fixture f; f.effect();
+    f.recordSourceHash();
     auto pinned = PinnedProject::capture(*f.store);
     auto refusing = [](const DeviceRequest& request, std::string& error) -> std::unique_ptr<device::DeviceInstance> {
         if (request.exporting) error = "only one instance may run on this computer";
@@ -336,10 +340,32 @@ void secondInstance() {
           !fs::exists(f.dir.path()/"out"/"single-instance.wav"),
           "a playing plug-in that refuses a second instance stops the export, named with its reason");
     job.playingDevices.clear();
+    const auto unavailable = [](const Result& result, const fs::path& output) {
+        return result.state == JobState::Failed && result.error.find("Delay") != std::string::npos &&
+               result.error.find("only one instance may run on this computer") != std::string::npos &&
+               result.framesWritten == 0 && !fs::exists(output);
+    };
+    job.nameTemplate = "missing-without-warning";
+    check(unavailable(renderWav(job, refusing), job.directory/"missing-without-warning.wav"),
+          "direct foreground WAV refuses an unavailable plug-in by name without a warning observer");
+    if (audio::aacEncoderAvailable()) {
+        auto ni = job;
+        ni.nameTemplate = "missing-without-warning-ni";
+        ni.endSample = 3977;
+        ni.niStems = NiStems{{{{1, OfflineTap::PostFader}, "Audio", ""}}, 256000};
+        check(unavailable(renderNiStems(ni, refusing), ni.directory/"missing-without-warning-ni.stem.mp4"),
+              "direct foreground NI Stems refuses an unavailable plug-in by name without a warning observer");
+    } else {
+        std::puts("NI unavailable-plug-in case skipped because the native AAC encoder is unavailable");
+    }
     job.nameTemplate = "missing-in-playback";
-    const auto missing = renderWav(job, refusing);
-    check(missing.state == JobState::Completed && matches(read(missing,866),137,1),
-          "a plug-in missing in playback too is bypassed in the file, as in playback (SC-395)");
+    Control observed;
+    std::vector<std::string> warnings;
+    observed.onWarning = [&](const std::string& warning) { warnings.push_back(warning); };
+    const auto missing = renderWav(job, refusing, observed);
+    check(missing.state == JobState::Completed && matches(read(missing,866),137,1) &&
+          warnings.size() == 1 && warnings.front().find("Delay") != std::string::npos,
+          "a plug-in missing in playback too can be bypassed in the file with a named warning (SC-395)");
     job.playingDevices = {1};
     job.nameTemplate = "out-of-memory";
     const auto full = renderWav(job, [](const DeviceRequest& request, std::string&) -> std::unique_ptr<device::DeviceInstance> {

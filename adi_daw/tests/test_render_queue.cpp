@@ -405,7 +405,7 @@ void missingSources() {
 
     f.store->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
                        "VALUES(2,'device',1,'enabled',1,'enum');");
-    const auto pendingActivator = renderWav(f.job("missing-plugin-activator"), {});
+    const auto pendingActivator = renderWav(f.job("missing-plugin-activator"), {}, foreground);
     check(matches(read(pendingActivator,866),137) && f.noStage(),
           "a saved Activator lane waits for an unavailable local effect during export");
 
@@ -426,17 +426,17 @@ void missingSources() {
         update.bind(2, media::pathUtf8(oldMedia));
         update.exec();
     }
-    check(matches(read(renderWav(f.job("moved-and-missing"),{}),866),137),
+    check(matches(read(renderWav(f.job("moved-and-missing"),{},foreground),866),137),
           "a missing moved sample is silent after both saved locations are checked");
     fs::create_directory(oldMedia.parent_path());
     std::ofstream(oldMedia) << "Different sample";
-    const auto changed = renderWav(f.job("moved-but-changed"),{});
+    const auto changed = renderWav(f.job("moved-but-changed"),{},foreground);
     check(changed.state == JobState::Failed && changed.error.find("hash mismatch") != std::string::npos,
           "an existing moved sample with different content remains an export error");
     fs::remove(oldMedia);
 
     f.store->db().exec("UPDATE audio_clips SET formant_shift=1 WHERE clip_id=1;");
-    const auto unsupported=renderWav(f.job("unsupported"),{});
+    const auto unsupported=renderWav(f.job("unsupported"),{},foreground);
     check(unsupported.state==JobState::Failed && unsupported.error.find("unwarped formant shift unsupported")!=std::string::npos &&
           !fs::exists(unsupported.output) && f.noStage(),
           "an unsupported setting on a clip with available media still stops export");

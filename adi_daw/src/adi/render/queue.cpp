@@ -111,13 +111,13 @@ void appendAdmissionError(Result& result, const std::string& message) {
     result.admissionError += message;
 }
 
-void unavailableDevices(const engine::Session& session, const Job& job, OfflineAdmission admission,
+void unavailableDevices(const engine::Session& session, const Job& job, const Control& control,
                         std::vector<std::string>& blocking, Result& result) {
     if (!session.stats().placeholders) return;
     const auto& model = session.model();
     const auto tracks = offlineTracks(model, std::span(&job.source, 1));
-    const bool background = admission == OfflineAdmission::Background;
-    auto& messages = background ? blocking : result.warnings;
+    const bool allowBypass = control.offlineAdmission == OfflineAdmission::Foreground && control.onWarning;
+    auto& messages = allowBypass ? result.warnings : blocking;
     for (std::size_t i = 0; i < session.entryCount(); ++i) {
         const auto& entry = session.entryAt(i);
         if (!entry.placeholder || entry.retired || entry.parked ||
@@ -134,9 +134,9 @@ void unavailableDevices(const engine::Session& session, const Job& job, OfflineA
                 [&](const auto& row) { return row.id == *entry.resolvedPluginRef; });
             if (ref != model.pluginRefs.end() && ref->subtype == "effect") continue;
         }
-        auto message = entry.name + (background ? " could not be loaded for the render."
-                                              : " was bypassed in the export because it is unavailable.");
-        if (background) appendAdmissionError(result, message);
+        auto message = entry.name + (allowBypass ? " was bypassed in the export because it is unavailable."
+                                                 : " could not be loaded for the render.");
+        if (!allowBypass) appendAdmissionError(result, message);
         if (!entry.error.empty()) message += " " + entry.error;
         messages.push_back(std::move(message));
     }
@@ -882,7 +882,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                     blockingProblems.push_back(message + (entry->error.empty() ? std::string() : ": " + entry->error));
                 }
             }
-            unavailableDevices(session, job, control.offlineAdmission, blockingProblems, result);
+            unavailableDevices(session, job, control, blockingProblems, result);
             if (session.stats().skipped || !blockingProblems.empty()) {
                 std::string why = "Some parts of this song cannot be exported";
                 for (const auto& problem : blockingProblems) why += "\n" + problem;
