@@ -86,8 +86,23 @@ std::string systemError() {
 #endif
 }
 
-void explain(std::string* why, std::string reason) {
-    if (why) *why = std::move(reason);
+// A reason is built only when the caller asked for one. A refusal on the audio
+// thread must not allocate, and append must not throw.
+void explain(std::string* why, const char* reason) noexcept {
+    if (!why) return;
+    try {
+        *why = reason;
+    } catch (...) {
+    }
+}
+
+void explainWithError(std::string* why, const char* step) noexcept {
+    if (!why) return;
+    try {
+        const auto error = systemError();
+        *why = std::string(step) + ": " + error;
+    } catch (...) {
+    }
 }
 
 std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& file, bool create,
@@ -95,7 +110,7 @@ std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& f
     constexpr auto timeout = 10s;
 #if defined(_WIN32)
     auto lock = detail::waitForPrivateFileLock(file, create, timeout);
-    if (!lock) explain(why, "the lock was not taken within 10 s or could not be opened: " + systemError());
+    if (!lock) explainWithError(why, "the lock was not taken within 10 s or could not be opened");
     return lock;
 #else
     // Retry only a known busy native lock while another process may be writing.
@@ -104,7 +119,7 @@ std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& f
         auto tried = detail::lockPrivateFile(file, create);
         if (tried.lock) return std::move(tried.lock);
         if (!tried.busy) {
-            explain(why, "the lock could not be opened or taken: " + systemError());
+            explainWithError(why, "the lock could not be opened or taken");
             return {};
         }
         if (std::chrono::steady_clock::now() >= until) {
@@ -169,11 +184,11 @@ bool AgentLog::append(std::string_view projectUuid, const AgentLogEvent& event, 
         if (!locked) return false;
         const auto status = detail::privateFileStatus(file);
         if (status == PrivateFileStatus::Unavailable) {
-            explain(why, "the log file is not an owner-only regular file: " + systemError());
+            explainWithError(why, "the log file is not an owner-only regular file");
             return false;
         }
         if (status == PrivateFileStatus::Missing && !detail::writeConsentFile(file, {})) {
-            explain(why, "the empty log file could not be created: " + systemError());
+            explainWithError(why, "the empty log file could not be created");
             return false;
         }
 
@@ -196,11 +211,18 @@ bool AgentLog::append(std::string_view projectUuid, const AgentLogEvent& event, 
         transaction.commit();
         return true;
     } catch (const SQLite::Exception& error) {
-        explain(why, std::string("SQLite error ") + std::to_string(error.getErrorCode()) + "/" +
-                         std::to_string(error.getExtendedErrorCode()) + ": " + error.what());
+        try {
+            if (why)
+                *why = "SQLite error " + std::to_string(error.getErrorCode()) + "/" +
+                       std::to_string(error.getExtendedErrorCode()) + ": " + error.what();
+        } catch (...) {
+        }
         return false;
     } catch (const std::exception& error) {
-        explain(why, std::string("exception: ") + error.what());
+        try {
+            if (why) *why = std::string("exception: ") + error.what();
+        } catch (...) {
+        }
         return false;
     } catch (...) {
         explain(why, "unknown exception");
