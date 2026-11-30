@@ -817,6 +817,32 @@ void keyboardTimelineZoom(AppCommands &commands, const std::filesystem::path &di
     }
     check(hatch && gap, "a close view inside a fragmentary bar still draws its visible crosshatch");
 }
+void arrangementRulerNavigation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "arrangement-ruler-navigation.adi", true, {}, error);
+    check(document != nullptr, "a project for Arrangement ruler gestures");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "arrangement-ruler-navigation");
+    root.setSize(1400, 900);
+    auto &arrangement = root.arrangement;
+    auto &geometry = arrangement.geometry;
+    auto &ruler = arrangement.ruler;
+    constexpr auto primary = juce::ModifierKeys::leftButtonModifier;
+    const juce::Point<float> at{192.f, 8.f};
+    const auto below = at.translated(0.f, 14.f);
+    geometry.left = 4.;
+    geometry.scale = 64.;
+    const auto anchor = geometry.tick(at.x);
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseDrag(dragAt(ruler, at, below, primary));
+    check(geometry.scale > 64. && std::abs(geometry.x(anchor) - at.x) < 1e-6,
+          "dragging down in the beat-time ruler zooms in at the pointer");
+    ruler.mouseDrag(dragAt(ruler, at, at, primary));
+    check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.x(anchor) - at.x) < 1e-6,
+          "dragging back up zooms out around the same point");
+}
 void selectedTrackScrollsIntoView(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
     auto store = Store::createEmpty(dir / "track-reveal.adi", error);
@@ -32944,6 +32970,7 @@ int main(int argc, char **argv) {
         trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
         trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
+        trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(commands, temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
@@ -36975,6 +37002,7 @@ int main(int argc, char **argv) {
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
     trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
+    trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(commands, temp.path()); });
     trace("heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
     trace("deviceOutputGrantPublication", deviceOutputGrantPublication);
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
