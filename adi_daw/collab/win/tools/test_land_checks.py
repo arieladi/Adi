@@ -443,7 +443,8 @@ def path_checks() -> list[tuple[str, bool]]:
         ("adi_daw/CMakeLists.txt", True, True),
         ("adi_daw/docs/PLAN.md", True, True),
         ("adi_daw/collab/win.md", False, False),
-        ("adi_daw/collab/win/tools/land_top.sh", False, False),
+        ("adi_daw/collab/win/tools/land_top.sh", True, False),   # the landing tools start ci.yml since 30 November
+        ("adi_daw/collab/window/parity-floors.json", True, False),
         ("adi_daw/collab/README.md", True, False),     # put back after the exclusion, in ci.yml only
         (".github/workflows/ci.yml", True, False),
         (".github/workflows/ui.yml", False, True),
