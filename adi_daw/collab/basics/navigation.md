@@ -4,25 +4,25 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 
 | Item | Code commit | Change | Verification | State |
 |---|---|---|---|---|
-| 1 | `a63d1e84` | Mac Control-wheel anchors at the pointer. Command-wheel uses the selection, and track-name positions are translated into the lanes. | Synthesized wheel events on lanes, names and both editors. | Test run pending |
-| 2 | `5b7c10f1` | Pinch zooms at the pointer across the Arrangement. Option-pinch resizes the track under the pointer. | Synthesized magnify events cover lanes, names, both rulers, scrub and Overview, plus editor regression coverage. | Test run pending |
-| 3 | `54f3470f` | A discrete wheel notch zooms ×1.6, with pointer fallback for an offscreen selection or marker. | Native-sized synthetic notches, two-notch and smooth deltas across Arrangement and both editors. | Test run pending |
-| 4 | `284c5fd2` | Shift-wheel pans using the horizontal delta when present and pauses Follow. | Synthesized horizontal Mac and vertical Windows forms in all three views. | Test run pending |
-| 5 | `9e07cbee` | A downward beat-time ruler drag zooms in at the pointer. | Synthesized down and up drags check direction and anchor. | Test run pending |
-| 6 | `407e505b` | The hand tool preserves Follow on press and pauses it on a horizontal pan. | Synthesized hand drag and ordinary click exercise the Follow transitions. | Test run pending |
-| 7 | `8073c973` | `+` and `-` use ×1.6 steps. The geometry and saved view reach the 30th step measured in R3. | A clicked insert marker anchors the steps. Tests also cover both editors, a tiny fit range and close-scale lane, fade, loop, and ruler rendering. | Test run pending |
-| 8 | `e2e36d88` | Wheel events over the rulers, scrub area and Overview use Arrangement wheel handling. | Synthesized wheel events on each surface check the shared handler and pointer coordinates. | Test run pending |
-| 9 | `df60a8c3` | The ruler uses `editing.zoomInRuler` for vertical zoom and pans sideways with either setting. | Synthesized drags with the setting off and on. | Test run pending |
-| SC-366 | `ca2c66ed` | Dragging the minutes-and-seconds ruler pans the timeline. | Synthesized drags test horizontal and vertical movement. | Test run pending |
-| Track folding | `7170a1c6` | Left folds and Right unfolds the tracks selected in the names. | Synthesized title clicks and key presses cover multiple rows and lane arrow keys. | Test run pending |
-| SC-371 | `05b5fefa`, references `7d303e7e` | Mappable previous and next locator commands jump to and select a locator. | Synthesized mapped key presses step and Delete removes the selected locator. | Test run pending |
-| 10 / SC-439 | `855ff7fe` | A time range needs at least four logical pixels of movement. | Synthesized 350 ms holds, 1–3 px wobble, a zoomed-out slip and a longer drag cover lanes and clips. | Test run pending |
-| 11 | `028c0240`, references `91c9082b` | Selected clip bodies are painted with an opaque selection background below their notes and waveform. The title uses the clip colour. | Synthesized clip selection and software image checks cover audio and MIDI. | Test run pending |
-| 12 | `c51e41a0` | Delete selects the next surviving visible track or the preceding row if it was last. | Synthesized header selection and repeat Delete cover single and multiple tracks. | Test run pending |
+| 1 | `a63d1e84` | Mac Control-wheel anchors at the pointer. Command-wheel uses the selection, and track-name positions are translated into the lanes. | Synthesized wheel events on lanes, names and both editors. | Linux shell passed |
+| 2 | `5b7c10f1` | Pinch zooms at the pointer across the Arrangement. Option-pinch resizes the track under the pointer. | Synthesized magnify events cover lanes, names, both rulers, scrub and Overview, plus editor regression coverage. | Linux shell passed |
+| 3 | `54f3470f` | A discrete wheel notch zooms ×1.6, with pointer fallback for an offscreen selection or marker. | Native-sized synthetic notches, two-notch and smooth deltas across Arrangement and both editors. | Linux shell passed |
+| 4 | `284c5fd2` | Shift-wheel pans using the horizontal delta when present and pauses Follow. | Synthesized horizontal Mac and vertical Windows forms in all three views. | Linux shell passed |
+| 5 | `9e07cbee` | A downward beat-time ruler drag zooms in at the pointer. | Synthesized down and up drags check direction and anchor. | Linux shell passed |
+| 6 | `407e505b` | The hand tool preserves Follow on press and pauses it on a horizontal pan. | Synthesized hand drag and ordinary click exercise the Follow transitions. | Linux shell passed |
+| 7 | `8073c973` | `+` and `-` use ×1.6 steps. The geometry and saved view reach the 30th step measured in R3. | A clicked insert marker anchors the steps. Tests also cover both editors, a tiny fit range and close-scale lane, fade, loop, and ruler rendering. | Linux shell passed |
+| 8 | `e2e36d88` | Wheel events over the rulers, scrub area and Overview use Arrangement wheel handling. | Synthesized wheel events on each surface check the shared handler and pointer coordinates. | Linux shell passed |
+| 9 | `df60a8c3` | The ruler uses `editing.zoomInRuler` for vertical zoom and pans sideways with either setting. | Synthesized drags with the setting off and on. | Linux shell passed |
+| SC-366 | `ca2c66ed` | Dragging the minutes-and-seconds ruler pans the timeline. | Synthesized drags test horizontal and vertical movement. | Linux shell passed |
+| Track folding | `7170a1c6` | Left folds and Right unfolds the tracks selected in the names. | Synthesized title clicks and key presses cover multiple rows and lane arrow keys. | Linux shell passed |
+| SC-371 | `05b5fefa`, references `7d303e7e` | Mappable previous and next locator commands jump to and select a locator. | Synthesized mapped key presses step and Delete removes the selected locator. | Linux shell passed |
+| 10 / SC-439 | `855ff7fe` | A time range needs at least four logical pixels of movement. | Synthesized 350 ms holds, 1–3 px wobble, a zoomed-out slip and a longer drag cover lanes and clips. | Linux shell passed |
+| 11 | `028c0240`, references `91c9082b` | Selected clip bodies are painted with an opaque selection background below their notes and waveform. The title uses the clip colour. | Synthesized clip selection and software image checks cover audio and MIDI. | Linux shell passed |
+| 12 | `c51e41a0` | Delete selects the next surviving visible track or the preceding row if it was last. | Synthesized header selection and repeat Delete cover single and multiple tracks. | Linux shell passed |
 
 ## Verification
 
-- Debug GCC syntax checks with the JUCE window target's warnings-as-errors flags and all six repository validators passed. Full Linux headless and window builds are running.
+- Linux Debug GCC with `ADI_WERROR=ON` passed all 372 headless CTests, the SPEC binary layout check, all six repository validators and 6,074 shell checks. Full window verification continues. The local Debug builds omit linker debug symbols to stay within the workspace disk limit.
 - The first macOS and Linux window builds passed. The macOS shell suite reported 6,070 checks and two failures, both reference renders changed by item 11. Pixel comparison found the same 3,381 changed pixels in the selected clip body of each fixture. `91c9082b` updates those pixels in the two expected images. [First Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46480709700)
 - The first Linux shell also showed the two new unassigned locator entries missing from all three PC shortcut reference maps. `7d303e7e` copies the generated reference text. The queued clip-fixture-only run was superseded before it started. [Superseded Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46484044719)
 - Windows MSVC Debug, macOS and Linux window verification is scheduled with `ADI_WERROR=ON` at `7d303e7e108518691970f5e6a3f98ea5754f31a0`. [Current Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46485226211)
