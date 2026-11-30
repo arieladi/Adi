@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [windows-latest, macos-latest]
     env:
-      ADI_SUBJECT: 8dd50b598708f5fef78288aa0b6294b3542e9b82
+      ADI_SUBJECT: e6bed047047aafef080509be57498edd03541da0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,7 +84,10 @@ jobs:
       - name: Build all targets
         id: build
         shell: bash
-        run: cmake --build "$ADI_BUILD" --parallel 2
+        run: |
+          jobs=2
+          if [ "$RUNNER_OS" = macOS ]; then jobs=3; fi
+          cmake --build "$ADI_BUILD" --parallel "$jobs"
       - name: Run the entire headless set
         if: always() && steps.build.outcome == 'success' && !cancelled()
         shell: bash
