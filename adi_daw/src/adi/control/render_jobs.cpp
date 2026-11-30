@@ -11,12 +11,20 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <map>
 #include <stdexcept>
 #include <utility>
 
 namespace adi::control {
+namespace {
+
+std::int64_t dataVersion(Store& store) {
+    return store.db().execAndGet("PRAGMA main.data_version").getInt64();
+}
+
+}  // namespace
 
 TrackedRenderQueue::~TrackedRenderQueue() {
     for (const auto& [unused, member] : members_) {
@@ -72,6 +80,9 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
         std::shared_ptr<const render::PinnedProject> project;
         std::exception_ptr failure;
         std::optional<media::FileIdentity> identity;
+        // SQLite's data_version values can only be compared on one connection.
+        std::unique_ptr<Store> source;
+        std::int64_t version = 0;
     };
     struct MemberCapture {
         const Capture* capture;
@@ -103,9 +114,13 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
                 auto source = Store::open(sourcePath, error, true);
                 if (!source || error != StoreError::Ok)
                     throw std::runtime_error(std::string("open background render project: ") + toString(error));
+                capture.version = dataVersion(*source);
                 capture.project = render::PinnedProject::capture(*source);
                 if (media::readFileIdentity(sourcePath, pathError) != capture.identity)
                     throw std::runtime_error("the background render project was replaced during capture");
+                if (dataVersion(*source) != capture.version)
+                    throw std::runtime_error("the background render project changed during capture");
+                capture.source = std::move(source);
             } catch (...) { at->second.failure = std::current_exception(); }
         }
         pinned.emplace(entry.id, MemberCapture{&at->second, std::move(sourcePath)});
@@ -148,12 +163,16 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
         const auto& [capture, path] = at->second;
         std::error_code identityError;
         if (media::readFileIdentity(path, identityError) != capture->identity) return false;
-        StoreError openError{};
-        auto live = Store::open(path, openError, true);
-        if (!live || openError != StoreError::Ok) return false;
-        SQLite::Statement head(live->db(), "SELECT IFNULL(head_seq,0) FROM op_branches WHERE is_current=1");
-        return head.executeStep() && head.getColumn(0).getInt64() == rendered.journalHead &&
-            media::readFileIdentity(path, identityError) == capture->identity;
+        if (!capture->source || dataVersion(*capture->source) != capture->version) return false;
+        {
+            SQLite::Statement head(capture->source->db(),
+                                   "SELECT IFNULL(head_seq,0) FROM op_branches WHERE is_current=1");
+            if (!head.executeStep() || head.getColumn(0).getInt64() != rendered.journalHead) return false;
+        }
+        // The SELECT must finish before rechecking, so it cannot hide a
+        // concurrent commit behind its read transaction.
+        return media::readFileIdentity(path, identityError) == capture->identity &&
+            dataVersion(*capture->source) == capture->version;
     };
     control.progress = [this, progress = std::move(control.progress)](
         render::JobId id, std::uint64_t written, std::uint64_t total) {

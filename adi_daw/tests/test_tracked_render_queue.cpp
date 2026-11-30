@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/render_jobs.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/store.hpp"
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <future>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -189,11 +191,78 @@ void run() {
     for (const auto& entry : std::filesystem::directory_iterator(temp.path()))
         require(!entry.path().filename().string().starts_with(".adi-export-"), "the worker releases the batch snapshot");
 }
+
+void rawSqlFreshness() {
+    test::TempDirectory temp("tracked_render", "raw_sql");
+    const auto path = temp.path() / "project.adi";
+    StoreError error{};
+    auto store = Store::createEmpty(path, error);
+    require(store && error == StoreError::Ok, "open the raw SQL freshness fixture");
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Old',48000);"
+                     "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                     "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(9,'master','Main',0);");
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "At capture"}};
+    const auto start = OpJournal(*store).commit(rename);
+    require(start.ok && !start.seqs.empty(), "establish the starting journal head");
+
+    const auto output = temp.path() / "out";
+    std::filesystem::create_directory(output);
+    control::JobBook book;
+    control::TrackedRenderQueue queue(book);
+    for (const bool rewrite : {false, true}) {
+        render::Job job;
+        job.project = path;
+        job.directory = output;
+        job.nameTemplate = rewrite ? "raw-change" : "unchanged";
+        job.endSample = 1024;
+        job.session = {2, 48000, 64};
+        const auto destination = output / (job.nameTemplate + ".wav");
+        const auto receipt = queue.enqueue("owner", store->projectUuid(), std::move(job));
+        require(receipt.has_value(), "queue a preview from the same journal head");
+
+        bool changed = false;
+        render::Control renderControl;
+        renderControl.progress = [&](render::JobId, std::uint64_t written, std::uint64_t) {
+            if (!rewrite || changed || written == 0) return;
+            SQLite::Database writer(media::pathUtf8(path), SQLite::OPEN_READWRITE);
+            SQLite::Transaction edit(writer);
+            writer.exec("UPDATE project SET name='After raw SQL' WHERE id=1;"
+                        "UPDATE tempo_map SET bpm=96 WHERE id=1;");
+            edit.commit();
+            changed = true;
+        };
+        std::async(std::launch::async, [&] {
+            require(render::lowerCurrentWorkerPriority(), "lower priority for the raw SQL fixture");
+            queue.run({}, std::move(renderControl));
+        }).get();
+
+        const auto completed = book.get("owner", receipt->id);
+        const auto& result = queue.lastRun().members.at(0).result;
+        require(changed == rewrite && OpJournal(*store).headSeq() == start.seqs.back() &&
+                store->db().execAndGet("SELECT bpm FROM tempo_map WHERE id=1").getInt() == (rewrite ? 96 : 120),
+                "the external raw SQL edit changes a render input without advancing the journal");
+        require(completed && result && result->snapshot && result->snapshot->journalHead == start.seqs.back() &&
+                result->snapshot->names.project == "At capture" && result->framesWritten == 1024,
+                "the worker staged the complete preview from the pinned start revision");
+        if (rewrite) {
+            require(completed->state == control::JobState::Failed && completed->conflict && result->projectStale &&
+                    !result->publication && !std::filesystem::exists(destination),
+                    "an external raw SQL edit marks the tracked preview stale and prevents publication");
+        } else {
+            require(completed->state == control::JobState::Completed && !completed->conflict && !result->projectStale &&
+                    result->publication && std::filesystem::exists(destination),
+                    "the same preview publishes when the running project is unchanged");
+        }
+    }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        run();
+        if (argc != 2 || std::string_view(argv[1]) != "--raw-sql-freshness-only") run();
+        rawSqlFreshness();
         std::puts("PASS -- tracked render ownership, cancellation, start revision and stale refusal");
         return 0;
     } catch (const std::exception& exception) {
