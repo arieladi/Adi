@@ -22114,9 +22114,9 @@ the file format's minors (d9) and the landing rules (d6). Each decision says who
    UTC time stored in each. When the clock goes back, as it can on a computer that starts two operating
    systems, the newest copy could be the one sent to the Recycle Bin. Each copy now stores the project's
    count of edits. Copies are ordered by that count, and by the stored time only where two counts are
-   equal. He answered after the lead explained that case. The saving review built a narrower fix (its
-   "3b": the copy just written is never the one that goes; `ff10e56e1`, not on main); the count is added
-   on that chain before it lands. Closes AWAITING row 34; SC-157.
+   equal. He answered after the lead explained that case. The saving review built the narrower fix (its
+   "3b": the copy just written is never the one that goes; `ff10e56e1`) and the count itself
+   (`6deecc8fa`), both on `basics/review-saving-chain`, not on main. Closes AWAITING row 34; SC-157.
 3. **A timed backup keeps the audio it refers to out of the song's trash while the backup exists (his
    "B a" of the sessions report; adds to ADR-0271 d8).** ADR-0271 d8 keeps a file while the present state,
    a snapshot or a reachable branch needs it. A timed backup (ADR-0266 d2) now counts too: an audio file it
