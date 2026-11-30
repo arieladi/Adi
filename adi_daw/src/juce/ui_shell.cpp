@@ -3270,14 +3270,15 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
                     return fail("The Main track cannot be copied.");
             Payload deviceRows = Payload::array();
             std::string captureError;
+            const bool cutting = command == ClipCommand::Cut;
             if (captureTrackClipboardDevices &&
-                !captureTrackClipboardDevices(copy.contents, deviceRows, copy.stateBlobs, captureError))
+                !captureTrackClipboardDevices(copy.contents, cutting, deviceRows, copy.stateBlobs, captureError))
                 return fail(std::move(captureError));
             if (!source.alive() || source.sequence() != revision || OpJournal(store).headSeq() != *options.expectHead)
                 return fail("The source track changed while it was being copied.");
             detail::overlayTrackClipboardState(store.db(), copy.contents, deviceRows);
-            if (command == ClipCommand::Cut || command == ClipCommand::Copy) {
-                if (command == ClipCommand::Cut) {
+            if (cutting || command == ClipCommand::Copy) {
+                if (cutting) {
                     auto removal = op("track.delete", {{"id", selected->id}}, "Cut Track");
                     if (!deviceRows.empty())
                         removal.payload["clipboardState"] = std::move(deviceRows);

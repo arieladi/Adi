@@ -584,7 +584,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(HistoryRestoreTarget)> restoreStoredHistory;
     std::function<std::int64_t()> retainedDeviceId;
     std::function<bool(std::string &)> beforeDeleteTrack;
-    std::function<bool(const Payload &, Payload &, std::vector<OpStateBlob> &, std::string &)> captureTrackClipboardDevices;
+    std::function<bool(const Payload &, bool, Payload &, std::vector<OpStateBlob> &, std::string &)> captureTrackClipboardDevices;
     // Commits the parameter edits the document still holds before Undo, Redo or a restored step acts
     // (DF-W29); false, with the document's reason said, when it could not.
     std::function<bool()> settleEdits;

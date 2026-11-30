@@ -2876,8 +2876,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return false;
         };
         root->captureTrackClipboardDevices =
-            [this](const Payload &image, Payload &deviceRows, std::vector<OpStateBlob> &blobs, std::string &reason) {
-                if (document_->captureTrackClipboardDevices(image, deviceRows, blobs))
+            [this](const Payload &image, bool removing, Payload &deviceRows, std::vector<OpStateBlob> &blobs, std::string &reason) {
+                if (document_->captureTrackClipboardDevices(image, removing, deviceRows, blobs))
                     return true;
                 reason = document_->error();
                 return false;

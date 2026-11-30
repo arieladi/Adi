@@ -183,7 +183,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool requirePluginState();
     // Copy the live differences from the devices owned by a track image.
     // The source project and its history stay untouched.
-    bool captureTrackClipboardDevices(const Payload &trackImage, Payload &deviceRows,
+    bool captureTrackClipboardDevices(const Payload &trackImage, bool removing, Payload &deviceRows,
                                       std::vector<OpStateBlob> &stateBlobs);
     bool synchronise();
     // SC-318: a plug-in scan has ended; every placeholder whose plug-in now loads wakes in its place.
