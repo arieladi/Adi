@@ -185,3 +185,55 @@ The follow-up Windows x64 MSVC 19.52.37029 Debug job verified the same source SH
 - A Linux scratch test of the direct stem import gateway reproduced two failures in four checks with rewritten source bytes and an unchanged project head, size and mtime. The proposal controller already catches this source change. An isolated guard passed all four checks, but adds two complete source reads to the controller's Apply path, including one inside the native transaction. Share the verification at that boundary before adding the guard to the chain. There is no application caller of the direct gateway outside the proposal controller today.
 - Tracked renders currently deliver a preview to the requested destination. Applying rendered proposals in the app needs a caller and an audition/Apply surface. Reuse the existing explicit proposal and one-Undo contract proved for stems.
 - A separate Linux probe against `cab5e7d5f` failed 2/23 checks for SDK activation. Completion called all 20 SDK `prepare()` methods in one owner turn. A Cancel posted at the first turn after four preparations also saw all 20, with zero processing calls and no output. Cancel during construction made zero activation calls. Construction and teardown used one device per turn. Keep a detached graph candidate and split setup, per-device activation and final shape, precision and latency validation. The renderer also synchronizes its owner-side latency and topology checks between blocks. A hanging in-process SDK call needs isolation outside the window process.
+
+## 30 November 2026 · ADR-0043 audible idle suspension
+
+The three headless probes ran against `b93e940e8` with test-only changes first. The final tail and wake fixture failed 32 of 70 checks on that baseline, including the zero-tail and short-tail echoes and the long instrument release in serial and worker traversal at both precisions. The real peerless editor opener failed two of ten checks. An editor's simulated key had no sound on the next callback, and hiding its retained window left the processor asleep. The document probe failed five checks for selected and armed instruments, including selection restoration.
+
+VST3 and CLAP now require 30 consecutive seconds of measured output below −120 dBFS on every channel after the declared tail and compensated inputs have drained. A non-silent input or an event wakes the current block. A CLAP processing request, a queued VST3 panel change, and a transport discontinuity also wake the processor. An open editor keeps its device running, and a selected or armed track keeps its instruments running. Authored Always process and native tail declarations still apply. Hosted devices run throughout offline renders.
+
+A regression on the first candidate found that any graph rebuild reapplied the quiet hold to devices that were already asleep. Compatible graph publications now retain that measured state for the same processor. A fresh SDK activation or state load expires the previous observation. The old mix-seek scope probe now uses a stateless native target to keep exercising the immediate suspended tap through Locate. The hosted probe separately requires a Locate to wake its device.
+
+### Tail measurements
+
+Stereo impulse at 48 kHz in 64-frame blocks, measured through each native device and its embedded Pure Data path on Linux. Both paths reported infinite tails. The Pd path matched the native readings to 0.01 dB with 64 extra frames of latency. The tested Freeze and noise cases justify retaining the infinite-tail declarations. Repeating both probes on `dccc4768` reproduced every measured value from main.
+
+| Built-in | Long setting | Native output |
+|---|---|---|
+| Delay | 5 s, 95% feedback | First echo at 5 s at 0 dBFS. At 35 s the echo was −2.67 dBFS. |
+| Delay | 20 BPM, 16 sixteenths, +33% offset, 95% feedback | Exact silence for 15.96 s before a 0 dBFS echo. Freeze held the 5 s echo at 0 dBFS through 25 s. |
+| Echo | 20 BPM, four dotted quarter notes, +33% offset, 95% feedback | Exact silence for 23.94 s before a 0 dBFS echo. At 47.88 s the repeat was −0.45 dBFS. The Noise control also produced −30.59 dBFS with zero input. |
+| Reverb | 20 s decay, 250 ms predelay, 400% size | Last sample at or above −100 dBFS at 21.75 s. Freeze peaked at −37.43 dBFS in the final second of a 30 s run. |
+| Hybrid Reverb | 20 s decay, 400% size, with long and synced predelays tested | The 2 s predelay case fell below −80 dBFS after 11.73 s. With 12 s synced predelay and 95% feedback, the repeat peaked at −13.12 dBFS in the 24th second. Freeze still peaked at −55.80 dBFS in the final second of a 32 s run. |
+| Resonators | One 2 Hz voice, 20 s decay | The related comb resonator still peaked at −20.50 dBFS at 47.5 s. |
+
+The 30-second hold gives the measured 23.94-second Echo gap about six seconds of margin. Audible output starts the quiet count again, so a continuously decaying release can last longer than the hold. An external plug-in with an unreported gap beyond that window can use its processing wake request or Always process.
+
+### Idle callback CPU
+
+A stereo synthetic song used 128 independent CLAP-identified FIR devices with five-sample declared tails. Eight batches per mode at 48 kHz and 256 frames, one pinned Xeon Platinum 8573C vCPU. GCC 14.2 compiled the fixture, Graph and DeviceNode at `-O3 -DNDEBUG` for both revisions and linked the same support archive. Figures are medians of batch means measured as callback thread CPU time. The steady batch was 1,024 callbacks after 31 simulated seconds of silence.
+
+| Mode | Main, µs per callback | Candidate, µs per callback | Plug-ins called before → after |
+|---|---:|---:|---:|
+| Automatic, first 0.50–3.23 s quiet | 11.136 | 321.724 | 0 → 128 |
+| Always process, first 0.50–3.23 s quiet | 328.293 | 320.236 | 128 → 128 |
+| Automatic, steady quiet | 11.564 | 11.698 | 0 → 0 |
+| Always process, steady quiet | 326.452 | 326.278 | 128 → 128 |
+
+The steady candidate saved 96.4% against its matched Always process control. The automatic steady measurements overlapped across runs. The extra processing cost is paid during the quiet hold. A separate optimized DeviceNode probe passed three checks for compatible publication, in-place reset wake and fresh SDK activation.
+
+### Other DAWs
+
+The Linux workspace did not have the ignored `adi_daw/reference/DOCS` tree. Repository research preserves the supplied manual citations, and the public manuals confirmed the policies below. [Reference research](https://github.com/arieladi/Adi/tree/a1337d50ce39ea3ebdf0d7b4fe6a2cf1f86ff5fd/adi_daw/docs/daws)
+
+- **Bitwig** offers per-device **Never**, **When silent** and **Trust plug-in**. The Inspector's When silent setting checks incoming and outgoing audio. ADI follows that signal-based setting, with the measured hold and explicit awake protections. Bitwig 5.2's local citation is Plug-in Inspector Parameters, p. 445. [Bitwig User Guide](https://www.bitwig.com/userguide/latest/the_unified_modulation_system/#devices_in_the_inspector_panel)
+- **REAPER** documents a project dB floor and reported or automatic tail detection, with a per-FX force auto-bypass that can suppress a reverb tail. The guide also exposes a separate offline override. Public 7.86 pp. 33, 225 and 439, and local 7.80 §22.6.8 p. 435. [Cockos User Guide](https://www.reaper.fm/userguide/ReaperUserGuide786c.pdf)
+- **Cubase** has a global VST3-only suspension switch, and Steinberg recommends leaving it deactivated. Local Cubase Pro 15.0.30 VST—Plug-ins, p. 1624. ADI keeps per-device protection and automatic measured suspension. [Cubase 15 Preferences](https://www.steinberg.help/r/cubase-pro/15.0/en/cubase_nuendo/topics/preferences/preferences_vst_plugins_r.html)
+
+### Verification on `dccc4768993cc3adb708e322d5c30045ba3e166a`
+
+Linux GCC 14.2 Debug compiled all targets with `ADI_WERROR=ON`. The headless graph probe passed 73/73, the peerless editor probe passed 15/15, the selected and armed document probe passed, and the eight focused CTest suites passed. With `DISPLAY` and `WAYLAND_DISPLAY` unset, full `ctest -LE performance --parallel 2 --repeat until-pass:2` passed 386/386 in 1,020.23 seconds. Every suite passed on its first attempt, including all 21 window suites and both acceptance suites.
+
+GitHub-hosted Windows x64 MSVC 19.52.37029 Debug asserted the same source SHA and built all targets with `ADI_WERROR=ON`. The verification build used `/DEBUG:NONE` and `/INCREMENTAL:NO` to avoid the runner's linker symbol database limit. With both display variables unset, the hosted-device engine suites passed 10/10 and the window suites passed 21/21. Full `ctest -C Debug -LE performance --parallel 2 --repeat until-pass:2` passed 391/391 in 2,024.28 seconds on the first attempt. [Windows MSVC job and logs](https://github.com/arieladi/Adi/actions/runs/46504590898/job/142151332979)
+
+**PR requested** for `basics/idle-suspension-chain` at `dccc4768993cc3adb708e322d5c30045ba3e166a`.
