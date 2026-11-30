@@ -180,6 +180,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - The clip's volume curve is shown by a small button on the clip and by a key; clips in Session View have the curve too; its look is settled from its sheet. ADR-0275 d4 (answers ADR-0273 d22). State: planned (AU-07); DF-W67 closed.
 - Lock Envelopes as Live's, off by default. ADR-0217 d3. State: planned (AU-05).
 - The fade system's stored part (the clip's volume curve, Auto Fades, authored fade shapes) is minor 1.24 of the file format, the next number, so that its edits work in every real song; it was reserved as 1.29 until 30 November. ADR-0278 d9 (win's ruling under `collab/RESERVATIONS.md`, his to strike). State: in work (`basics/fades-format-on`).
+- The fade system's marker triggers carry no minimum-reader stamp, so a 1.23 build still deletes tracks and edits quickly in a 1.24 song; the essential marker still refuses a build without the fade code. ADR-0278 d16. State: in work (land/basics-1201a).
+- An idle hosted plug-in sleeps only after its output has been silent for 30 seconds; its open window, and an instrument on a selected or armed track, keep it awake; the first block wakes it. ADR-0278 d17 (amends ADR-0043 d2). State: in work (land/basics-1201a).
 
 ## Warp and stretch
 

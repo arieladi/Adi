@@ -22199,6 +22199,19 @@ the file format's minors (d9) and the landing rules (d6). Each decision says who
 15. **ADI-View's own rules, given the same day, are recorded with its sheet in the private plug-ins
     repository, not here.** Nothing in them changes ADI: the Mix View's Reference is a track of its own
     (ADR-0209 §4), not a side-chain, so ADI's own analysers take no rule from them.
+16. **The fade system's marker triggers carry no minimum-reader stamp (the lead's ruling, his to strike).**
+    The format step of d9 first wrote a stamp naming 1.24 as the minimum reader into the fade system's
+    marker triggers. Its review found that a build of 1.23 then refuses to delete a track in such a song
+    and re-reads the whole song on every quick edit. The triggers are therefore exactly the fades seat's
+    staged text; an older build that lacks the fade code is still refused by the essential marker written
+    with the first curve or shape (SPEC §11).
+17. **An idle hosted plug-in is put to sleep only when its output has been silent (amends ADR-0043 d2 for
+    VST3 and CLAP; the director heard tails cut on 30 November, SC-489).** A declared tail is a minimum, never
+    the whole rule: after its inputs, events and declared tail have gone quiet, a hosted plug-in keeps
+    processing until every output has stayed below -120 dBFS for 30 seconds (the longest echo measured was
+    23.94 seconds). The first block of audio or MIDI wakes it. A plug-in with its own window open, and an
+    instrument on a selected or armed track, are never put to sleep. ADI's own devices keep their measured
+    tails. Offline render never suspends (ADR-0043 d5 unchanged).
 
 ### Carried by
 
