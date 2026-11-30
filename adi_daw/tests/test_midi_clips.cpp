@@ -908,11 +908,12 @@ void midiCaptureOutlastsAStalledOwner() {
     check(f.session.startMidiInputCapture(std::array<std::int64_t,1>{1}, error), "start a MIDI take");
     const auto startClock = f.clock;
     constexpr int blocks = 6000;
-    const auto noteOn = startClock + 1000 * 64 + 5, noteOff = startClock + 5500 * 64 + 9;
+    constexpr int noteOnBlock = 1100, noteOffBlock = 5500;
+    const auto noteOn = startClock + noteOnBlock * 64 + 5, noteOff = startClock + noteOffBlock * 64 + 9;
     bool sent = true;
     for (int block = 0; block < blocks; ++block) {
-        if (block == 1000) sent = sent && f.session.enqueueMidiInput(noteOn, {0, EventType::NoteOn, 3, 60, 700, 0, 0.5});
-        if (block == 5500) sent = sent && f.session.enqueueMidiInput(noteOff, {0, EventType::NoteOff, 3, 60, 700, 0, 0.5});
+        if (block == noteOnBlock) sent = sent && f.session.enqueueMidiInput(noteOn, {0, EventType::NoteOn, 3, 60, 700, 0, 0.5});
+        if (block == noteOffBlock) sent = sent && f.session.enqueueMidiInput(noteOff, {0, EventType::NoteOff, 3, 60, 700, 0, 0.5});
         f.render();
     }
     check(sent && capture.state() == MidiCaptureState::Recording,
@@ -924,14 +925,18 @@ void midiCaptureOutlastsAStalledOwner() {
     std::array<MidiCapturePacket, 256> batch{};
     while (const auto count = capture.drain(batch))
         packets.insert(packets.end(), batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(count));
-    std::int64_t stream = startClock, timeline = -1, frames = 0;
-    bool contiguous = !packets.empty();
+    std::int64_t stream = startClock, timeline = -1, frames = 0, spanStart = -1;
+    bool contiguous = !packets.empty(), relativeFrames = true;
     std::vector<std::pair<EventType, std::int64_t>> events;
     for (const auto& packet : packets) {
         if (packet.kind == MidiCapturePacket::Kind::Event) {
             events.emplace_back(packet.event.type, packet.streamSample);
+            const auto offset = packet.streamSample - spanStart;
+            relativeFrames = relativeFrames && spanStart >= 0 && offset >= 64 &&
+                packet.streamSample < stream && packet.event.frame == offset;
             continue;
         }
+        spanStart = packet.streamSample;
         if (timeline < 0) timeline = packet.timelineSample;
         contiguous = contiguous && packet.streamSample == stream && packet.timelineSample == timeline && packet.frames > 0;
         stream += packet.frames;
@@ -943,6 +948,8 @@ void midiCaptureOutlastsAStalledOwner() {
     check(events.size() == 2 && events[0] == std::pair{EventType::NoteOn, noteOn} &&
               events[1] == std::pair{EventType::NoteOff, noteOff},
           "the notes played while the owner stalled are in the take at their samples");
+    check(relativeFrames && events.size() == 2,
+          "both events use the held span's start as their frame origin");
 }
 // The second reading of the reviews (N7): with a controller moving in every block, each held
 // block took a span and an event, so a stalled owner still ended the take after about 2.7 s at
@@ -974,26 +981,28 @@ void midiControllerStreamOutlastsAStalledOwner() {
     std::array<MidiCapturePacket, 256> batch{};
     while (const auto count = capture.drain(batch))
         packets.insert(packets.end(), batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(count));
-    std::int64_t stream = startClock, timeline = -1, frames = 0, spanEnd = startClock;
+    std::int64_t stream = startClock, timeline = -1, frames = 0, spanStart = -1;
     bool contiguous = !packets.empty(), covered = true;
     std::vector<std::int64_t> heard;
     for (const auto& packet : packets) {
         if (packet.kind == MidiCapturePacket::Kind::Event) {
             heard.push_back(packet.streamSample);
             // The owner places an event inside the span read before it.
-            covered = covered && packet.streamSample < spanEnd;
+            covered = covered && spanStart >= 0 && packet.streamSample >= spanStart &&
+                packet.streamSample < stream && packet.event.frame == packet.streamSample - spanStart;
             continue;
         }
+        spanStart = packet.streamSample;
         if (timeline < 0) timeline = packet.timelineSample;
         contiguous = contiguous && packet.streamSample == stream && packet.timelineSample == timeline && packet.frames > 0;
         stream += packet.frames;
         timeline += packet.frames;
         frames += packet.frames;
-        spanEnd = stream;
     }
     check(contiguous && frames == std::int64_t{blocks} * 64,
           "the controller take's spans cover every frame it recorded, in order, with no gap");
-    check(heard == played && covered, "every controller message is in the take at its sample, inside a span before it");
+    check(heard == played && covered,
+          "every controller message keeps its sample and its frame relative to the preceding span");
 }
 void placement(){
     for(double rate:{44100.,48000.,88200.,96000.,176400.,192000.})for(int block:{64,128,256,512,1024,2048,4096}){
