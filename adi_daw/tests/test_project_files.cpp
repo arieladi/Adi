@@ -194,6 +194,15 @@ void backupFolderSpelling() {
 #endif
 }
 
+backup::Result makeTimedBackup(Store& store, std::int64_t utcMicros) {
+    backup::Job job;
+    const auto prepared = backup::prepare(store, utcMicros, job);
+    if (!prepared.ok) throw std::runtime_error(prepared.error);
+    auto saved = backup::write(job);
+    if (!saved.file.ok) throw std::runtime_error(saved.file.error);
+    return saved;
+}
+
 void automaticProjectBackups() {
     Fixture fixture;
     auto& store = *fixture.store;
@@ -230,30 +239,22 @@ void automaticProjectBackups() {
               "an open backup cannot create nested backups");
     }
 
-    auto makeBackup = [&](Store& project, std::int64_t utcMicros) {
-        backup::Job job;
-        const auto prep = backup::prepare(project, utcMicros, job);
-        if (!prep.ok) throw std::runtime_error(prep.error);
-        auto saved = backup::write(job);
-        if (!saved.file.ok) throw std::runtime_error(saved.file.error);
-        return saved;
-    };
-    const auto second = makeBackup(store, stamp);
+    const auto second = makeTimedBackup(store, stamp);
     check(second.path != first.path && fs::is_regular_file(first.path),
           "a repeated timestamp creates a distinct backup without replacing the earlier one");
 
     auto neighbor = Store::create(fixture.folder / "Source-Two.adi", error);
     check(neighbor != nullptr, "create a neighboring project in a shared legacy folder");
     if (!neighbor) return;
-    const auto other = makeBackup(*neighbor, stamp - 1);
+    const auto other = makeTimedBackup(*neighbor, stamp - 1);
     const auto unmarked = first.path.parent_path() / "Unmarked.adi";
     check(store.saveCopy(unmarked).ok, "put an unrelated ADI file in the Backup folder");
     const auto malformed = first.path.parent_path() / "Source [1970-01-01 000000.000000Z].adi";
     { std::ofstream file(malformed); file << "damaged"; }
 
     for (std::int64_t offset = 1; offset <= 8; ++offset)
-        check(makeBackup(store, stamp + offset).expired.empty(), "retain ten backups without rotating one");
-    const auto rotated = makeBackup(store, stamp + 9);
+        check(makeTimedBackup(store, stamp + offset).expired.empty(), "retain ten backups without rotating one");
+    const auto rotated = makeTimedBackup(store, stamp + 9);
     check(rotated.expired.size() == 1 && rotated.expired.front().path == first.path &&
               rotated.expired.front().leaseForTrash() && fs::exists(first.path) &&
               fs::exists(second.path) && fs::exists(other.path) && fs::exists(unmarked) && fs::exists(malformed),
@@ -303,7 +304,7 @@ void automaticProjectBackups() {
           "recovery never overwrites an existing file or accepts an unmarked file as a backup");
 
     auto replacement = Store::create(fixture.source, error);
-    check(replacement && makeBackup(*replacement, stamp + 10).expired.empty(),
+    check(replacement && makeTimedBackup(*replacement, stamp + 10).expired.empty(),
           "a new project with the old filename preserves the previous project's backups");
 
     if (!rotated.expired.empty()) {
@@ -321,19 +322,11 @@ void backupsAfterTheClockGoesBack() {
     auto& store = *fixture.store;
     constexpr std::int64_t stamp = 1795737600000000;
     constexpr std::int64_t hour = 3'600'000'000;
-    auto makeBackup = [&](std::int64_t utcMicros) {
-        backup::Job job;
-        const auto prep = backup::prepare(store, utcMicros, job);
-        if (!prep.ok) throw std::runtime_error(prep.error);
-        auto saved = backup::write(job);
-        if (!saved.file.ok) throw std::runtime_error(saved.file.error);
-        return saved;
-    };
     bool nothingRotated = true;
     for (std::int64_t number = 1; number <= 10; ++number)
-        nothingRotated = makeBackup(stamp + number * hour).expired.empty() && nothingRotated;
+        nothingRotated = makeTimedBackup(store, stamp + number * hour).expired.empty() && nothingRotated;
     check(nothingRotated, "clock set back: ten backups are kept without rotating one");
-    const auto behind = makeBackup(stamp - hour);
+    const auto behind = makeTimedBackup(store, stamp - hour);
     const auto offers = [](const backup::Result& result, const fs::path& path) {
         return std::ranges::any_of(result.expired, [&](const ProjectBackup& item) { return item.path == path; });
     };
@@ -349,6 +342,82 @@ void backupsAfterTheClockGoesBack() {
     check(synced.ok && expired.size() == 2 &&
               std::ranges::none_of(expired, [&](const ProjectBackup& item) { return item.createdUtc == behindAgain; }),
           "clock set back: the stamp just written is kept on the synced-project path too");
+}
+
+void rotationProtectsOnlyThePublishedBackup() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    constexpr std::int64_t stamp = 1795737600000000;
+    const auto oldest = makeTimedBackup(store, stamp);
+    for (std::int64_t offset = 1; offset <= 9; ++offset)
+        (void)makeTimedBackup(store, stamp + offset);
+
+    const auto repeated = makeTimedBackup(store, stamp);
+    check(repeated.path != oldest.path && fs::is_regular_file(repeated.path) && fs::is_regular_file(oldest.path) &&
+              repeated.expired.size() == 1 && repeated.expired.front().path == oldest.path,
+          "F3: a new backup protects only its own file when an older backup has the same UTC stamp");
+
+    // The synced writer can reuse the lowest filename ordinal after an earlier backup is removed.
+    // Even then the other backup at this timestamp is eligible, and the new file is not.
+    fs::remove(oldest.path);
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp);
+    const auto expired = backup::expiredBackups(fixture.source, stamp);
+    check(synced.ok && fs::is_regular_file(oldest.path) && expired.size() == 1 && expired.front().path == repeated.path,
+          "F3: synced rotation protects only the newly published path at the repeated timestamp");
+}
+
+void rotationFollowsProjectEditsAcrossClockChanges() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    constexpr std::int64_t stamp = 1795737600000000;
+    constexpr std::int64_t hour = 3'600'000'000;
+    const auto edit = [&](const std::string& name) {
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", name}};
+        if (!OpJournal(store).commit(rename).ok) throw std::runtime_error("edit the project: " + name);
+    };
+    std::vector<fs::path> futureBackups;
+    for (std::int64_t number = 1; number <= 10; ++number) {
+        edit("Before the clock change " + std::to_string(number));
+        futureBackups.push_back(makeTimedBackup(store, stamp + number * hour).path);
+    }
+
+    edit("First edit with the clock behind");
+    const auto firstBehind = makeTimedBackup(store, stamp);
+    check(firstBehind.expired.size() == 1 && firstBehind.expired.front().path == futureBackups[0],
+          "3c: the first write with the clock behind keeps the new edit");
+    fs::remove(futureBackups[0]);
+
+    // Give this newer edit the old backup spelling and metadata, without an edit-count stamp.
+    {
+        SQLite::Database legacy(media::pathUtf8(firstBehind.path), SQLite::OPEN_READWRITE);
+        legacy.exec("UPDATE adi_meta SET key='backup_source' WHERE key='backup_origin';"
+                    "UPDATE adi_meta SET key='backup_utc' WHERE key='backup_created_utc';"
+                    "DELETE FROM adi_meta WHERE key='backup_edit_count';");
+    }
+    const auto legacyPath = firstBehind.path.parent_path() / "Source [2026-11-27 000000.000000Z].adi";
+    fs::rename(firstBehind.path, legacyPath);
+    const auto listed = Store::projectBackups(fixture.source, true);
+    check(std::ranges::any_of(listed, [&](const ProjectBackup& item) {
+              return item.path == legacyPath && item.createdUtc == stamp;
+          }), "3c: the earlier backup name and UTC stamp remain readable");
+
+    edit("Second edit with the clock behind");
+    const auto synced = Store::writeProjectBackup(fixture.source, stamp - hour);
+    const auto syncedExpired = backup::expiredBackups(fixture.source, stamp - hour);
+    check(synced.ok && syncedExpired.size() == 1 && syncedExpired.front().path == futureBackups[1],
+          "3c: a synced backup still behind the clock keeps the previous edit in a legacy backup");
+    fs::remove(futureBackups[1]);
+
+    edit("Third edit with the clock behind");
+    const auto thirdBehind = makeTimedBackup(store, stamp - 2 * hour);
+    check(thirdBehind.expired.size() == 1 && thirdBehind.expired.front().path == futureBackups[2],
+          "3c: repeated backed-clock writes keep both earlier edits and retire a less edited copy");
+    const auto ordered = Store::projectBackups(fixture.source, true);
+    check(ordered.size() > 2 && ordered[0].path == thirdBehind.path && ordered[1].createdUtc == stamp - hour &&
+              ordered[2].path == legacyPath,
+          "3c: the backup list follows edit count ahead of clock time, including legacy copies");
 }
 
 // ADR-0271 ("to check in the code first"): a timed backup of an open project must be a true copy. A plain
@@ -1062,5 +1131,5 @@ void firstSaveRetryKeepsPublishedAudio() {
     }
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();failedFirstSaveRollsBackPublishedMedia();stagedFileSaves();firstSaveRetryKeepsPublishedAudio();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();rotationProtectsOnlyThePublishedBackup();rotationFollowsProjectEditsAcrossClockChanges();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();failedFirstSaveRollsBackPublishedMedia();stagedFileSaves();firstSaveRetryKeepsPublishedAudio();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
