@@ -7084,10 +7084,18 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
     const auto shortcut = [&](int key) {
         return peer.getPeer()->handleKeyPress(juce::KeyPress(key, juce::ModifierKeys::commandModifier, 0));
     };
+    const auto heldTrack = [&] { return std::get_if<AppCommands::TrackCopy>(&commands.clipClipboard().held); };
+    const auto heldPatch = [&](std::byte patch) {
+        const auto *held = heldTrack();
+        return held && held->contents.value("root", std::int64_t{0}) == sourceTrack &&
+               held->stateBlobs.size() == 1 && held->stateBlobs.front().bytes == std::vector<std::byte>{patch};
+    };
     OpJournal journal(document->store());
     History history(document->store());
     commands.clipClipboard().held = std::monostate{};
     selectSource();
+    check(root.arrangement.headers.hasKeyboardFocus(false) && root.arrangement.geometry.selection.track == sourceTrack,
+          "track clipboard: click the hosted plug-in track title to select it and focus track commands");
     const auto before = journal.headSeq();
     const auto previousCount = journal.count();
     const auto pooled = document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
@@ -7098,35 +7106,43 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
     const auto otherReads = otherPlugin->reads;
     sourcePlugin->patch = 13;
     otherPlugin->patch = 27;
-    check(shortcut('c') && journal.headSeq() == before && journal.count() == previousCount &&
+    const bool copiedByShortcut = shortcut('c');
+    check(copiedByShortcut && heldPatch(std::byte{13}),
+          ("Copy captures the selected live plug-in: " + root.error()).c_str());
+    check(journal.headSeq() == before && journal.count() == previousCount &&
               document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64() == pooled &&
               hosted(otherTrack) && hosted(otherTrack)->reads == otherReads,
-          "Copy captures the selected live plug-in without writing history, pooled state or reading other tracks");
+          "Copy leaves history, pooled state and other hosted plug-ins untouched");
     const bool pasted = shortcut('v');
     const auto copyTrack = root.arrangement.geometry.selection.track;
     const auto *copied = hosted(copyTrack);
-    check(pasted && copyTrack != sourceTrack && copied && copied->patch == 13 &&
-              root.command(AppCommands::Undo) && journal.headSeq() == before,
-          "Paste uses the live chunk read by Copy and Undo returns directly to the previous head");
+    const bool pasteChanged = journal.headSeq() != before && root.undoTitle(false) == "Undo Paste Track";
+    check(pasted && pasteChanged && copyTrack != sourceTrack && copied && copied->patch == 13,
+          ("Paste uses the live chunk read by Copy: " + root.error()).c_str());
+    check(pasteChanged && root.command(AppCommands::Undo) && journal.headSeq() == before,
+          "one Undo of Paste returns directly to the previous head");
     selectSource();
     if (auto *latest = hosted(sourceTrack)) latest->patch = 19;
+    const auto *unrelated = hosted(otherTrack);
+    const auto readsBeforeCut = unrelated ? unrelated->reads : -1;
+    const auto beforeCutHead = journal.headSeq();
     const auto beforeCut = journal.count();
     const bool cut = shortcut('x');
     const auto cutStep = history.nextUndo();
-    check(cut && !root.current()->findTrack(sourceTrack) && journal.count() == beforeCut + 1 &&
-              cutStep && cutStep->opCount == 1 && root.undoTitle(false) == "Undo Cut Track" &&
-              hosted(otherTrack) && hosted(otherTrack)->reads == otherReads,
-          "Cut records one operation and never settles the unrelated native Mix or hosted devices");
-    const bool restored = cut && root.command(AppCommands::Undo);
+    const bool cutChanged = !root.current()->findTrack(sourceTrack) && root.undoTitle(false) == "Undo Cut Track";
+    check(cut && cutChanged && cutStep && cutStep->opCount == 1 && journal.count() == beforeCut + 1 &&
+              heldPatch(std::byte{19}) && unrelated && hosted(otherTrack) == unrelated && unrelated->reads == readsBeforeCut,
+          ("Cut records one operation without reading the other track or writing its native Mix edits: " + root.error()).c_str());
+    const bool restored = cutChanged && root.command(AppCommands::Undo);
     const auto *restoredPlugin = hosted(sourceTrack);
-    check(restored && journal.headSeq() == before && restoredPlugin && restoredPlugin->patch == 19 &&
+    check(restored && journal.headSeq() == beforeCutHead && restoredPlugin && restoredPlugin->patch == 19 &&
               hosted(otherTrack) && hosted(otherTrack)->patch == 27,
           "one Undo restores the removed track and its latest live chunk while leaving the unrelated runtime untouched");
     const bool redone = restored && root.command(AppCommands::Redo);
     check(redone && !root.current()->findTrack(sourceTrack),
           "one Redo removes the same track again");
     const bool reopened = redone && root.command(AppCommands::Undo);
-    check(!redone || reopened, "one Undo of the Redo still restores the track before testing pending input");
+    check(reopened, "one Undo of the Redo still restores the track before testing pending input");
     if (reopened) {
         selectSource();
         if (auto *pending = hosted(sourceTrack)) {
@@ -7136,15 +7152,18 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
             const auto guardCount = journal.count();
             const auto guardPool = document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
             const bool copiedPending = root.command(AppCommands::Copy);
-            const auto *observed = std::get_if<AppCommands::TrackCopy>(&commands.clipClipboard().held);
+            check(copiedPending && heldPatch(std::byte{31}),
+                  ("Copy observes a published plug-in change: " + root.error()).c_str());
+            const auto *observed = heldTrack();
             const auto copiedRows = observed ? observed->contents : Payload{};
             const bool refused = !root.command(AppCommands::Cut);
-            const auto *retained = std::get_if<AppCommands::TrackCopy>(&commands.clipClipboard().held);
-            check(copiedPending && retained && retained->contents == copiedRows && refused && root.current()->findTrack(sourceTrack) &&
+            const auto *retained = heldTrack();
+            check(retained && retained->contents == copiedRows && heldPatch(std::byte{31}) && refused &&
+                      root.current()->findTrack(sourceTrack) &&
                       root.error().find("pending device edit") != std::string::npos && journal.headSeq() == guardHead &&
                       journal.count() == guardCount &&
                       document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64() == guardPool,
-                  "Copy can observe a published plug-in change, while Cut refuses to orphan its pending input fence");
+                  ("Cut refuses to orphan the pending input fence: " + root.error()).c_str());
         } else {
             check(false, "restore the hosted plug-in before testing an undrained state signal");
         }

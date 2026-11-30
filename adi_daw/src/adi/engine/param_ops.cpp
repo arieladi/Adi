@@ -149,7 +149,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
                                   std::optional<std::int64_t> onlyDevice, EditorCapture, const EditorClone&);
     std::vector<std::int64_t> openPluginEditors() const;
     void abandonPluginEditor(std::int64_t) noexcept;
-    std::optional<DevicePresetState> readDeviceState(std::int64_t, std::string&, bool clipboard, bool changedOnly = false);
+    std::optional<DevicePresetState> readDeviceState(std::int64_t, std::string&, bool clipboard, bool trackClipboard = false);
     std::vector<StateBlob> takeBlobs();
     bool writeBlobs(Store&, std::string&);
     bool applied(const Payload&, std::int64_t);
@@ -2050,7 +2050,7 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
 }
 
 std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(std::int64_t id, std::string& error,
-                                                                           bool clipboard, bool changedOnly) {
+                                                                           bool clipboard, bool trackClipboard) {
     error.clear();
     const auto refuse = [&](const char* reason) -> std::optional<DevicePresetState> {
         error = reason;
@@ -2066,8 +2066,14 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(st
         const auto source = replay_->source;
         const auto sequence = source.sequence();
         // Do not pump or commit queued device edits on behalf of preset export or Copy.
-        if (!session || replay_->life.expired() || !source.alive() || replay_->blocked ||
-            replay_->sequence != sequence || !replay_->pending.empty())
+        if (!session || replay_->life.expired() || !source.alive() || replay_->blocked || replay_->sequence != sequence)
+            return refuse("Device updates are pending before state capture.");
+        // Track clipboard capture can occur before the next owner tick. An
+        // authored update already observed for another device has no bearing
+        // on this device's runtime image or retirement fences.
+        if (std::ranges::any_of(replay_->pending, [id, trackClipboard](const auto& receipt) {
+                return !trackClipboard || receipt.targets.contains(id);
+            }))
             return refuse("Device updates are pending before state capture.");
         const auto found = devices_.find(id);
         if (found == devices_.end())
@@ -2112,7 +2118,7 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(st
             after.fault || after.closed ||
             inputAfter.pushed != input.pushed || inputAfter.dropped != input.dropped || pendingInput())
             return refuse("The device changed while its state was being captured.");
-        if (changedOnly) {
+        if (trackClipboard) {
             std::map<std::string, double> durableParameters;
             std::map<std::string, std::string> durableRoles;
             if (std::ranges::any_of(attached.roles, [](const auto& item) { return item.second.liveUndo; })) {
