@@ -3379,6 +3379,7 @@ void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample =
     // The clip plays the file from `sourceStart`: file frame f sounds at clipStart - sourceStart + f.
     const auto sourceStart = take.getColumn(2).getInt64(), sourceLength = take.getColumn(3).getInt64();
     const auto hidden = std::max(0, inputLatency + outputLatency - startSample);
+    const auto expectedStart = std::max(0, startSample - inputLatency - outputLatency);
     check(preview && preview->startSample == clipStart,
           "SC-20, SC-22: live peaks and the placed clip share the compensated start");
     check(saved.frames() == audio.size() && saved.read(audio.data(), captureFrames) == audio.size() &&
@@ -3389,8 +3390,8 @@ void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample =
           "SC-22: a take from the song's start hides the samples its correction puts before the start");
     if (preview) {
         const auto drawn = preview->latestPass(captureFrames);
-        check(drawn.startSample == clipStart && static_cast<std::int64_t>(drawn.sourceStartFrame) == sourceStart &&
-                  static_cast<std::int64_t>(drawn.frames) == sourceLength,
+        check(drawn.startSample == expectedStart && static_cast<std::int64_t>(drawn.sourceStartFrame) == hidden &&
+                  static_cast<std::int64_t>(drawn.frames) == captureFrames - hidden,
               "SC-20, SC-22: the waveform drawn while recording is the part of the take the clip will play");
     }
 }

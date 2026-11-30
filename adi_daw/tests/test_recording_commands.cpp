@@ -141,6 +141,14 @@ void latencyCompensatedPlacement() {
           same(recordingPlacementRange(192,512,192,{}),0,512,0) && same(recordingPlacementRange(1000,512,192,{}),0,512,808) &&
           same(recordingPlacementRange(0,512,-48,{}),0,512,48) && !recordingPlacementRange(0,192,192,{}),
           "an unpunched take keeps its sample mapping when the correction crosses the song's start");
+    constexpr auto ceiling=std::numeric_limits<std::int64_t>::max();
+    RecordingPunchWindow punch;
+    punch.in=RecordingPunchWindow::Boundary{10,2402};
+    check(!recordingPlacementRange(0,64,ceiling,punch) &&
+          same(recordingPlacementRange(0,static_cast<std::uint64_t>(ceiling),ceiling-11,punch),
+               static_cast<std::uint64_t>(ceiling)-1,1,10) &&
+          !recordingPlacementRange(0,64,std::numeric_limits<std::int64_t>::min(),punch),
+          "punch placement handles extreme corrections and a source offset close to the signed limit");
     AudioRecordingPreview preview;
     preview.placementOffsetSamples=192;
     const auto drawn=preview.latestPass(512);
@@ -165,6 +173,42 @@ void latencyCompensatedPlacement() {
           wrapped.startSample==40 && wrapped.sourceStartFrame==220 && wrapped.frames==10 && early.frames==0 &&
           keptLoop.startSample==40 && keptLoop.sourceStartFrame==200 && keptLoop.frames==30,
           "the live waveform of a loop take shows each pass as it was heard");
+}
+void latencyBeforeSongKeepsOtherTracks() {
+    constexpr std::int64_t offset=192;
+    constexpr int frames=128;
+    Fixture fixture;
+    auto& store=*fixture.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Keys')");
+    auto recorded=fixture.capture(true,Precision::Float32,false,frames,{},0);
+    recorded.tracks.at(1).placementOffsetSamples=0;
+    const std::array<recording::ClipIds,2> ids{{{7,8,"Compensated"},{9,10,"Uncompensated"}}};
+    const std::array<notes::NoteValues,1> notes{{{.start=0,.duration=20,.id=9,.key=60,.velocity=90}}};
+    const std::array<recording::MidiLinearTake,1> midi{{{23,11,0,240,"Keys",notes,{}}}};
+    const auto before=digestProject(store).text;
+    auto prepared=recording::prepareCommit(store,recorded,ids,midi,offset);
+    check(prepared.ok && prepared.placedAudioClips==std::vector<std::int64_t>{9} && prepared.midiLandings.size()==1,
+          "an audio take before song zero is skipped while valid audio and MIDI remain in the same recording step");
+    if(prepared.ok) {
+        const auto landed=recording::commit(store,prepared);
+        check(landed.ok && store.db().execAndGet("SELECT count(*) FROM clips WHERE id IN (9,11)").getInt()==2 &&
+              store.db().execAndGet("SELECT count(*) FROM clips WHERE track_id=21").getInt()==0 &&
+              std::filesystem::is_regular_file(recorded.tracks.at(0).file),
+              "only the placeable tracks land, and the excluded track's original WAV survives");
+        check(landed.ok && History(store).undo().ok && digestProject(store).text==before,
+              "one Undo removes the placeable audio and MIDI together");
+    }
+    auto empty=fixture.capture(false,Precision::Float32,false,frames,{},0);
+    const std::array<recording::ClipIds,1> single{{ids.front()}};
+    const auto beforeStart=recording::prepareCommit(store,empty,single,midi,offset);
+    check(!beforeStart.ok && beforeStart.audioOutsidePunch && std::filesystem::is_regular_file(empty.tracks.at(0).file),
+          "an entirely excluded audio take identifies valid out-of-range placement for MIDI fallback");
+    empty.frames=0;
+    const auto noFrames=recording::prepareCommit(store,empty,single,midi,0);
+    check(!noFrames.ok && !noFrames.audioOutsidePunch && noFrames.error.find("not a completed attachable take")!=std::string::npos,
+          "an empty recording reports no attachable take instead of a latency placement failure");
+    empty.discard();
+    recorded.discard();
 }
 void midiLinearTakes() {
     Fixture fixture;
@@ -1963,7 +2007,7 @@ int main(int argc,char** argv){try{
         std::printf("%d checks, %d failures\n",checks,failures);
         return failures?1:0;
     }
-    latencyCompensatedPlacement();
+    latencyCompensatedPlacement();latencyBeforeSongKeepsOtherTracks();
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
