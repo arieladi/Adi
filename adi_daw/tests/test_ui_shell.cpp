@@ -34873,7 +34873,7 @@ int main(int argc, char **argv) {
         bool analyserTakesClick = true, analyserChildrenTakeClick = true;
         infoView.getInterceptsMouseClicks(analyserTakesClick, analyserChildrenTakeClick);
         check(centre.x > static_cast<float>(previousCentre.x) && infoView.getBounds().contains(centre.roundToInt()) &&
-                  !analyserTakesClick && !analyserChildrenTakeClick,
+                  !analyserTakesClick && !analyserChildrenTakeClick && a.getComponentAt(centre.roundToInt()) == &a,
               "SC-424: the relocated Info display forwards hits to its root gesture handler");
         int obsoleteMenus = 0;
         a.onInfoMenu = [&](const juce::PopupMenu &) { ++obsoleteMenus; };
