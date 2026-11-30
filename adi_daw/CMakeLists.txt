@@ -1028,6 +1028,15 @@ target_compile_definitions(adi_migrate_tests PRIVATE
     ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
 add_test(NAME adi_migrate_tests COMMAND adi_migrate_tests)
 
+# Schema 1.24: the clip volume curve, Auto Fades and authored fade shapes in a
+# real project file, new and upgraded from 1.23, through close, reopen, Undo
+# and Redo. It never installs a table by hand.
+add_executable(adi_fade_format_tests tests/test_fade_format.cpp)
+target_link_libraries(adi_fade_format_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_fade_format_tests PRIVATE
+    ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
+add_test(NAME adi_fade_format_tests COMMAND adi_fade_format_tests)
+
 # The engine skeleton. Its own binary because its concurrency test is the only
 # one in the tree that runs a second thread, and a failure there means something
 # categorically different from a failure anywhere else.
