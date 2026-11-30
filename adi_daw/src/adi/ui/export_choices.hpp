@@ -35,6 +35,7 @@ struct ExportTrack {
     int depth = 0;
     std::uint32_t colour = 0xff8f8f8f;
     bool frozen = false;
+    bool hardwareMidi = false; // plays through a hardware MIDI output: admitted to a batch by name
 };
 // --- The advanced side (sheet 2, collab/window/design/proposals/export-2) ------------------------------------
 // Many sources, many parts of the song and many formats in one run: one file for each ticked source, part
@@ -116,6 +117,8 @@ struct ExportChoices {
     std::int64_t track = 0;                  // Rendered Track: 0 is Main, else the track's id
     ExportTracks tracks = ExportTracks::One;
     std::vector<std::int64_t> stemTracks;
+    // The batch includes tracks that may need real time even when they produce no PCM stem.
+    std::vector<std::int64_t> batchAdmissionTracks;
     std::int64_t startTicks = 0, lengthTicks = 0; // Render Start and Render Length
     bool includeReturnAndMain = false;       // Direct track exports are available
     bool includeTail = false;                // the sheet's "Include the tail of reverbs and delays" (ADI's)
@@ -190,17 +193,21 @@ inline std::string unsupported(const ExportChoices &c, const char *choice) {
         return "Turn on Encode PCM to export an audio file.";
     return {};
 }
-// Every reason the choices cannot render now, in the dialog's order: empty when Export can go.
-inline std::vector<std::string> exportRefusals(const ExportChoices &c) {
+inline constexpr char kExportNoAudioTracks[] = "Choose at least one track with audio to export.";
+// Every reason the choices cannot render now: empty when Export can go.
+inline std::vector<std::string> exportRefusals(const ExportChoices &c, std::string admissionError = {}) {
     std::vector<std::string> out;
+    const bool admitted = admissionError.empty();
+    if (!admitted)
+        out.push_back(std::move(admissionError));
     for (const char *choice : {"includeReturnAndMain", "includeTail", "renderAsLoop", "convertToMono", "createAnalysisFile",
                                "encodePcm", "fileType", "dither", "encodeMp3", "monoFileToo", "video"})
         if (auto why = unsupported(c, choice); !why.empty())
             out.push_back(std::move(why));
     if (c.lengthTicks <= 0)
         out.push_back("Render Length is zero: there is nothing to render.");
-    if (c.tracks != ExportTracks::One && c.stemTracks.empty())
-        out.push_back("Choose at least one track with audio to export.");
+    if (admitted && c.tracks != ExportTracks::One && c.stemTracks.empty())
+        out.push_back(kExportNoAudioTracks);
     return out;
 }
 // Render Length as Live's field shows it: bars, beats and sixteenths, each from 0, in the meter in force at

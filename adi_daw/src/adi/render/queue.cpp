@@ -3,6 +3,7 @@
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
+#include "adi/render/provisional_delivery.hpp"
 #include "adi/audio/aiff_file.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/device_param_ref.hpp"
@@ -481,24 +482,36 @@ void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std
                         privateBytes + work + (aiff ? wav + aiff : 0));
 }
 
-std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission admission) {
-    std::set<std::int64_t> hardwareMidi;
-    for (const auto& route : model.routing)
-        if (route.enabled && route.midiOutput) hardwareMidi.insert(route.srcId);
-    const bool background = admission == OfflineAdmission::Background;
-    if (hardwareMidi.empty() && (!background || std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor)))
+std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission) {
+    struct HardwareOutput { bool midi = false, audio = false; };
+    std::map<std::int64_t, HardwareOutput> hardwareOutputs;
+    for (const auto& route : model.routing) {
+        if (!route.enabled || route.srcKind != "track" || route.dstKind != "hw_out" || route.kind == "vca") continue;
+        auto& output = hardwareOutputs[route.srcId];
+        if (route.midiOutput) output.midi = true;
+        else output.audio = true;
+    }
+    if (hardwareOutputs.empty() && std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
         return {};
     const auto tracks = offlineTracks(model, sources);
     std::string error;
     for (const auto& track : model.tracks) {
         if (track.frozen || !tracks.contains(track.id)) continue;
         const bool midi = track.kind == "midi" || track.kind == "instrument";
-        const bool hardware = midi && hardwareMidi.contains(track.id) && canUnmute(model, track);
-        const bool monitoring = background && inputMonitor(track);
+        const auto output = hardwareOutputs.find(track.id);
+        const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
+        const bool hardwareMidi = activeOutput && midi && output->second.midi;
+        const bool hardwareAudio = activeOutput && track.kind != "vca" && output->second.audio;
+        const bool hardware = hardwareMidi || hardwareAudio;
+        const bool monitoring = inputMonitor(track);
         if (!hardware && !monitoring) continue;
         if (!error.empty()) error.push_back('\n');
         error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
-        if (hardware) error += " sends MIDI to hardware and needs real-time rendering.";
+        if (hardware) {
+            error += " sends ";
+            error += hardwareMidi && hardwareAudio ? "audio and MIDI" : hardwareMidi ? "MIDI" : "audio";
+            error += " to hardware and needs real-time rendering.";
+        }
         if (monitoring) {
             if (hardware) error += " It also";
             error += midi ? " monitors live MIDI input." : " monitors live audio input.";
@@ -668,8 +681,8 @@ void detail::publishVerifiedOutput(const fs::path& stage, Result& result, const 
     publishOutput(stage, result, control.publicationHooks, collisionMessage, checkRevision);
 }
 
-void detail::publishOutput(const fs::path& stage, Result& result, media::PublishHooks hooks,
-                          const char* collisionMessage, const std::function<void()>& beforePublish) {
+namespace {
+bool checkPublicationTarget(const Result& result, const char* collisionMessage) {
     // The chosen spelling is frozen. This is a fresh folded check, not an
     // atomic cross-process folded reservation; native no-clobber still follows.
     const bool replacing=result.replacement && result.replacement->existing.has_value();
@@ -678,6 +691,13 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
         else if(result.output!=result.replacement->target)
             throw std::runtime_error("replacement path changed since preflight");
     } else if(occupiedBeforePublication(result.output))throw std::runtime_error(collisionMessage);
+    return replacing;
+}
+}
+
+void detail::publishOutput(const fs::path& stage, Result& result, media::PublishHooks hooks,
+                          const char* collisionMessage, const std::function<void()>& beforePublish) {
+    const bool replacing = checkPublicationTarget(result, collisionMessage);
     media::ReplaceHooks replaceHooks;
     if(replacing) {
         replaceHooks.rename=hooks.rename;replaceHooks.syncDirectory=hooks.syncDirectory;
@@ -712,6 +732,25 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
     report.usedFallback = published.usedFallback;
     if (!published.warning.empty()) report.warning = std::move(published.warning);
     else if (report.durabilityConfirmed) report.warning.clear();
+}
+
+void detail::publishOutput(const fs::path& stage, Result& result, media::PublicationReceipt& receipt,
+                          media::PublicationReceiptHooks hooks, const char* collisionMessage) {
+    if (checkPublicationTarget(result, collisionMessage))
+        throw std::logic_error("replacement is incompatible with provisional export delivery");
+    result.publication.emplace(PublicationReport{false, false,
+        "file published; durability could not be confirmed"});
+    const auto delivered = receipt.publish(stage, result.output, hooks);
+    if (delivered.error) {
+        result.publication.reset();
+        if (delivered.error == std::errc::file_exists)
+            throw std::runtime_error(collisionMessage);
+        throw std::runtime_error("atomic publication: " + delivered.error.message());
+    }
+    result.state = JobState::Completed;
+    result.publication->durabilityConfirmed = !delivered.directoryError;
+    if (!delivered.directoryError)
+        result.publication->warning.clear();
 }
 
 void detail::loadOfflineSession(engine::Session& session, const Store& store, engine::DeviceLoader loader,

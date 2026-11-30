@@ -243,7 +243,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     renderedTrack.addItem("All Individual Tracks", 2);
     renderedTrack.addItem("Selected Tracks Only", 3);
     renderedTrack.setItemEnabled(3, std::any_of(tracks_.begin(), tracks_.end(), [](const ExportTrack &track) {
-        return track.selected && track.hasAudio;
+        return track.selected && (track.hasAudio || track.hardwareMidi);
     }));
     int currentTrack = choices_.tracks == ExportTracks::All ? 2 : 1;
     if (choices_.tracks == ExportTracks::Selected && renderedTrack.isItemEnabled(3))
@@ -504,6 +504,13 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     seedBatch();
     showSide();
 }
+ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, std::vector<textproj::Meter> meters,
+                       AdmissionCheck admission)
+    : ExportPage(std::move(initial), std::move(tracks), std::move(meters), [&admission] {
+          ExportSurroundings around;
+          around.admission = std::move(admission);
+          return around;
+      }()) {}
 ExportPage::~ExportPage() = default;
 void ExportPage::seedBatch() {
     // The advanced side starts from the Simple side's choices: its source, its range ticked among the parts,
@@ -663,10 +670,16 @@ void ExportPage::read() {
     choices_.tracks = source == 2 ? ExportTracks::All : source == 3 ? ExportTracks::Selected : ExportTracks::One;
     choices_.track = track < 0 || track >= static_cast<int>(tracks_.size()) ? 0 : tracks_[static_cast<std::size_t>(track)].id;
     choices_.stemTracks.clear();
-    if (choices_.tracks != ExportTracks::One)
-        for (const auto &stem : tracks_)
-            if (stem.hasAudio && (choices_.tracks == ExportTracks::All || stem.selected))
+    choices_.batchAdmissionTracks.clear();
+    if (choices_.tracks != ExportTracks::One) {
+        for (const auto &stem : tracks_) {
+            if (choices_.tracks == ExportTracks::Selected && !stem.selected)
+                continue;
+            choices_.batchAdmissionTracks.push_back(stem.id);
+            if (stem.hasAudio)
                 choices_.stemTracks.push_back(stem.id);
+        }
+    }
     if (const auto at = parsePosition(start.getText().toStdString()))
         if (const auto tick = tickOf(*at, meters_)) {
             choices_.startTicks = *tick;
@@ -764,7 +777,8 @@ void ExportPage::judge() {
     }
     exportButton.setButtonText("Export");
     side.setEnabled(setUp);
-    refusals_ = exportRefusals(choices_);
+    // The owner's admission first, by name (a track that needs real time, a hardware-only selection).
+    refusals_ = exportRefusals(choices_, setUp && around_.admission ? around_.admission(choices_) : std::string{});
     if (loud && !peakOk_)
         refusals_.insert(refusals_.begin(), "The true peak ceiling is a level from -12 to 0 dBTP.");
     if (!startOk_)

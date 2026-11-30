@@ -470,8 +470,8 @@ void offlineRouteAdmission() {
     const DeviceLoader loader = [&](const DeviceRequest&, std::string&) { ++loads; return std::make_unique<Delay>(); };
     const std::array mainSource{Source{}};
     const auto foreground = offlineAdmissionError(rows::readModel(*f.store), mainSource);
-    check(foreground.find("Outboard Synth") != std::string::npos && foreground.find("Hardware Return") == std::string::npos,
-          "foreground admission names routed hardware MIDI before the export starts");
+    check(foreground.find("Outboard Synth") != std::string::npos && foreground.find("Hardware Return") != std::string::npos,
+          "foreground admission names routed hardware MIDI and monitored audio before the export starts");
     const auto refused = renderWav(f.job("hardware-main"), loader);
     check(refused.state == JobState::Failed && refused.error.find("Outboard Synth") != std::string::npos &&
           refused.framesWritten == 0 && loads == 0 && f.noStage(),
@@ -482,8 +482,10 @@ void offlineRouteAdmission() {
           "hardware MIDI elsewhere does not refuse an independent stem");
 
     f.store->db().exec("UPDATE routing SET enabled=0 WHERE id=41");
-    check(renderWav(f.job("foreground-monitor"), loader).state == JobState::Completed,
-          "foreground export retains authored playback when the MIDI route is off and live monitoring is set");
+    const auto foregroundMonitor = renderWav(f.job("foreground-monitor"), loader);
+    check(foregroundMonitor.state == JobState::Failed && foregroundMonitor.error.find("Hardware Return") != std::string::npos &&
+          foregroundMonitor.error.find("Outboard Synth") == std::string::npos && f.noStage(),
+          "foreground Main refuses live input and ignores a disabled MIDI route");
     Control background;
     background.offlineAdmission = OfflineAdmission::Background;
     const auto main = renderWav(f.job("background-monitor"), loader, background);
@@ -520,6 +522,59 @@ void offlineRouteAdmission() {
     check(armed.state == JobState::Failed && armed.error.find("Hardware Return") != std::string::npos,
           "armed Auto contributes live input to a background tap");
 }
+void foregroundRealtimeAdmission() {
+    Fixture f;
+    f.effect();
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode,input_ref) "
+                      "VALUES(6,'audio','Hardware Return',6,1,'ext:mono:1'),"
+                      "(7,'audio','External Recorder',7,0,NULL);"
+                      "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                      "VALUES(7,7,'audio',1,0,1000000000);"
+                      "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,1,0,4096);");
+    const std::array mainSource{Source{}};
+    int loads = 0;
+    const DeviceLoader loader = [&](const DeviceRequest&, std::string&) {
+        ++loads;
+        return std::make_unique<Delay>();
+    };
+    const auto refused = [&](const char* output, const char* track, const char* reason) {
+        const auto beforeLoad = loads;
+        const auto job = f.job(output);
+        const auto preflight = offlineAdmissionError(rows::readModel(*f.store), mainSource);
+        const auto result = renderWav(job, loader);
+        const auto namesIssue = [&](const std::string& message) {
+            return message.find(track) != std::string::npos && message.find(reason) != std::string::npos;
+        };
+        return namesIssue(preflight) && result.state == JobState::Failed && namesIssue(result.error) &&
+            result.framesWritten == 0 && loads == beforeLoad && f.noStage() &&
+            !fs::exists(job.directory / (std::string(output) + ".wav"));
+    };
+    check(refused("foreground-monitor-in", "Hardware Return", "live audio input"),
+          "foreground Monitor In names the hardware-fed track before loading devices or writing audio");
+    f.store->db().exec("UPDATE tracks SET monitor_mode=2,record_armed=1 WHERE id=6");
+    check(refused("foreground-monitor-auto-armed", "Hardware Return", "live audio input"),
+          "foreground armed Auto names the live input dependency before loading devices or writing audio");
+    f.store->db().exec("UPDATE tracks SET record_armed=0 WHERE id=6");
+    check(renderWav(f.job("foreground-monitor-auto-unarmed"), loader).state == JobState::Completed,
+          "unarmed Auto allows foreground rendering");
+    f.store->db().exec("UPDATE tracks SET monitor_mode=1,input_ref='resampling' WHERE id=6");
+    check(renderWav(f.job("foreground-internal-resampling"), loader).state == JobState::Completed,
+          "an internal resampling input allows foreground rendering");
+
+    const std::array routes{request("routing.connect",
+        {{"id",55},{"srcKind","track"},{"src",7},{"dstKind","hw_out"},{"dst",1},{"kind","main"}})};
+    (void)commit(*f.store, routes);
+    check(refused("foreground-hardware-audio", "External Recorder", "audio to hardware"),
+          "an authored hardware audio output names its track before loading devices or writing audio");
+    auto unrelated = f.job("foreground-independent-stem");
+    unrelated.source.trackId = 1;
+    check(matches(read(renderWav(unrelated, loader), 866), 137),
+          "an independent stem still renders its PCM with the hardware audio route elsewhere");
+    f.store->db().exec("UPDATE routing SET enabled=0 WHERE id=55");
+    check(renderWav(f.job("foreground-disabled-hardware-audio"), loader).state == JobState::Completed,
+          "a disabled hardware audio route allows foreground rendering");
+}
+
 void queueEdits() {
     Fixture f;
     Queue q;
@@ -2066,12 +2121,14 @@ int main(int argc, char** argv) {
         else if (argc == 2 && std::string_view(argv[1]) == "--staged-offline-devices-only") {
             stagedOfflineDevices();
             sharedHeavyJobAdmission();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--foreground-realtime-admission-only") {
+            foregroundRealtimeAdmission();
         } else if (argc == 2 && std::string_view(argv[1]) == "--offline-admission-only") {
             missingSources();
             offlineRouteAdmission();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

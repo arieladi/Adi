@@ -69,6 +69,10 @@ struct ExportSurroundings {
     // Export back until it is gone (a track through a hardware MIDI output); one that does not says what the
     // file will leave out (a plug-in that could not be loaded, bypassed as in playback).
     std::function<std::vector<ExportNotice>(const ExportChoices &)> beforeItStarts;
+    // The owner's admission of the choices before the render (the export-safety work, ADR-0270 d2): why they
+    // cannot be exported, by name (a track that needs real time, a plug-in that cannot be restored), or empty.
+    // It keeps Export back, first under "Before it starts".
+    std::function<std::string(const ExportChoices &)> admission;
     std::function<double()> clock; // seconds, for the time left (a test's own clock)
     // For the advanced side: the locators in time order (name, position), the song's name and its tempo.
     std::vector<std::pair<std::string, std::int64_t>> locators;
@@ -106,10 +110,14 @@ class ExportVeil final : public juce::Component {
 };
 class ExportPage final : public juce::Component {
   public:
+    using AdmissionCheck = std::function<std::string(const ExportChoices &)>;
     // `tracks`: the project's track choices, including Main with ID zero.
     // `meters`: the project's time signatures, for the start and length.
     ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, std::vector<textproj::Meter> meters,
                ExportSurroundings = {});
+    // With only the admission check (a page without the rest of its surroundings).
+    ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, std::vector<textproj::Meter> meters,
+               AdmissionCheck admission);
     ~ExportPage() override;
     // The choices as the page holds them now, and the file Export writes.
     const ExportChoices &choices() const noexcept { return choices_; }
