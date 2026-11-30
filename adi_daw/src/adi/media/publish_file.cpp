@@ -855,7 +855,10 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                 if(hooks.validateTarget && (error=hooks.validateTarget(target)))
                     return {PublishStatus::failed,false,"destination validation: "+error.message()};
 #if defined(_WIN32)
-                if(!lease->removeExclusive(*old,error))
+                const auto revalidate=[&] {
+                    return hooks.validateTarget ? hooks.validateTarget(target) : std::error_code{};
+                };
+                if(!lease->removeExclusive(*old,error,revalidate))
                     return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
 #else
                 if((error=removePublishedFile(target,old->identity)))
