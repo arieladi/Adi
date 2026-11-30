@@ -221,12 +221,14 @@ void contract(const fs::path& self) {
     const auto exitMarker=temp.path()/"exit marker",exitRelease=temp.path()/"exit release";
     const auto exitTree=runProcess(self,{"--fixture","exit-tree",utf8(exitMarker),utf8(exitRelease)});
     // A kill that arrives while a member of the tree is making a process must
-    // leave nothing alive either. The 80 ms deadline above met that moment
-    // only by chance (macOS CI, 25 to 30 November). Here the child never stops
-    // making descendants and prints a byte before each, and the runner kills
-    // on the fourth byte: the kill follows the child's own progress and finds
-    // it making a process, with no clock involved. A round whose kill falls
-    // between two descendants proves nothing and passes, hence several rounds.
+    // leave nothing alive either. The 80 ms deadline above can meet that
+    // moment only by chance. That is the reading of its failures on macOS CI
+    // of 25 to 30 November; it was not reproduced on a Mac. Here the child
+    // never stops making descendants and prints a byte before each, and the
+    // runner kills on the fourth byte: no deadline sets the moment, the kill
+    // follows the child's own progress and finds it making a process. A round
+    // whose kill falls between two descendants, or after the last of them,
+    // proves nothing and passes, hence several rounds.
     const auto stormMarker=temp.path()/"storm marker",stormRelease=temp.path()/"storm release";
     unsigned stormOther=0;
     for(unsigned round=0;round<8;++round) {
