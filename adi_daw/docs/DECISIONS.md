@@ -22196,10 +22196,9 @@ the file format's minors (d9) and the landing rules (d6). Each decision says who
     the repositories is a question only after that (ADR-0276 d3 stands). The lead's reading, his to
     strike: a fix to a fault of the basics (`docs/SANITY-CHECK.md`) is not a new feature and goes on
     (ADR-0257 d1).
-15. **ADI-View compares through companion "ADI-View Send" instances, never a side-chain; a phone listening
-    page on the home network is built last; its guides come only from his own references (his word).**
-    These belong to the plug-ins' sheets in the private repository. Nothing changes in ADI: the Mix View's
-    Reference is a track of its own (ADR-0209 §4), not a side-chain.
+15. **ADI-View's own rules, given the same day, are recorded with its sheet in the private plug-ins
+    repository, not here.** Nothing in them changes ADI: the Mix View's Reference is a track of its own
+    (ADR-0209 §4), not a side-chain, so ADI's own analysers take no rule from them.
 
 ### Carried by
 

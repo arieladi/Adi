@@ -563,7 +563,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - ADI-Shaper is first measured against its model, feature by feature; it then takes the clones seat's curve editor into its chain and builds its pitch stage on the Shifter's kernel. ADR-0267 d8, ADR-0272 d9. State: in work (clones seat).
 - Other products' behaviour may be cloned; their names never ship. ADR-0093 d4. State: built.
 - After what is cooking lands, his eight stand-alone plug-ins are built as VST3 and CLAP from their sheets in his private plug-ins repository: ADI-Q, ADI-L, ADI-Clip, ADI-Still, ADI-C, ADI-DS, ADI-G, and ADI-View with ADI-View Send. ADR-0278 d14. State: in work (a session in the private repository).
-- ADI-View compares through companion "ADI-View Send" instances, never a side-chain; a phone listening page on the home network is built last; its guides come only from his own references. Nothing changes in ADI: the Mix View's Reference is a track of its own. ADR-0278 d15. State: planned (the private repository's sheets).
+- ADI-View's own rules are recorded with its sheet in the private plug-ins repository; nothing in them changes ADI, whose Mix View Reference is a track of its own, not a side-chain. ADR-0278 d15. State: planned (the private repository's sheets).
 - The Airwindows keep list follows the director's five rules: 160 of 524. ADR-0170 rules 1 to 5. State: built.
 - Airwindows ships as eleven suites, the algorithm chosen inside, with a 5 ms crossfade and auto gain; the Consoles suite left for the mixer and the colour algorithms became the eleventh suite. ADR-0171 d1 to d5, ADR-0173 d1. State: built.
 - The eleven suites get a custom interface instead of host sliders. ADR-0171 d6; the seat that was to draw it was retired (ADR-0202). State: deferred (DF-W70).
