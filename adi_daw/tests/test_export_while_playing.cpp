@@ -9,6 +9,7 @@
 #include "adi/render/queue.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/render/host_dispatch.hpp"
+#include "adi/audio/aac_codec.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/history.hpp"
@@ -30,6 +31,7 @@
 #include <span>
 #include <stdexcept>
 #include <system_error>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -112,8 +114,10 @@ struct Fixture {
             const auto name = media::pathUtf8(p.path().filename());
             if (name.starts_with(".adi-export-") || name.starts_with(".adi-freeze-")) return false;
         }
-        for (const auto& p : fs::directory_iterator(dir.path()/"out"))
-            if (media::pathUtf8(p.path().filename()).starts_with(".adi-render-")) return false;
+        for (const auto& p : fs::directory_iterator(dir.path()/"out")) {
+            const auto name = media::pathUtf8(p.path().filename());
+            if (name.starts_with(".adi-render-") || name.starts_with(".adi-ni-")) return false;
+        }
         return true;
     }
 };
@@ -322,6 +326,7 @@ void openEditorState() {
 // A plug-in that plays but cannot be loaded a second time is named.
 void secondInstance() {
     Fixture f; f.effect();
+    f.recordSourceHash();
     auto pinned = PinnedProject::capture(*f.store);
     auto refusing = [](const DeviceRequest& request, std::string& error) -> std::unique_ptr<device::DeviceInstance> {
         if (request.exporting) error = "only one instance may run on this computer";
@@ -336,10 +341,32 @@ void secondInstance() {
           !fs::exists(f.dir.path()/"out"/"single-instance.wav"),
           "a playing plug-in that refuses a second instance stops the export, named with its reason");
     job.playingDevices.clear();
+    const auto unavailable = [](const Result& result, const fs::path& output) {
+        return result.state == JobState::Failed && result.error.find("Delay") != std::string::npos &&
+               result.error.find("only one instance may run on this computer") != std::string::npos &&
+               result.framesWritten == 0 && !fs::exists(output);
+    };
+    job.nameTemplate = "missing-without-warning";
+    check(unavailable(renderWav(job, refusing), job.directory/"missing-without-warning.wav"),
+          "direct foreground WAV refuses an unavailable plug-in by name without a warning observer");
+    if (audio::aacEncoderAvailable()) {
+        auto ni = job;
+        ni.nameTemplate = "missing-without-warning-ni";
+        ni.endSample = 3977;
+        ni.niStems = NiStems{{{{1, OfflineTap::PostFader}, "Audio", ""}}, 256000};
+        check(unavailable(renderNiStems(ni, refusing), ni.directory/"missing-without-warning-ni.stem.mp4"),
+              "direct foreground NI Stems refuses an unavailable plug-in by name without a warning observer");
+    } else {
+        std::puts("NI unavailable-plug-in case skipped because the native AAC encoder is unavailable");
+    }
     job.nameTemplate = "missing-in-playback";
-    const auto missing = renderWav(job, refusing);
-    check(missing.state == JobState::Completed && matches(read(missing,866),137,1),
-          "a plug-in missing in playback too is bypassed in the file, as in playback (SC-395)");
+    Control observed;
+    std::vector<std::string> warnings;
+    observed.onWarning = [&](const std::string& warning) { warnings.push_back(warning); };
+    const auto missing = renderWav(job, refusing, observed);
+    check(missing.state == JobState::Completed && matches(read(missing,866),137,1) &&
+          warnings.size() == 1 && warnings.front().find("Delay") != std::string::npos,
+          "a plug-in missing in playback too can be bypassed in the file with a named warning (SC-395)");
     job.playingDevices = {1};
     job.nameTemplate = "out-of-memory";
     const auto full = renderWav(job, [](const DeviceRequest& request, std::string&) -> std::unique_ptr<device::DeviceInstance> {
@@ -353,7 +380,7 @@ void secondInstance() {
     check(f.clean(), "refused exports leave no copy and no stage");
 }
 
-void stateRestoreOutOfMemory() {
+void offlineOutOfMemory() {
     Fixture f;
     f.effect(1, 1, "Restored Sampler");
     f.state(1, 32);
@@ -399,6 +426,17 @@ void stateRestoreOutOfMemory() {
           "Freeze names the plug-in that ran out of memory restoring its state");
     check(attempts == 2 && probe.created == 2 && probe.destroyed == 2 && progress == 0 && f.clean(),
           "failed freeze state restoration releases the plug-in and removes its private capture");
+
+    bool freezeLoad = false;
+    const auto loaderFailed = captureFreezeAudio(*f.store, spec,
+        [&](const DeviceRequest& request, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+            freezeLoad = request.offline && !request.exporting;
+            throw std::bad_alloc();
+        }, control);
+    check(freezeLoad && !loaderFailed.ready() && !loaderFailed.cancelled() &&
+              loaderFailed.error().find("Restored Sampler") != std::string::npos &&
+              loaderFailed.error().find("memory") != std::string::npos && progress == 0 && f.clean(),
+          "Freeze names the plug-in that ran out of memory before loading its state");
 }
 
 // Two engines on one project file: the playing one is not touched.
@@ -472,10 +510,7 @@ void twoEngines() {
     check(f.clean(), "the export beside playback leaves no copy and no stage");
 }
 
-// Freeze or Bounce asked while an export runs is a third engine on the song.
-// Live cannot start one during an export; ADI can, so it must harm neither:
-// each renders its own revision with plug-ins of its own.
-// Called on workers too, so it reports by returning nothing, never by check().
+// Read complete PCM for independently admitted render jobs.
 std::vector<float> wave(const fs::path& path) {
     audio::WavReader reader(path);
     const auto frames = static_cast<std::uint64_t>(reader.frames());
@@ -505,28 +540,38 @@ void freezeDuringExport() {
     const auto exportedAlone = read(renderWav(job, loaderFor(alone)), 24000);
     job.nameTemplate = "beside-freeze";
     Probe exporting, freezing;
-    std::vector<float> frozen;
-    std::string freezeError;
-    std::packaged_task<Result()> task([&] { return renderWav(job, loaderFor(exporting)); });
+    std::binary_semaphore entered{0}, resume{0};
+    bool firstProgress = true;
+    Control control;
+    control.progress = [&](JobId, std::uint64_t, std::uint64_t) {
+        if (firstProgress) {
+            firstProgress = false;
+            entered.release();
+            (void)resume.try_acquire_for(std::chrono::seconds(5));
+        }
+    };
+    std::packaged_task<Result()> task([&] { return renderWav(job, loaderFor(exporting), control); });
     auto done = task.get_future();
     std::jthread exporter(std::move(task));
-    {
-        // The freeze runs on a worker of its own, on its own connection, as the document's does.
-        std::jthread freezer([&] {
-            StoreError error{};
-            auto reader = Store::open(f.store->path(), error, false);
-            if (!reader) { freezeError = "the freeze could not open the project"; return; }
-            auto capture = captureFreezeAudio(*reader, spec, loaderFor(freezing));
-            if (!capture.ready() || capture.streams().size() != 1) { freezeError = capture.error(); return; }
-            frozen = wave(capture.streams().front().postFx);
-        });
+    const bool running = entered.try_acquire_for(std::chrono::seconds(5));
+    if (running) {
+        auto refused = captureFreezeAudio(*f.store, spec, loaderFor(freezing));
+        check(!refused.ready() && refused.error().find("Audio render") != std::string::npos && freezing.created == 0,
+              "a direct Freeze refuses before loading a plug-in while a render holds the job slot");
+    } else {
+        check(false, "the export holds the job slot before Freeze is requested");
     }
+    resume.release();
     const auto file = read(done.get(), 24000);
-    check(freezeError.empty(), freezeError.empty() ? "the freeze beside an export completes" : freezeError.c_str());
-    check(!file.empty() && file == exportedAlone, "a freeze run beside an export leaves the exported file as it is alone");
-    check(!frozen.empty() && frozen == frozenAlone, "an export run beside a freeze leaves the frozen audio as it is alone");
+    check(!file.empty() && file == exportedAlone, "refusing Freeze preserves the current export's PCM");
+    std::vector<float> frozen;
+    {
+        auto capture = captureFreezeAudio(*f.store, spec, loaderFor(freezing));
+        if (capture.ready() && capture.streams().size() == 1) frozen = wave(capture.streams().front().postFx);
+    }
+    check(!frozen.empty() && frozen == frozenAlone, "retrying Freeze after the export preserves its PCM");
     check(exporting.created == 1 && exporting.destroyed == 1 && freezing.created == 1 && freezing.destroyed == 1,
-          "the export and the freeze each load their own plug-in and free it");
+          "each admitted render loads and frees its own plug-in instance");
     pinned.reset();
     check(f.clean(), "the export beside a freeze leaves no copy and no stage");
 }
@@ -571,7 +616,7 @@ int main() {
         staleCopies();
         openEditorState();
         secondInstance();
-        stateRestoreOutOfMemory();
+        offlineOutOfMemory();
         twoEngines();
         freezeDuringExport();
         secondSetMemory();

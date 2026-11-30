@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/render/freeze_capture.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
@@ -229,6 +230,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
     try {
         if (audio::onAudioThread)
             throw std::runtime_error("freeze capture requires the document worker");
+        const auto callerStop = control.stop;
+        const detail::RenderAdmission admission(control, "Freeze Track");
         cancellation(control);
         const auto rate = spec.session.sampleRate;
         if (spec.tracks.empty() || spec.tracks.size() > 128 || spec.endSample <= 0 ||
@@ -249,7 +252,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto data = std::make_shared<FreezeAudioCapture::Data>();
         data->sourceFile = identity(store);
         data->generation = spec.documentGeneration;
-        data->stop = control.stop;
+        // The caller can still cancel this staged capture before applying it.
+        data->stop = callerStop.stop_possible() ? callerStop : control.stop;
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         const auto folder = media::projectFolder(store);
         std::uint64_t outputBytes = 0;
@@ -307,7 +311,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             else
                 action();
         };
-        const auto destroy = [&](engine::Session *value) { onHost([value] { delete value; }); };
+        const auto destroy = [&](engine::Session *value) { detail::destroyOfflineSession(value, control); };
         std::unique_ptr<engine::Session, decltype(destroy)> owned(nullptr, destroy);
         onHost([&] {
             owned.reset(new engine::Session);

@@ -26,6 +26,7 @@
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/gesture_capture_detail.hpp"
+#include "adi/render/heavy_job.hpp"
 
 #include <algorithm>
 #include <numbers>
@@ -723,15 +724,14 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         rq.exporting = spec_.exporting;
         rq.offline = spec_.offline || spec_.exporting;
         rq.project = &store;
-        if (spec_.exporting) {
-            // SC-479: the export's second set of plug-ins and samples may not
-            // fit beside the playing one. The export then stops and names the
-            // device, instead of ending with an allocator's word or leaving
-            // the device out of the file.
+        if (rq.offline) {
+            // SC-479: a render's separate plug-in instance and samples may
+            // not fit in memory. Keep the device name in the diagnostic.
             try {
                 inst = loader_(rq, err);
             } catch (const std::bad_alloc &) {
-                throw std::runtime_error(e.name + ": there is not enough memory to load it for the export");
+                const auto purpose = rq.exporting ? "the export" : "this offline render";
+                throw std::runtime_error(e.name + ": there is not enough memory to load it for " + purpose);
             }
         } else {
             inst = loader_(rq, err);
@@ -2509,6 +2509,8 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         if(!registered.ok()) {error_=registered.message;return false;}
     }
     spec_ = spec;
+    transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
+                                      ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
     graph_.setDelayCompensation(spec_.delayCompensation);
     stats_ = Stats{};

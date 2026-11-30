@@ -648,6 +648,7 @@ bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
 ProjectDocument::~ProjectDocument() {
     parameterOps_.setNativeAutomation({});
     stopTrackRender();
+    endExport();
     for (const auto& item : limiterReductionSources_)
         if (const auto mailbox = item.second.mailbox.lock()) mailbox->revokeObservers();
     analysis_->shutdown();
@@ -1524,22 +1525,35 @@ bool ProjectDocument::beginExport() {
     }
     if ((mixerDrag_ && !endMixerDrag()) || !closeAutomationWrites())
         return false;
+    auto lease = render::tryStartHeavyJob("Audio export", render::HeavyJobPlayback::foregroundExport,
+                                          &playbackActivity_);
+    if (!lease) {
+        if (const auto running = render::currentHeavyJob())
+            error_ = "Wait for " + running->label + " before exporting.";
+        else
+            error_ = "Stop playback or recording in the other project before exporting.";
+        return false;
+    }
     if (!store_->beginFileExport()) {
         error_ = "Wait for the project save or backup before exporting.";
         return false;
     }
-    if (mailbox_.desiredPlaying() && !mailbox_.post(TransportMailbox::Command::Stop)) {
+    // A native Play may already own the driver even if its mailbox state
+    // has not reached the owner yet.
+    if ((playbackActivity_.active() || mailbox_.desiredPlaying()) &&
+        !mailbox_.post(TransportMailbox::Command::Stop)) {
         store_->endFileExport();
         error_ = "The transport command queue is full. Try exporting again.";
         return false;
     }
     mailbox_.holdForExport(true);
+    exportLease_ = std::move(lease);
     error_.clear();
     return true;
 }
 bool ProjectDocument::exportReady() const noexcept {
-    return exporting() && (deviceStopped_.load(std::memory_order_acquire) ||
-                           (mailbox_.settled() && !mailbox_.playing()));
+    return exporting() && exportLease_ && exportLease_->readyForRender() &&
+           (deviceStopped_.load(std::memory_order_acquire) || (mailbox_.settled() && !mailbox_.playing()));
 }
 bool ProjectDocument::captureExportState() {
     if (!exportReady() || store_->exportCaptureActive_) {
@@ -1568,6 +1582,7 @@ bool ProjectDocument::captureExportState() {
 void ProjectDocument::endExport() noexcept {
     mailbox_.holdForExport(false);
     store_->endFileExport();
+    exportLease_.reset();
 }
 std::unique_ptr<device::DeviceInstance> ProjectDocument::clonePluginEditorDevice(std::int64_t deviceId,
                                                                                  std::string &error) {
@@ -4087,7 +4102,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return false;
     }
     if (!recordingActivity_.tryAcquire()) {
-        error_ = "Wait for the background render before recording.";
+        error_ = "Wait for the running render before recording.";
         return false;
     }
     struct ReleaseUnused {

@@ -2653,6 +2653,9 @@ add_test(NAME adi_export_destination_tests COMMAND adi_export_destination_tests)
 add_executable(adi_heavy_job_playback_tests tests/test_heavy_job_playback.cpp)
 target_link_libraries(adi_heavy_job_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_heavy_job_playback_tests COMMAND adi_heavy_job_playback_tests)
+add_executable(adi_foreground_export_exclusion_tests tests/test_foreground_export_exclusion.cpp)
+target_link_libraries(adi_foreground_export_exclusion_tests PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_foreground_export_exclusion_tests COMMAND adi_foreground_export_exclusion_tests)
 
 # SC-479 tested the immutable render snapshot and a second plug-in load.
 add_executable(adi_export_while_playing_tests tests/test_export_while_playing.cpp)

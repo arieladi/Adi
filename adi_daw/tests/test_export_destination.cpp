@@ -3,6 +3,8 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/scan_process.hpp"
 #include "adi/ui/export_destination.hpp"
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +15,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/xattr.h>
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -97,7 +102,7 @@ void cancelledReplacement(bool duringDelivery) {
     const auto mtime = fs::last_write_time(target);
     std::vector jobs{exactJob(target)};
     ExportDestinationTransaction delivery(tmp.path());
-    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
         fs::rename(path, trash);
         return true;
     });
@@ -145,7 +150,7 @@ void failedObservationAfterRename() {
     write(target, "former export");
     std::vector jobs{exactJob(target)};
     ExportDestinationTransaction delivery(tmp.path());
-    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
         fs::rename(path, trash);
         return true;
     });
@@ -175,7 +180,7 @@ void successfulReplacement() {
     write(target, "previous export");
     std::vector jobs{exactJob(target)};
     ExportDestinationTransaction delivery(tmp.path());
-    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
         fs::rename(path, trash);
         return true;
     });
@@ -188,6 +193,106 @@ void successfulReplacement() {
           "success delivers the new output and leaves the former file in Trash");
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+constexpr char recoveryAttribute[] = "user.adi.export-recovery";
+constexpr std::string_view attributeValue = "export metadata";
+
+bool putRecoveryAttribute(const fs::path& path) {
+#if defined(__APPLE__)
+    return ::setxattr(path.c_str(), recoveryAttribute, attributeValue.data(), attributeValue.size(), 0, 0) == 0;
+#else
+    return ::setxattr(path.c_str(), recoveryAttribute, attributeValue.data(), attributeValue.size(), 0) == 0;
+#endif
+}
+
+bool hasRecoveryAttribute(const fs::path& path) {
+    std::array<char, 32> bytes{};
+#if defined(__APPLE__)
+    const auto size = ::getxattr(path.c_str(), recoveryAttribute, bytes.data(), bytes.size(), 0, 0);
+#else
+    const auto size = ::getxattr(path.c_str(), recoveryAttribute, bytes.data(), bytes.size());
+#endif
+    return size >= 0 && static_cast<std::size_t>(size) == attributeValue.size() &&
+           std::string_view(bytes.data(), attributeValue.size()) == attributeValue;
+}
+#endif
+
+void cancelledReplacementPreservesIdentity() {
+    adi::test::TempDirectory tmp("export_destination", "restore-identity");
+    const auto target = tmp.path() / "Song.wav";
+    const auto alias = tmp.path() / "Previous take.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    fs::create_hard_link(target, alias);
+#if !defined(_WIN32)
+    fs::permissions(target, fs::perms::owner_all | fs::perms::group_read, fs::perm_options::replace);
+#endif
+    fs::last_write_time(target, fs::file_time_type::clock::now() - std::chrono::hours(3));
+    const auto permissions = fs::status(target).permissions();
+    const auto mtime = fs::last_write_time(target);
+#if defined(__linux__) || defined(__APPLE__)
+    const bool wroteAttribute = putRecoveryAttribute(target);
+#endif
+    const auto approved = confirmExportDestination(target);
+    check(approved.existing.has_value(), "the approved export has a native file identity");
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, approved, [&](const fs::path& path, const adi::media::FileRevision& linked) {
+        std::error_code error;
+        check(approved.existing && linked.identity == approved.existing->identity &&
+                  adi::media::readFileRevision(path, error) == linked,
+              "Trash receives the exact current revision of the same confirmed file");
+        fs::rename(path, trash);
+        return true;
+    });
+    std::stop_source stop;
+    stop.request_stop();
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "cancelled output")};
+    check(refused([&] { (void)delivery.publish(files, stop.get_token()); }),
+          "the replacement render is cancelled after the Trash operation");
+    const auto warning = delivery.rollback();
+    check(warning.find("could not be restored") == warning.npos && contents(target) == "former export" &&
+              !hasStage(tmp.path()), "cancellation restores the former export and removes private rendering data");
+    std::error_code error;
+    const auto restored = adi::media::readFileIdentity(target, error);
+    check(approved.existing && restored == approved.existing->identity && fs::equivalent(target, alias, error),
+          "cancelled replacement restores the original file identity and hard link");
+    check(fs::status(target).permissions() == permissions && fs::last_write_time(target) == mtime,
+          "cancelled replacement preserves the former permissions and modification time");
+#if defined(__linux__) || defined(__APPLE__)
+    if (wroteAttribute)
+        check(hasRecoveryAttribute(target), "cancelled replacement preserves the former extended attribute");
+    else
+        std::printf("SKIP: temporary volume does not admit an export extended attribute\n");
+#endif
+}
+
+void rollbackWithoutExclusiveRename() {
+    adi::test::TempDirectory tmp("export_destination", "restore-no-exclusive-rename");
+    const auto probe = tmp.path() / "probe";
+    const auto missing = tmp.path() / "probe-winner";
+    write(probe, "probe");
+    const auto unavailable = adi::media::publishFile(probe, missing, {}, adi::media::PublishPolicy::AtomicOnly);
+    const bool blocked = unavailable.status == adi::media::PublishStatus::failed && fs::exists(probe) && !fs::exists(missing);
+    check(blocked, "fault injection refuses the native exclusive rename without moving the probe");
+    if (!blocked)
+        return;
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    const auto approved = confirmExportDestination(target);
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path());
+    delivery.prepare(jobs, approved, [&](const fs::path& path, const adi::media::FileRevision&) {
+        fs::rename(path, trash);
+        return true;
+    });
+    check(!fs::exists(target) && contents(trash) == "former export", "the Trash adapter removed the approved name");
+    const auto warning = delivery.rollback();
+    check(contents(target) == "former export" && warning.find("could not be restored") == warning.npos &&
+              !hasStage(tmp.path()), "rollback restores the former export even when exclusive rename is unsupported");
+}
+
 void completionFormattingFailure() {
     adi::test::TempDirectory tmp("export_destination", "completion-failure");
     const auto target = tmp.path() / "Song.wav";
@@ -197,7 +302,7 @@ void completionFormattingFailure() {
     check(refused([&] {
         ExportDestinationTransaction delivery(tmp.path());
         std::vector jobs{exactJob(target)};
-        delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
             fs::rename(path, trash);
             return true;
         });
@@ -217,7 +322,7 @@ void completionBeforeCommit() {
     check(refused([&] {
         ExportDestinationTransaction delivery(tmp.path());
         std::vector jobs{exactJob(target)};
-        delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+        delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
             fs::rename(path, trash);
             return true;
         });
@@ -233,6 +338,24 @@ void completionBeforeCommit() {
           "unwinding before the owner commits restores the former output");
 }
 
+void refuseSymlinkReplacement() {
+    adi::test::TempDirectory tmp("export_destination", "symlink");
+    const auto original = tmp.path() / "original.wav";
+    const auto link = tmp.path() / "link.wav";
+    write(original, "unrelated audio");
+    std::error_code error;
+    fs::create_symlink(original.filename(), link, error);
+#if defined(_WIN32)
+    if (error) {
+        std::printf("SKIP: this Windows runner cannot create a symlink\n");
+        return;
+    }
+#endif
+    check(!error && refused([&] { (void)confirmExportDestination(link); }) &&
+              fs::is_symlink(link) && contents(original) == "unrelated audio",
+          "the export chooser refuses a symlink without touching its target");
+}
+
 void changedDestination() {
     adi::test::TempDirectory tmp("export_destination", "changed");
     const auto target = tmp.path() / "Song.wav";
@@ -246,7 +369,7 @@ void changedDestination() {
         std::vector jobs{exactJob(target)};
         int trashCalls = 0;
         check(refused([&] {
-            delivery.prepare(jobs, confirmation, [&](const fs::path&) {
+            delivery.prepare(jobs, confirmation, [&](const fs::path&, const adi::media::FileRevision&) {
                 ++trashCalls;
                 return true;
             });
@@ -266,7 +389,7 @@ void occupiedDuringRender() {
     write(target, "previous export");
     std::vector jobs{exactJob(target)};
     ExportDestinationTransaction delivery(tmp.path());
-    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
         fs::rename(path, trash);
         return true;
     });
@@ -293,7 +416,7 @@ void recoveryKeepsOnlyFormerOutput() {
     write(target, "former export");
     ExportDestinationTransaction delivery(tmp.path());
     std::vector jobs{exactJob(target)};
-    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+    delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
         fs::rename(path, trash);
         return true;
     });
@@ -326,7 +449,7 @@ void trashFailure() {
         ExportDestinationTransaction delivery(tmp.path());
         std::vector jobs{exactJob(target)};
         check(refused([&] {
-            delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path) {
+            delivery.prepare(jobs, confirmExportDestination(target), [&](const fs::path& path, const adi::media::FileRevision&) {
                 if (actuallyMoved)
                     fs::rename(path, trash);
                 return false;
@@ -513,7 +636,7 @@ void batch() {
     const auto trash = directory / "trashed-previous.wav";
     write(previous, "only recovery inside the stage");
     std::vector replacementJobs{exactJob(previous)};
-    second.prepare(replacementJobs, confirmExportDestination(previous), [&](const fs::path& path) {
+    second.prepare(replacementJobs, confirmExportDestination(previous), [&](const fs::path& path, const adi::media::FileRevision&) {
         fs::rename(path, trash);
         return true;
     });
@@ -582,6 +705,11 @@ int wmain(int argc, wchar_t** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
+    if (argc == 2 && fs::path(argv[1]) == "--restore-without-exclusive-rename") {
+        rollbackWithoutExclusiveRename();
+        std::printf("%d export destination checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 3 && fs::path(argv[1]) == "--leave-abandoned-stages")
         leaveAbandonedStages(fs::path(argv[2]));
     cancelledReplacement(false);
@@ -590,8 +718,10 @@ int main(int argc, char** argv) {
     failedObservationAfterRename();
 #endif
     successfulReplacement();
+    cancelledReplacementPreservesIdentity();
     completionFormattingFailure();
     completionBeforeCommit();
+    refuseSymlinkReplacement();
     changedDestination();
     occupiedDuringRender();
     recoveryKeepsOnlyFormerOutput();

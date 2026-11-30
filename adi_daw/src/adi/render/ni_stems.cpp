@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/aac_codec.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/audio/stem_manifest.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -107,6 +108,7 @@ void validateNiStems(const Job &job) {
 Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobId id, std::uint64_t counter) {
     Result result;
     try {
+        const detail::RenderAdmission admission(control, "NI Stems render");
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         BackgroundBudget budget;
         const auto service = [&] {
@@ -158,6 +160,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         renderControl.publicationHooks = {}; // internal WAVs are private staging outputs
         renderControl.revisionCurrent = {};
         renderControl.wavProgress = {};
+        renderControl.deferredDelivery = nullptr;
         renderControl.progress = [&](JobId current, std::uint64_t done, std::uint64_t total) {
             if (total > 999990ULL * 1024)
                 throw std::runtime_error("NI export exceeds AAC packet limit");
@@ -169,7 +172,8 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                 result.snapshot=prepared.snapshot;
                 result.output=stage.path.parent_path()/prepared.output.filename();
                 result.output.replace_extension(".stem.mp4");
-                detail::prepareOutput(result,collision,".stem.mp4","NI Stems destination already exists");
+                detail::prepareOutput(result,collision,".stem.mp4","NI Stems destination already exists",
+                                      control.deferredDelivery);
             });
         if (rendered.state == JobState::Cancelled)
             throw Cancelled{};
@@ -244,7 +248,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         service();
         audio::writeAacMovie(output, tracks, audio::makeStemManifest(labels), service);
         service();
-        detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists", id);
+        detail::deliverStagedOutput(output, stage.path, result, control, "NI Stems destination already exists", id);
     } catch (const Cancelled &) {
         result.state = JobState::Cancelled;
     } catch (const detail::BackgroundDiskRefusal& error) {

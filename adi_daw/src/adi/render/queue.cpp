@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/render/queue.hpp"
+#include "adi/render/admitted_render.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
@@ -9,6 +10,7 @@
 #include "adi/device_param_ref.hpp"
 #include "adi/engine/mixer.hpp"
 #include "adi/engine/plan.hpp"
+#include "adi/media/checked_publication.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/blake3.hpp"
@@ -25,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -111,13 +114,13 @@ void appendAdmissionError(Result& result, const std::string& message) {
     result.admissionError += message;
 }
 
-void unavailableDevices(const engine::Session& session, const Job& job, OfflineAdmission admission,
+void unavailableDevices(const engine::Session& session, const Job& job, const Control& control,
                         std::vector<std::string>& blocking, Result& result) {
     if (!session.stats().placeholders) return;
     const auto& model = session.model();
     const auto tracks = offlineTracks(model, std::span(&job.source, 1));
-    const bool background = admission == OfflineAdmission::Background;
-    auto& messages = background ? blocking : result.warnings;
+    const bool allowBypass = control.offlineAdmission == OfflineAdmission::Foreground && control.onWarning;
+    auto& messages = allowBypass ? result.warnings : blocking;
     for (std::size_t i = 0; i < session.entryCount(); ++i) {
         const auto& entry = session.entryAt(i);
         if (!entry.placeholder || entry.retired || entry.parked ||
@@ -134,9 +137,9 @@ void unavailableDevices(const engine::Session& session, const Job& job, OfflineA
                 [&](const auto& row) { return row.id == *entry.resolvedPluginRef; });
             if (ref != model.pluginRefs.end() && ref->subtype == "effect") continue;
         }
-        auto message = entry.name + (background ? " could not be loaded for the render."
-                                              : " was bypassed in the export because it is unavailable.");
-        if (background) appendAdmissionError(result, message);
+        auto message = entry.name + (allowBypass ? " was bypassed in the export because it is unavailable."
+                                                 : " could not be loaded for the render.");
+        if (!allowBypass) appendAdmissionError(result, message);
         if (!entry.error.empty()) message += " " + entry.error;
         messages.push_back(std::move(message));
     }
@@ -321,6 +324,23 @@ void resolveRegion(Job& job, const rows::Model& model, const engine::TempoMap& t
 }
 using detail::Cancelled;
 void cancellation(const Control& c) { if (c.stop.stop_requested()) throw Cancelled{}; }
+
+template<typename Work>
+void withMemberStop(Control& active, std::stop_token member, Work work) {
+    if (!member.stop_possible())
+        return work();
+    const auto run = active.stop;
+    if (!run.stop_possible()) {
+        active.stop = member;
+        return work();
+    }
+    std::stop_source either;
+    active.stop = either.get_token();
+    const auto stop = [&either] { (void)either.request_stop(); };
+    std::stop_callback stopRun(run, stop);
+    std::stop_callback stopMember(member, stop);
+    work();
+}
 std::optional<std::string> comparableHash(std::string hash) {
     if(hash.size()!=64)return std::nullopt;
     for(auto& c:hash) {
@@ -486,9 +506,46 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
         return {};
     const auto tracks = offlineTracks(model, sources);
+    bool includeExternalMidi = false;
+    std::map<std::int64_t, const rows::Track*> byId;
+    if (std::any_of(hardwareOutputs.begin(), hardwareOutputs.end(), [](const auto& output) {
+            return output.second.midi;
+        })) {
+        std::optional<std::int64_t> mainId;
+        for (const auto& track : model.tracks)
+            if (track.kind == "master" && (!mainId || track.id < *mainId)) mainId = track.id;
+        const bool includesMain = mainId && std::any_of(sources.begin(), sources.end(), [&](const auto& source) {
+            return source.trackId == 0 || source.trackId == *mainId;
+        });
+        const bool includesLiveAudio = std::any_of(model.tracks.begin(), model.tracks.end(), [&](const auto& track) {
+            return track.kind == "audio" && tracks.contains(track.id) && inputMonitor(track);
+        });
+        // Hardware MIDI can send even when its local PCM path never reaches the mix.
+        // A live hardware return may also depend on outboard MIDI. The project
+        // stores the two endpoints independently, with no record of the physical patch.
+        includeExternalMidi = includesMain || includesLiveAudio;
+        if (includeExternalMidi)
+            for (const auto& track : model.tracks) byId.emplace(track.id, &track);
+    }
+    const auto inFrozenGroup = [&](const rows::Track& track) {
+        auto parent = track.parentId;
+        for (std::size_t depth = 0; parent && depth < byId.size(); ++depth) {
+            const auto found = byId.find(*parent);
+            if (found == byId.end()) break;
+            const auto& ancestor = *found->second;
+            if (ancestor.kind == "group" && ancestor.frozen) return true;
+            parent = ancestor.parentId;
+        }
+        return false;
+    };
     std::string error;
     for (const auto& track : model.tracks) {
-        if (!tracks.contains(track.id)) continue;
+        const bool inAudioPath = tracks.contains(track.id);
+        const bool midi = track.kind == "midi" || track.kind == "instrument";
+        const auto output = hardwareOutputs.find(track.id);
+        const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
+        const bool hardwareMidi = activeOutput && midi && output->second.midi;
+        if (!inAudioPath && !(includeExternalMidi && hardwareMidi && !track.frozen && !inFrozenGroup(track))) continue;
         if (std::binary_search(model.staleFrozenTracks.begin(), model.staleFrozenTracks.end(), track.id)) {
             if (!error.empty()) error.push_back('\n');
             error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
@@ -496,13 +553,9 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
             continue;
         }
         if (track.frozen) continue;
-        const bool midi = track.kind == "midi" || track.kind == "instrument";
-        const auto output = hardwareOutputs.find(track.id);
-        const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
-        const bool hardwareMidi = activeOutput && midi && output->second.midi;
-        const bool hardwareAudio = activeOutput && track.kind != "vca" && output->second.audio;
+        const bool hardwareAudio = inAudioPath && activeOutput && track.kind != "vca" && output->second.audio;
         const bool hardware = hardwareMidi || hardwareAudio;
-        const bool monitoring = inputMonitor(track);
+        const bool monitoring = inAudioPath && inputMonitor(track);
         if (!hardware && !monitoring) continue;
         if (!error.empty()) error.push_back('\n');
         error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
@@ -556,14 +609,54 @@ void validateOutputName(const fs::path& output) {
         throw std::invalid_argument("final export name exceeds 200 UTF-8 bytes");
 }
 
-void detail::prepareOutput(Result& result,Collision collision,const char* suffix,const char* collisionMessage) {
+struct detail::DeferredDelivery {
+    using Reservations = std::map<fs::path, std::set<std::string>>;
+    Reservations* reservations{};
+    fs::path source, directory;
+    std::stop_token memberStop;
+    const char* collisionMessage{};
+    bool wav = false;
+
+    ~DeferredDelivery() {
+        std::optional<StageCleanupFailure> ignored;
+        discardStage(std::move(directory), ignored);
+    }
+
+    // Writers are closed once the renderer returns. Leave any residual
+    // working files for the ordinary final cleanup to retry and report.
+    void discardIntermediates() const noexcept {
+        try {
+            if (source.parent_path() != directory)
+                return;
+            std::vector<fs::path> intermediates;
+            for (const auto& entry : fs::directory_iterator(directory))
+                if (entry.path() != source)
+                    intermediates.push_back(entry.path());
+            for (const auto& path : intermediates) {
+                std::error_code ignored;
+                fs::remove_all(path, ignored);
+            }
+        } catch (...) {}
+    }
+};
+
+void detail::prepareOutput(Result& result,Collision collision,const char* suffix,const char* collisionMessage,
+                           const DeferredDelivery* deferred) {
     result.replacement.reset();
     if(collision!=Collision::Fail && collision!=Collision::Increment && collision!=Collision::Replace)
         throw std::invalid_argument("unsupported export collision policy");
     validateOutputName(result.output);
     const auto directory=result.output.parent_path();
     if(!fs::is_directory(directory))throw std::runtime_error("export directory does not exist");
+    const std::set<std::string>* reserved = nullptr;
+    if (deferred) {
+        const auto& reservations = *deferred->reservations;
+        if (const auto it = reservations.find(fs::canonical(directory)); it != reservations.end())
+            reserved = &it->second;
+    }
     if(collision==Collision::Replace) {
+        if (reserved && reserved->contains(foldedFilename(result.output)))
+            throw std::runtime_error(collisionMessage);
         // Freeze the resolved parent so a later working-directory or parent
         // symlink change cannot silently redirect the selected delivery.
         result.output=fs::canonical(directory)/result.output.filename();
@@ -588,7 +681,9 @@ void detail::prepareOutput(Result& result,Collision collision,const char* suffix
         return;
     }
     std::set<std::string> names;
-    std::uint64_t entries=0;
+    if (reserved)
+        names = *reserved;
+    std::uint64_t entries = names.size();
     for(const auto& entry:fs::directory_iterator(directory)) {
         if(entries==std::numeric_limits<std::uint64_t>::max()-2)
             throw std::runtime_error("export directory has too many entries");
@@ -617,6 +712,8 @@ void detail::prepareOutput(Result& result,Collision collision,const char* suffix
 }
 
 void detail::discardStage(fs::path&& directory, std::optional<StageCleanupFailure>& failure) noexcept {
+    if (directory.empty())
+        return;
     std::error_code error;
     try {
         fs::remove_all(directory, error);
@@ -655,6 +752,7 @@ void detail::retainIntermediateMedia(Result& delivery, Result& intermediate) {
 
 void detail::publishVerifiedOutput(const fs::path& stage, Result& result, const Control& control,
                                    const char* collisionMessage, JobId id) {
+    cancellation(control);
     if (!result.mediaVerification || !result.mediaVerification->startComplete)
         throw std::runtime_error("export has no complete input media capture");
     verifyMedia(*result.mediaVerification, control);
@@ -668,7 +766,34 @@ void detail::publishVerifiedOutput(const fs::path& stage, Result& result, const 
                 throw std::runtime_error("the project changed during the render");
             }
         };
-    publishOutput(stage, result, control.publicationHooks, collisionMessage, checkRevision);
+    auto hooks = control.publicationHooks;
+    hooks.stop = control.stop;
+    detail::publishOutput(stage, result, std::move(hooks), collisionMessage, checkRevision);
+}
+
+namespace {
+void reportPublishedWav(const Control& control, JobId id) noexcept {
+    if (control.wavProgress) {
+        // A display update cannot change the state of the published file.
+        try { control.wavProgress(id, 1.0); } catch (...) {}
+    }
+}
+} // namespace
+
+void detail::deliverStagedOutput(const fs::path& source, fs::path& stage, Result& result, const Control& control,
+                                 const char* collisionMessage, JobId id, bool wav) {
+    if (auto* deferred = control.deferredDelivery) {
+        cancellation(control);
+        deferred->source = source;
+        (*deferred->reservations)[fs::canonical(result.output.parent_path())].insert(foldedFilename(result.output));
+        deferred->collisionMessage = collisionMessage;
+        deferred->wav = wav;
+        deferred->directory = std::exchange(stage, {});
+        return;
+    }
+    publishVerifiedOutput(source, result, control, collisionMessage, id);
+    if (wav)
+        reportPublishedWav(control, id);
 }
 
 namespace {
@@ -688,24 +813,40 @@ bool checkPublicationTarget(const Result& result, const char* collisionMessage) 
 void detail::publishOutput(const fs::path& stage, Result& result, media::PublishHooks hooks,
                           const char* collisionMessage, const std::function<void()>& beforePublish) {
     const bool replacing = checkPublicationTarget(result, collisionMessage);
-    media::ReplaceHooks replaceHooks;
-    if(replacing) {
-        replaceHooks.rename=hooks.rename;replaceHooks.syncDirectory=hooks.syncDirectory;
-        replaceHooks.expectedTarget=result.replacement->existing;
-        replaceHooks.validateTarget=[&](const fs::path&) {
-            verifyReplacement(result);
-            if (beforePublish) beforePublish();
+    std::exception_ptr validationFailure;
+    std::function<std::error_code()> validate;
+    if (beforePublish) {
+        validate = [&] {
+            try {
+                beforePublish();
+            } catch (const Cancelled&) {
+                return std::make_error_code(std::errc::operation_canceled);
+            } catch (...) {
+                // Keep the renderer's exact diagnostic across the native
+                // publisher's non-throwing rename boundary.
+                validationFailure = std::current_exception();
+                return std::make_error_code(std::errc::operation_not_permitted);
+            }
             return std::error_code{};
         };
     }
-    if (!replacing && beforePublish) beforePublish();
+    media::ReplaceHooks replaceHooks;
+    if(replacing) {
+        replaceHooks.rename=hooks.rename;replaceHooks.syncDirectory=hooks.syncDirectory;
+        replaceHooks.syncFile=hooks.syncFile;replaceHooks.retryWait=hooks.retryWait;replaceHooks.stop=hooks.stop;
+        replaceHooks.expectedTarget=result.replacement->existing;
+        replaceHooks.validateTarget=[&](const fs::path&) {
+            verifyReplacement(result);
+            return validate ? validate() : std::error_code{};
+        };
+    }
     // Reserve the fallback message before the irreversible commit point.
     result.publication.emplace(PublicationReport{false, false,
         "file published; durability could not be confirmed"});
     auto published = [&] {
         try {
             return replacing ? media::replaceFile(stage, result.output, std::move(replaceHooks)) :
-                media::publishFile(stage, result.output, hooks, media::PublishPolicy::AtomicOnly);
+                media::detail::publishCheckedFile(stage, result.output, std::move(hooks), validate);
         } catch (...) {
             result.publication.reset();
             throw;
@@ -713,6 +854,10 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
     }();
     if (published.status != media::PublishStatus::published) {
         result.publication.reset();
+        if (validationFailure)
+            std::rethrow_exception(validationFailure);
+        if (published.status == media::PublishStatus::cancelled)
+            throw Cancelled{};
         throw std::runtime_error(published.status == media::PublishStatus::exists
                                      ? collisionMessage : published.error);
     }
@@ -741,6 +886,38 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publica
     result.publication->durabilityConfirmed = !delivered.directoryError;
     if (!delivered.directoryError)
         result.publication->warning.clear();
+}
+
+void detail::admitHeavyRender(Control& control, const char* label) {
+    if (control.heavyJob) {
+        if (control.heavyJob != currentHeavyJobLease().lock())
+            throw std::runtime_error("The render's job admission has ended.");
+    } else {
+        const auto playback = control.offlineAdmission == OfflineAdmission::Background
+            ? HeavyJobPlayback::stoppedOnly : HeavyJobPlayback::unrestricted;
+        control.heavyJob = tryStartHeavyJob(label, playback);
+        if (!control.heavyJob) {
+            if (const auto running = currentHeavyJob())
+                throw std::runtime_error("Wait for " + running->label + " before starting another render.");
+            throw std::runtime_error("Stop playback and recording before rendering.");
+        }
+    }
+    if (!control.heavyJob->readyForRender())
+        throw std::runtime_error("Wait for playback to stop before rendering.");
+    if (!control.stop.stop_possible()) control.stop = control.heavyJob->stopToken();
+}
+
+void detail::destroyOfflineSession(engine::Session* session, const Control& control) {
+    if (!control.onHost) {
+        delete session;
+        return;
+    }
+    device::DeviceHost::OfflineTeardown teardown;
+    control.onHost([session, &teardown] {
+        session->devices().deferOfflineTeardownTo(teardown);
+        delete session;
+    });
+    while (!teardown.empty()) control.onHost([&] { teardown.destroyLast(); });
 }
 
 void detail::loadOfflineSession(engine::Session& session, const Store& store, engine::DeviceLoader loader,
@@ -788,6 +965,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                        JobId id, std::uint64_t counter,const std::function<void(const Result&)>& prepared) {
     Result result;
     try {
+        const RenderAdmission admission(control, "Audio render");
         cancellation(control);
         validate(job);
         if (job.niStems) throw std::invalid_argument("renderWav requires a WAV job; use renderNiStems for NI Stems");
@@ -801,9 +979,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             if (control.onHost) control.onHost(std::move(action));
             else action();
         };
-        const auto destroy = [&](engine::Session* value) {
-            onHost([value] { delete value; });
-        };
+        const auto destroy = [&](engine::Session* value) { detail::destroyOfflineSession(value, control); };
         std::unique_ptr<engine::Session, decltype(destroy)> owned(nullptr, destroy);
         onHost([&] {
             owned.reset(new engine::Session);
@@ -849,7 +1025,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                     blockingProblems.push_back(message + (entry->error.empty() ? std::string() : ": " + entry->error));
                 }
             }
-            unavailableDevices(session, job, control.offlineAdmission, blockingProblems, result);
+            unavailableDevices(session, job, control, blockingProblems, result);
             if (session.stats().skipped || !blockingProblems.empty()) {
                 std::string why = "Some parts of this song cannot be exported";
                 for (const auto& problem : blockingProblems) why += "\n" + problem;
@@ -894,7 +1070,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         const auto& exactFilename = job.exactPcmFilename ? job.exactPcmFilename : job.exactWavFilename;
         const auto filename = exactFilename ? *exactFilename : resolveName(job.nameTemplate, names) + suffix;
         result.output = job.directory / media::pathFromUtf8(filename);
-        detail::prepareOutput(result,job.collision,suffix,"export destination already exists");
+        detail::prepareOutput(result,job.collision,suffix,"export destination already exists",control.deferredDelivery);
         if(prepared)prepared(result);
         const auto* graph = session.graph().currentGraph();
         if (!graph) throw std::runtime_error("export has no master graph");
@@ -1053,11 +1229,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 if (background) budget.yieldIfNeeded();
             });
         }
-        detail::publishVerifiedOutput(delivery, result, control, "export destination already exists", id);
-        if (control.wavProgress) {
-            // A display update cannot change the state of the published file.
-            try { control.wavProgress(id, 1.0); } catch (...) {}
-        }
+        detail::deliverStagedOutput(delivery, stage.path, result, control, "export destination already exists", id, true);
     } catch (const Cancelled&) {
         result.state = JobState::Cancelled;
     } catch (const detail::BackgroundDiskRefusal& e) {
@@ -1322,8 +1494,50 @@ std::string serializeRunManifest(const RunReport& run) {
     return manifest.dump(2);
 }
 
+namespace {
+struct BackgroundProjectCapture {
+    std::shared_ptr<const PinnedProject> snapshot;
+    std::exception_ptr failure;
+};
+
+std::map<fs::path, BackgroundProjectCapture> captureBackgroundProjects(
+    std::span<const Entry> entries, std::stop_token stop) {
+    std::map<fs::path, BackgroundProjectCapture> captures;
+    // The same database reached through aliases may have different relative media roots.
+    std::map<std::pair<media::FileIdentity, fs::path>, std::shared_ptr<const PinnedProject>> shared;
+    for (const auto& entry : entries) {
+        if (stop.stop_requested()) break;
+        if (entry.result.state != JobState::Pending) continue;
+        const auto& path = entry.job.project;
+        auto [at, inserted] = captures.try_emplace(path);
+        if (!inserted) continue;
+        auto& capture = at->second;
+        try {
+            std::error_code identityError;
+            const auto identity = media::readFileIdentity(path, identityError);
+            if (!identity) throw std::runtime_error("cannot identify the background render project");
+            StoreError error{};
+            auto source = Store::open(path, error, true);
+            if (!source || error != StoreError::Ok)
+                throw std::runtime_error(std::string("open background render project: ") + toString(error));
+            const auto key = std::pair(*identity, media::projectFolder(*source));
+            const auto existing = shared.find(key);
+            auto snapshot = existing == shared.end() ? PinnedProject::capture(*source) : existing->second;
+            if (media::readFileIdentity(path, identityError) != identity)
+                throw std::runtime_error("the background render project was replaced during capture");
+            if (existing == shared.end()) shared.emplace(key, snapshot);
+            capture.snapshot = std::move(snapshot);
+        } catch (...) {
+            capture.failure = std::current_exception();
+        }
+    }
+    return captures;
+}
+} // namespace
+
 void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserver& observer) {
     if (running_) throw std::logic_error("export queue is already running");
+    const detail::RenderAdmission admission(control, "Export queue", true);
     running_ = true;
     struct Reset { bool& value; ~Reset() {value=false;} } reset{running_};
     // Freeze the run's membership/order. Reentrant callbacks may add jobs for
@@ -1346,6 +1560,27 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         lastRun_.members.clear();
         lastRun_.captureComplete = false;
     }
+    // A direct background run pins its projects before any member can render
+    // or invoke a callback. Foreground callers may choose their own snapshot.
+    const bool pinBackground = control.offlineAdmission == OfflineAdmission::Background &&
+                               !control.pinnedProject && !observer.pinnedProject;
+    const auto captures = pinBackground ? captureBackgroundProjects(jobs_, control.stop)
+                                        : std::map<fs::path, BackgroundProjectCapture>{};
+    // A run-wide stop cancels every staged member until the first native
+    // delivery succeeds. Without a run stop, members still settle one at a time.
+    const bool defer = control.stop.stop_possible() && pending.size() > 1;
+    detail::DeferredDelivery::Reservations reservations;
+    std::vector<detail::DeferredDelivery> deferred(defer ? pending.size() : 0);
+    const auto settle = [&](Entry& entry, std::size_t index) {
+        if (!lastRun_.members.empty()) {
+            auto& member = lastRun_.members[index];
+            member.state = entry.result.state;
+            try { member.result = entry.result; }
+            catch (...) { member.result.reset(); lastRun_.captureComplete = false; }
+        }
+        if (observer.finished)
+            observer.finished(entry.id, entry.result);
+    };
     for (std::size_t index = 0; index < pending.size(); ++index) {
         const auto id = pending[index];
         if (control.stop.stop_requested()) break;
@@ -1372,31 +1607,36 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         Result result;
         try {
             Control active = control;
-            if (observer.pinnedProject) {
-                try { active.pinnedProject = observer.pinnedProject(id); }
-                catch (...) {
+            if (observer.pinnedProject || pinBackground) {
+                try {
+                    if (observer.pinnedProject) {
+                        active.pinnedProject = observer.pinnedProject(id);
+                    } else {
+                        const auto at = captures.find(job.project);
+                        if (at == captures.end())
+                            throw std::runtime_error("the background render project changed after the batch started");
+                        if (at->second.failure) std::rethrow_exception(at->second.failure);
+                        active.pinnedProject = at->second.snapshot;
+                    }
+                    if (control.offlineAdmission == OfflineAdmission::Background && !active.pinnedProject)
+                        throw std::runtime_error("the background render project has no captured snapshot");
+                } catch (...) {
                     result.admissionError = "The project could not be captured for the render.";
                     throw;
                 }
             }
-            // A global stop ends the run. A member stop affects only this
-            // invocation of the renderer, including its file publication.
-            std::stop_source either{std::nostopstate};
-            if (requested->stop_possible()) {
-                if (control.stop.stop_possible()) {
-                    either = std::stop_source{};
-                    active.stop = either.get_token();
-                } else {
-                    active.stop = *requested;
-                }
+            if (defer) {
+                auto& delivery = deferred[index];
+                delivery.reservations = &reservations;
+                delivery.memberStop = *requested;
+                active.deferredDelivery = &delivery;
             }
-            const auto stopEither = [&either] { (void)either.request_stop(); };
-            std::stop_callback stopRun(either.stop_possible() ? control.stop : std::stop_token{}, stopEither);
-            std::stop_callback stopMember(either.stop_possible() ? *requested : std::stop_token{}, stopEither);
-            // The enqueue ordinal is stable across removal/retry. Reusing a
-            // vector index would reuse names of completed files after removal.
-            result = job.niStems ? renderNiStems(job, loader, std::move(active), id, id)
-                                 : renderWav(job, loader, std::move(active), id, id);
+            withMemberStop(active, *requested, [&] {
+                // The enqueue ordinal is stable across removal/retry. Reusing a
+                // vector index would reuse names of completed files after removal.
+                result = job.niStems ? renderNiStems(job, loader, std::move(active), id, id)
+                                     : renderWav(job, loader, std::move(active), id, id);
+            });
         } catch (const std::exception& e) {
             result.state = JobState::Failed; result.error = e.what();
         } catch (...) {
@@ -1404,14 +1644,57 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         }
         for (auto& e : jobs_) if (e.id==id) {
             e.result=std::move(result);
-            if (member) {
-                member->state = e.result.state;
-                try { member->result = e.result; }
-                catch (...) { member->result.reset(); lastRun_.captureComplete = false; }
+            if (defer && !deferred[index].directory.empty()) {
+                deferred[index].discardIntermediates();
+                e.result.state = JobState::Running;
+            } else {
+                settle(e, index);
             }
-            if (observer.finished) observer.finished(id, e.result);
             break;
         }
+    }
+    bool committing = false;
+    for (std::size_t index = 0; index < deferred.size(); ++index) {
+        auto& delivery = deferred[index];
+        if (delivery.directory.empty())
+            continue;
+        const auto id = pending[index];
+        const auto findEntry = [&] {
+            return std::find_if(jobs_.begin(), jobs_.end(), [id](const Entry& e) {return e.id == id;});
+        };
+        const auto staged = findEntry();
+        if (staged == jobs_.end())
+            continue;
+        // A host callback can add another job and reallocate jobs_. The
+        // running entry is still immutable, but its address need not survive.
+        Result result = std::move(staged->result);
+        try {
+            Control active = control;
+            if (committing)
+                active.stop = {};
+            withMemberStop(active, delivery.memberStop, [&] {
+                detail::publishVerifiedOutput(delivery.source, result, active, delivery.collisionMessage, id);
+            });
+            // A late run stop cannot turn an irreversible delivery into a
+            // cancelled batch. Member-specific tokens remain effective.
+            committing = true;
+        } catch (const Cancelled&) {
+            result.state = JobState::Cancelled;
+        } catch (const std::exception& e) {
+            result.state = JobState::Failed;
+            result.error = e.what();
+        } catch (...) {
+            result.state = JobState::Failed;
+            result.error = "cannot publish export job";
+        }
+        detail::discardStage(std::exchange(delivery.directory, {}), result.stageCleanup);
+        const bool publishedWav = result.state == JobState::Completed && delivery.wav;
+        if (const auto entry = findEntry(); entry != jobs_.end()) {
+            entry->result = std::move(result);
+            settle(*entry, index);
+        }
+        if (publishedWav)
+            reportPublishedWav(control, id);
     }
     for (auto& member : lastRun_.members) if (!member.started)
         member.removedBeforeStart = std::none_of(jobs_.begin(), jobs_.end(),

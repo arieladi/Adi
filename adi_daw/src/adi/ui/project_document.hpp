@@ -176,6 +176,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // driver's acknowledgement before capturing the device state and pinning.
     bool beginExport();
     bool exportReady() const noexcept;
+    [[nodiscard]] std::shared_ptr<render::HeavyJobLease> exportLease() const noexcept { return exportLease_; }
     bool captureExportState();
     void endExport() noexcept;
     bool exporting() const noexcept { return store_->exportInProgress(); }
@@ -648,6 +649,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<engine::ScopeSource, AnalysisSource> analysisSources_;
     std::shared_ptr<SharedAnalysis> analysis_;
     TransportMailbox mailbox_;
+    std::shared_ptr<render::HeavyJobLease> exportLease_;
     render::LivePlaybackReservation playbackActivity_;
     render::LivePlaybackReservation recordingActivity_;
     std::uint64_t realisedGeneration_ = 0;

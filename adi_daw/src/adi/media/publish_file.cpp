@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // All publication platform code lives here (ADR-0109).
 #include "publish_file.hpp"
+#include "checked_publication.hpp"
 #include "publication_receipt.hpp"
 #include "blake3.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -713,6 +714,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
         if(!sourceLease)return {PublishStatus::failed,false,"staging file is open or inaccessible: "+error.message()};
         const auto sourceId=std::optional<FileIdentity>(sourceLease->identity());
         const auto syncError=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
+        if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if(syncError)return {PublishStatus::failed,false,"sync staging file: "+syncError.message()};
         for(unsigned selection=0;selection<8;++selection){
             error.clear();const auto status=fs::symlink_status(target,error);
@@ -728,13 +730,17 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     return {PublishStatus::failed,false,"destination identity changed since preflight"};
                 if(lease->identity()==*sourceId)return {PublishStatus::failed,false,"source and destination identify the same file"};
             }
-            if(hooks.validateTarget && (error=hooks.validateTarget(target)))return {PublishStatus::failed,false,"destination validation: "+error.message()};
+            if(hooks.validateTarget && (error=hooks.validateTarget(target))){
+                if(error==std::errc::operation_canceled)return {PublishStatus::cancelled,false,{}};
+                return {PublishStatus::failed,false,"destination validation: "+error.message()};
+            }
             HashResult previous;
             if (!absent && policy == ReplacePolicy::PortableSettings) {
                 previous = blake3File(target);
                 if (!previous) return {PublishStatus::failed, false, "Cannot read the previous settings for portable replacement"};
             }
             if(absent){
+                if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
                 error=hooks.rename?hooks.rename(source,target):renameExclusive(source,target);
                 if(error==std::errc::file_exists)continue;
             }else{
@@ -743,11 +749,14 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                         const auto currentStatus=fs::symlink_status(target,error);
                         if(error || !fs::is_regular_file(currentStatus))
                             return {PublishStatus::failed,false,"replacement destination is no longer an ordinary file"};
-                        if(attempt>0 && hooks.validateTarget && (error=hooks.validateTarget(target)))
+                        if(attempt>0 && hooks.validateTarget && (error=hooks.validateTarget(target))){
+                            if(error==std::errc::operation_canceled)return {PublishStatus::cancelled,false,{}};
                             return {PublishStatus::failed,false,"destination validation: "+error.message()};
+                        }
                     }
                     const auto current=identityAt(target,error);
                     if(!current || *current!=lease->identity())return {PublishStatus::failed,false,"destination changed during replacement"};
+                    if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
                     error=hooks.rename?hooks.rename(source,target):renameReplacing(source,target);
                     const bool retry=error && (hooks.retryable?hooks.retryable(error):transientRename(error));
                     if(!retry || attempt==7)break;
@@ -760,6 +769,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                 if (!currentStage || *currentStage != *sourceId)
                     return {PublishStatus::failed, false, "Staging file changed before portable publication"};
                 if (absent) {
+                    if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
                     fs::create_hard_link(source, target, error);
                     if (!error) {
                         std::error_code ignored;
@@ -778,6 +788,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                                              (!error && current.type() == fs::file_type::not_found);
                     if (!stillAbsent) return {PublishStatus::failed, true, "Destination changed before portable publication"};
                     std::string warning = "Saved with portable rename. Destination validation and publication were separate.";
+                    if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
 #if defined(_WIN32)
                     error = renameExclusive(source, target);
 #else
@@ -800,6 +811,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     if (!after || after.hex != previous.hex)
                         return {PublishStatus::failed, true, "Destination bytes changed before portable replacement"};
                     std::string warning = "Saved with portable rename. Destination validation and publication were separate.";
+                    if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, false, {}};
                     error = classicReplace(source, target);
                     if (error) return {PublishStatus::failed, true, "Portable replacement: " + error.message()};
                     return portableResult(target, *sourceId, hooks, std::move(warning));
@@ -1026,7 +1038,9 @@ void PublicationReceipt::release() noexcept {
     impl_->file.value = invalidFile;
 }
 
-PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,PublishPolicy policy) noexcept {
+namespace {
+PublishResult publishFileImpl(const fs::path& source, const fs::path& target, const PublishHooks& hooks,
+                              PublishPolicy policy, const std::function<std::error_code()>& beforeRename) noexcept {
     if(audio::onAudioThread)return {};
     bool copying = false;
     try {
@@ -1056,19 +1070,30 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         do {
             if(!sameStage())return {PublishStatus::failed,false,"staging file changed before sync"};
             synced=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
-        }while(synced && retry(synced));
+        }while(synced && !hooks.stop.stop_requested() && retry(synced));
+        if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if(synced)return {PublishStatus::failed,false,"sync staging file: "+synced.message()};
         std::error_code error;
         do {
+            if (beforeRename) {
+                if (const auto refusal = beforeRename()) {
+                    if (refusal == std::errc::operation_canceled)
+                        return {PublishStatus::cancelled, false, {}};
+                    return {PublishStatus::failed, false, refusal.message()};
+                }
+            }
             if(!sameStage())return {PublishStatus::failed,false,"staging file changed before publication"};
+            if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
             error=hooks.rename?hooks.rename(source,target):renameExclusive(source,target);
-        }while(error && retry(error));
+        }while(error && !hooks.stop.stop_requested() && retry(error));
         if (!error) return publishedResult(target,*identity,hooks.syncDirectory);
+        if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if (error == std::errc::file_exists) return {PublishStatus::exists, false, error.message()};
         if(policy==PublishPolicy::AtomicOnly)return {PublishStatus::failed,false,"atomic publication: "+error.message()};
         if(!sameStage())return {PublishStatus::failed,false,"staging file changed before copy fallback"};
         copying = true;
-        const auto expected = blake3File(source);
+        const auto expected = blake3File(source, hooks.stop);
+        if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
         if (!expected) return {PublishStatus::failed, true, "cannot hash staging file"};
         const auto parent = target.has_parent_path() ? target.parent_path() : fs::current_path();
         CopyStage copy(parent);
@@ -1080,6 +1105,7 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         if (!in) throw std::runtime_error("cannot read staging file");
         std::array<char, 65536> buffer{};
         while (in) {
+            if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
             in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const auto n = in.gcount();
             if (n > 0) out.write(buffer.data(), static_cast<std::size_t>(n));
@@ -1087,13 +1113,15 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         if (!in.eof()) throw std::runtime_error("staging read failed");
         out.finish();
         if (hooks.afterCopy) hooks.afterCopy(copy.path);
-        const auto actual = blake3File(copy.path);
+        const auto actual = blake3File(copy.path, hooks.stop);
+        if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
         if (!actual || actual.hex != expected.hex) throw std::runtime_error("published copy hash mismatch");
         const auto copyIdentity = identityAt(copy.path, identityError);
         if (!copyIdentity) throw std::runtime_error("verified copy identity unavailable: " + identityError.message());
         // The name is claimed exclusively in one filesystem operation. A file
         // created by another writer while we copied stays wholly that writer's.
         std::error_code linkError;
+        if (hooks.stop.stop_requested()) return {PublishStatus::cancelled, true, {}};
         fs::create_hard_link(copy.path, target, linkError);
         if (linkError == std::errc::file_exists) return {PublishStatus::exists, true, linkError.message()};
         if (linkError) return {PublishStatus::failed, true, "publish verified copy: " + linkError.message()};
@@ -1107,4 +1135,15 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         return result;
     } catch (const std::exception& e) { return {PublishStatus::failed, copying, e.what()}; }
 }
+} // namespace
+
+PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                          PublishPolicy policy) noexcept {
+    return publishFileImpl(source, target, hooks, policy, {});
 }
+
+PublishResult detail::publishCheckedFile(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                                         const std::function<std::error_code()>& beforeRename) noexcept {
+    return publishFileImpl(source, target, hooks, PublishPolicy::AtomicOnly, beforeRename);
+}
+} // namespace adi::media

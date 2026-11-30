@@ -77,8 +77,8 @@ struct Job {
     // SC-479: the device rows the playing engine has loaded when Export is
     // pressed. The export loads its own instances; one of these it cannot
     // load a second time stops the export and is named, because leaving it
-    // out would make the file differ from what plays. A row missing in the
-    // playing engine too is bypassed in the file as it is in playback (SC-395).
+    // out would make the file differ from what plays. Foreground export may
+    // bypass a row missing in playback after warning the caller (SC-395).
     std::vector<std::int64_t> playingDevices{};
 };
 
@@ -216,6 +216,7 @@ struct RunReport {
 // resolveName's escaping and the actual output format's complete suffix.
 // Does not rename, truncate or otherwise change the resolved component.
 void validateOutputName(const std::filesystem::path&);
+namespace detail { struct DeferredDelivery; }
 struct Control {
     std::stop_token stop;
     // Work in sample frames; NI Stems spans five encoded streams.
@@ -235,12 +236,15 @@ struct Control {
     std::shared_ptr<const PinnedProject> pinnedProject{};
     OfflineAdmission offlineAdmission = OfflineAdmission::Foreground;
     // Called on the render worker before it starts PCM for a delivery.
+    // Foreground export may bypass an unavailable device after reporting it
+    // here. With no observer a missing participating device fails admission.
     std::function<void(const std::string&)> onWarning{};
     // Optional application admission held through worker and owner completion.
     // The caller passes its cancellation token in stop or bridges the tokens.
     std::shared_ptr<HeavyJobLease> heavyJob{};
     // Optional background result admission before the final file publication.
     std::function<bool(JobId, const RenderSnapshot&)> revisionCurrent{};
+    detail::DeferredDelivery* deferredDelivery{}; // internal Queue run ownership
 };
 [[nodiscard]] Result renderMasterWav(Job, engine::DeviceLoader,
                                     Control = {}, JobId = 0,
@@ -254,6 +258,11 @@ struct Control {
 void validateNiStems(const Job&);
 namespace detail {
 struct Cancelled {};
+// Acquire a single managed render, or continue an already admitted job.
+// Call before opening source/destination files or handing work to the host.
+void admitHeavyRender(Control&, const char* label);
+// Offline cleanup runs on the owner even after cancellation.
+void destroyOfflineSession(engine::Session*, const Control&);
 // The caller pins the read-only store through every owner turn. The model
 // hook runs after rows are read and before loading any SDK instances.
 void loadOfflineSession(engine::Session&, const Store&, engine::DeviceLoader, engine::SessionSpec,
@@ -266,6 +275,8 @@ void discardStage(std::filesystem::path&&, std::optional<StageCleanupFailure>&) 
 void retainIntermediateMedia(Result& delivery, Result& intermediate);
 void publishVerifiedOutput(const std::filesystem::path& stage, Result&, const Control&,
                            const char* collisionMessage, JobId = 0);
+void deliverStagedOutput(const std::filesystem::path& source, std::filesystem::path& stage,
+                         Result&, const Control&, const char* collisionMessage, JobId, bool wav = false);
 // Select once before rendering/encoding the final delivery. Increment inserts
 // " (2)", " (3)", ... before the complete suffix. Never renumbers at publication.
 // Compare complete filenames with pinned Unicode composition/case folding,
@@ -273,7 +284,8 @@ void publishVerifiedOutput(const std::filesystem::path& stage, Result&, const Co
 // The caller sets result.output to its original complete filename first.
 // Replace separately binds the requested ordinary file and collision spellings;
 // absent targets retain no-clobber behavior, fold-only alternate names refuse.
-void prepareOutput(Result&, Collision, const char* suffix, const char* collisionMessage);
+void prepareOutput(Result&, Collision, const char* suffix, const char* collisionMessage,
+                   const DeferredDelivery* = nullptr);
 // Shared WAV/NI commit point. Allocate warning storage before publication;
 // recheck folded collisions first. Replace also checks its preflight identity
 // and contents under the exclusive lease. No cross-process namespace CAS or
@@ -291,6 +303,7 @@ struct QueueObserver {
     // the producer cancelled the pending job, so it is removed without rendering.
     std::function<std::optional<std::stop_token>(JobId)> start;
     // The renderer has settled and any successful publication already happened.
+    // In cancellable multi-job runs successful renders settle at batch delivery.
     // Observers run on the queue owner and may not mutate the queue.
     std::function<void(JobId, const Result&)> finished;
     // Resolve an already captured batch snapshot, or fail this member.
