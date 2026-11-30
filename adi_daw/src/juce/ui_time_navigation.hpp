@@ -38,4 +38,9 @@ inline void zoomTimeWithWheel(ArrangementGeometry &time, const juce::MouseWheelD
     const double anchor = selected ? time.x(*selected) : -1.;
     time.zoom(factor, anchor >= 0. && anchor < width ? anchor : pointer);
 }
+
+inline float shiftedWheelDelta(const juce::MouseWheelDetails &wheel) noexcept {
+    // macOS can deliver Shift and a vertical mouse wheel as a horizontal delta.
+    return std::abs(wheel.deltaX) < 1e-6f ? wheel.deltaY : wheel.deltaX;
+}
 } // namespace adi::ui

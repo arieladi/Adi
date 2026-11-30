@@ -2587,8 +2587,10 @@ void ArrangementView::wheel(const juce::MouseEvent &e, const juce::MouseWheelDet
         if (const auto *track = geometry.trackAt(reader(), inLanes.y))
             geometry.wheelHeight(reader(), track->id, static_cast<int>(w.deltaY * 100));
     } else if (e.mods.isShiftDown()) {
-        geometry.pan(-w.deltaY * 300);
-        followPaused = true; // a sideways scroll pauses Follow (§6.2)
+        const float delta = shiftedWheelDelta(w);
+        geometry.pan(-static_cast<double>(delta) * 300.);
+        if (delta != 0.f)
+            followPaused = true; // a sideways scroll pauses Follow (§6.2)
     } else {
         geometry.pan(-w.deltaX * 300);
         if (w.deltaX != 0)

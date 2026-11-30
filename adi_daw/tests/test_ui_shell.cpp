@@ -12071,6 +12071,22 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
                   std::abs(geometry.x(underPointer) - pointer) < .01,
               (std::string(label) + ": smooth wheel input keeps a fractional zoom step").c_str());
     };
+    const auto shiftWheel = [&](juce::Component &component, ArrangementGeometry &geometry, juce::Point<float> at,
+                                double panPixels, std::string_view label) {
+        const auto event = pressAt(component, at, juce::ModifierKeys::shiftModifier);
+        for (const auto wheel : {juce::MouseWheelDetails{-.25f, 0.f, false, false, false},
+                                 juce::MouseWheelDetails{0.f, -.25f, false, false, false}}) {
+            geometry.left = 4.;
+            geometry.scale = 64.;
+            const int scrollY = geometry.scrollY;
+            root.arrangement.followPaused = false;
+            component.mouseWheelMove(event, wheel);
+            check(geometry.left == 4. + panPixels / 64. && geometry.scale == 64. && geometry.scrollY == scrollY &&
+                      root.arrangement.followPaused,
+                  (std::string(label) + (wheel.deltaX != 0 ? ": macOS Shift-wheel pans sideways and pauses Follow"
+                                                           : ": Windows Shift-wheel pans sideways and pauses Follow")).c_str());
+        }
+    };
     const auto pinch = [&](juce::Component &component, ArrangementGeometry &geometry, juce::Point<float> at,
                            double pixel, std::string_view label, bool pauseFollow) {
         geometry.left = 12.;
@@ -12101,6 +12117,7 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     arrange.geometry.selection.insert = 2 * beat;
     arrange.geometry.selection.marked = true;
     wheelNotches(arrange.canvas, arrange.geometry, 4., lanesAt, lanesAt.x, "Arrangement wheel notch");
+    shiftWheel(arrange.canvas, arrange.geometry, lanesAt, 75., "Arrangement Shift-wheel");
     arrange.geometry.selection = original;
     arrange.changed();
     const auto pinchArrangement = [&](juce::Component &component, juce::Point<float> at, std::string_view label) {
@@ -12136,6 +12153,7 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     wheelAnchors(note, note.time, 4., notesAt, anchorX, 6 * beat, "Note Editor wheel");
     note.selectTime(100 * beat, 104 * beat);
     wheelNotches(note, note.time, 4., notesAt, anchorX, "Note Editor wheel notch");
+    shiftWheel(note, note.time, notesAt, 60., "Note Editor Shift-wheel");
     pinch(note, note.time, notesAt, anchorX, "SC-451 Note Editor", true);
     const auto neutral = pressAt(note, note.notesArea().getCentre().toFloat());
     const auto noteLeft = note.time.left;
@@ -12182,6 +12200,7 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     check(sample.insert() == 2 * beat, "place a Sample Editor insert marker away from the wheel pointer");
     wheelAnchors(sample, sample.time, 1., {128.f, sampleY}, 128., 2 * beat, "Sample Editor wheel");
     wheelNotches(sample, sample.time, 4., {anchorX, sampleY}, anchorX, "Sample Editor wheel notch");
+    shiftWheel(sample, sample.time, {anchorX, sampleY}, 60., "Sample Editor Shift-wheel");
     pinch(sample, sample.time, {anchorX, sampleY}, anchorX, "SC-451 Sample Editor", true);
 }
 void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &dir) {

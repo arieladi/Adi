@@ -174,7 +174,7 @@ bool timeWheel(ArrangementGeometry &time, const juce::MouseEvent &e, const juce:
         return true;
     }
     if (e.mods.isShiftDown() || std::abs(w.deltaX) > std::abs(w.deltaY)) {
-        const float delta = e.mods.isShiftDown() && std::abs(w.deltaX) < 1e-6f ? w.deltaY : w.deltaX;
+        const float delta = e.mods.isShiftDown() ? shiftedWheelDelta(w) : w.deltaX;
         time.pan(static_cast<double>(-delta) * 240.);
         return true;
     }
