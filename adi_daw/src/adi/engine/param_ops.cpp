@@ -199,6 +199,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     struct Role {
         std::string hash;                    ///< of the chunk the plugin last reported
         bool recorded = false;               ///< a `plugin_state` row exists for it
+        bool liveUndo = false;               ///< Undo delivered bytes different from the stored role
         std::vector<std::uint8_t> baseline;  ///< decision 6: kept while `!recorded`
     };
     struct Attached {
@@ -1314,6 +1315,7 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                             const auto role=op.payload.at("role").get<std::string>();
                             const bool clear=!op.payload.contains("hash") || op.payload.at("hash").is_null();
                             attached.roles[role].recorded=!clear;
+                            attached.roles[role].liveUndo=false;
                             if(!clear) {
                                 const auto* blob=batch.stateBlob(op.payload.at("hash").get<std::string>());
                                 if(!blob)return false;
@@ -1381,6 +1383,7 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                     } else if(actual.dispatchedType=="device.loadState") {
                         const auto role=actual.payload.at("role").get<std::string>();
                         attached.roles[role].recorded=actual.payload.contains("hash") && !actual.payload.at("hash").is_null();
+                        attached.roles[role].liveUndo=false;
                         if(attached.roles[role].recorded) {
                             const auto* bytes=batch.stateBlob(actual.payload.at("hash").get<std::string>());
                             if(bytes)attached.committed.roles[role]=bytes->bytes;
@@ -2110,11 +2113,33 @@ std::optional<ParamOps::DevicePresetState> ParamOps::Runtime::readDeviceState(st
             inputAfter.pushed != input.pushed || inputAfter.dropped != input.dropped || pendingInput())
             return refuse("The device changed while its state was being captured.");
         if (changedOnly) {
+            std::map<std::string, double> durableParameters;
+            std::map<std::string, std::string> durableRoles;
+            if (std::ranges::any_of(attached.roles, [](const auto& item) { return item.second.liveUndo; })) {
+                const auto* store = adi::detail::appliedSourceStore(source);
+                if (!store) return refuse("The device's stored state is unavailable.");
+                // A plug-in window Undo can recall an opening that was
+                // never written to the authored rows. Compare those rows,
+                // while retaining the normal no-op path for other devices.
+                for (const auto& row : parameterRows(*store, id))
+                    durableParameters.emplace(row.at("param_id").get<std::string>(),
+                                              row.at("normalized_value").get<double>());
+                for (const auto& row : stateRows(*store, id))
+                    durableRoles.emplace(row.at("stream_role").get<std::string>(),
+                                         row.at("state_hash").get<std::string>());
+            }
             std::erase_if(image.parameters, [&](const auto& observed) {
+                const auto durable = durableParameters.find(observed.first);
+                if (durable != durableParameters.end()) return durable->second == observed.second;
                 const auto saved = attached.committed.parameters.find(observed.first);
                 return saved != attached.committed.parameters.end() && saved->second == observed.second;
             });
             std::erase_if(image.roles, [&](const auto& observed) {
+                const auto role = attached.roles.find(observed.first);
+                if (role != attached.roles.end() && role->second.liveUndo) {
+                    const auto durable = durableRoles.find(observed.first);
+                    return durable != durableRoles.end() && durable->second == bytesHash(observed.second);
+                }
                 const auto saved = attached.committed.roles.find(observed.first);
                 return saved != attached.committed.roles.end() && saved->second == observed.second;
             });
@@ -2393,6 +2418,7 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
     }
     Attached& a = it->second;
     Role& r = a.roles[role];
+    const bool liveUndo = playLiveHash && (cleared || payload.at("hash") != hash);
 
     if (cleared && hash.empty()) {
         // The row is gone again: the inverse of decision 6's opener. It runs
@@ -2400,6 +2426,7 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
         // chunk the project had none of, and the next snapshot must write it
         // first again.
         r.recorded = false;
+        r.liveUndo = false;
         a.stateAcknowledgement.reset();
         r.baseline = a.inst->saveState(role);
         r.hash = r.baseline.empty() ? std::string() : hashOf(r.baseline);
@@ -2411,6 +2438,7 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
     // is an equal state recall just because the cached reference hash matches.
     if (hash == r.hash && !a.inst->hasPendingParamChanges() && hashOf(a.inst->saveState(role)) == hash) {
         r.recorded = !cleared;
+        r.liveUndo = liveUndo;
         r.baseline = cleared ? toU8(bytes) : std::vector<std::uint8_t>{};
         if(hasBytes)a.committed.roles[role]=std::vector<std::byte>(bytes.begin(),bytes.end());
         a.stateAcknowledgement.reset();
@@ -2426,6 +2454,7 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
         return false;
     }
     r.recorded = !cleared;
+    r.liveUndo = liveUndo;
     a.committed.roles[role]=std::vector<std::byte>(bytes.begin(),bytes.end());
     a.stateAcknowledgement.reset();
     // Decision 8's reference is what the plugin REPORTS now, which a plugin

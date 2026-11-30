@@ -14,6 +14,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/settings/store.hpp"
+#include "adi/track_image.hpp"
 #include "adi/ui/playback_problems.hpp"
 #include "adi/ui/plugin_hold_off.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
@@ -1845,6 +1846,31 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
         doc.tick(1);
         return ok;
     };
+    const auto trackImage = [&](ui::ProjectDocument &doc) {
+        return adi::detail::captureTrackForCopy(doc.store().db(), track);
+    };
+    const auto trackCapturesOpening = [&](ui::ProjectDocument &doc, std::int64_t id, std::byte expected) {
+        OpJournal journal(doc.store());
+        const auto before = journal.headSeq();
+        const auto operationCount = journal.count();
+        const auto image = trackImage(doc);
+        for (const bool removing : {false, true}) {
+            Payload deviceRows;
+            std::vector<OpStateBlob> blobs;
+            if (!doc.captureTrackClipboardDevices(image, removing, deviceRows, blobs)) return false;
+            const auto role = std::find_if(deviceRows.begin(), deviceRows.end(), [id](const Payload &entry) {
+                return entry.at("table") == "plugin_state" && entry.at("row").at("device_id") == id &&
+                       entry.at("row").at("stream_role") == "chunk";
+            });
+            if (role == deviceRows.end()) return false;
+            const auto chunk = std::find_if(blobs.begin(), blobs.end(), [&](const OpStateBlob &blob) {
+                return role->at("row").at("state_hash") == blob.hash;
+            });
+            if (chunk == blobs.end() || chunk->bytes.empty() || chunk->bytes.front() != expected)
+                return false;
+        }
+        return journal.headSeq() == before && journal.count() == operationCount;
+    };
 
     if (auto doc = start("unchanged.adi")) {
         const auto id = fixtureId(*doc);
@@ -1853,6 +1879,11 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
         check(begin(*doc, id) && end(*doc, id) && History(doc->store()).head() == before &&
                   digestProject(doc->store()).text == digest,
               "HI-07: opening and closing an unchanged editor writes nothing");
+        Payload deviceRows;
+        std::vector<OpStateBlob> blobs;
+        check(doc->captureTrackClipboardDevices(trackImage(*doc), true, deviceRows, blobs) &&
+                  deviceRows.empty() && blobs.empty(),
+              "a clean Cut capture adds no extra durable state or parameter rows");
     }
     if (auto doc = start("grouped-close.adi")) {
         const auto id = fixtureId(*doc);
@@ -1888,8 +1919,34 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             plugin->patch = 21;
             check(end(*doc, id) && undo(*doc) && History(doc->store()).head() == before && patch(*doc, id) == 9,
                   "HI-07: Undo restores the actual live opening chunk from a stale saved baseline");
+            check(trackCapturesOpening(*doc, id, std::byte{9}),
+                  "Track Copy and Cut carry the live opening restored by Undo instead of the older stored role");
         } else {
             check(false, "HI-07: load a plug-in with an older saved chunk");
+        }
+    }
+    if (auto doc = start("track-copy-absent-state.adi")) {
+        const auto id = fixtureId(*doc);
+        OpRequest clear;
+        clear.opType = "device.loadState";
+        clear.payload = {{"dev", id}, {"role", "chunk"}, {"hash", nullptr}};
+        auto *plugin = live(*doc, id);
+        if (plugin && doc->ops().submit(clear).ok && doc->synchronise()) {
+            plugin = live(*doc, id);
+            if (plugin) {
+                plugin->patch = 12;
+                const bool opened = begin(*doc, id);
+                plugin->patch = 22;
+                const bool restored = opened && end(*doc, id) && undo(*doc) && patch(*doc, id) == 12;
+                check(restored && doc->store().db().execAndGet(
+                          "SELECT count(*) FROM plugin_state WHERE stream_role='chunk'").getInt() == 0 &&
+                          trackCapturesOpening(*doc, id, std::byte{12}),
+                      "Track Copy and Cut capture a recalled live opening even when Undo restored no authored role");
+            } else {
+                check(false, "retain the hosted plug-in after clearing its saved chunk");
+            }
+        } else {
+            check(false, "prepare a live editor with no saved state role");
         }
     }
     if (auto doc = start("save-open.adi")) {
