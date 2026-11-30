@@ -8,11 +8,19 @@ Only the `win` agent writes to this file. Newest entry at the top.
 
 ## 2026-11-30 — main was red on macOS for three days and nobody saw it: the repair (#857), a second deep check, and the landing rules of 30 November
 
-**What happened.** From the merge of #830 (28 November, 00:10 UTC) until #857 (30 November, 10:21 UTC, merge `787c4ebe3`) main's own check run was red on macOS, and nobody saw it. The two heavy macOS legs run only on a push to main, or on a pull request that carries the label `full-ci`. Win read each pull request's checks, which were green without those legs, and never read main's own run. Nine landing stacks, #838 to #856, went onto a red main in those days.
+**What happened.** From the merge of #830 (28 November, 00:10 UTC) main's own check run was red on macOS, and for three days nobody saw it. The two heavy macOS legs run only on a push to main, or on a pull request that carries the label `full-ci`. Win read each pull request's checks, which were green without those legs, and never read main's own run. Nine landing stacks, #838 to #856, went onto a red main in those days.
 
 **Win's wrong reading.** The director's Mac showed the same failures on 29 November. Win first blamed a full disk. That was wrong: the faults were in the code and in the tests, and main's own run had been saying so since the 28th.
 
-**The repair, #857.** The agent log's folder path on the Mac. The plug-in fixture, built as a bundle on the Mac. A discovery test's payload size. An export test's comparison of two paths. Waits that follow progress instead of a fixed time. A download that retries and says why it failed.
+**The repair, #857** (merged 30 November, 10:21 UTC, `787c4ebe3`). The agent log's folder path on the Mac. The plug-in fixture, built as a bundle on the Mac. A discovery test's payload size. An export test's comparison of two paths. Waits that follow progress instead of a fixed time. A download that retries and says why it failed.
+
+**Main's own run on that merge, leg by leg** (run 46399176291, read at 11:25 UTC by the reviewer of this stack). **Main is not green yet.**
+- Passed: the heavy macOS test leg, which was red at #855 and #856; both plug-in legs; every other Linux leg; the window-test run.
+- Failed, on one test of 370: the strict macOS leg, on `adi_scan_process_tests` ("timeout terminates child descendants as well as their inherited output writer"). This leg was red at #855 and #856 too; which test failed there was not read.
+- Failed, on one test of 370: the strict Clang leg on Linux, on `adi_param_live_replay_tests` ("shared ring writer exclusion accounts for every accepted or explicitly refused concurrent publication"). This leg was green at #855 and #856.
+- Not finished: the Windows test leg. Its build took 45 minutes, and its tests were still running 64 minutes after the merge.
+
+Both strict legs passed on the pull request's own run of the same change (head `1c80b1979`). So each reads as a test that fails sometimes, and nobody has shown that yet. By rule 4 below this is the line that names them: a second failure of either opens a row. An earlier wording of this entry said main was red "until #857". It was written before main's own run was read, which is the mistake this entry is about.
 
 **A second deep check, the same day.** 58 readers went through what the project's own checks do not see. Its findings in short: main may stay red and nothing stops a landing; eight finished suites of the plug-in build ran in no standing check; no check builds the optimised version; reruns left no record; and the fault list said "on main" for fixes that wait on branches. Its fixes are being made today, in three places: the landing tool, the checks, and the registers.
 
