@@ -149,3 +149,14 @@ A separate launch of the newer `1127e` bundle prompted for fresh audio-input app
 The host returned `No space left on device` during standing fetches. Clearing generated ADI binaries and JUCE build helpers restored fetches, and a temporary RAM volume supplied space for the 1127h native build. After the drive filled again, I switched to read-only Git ref polling.
 
 The Mac restarted at 11:06 local time and cleared the temporary checkout and build artifacts. I restored the watch from the pushed report. macOS still granted Accessibility and event posting after the restart.
+
+## Director test build, 30 November 2026
+
+- Built `origin/main` at `787c4ebe3c26a46237809fd7234c1e52d12427fc` as a native Apple Silicon arm64 Release app with JUCE and Pd enabled.
+- The app is at `~/Applications/ADI Director Test/ADI.app` and its bundle contains 62.9 MiB (65,975,758 bytes). Open that copy in Finder. It uses `~/Applications/ADI Director Test/Director Data 2026-11-30` as its `ADI_HOME`, which was created empty. Verified the bundle on disk and left it closed for the director.
+
+### Headless suites
+
+**370 passed, 0 failed, 0 skipped.** Ran CTest with the native Debug configuration, JUCE off, Pd on, and acceptance enabled. WTS-01 session acceptance passed. The two suites labeled `performance` were excluded by the filter. Both `adi_agent_log_tests` and `adi_agent_runtime_tests` passed.
+
+The test executables and fixtures are in `~/Applications/ADI Director Test/Headless Tests 2026-11-30` (8.9 GiB). Removed the Release intermediates and headless compiler objects. Free disk after cleanup and testing was **11.6 GiB**.
