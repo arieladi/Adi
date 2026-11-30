@@ -9,6 +9,7 @@
 #include "adi/store.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -194,29 +195,6 @@ struct Measurement {
     double secondsAfterStop = 0;
 };
 
-const char *phaseName(render::HeavyJobPhase phase) {
-    switch (phase) {
-    case render::HeavyJobPhase::preparing: return "preparing";
-    case render::HeavyJobPhase::loadingDevices: return "loading devices";
-    case render::HeavyJobPhase::buildingGraph: return "building the graph";
-    case render::HeavyJobPhase::rendering: return "rendering";
-    case render::HeavyJobPhase::finalizing: return "finalizing";
-    }
-    return "unknown";
-}
-
-// What a job that did not finish was doing, so a failure on a machine nobody
-// can watch says whether the job was slow or stuck.
-std::string jobState(double waitedSeconds) {
-    std::string text = " (waited " + std::to_string(waitedSeconds) + " s; ";
-    const auto job = render::currentHeavyJob();
-    if (!job)
-        return text + "no heavy job admitted)";
-    return text + "job '" + job->label + "' " + phaseName(job->phase) + ", devices " +
-           std::to_string(job->completedDevices) + "/" + std::to_string(job->totalDevices) + ", progress " +
-           (job->fraction < 0 ? std::string("unknown") : std::to_string(job->fraction)) +
-           (job->cancelling ? ", cancelling)" : ")");
-}
 
 Measurement run(Pressure &pressure, Run kind) {
     Fixture fixture(pressure);
@@ -318,15 +296,18 @@ Measurement run(Pressure &pressure, Run kind) {
         if (proposalResult.state != render::JobState::Completed)
             throw std::runtime_error(proposalResult.error);
     }
-    const auto end = Clock::now() + 30s;
-    while (document->trackRenderRunning() && Clock::now() < end) {
-        document->tick(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count());
-        std::this_thread::sleep_for(200us);
-    }
-    const auto waited = std::chrono::duration<double>(Clock::now() - stopped).count();
-    if (document->trackRenderRunning())
-        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop" + jobState(waited));
-    result.secondsAfterStop = waited;
+    // The pressure project renders slowly at background priority on a shared
+    // machine; the job only has to keep advancing until it finishes.
+    const auto outcome = test::waitWhileAdvancing(
+        [&] { return document->trackRenderRunning(); },
+        [&] {
+            document->tick(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count());
+        },
+        60s, 600s, 200us);
+    if (!outcome.finished)
+        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop: " + outcome.describe());
+    result.secondsAfterStop = std::chrono::duration<double>(Clock::now() - stopped).count();
     if (kind != Run::Alone && kind != Run::Proposal) {
         const auto status = document->takeTrackRenderStatus();
         if (!status || !status->ends_with("complete."))

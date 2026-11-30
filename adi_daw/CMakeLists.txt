@@ -2661,7 +2661,9 @@ add_test(NAME adi_export_while_playing_tests COMMAND adi_export_while_playing_te
 add_executable(adi_background_render_budget_tests tests/test_background_render_budget.cpp)
 target_link_libraries(adi_background_render_budget_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_background_render_budget_tests COMMAND adi_background_render_budget_tests)
-set_tests_properties(adi_background_render_budget_tests PROPERTIES LABELS performance RUN_SERIAL TRUE TIMEOUT 180)
+# Each track render waits while it advances (up to ten minutes); a shared
+# macOS runner at background priority took 86 s for one of the four jobs.
+set_tests_properties(adi_background_render_budget_tests PROPERTIES LABELS performance RUN_SERIAL TRUE TIMEOUT 1200)
 
 add_executable(adi_normalization_tests tests/test_normalization.cpp)
 target_link_libraries(adi_normalization_tests PRIVATE adi_core adi_warnings)
