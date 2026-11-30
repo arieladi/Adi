@@ -50,12 +50,14 @@ struct Fixture {
     static float sample(std::size_t frame){return static_cast<float>(frame%17)/32-0.25f;}
     AudioRecordingResult capture(bool two=false,Precision precision=Precision::Float32,bool loop=false,int totalFrames=300,
         const std::filesystem::path& workFolder={},std::int64_t startSample=512,
-        bool recoverable=false,audio::WavFormat encoding=audio::WavFormat::Float32) {
+        bool recoverable=false,audio::WavFormat encoding=audio::WavFormat::Float32,
+        std::int64_t placementOffsetSamples=0) {
         Session session;SessionSpec format{2,48000,128};format.precision=precision;session.graph().setFadeFrames(0);
         if(!session.load(*store,{},format))throw std::runtime_error(session.error());
         AudioRecordingSpec request;request.workFolder=workFolder.empty()?temporary.path():workFolder;request.sampleRate=48000;request.maxFrames=128;request.ringFrames=4096;request.targets={{21,{0}}};if(two)request.targets.push_back({22,{0}});
         if(loop)request.loop=AudioRecordingLoop{512,640,8};
         request.format=encoding;
+        request.placementOffsetSamples=placementOffsetSamples;
         std::string error;
         if(recoverable && !recording::configureRecovery(*store,request,error))throw std::runtime_error(error);
         if(!session.startRecording(request,error))throw std::runtime_error(error);
@@ -1415,6 +1417,46 @@ void loopEmptyCorrectedTrack() {
     check(committed.ok && History(*fixture.store).undo().ok && digestProject(*fixture.store).text==before,
           "F3: one Undo removes the sole audible pass and restores the exact starting project");
 }
+void recoverSubTickLoopTail() {
+    Fixture fixture;
+    constexpr std::int64_t offset=3;
+    // A genuine sub-tick sample needs a sufficiently slow clock with ADI's
+    // large PPQ. The raw boundaries are even and representable, but the
+    // corrected tail ends one frame beyond the exact loop start.
+    const double bpm=60.0*48000.0/(2.0*static_cast<double>(textproj::kPPQ));
+    {
+        SQLite::Statement tempo(fixture.store->db(),
+            "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,?) ON CONFLICT(pos_ticks) DO UPDATE SET bpm=excluded.bpm");
+        tempo.bind(1,bpm);
+        tempo.exec();
+    }
+    const auto root=fixture.temporary.path()/"sub-tick-recovery";
+    std::filesystem::path original;
+    {
+        auto captured=fixture.capture(false,Precision::Float32,true,132,root,512,true,audio::WavFormat::Float32,offset);
+        if(!captured.hasAttachableAudio())throw std::runtime_error("could not capture the two-pass recovery fixture");
+        original=captured.directory();
+    }
+    const auto project=fixture.store->path();
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store=Store::open(project,error);
+    if(!fixture.store)throw std::runtime_error(toString(error));
+    auto recovered=recording::recoverInterrupted(*fixture.store,root,original);
+    if(recovered.status!=recording::RecoveryStatus::Ready)throw std::runtime_error(recovered.error);
+    const auto& take=recovered.capture;
+    check(take.recovered() && take.passes().size()==2 && take.passes().back().frames==4 && take.placementOffsetSamples==offset,
+          "F3: reopen a stopped two-pass capture with the original correction from its recovery plan");
+    auto edit=recording::prepareLoopCommit(*fixture.store,take,loopIds(take));
+    const auto committed=recording::commit(*fixture.store,edit);
+    auto& db=fixture.store->db();
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+          "WHERE c.lane_id IS NOT NULL AND a.src_start_frames=3 AND a.src_len_frames=128").getInt()==1,
+          "F3: a recovered sub-tick tail never throws away the full earlier pass");
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+          "WHERE c.lane_id IS NOT NULL AND c.time_base=1 AND a.src_start_frames=131 AND a.src_len_frames=1").getInt()==1,
+          "F3: a recovered one-frame corrected tail fits exactly in a linear take lane");
+}
 void loopAtomicRefusalAndDedup() {
     Fixture fixture;auto recorded=fixture.capture(true,Precision::Float32,true,448);const auto ids=loopIds(recorded);
     const auto before=digestProject(*fixture.store).text;auto& db=fixture.store->db();
@@ -2063,7 +2105,7 @@ int main(int argc,char** argv){try{
     unwarpedRecordingTempoChanges();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
-    recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();refuseReboundRecoveryFile();
+    recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
     recoverAfterProcessExit(media::pathFromUtf8(argv[0]));

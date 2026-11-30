@@ -3227,6 +3227,37 @@ void loopRecordWithDeviceLatency(const std::filesystem::path &dir) {
               "SC-20, SC-22: the waveform drawn while recording is the corrected part of the last pass");
     }
 }
+void loopRecordCountsAudiblePasses(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc=ui::ProjectDocument::open(dir/"loop-pass-count.adi",true,{},error);
+    if(!doc)throw std::runtime_error(error);
+    constexpr int rate=48000, block=64, loopFrames=128;
+    const auto end=doc->view().current()->tempo->secondsToTicks(static_cast<double>(loopFrames)/rate);
+    std::vector<OpRequest> setup(3);
+    setup[0].opType="track.setArm";
+    setup[0].payload={{"id",4},{"armed",true}};
+    setup[1].opType="track.setMonitorMode";
+    setup[1].payload={{"id",4},{"mode",0}};
+    setup[2].opType="transport.setLoop";
+    setup[2].payload={{"on",true},{"start",0},{"end",end}};
+    if(!doc->ops().submit(setup).ok || !doc->synchronise())throw std::runtime_error(doc->error());
+    doc->prepare(rate,block);
+    if(!doc->startRecording(0,1,false,-loopFrames))throw std::runtime_error(doc->error());
+    std::array<float,block> input{},left{},right{};
+    input.fill(0.25f);
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(),right.data()};
+    for(int frame=0;frame<loopFrames+block;frame+=block)
+        doc->process({outputs,inputs,2,1,block,frame});
+    doc->release();
+    const auto settled=doc->settleRecording();
+    const auto landed=doc->takeLanded();
+    check(settled && landed && landed->ok && landed->clips.size()==1 &&
+          doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=4 AND lane_id IS NOT NULL").getInt()==1,
+          "F3: an early corrected loop pass can be wholly empty while the next one lands");
+    check(landed && landed->message.find("Recorded one pass of the loop.")!=std::string::npos,
+          "F3: the recording status counts the passes that landed, ignoring the empty leading pass");
+}
 void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
@@ -6568,6 +6599,8 @@ int main(int argc, char **argv) {
         loopRecord(loopDir.path());
         test::TempDirectory loopLatencyDir("ui_document", "loop-latency");
         loopRecordWithDeviceLatency(loopLatencyDir.path());
+        test::TempDirectory loopPassCountDir("ui_document", "loop-pass-count");
+        loopRecordCountsAudiblePasses(loopPassCountDir.path());
         test::TempDirectory changedLoopClockDir("ui_document", "changed-loop-clock");
         loopRecord(changedLoopClockDir.path(), true);
         test::TempDirectory refusedLoopDir("ui_document", "loop-publication-refused");
