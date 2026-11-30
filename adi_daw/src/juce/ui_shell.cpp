@@ -128,6 +128,7 @@ void AppCommands::reload() {
     const auto delay = settings_.get("lookfeel.tooltipDelayMs");
     tooltipDelayMs_ = delay.is_number_integer() ? delay.get<int>() : 600;
     zoomOnSelection_ = flag(settings_, "lookfeel.zoomOnSelection", true);
+    zoomInRuler_ = flag(settings_, "editing.zoomInRuler", true);
     multiplePluginWindows_ = flag(settings_, "plugins.multipleWindows", false);
     autoHidePluginWindows_ = flag(settings_, "plugins.autoHideWindows", true);
     autoOpenPluginWindows_ = flag(settings_, "plugins.autoOpenWindows", true);

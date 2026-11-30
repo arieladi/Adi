@@ -2711,7 +2711,8 @@ void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     if (tempoMenuPressed_) return;
     auto d = e.position - last;
     view.geometry.pan(-d.x);
-    view.geometry.zoom(std::exp(d.y * .02), e.position.x);
+    if (d.y != 0.f && view.root.commands().zoomInRuler())
+        view.geometry.zoom(std::exp(d.y * .02), e.position.x);
     last = e.position;
     view.changed();
 }

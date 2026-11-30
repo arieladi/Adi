@@ -817,12 +817,14 @@ void keyboardTimelineZoom(AppCommands &commands, const std::filesystem::path &di
     }
     check(hatch && gap, "a close view inside a fragmentary bar still draws its visible crosshatch");
 }
-void arrangementRulerNavigation(AppCommands &commands, const std::filesystem::path &dir) {
+void arrangementRulerNavigation(const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "arrangement-ruler-navigation.adi", true, {}, error);
     check(document != nullptr, "a project for Arrangement ruler gestures");
     if (!document)
         return;
+    settings::AppSettings settings(appdata::App::Daw, dir / "arrangement-ruler-settings.json");
+    AppCommands commands(settings);
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "arrangement-ruler-navigation");
     root.setSize(1400, 900);
@@ -870,6 +872,23 @@ void arrangementRulerNavigation(AppCommands &commands, const std::filesystem::pa
     canvas.mouseDown(pressAt(canvas, lane, primary));
     canvas.mouseUp(pressAt(canvas, lane));
     check(!arrangement.followPaused, "a normal lane click resumes Follow");
+
+    constexpr auto rulerZoomKey = "editing.zoomInRuler";
+    check(settingAvailable(rulerZoomKey) && settings.set(rulerZoomKey, false, {}, error),
+          "Zoom while locating in the ruler can be switched off in Settings");
+    commands.reload();
+    geometry.left = 4.;
+    geometry.scale = 64.;
+    const auto diagonal = below.translated(-64.f, 0.f);
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseDrag(dragAt(ruler, at, diagonal, primary));
+    check(geometry.scale == 64. && geometry.left == 5.,
+          "with ruler zoom off, diagonal drag still pans by its horizontal movement");
+    check(settings.reset(rulerZoomKey, {}, error), "restore the default ruler zoom setting");
+    commands.reload();
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseDrag(dragAt(ruler, at, below, primary));
+    check(geometry.scale > 64., "restoring ruler zoom restores vertical zoom in an open window");
 }
 void selectedTrackScrollsIntoView(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
@@ -32998,7 +33017,7 @@ int main(int argc, char **argv) {
         trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
         trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
-        trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(commands, temp.path()); });
+        trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
         trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
@@ -37030,7 +37049,7 @@ int main(int argc, char **argv) {
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
     trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
-    trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(commands, temp.path()); });
+    trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
     trace("heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
     trace("deviceOutputGrantPublication", deviceOutputGrantPublication);
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });

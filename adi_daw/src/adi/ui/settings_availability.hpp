@@ -34,6 +34,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "editing.linkLoopToSelection",
         "editing.mutedClipsAsDeleted",
         "editing.splitAllWithNoSelection",
+        "editing.zoomInRuler",
         "export.bitDepth",
         "export.dither",
         "export.fileType",

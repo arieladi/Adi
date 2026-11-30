@@ -274,6 +274,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool arrowKeysMoveClips() const noexcept { return arrowKeysMoveClips_; }
     // Ctrl/Cmd+wheel zooms around the selection, as Live; off, around the cursor.
     bool zoomOnSelection() const noexcept { return zoomOnSelection_; }
+    bool zoomInRuler() const noexcept { return zoomInRuler_; }
     // The Plug-Ins page's window settings (Live 12 manual 23.3.1.1): Multiple Plug-In Windows,
     // Auto-Hide Plug-In Windows and Plug-in windows always on top.
     bool multiplePluginWindows() const noexcept { return multiplePluginWindows_; }
@@ -365,6 +366,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool tooltips_ = true;
     int tooltipDelayMs_ = 600;
     bool zoomOnSelection_ = true;
+    bool zoomInRuler_ = true;
     bool tabMovesFocus_ = false;
     bool delayCompensation_ = true;
     bool envelopesLocked_ = false;
