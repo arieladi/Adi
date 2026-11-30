@@ -594,6 +594,7 @@ struct StoreFileSave::Data {
     bool sourceChanged = false;
     bool retryClaimed = false;
     std::optional<Store::CopyState> previousCopy;
+    std::optional<media::FileRevision> retryTargetRevision;
 };
 
 StoreFileSave::StoreFileSave() = default;
@@ -650,9 +651,11 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
             const auto* previous=previousAttempt->data_.get();
             if(!previous || !previous->retryClaimed || !previous->copy || !previous->copy->ok ||
                !state->expectedTarget || previous->copy->identity!=state->expectedTarget ||
-               previous->target!=state->target || previous->kind!=kind || !previous->owner.sameConnection(owner))
+               !previous->retryTargetRevision || previous->target!=state->target ||
+               previous->kind!=kind || !previous->owner.sameConnection(owner))
                 throw std::runtime_error("the previous save cannot be retried here");
             state->previousCopy=previous->copy;
+            state->retryTargetRevision=previous->retryTargetRevision;
         }
         const auto* path = sqlite3_db_filename(db_->getHandle(), "main");
         if (!path || !*path) throw std::runtime_error("cannot locate the project database");
@@ -738,6 +741,10 @@ std::optional<media::FileIdentity> StoreFileSave::takeStaleCopy() {
         !data_->copy->identity)
         return {};
     data_->sourceChanged = false;
+    std::error_code error;
+    data_->retryTargetRevision=media::readFileRevision(data_->target,error);
+    if(!data_->retryTargetRevision || data_->retryTargetRevision->identity!=*data_->copy->identity)
+        return {};
     data_->retryClaimed = true;
     return data_->copy->identity;
 }
@@ -1349,7 +1356,9 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             media::ReplaceHooks hooks;
             hooks.rename = rename;
             hooks.validateTarget=[&](const fs::path& destination){
-                const auto error=projectDestinationReady(destination);
+                auto error=projectDestinationReady(destination);
+                if(!error && previous && media::readFileRevision(destination,error)!=pending->data_->retryTargetRevision)
+                    return std::make_error_code(std::errc::state_not_recoverable);
                 if(!error && mediaToMove && !mediaPublished){
                     mediaToMove->publish();
                     mediaPublished=true;
@@ -1357,7 +1366,8 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 return error;
             };
             if (pending) hooks.expectedTarget = pending->data_->expectedTarget;
-            result=media::replaceFile(staged,target,hooks);
+            result=media::replaceFile(staged,target,hooks,previous ? media::ReplacePolicy::RetryOwnCopy
+                                                                 : media::ReplacePolicy::LeaseOnly);
         }else{
             if(projectDestinationReady(target))return {false,"destination acquired unrecovered SQLite sidecars",{}};
             if(mediaToMove)mediaToMove->publish();

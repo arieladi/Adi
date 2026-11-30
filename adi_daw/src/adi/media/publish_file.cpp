@@ -703,6 +703,8 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
         const auto sourceLease=ProjectFileLease::openExclusive(source,error);
         if(!sourceLease)return {PublishStatus::failed,false,"staging file is open or inaccessible: "+error.message()};
         const auto sourceId=std::optional<FileIdentity>(sourceLease->identity());
+        if(policy==ReplacePolicy::RetryOwnCopy && !hooks.expectedTarget)
+            return {PublishStatus::failed,false,"a retried save needs the previous copy's exact identity"};
         const auto syncError=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
         if(syncError)return {PublishStatus::failed,false,"sync staging file: "+syncError.message()};
         for(unsigned selection=0;selection<8;++selection){
@@ -745,6 +747,32 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                     const unsigned delay=std::min(200u,10u<<attempt);
                     if(hooks.retryWait)hooks.retryWait(delay);else std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<std::int64_t>(delay)));
                 }
+            }
+            if(error && unsupportedRename(error) && policy==ReplacePolicy::RetryOwnCopy){
+                // The full new image is staged and synced. Some volumes cannot
+                // replace a held filename, but they can publish to an empty one.
+                const auto currentStage=identityAt(source,error);
+                if(!currentStage || *currentStage!=*sourceId)
+                    return {PublishStatus::failed,false,"staging file changed before retry publication"};
+                const auto old=readFileRevision(target,error);
+                if(!old || old->identity!=*hooks.expectedTarget)
+                    return {PublishStatus::failed,false,"previous copy changed before retry publication"};
+                if(hooks.validateTarget && (error=hooks.validateTarget(target)))
+                    return {PublishStatus::failed,false,"destination validation: "+error.message()};
+#if defined(_WIN32)
+                if(!lease->removeExclusive(*old,error))
+                    return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
+#else
+                if((error=removePublishedFile(target,old->identity)))
+                    return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
+#endif
+                lease.reset();
+                error=renameExclusive(source,target);
+                if(error==std::errc::file_exists)
+                    return {PublishStatus::exists,false,"another file took the previously saved name"};
+                if(error)
+                    return {PublishStatus::failed,false,"cannot publish the retried save: "+error.message()};
+                return publishedResult(target,*sourceId,hooks.syncDirectory);
             }
             if (error && unsupportedRename(error) && policy != ReplacePolicy::LeaseOnly) {
                 const auto currentStage = identityAt(source, error);

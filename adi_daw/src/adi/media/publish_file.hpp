@@ -123,7 +123,7 @@ struct ReplaceHooks {
     // Optional settings revision check immediately before a portable rename.
     std::function<std::error_code(const std::filesystem::path&)> validateFallback;
 };
-enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle };
+enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle, RetryOwnCopy };
 // The replacing rename replaceFile uses (test hooks reuse it). On Windows it
 // replaces a destination held open only by handles that share delete -- the
 // replacement's own exclusive lease -- which std::filesystem::rename cannot.
@@ -132,8 +132,10 @@ enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle };
 [[nodiscard]] std::error_code renameReplacing(const std::filesystem::path& source,
                                               const std::filesystem::path& target) noexcept;
 // Authoritative closed-stage replacement. No copy fallback. Every failure
-// before rename leaves the destination unchanged; post-rename sync failure is
-// published with a warning. A live Store lease refuses replacement.
+// before rename leaves the destination unchanged under the ordinary policies.
+// RetryOwnCopy may discard this save's own earlier, closed copy after the new
+// file is ready, then publish without overwriting any new occupant. The active
+// project and audio stay in place. A live Store lease refuses replacement.
 [[nodiscard]] PublishResult replaceFile(const std::filesystem::path& source,
     const std::filesystem::path& target, ReplaceHooks hooks = {},
     ReplacePolicy policy = ReplacePolicy::LeaseOnly) noexcept;
