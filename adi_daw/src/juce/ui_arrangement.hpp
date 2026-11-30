@@ -35,6 +35,7 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
+    void mouseMagnify(const juce::MouseEvent &, float) override;
     // The span the overview draws, in ticks: the arrangement, or what is on screen if longer.
     std::int64_t span() const noexcept;
     // The outline around the visible part, in the overview's pixels.
@@ -300,7 +301,6 @@ class ArrangementCanvas final : public juce::Component,
     // The lane whose envelope line, as drawn, passes within a few pixels of a point (A14).
     std::optional<LaneBody> automationLineAt(juce::Point<float>) const;
     const std::optional<AutomationPick> &chosenAutomationPoint() const noexcept { return chosenPoint_; }
-    void mouseMagnify(const juce::MouseEvent &, float) override;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragMove(const juce::StringArray &, int, int) override;
@@ -734,6 +734,7 @@ class ArrangementView final : public juce::Component {
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseMagnify(const juce::MouseEvent &, float) override;
     // The colour of the track at `position` down the rows: its own, an index into Live's palette
     // (ADR-0211), else the colour of its place, as Live's auto-assigned colours.
     juce::Colour colourFor(std::size_t position) const;

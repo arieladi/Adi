@@ -12006,7 +12006,7 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     root.resizeClipView(360);
     root.frame();
 
-    constexpr float anchorX = 192.f; // time-local x for tick 7 * PPQ at the starting scale
+    constexpr float anchorX = 192.f;
     const auto wheelAnchors = [&](juce::Component &component, ArrangementGeometry &geometry, double left,
                                   juce::Point<float> at, double pointer, std::int64_t selected,
                                   std::string_view label) {
@@ -12038,19 +12038,20 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
         check(settings.set(key, saved, {}, error), "restore Zoom on Selection after the wheel anchor test");
         commands.reload();
     };
-    const auto pinch = [&](juce::Component &component, ArrangementGeometry &geometry, int originX, int y,
-                           std::string_view label, bool pauseFollow) {
-        geometry.left = 4.;
+    const auto pinch = [&](juce::Component &component, ArrangementGeometry &geometry, juce::Point<float> at,
+                           double pixel, std::string_view label, bool pauseFollow) {
+        geometry.left = 12.;
         geometry.scale = 64.;
-        const auto event = pressAt(component, {static_cast<float>(originX) + anchorX, static_cast<float>(y)});
+        const auto tick = geometry.tick(pixel);
+        const auto event = pressAt(component, at);
         root.arrangement.followPaused = false;
         component.mouseMagnify(event, 1.5f);
-        check(geometry.scale == 96. && geometry.left == 5. && geometry.x(7 * beat) == anchorX,
+        check(geometry.scale == 96. && std::abs(geometry.x(tick) - pixel) < .01,
               (std::string(label) + ": pinch out increases the scale around the pointer").c_str());
         if (pauseFollow)
             check(root.arrangement.followPaused, (std::string(label) + ": a pinch pauses Follow").c_str());
         component.mouseMagnify(event, .5f);
-        check(geometry.scale == 48. && geometry.left == 3. && geometry.x(7 * beat) == anchorX,
+        check(geometry.scale == 48. && std::abs(geometry.x(tick) - pixel) < .01,
               (std::string(label) + ": pinch in decreases the scale around the same pointer").c_str());
     };
     auto &arrange = root.arrangement;
@@ -12065,12 +12066,29 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
                  arrange.canvas.getLocalPoint(&arrange.headers, namesAt).x, 6 * beat, "Track names wheel");
     arrange.geometry.selection = original;
     arrange.changed();
-    pinch(arrange.canvas, arrange.geometry, 0, rowY, "SC-451 Arrangement", false);
-    arrange.geometry.resizeTrack(midiTrack, 88);
-    arrange.canvas.mouseMagnify(pressAt(arrange.canvas, {anchorX, static_cast<float>(rowY)},
-                                      juce::ModifierKeys::altModifier), 1.5f);
-    check(arrange.geometry.heightFor(midiTrack) == 132 && arrange.geometry.scale == 48.,
-          "SC-451: Option-pinch in the Arrangement resizes the track without moving time");
+    const auto pinchArrangement = [&](juce::Component &component, juce::Point<float> at, std::string_view label) {
+        pinch(component, arrange.geometry, at, arrange.canvas.getLocalPoint(&component, at).x, label, false);
+    };
+    pinchArrangement(arrange.canvas, lanesAt, "SC-451 Arrangement lanes");
+    pinchArrangement(arrange.headers, namesAt, "SC-451 Arrangement track names");
+    pinchArrangement(arrange.ruler, {anchorX, 6.f}, "SC-451 Arrangement beat-time ruler");
+    pinchArrangement(arrange.scrub, {anchorX, 6.f}, "SC-451 Arrangement scrub area");
+    check(arrange.overview.isVisible() && arrange.overview.getWidth() > static_cast<int>(anchorX),
+          "SC-451: the Overview is showing under the pinch pointer");
+    pinchArrangement(arrange.overview, {anchorX, 6.f}, "SC-451 Arrangement Overview");
+    pinchArrangement(arrange, {static_cast<float>(arrange.canvas.getX()) + anchorX,
+                               static_cast<float>(arrange.canvas.getBottom() + 4)}, "SC-451 elapsed ruler");
+    const auto resizeByPinch = [&](juce::Component &component, juce::Point<float> at) {
+        arrange.geometry.resizeTrack(midiTrack, 88);
+        const auto otherHeight = arrange.geometry.heightFor(audioTrack);
+        const auto left = arrange.geometry.left;
+        component.mouseMagnify(pressAt(component, at, juce::ModifierKeys::altModifier), 1.5f);
+        check(arrange.geometry.heightFor(midiTrack) == 132 && arrange.geometry.heightFor(audioTrack) == otherHeight &&
+                  arrange.geometry.scale == 48. && arrange.geometry.left == left,
+              "SC-451: Option-pinch resizes only the Arrangement track under the pointer");
+    };
+    resizeByPinch(arrange.canvas, lanesAt);
+    resizeByPinch(arrange.headers, namesAt);
 
     auto &note = root.clipView.notes;
     check(note.isVisible() && note.notesArea().getWidth() > static_cast<int>(anchorX),
@@ -12079,12 +12097,14 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     const auto noteArea = note.notesArea();
     wheelAnchors(note, note.time, 4., {static_cast<float>(noteArea.getX()) + anchorX, static_cast<float>(noteArea.getCentreY())},
                  anchorX, 6 * beat, "Note Editor wheel");
-    pinch(note, note.time, note.notesArea().getX(), note.notesArea().getCentreY(), "SC-451 Note Editor", true);
+    pinch(note, note.time, {static_cast<float>(noteArea.getX()) + anchorX, static_cast<float>(noteArea.getCentreY())},
+          anchorX, "SC-451 Note Editor", true);
     const auto neutral = pressAt(note, note.notesArea().getCentre().toFloat());
+    const auto noteLeft = note.time.left;
     root.arrangement.followPaused = false;
     for (const auto factor : {1.f, 0.f, std::numeric_limits<float>::infinity()})
         note.mouseMagnify(neutral, factor);
-    check(note.time.scale == 48. && note.time.left == 3. && !root.arrangement.followPaused,
+    check(note.time.scale == 48. && note.time.left == noteLeft && !root.arrangement.followPaused,
           "SC-451: inactive magnify events leave the viewport and Follow alone");
 
     const auto wav = dir / "editor-pinch.wav";
@@ -12123,7 +12143,7 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     sample.mouseUp(marker);
     check(sample.insert() == 2 * beat, "place a Sample Editor insert marker away from the wheel pointer");
     wheelAnchors(sample, sample.time, 1., {128.f, sampleY}, 128., 2 * beat, "Sample Editor wheel");
-    pinch(sample, sample.time, 0, sample.waveArea().getCentreY(), "SC-451 Sample Editor", true);
+    pinch(sample, sample.time, {anchorX, sampleY}, anchorX, "SC-451 Sample Editor", true);
 }
 void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

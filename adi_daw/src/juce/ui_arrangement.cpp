@@ -324,6 +324,10 @@ void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
     view.changed();
 }
 void ArrangementOverview::mouseDoubleClick(const juce::MouseEvent &) { view.fit(false); }
+void ArrangementOverview::mouseMagnify(const juce::MouseEvent &e, float factor) {
+    // The root places the Overview beside the Arrangement rather than inside it.
+    view.mouseMagnify(e, factor);
+}
 ScrubArea::ScrubArea(ArrangementView &v) : view(v) {
     setTitle("Scrub area");
     setTooltip("Click to play from that point. Click a time signature marker to select it; "
@@ -2593,6 +2597,26 @@ void ArrangementView::wheel(const juce::MouseEvent &e, const juce::MouseWheelDet
             followPaused = true;
         geometry.scrollY =
             std::clamp(geometry.scrollY - static_cast<int>(w.deltaY * 300), 0, geometry.maxScroll(reader()));
+    }
+    changed();
+}
+void ArrangementView::mouseMagnify(const juce::MouseEvent &e, float factor) {
+    if (!std::isfinite(factor) || factor <= 0.f || factor == 1.f)
+        return;
+    // JUCE forwards magnify from the child under the pointer. The track names and
+    // the Overview may start at a different x than the lanes.
+    const auto inLanes = e.getEventRelativeTo(&canvas);
+    if (e.mods.isAltDown()) {
+        if (const auto *track = geometry.trackAt(reader(), inLanes.y)) {
+            const auto height = std::clamp(static_cast<double>(geometry.heightFor(track->id)) * factor,
+                                           static_cast<double>(ArrangementGeometry::kMinTrackHeight),
+                                           static_cast<double>(ArrangementGeometry::kMaxTrackHeight));
+            geometry.resizeTrack(track->id, static_cast<int>(std::lround(height)));
+        } else {
+            return;
+        }
+    } else {
+        geometry.zoom(factor, inLanes.position.x);
     }
     changed();
 }
@@ -7548,16 +7572,6 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
 void ArrangementCanvas::mouseWheelMove(const juce::MouseEvent &e,
                                        const juce::MouseWheelDetails &w) {
     view.wheel(e, w);
-}
-void ArrangementCanvas::mouseMagnify(const juce::MouseEvent &e, float factor) {
-    if (e.mods.isAltDown()) {
-        if (const auto *t = view.geometry.trackAt(view.reader(), e.y))
-            view.geometry.resizeTrack(
-                t->id,
-                static_cast<int>(static_cast<float>(view.geometry.heightFor(t->id)) * factor));
-    } else
-        view.geometry.zoom(factor, e.position.x);
-    view.changed();
 }
 std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automationKeyboardLane() const {
     if (!view.root.automationMode() || view.root.drawMode() || view.loopSelected ||
