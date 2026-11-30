@@ -103,3 +103,72 @@ Round 2, 28 November 2026 (a restart of the stream; worked from a local branch `
 - Done and pushed: the loop take's latency (Findings, SC-22 loop half), test `8af6a051d`, fix
   `51e58600f`. Its slot check waits behind round 1's.
 - Done and pushed: the MIDI capture under a stalled owner (Findings), test `69ca699b9`, fix `e13ce0aa8`.
+
+## 30 November 2026 — Outside Review 2
+
+Resumed from `305d23b87`. Ran the named regressions headlessly with the fixes withheld at test-only
+head `eaed954e7`. The recording-command suite failed 8 of 356 checks, held-span MIDI failed 2 of 37,
+the refused-block fixture failed 2 of 18, and the focused document latency fixture failed 2 of 21.
+The revised clip fixture at `8341ebb96` checked the original clip's exact source extent and failed
+9 of 356 recording-command checks, including that added extent assertion.
+[Outside Review 2](https://github.com/arieladi/Adi/blob/gemini/log/adi_daw/collab/gemini.md)
+
+- **F1 (SC-22), reproduced.** A fully latency-excluded track could reject a whole linear take,
+  including valid sibling audio and MIDI. A zero-frame take could also get the latency error.
+  The fix skips valid exclusions, lands the surviving material in the same recording step, and
+  keeps the raw audio with its location reported. If all audio is excluded, valid MIDI still lands.
+  A genuinely empty take gets the no-attachable-audio result. Fix `6cdc62176`.
+- **F2 (SC-447), reproduced.** With another callback, the baseline reported the skipped block.
+  Stop immediately after the oversized callback produced “Recorded one take.” The original
+  fix notified the recorder immediately. During the merge, main's exact-gap policy already
+  provided that notification, so the final regression uses it. It checks both continued
+  capture and immediate Stop, 512 silent frames at take frame 1024, exact sample values
+  outside that range, and a Status Bar notice that names the gap's length and position.
+  Fix `8465b3b15`, final adaptation `9195a58d5`.
+- **F3 (SC-22 loop half), all four reproduced.** Negative correction showed the next pass before
+  the wrap and drew beyond the playhead. An empty track could shorten its existing main-lane
+  clip and publish unused media. A recovered one-frame corrected tail could reject the
+  preceding full pass. The extra document check proved that one audible pass was reported as
+  two when an empty pass preceded it. The fixes cap preview at the playhead, limit replacement
+  and media publication to audible tracks, preserve sub-tick audio in a linear take lane with
+  exact source frames, and count the passes that landed. Fixes `6abe06a55`,
+  `6c10d4532`, `ad23a12f8`, and `e51a233e9`.
+- **F4, reproduced.** Held MIDI spans grew across callbacks while the owner was stalled.
+  Notes and controller events then used the callback slice's frame origin.
+  The fix derives the relative frame and timeline sample from the same span. Fix `5348932cf`.
+
+For Part B claim 3a, the strict preview check now compares with the independently expected
+source start and length. A standalone run on the old code drew the full 512 frames from zero
+and passed the saved-range comparison. The strict check failed because 192 frames should be
+hidden and 320 shown. The alleged signed overflow did not reproduce with Clang's signed-integer
+overflow trap. The probe passed both the reported `INT64_MAX` correction with Punch-In at
+sample 10 and a nearby case retaining 54 frames. The empty range returns before subtracting
+source positions, and any nonempty range has a source distance bounded by the capture length.
+The inherited recovery-marker fix `69c5c573d` turns a refused marker into a warning while WAV
+writing continues. The merge retains that handling.
+
+The merge brings in main `787c4ebe3` and keeps its exact device gaps, disk backlog and recovery
+notes, authored fades, additive MIDI, and per-pass Undo. Final merge `9195a58d5`.
+Windows MSVC Debug with warnings as errors, two build jobs, and headless tests.
+Focused verification passed all 827 checks across recording commands (410), held-span MIDI (37), oversized Stop (18), document latency (23), audio recording (244), device core (60), document gaps (7), and MIDI loop recording (28). Schema, op, parity, and CI validators passed.
+The full local CTest run took 2662.78 seconds for the 390 general suites. It recorded 388 passes,
+one timeout (`adi_history_retention_fuzz_tests` at 1500.03 seconds), and one skip
+(`adi_loudness_ffmpeg_tests`, FFmpeg absent). All 21 window suites passed, including the document
+(175.08 seconds) and shell (374.82 seconds). All three acceptance suites passed serially in
+482.58 seconds, including the realtime benchmark, WTS-01, and WTS-01 VST3.
+The loudness suite passed all six checks in 33.13 seconds with a checksum-verified portable
+FFmpeg 9.1 on its test PATH. [FFmpeg Windows build](https://www.gyan.dev/ffmpeg/builds/)
+The isolated history retention fuzz executable completed all 17,114 checks with zero failures in 1637.35 seconds. The 1500-second CTest budget was exceeded in isolation too. All 393 registered suites passed across the full run and the two isolated checks. The original CTest timeout and skip stand as recorded above.
+
+### For win
+
+- The separate Windows checker was unavailable from this seat. The checks above use the local MSVC build.
+- The claim that live block-size changes leave the take running did not hold on source review.
+  `DeviceCore::changeBlockSize` re-prepares the document and `Session::prepareFormat` stops
+  audio and MIDI capture when the granted size or rate changes.
+- Outside the review, source reading found a disk reserve edge. The stop threshold reserves
+  a full PCM ring plus a margin. Outstanding logical silence can exceed that ring, so the
+  writer can owe more bytes than the reserve covers. I recommend an independent proof with
+  a stalled writer and injected free-space readings before changing the reserve rule.
+
+**PR requested** at `9195a58d5379b2584cb4ab0bbcd411398087dda1`.
