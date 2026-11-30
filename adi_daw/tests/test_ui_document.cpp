@@ -3591,9 +3591,10 @@ void takeIsWholeWhileTheOwnerWorks(const std::filesystem::path &dir) {
 // A block the device core refuses (a driver that hands over more frames than it granted) is input the
 // take never received. The stream clock has to show those frames went by, so the take stops there
 // and says so. Before, the clock stood still and the take went on with a piece cut out of it.
-void refusedDeviceBlockEndsTheTake(const std::filesystem::path &dir) {
+void refusedDeviceBlockEndsTheTake(const std::filesystem::path &dir, bool stopImmediately = false) {
     std::string error;
-    auto doc = ui::ProjectDocument::open(dir / "refused-block.adi", true, {}, error);
+    auto doc = ui::ProjectDocument::open(dir / (stopImmediately ? "refused-block-stop.adi" : "refused-block.adi"),
+                                         true, {}, error);
     check(doc != nullptr, "refused block: a project to record into");
     if (!doc)
         return;
@@ -3630,10 +3631,13 @@ void refusedDeviceBlockEndsTheTake(const std::filesystem::path &dir) {
     callback(2 * granted);
     check(driver.oversizeRefusals() == 1 && driver.streamTime() == kept + 2 * granted,
           "refused block: the refusal is counted and the stream clock shows its frames went by");
-    for (int block = 0; block < 4; ++block)
-        callback(granted);
+    if (!stopImmediately) {
+        for (int block = 0; block < 4; ++block)
+            callback(granted);
+    }
     doc->stopRecording();
-    callback(granted);
+    if (!stopImmediately)
+        callback(granted);
     driver.close();
     check(doc->settleRecording(), "refused block: settle the take");
     const auto landed = doc->takeLanded();
@@ -6387,6 +6391,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
+        test::TempDirectory dir("ui_document", "refused-block");
+        refusedDeviceBlockEndsTheTake(dir.path());
+        refusedDeviceBlockEndsTheTake(dir.path(), true);
+        return failures != 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "--fixture") {
         std::string error;
         auto doc = ui::ProjectDocument::open(ui::pathFromUtf8(argv[2]), true, {}, error);
@@ -6484,6 +6494,7 @@ int main(int argc, char **argv) {
         takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
         test::TempDirectory refusedBlockDir("ui_document", "refused-block");
         refusedDeviceBlockEndsTheTake(refusedBlockDir.path());
+        refusedDeviceBlockEndsTheTake(refusedBlockDir.path(), true);
         test::TempDirectory dropoutsDir("ui_document", "dropouts");
         dropoutsWhileRecordingAreSaid(dropoutsDir.path());
         test::TempDirectory recoveredGapsDir("ui_document", "recovered-gaps");
