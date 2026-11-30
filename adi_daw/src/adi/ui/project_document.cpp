@@ -4175,7 +4175,7 @@ void ProjectDocument::pollTakePublication() {
     const auto refuse = [&](const std::string &error) {
         finish({false, {}, attachmentFailure(take.recorded, error)});
     };
-    const auto keepPunchedMidi = [&](const std::string &reason) {
+    const auto keepPlaceableMidi = [&](const std::string &reason) {
         const auto location = retainedCaptureLocation(take.recorded);
         auto outcome = commitMidiTake(*take.midi, {}, location);
         if (outcome.ok)
@@ -4215,7 +4215,7 @@ void ProjectDocument::pollTakePublication() {
                                                        take.recorded.placementOffsetSamples);
             if (!edit.ok) {
                 if (edit.audioOutsidePunch && take.midi)
-                    keepPunchedMidi(edit.error);
+                    keepPlaceableMidi(edit.error);
                 else
                     refuse(edit.error);
                 return;
@@ -4242,7 +4242,7 @@ void ProjectDocument::pollTakePublication() {
         }
         if (!edit.ok) {
             if (edit.audioOutsidePunch && take.midi)
-                keepPunchedMidi(edit.error);
+                keepPlaceableMidi(edit.error);
             else
                 refuse(edit.error);
             return;
@@ -4255,9 +4255,13 @@ void ProjectDocument::pollTakePublication() {
         take.outcome.message += recordingGaps(take.recorded);
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {
-            take.outcome.message += skippedAudioTracks == 1
-                ? " Audio on one track fell outside its compensated punch range."
-                : " Audio on " + std::to_string(skippedAudioTracks) + " tracks fell outside their compensated punch ranges.";
+            take.outcome.message += skippedAudioTracks == 1 ? " Audio on one track" :
+                " Audio on " + std::to_string(skippedAudioTracks) + " tracks";
+            if (take.recorded.punchWindow().active())
+                take.outcome.message += skippedAudioTracks == 1 ? " fell outside its compensated punch range."
+                                                                : " fell outside their compensated punch ranges.";
+            else
+                take.outcome.message += " fell before the song's start after latency compensation.";
             take.outcome.message += retainedCaptureLocation(take.recorded);
         }
         const auto committed =

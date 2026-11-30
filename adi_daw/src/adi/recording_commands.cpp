@@ -1004,7 +1004,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
             const auto& punch = recorded.punchWindow();
             const auto tempo = tempoOf(store, !punch.active());
             constexpr auto ceiling = std::numeric_limits<std::int64_t>::max();
-            if (recorded.frames > static_cast<std::uint64_t>(ceiling) || recorded.startSample < 0 ||
+            if (!recorded.hasAttachableAudio() || recorded.frames > static_cast<std::uint64_t>(ceiling) || recorded.startSample < 0 ||
                 recorded.frames > static_cast<std::uint64_t>(ceiling - recorded.startSample) ||
                 recorded.sampleRate < 8000 || recorded.sampleRate > 768000)
                 throw std::runtime_error("recording is not a completed attachable take");
@@ -1026,10 +1026,8 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                     // frame fell outside the punch, or before the song's start.
                     const auto corrected = engine::recordingPlacementStart(recorded.startSample, offset);
                     const bool fits = corrected && *corrected <= ceiling - static_cast<std::int64_t>(recorded.frames);
-                    if (punch.active() && fits)
-                        continue;
                     if (fits)
-                        throw std::runtime_error("the take ended before its latency-corrected start");
+                        continue;
                     throw std::runtime_error("recording latency placement overflows the song clock");
                 }
                 // Several ticks can project to the same sample. Prefer the authored brace at a clipped edge.
@@ -1044,7 +1042,8 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
             }
             if (placements.empty()) {
                 result.audioOutsidePunch = true;
-                throw std::runtime_error("no audio remains within the compensated punch range");
+                throw std::runtime_error(punch.active() ? "no audio remains within the compensated punch range"
+                                                       : "the take ended before its latency-corrected start");
             }
             if (punch.in)
                 validatePunchBoundary(tempo, *punch.in, recorded.sampleRate);

@@ -101,7 +101,7 @@ struct RecoveryTake {
 [[nodiscard]] std::vector<engine::recording_recovery::LaunchTake> discoverInterrupted();
 struct RecordingEdit {
     bool ok=false;
-    bool audioOutsidePunch=false; // valid latency placement with no frames inside the punch
+    bool audioOutsidePunch=false; // valid correction with no frames inside the song or punch
     std::vector<std::int64_t> placedAudioClips; // linear clip IDs prepared from the placeable tracks
     std::string error,sourceProject;
     std::vector<OpRequest> requests;
