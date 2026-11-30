@@ -1,7 +1,407 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_controls.hpp"
+#include "adi/settings/store.hpp"
+#include "ui_value_entry.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <new>
+namespace adi::ui {
+// JUCE's drag token refers to the slider. A callback may rebuild its owner;
+// there is no End notification to dispatch once its slider has been destroyed.
+class ValueSlider::DragNotification {
+  public:
+    explicit DragNotification(ValueSlider &slider) : slider_(&slider) {
+        token_ = ::new (storage_) ScopedDragNotification(slider);
+    }
+    ~DragNotification() {
+        if (slider_)
+            std::destroy_at(token_);
+    }
+    void abandon() noexcept { slider_ = nullptr; }
+
+  private:
+    juce::Component::SafePointer<ValueSlider> slider_;
+    alignas(ScopedDragNotification) std::byte storage_[sizeof(ScopedDragNotification)];
+    ScopedDragNotification *token_ = nullptr;
+};
+
+ValueSlider::ValueSlider() {
+    setVelocityBasedMode(false);
+    setVelocityModeParameters(1., 1, 0., false);
+    setMouseClickGrabsKeyboardFocus(false);
+}
+ValueSlider::~ValueSlider() {
+    if (drag_)
+        drag_->abandon();
+    if (unboundedMouse_)
+        unboundedMouse_->enableUnboundedMouseMovement(false);
+}
+void ValueSlider::enableValueEdits(std::optional<double> defaultValue, double step) {
+    default_ = defaultValue;
+    step_ = step;
+    editsEnabled_ = true;
+    setWantsKeyboardFocus(true);
+    configureValueLabel();
+}
+juce::Label *ValueSlider::valueLabel() const noexcept {
+    for (auto *child : getChildren())
+        if (auto *label = dynamic_cast<juce::Label *>(child))
+            return label;
+    return nullptr;
+}
+void ValueSlider::configureValueLabel() {
+    setTextBoxIsEditable(false);
+    if (auto *label = valueLabel())
+        label->setInterceptsMouseClicks(false, false);
+}
+void ValueSlider::lookAndFeelChanged() {
+    juce::Slider::lookAndFeelChanged();
+    if (editsEnabled_)
+        configureValueLabel();
+}
+void ValueSlider::giveValueFocus() {
+    if (auto focus = onValueFocus)
+        focus();
+    else if (editsEnabled_)
+        focusIfShowing(*this);
+}
+const settings::AppSettings *ValueSlider::inputSettings() const {
+    return settingsSource_ ? &settingsSource_() : settings_;
+}
+bool ValueSlider::isResetClick(const juce::ModifierKeys &mods) const {
+    // Live, Cubase and Bitwig share the explicit ADI value-control chords.
+    // Never rewrite their command key to the Mac's physical Control key.
+    if (const auto *settings = inputSettings()) {
+        const auto preset = settings->get("editing.modifierPreset");
+        jassert(preset == "live" || preset == "cubase" || preset == "bitwig");
+        juce::ignoreUnused(preset);
+    }
+    return !mods.isPopupMenu() && mods.withoutMouseButtons().getRawFlags() == juce::ModifierKeys::commandModifier;
+}
+bool ValueSlider::opensOnClick() const {
+    const auto *settings = inputSettings();
+    return entryOnClick_ || labelEntry_ ||
+           (!isRotary() && onValueEntry && settings && settings->get("lookfeel.valueBoxMode") == "text");
+}
+bool ValueSlider::discreteEdit(bool reset, const std::function<bool()> &change) {
+    if (!isEnabled() || discrete_ || drag_)
+        return false;
+    const SafePointer<ValueSlider> alive(this);
+    discrete_ = true;
+    resetting_ = reset;
+    bool applied = false;
+    {
+        DragNotification notification(*this);
+        if (alive)
+            applied = change();
+    }
+    if (alive) {
+        resetting_ = false;
+        discrete_ = false;
+    }
+    return applied;
+}
+bool ValueSlider::resetValue() {
+    if (!isEnabled() || (!default_ && !onValueReset))
+        return false;
+    const SafePointer<ValueSlider> alive(this);
+    if (auto permit = allowValueReset; permit && !permit())
+        return false;
+    if (!alive)
+        return false;
+    cancelClickAction();
+    fineKeyValue_.reset();
+    const auto fallback = default_;
+    auto reset = onValueReset;
+    if (!reset && getValue() == *fallback)
+        return true;
+    return discreteEdit(true, [this, fallback, reset = std::move(reset)] {
+        if (reset)
+            return reset();
+        setValue(*fallback, juce::sendNotificationSync);
+        return true;
+    });
+}
+bool ValueSlider::setValueAsEdit(double value) {
+    fineKeyValue_.reset();
+    if (!isEnabled() || !std::isfinite(value))
+        return false;
+    const double next = getNormalisableRange().snapToLegalValue(snapValue(value, notDragging));
+    if (getValue() == next)
+        return true;
+    if (discrete_) {
+        setValue(next, juce::sendNotificationSync);
+        return true;
+    }
+    return discreteEdit(false, [this, next] {
+        setValue(next, juce::sendNotificationSync);
+        return true;
+    });
+}
+void ValueSlider::openValueEntry(juce::juce_wchar first) {
+    if (!isEnabled())
+        return;
+    if (auto open = onValueEntry) {
+        open(first);
+        return;
+    }
+    if (!valueEntry_)
+        valueEntry_ = std::make_unique<ValueEntry>(getTitle(), [this](const juce::String &text) {
+            if (valueFromTextFunction)
+                setValueAsEdit(getValueFromText(text));
+            else if (const auto number = valueNumber(text))
+                setValueAsEdit(*number);
+        }, false);
+    const auto *label = valueLabel();
+    const auto area = label && !label->getBounds().isEmpty() ? label->getBounds() : getLocalBounds();
+    const auto bounds = valueEntryBounds ? valueEntryBounds() : area.withHeight(std::min(area.getHeight(), 20)).withCentre(area.getCentre());
+    if (valueEntry_->getParentComponent() == this)
+        valueEntry_->toFront(false);
+    valueEntry_->open(*this, bounds, getTextFromValue(getValue()), first);
+}
+bool ValueSlider::keyPressed(const juce::KeyPress &key) {
+    if (!isEnabled())
+        return false;
+    const SafePointer<ValueSlider> alive(this);
+    if (auto before = beforeValueKey; before && before(key))
+        return true;
+    if (!alive)
+        return true;
+    const auto mods = key.getModifiers();
+    const auto code = key.getKeyCode();
+    const bool onlyShift = !mods.isAltDown() && !mods.isCtrlDown() && !mods.isCommandDown();
+    if (editsEnabled_ && !pressed_ && onlyShift && (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
+        cancelClickAction();
+        const double step = step_ > 0. ? step_ : getInterval() > 0. ? getInterval() : (getMaximum() - getMinimum()) / 100.;
+        const double delta = (code == juce::KeyPress::upKey ? step : -step) * fineScale(mods);
+        if (auto apply = onValueStep) {
+            fineKeyValue_.reset();
+            return discreteEdit(false, [apply = std::move(apply), delta] { return apply(delta); });
+        }
+        const double current = getValue();
+        if (!mods.isShiftDown())
+            return setValueAsEdit(current + delta);
+        // Preserve sub-interval motion between fine keypresses; a published value
+        // from elsewhere starts a new series at the actual displayed setting.
+        const auto from = fineKeyValue_ && fineKeyValue_->displayed == current ? fineKeyValue_->target : current;
+        const auto target = std::clamp(from + delta, getMinimum(), getMaximum());
+        const bool applied = setValueAsEdit(target);
+        if (alive && applied) {
+            const auto expected = getNormalisableRange().snapToLegalValue(snapValue(target, notDragging));
+            if (expected == getValue())
+                fineKeyValue_ = FineKeyValue{target, expected};
+        }
+        return applied;
+    }
+    fineKeyValue_.reset();
+    if (!editsEnabled_ || mods.isAnyModifierKeyDown())
+        return juce::Slider::keyPressed(key);
+    if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
+        return resetValue();
+    if (const auto first = valueEntryStart(key); code == juce::KeyPress::returnKey || first != 0) {
+        cancelClickAction();
+        openValueEntry(first);
+        return true;
+    }
+    return juce::Slider::keyPressed(key);
+}
+void ValueSlider::cancelClickAction() noexcept {
+    stopTimer();
+    clickEntry_ = false;
+    clickValue_.reset();
+    rampTo_.reset();
+}
+void ValueSlider::mouseDown(const juce::MouseEvent &event) {
+    if (!isEnabled() || pressed_)
+        return;
+    fineKeyValue_.reset();
+    cancelClickAction();
+    if (event.mods.isPopupMenu() || event.mods.isMiddleButtonDown())
+        return;
+    if (isResetClick(event.mods) && (default_ || onValueReset)) {
+        const SafePointer<ValueSlider> alive(this);
+        resetValue();
+        if (alive)
+            giveValueFocus();
+        return;
+    }
+    if (event.getNumberOfClicks() >= 2 && (default_ || onValueReset))
+        return;
+
+    pressed_ = true;
+    moved_ = false;
+    touchAccepted_ = true;
+    positionalDrag_ = false;
+    const auto *label = valueLabel();
+    const auto style = getSliderStyle();
+    labelEntry_ = editsEnabled_ && style != LinearBar && style != LinearBarVertical &&
+                 label && label->getBounds().contains(event.getPosition());
+    jumpTo_.reset();
+    last_ = event.position;
+    proportion_ = valueToProportionOfLength(getValue());
+    const auto *settings = inputSettings();
+    penTablet_ = settings && settings->get("lookfeel.penTabletMode") == true;
+    if (isRotary()) {
+        const auto mode = settings && !entryOnClick_ ? settings->get("lookfeel.knobMode") : settings::Value{};
+        switch (getSliderStyle()) {
+        case RotaryVerticalDrag: axis_ = DragAxis::Vertical; break;
+        case RotaryHorizontalDrag: axis_ = DragAxis::Horizontal; break;
+        case Rotary: axis_ = DragAxis::Rotary; break;
+        default: axis_ = DragAxis::Both; break;
+        }
+        if (mode == "vertical") axis_ = DragAxis::Vertical;
+        if (mode == "horizontal") axis_ = DragAxis::Horizontal;
+        if (mode == "rotary") axis_ = DragAxis::Rotary;
+        return;
+    }
+    axis_ = isVertical() ? DragAxis::Vertical : DragAxis::Horizontal;
+    if ((!isVertical() && !isHorizontal()) || opensOnClick())
+        return;
+    auto mode = getSliderSnapsToMousePosition() ? SliderMode::Jump : SliderMode::Relative;
+    if (settings && settings->stored().contains("lookfeel.sliderMode")) {
+        const auto setting = settings->get("lookfeel.sliderMode");
+        if (setting == "jump") mode = SliderMode::Jump;
+        if (setting == "touch") mode = SliderMode::Touch;
+        if (setting == "ramp") mode = SliderMode::Ramp;
+        if (setting == "relative") mode = SliderMode::Relative;
+    }
+    positionalDrag_ = mode == SliderMode::Touch || mode == SliderMode::Jump;
+    if (mode == SliderMode::Touch) {
+        const auto at = axis_ == DragAxis::Vertical ? event.position.y : event.position.x;
+        touchAccepted_ = std::abs(at - getPositionOfValue(getValue())) <= 8.f;
+    } else if (mode == SliderMode::Jump && !event.mods.isShiftDown()) {
+        jumpTo_ = proportionAt(event.position);
+    } else if (mode == SliderMode::Ramp) {
+        rampTo_ = proportionAt(event.position);
+        rampFine_ = fineScale(event.mods);
+        startTimer(default_ || onValueReset ? juce::MouseEvent::getDoubleClickTimeout() : 16);
+    }
+}
+double ValueSlider::proportionAt(juce::Point<float> point) const {
+    const auto start = getPositionOfValue(getMinimum()), end = getPositionOfValue(getMaximum());
+    const auto at = axis_ == DragAxis::Vertical ? point.y : point.x;
+    return end == start ? proportion_ : std::clamp(static_cast<double>((at - start) / (end - start)), 0., 1.);
+}
+double ValueSlider::mouseDelta(juce::Point<float> point) const {
+    if (positionalDrag_)
+        return proportionAt(point) - proportionAt(last_);
+    if (axis_ == DragAxis::Rotary) {
+        const auto centre = getLocalBounds().toFloat().getCentre();
+        const auto from = last_ - centre, to = point - centre;
+        if (from.getDistanceSquaredFromOrigin() < 1.f || to.getDistanceSquaredFromOrigin() < 1.f)
+            return 0.;
+        const auto angle = std::atan2(static_cast<double>(to.x), -static_cast<double>(to.y)) -
+                           std::atan2(static_cast<double>(from.x), -static_cast<double>(from.y));
+        const auto parameters = getRotaryParameters();
+        const auto sweep = parameters.endAngleRadians - parameters.startAngleRadians;
+        return sweep > 0.f ? std::remainder(angle, juce::MathConstants<double>::twoPi) / sweep : 0.;
+    }
+    const auto offset = point - last_;
+    const auto pixels = axis_ == DragAxis::Vertical ? -offset.y :
+                        axis_ == DragAxis::Horizontal ? offset.x : offset.x - offset.y;
+    return static_cast<double>(pixels) / std::max(1, getMouseDragSensitivity());
+}
+void ValueSlider::startValueDrag() {
+    if (drag_)
+        return;
+    const SafePointer<ValueSlider> alive(this);
+    auto boundary = std::make_unique<DragNotification>(*this);
+    if (alive)
+        drag_ = std::move(boundary);
+}
+void ValueSlider::applyDragProportion(double next) {
+    proportion_ = std::clamp(next, 0., 1.);
+    const auto value = snapValue(proportionOfLengthToValue(proportion_), absoluteDrag);
+    const SafePointer<ValueSlider> alive(this);
+    startValueDrag();
+    if (alive)
+        setValue(value, juce::sendNotificationSync);
+}
+void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
+    if (!pressed_ || !isEnabled() || !touchAccepted_ || event.position == last_)
+        return;
+    moved_ = true;
+    const double fine = fineScale(event.mods);
+    if (rampTo_) {
+        rampTo_ = proportionAt(event.position);
+        rampFine_ = fine;
+        last_ = event.position;
+        return;
+    }
+    const auto delta = mouseDelta(event.position) * fine;
+    last_ = event.position;
+    // Accumulate movement before JUCE quantizes the displayed value.
+    const double base = jumpTo_ && fine == 1. ? *jumpTo_ : proportion_;
+    jumpTo_.reset();
+    if (!penTablet_ && !unboundedMouse_ && !positionalDrag_ && axis_ != DragAxis::Rotary &&
+        event.source.isDragging() && event.source.canDoUnboundedMovement()) {
+        unboundedMouse_ = event.source;
+        unboundedMouse_->enableUnboundedMouseMovement(true, true);
+    }
+    if (delta != 0. || base != proportion_)
+        applyDragProportion(base + delta);
+}
+void ValueSlider::mouseUp(const juce::MouseEvent &) {
+    if (!std::exchange(pressed_, false))
+        return;
+    const SafePointer<ValueSlider> alive(this);
+    if (unboundedMouse_) {
+        unboundedMouse_->enableUnboundedMouseMovement(false);
+        unboundedMouse_.reset();
+    }
+    const auto click = std::exchange(jumpTo_, {});
+    const bool clicked = !moved_ && !drag_;
+    rampTo_.reset();
+    stopTimer();
+    auto boundary = std::move(drag_);
+    boundary.reset();
+    if (!alive)
+        return;
+    if (clicked && opensOnClick()) {
+        clickEntry_ = true;
+        startTimer(juce::MouseEvent::getDoubleClickTimeout());
+    } else if (clicked && click) {
+        const auto value = proportionOfLengthToValue(*click);
+        if (default_ || onValueReset) {
+            clickValue_ = value;
+            startTimer(juce::MouseEvent::getDoubleClickTimeout());
+        } else {
+            setValueAsEdit(value);
+        }
+    }
+    if (alive)
+        giveValueFocus();
+}
+void ValueSlider::mouseDoubleClick(const juce::MouseEvent &event) {
+    if (event.mods.isPopupMenu() || isResetClick(event.mods) || !isEnabled())
+        return;
+    const SafePointer<ValueSlider> alive(this);
+    cancelClickAction();
+    if (!resetValue() && alive && !default_ && !onValueReset)
+        juce::Slider::mouseDoubleClick(event);
+    if (alive)
+        giveValueFocus();
+}
+void ValueSlider::timerCallback() {
+    if (rampTo_) {
+        const auto next = proportion_ + std::clamp(*rampTo_ - proportion_, -.04 * rampFine_, .04 * rampFine_);
+        if (getTimerInterval() != 16)
+            startTimer(16);
+        if (next != proportion_ && isEnabled())
+            applyDragProportion(next);
+        return;
+    }
+    stopTimer();
+    if (std::exchange(clickEntry_, false)) {
+        if (!isShowing() || hasKeyboardFocus(true) || focuslessClickEntry_)
+            openValueEntry(0);
+    } else if (const auto value = std::exchange(clickValue_, {})) {
+        setValueAsEdit(*value);
+    }
+}
+} // namespace adi::ui
+
 namespace adi::ui::controls {
 namespace {
 // The sheet's arc: degrees from twelve o'clock, clockwise, as JUCE's radians.

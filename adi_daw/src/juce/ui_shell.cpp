@@ -1807,6 +1807,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addAndMakeVisible(arrangement);
     addAndMakeVisible(devices);
     addChildComponent(infoSpectrum);
+    infoSpectrum.applyInputSettings(commandSettings());
+    mixViewPanel.analysis.detail.view.applyInputSettings(commandSettings());
     applyInfoAnalyserMode();
     addAndMakeVisible(dockResizer);
     addChildComponent(clipView);
@@ -6098,9 +6100,12 @@ bool AdiRootComponent::cueTrack(std::int64_t track) {
     return submitCue(current ? cueTrackEdit(*current, track, !cued(*current, track)) : TrackEdit{},
                      "Cueing needs an open project.");
 }
-bool AdiRootComponent::setCueVolume(double db) {
+bool AdiRootComponent::setCueVolume(double db, bool undoable) {
     const auto current = view_.current();
-    return submitCue(current ? cueVolumeEdit(*current, db) : TrackEdit{}, "Cue Volume needs an open project.");
+    auto edit = current ? cueVolumeEdit(*current, db) : TrackEdit{};
+    if (undoable && !edit.ops.empty())
+        edit.ops.front().opType = "cue.changeVolume";
+    return submitCue(std::move(edit), "Cue Volume needs an open project.");
 }
 bool AdiRootComponent::setMainOutput(int firstChannel) {
     const auto current = view_.current();

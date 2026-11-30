@@ -6,7 +6,7 @@ CustomKnob::CustomKnob(const juce::Image& image, bool vertical, double defaultVa
     setRange(0.0, 1.0, 0.0);
     setTextBoxStyle(juce::Slider::NoTextBox, false, 90, 0);
     setPopupDisplayEnabled(false, false, this);
-    setDoubleClickReturnValue(true, defaultValue);
+    enableValueEdits(defaultValue, .01);
 
     if (vertical) {
         dimensions = filmstrip.getWidth();

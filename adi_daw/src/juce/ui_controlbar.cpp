@@ -3,6 +3,7 @@
 #include "adi/ui/cue_edits.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
+#include "ui_value_entry.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include <array>
 #include <cmath>
@@ -13,24 +14,78 @@
 namespace adi::ui {
 namespace {
 using G = BarItem::Glyph;
+using OpenVolumeEditor = std::function<void(std::unique_ptr<juce::TextEditor>)>;
+
 class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
   public:
-    MetronomeVolumeRow(AdiRootComponent &root, double level) : CustomComponent(false) {
-        label_.setText("Metronome / Cue", juce::dontSendNotification);
+    MetronomeVolumeRow(AdiRootComponent &root, double level, OpenVolumeEditor openEditor)
+        : CustomComponent(false), shown_(level) {
+        const char *title = "Cue Volume";
+        const double floor = kCueFloorDb;
+        const double ceiling = kCueTopDb;
+        label_.setText(title, juce::dontSendNotification);
         label_.setColour(juce::Label::textColourId, look::text);
-        slider_.setTitle("Metronome and Cue Volume");
+        slider_.setTitle(title);
         slider_.setSliderStyle(juce::Slider::LinearHorizontal);
-        slider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 22);
-        slider_.setRange(kCueFloorDb, kCueTopDb, .01);
+        slider_.setTextBoxStyle(juce::Slider::TextBoxRight, true, 60, 22);
+        slider_.setRange(floor, ceiling, .01);
         slider_.setSkewFactor(2.27);
-        slider_.setChangeNotificationOnlyOnRelease(true);
+        slider_.setSliderSnapsToMousePosition(false);
+        slider_.enableValueEdits(0., 1.);
+        slider_.setTypedEntryOnClick(true);
+        slider_.setAllowsFocuslessClickEntry(true);
+        slider_.applyInputSettings(root.commandSettings());
         slider_.textFromValueFunction = [](double db) {
             return db <= kCueFloorDb ? juce::String("-inf") : juce::String(db, 1) + " dB";
         };
-        slider_.setValue(std::max(kCueFloorDb, level), juce::dontSendNotification);
-        slider_.onValueChange = [this, safe = juce::Component::SafePointer<AdiRootComponent>(&root)] {
-            if (safe)
-                safe->setCueVolume(slider_.getValue());
+        slider_.setValue(std::max(floor, level), juce::dontSendNotification);
+        shown_ = slider_.getValue();
+        const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root);
+        const auto write = [safe](double db, bool undoable) {
+            return safe && safe->setCueVolume(db, undoable);
+        };
+        const auto commit = [this, write] {
+            const double db = slider_.getValue();
+            if (std::abs(shown_ - db) < 1e-9)
+                return;
+            if (write(db, slider_.isDiscreteEdit()))
+                shown_ = db;
+            else
+                slider_.setValue(shown_, juce::dontSendNotification);
+        };
+        slider_.onDragEnd = commit;
+        slider_.onValueChange = [this, commit] {
+            if (!slider_.isValueDragging() && !slider_.isDiscreteEdit())
+                commit();
+        };
+        slider_.onValueEntry = [this, title, floor, ceiling, write, openEditor = std::move(openEditor)](juce::juce_wchar first) {
+            auto editor = std::make_unique<juce::TextEditor>();
+            auto *field = editor.get();
+            field->setTitle(title);
+            field->setSize(180, 32);
+            field->setIndents(6, 4);
+            field->setJustification(juce::Justification::centred);
+            field->setText(first == 0 ? slider_.getTextFromValue(shown_) : juce::String::charToString(first), false);
+            field->setSelectAllWhenFocused(first == 0);
+            field->moveCaretToEnd();
+            const auto dismiss = [field] {
+                if (auto *window = field->findParentComponentOfClass<juce::DialogWindow>())
+                    window->exitModalState(0);
+                else
+                    field->setVisible(false);
+            };
+            field->onEscapeKey = dismiss;
+            field->onReturnKey = [field, dismiss, floor, ceiling, write] {
+                auto input = field->getText().trim();
+                if (input.endsWithIgnoreCase("dB"))
+                    input = input.dropLastCharacters(2).trim();
+                const auto db = input.equalsIgnoreCase("-inf") ? std::optional{floor} : valueNumber(input);
+                if (db && write(std::clamp(*db, floor, ceiling), true))
+                    dismiss();
+                else
+                    field->selectAll();
+            };
+            openEditor(std::move(editor));
         };
         addAndMakeVisible(label_);
         addAndMakeVisible(slider_);
@@ -39,6 +94,11 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         width = 284;
         height = 30;
     }
+    bool keyPressed(const juce::KeyPress &key) override {
+        const auto code = key.getKeyCode();
+        return (code == juce::KeyPress::returnKey || code == juce::KeyPress::deleteKey ||
+                code == juce::KeyPress::backspaceKey || valueEntryStart(key) != 0) && slider_.keyPressed(key);
+    }
     void resized() override {
         auto bounds = getLocalBounds().reduced(8, 2);
         label_.setBounds(bounds.removeFromLeft(112));
@@ -46,7 +106,8 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
     }
   private:
     juce::Label label_;
-    juce::Slider slider_;
+    ValueSlider slider_;
+    double shown_;
 };
 
 void paintGlyph(juce::Graphics &g, G kind, juce::Rectangle<float> r, juce::Colour c) {
@@ -179,12 +240,6 @@ void BarItem::setText(const juce::String &t) {
         repaint();
     }
 }
-void BarItem::setCountInPosition(engine::CountInPosition position) noexcept {
-    if (position != countIn_) {
-        countIn_ = position;
-        repaint();
-    }
-}
 void BarItem::clicked(const juce::ModifierKeys &modifiers) {
     if (onModifiedClick)
         onModifiedClick(modifiers);
@@ -227,16 +282,10 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
         paintGlyph(g, glyph, content,
                    !isEnabled() ? look::text.withMultipliedAlpha(.4f) :
                    getToggleState() ? (boxed ? look::ink : look::accent) : look::text);
-    if (countIn_.bar < 0) {
-        char position[48];
-        std::snprintf(position, sizeof(position), "%d.  %d.  %d", countIn_.bar, countIn_.beat, countIn_.sixteenth);
-        g.setColour(look::value);
-        g.setFont(look::font(look::fontBody));
-        g.drawText(juce::String(position), content, juce::Justification::centred);
-    } else if (const auto &value = displayText(); value.isNotEmpty()) {
+    if (text.isNotEmpty()) {
         g.setColour(boxed && getToggleState() ? look::ink : look::text);
         g.setFont(look::font(look::fontBody));
-        g.drawText(value, content, juce::Justification::centred);
+        g.drawText(text, content, juce::Justification::centred);
     }
     if (automationLed || overloadLed) {
         // Live 12's figure: a red dot with a dark rim in the corner (its size to be measured).
@@ -263,7 +312,59 @@ void BarItem::focusLost(FocusChangeType cause) {
     juce::Button::focusLost(cause);
 }
 BarValue::BarValue(const juce::String &value, char separator, int parts)
-    : BarItem(value), separator_(separator), parts_(parts) {}
+    : text(value), separator_(separator), parts_(parts) {
+    setMouseClickGrabsKeyboardFocus(true);
+    setSliderStyle(juce::Slider::RotaryVerticalDrag);
+    setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    // A drag accumulates steps from zero. The selected digit determines their units.
+    setRange(-2048., 2048., .001);
+    setMouseDragSensitivity(16384);
+    setSliderSnapsToMousePosition(false);
+    setScrollWheelEnabled(false);
+    enableValueEdits(std::nullopt, 1.);
+    setTypedEntryOnClick(true);
+    onDragStart = [this] { setValue(0., juce::dontSendNotification); };
+    onValueChange = [this] {
+        if (isValueDragging() && !isDiscreteEdit() && adjust) {
+            preview_ = adjust(part_, getValue(), false);
+            repaint();
+        }
+    };
+    onDragEnd = [this] {
+        const auto steps = getValue();
+        setValue(0., juce::dontSendNotification);
+        preview_.clear();
+        repaint();
+        if (!isDiscreteEdit() && adjust && steps != 0.)
+            adjust(part_, steps, true);
+    };
+    onValueStep = [this](double steps) {
+        if (!adjust)
+            return false;
+        if (separator_ == '/' && std::abs(steps) < 1.) {
+            fineRemainder_ += steps;
+            if (std::abs(fineRemainder_) < 1. - 1e-9)
+                return true;
+            steps = std::copysign(1., fineRemainder_);
+        }
+        fineRemainder_ = 0.;
+        adjust(part_, steps, true);
+        return true;
+    };
+}
+void BarValue::setText(const juce::String &value) {
+    if (text != value) {
+        fineRemainder_ = 0.;
+        text = value;
+        repaint();
+    }
+}
+void BarValue::setCountInPosition(engine::CountInPosition position) noexcept {
+    if (position != countIn_) {
+        countIn_ = position;
+        repaint();
+    }
+}
 float BarValue::partBoundary(int part) const {
     if (part <= 0)
         return 0.f;
@@ -287,70 +388,75 @@ int BarValue::partAt(float x) const {
         ++part;
     return part;
 }
-void BarValue::paintButton(juce::Graphics &g, bool over, bool down) {
-    BarItem::paintButton(g, over, down);
-    if (focusRing()) {
+void BarValue::paint(juce::Graphics &g) {
+    const auto bounds = getLocalBounds().toFloat();
+    auto fill = look::field;
+    if (isValueDragging())
+        fill = fill.darker(.15f);
+    else if (isMouseOver())
+        fill = fill.brighter(.06f);
+    g.setColour(fill);
+    g.fillRect(bounds);
+    g.setColour(look::text);
+    g.setFont(look::font(look::fontBody));
+    if (countIn_.bar < 0) {
+        char position[48];
+        std::snprintf(position, sizeof(position), "%d.  %d.  %d", countIn_.bar, countIn_.beat, countIn_.sixteenth);
+        g.setColour(look::value);
+        g.drawText(juce::String(position), bounds, juce::Justification::centred);
+    } else {
+        g.drawText(displayText(), bounds, juce::Justification::centred);
+    }
+    if (automationLed) {
+        const juce::Rectangle<float> led(2.f, 2.f, 5.f, 5.f);
+        g.setColour(look::recordLed);
+        g.fillEllipse(led);
+        g.setColour(look::separator);
+        g.drawEllipse(led, .8f);
+    }
+    if (focusRing_) {
         g.setColour(look::accent);
+        g.drawRect(getLocalBounds(), 1);
         const float left = partBoundary(part_) + 2.f, right = partBoundary(part_ + 1) - 2.f;
         g.fillRect(left, static_cast<float>(getHeight() - 3), std::max(0.f, right - left), 1.f);
     }
 }
+void BarValue::focusGained(FocusChangeType cause) {
+    focusRing_ = cause != focusChangedByMouseClick;
+    ValueSlider::focusGained(cause);
+    if (onValueFocus)
+        onValueFocus();
+    repaint();
+}
+void BarValue::focusLost(FocusChangeType cause) {
+    focusRing_ = false;
+    ValueSlider::focusLost(cause);
+    repaint();
+}
 bool BarValue::stepKey(const juce::KeyPress &key) {
-    if (!isEnabled() || !adjust || pressed_ || key.getModifiers().isAnyModifierKeyDown())
+    if (key.getKeyCode() != juce::KeyPress::upKey && key.getKeyCode() != juce::KeyPress::downKey)
         return false;
-    if (key == juce::KeyPress::upKey || key == juce::KeyPress::downKey) {
-        adjust(part_, key == juce::KeyPress::upKey ? 1 : -1, true);
-        return true;
-    }
-    return false;
+    return ValueSlider::keyPressed(key);
 }
 bool BarValue::keyPressed(const juce::KeyPress &key) {
     if (!key.getModifiers().isAnyModifierKeyDown() &&
         (key == juce::KeyPress::leftKey || key == juce::KeyPress::rightKey)) {
+        fineRemainder_ = 0.;
         part_ = std::clamp(part_ + (key == juce::KeyPress::rightKey ? 1 : -1), 0, parts_ - 1);
         repaint();
         return true;
     }
-    return stepKey(key) || juce::Button::keyPressed(key);
+    return ValueSlider::keyPressed(key);
 }
 void BarValue::mouseDown(const juce::MouseEvent &e) {
-    if (!isEnabled() || e.mods.isPopupMenu())
-        return;
-    part_ = partAt(e.position.x);
-    pressed_ = true;
-    setState(buttonDown);
-}
-void BarValue::mouseDrag(const juce::MouseEvent &e) {
-    if (!pressed_ || !adjust)
-        return;
-    const int steps = -e.getDistanceFromDragStartY() / 4;
-    if (steps == dragSteps_)
-        return;
-    dragSteps_ = steps;
-    dragged_ = true;
-    preview_ = steps != 0 ? adjust(part_, steps, false) : juce::String{};
-    repaint();
-}
-void BarValue::mouseUp(const juce::MouseEvent &e) {
-    if (!std::exchange(pressed_, false))
-        return;
-    const bool inside = getLocalBounds().contains(e.getPosition());
-    const bool dragged = std::exchange(dragged_, false);
-    const int steps = std::exchange(dragSteps_, 0);
-    preview_.clear();
-    setState(inside ? buttonOver : buttonNormal);
-    repaint();
-    if (!isEnabled())
-        return;
-    if (dragged) {
-        if (steps != 0 && adjust)
-            adjust(part_, steps, true);
-    } else if (inside) {
-        internalClickCallback(e.mods);
+    if (isEnabled() && !e.mods.isPopupMenu()) {
+        fineRemainder_ = 0.;
+        part_ = partAt(e.position.x);
     }
+    ValueSlider::mouseDown(e);
 }
 bool BarValue::wheelAt(float x, const juce::MouseWheelDetails &wheel) {
-    if (!isEnabled() || !adjust || pressed_ || wheel.deltaY == 0 || wheel.isInertial)
+    if (!isEnabled() || !adjust || isValueDragging() || wheel.deltaY == 0 || wheel.isInertial)
         return false;
     part_ = partAt(x);
     adjust(part_, wheel.deltaY > 0 ? 1 : -1, true);
@@ -385,7 +491,7 @@ void TransportBar::FieldEditor::mouseWheelMove(const juce::MouseEvent &e, const 
 }
 TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     struct Info {
-        BarItem *item;
+        juce::Component *item;
         const char *title, *tip;
         bool available = true;
     };
@@ -399,7 +505,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&nudgeUp, "Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
-        {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In and shared Cue Volume."},
+        {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In and Cue Volume."},
         {&quantize, "Launch Quantization", "Unavailable until Session View can launch clips.", false},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
                             "sideways scroll or a click on the ruler pauses it. Ctrl+Shift+F "
@@ -433,14 +539,32 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&mix, "Mix View", "Open the channel chains and analysers (F4)."}};
     for (const auto &info : infos) {
         info.item->setTitle(info.title);
-        info.item->setTooltip(juce::String(info.title) + ". " + info.tip);
+        if (auto *tooltip = dynamic_cast<juce::SettableTooltipClient *>(info.item))
+            tooltip->setTooltip(juce::String(info.title) + ". " + info.tip);
         if (!info.available) {
             info.item->setEnabled(false);
             info.item->setAlpha(.45f);
         }
         addAndMakeVisible(*info.item);
         // The bar remembers the control that last had the focus.
-        info.item->onFocus = [this, item = info.item] { lastFocused_ = item; };
+        const auto remember = [this, item = info.item] { lastFocused_ = item; };
+        if (auto *button = dynamic_cast<BarItem *>(info.item))
+            button->onFocus = remember;
+        else if (auto *field = dynamic_cast<BarValue *>(info.item)) {
+            field->setInputSettingsSource([this]() -> const settings::AppSettings & { return root_.commandSettings(); });
+            field->onValueFocus = [field, remember] {
+                remember();
+                focusIfShowing(*field);
+            };
+            field->onValueEntry = [this, field](juce::juce_wchar first) {
+                if (field->onClick)
+                    field->onClick();
+                if (first != 0 && editing() == field) {
+                    fieldEditor.setText(juce::String::charToString(first), false);
+                    fieldEditor.moveCaretToEnd();
+                }
+            };
+        }
     }
     for (auto *item : {&play, &stop, &record, &follow, &metronome, &loop})
         item->getProperties().set(controls::iconTooltip, true);
@@ -451,7 +575,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     arrangementPage.onClick = [this] { if (root_.state().mixView) root_.command(AppCommands::ToggleMixView); };
     mix.onClick = [this] { if (!root_.state().mixView) root_.command(AppCommands::ToggleMixView); };
     tempo.onClick = [this] { beginTempoEdit(); };
-    tempo.adjust = [this](int part, int steps, bool commit) -> juce::String {
+    tempo.onValueReset = [this] { return root_.setTempoAtPlay("120.00"); };
+    tempo.adjust = [this](int part, double steps, bool commit) -> juce::String {
         const auto current = root_.current();
         if (!current || !current->tempo)
             return {};
@@ -466,7 +591,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     tap.setTriggeredOnMouseDown(true);
     tap.onClick = [this] { root_.tapTempo(root_.input.ms()); };
     signature.onClick = [this] { beginSignatureEdit(); };
-    signature.adjust = [this](int part, int steps, bool commit) -> juce::String {
+    signature.onValueReset = [this] { return root_.setMeterAtPlay("4/4"); };
+    signature.adjust = [this](int part, double steps, bool commit) -> juce::String {
         const auto current = root_.current();
         if (!current)
             return {};
@@ -474,8 +600,9 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         constexpr std::array<int, 5> denominators{1, 2, 4, 8, 16};
         const int at = static_cast<int>(std::distance(denominators.begin(),
                                                      std::find(denominators.begin(), denominators.end(), meter.denominator)));
-        const int num = part == 0 ? std::clamp(static_cast<int>(meter.numerator) + steps, 1, 99) : meter.numerator;
-        const int den = part == 1 ? denominators[static_cast<std::size_t>(std::clamp(at + steps, 0, 4))]
+        const int wholeSteps = static_cast<int>(steps);
+        const int num = part == 0 ? std::clamp(static_cast<int>(meter.numerator) + wholeSteps, 1, 99) : meter.numerator;
+        const int den = part == 1 ? denominators[static_cast<std::size_t>(std::clamp(at + wholeSteps, 0, 4))]
                                   : meter.denominator;
         if (commit && (num != meter.numerator || den != meter.denominator))
             root_.setMeterAtPlay((juce::String(num) + "/" + juce::String(den)).toStdString());
@@ -493,9 +620,12 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     loopStart.onClick = [this] { beginLoopStartEdit(); };
     loopLength.onClick = [this] { beginLoopLengthEdit(); };
     position.onClick = [this] { beginPositionEdit(); };
-    position.adjust = [this](int part, int steps, bool commit) { return adjustTime(TimeField::Position, part, steps, commit); };
-    loopStart.adjust = [this](int part, int steps, bool commit) { return adjustTime(TimeField::LoopStart, part, steps, commit); };
-    loopLength.adjust = [this](int part, int steps, bool commit) { return adjustTime(TimeField::LoopLength, part, steps, commit); };
+    position.onValueReset = [this] { return root_.setPositionAt("1.1.1"); };
+    loopStart.onValueReset = [this] { return root_.setLoopStartAt("1.1.1"); };
+    loopLength.onValueReset = [this] { return root_.setLoopLengthAt("4.0.0"); };
+    position.adjust = [this](int part, double steps, bool commit) { return adjustTime(TimeField::Position, part, steps, commit); };
+    loopStart.adjust = [this](int part, double steps, bool commit) { return adjustTime(TimeField::LoopStart, part, steps, commit); };
+    loopLength.adjust = [this](int part, double steps, bool commit) { return adjustTime(TimeField::LoopLength, part, steps, commit); };
     addChildComponent(fieldEditor);
     fieldEditor.setJustification(juce::Justification::centred);
     fieldEditor.onReturnKey = [this] {
@@ -563,7 +693,7 @@ void TransportBar::resized() {
         Placeholders, Mapping, MidiActivity, EditTools, LoopRange, Secondary, Fields, Workspace, Transport
     };
     struct Slot {
-        BarItem &item;
+        juce::Component &item;
         int width;
         int after;
         Overflow overflow;
@@ -687,8 +817,29 @@ juce::PopupMenu TransportBar::metronomeMenu() const {
     }
     if (current) {
         menu.addSeparator();
-        menu.addCustomItem(100, std::make_unique<MetronomeVolumeRow>(root_, current->cue.volumeDb), nullptr,
-                           "Metronome and Cue Volume");
+        const auto openEditor = [safe, show = onMetronomeValueEntry](std::unique_ptr<juce::TextEditor> field) {
+            if (show) {
+                show(std::move(field));
+            } else if (safe) {
+                // PopupMenu does not transfer keyboard focus to its custom rows.
+                juce::PopupMenu::dismissAllActiveMenus();
+                juce::DialogWindow::LaunchOptions dialog;
+                dialog.dialogTitle = field->getTitle();
+                auto *editor = field.get();
+                dialog.content.setOwned(field.release());
+                dialog.componentToCentreAround = safe->getTopLevelComponent();
+                dialog.associatedComponent = safe->getTopLevelComponent();
+                dialog.escapeKeyTriggersCloseButton = true;
+                dialog.useNativeTitleBar = true;
+                dialog.resizable = false;
+                if (auto *window = dialog.launchAsync()) {
+                    window->setLookAndFeel(&look::liveLook());
+                    focusIfShowing(*editor);
+                }
+            }
+        };
+        menu.addCustomItem(100, std::make_unique<MetronomeVolumeRow>(root_, current->cue.volumeDb, openEditor),
+                           nullptr, "Cue Volume");
     }
     return menu;
 }
@@ -807,13 +958,13 @@ void TransportBar::paint(juce::Graphics &g) {
     }
 }
 void TransportBar::focus() {
-    for (auto *item : {lastFocused_, &link, &tap, &play})
+    for (auto *item : std::array<juce::Component *, 4>{lastFocused_, &link, &tap, &play})
         if (item != nullptr && item->isVisible() && item->isEnabled()) {
             focusIfShowing(*item);
             return;
         }
 }
-juce::String TransportBar::adjustTime(TimeField field, int part, int steps, bool commit) {
+juce::String TransportBar::adjustTime(TimeField field, int part, double steps, bool commit) {
     const auto current = root_.current();
     if (!current)
         return {};
@@ -823,7 +974,8 @@ juce::String TransportBar::adjustTime(TimeField field, int part, int steps, bool
         const auto &meter = meterAt(range.start, meters);
         const auto sixteenth = textproj::kWhole / 16;
         const auto unit = part == 0 ? meter.barTicks() : part == 1 ? textproj::kWhole / meter.denominator : sixteenth;
-        const auto length = std::max(std::min(range.length(), sixteenth), range.length() + steps * unit);
+        const auto length = std::max<std::int64_t>(std::min(range.length(), sixteenth),
+            range.length() + std::llround(steps * static_cast<double>(unit)));
         if (commit && length != range.length())
             root_.setLoopRange({range.start, range.start + length});
         return formatPosition(barSpan(range.start, length, meters), ".  ");
@@ -831,7 +983,12 @@ juce::String TransportBar::adjustTime(TimeField field, int part, int steps, bool
     const auto tick = field == TimeField::LoopStart ? range.start
                                                    : root_.playing() ? root_.timelineTick()
                                                                      : root_.arrangement.geometry.selection.insert;
-    const auto value = adjustedPosition(tick, meters, part, steps);
+    const int whole = static_cast<int>(steps);
+    auto value = adjustedPosition(tick, meters, part, whole);
+    if (const double fraction = steps - whole; fraction != 0.) {
+        const auto next = adjustedPosition(value, meters, part, fraction < 0. ? -1 : 1);
+        value += std::llround(std::abs(fraction) * static_cast<double>(next - value));
+    }
     if (commit && value != tick) {
         if (field == TimeField::Position)
             root_.arrangement.placeInsertMarker(value);

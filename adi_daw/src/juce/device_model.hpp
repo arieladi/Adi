@@ -33,6 +33,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -42,6 +43,14 @@
 namespace adi::gesture::detail { class ProducerFence; class StateProducerFence; }
 
 namespace adi::device {
+
+struct ParameterTextValue {
+    bool supported = false;
+    std::optional<double> normalized;
+};
+
+// For controls whose own unit is a plain number with an optional unit suffix.
+std::optional<double> parameterNumber(std::string_view text, std::string_view unit);
 
 // ---------------------------------------------------------------------------
 // SC-315: a mono plug-in on ADI's stereo channel
@@ -445,6 +454,10 @@ public:
     [[nodiscard]] virtual std::string paramText(const std::string& paramId,
                                                 double normalized) const {
         (void) paramId; (void) normalized;
+        return {};
+    }
+    /// Message thread. A supported parser with no value refused the text.
+    [[nodiscard]] virtual ParameterTextValue paramValueFromText(const std::string&, const std::string&) const {
         return {};
     }
 

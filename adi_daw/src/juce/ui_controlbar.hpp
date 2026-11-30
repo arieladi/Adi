@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/engine/transport.hpp"
 #include "adi/ui/meters.hpp"
+#include "ui_controls.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
 #include <optional>
@@ -41,7 +42,6 @@ class BarItem : public juce::Button {
     void focusGained(FocusChangeType) override;
     void focusLost(FocusChangeType) override;
     void setText(const juce::String &t);
-    void setCountInPosition(engine::CountInPosition) noexcept;
     // Live 12's focus ring: shown where the keyboard put the focus, never after a click.
     bool focusRing() const noexcept { return ring_; }
     std::function<void()> onFocus;
@@ -55,36 +55,39 @@ class BarItem : public juce::Button {
     bool automationLed = false;
     bool overloadLed = false;
 
-  protected:
-    virtual const juce::String &displayText() const noexcept { return text; }
-
   private:
     bool ring_ = false;
     bool dropdownPress_ = false;
-    engine::CountInPosition countIn_;
 };
 // A numeric field keeps its typed entry and lets the digits be adjusted independently.
-class BarValue final : public BarItem {
+class BarValue final : public ValueSlider {
   public:
     BarValue(const juce::String &text, char separator, int parts);
     bool keyPressed(const juce::KeyPress &) override;
     void mouseDown(const juce::MouseEvent &) override;
-    void mouseDrag(const juce::MouseEvent &) override;
-    void mouseUp(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
-    void paintButton(juce::Graphics &, bool over, bool down) override;
+    void paint(juce::Graphics &) override;
+    void focusGained(FocusChangeType) override;
+    void focusLost(FocusChangeType) override;
+    void setText(const juce::String &);
+    void setCountInPosition(engine::CountInPosition) noexcept;
     bool stepKey(const juce::KeyPress &);
     bool wheelAt(float x, const juce::MouseWheelDetails &);
-    std::function<juce::String(int part, int steps, bool commit)> adjust;
+    std::function<juce::String(int part, double steps, bool commit)> adjust;
+    std::function<void()> onClick;
+    juce::String text;
+    bool automationLed = false;
 
   private:
-    const juce::String &displayText() const noexcept override { return preview_.isEmpty() ? text : preview_; }
+    const juce::String &displayText() const noexcept { return preview_.isEmpty() ? text : preview_; }
     float partBoundary(int part) const;
     int partAt(float x) const;
     juce::String preview_;
     char separator_;
-    int parts_, part_ = 0, dragSteps_ = 0;
-    bool pressed_ = false, dragged_ = false;
+    int parts_, part_ = 0;
+    double fineRemainder_ = 0.;
+    bool focusRing_ = false;
+    engine::CountInPosition countIn_;
 };
 // Live's control bar (manual 3.1): tempo and the metronome on the left, the
 // transport and the loop in the middle, the global switches on the right.
@@ -96,6 +99,7 @@ class TransportBar final : public juce::Component {
     // Refreshes the live fields: the tempo, the position, the transport's state.
     void refresh();
     juce::PopupMenu metronomeMenu() const;
+    std::function<void(std::unique_ptr<juce::TextEditor>)> onMetronomeValueEntry;
     struct CpuLoad {
         float current, average;
         bool missedDeadline = false, deviceReset = false;
@@ -117,7 +121,7 @@ class TransportBar final : public juce::Component {
     void beginLoopStartEdit();
     void beginLoopLengthEdit();
     // The field being typed in: the tempo's or the signature's, or none.
-    const BarItem *editing() const noexcept { return fieldEditor.isVisible() ? editing_ : nullptr; }
+    const BarValue *editing() const noexcept { return fieldEditor.isVisible() ? editing_ : nullptr; }
     class FieldEditor final : public juce::TextEditor {
       public:
         void bind(BarValue &, const juce::String &);
@@ -149,11 +153,11 @@ class TransportBar final : public juce::Component {
 
   private:
     AdiRootComponent &root_;
-    BarItem *lastFocused_ = nullptr;
+    juce::Component *lastFocused_ = nullptr;
     void beginFieldEdit(BarValue &, const juce::String &text, std::function<bool(const std::string &)> commit);
     enum class TimeField { Position, LoopStart, LoopLength };
-    juce::String adjustTime(TimeField, int part, int steps, bool commit);
-    BarItem *editing_ = nullptr;
+    juce::String adjustTime(TimeField, int part, double steps, bool commit);
+    BarValue *editing_ = nullptr;
     std::function<bool(const std::string &)> commit_;
     enum class CpuMode { Average, Current, Off };
     CpuMode cpuMode_ = CpuMode::Average;

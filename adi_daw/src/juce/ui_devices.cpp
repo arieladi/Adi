@@ -51,19 +51,34 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
     slider.setSliderStyle(juce::Slider::RotaryVerticalDrag);
     slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     slider.setRange(0, 1, 0);
-    slider.onDragStart = [this] { gesture(engine::ParamEventKind::Begin, slider.getValue()); };
-    slider.onValueChange = [this] { gesture(engine::ParamEventKind::Value, slider.getValue()); };
-    slider.onDragEnd = [this] { gesture(engine::ParamEventKind::End, slider.getValue()); };
+    slider.enableValueEdits(0., .01);
+    slider.applyInputSettings(strip.root.commandSettings());
+    slider.onValueFocus = [this] { focusIfShowing(*this); };
+    slider.onValueEntry = [this](juce::juce_wchar first) { openValueEntry(first); };
+    slider.onValueStep = [this](double delta) {
+        const auto step = record && record->stepCount > 1 ? 1.0 / static_cast<double>(record->stepCount - 1) : .01;
+        slider.setValue(slider.getValue() + delta * (step / .01), juce::sendNotificationSync);
+        return true;
+    };
+    slider.onDragStart = [this] {
+        const SafePointer<ParameterControl> alive(this);
+        const bool accepted = gesture(engine::ParamEventKind::Begin, slider.getValue());
+        if (alive)
+            sliderGestureOpen_ = accepted;
+    };
+    slider.onValueChange = [this] {
+        if (sliderGestureOpen_)
+            gesture(engine::ParamEventKind::Value, slider.getValue());
+    };
+    slider.onDragEnd = [this] {
+        if (std::exchange(sliderGestureOpen_, false))
+            gesture(engine::ParamEventKind::End, slider.getValue());
+    };
     // The wheel only scrolls, as Live (lookfeel.wheelChangesParameters, ADR-0203 d11).
     slider.setScrollWheelEnabled(false);
     slider.addMouseListener(this, false); // its right-click opens the parameter's menu (showMenu)
     toggle.addMouseListener(this, false);
     menu.addMouseListener(this, true); // includes the ComboBox's label
-    // Shift while dragging is Live's finer resolution (manual 41.6). JUCE's way is its
-    // velocity mode under the swap key: slow movement under Shift moves the value by a
-    // fraction of the plain drag's pixel, speeding up as the mouse does; the plain drag stays
-    // absolute. JUCE's own swap key is Ctrl/Alt/Cmd; Live's is Shift.
-    slider.setVelocityModeParameters(1.0, 1, 0.0, true, juce::ModifierKeys::shiftModifier);
     toggle.onClick = [this] {
         gesture(engine::ParamEventKind::Begin, toggle.getToggleState() ? 0 : 1);
         gesture(engine::ParamEventKind::Value, toggle.getToggleState() ? 1 : 0);
@@ -113,30 +128,39 @@ bool ParameterControl::keyPressed(const juce::KeyPress &k) {
             returnToDefault();
         return true; // A refused reset must not bubble into deleting the device or its track.
     }
-    if (!record || record->shape != panel::Shape::Continuous || k.getModifiers().isAnyModifierKeyDown())
-        return false;
-    if (k == juce::KeyPress::upKey || k == juce::KeyPress::downKey) {
-        const auto step = record->stepCount > 1 ? 1.0 / static_cast<double>(record->stepCount - 1) : .01;
-        setOnce(std::clamp(record->playing + (k == juce::KeyPress::upKey ? step : -step), 0.0, 1.0));
-        return true;
-    }
-    const auto first = valueEntryStart(k);
-    if (k != juce::KeyPress::returnKey && first == 0)
-        return false;
+    return record && record->shape == panel::Shape::Continuous && slider.keyPressed(k);
+}
+device::ParameterTextValue ParameterControl::parseValue(const juce::String &text) const {
+    const auto *owner = findParentComponentOfClass<DevicePanelView>();
+    return owner && owner->data && strip.parseParameterText
+        ? strip.parseParameterText(*owner->data, parameter, text.toStdString()) : device::ParameterTextValue{};
+}
+void ParameterControl::openValueEntry(juce::juce_wchar first) {
+    if (!record || record->missing || record->shape != panel::Shape::Continuous)
+        return;
+    const SafePointer<ParameterControl> alive(this);
+    const auto shown = juce::String(record->text);
+    const bool usesNativeUnits = shown.isNotEmpty() && parseValue(shown).supported;
+    if (!alive)
+        return;
+    nativeEntry_ = usesNativeUnits;
     if (!valueEntry_)
-        valueEntry_ = std::make_unique<ValueEntry>("Normalized parameter value (0 to 1)", [this](const juce::String &text) {
-            const auto normalized = valueNumber(text);
+        valueEntry_ = std::make_unique<ValueEntry>("Parameter value", [this](const juce::String &text) {
+            const SafePointer<ParameterControl> stillHere(this);
+            const auto normalized = nativeEntry_ ? parseValue(text).normalized : valueNumber(text);
+            if (!stillHere)
+                return;
             if (normalized && *normalized >= 0 && *normalized <= 1)
-                setOnce(*normalized);
+                slider.setValueAsEdit(*normalized);
             else
-                strip.root.say("Enter a parameter value from 0 to 1.");
+                strip.root.say(nativeEntry_ ? "Enter a value in the parameter's displayed units."
+                                            : "Enter a parameter value from 0 to 1.");
         });
     valueEntry_->open(*this, value.getBounds().withHeight(std::max(18, value.getHeight())).constrainedWithin(getLocalBounds()),
-                      juce::String(record->playing, 6), first);
-    return true;
+                      nativeEntry_ ? shown : juce::String(record->playing, 6), first);
 }
 bool ParameterControl::returnToDefault() {
-    return setOnce(defaultValue);
+    return record && record->shape == panel::Shape::Continuous ? slider.resetValue() : setOnce(defaultValue);
 }
 bool ParameterControl::setOnce(double normalized) {
     if (!record || record->missing)
@@ -154,6 +178,7 @@ bool ParameterControl::setOnce(double normalized) {
 void ParameterControl::present(const panel::Record &r, double defaultNormalized, const char *authoredHelp) {
     record = &r;
     defaultValue = std::isfinite(defaultNormalized) ? std::clamp(defaultNormalized, 0.0, 1.0) : 0.0;
+    slider.setValueDefault(defaultValue);
     setEnabled(!r.missing);
     const juce::String label = r.name + (r.missing ? " (missing)" : "");
     const bool labelChanged = name.getText() != label;
@@ -193,7 +218,7 @@ void ParameterControl::present(const panel::Record &r, double defaultNormalized,
                                                                            : juce::String(i + 1), i + 1);
         }
     }
-    if (!slider.isMouseButtonDown())
+    if (!slider.isValueDragging() && !slider.isDiscreteEdit())
         slider.setValue(r.playing, juce::dontSendNotification);
     toggle.setToggleState(r.playing >= .5, juce::dontSendNotification);
     // ComboBox sends its choice asynchronously. A differing ID is a choice
@@ -233,6 +258,8 @@ void ParameterControl::mouseUp(const juce::MouseEvent &e) {
     }
 }
 void ParameterControl::mouseDoubleClick(const juce::MouseEvent &e) {
+    if (e.eventComponent == &slider)
+        return; // The shared slider owns its own reset gesture.
     if (e.eventComponent == this && name.getBounds().contains(e.getPosition()))
         if (const auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent()); panel && panel->configureSession_)
             return;
