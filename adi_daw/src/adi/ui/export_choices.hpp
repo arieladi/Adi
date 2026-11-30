@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -106,6 +107,9 @@ struct ExportBatch {
     std::filesystem::path folder;
     std::string preset; // the preset's name, for the Preset token
     int projectRate = 48000;
+    // The names as the page shows them, which the files take: the song's, and each line's (Main's too).
+    std::string song;
+    std::vector<std::pair<std::int64_t, std::string>> names;
     bool operator==(const ExportBatch &) const = default;
 };
 // The sheet's pattern: Song_Part_Track.
@@ -338,6 +342,9 @@ inline std::string exportFormatRefusal(const ExportFormat &f) {
         return name + f.container + " export is unavailable. Choose WAV or AIFF.";
     if (f.bitDepth != 32 && f.dither.starts_with("Shaped "))
         return name + "shaped dither is unavailable. Choose triangular, rectangular or no dither.";
+    if (f.normalize && f.normalization.mode == render::NormalizeMode::Loudness &&
+        !(f.normalization.truePeakCeilingDb >= -12 && f.normalization.truePeakCeilingDb <= 0))
+        return name + "the true peak ceiling is a level from -12 to 0 dBTP.";
     return {};
 }
 inline std::vector<const ExportFormat *> exportFormatsOn(const ExportBatch &b) {
@@ -369,7 +376,13 @@ inline bool exportPatternHas(const ExportBatch &b, ExportNamePart::Kind kind) {
     return std::any_of(b.pattern.begin(), b.pattern.end(), [kind](const ExportNamePart &p) { return p.kind == kind; });
 }
 // Every reason the advanced side cannot render now, in the page's order: empty when Export can go.
-inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c) {
+inline std::vector<std::string> exportBatchFileNames(const ExportBatch &,
+                                                     const std::function<std::string(std::int64_t)> &,
+                                                     std::string *why);
+inline std::string exportSharedName(const std::vector<std::string> &);
+// `tempoAt`: the tempo's text at a tick, for names with Tempo in them.
+inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c,
+                                                    const std::function<std::string(std::int64_t)> &tempoAt = {}) {
     const auto &b = c.batch;
     std::vector<std::string> out;
     using K = ExportNamePart::Kind;
@@ -385,6 +398,8 @@ inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c) {
         out.push_back("A frozen track renders as its freeze plays it. Unfreeze it to export its devices.");
     if (b.sources.empty())
         out.push_back("Tick at least one track, group or return, or Main.");
+    else if (exportSourcesOn(b).empty())
+        out.push_back("Every ticked line is left out (named under Before it starts). Tick another.");
     // Which parts.
     for (const char *choice : {"includeTail", "renderAsLoop"})
         if (auto why = unsupported(c, choice); !why.empty())
@@ -421,21 +436,39 @@ inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c) {
             } else
                 containers.push_back(f->container);
     }
+    // The names as the files will take them: none empty, and no two the same.
+    if (out.empty()) {
+        std::string why;
+        const auto files = exportBatchFileNames(b, tempoAt, &why);
+        if (!why.empty())
+            out.push_back("A file cannot be named: " + why + ". Change the name.");
+        else if (const auto shared = exportSharedName(files); !shared.empty())
+            out.push_back("Two files would be named " + shared + ". Rename a locator, a format or a track, or add "
+                          "Number to the name.");
+    }
     if (b.folder.empty())
         out.push_back("Choose a folder for the files.");
     return out;
 }
-// The file name's template for one file: the tokens the renderer fills ({project}, {track}, {bpm},
-// {counter}), and the part's, the format's and the preset's names as text.
-inline std::string exportNameTemplate(const ExportBatch &b, const ExportPart &part, const ExportFormat &format) {
+// The file name's template for one file: every token written as the text the page shows (the song's name,
+// the line's name, the part's, the format's, the tempo at the part's start, the preset's), so the files take the
+// names the list shows; Number is the renderer's {counter}, the file's place in the run from 1.
+inline std::string exportTrackName(const ExportBatch &b, std::int64_t id) {
+    for (const auto &[line, name] : b.names)
+        if (line == id)
+            return name;
+    return id == 0 ? std::string("Main") : "Track " + std::to_string(id);
+}
+inline std::string exportNameTemplate(const ExportBatch &b, std::int64_t source, const ExportPart &part,
+                                      const ExportFormat &format, const std::string &tempo) {
     using K = ExportNamePart::Kind;
     std::string name;
     for (const auto &p : b.pattern)
         switch (p.kind) {
         case K::Text: name += literalTemplate(p.text); break;
-        case K::Song: name += "{project}"; break;
-        case K::Track: name += "{track}"; break;
-        case K::Tempo: name += "{bpm}"; break;
+        case K::Song: name += literalTemplate(b.song.empty() ? std::string("Song") : b.song); break;
+        case K::Track: name += literalTemplate(exportTrackName(b, source)); break;
+        case K::Tempo: name += literalTemplate(tempo); break;
         case K::Number: name += "{counter}"; break;
         case K::Part: name += literalTemplate(part.name); break;
         case K::Format: name += literalTemplate(format.name.empty() ? format.container : format.name); break;
@@ -444,6 +477,48 @@ inline std::string exportNameTemplate(const ExportBatch &b, const ExportPart &pa
         case K::Key: break; // refused before a job is made
         }
     return name;
+}
+inline const char *exportSuffix(const ExportFormat &f) {
+    return f.container == "AIFF" ? ".aiff" : f.container == "FLAC" ? ".flac" : f.container == "MP3" ? ".mp3" : ".wav";
+}
+// The names the files take, in the run's order (each source, part and format), as the renderer resolves them;
+// `tempoAt` gives the tempo's text at a part's start (empty without one). A name that cannot be made is empty,
+// with `why` saying so.
+inline std::vector<std::string> exportBatchFileNames(const ExportBatch &b,
+                                                     const std::function<std::string(std::int64_t)> &tempoAt,
+                                                     std::string *why) {
+    std::vector<std::string> files;
+    std::uint64_t counter = 0;
+    for (const auto source : exportSourcesOn(b))
+        for (const auto *part : exportPartsOn(b))
+            for (const auto *format : exportFormatsOn(b)) {
+                render::NameContext context;
+                context.counter = ++counter;
+                try {
+                    const auto tempo = tempoAt ? tempoAt(part->start) : std::string();
+                    files.push_back(render::resolveName(exportNameTemplate(b, source, *part, *format, tempo), context) +
+                                    exportSuffix(*format));
+                } catch (const std::exception &e) {
+                    if (why && why->empty())
+                        *why = e.what();
+                    files.emplace_back();
+                }
+            }
+    return files;
+}
+// The first name two files would share (letters' case folded, as a file system may), or empty.
+inline std::string exportSharedName(const std::vector<std::string> &files) {
+    std::vector<std::string> folded;
+    for (const auto &file : files) {
+        std::string key = file;
+        for (char &ch : key)
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch - 'A' + 'a');
+        if (!file.empty() && std::find(folded.begin(), folded.end(), key) != folded.end())
+            return file;
+        folded.push_back(std::move(key));
+    }
+    return {};
 }
 // The advanced side's jobs: one for each source, part and format ticked, in that order, all into the folder.
 inline std::vector<render::Job> exportBatchJobs(const ExportChoices &c, const std::filesystem::path &project,
@@ -469,7 +544,8 @@ inline std::vector<render::Job> exportBatchJobs(const ExportChoices &c, const st
                 one.normalization = format->normalization;
                 auto job = exportJob(one, project, b.folder / "x.wav", tempo);
                 job.directory = b.folder;
-                job.nameTemplate = exportNameTemplate(b, *part, *format);
+                job.nameTemplate = exportNameTemplate(b, source, *part, *format,
+                                                      textproj::renderF64(tempo.bpmAt(part->start)));
                 job.collision = b.addNumber ? render::Collision::Increment : render::Collision::Fail;
                 jobs.push_back(std::move(job));
             }

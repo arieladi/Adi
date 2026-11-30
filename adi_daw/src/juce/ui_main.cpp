@@ -41,6 +41,7 @@
 #include "ui_backup_trash.hpp"
 #include "ui_diagnostic_log.hpp"
 #include "ui_export.hpp"
+#include "ui_export_advanced.hpp"
 #include "adi/ui/export_presets.hpp"
 #include "ui_floating.hpp"
 #include "ui_project_media.hpp"
@@ -875,8 +876,11 @@ class AdiApplication final : public juce::JUCEApplication,
                     const auto why = render::offlineAdmissionError(model, std::span(&source, 1));
                     if (why.empty())
                         continue;
-                    auto first = why.substr(0, why.find('\n'));
-                    notices.push_back({first + (files == 1 ? " Its file is left out." : " Its " + std::to_string(files) + " files are left out."),
+                    // The line left out by its own name, then why: a group or Main is left out for the track
+                    // that feeds it.
+                    const auto reason = why.substr(0, why.find('\n'));
+                    const auto line = exportTrackName(c.batch, id);
+                    notices.push_back({line + (files == 1 ? " is left out (1 file): " : " is left out (" + std::to_string(files) + " files): ") + reason,
                                        false, std::optional<std::int64_t>(id)});
                 }
                 std::vector<render::Source> sources;
@@ -923,8 +927,8 @@ class AdiApplication final : public juce::JUCEApplication,
             if (c.batch.advanced) {
                 // The advanced side writes many files into its folder, each named by the pattern; a name
                 // already there gets a number or stops the export, as "If a file exists" says.
-                std::error_code missing;
-                if (!std::filesystem::is_directory(c.batch.folder, missing)) {
+                std::error_code folderGone;
+                if (!std::filesystem::is_directory(c.batch.folder, folderGone)) {
                     reportAudioExport("The folder " + media::pathUtf8(c.batch.folder) + " is not there. Choose another.");
                     return;
                 }
@@ -1357,10 +1361,23 @@ class AdiApplication final : public juce::JUCEApplication,
                     }
                     if (listFile) {
                         // Sheet 2: the list of what was exported, beside the files, once their delivery is settled.
+                        // Nothing it throws reaches the rollback below: the files are delivered by now.
                         std::string listError;
-                        if (writeExportList(folder, songName, exportListText(entries, queue.lastRun(), song), listError).empty()) {
-                            completion.warning = withWarning(std::move(completion.warning), listError);
-                            completion.message = withWarning(std::move(completion.message), listError);
+                        try {
+                            if (writeExportList(folder, songName, exportListText(entries, queue.lastRun(), song), listError).empty() &&
+                                listError.empty())
+                                listError = "The list of what was exported could not be written.";
+                        } catch (const std::exception &e) {
+                            listError = std::string("The list of what was exported could not be written: ") + e.what();
+                        } catch (...) {
+                            listError = "The list of what was exported could not be written.";
+                        }
+                        if (!listError.empty()) {
+                            try {
+                                completion.warning = withWarning(std::move(completion.warning), listError);
+                                completion.message = withWarning(std::move(completion.message), listError);
+                            } catch (...) {
+                            }
                         }
                     }
                 }
@@ -4003,6 +4020,27 @@ class AdiApplication final : public juce::JUCEApplication,
             check(audio.tracks == ExportTracks::Selected && audio.stemTracks == std::vector<std::int64_t>{audioTrack} &&
                       exportAdmissionError(audio).empty() && exportPage_->exportButton.isEnabled(),
                   "independent audio-only Selected stays eligible");
+        }
+        if (openPage(audioTrack, {outboard})) {
+            // Sheet 2: on the advanced side a track that needs real time is left out by its name, its files with
+            // it, and the rest is admitted; the owner's admission is asked only of what is rendered.
+            exportPage_->setAdvanced(true);
+            auto &side = exportPage_->advanced();
+            side.none.onClick();
+            const auto &lines = side.sourceList.lines();
+            for (std::size_t line = 0; line < lines.size(); ++line)
+                if (lines[line].id == outboard || lines[line].id == audioTrack)
+                    side.sourceList.onToggle(line, true);
+            const auto advanced = exportPage_->choices();
+            const auto sources = exportSources(advanced);
+            const bool namedOut = std::any_of(exportPage_->notes().begin(), exportPage_->notes().end(), [](const std::string &note) {
+                return note.find("Outboard Synth is left out") != std::string::npos && note.find("hardware") != std::string::npos;
+            });
+            check(advanced.batch.advanced && advanced.batch.leftOut == std::vector<std::int64_t>{outboard} && namedOut &&
+                      sources.size() == 1 && sources.front().trackId == audioTrack && exportAdmissionError(advanced).empty() &&
+                      exportPage_->exportButton.isEnabled() && exportPage_->exportButton.getButtonText() == "Export 1 file",
+                  "the advanced side leaves the hardware track out by name and admits the rest");
+            exportPage_->setAdvanced(false);
         }
         if (check(root_->submitEdit("routing.disconnect", {{"id", hardwareRoute}}, "Disconnect hardware") && document_->synchronise(),
                   "the route can be absent when the Export choices are made") && openPage(audioTrack, {outboard})) {

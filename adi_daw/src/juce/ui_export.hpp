@@ -79,6 +79,8 @@ struct ExportSurroundings {
     std::string songName;
     std::function<double(std::int64_t)> tempoAt; // bpm at a tick
 };
+// The tempo's text at a tick (as the renderer writes it), for names with Tempo in them; none without a tempo.
+std::function<std::string(std::int64_t)> exportTempoText(const ExportSurroundings &);
 // One of several, as the language sheet's part D: a group with the chosen one lit. Left and Right move the
 // choice when it has the keyboard.
 class OneOfChoice final : public juce::Component {
@@ -168,6 +170,7 @@ class ExportPage final : public juce::Component {
     void setFolder(std::filesystem::path); // the advanced side's folder, from its Choose...
     void setPresets(ExportPresets *);      // the user's presets, kept by the owner
     std::function<void()> onChooseFolder, onPresetsChanged;
+    std::function<void()> onSizeChanged; // after Simple or Advanced changes the page's size
     // Set up's controls, in the sheet's order.
     juce::ComboBox renderedTrack, sampleRate, dither, loudness;
     OneOfChoice range{{"Loop", "Selection", "Whole song"}};

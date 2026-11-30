@@ -24,7 +24,7 @@
 namespace adi::ui {
 // A list of lines with a tick each (the sheet's columns 1 and 2): a line may be indented, carry a colour
 // swatch, a start and a right-hand note, be a heading with no tick, or be shown and not tickable.
-class ExportTickList final : public juce::Component {
+class ExportTickList final : public juce::Component, public juce::TooltipClient {
   public:
     struct Line {
         std::int64_t id = 0;
@@ -37,10 +37,13 @@ class ExportTickList final : public juce::Component {
     void setLines(std::vector<Line>);
     const std::vector<Line> &lines() const noexcept { return lines_; }
     std::function<void(std::size_t, bool)> onToggle; // a line, ticked or not
-    // The measures: a line's pitch and the room a heading takes (the sheet's 24 and 20).
-    static constexpr int kPitch = 24, kHeading = 20;
+    // The measures: a line's pitch and the room a heading takes (the sheet's 24 and 24: 4 above, 20 its own).
+    static constexpr int kPitch = 24, kHeading = 24;
     int contentHeight() const;
     int lineAt(int y) const; // the index of the line at `y`, or -1
+    // Why the line at `y` cannot be ticked (the tooltip), or nothing.
+    juce::String whyAt(int y) const;
+    juce::String getTooltip() override;
     void paint(juce::Graphics &) override;
     void mouseDown(const juce::MouseEvent &) override;
 
@@ -142,7 +145,8 @@ class ExportAdvanced final : public juce::Component {
     void layoutColumn1();
     void readCard();
     void changed();
-    int columnWidth4() const { return getWidth() - kColumn4 - kGap; }
+    // Column 4 runs to 16 from the page's right; the component starts at column 1, 16 from the page's left.
+    int columnWidth4() const { return getWidth() - (kColumn4 - kColumn1) - kGap; }
     ExportBatch *batch_ = nullptr;
     std::vector<ExportTrack> tracks_;
     std::vector<textproj::Meter> meters_;
@@ -150,5 +154,7 @@ class ExportAdvanced final : public juce::Component {
     std::vector<std::string> refusals_, notes_;
     std::vector<std::size_t> shownSources_; // the source lines' tracks, as filtered
     int editing_ = -1;
+    juce::String cardShownPeak_; // the ceiling's text as the editor filled it: the card's exact value while unchanged
+    int partsHeight() const;     // the parts' list, as tall as its lines up to 13 of them
 };
 } // namespace adi::ui

@@ -10,6 +10,8 @@ namespace adi::ui {
 namespace {
 juce::String utf8(const std::string &text) { return juce::String::fromUTF8(text.c_str()); }
 const juce::String dot = juce::String::fromUTF8("  \xc2\xb7  ");
+constexpr int kOwnTarget = 100;    // the card editor's item for a target the list lacks
+constexpr double kNoCeiling = -99; // a ceiling field with no number in it: out of range, so refused
 // The columns' ground, between the panel and the frame (the sheet's #232326).
 juce::Colour columnFill() { return look::panel.interpolatedWith(look::frame, 0.55f); }
 // A token chip in the name (the sheet's #3f5866): the value colour over the panel.
@@ -68,9 +70,6 @@ juce::String position(std::int64_t tick, const std::vector<textproj::Meter> &met
     const auto at = barPosition(tick, meters);
     return juce::String(at.bar) + ". " + juce::String(at.beat) + ". " + juce::String(at.sixteenth);
 }
-const char *suffixOf(const std::string &container) {
-    return container == "AIFF" ? ".aiff" : container == "FLAC" ? ".flac" : container == "MP3" ? ".mp3" : ".wav";
-}
 // The bytes one file of `seconds` takes in `format` (FLAC about 60 % of PCM, MP3 at 320 kbps: READING).
 double fileBytes(const ExportFormat &format, double seconds, int projectRate) {
     if (format.container == "MP3")
@@ -102,6 +101,11 @@ int ExportTickList::lineAt(int y) const {
     }
     return -1;
 }
+juce::String ExportTickList::whyAt(int y) const {
+    const int at = lineAt(y);
+    return at < 0 ? juce::String() : lines_[static_cast<std::size_t>(at)].why;
+}
+juce::String ExportTickList::getTooltip() { return whyAt(getMouseXYRelative().y); }
 void ExportTickList::paint(juce::Graphics &g) {
     int y = 0;
     const int w = getWidth();
@@ -109,7 +113,7 @@ void ExportTickList::paint(juce::Graphics &g) {
         if (line.heading) {
             g.setFont(look::font(look::fontCaption, true));
             g.setColour(look::textFaint);
-            g.drawText(line.label, 2, y + 4, w - 4, 14, juce::Justification::centredLeft, true);
+            g.drawText(line.label, 2, y + 8, w - 4, 14, juce::Justification::centredLeft, true);
             y += kHeading;
             continue;
         }
@@ -373,7 +377,7 @@ ExportAdvanced::ExportAdvanced() {
             return;
         batch_->sources.clear();
         for (const auto &t : tracks_)
-            if (t.hasAudio && pick(t))
+            if ((t.hasAudio || t.hardwareMidi) && pick(t))
                 batch_->sources.push_back(t.id);
         fillSources();
         changed();
@@ -496,6 +500,7 @@ void ExportAdvanced::setUp(ExportBatch *batch, std::vector<ExportTrack> tracks, 
     fillSources();
     fillParts();
     fillFormats();
+    edit(-1); // a card open in the editor is the old batch's
 }
 void ExportAdvanced::fillSources() {
     // The lines the filter keeps: a word of the name, the kind ("group", "MIDI"...), or a colour's name.
@@ -517,9 +522,12 @@ void ExportAdvanced::fillSources() {
         line.note = kind;
         line.swatch = juce::Colour(t.colour);
         line.depth = words.isEmpty() ? t.depth : 0;
-        line.enabled = t.hasAudio;
-        line.why = t.hasAudio ? juce::String() : juce::String("It has no audio to export: its devices make MIDI only.");
         line.on = batch_ && std::find(batch_->sources.begin(), batch_->sources.end(), t.id) != batch_->sources.end();
+        // A line with nothing to render cannot be ticked (a ticked one can still be unticked); one that plays
+        // through a hardware MIDI output can, and is then named and left out under Before it starts.
+        line.enabled = t.hasAudio || t.hardwareMidi || line.on;
+        line.why = t.hasAudio || t.hardwareMidi ? juce::String()
+                                                : juce::String("It has no audio to export: its devices make MIDI only.");
         lines.push_back(line);
         shownSources_.push_back(i);
     }
@@ -552,6 +560,17 @@ void ExportAdvanced::fillParts() {
     }
     partList.setSize(std::max(0, partView.getMaximumVisibleWidth()), partList.getHeight());
     partList.setLines(std::move(lines));
+    // The switches follow the list's height.
+    if (partView.getHeight() != partsHeight() && !getBounds().isEmpty()) {
+        const int x2 = kColumn2 - kColumn1;
+        partView.setBounds(x2 + 12, 56, kWidth2 - 24, partsHeight());
+        int y = 56 + partsHeight() + 24;
+        for (auto *toggle : {&tail, &renderAsLoop, &countIn}) {
+            toggle->setBounds(x2 + 12, y - 3, kWidth2 - 20, 20);
+            y += 22;
+        }
+        repaint();
+    }
 }
 void ExportAdvanced::fillFormats() {
     if (!batch_)
@@ -581,12 +600,23 @@ void ExportAdvanced::edit(int card) {
             if (f.dither == kExportDithers[i])
                 dither = static_cast<int>(i) + 1;
         cardDither.setSelectedId(dither, juce::dontSendNotification);
+        // The targets offered, and the card's own where the list lacks it (from a preset or Settings).
+        cardLoudness.clear(juce::dontSendNotification);
+        cardLoudness.addItem("Off  (as it plays)", 1);
+        cardLoudness.addItem("Peak at 0 dB  (Normalize)", 2);
+        for (std::size_t i = 0; i < kExportLoudnessTargets.size(); ++i)
+            cardLoudness.addItem(juce::String(static_cast<int>(kExportLoudnessTargets[i])) + " LUFS", static_cast<int>(i) + 3);
         int level = !f.normalize ? 1 : f.normalization.mode == render::NormalizeMode::Peak ? 2 : 0;
         for (std::size_t i = 0; i < kExportLoudnessTargets.size() && level == 0; ++i)
             if (std::abs(kExportLoudnessTargets[i] - f.normalization.targetLufs) < 1e-9)
                 level = static_cast<int>(i) + 3;
-        cardLoudness.setSelectedId(level == 0 ? 3 : level, juce::dontSendNotification);
+        if (level == 0) {
+            level = kOwnTarget;
+            cardLoudness.addItem(juce::String(f.normalization.targetLufs, 1) + " LUFS", kOwnTarget);
+        }
+        cardLoudness.setSelectedId(level, juce::dontSendNotification);
         cardPeak.setText(juce::String(f.normalization.truePeakCeilingDb, 1) + " dBTP", false);
+        cardShownPeak_ = cardPeak.getText();
         cardPeak.applyFontToAllText(look::font(look::fontLabel));
         cardDither.setEnabled(f.bitDepth != 32);
         cardPeak.setEnabled(f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);
@@ -610,13 +640,17 @@ void ExportAdvanced::readCard() {
     f.normalize = level >= 2;
     if (level == 2)
         f.normalization.mode = render::NormalizeMode::Peak;
+    else if (level == kOwnTarget)
+        f.normalization.mode = render::NormalizeMode::Loudness; // the card's own target, kept
     else if (level >= 3 && static_cast<std::size_t>(level - 3) < kExportLoudnessTargets.size()) {
         f.normalization.mode = render::NormalizeMode::Loudness;
         f.normalization.targetLufs = kExportLoudnessTargets[static_cast<std::size_t>(level - 3)];
     }
-    const double ceiling = cardPeak.getText().getDoubleValue();
-    if (cardPeak.getText().containsAnyOf("0123456789") && ceiling >= -12 && ceiling <= 0)
-        f.normalization.truePeakCeilingDb = ceiling;
+    // The ceiling as typed; one that is no level the renderer takes is kept as typed and refused by the card's
+    // reason (exportFormatRefusal), never left at its old value without a word.
+    const auto typed = cardPeak.getText().trim();
+    if (cardPeak.getText() != cardShownPeak_)
+        f.normalization.truePeakCeilingDb = typed.containsAnyOf("0123456789") ? typed.getDoubleValue() : kNoCeiling;
     cardDither.setEnabled(f.bitDepth != 32);
     cardPeak.setEnabled(f.normalize && f.normalization.mode == render::NormalizeMode::Loudness);
 }
@@ -631,41 +665,22 @@ void ExportAdvanced::refresh(const std::vector<std::string> &refusals, const std
     repaint();
 }
 std::vector<std::pair<juce::String, juce::String>> ExportAdvanced::preview(std::size_t limit) const {
-    // The names as the renderer will make them, from the song's name, the track's and the tempo at the part.
+    // The names as the files take them (the renderer's own resolution of the page's names), with their sizes.
     std::vector<std::pair<juce::String, juce::String>> files;
     if (!batch_)
         return files;
-    using K = ExportNamePart::Kind;
-    std::size_t counter = 0;
-    for (const auto id : exportSourcesOn(*batch_)) {
-        const auto track = std::find_if(tracks_.begin(), tracks_.end(), [id](const ExportTrack &t) { return t.id == id; });
+    const auto names = exportBatchFileNames(*batch_, exportTempoText(around_), nullptr);
+    std::size_t at = 0;
+    for (std::size_t s1 = 0; s1 < exportSourcesOn(*batch_).size(); ++s1)
         for (const auto *part : exportPartsOn(*batch_))
             for (const auto *format : exportFormatsOn(*batch_)) {
-                ++counter;
-                if (files.size() >= limit)
-                    continue;
-                juce::String fileName;
-                for (const auto &p : batch_->pattern)
-                    switch (p.kind) {
-                    case K::Text: fileName << utf8(p.text); break;
-                    case K::Song: fileName << utf8(around_.songName.empty() ? std::string("Song") : around_.songName); break;
-                    case K::Track: fileName << (track == tracks_.end() ? juce::String("Main") : utf8(track->name)); break;
-                    case K::Part: fileName << utf8(part->name); break;
-                    case K::Format: fileName << utf8(format->name.empty() ? format->container : format->name); break;
-                    case K::Tempo:
-                        fileName << (around_.tempoAt ? juce::String(around_.tempoAt(part->start), 2).trimCharactersAtEnd("0").trimCharactersAtEnd(".")
-                                                     : juce::String("120"));
-                        break;
-                    case K::Number: fileName << juce::String(static_cast<int>(counter)); break;
-                    case K::Preset: fileName << utf8(batch_->preset.empty() ? std::string("No preset") : batch_->preset); break;
-                    case K::Date:
-                    case K::Key: break;
-                    }
-                const double seconds = around_.secondsAt ? around_.secondsAt(part->start + part->length) - around_.secondsAt(part->start) : 0;
-                files.emplace_back(fileName + suffixOf(format->container),
+                if (files.size() >= limit || at >= names.size())
+                    return files;
+                const double seconds =
+                    around_.secondsAt ? around_.secondsAt(part->start + part->length) - around_.secondsAt(part->start) : 0;
+                files.emplace_back(utf8(names[at++]),
                                    seconds > 0 ? sizeText(fileBytes(*format, seconds, batch_->projectRate)) : juce::String());
             }
-    }
     return files;
 }
 juce::String ExportAdvanced::countText() const {
@@ -705,6 +720,9 @@ juce::String ExportAdvanced::folderText() const {
             parts.add(utf8(media::pathUtf8(part)));
     return parts.joinIntoString(" / ");
 }
+int ExportAdvanced::partsHeight() const {
+    return std::min(partList.contentHeight(), 13 * ExportTickList::kPitch);
+}
 void ExportAdvanced::resized() {
     // The component's own top left is column 1's: the columns' top, 16 from the page's left.
     const int top = 0;
@@ -724,8 +742,9 @@ void ExportAdvanced::resized() {
     selectedTracks.setBounds(x1 + 292, buttons, 116, 22);
     // Column 2 (x 452, 380 wide).
     const int x2 = kColumn2 - kColumn1, w2 = kWidth2;
-    partView.setBounds(x2 + 12, top + 56, w2 - 24, 13 * ExportTickList::kPitch);
-    y = top + 56 + 13 * ExportTickList::kPitch + 24;
+    // The parts, then (as the sheet draws them) the line and the switches right under them.
+    partView.setBounds(x2 + 12, top + 56, w2 - 24, partsHeight());
+    y = top + 56 + partsHeight() + 24;
     for (auto *toggle : {&tail, &renderAsLoop, &countIn}) {
         toggle->setBounds(x2 + 12, y - 3, w2 - 20, 20);
         y += 22;
@@ -775,7 +794,7 @@ void ExportAdvanced::paint(juce::Graphics &g) {
     head(g, x4 + 12, 22, w4 - 24, "NAMES, AND WHAT WILL BE WRITTEN", "");
     // The lines between a list and its switches.
     g.setColour(look::outline);
-    const int under1 = 84 + 13 * ExportTickList::kPitch + 6, under2 = 56 + 13 * ExportTickList::kPitch + 8;
+    const int under1 = 84 + 13 * ExportTickList::kPitch + 6, under2 = 56 + partsHeight() + 8;
     g.drawHorizontalLine(under1, 12.f, static_cast<float>(kWidth1 - 12));
     g.drawHorizontalLine(under2, static_cast<float>(x2 + 12), static_cast<float>(x2 + kWidth2 - 12));
     g.setFont(look::font(look::fontCaption));

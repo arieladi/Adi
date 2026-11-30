@@ -24128,6 +24128,23 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
                   std::abs(completion.seconds - static_cast<double>(result.framesWritten) / 44100.0) < 1e-9,
               "SC-471: the written file's length, rate, depth and bytes, as Done shows them");
         {
+            // The level on Done: the source's moved by the gain applied, or the output's as measured.
+            auto measured = entries;
+            render::NormalizationReport report;
+            report.sourceTruePeakDb = -6;
+            report.sourceLufs = -20;
+            report.appliedGainDb = 4;
+            measured.front().result.normalization = report;
+            const auto moved = exportCompletion(measured, false);
+            report.outputTruePeakDb = -1;
+            report.outputLufs = -14;
+            measured.front().result.normalization = report;
+            const auto read = exportCompletion(measured, false);
+            check(moved.peakDb == -2.0 && moved.lufs == -16.0 && read.peakDb == -1.0 && read.lufs == -14.0 &&
+                      !completion.peakDb && !completion.lufs,
+                  "SC-471: Done's level is the one measured, or the source's moved by the gain; none when unmeasured");
+        }
+        {
             // Sheet 2: the list of what was exported, beside the files, under a name of its own.
             render::RunReport run;
             const auto text = exportListText(entries, run, dir / "Norway.adi");
@@ -24317,7 +24334,7 @@ void exportAdvanced(const std::filesystem::path &dir) {
     around.song = ExportRange{0, 12 * bar};
     around.loop = ExportRange{4 * bar, 4 * bar};
     around.projectRate = 48000;
-    around.secondsAt = [bar](std::int64_t tick) { return 2.0 * static_cast<double>(tick) / static_cast<double>(bar); };
+    around.secondsAt = [](std::int64_t tick) { return 2.0 * static_cast<double>(tick) / static_cast<double>(bar); };
     around.tempoAt = [](std::int64_t) { return 120.0; };
     around.songName = "Norway";
     around.songFolder = dir / "Norway";
@@ -24349,6 +24366,14 @@ void exportAdvanced(const std::filesystem::path &dir) {
               lines[5].note == "the mix" && !lines[3].enabled && lines[4].note == "return" &&
               lines[0].swatch == juce::Colour(0xfff08a5d),
           "sheet 2: each line with its colour and kind, indented under its group; a line with no audio cannot be ticked");
+    check(side.sourceList.whyAt(3 * ExportTickList::kPitch + 4) == "It has no audio to export: its devices make MIDI only." &&
+              side.sourceList.whyAt(4) == juce::String(),
+          "a line that cannot be ticked says why where the pointer rests on it");
+    check(side.chooseFolder.getBounds() == juce::Rectangle<int>(1264 - 16 + 592 - 92, 42, 78, 22) &&
+              side.name.getBounds() == juce::Rectangle<int>(1264 - 16 + 70, 72, 592 - 84, 46) &&
+              side.ifExists.getBounds() == juce::Rectangle<int>(1264 - 16 + 110, 126, 170, 22) &&
+              side.cardView.getBounds() == juce::Rectangle<int>(848 - 16 + 12, 52, 400 - 24, 4 * ExportFormatCards::kPitch),
+          "sheet 2: columns 3 and 4 at the sheet's places, column 4 592 wide");
     side.all.onClick();
     check(b.sources == std::vector<std::int64_t>{7, 8, 9, 11, 0}, "All ticks every line with audio");
     side.groupsOnly.onClick();
@@ -24392,7 +24417,11 @@ void exportAdvanced(const std::filesystem::path &dir) {
               partLines[3].label == "Between locators" && partLines[4].label == "Intro" && partLines[4].note == "0:08",
           "sheet 2: the song's ranges, then the parts between locators with their start and length; no selection, no tick");
     side.partList.onToggle(0, false);
-    side.partList.onToggle(4, true);
+    side.partList.mouseDown(pressAt(side.partList, {30.f, static_cast<float>(3 * ExportTickList::kPitch + 4)}));
+    check(exportPartsOn(b).empty(), "a click on the heading Between locators ticks nothing");
+    side.partList.mouseDown(pressAt(side.partList, {30.f, static_cast<float>(3 * ExportTickList::kPitch +
+                                                                          ExportTickList::kHeading + 4)}));
+    check(exportPartsOn(b).size() == 1 && exportPartsOn(b)[0]->name == "Intro", "a click on a part ticks it");
     side.partList.onToggle(6, true);
     check(exportPartsOn(b).size() == 2 && exportPartsOn(b)[0]->name == "Intro" && exportPartsOn(b)[1]->name == "Outro",
           "a tick on a part exports it");
@@ -24448,6 +24477,30 @@ void exportAdvanced(const std::filesystem::path &dir) {
           "an MP3 card says it cannot be written yet, by its name");
     side.cards.onToggle(1);
     check(page.exportButton.isEnabled() && exportFormatsOn(b).size() == 1, "an unticked card is not written");
+    side.edit(0);
+    side.cardLoudness.setSelectedId(3, juce::sendNotificationSync);
+    side.cardPeak.setText("2", false);
+    side.cardPeak.onTextChange();
+    side.cardDone.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(),
+                        "\"WAV 24 bit\": the true peak ceiling is a level from -12 to 0 dBTP.") != page.refusals().end(),
+          "a card's ceiling out of range is refused by its reason, not left at its old value");
+    {
+        auto &first = page.choices().batch.formats[0];
+        const_cast<ExportFormat &>(first).normalization.targetLufs = -18;
+        side.edit(0);
+        check(side.cardLoudness.getText() == "-18.0 LUFS" && side.cardPeak.getText() == "2.0 dBTP",
+              "a card's own loudness target, which the list lacks, is offered as it is");
+        side.cardPeak.setText("-1 dBTP", false);
+        side.cardPeak.onTextChange();
+        side.cardDone.onClick();
+        check(page.choices().batch.formats[0].normalization.targetLufs == -18 && page.exportButton.isEnabled(),
+              "and kept when the card is edited");
+        side.edit(0);
+        side.cardLoudness.setSelectedId(1, juce::sendNotificationSync);
+        side.cardDone.onClick();
+    }
     // The name: a token out, Date refused, a separator in turn.
     side.name.clickAdd(0); // Date
     check(!page.exportButton.isEnabled() &&
@@ -24471,13 +24524,37 @@ void exportAdvanced(const std::filesystem::path &dir) {
     // The jobs: one for each source, part and format, into the folder, named by the pattern.
     const engine::TempoMap tempo{{{0, 120}}};
     const auto jobs = exportJobs(page.choices(), dir / "Norway" / "Norway.adi", dir / "unused.wav", tempo);
-    check(jobs.size() == 4 && jobs[0].directory == dir / "Norway" && jobs[0].nameTemplate == "{project}_Intro_{track}" &&
-              jobs[0].source.trackId == 7 && jobs[1].nameTemplate == "{project}_Outro_{track}" &&
+    check(jobs.size() == 4 && jobs[0].directory == dir / "Norway" && jobs[0].nameTemplate == "Norway_Intro_Drums" &&
+              jobs[0].source.trackId == 7 && jobs[1].nameTemplate == "Norway_Outro_Drums" &&
               jobs[2].source.trackId == 9 && jobs[0].collision == render::Collision::Fail && !jobs[0].exactPcmFilename &&
               jobs[0].session.sampleRate == 48000 && jobs[1].beginSample == exportSample(tempo, 8 * bar, 48000),
-          "sheet 2: one job for each source, part and format, into the folder; Stop when a file exists");
+          "sheet 2: one job for each source, part and format, into the folder, named as the list shows; Stop when "
+          "a file exists");
+    // Two files that would take one name are refused by that name: two locators named alike, two tracks.
+    {
+        ExportChoices twice = page.choices();
+        twice.batch.parts[5].name = "Intro"; // "Outro" renamed as the first part
+        check(exportBatchRefusals(twice) == std::vector<std::string>{"Two files would be named Norway_Intro_Drums.wav. "
+                                                                    "Rename a locator, a format or a track, or add "
+                                                                    "Number to the name."},
+              "sheet 2: two parts of one name would write one file twice, and say so by its name");
+        twice.batch.pattern.push_back({ExportNamePart::Kind::Text, "_"});
+        twice.batch.pattern.push_back({ExportNamePart::Kind::Number, {}});
+        const auto numbered = exportBatchFileNames(twice.batch, {}, nullptr);
+        check(exportBatchRefusals(twice).empty() && numbered.size() == 4 && numbered[0] == "Norway_Intro_Drums_1.wav" &&
+                  numbered[1] == "Norway_Intro_Drums_2.wav",
+              "Number tells them apart, the file's place in the run");
+        twice = page.choices();
+        twice.batch.names = {{7, "Bass"}, {9, "bass"}};
+        check(!exportBatchRefusals(twice).empty(), "names that differ only in case are one name to a file system");
+        twice = page.choices();
+        twice.batch.leftOut = twice.batch.sources;
+        check(exportBatchRefusals(twice) == std::vector<std::string>{"Every ticked line is left out (named under Before "
+                                                                    "it starts). Tick another."},
+              "every ticked line left out leaves nothing to export, and says so");
+    }
     // ADR-0270 d2: a source that cannot be rendered is left out by name, and Export goes on.
-    notices = {{"Bass sends MIDI to hardware and needs real-time rendering. Its 2 files are left out.", false, 9}};
+    notices = {{"Bass is left out (2 files): Bass sends MIDI to hardware and needs real-time rendering.", false, 9}};
     side.onChange();
     check(page.exportButton.isEnabled() && page.exportButton.getButtonText() == "Export 2 files" &&
               page.notes().size() == 1 && b.leftOut == std::vector<std::int64_t>{9} &&
@@ -24520,6 +24597,20 @@ void exportAdvanced(const std::filesystem::path &dir) {
           "a preset of another version is not applied");
     reread.load("not a preset file");
     check(reread.names().empty(), "a file that cannot be read gives no presets");
+    side.edit(0);
+    page.preset.setSelectedId(0, juce::dontSendNotification);
+    page.preset.setSelectedId(1, juce::sendNotificationSync);
+    check(side.editing() == -1 && side.cardView.isVisible(), "a preset closes a card open in the editor");
+    {
+        ExportPreferences remembered;
+        remembered.remember(page.choices());
+        remembered.forgetTrack();
+        settings::AppSettings fresh(appdata::App::Daw, dir / "export-advanced-settings.json");
+        fresh.setLogUserChanges(false);
+        const auto next = remembered.open(ExportChoices{}, fresh);
+        check(next.batch.sources.empty() && next.batch.folder.empty() && next.batch.advanced && !next.batch.formats.empty(),
+              "a new song starts without the last song's lines and folder; its cards and name carry on");
+    }
     // Back to Simple: the sheet 1 page, as it was.
     page.side.setChoice(0, juce::sendNotificationSync);
     check(!page.isAdvanced() && page.getWidth() == ExportPage::kWidth && page.renderedTrack.isVisible() && !side.isVisible() &&

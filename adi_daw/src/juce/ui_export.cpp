@@ -173,6 +173,11 @@ std::filesystem::path writeExportList(const std::filesystem::path &folder, const
     }
     return file;
 }
+std::function<std::string(std::int64_t)> exportTempoText(const ExportSurroundings &around) {
+    if (!around.tempoAt)
+        return {};
+    return [tempoAt = around.tempoAt](std::int64_t tick) { return textproj::renderF64(tempoAt(tick)); };
+}
 // --- OneOfChoice -------------------------------------------------------------------------------------------
 OneOfChoice::OneOfChoice(juce::StringArray labels)
     : labels_(std::move(labels)), enabled_(static_cast<std::size_t>(labels_.size()), true) {
@@ -517,11 +522,25 @@ void ExportPage::seedBatch() {
     // its file as the one format card, its folder; what an earlier page or a preset held stays.
     auto &b = choices_.batch;
     b.projectRate = around_.projectRate > 0 ? around_.projectRate : choices_.sampleRate;
+    // The names the files take: the song's and the lines' as the page shows them.
+    b.song = around_.songName;
+    b.names.clear();
+    for (const auto &t : tracks_)
+        b.names.emplace_back(t.id, t.id == 0 ? std::string("Main") : t.name);
+    // A line remembered from an earlier page that this song lacks, or that has nothing to render, is dropped.
+    const auto usable = [this](std::int64_t id) {
+        return std::any_of(tracks_.begin(), tracks_.end(), [id](const ExportTrack &t) {
+            return t.id == id && (t.hasAudio || t.hardwareMidi);
+        });
+    };
+    b.sources.erase(std::remove_if(b.sources.begin(), b.sources.end(), [&](std::int64_t id) { return !usable(id); }),
+                    b.sources.end());
+    b.leftOut.clear();
     if (b.sources.empty()) {
-        if (choices_.tracks == ExportTracks::One)
-            b.sources.push_back(choices_.track);
-        else
+        if (choices_.tracks != ExportTracks::One)
             b.sources = choices_.stemTracks;
+        else if (usable(choices_.track))
+            b.sources.push_back(choices_.track);
     }
     std::vector<ExportPart> parts{{"Whole song", around_.song ? around_.song->start : 0, around_.song ? around_.song->length : 0, false},
                                   {"The loop", around_.loop ? around_.loop->start : 0, around_.loop ? around_.loop->length : 0, false},
@@ -598,6 +617,8 @@ void ExportPage::showSide() {
         setSize(kWidth, kHeight);
     resized();
     repaint();
+    if (onSizeChanged)
+        onSizeChanged();
 }
 void ExportPage::setFolder(std::filesystem::path folder) {
     choices_.batch.folder = std::move(folder);
@@ -760,7 +781,7 @@ void ExportPage::judge() {
                     choices_.batch.leftOut.push_back(*notice.leavesOut);
                 (notice.blocks && !notice.leavesOut ? blocking : notes_).push_back(std::move(notice.text));
             }
-        refusals_ = exportBatchRefusals(choices_);
+        refusals_ = exportBatchRefusals(choices_, exportTempoText(around_));
         refusals_.insert(refusals_.end(), blocking.begin(), blocking.end());
         notes_.insert(notes_.end(), problems_.begin(), problems_.end());
         const auto files = exportFileCount(choices_.batch);
@@ -1119,9 +1140,19 @@ AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Com
         setAssociatedComponent(owner);
     }
     setResizable(false, false);
-    setContentOwned(page.release(), true);
-    if (native)
+    auto *content = page.release();
+    setContentOwned(content, true);
+    if (native) {
         centreAroundComponent(owner, getWidth(), getHeight());
+        // The advanced side is 1872 wide: the window centres again on ADI's and stays on that screen.
+        content->onSizeChanged = [this, owned = juce::Component::SafePointer<juce::Component>(owner)] {
+            if (owned == nullptr)
+                return;
+            centreAroundComponent(owned, getWidth(), getHeight());
+            if (const auto *display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(owned->getScreenBounds()))
+                setBounds(getBounds().constrainedWithin(display->userBounds.toNearestInt()));
+        };
+    }
 }
 void AudioExportWindow::closeButtonPressed() {
     if (onClose)

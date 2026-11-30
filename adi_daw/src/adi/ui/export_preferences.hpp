@@ -49,6 +49,10 @@ class ExportPreferences {
             last_->track = 0;
             last_->tracks = ExportTracks::One;
             last_->stemTracks.clear();
+            // The advanced side's lines and folder are the song's; its cards, parts and name carry on.
+            last_->batch.sources.clear();
+            last_->batch.leftOut.clear();
+            last_->batch.folder.clear();
             last_->batchAdmissionTracks.clear();
         }
     }
