@@ -3885,7 +3885,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (progress.phase == media::ArchivePhase::WriteArchive && !archive->checkpoint.exchange(true))
                     archive->watchdog.store(!archive->resume.try_acquire_for(std::chrono::seconds(3)));
             }});
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            // Ten seconds bounds a hang, and the loop ends as soon as the worker is held. Two seconds failed
+            // on a loaded machine: the worker had not yet reached its first ZIP checkpoint.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             while (exportResult_.valid() && !archive->checkpoint.load() && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const bool held = archive->checkpoint.load();
@@ -3897,7 +3899,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             archive->resume.release();
             if (exportResult_.valid()) {
-                exportResult_.wait_for(std::chrono::seconds(2));
+                exportResult_.wait_for(std::chrono::seconds(10));
                 pollCollectAndExport();
             }
             check(!export_.joinable(), "the held archive finishes after release");

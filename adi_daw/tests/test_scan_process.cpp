@@ -4,6 +4,7 @@
 #include "temp_directory.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,25 @@ void markWhenReleased(const fs::path& marker,const fs::path& release) {
     while(std::chrono::steady_clock::now()<limit && !fs::exists(release,ignored))std::this_thread::sleep_for(5ms);
     std::ofstream(marker)<<"escaped";
 }
+// Starts one descendant of a fixture child that waits for argv[4] and then
+// writes argv[3]. False when the system would not start it.
+bool startDescendant(char** argv) {
+#if defined(_WIN32)
+    // Intentionally bypass the runner in this controlled child so the
+    // grandchild inherits its job, as a plug-in's helper normally does.
+    const auto self=fs::absolute(fromUtf8(argv[0])).wstring();
+    const auto marker=fromUtf8(argv[3]).wstring();
+    const auto release=fromUtf8(argv[4]).wstring();
+    std::wstring command=L"\""+self+L"\" --fixture delayed-marker \""+marker+L"\" \""+release+L"\"";
+    STARTUPINFOW startup{};startup.cb=sizeof startup;PROCESS_INFORMATION info{};
+    if(!CreateProcessW(self.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&info))return false;
+    CloseHandle(info.hThread);CloseHandle(info.hProcess);
+#else
+    const pid_t child=fork();if(child<0)return false;
+    if(child==0){markWhenReleased(fromUtf8(argv[3]),fromUtf8(argv[4]));_exit(0);}
+#endif
+    return true;
+}
 int fixture(int argc, char** argv) {
     const std::string mode = argc > 2 ? argv[2] : "";
     if(mode=="echo") {for(int i=3;i<argc;++i)std::printf("%zu:%s\n",std::strlen(argv[i]),argv[i]);return 0;}
@@ -92,22 +112,26 @@ int fixture(int argc, char** argv) {
     if(mode=="delayed-marker") {if(argc<5)return 91;markWhenReleased(fromUtf8(argv[3]),fromUtf8(argv[4]));return 0;}
     if(mode=="tree" || mode=="exit-tree") {
         if(argc<5)return 91;
-#if defined(_WIN32)
-        // Intentionally bypass the runner in this controlled child so the
-        // grandchild inherits its job, as a plug-in's helper normally does.
-        const auto self=fs::absolute(fromUtf8(argv[0])).wstring();
-        const auto marker=fromUtf8(argv[3]).wstring();
-        const auto release=fromUtf8(argv[4]).wstring();
-        std::wstring command=L"\""+self+L"\" --fixture delayed-marker \""+marker+L"\" \""+release+L"\"";
-        STARTUPINFOW startup{};startup.cb=sizeof startup;PROCESS_INFORMATION info{};
-        if(!CreateProcessW(self.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&info))return 90;
-        CloseHandle(info.hThread);CloseHandle(info.hProcess);
-#else
-        const pid_t child=fork();if(child<0)return 90;
-        if(child==0){markWhenReleased(fromUtf8(argv[3]),fromUtf8(argv[4]));_exit(0);}
-#endif
+        if(!startDescendant(argv))return 90;
         std::printf("ready");std::fflush(stdout);
         if(mode=="tree") std::this_thread::sleep_for(10s);
+        return 0;
+    }
+    if(mode=="fork-storm") {
+        // Starts descendants one after another with no pause, and prints a
+        // byte before each, so a runner that ends this process on an output
+        // limit does it while a descendant is being made. The count is
+        // bounded so nothing runs away should the runner never come; the last
+        // bytes pass the limit even when no descendant could be started.
+        if(argc<5)return 91;
+#if defined(_WIN32)
+        const unsigned most=16;
+#else
+        const unsigned most=128;
+#endif
+        for(unsigned made=0;made<most;++made) {std::fputc('f',stdout);std::fflush(stdout);if(!startDescendant(argv))break;}
+        std::fputs("ffff",stdout);std::fflush(stdout);
+        std::this_thread::sleep_for(10s);
         return 0;
     }
     return 91;
@@ -196,12 +220,38 @@ void contract(const fs::path& self) {
     }
     const auto exitMarker=temp.path()/"exit marker",exitRelease=temp.path()/"exit release";
     const auto exitTree=runProcess(self,{"--fixture","exit-tree",utf8(exitMarker),utf8(exitRelease)});
+    // A kill that arrives while a member of the tree is making a process must
+    // leave nothing alive either. The 80 ms deadline above can meet that
+    // moment only by chance. That is the reading of its failures on macOS CI
+    // of 25 to 30 November; it was not reproduced on a Mac. Here the child
+    // never stops making descendants and prints a byte before each, and the
+    // runner kills on the fourth byte: no deadline sets the moment, the kill
+    // follows the child's own progress and finds it making a process. A round
+    // whose kill falls between two descendants, or after the last of them,
+    // proves nothing and passes, hence several rounds.
+    const auto stormMarker=temp.path()/"storm marker",stormRelease=temp.path()/"storm release";
+    unsigned stormOther=0;
+    for(unsigned round=0;round<8;++round) {
+        options={};options.maximumOutput=3;
+        if(runProcess(self,{"--fixture","fork-storm",utf8(stormMarker),utf8(stormRelease)},options).status!=ProcessStatus::OutputLimit)++stormOther;
+    }
     for(const auto& release:releases)std::ofstream(release)<<"go";
     std::ofstream(exitRelease)<<"go";
+    std::ofstream(stormRelease)<<"go";
     std::this_thread::sleep_for(500ms);
     bool treeEscaped=false;for(const auto& marker:markers)treeEscaped=treeEscaped||fs::exists(marker);
-    check(tree.status==ProcessStatus::TimedOut && tree.output=="ready" && !treeEscaped,"timeout terminates child descendants as well as their inherited output writer");
+    const bool treeEnded=tree.status==ProcessStatus::TimedOut && tree.output=="ready" && !treeEscaped;
+    check(treeEnded,"timeout terminates child descendants as well as their inherited output writer");
+    if(!treeEnded) {
+        // The label covers three conditions; say which one it was.
+        std::printf("  last of %zu attempts: status %d, %zu output bytes; markers written by attempt:",markers.size(),static_cast<int>(tree.status),tree.output.size());
+        for(std::size_t attempt=0;attempt<markers.size();++attempt)if(fs::exists(markers[attempt]))std::printf(" %zu",attempt);
+        std::printf("\n");
+    }
     check(exitTree.succeeded() && exitTree.output=="ready" && !fs::exists(exitMarker),"normal exit terminates remaining descendants without waiting for inherited-pipe EOF");
+    const bool stormEscaped=fs::exists(stormMarker);
+    check(stormOther==0 && !stormEscaped,"a kill that lands while the child is starting descendants leaves none of them alive");
+    if(stormOther!=0 || stormEscaped)std::printf("  %u of 8 rounds ended otherwise than on the output limit; a descendant %s\n",stormOther,stormEscaped?"lived to write the marker":"did not live");
 #if defined(_WIN32)
     DWORD handlesBefore=0;GetProcessHandleCount(GetCurrentProcess(),&handlesBefore);
 #endif
@@ -224,6 +274,25 @@ void contract(const fs::path& self) {
 #else
     int status=0;errno=0;const auto remaining=waitpid(-1,&status,WNOHANG);
     check(remaining==-1 && errno==ECHILD,"all directly spawned children are reaped, including failed runs");
+#if !defined(__linux__)
+    {
+        // Outside Linux the runner signals a child's group until kill() finds
+        // no live member, with the exited child kept unreaped meanwhile. That
+        // ends at once only because kill() does not count such a process as a
+        // member. Were the system to change that, every run would last about
+        // a second longer and nothing else would say why.
+        const pid_t probe=fork();
+        if(probe==0){setpgid(0,0);_exit(0);}
+        bool uncounted=false;
+        if(probe>0) {
+            siginfo_t ended{};
+            while(waitid(P_PID,static_cast<id_t>(probe),&ended,WEXITED|WNOWAIT)!=0 && errno==EINTR){}
+            uncounted=::kill(-probe,SIGKILL)!=0;
+            while(waitpid(probe,&status,0)<0 && errno==EINTR){}
+        }
+        check(uncounted,"kill() finds no member in a group whose only process has exited and is not yet reaped");
+    }
+#endif
 #endif
 }
 } // namespace

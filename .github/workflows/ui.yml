@@ -75,13 +75,53 @@ jobs:
             echo "ADI_UI_BUILD=$RUNNER_TEMP/adi-ui" >> "$GITHUB_ENV"
           fi
       - name: Build root window and UI test tiers
+        id: build
         run: |
           cmake -S adi_daw -B "$ADI_UI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON
           cmake --build "$ADI_UI_BUILD" --target adi_app adi_ui_shell_tests adi_ui_window_state_tests adi_ui_document_tests adi_ui_stack_model_tests adi_ui_shared_analysis_tests adi_ui_shared_spectrum_tests adi_ui_mix_functions_tests adi_ui_eq_pages_tests adi_ui_param_capture_tests adi_mix_document_tests adi_mix_pipeline_document_tests adi_mix_limiter_tests adi_mix_limiter_owner_tests adi_mix_clip_tests adi_mix_limit_chain_tests adi_mix_functions_tests adi_mix_render_intent_tests adi_mix_pdc_pin_tests adi_mix_eq_tests adi_mix_eq_host_tests adi_mix_eq_pipeline_tests adi_mix_parameter_feed_tests adi_analyser_taps_tests adi_ui_analysis_comparison_tests adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_triggered_scope_tests --parallel 2
+      # THE FILTER AND ITS COUNT. The list of tests is written by hand, so the
+      # number of tests it must find is written beside it. A renamed test, or a
+      # target that stopped registering its test, makes the list match fewer:
+      # the step then fails before it runs anything. --no-tests=error is the
+      # same rule for a list that matches nothing. adi_ui_microphone_usage_tests
+      # exists only on macOS, which is why that leg counts one more.
+      # tools/validate_ci.py check [6] reads this filter: a window test that no
+      # filter names fails the validators.
       - name: Peerless software renders and synthesised keyboard events
         run: |
+          set -euo pipefail
+          re='^adi_(ui_(shell|window_state|document|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$'
+          case "$RUNNER_OS" in
+            macOS) want=28 ;;
+            *)     want=27 ;;
+          esac
+          n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne "$want" ]; then
+            echo "::error::expected $want window tests to match, found $n"
+            exit 1
+          fi
           # An unset DISPLAY deliberately proves the Linux offscreen path.
-          env -u DISPLAY ctest --test-dir "$ADI_UI_BUILD" -C Debug -R '^adi_(ui_(shell|window_state|document|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$' --output-on-failure
+          env -u DISPLAY ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
+      # The four Export checks start the real program with a probe argument
+      # (tests/run_quit_export_probe.cmake): Export while quitting, a dropped
+      # audio block, the doors that exclude one another, and a batch with MIDI.
+      # No standing check ran them before 30 November. They need adi_app and
+      # adi_ui_document_tests, which the build step above already builds.
+      # Windows first, where the build PC proved them; macOS and Linux are owed.
+      # They run although a window test above failed: a red test step must not
+      # hide these. They do not run when the build failed or the run was
+      # cancelled.
+      - name: The four Export checks, in the real program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
+        run: |
+          set -euo pipefail
+          re='^adi_ui_(quit_export|export_drop|export_doors|export_batch_midi)_tests$'
+          n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
+          if [ "$n" -ne 4 ]; then
+            echo "::error::expected 4 Export checks to match, found $n"
+            exit 1
+          fi
+          ctest --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
       - name: Windows native window smoke (no audio device)
         if: runner.os == 'Windows'
         shell: pwsh

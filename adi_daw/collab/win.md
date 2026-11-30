@@ -6,6 +6,44 @@ Only the `win` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-11-30 — main was red on macOS for three days and nobody saw it: the repair (#857), a second deep check, and the landing rules of 30 November
+
+**What happened.** From the merge of #830 (28 November, 00:10 UTC) main's own check run was red on macOS, and for three days nobody saw it. The two heavy macOS legs run only on a push to main, or on a pull request that carries the label `full-ci`. Win read each pull request's checks, which were green without those legs, and never read main's own run. Nine landing stacks, #838 to #856, went onto a red main in those days.
+
+**Win's wrong reading.** The director's Mac showed the same failures on 29 November. Win first blamed a full disk. That was wrong: the faults were in the code and in the tests, and main's own run had been saying so since the 28th.
+
+**The repair, #857** (merged 30 November, 10:21 UTC, `787c4ebe3`). The agent log's folder path on the Mac. The plug-in fixture, built as a bundle on the Mac. A discovery test's payload size. An export test's comparison of two paths. Waits that follow progress instead of a fixed time. A download that retries and says why it failed.
+
+**Main's own run on that merge, leg by leg** (run 46399176291, read at 11:25 UTC by the reviewer of this stack). **Main is not green yet.**
+- Passed: the heavy macOS test leg, which was red at #855 and #856; both plug-in legs; every other Linux leg; the window-test run.
+- Failed, on one test of 370: the strict macOS leg, on `adi_scan_process_tests` ("timeout terminates child descendants as well as their inherited output writer"). This leg was red at #855 and #856 too; which test failed there was not read.
+- Failed, on one test of 370: the strict Clang leg on Linux, on `adi_param_live_replay_tests` ("shared ring writer exclusion accounts for every accepted or explicitly refused concurrent publication"). This leg was green at #855 and #856.
+- Not finished: the Windows test leg. Its build took 45 minutes, and its tests were still running 64 minutes after the merge.
+
+Both strict legs passed on the pull request's own run of the same change (head `1c80b1979`). The first is DF-E80's test: the same check failed once on macOS on 25 November, and its row said "sooner if it fails again". It did, and the row now says so. The second has no row and reads as a test that fails sometimes, which nobody has shown yet: by rule 4 below this is the line that names it, and a second failure opens a row. An earlier wording of this entry said main was red "until #857". It was written before main's own run was read, which is the mistake this entry is about.
+
+**A second deep check, the same day.** 58 readers went through what the project's own checks do not see. Its findings in short: main may stay red and nothing stops a landing; eight finished suites of the plug-in build ran in no standing check; no check builds the optimised version; reruns left no record; and the fault list said "on main" for fixes that wait on branches. Its fixes are being made today, in three places: the landing tool, the checks, and the registers.
+
+**The registers, corrected in this stack.** They now say what is true on main.
+- `docs/SANITY-CHECK.md`: SC-22 is Partial, not fixed. Overdubs in a loop and takes from the song's start still land late on main; the fix waits on `basics/review-recording-chain` and is reworked first, because the gemini seat's review of 28 November found parts of it wrong. Partial too: SC-157 (backups), SC-245 (the Monitor Off half is switched off), SC-254 (a take cut off by a full disk), SC-266 (no track shows its load), SC-470 (the button after an export still opens the system's folder, against ADR-0275 d3) and SC-107 (the installer's files are on main, with no check). Notes on the rows whose follow-ups wait on branches: SC-27, SC-149, SC-167, SC-169, SC-232, SC-233, SC-236, SC-237, SC-252, SC-261, SC-280, SC-313, SC-404, SC-450, and on the eight rows whose proof ran in no check. One new row, SC-486: Delete Clip leaves the clip's own lanes and mappings behind. The paragraph that said every "on main" row was "built and tested on every platform" is struck: it was not true.
+- `docs/DEFERRED.md`: DF-E104 to DF-E108 hold the gemini seat's findings of 28 November, each marked with what win verified. DF-E109: the Undo tests that fail on purpose, and their owner. DF-E110: the Undo history test that became about 5.7 times slower and had its time limit raised; the tracks seat finds the cause. DF-E111: the eight suites. DF-E112: the acceptance step that fails under load. DF-E113: the Mac half of the VST3 acceptance. DF-E114: the optimised build. DF-W72: the plug-in window test that failed again and again, and the reruns nobody recorded. DF-R12: the installers. DF-R5 and DF-E71 are closed; their work was on main already.
+- `docs/AWAITING.md`: rows 32 to 51, the questions for the director that sat only in session logs since 28 November. Two of them are sentences a user would see that were built before his yes. The review of this stack found that five of the rows asked what he had answered already: rows 48 and 50 are struck with the entries that answer them, and rows 35, 46 and 51 each lost one point. The sessions' logs still ask; win answers them there.
+- `collab/SEATS.md`: corrected where the branches and logs prove it. The "Last entry" column was not read again for every row: the logs of the server seat, the held agent and server chains, the test queue, the integrator, the Windows checker and the Session View window have newer entries than their rows say.
+
+**The landing rules of 30 November.**
+1. A landing pull request carries the label `full-ci`. A label given when the pull request is opened does not reach its first run, so an empty commit follows, and both heavy macOS legs are confirmed present in the run before anything lands.
+2. After every landing win reads main's own run on the merge commit and reports it leg by leg.
+3. A failure on the director's Mac is never explained by disk or load before main's own run has been read.
+4. A rerun needs a line here that names the failing test. A second failure of the same test opens a row.
+5. The landing tool refuses to land on a red main, with one marked exception: the pull request that repairs it.
+
+**For the seats, read first.**
+- **Every seat.** "On main" in the fault list means the fix is merged. It does not mean every platform ran its tests. If your row's proof is a suite, say in your log which check runs it.
+- **The tracks seat.** DF-E110 is yours: find what made `adi_history_retention_fuzz_tests` slow between `39eb77ed8` and `17faaa0ea`, then the time limit goes back.
+- **Whoever takes the recording chain.** Read DF-E104 before anything else. The chain does not land as it is.
+
+**Next free:** DF-E115, DF-W73, DF-R13, DF-M83, DF-C11; SC-487; AWAITING row 52. The decision entry for this work is the lead's and is not written here.
+
 ## 2026-11-29 — the audit he ordered: what slipped after the log, and the catch-up (ADR-0274)
 
 **Why.** Win put to the director's outside panel, and then to him, "what the agent in a song is for" and a choice about generating music. He had ruled it on 26 November (ADR-0257 d7 to d10). His words: "what happened to all of that ?", then: "please do the deepest sanity check you can to make sure what just happened will not happen again". It was not one slip: in the same two days win had also said from memory, and wrongly, that the undo cap was not ruled and that ADI's stretcher is all its own.

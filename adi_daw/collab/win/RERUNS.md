@@ -1,0 +1,53 @@
+# Reruns
+
+A rerun hides a failure. The job goes green, the pull request lands, and nobody can say later which
+test failed or how often. From 25 to 30 November eleven runs were rerun. One of them left a note
+at the time. Seven failures of one window test went by before anyone counted them.
+
+## The rule (the landing rules of 30 November)
+
+1. **A rerun needs one line here first.** The line names the run, the leg and the failing test.
+   Write it before the rerun, not after: the first attempt's log is the proof, and it is the one
+   people stop reading once the job is green.
+2. **A second failure of the same test opens a register row.** Look the test up in this file
+   before the rerun. If it is here already, on any leg, any pull request or main, it is not bad
+   luck any more. It gets a row in `docs/DEFERRED.md` (or `docs/SANITY-CHECK.md` when the fault is
+   in what a user sees) with an owner, and the row's id goes in the last cell here.
+3. **A failure with no test is still a line.** A runner that died, a job GitHub cancelled, a
+   download that failed: write "none" and what the job said. Two of those on the same step are a
+   second failure too.
+4. **Main counts.** A red leg on main's own run gets its line even when nobody reruns it.
+
+`tools/land_top.sh` prints the line. When it stops on a failed check it prints the row with its
+last cell left as WHAT WAS DONE. When it reruns a job itself (a runner fault, a cancelled job, once
+each) it prints the row filled in. Paste it here. `python -I tools/land_read.py why --repo
+arieladi/Adi --label '#N' <job URL>` prints the same for any job.
+
+## The table
+
+Newest at the bottom. "Run" is the run's id: `gh run view <id> --repo arieladi/Adi --attempt 1`
+shows the attempt that failed.
+
+| Date | Pull request or main | Run | Leg | Failing test | What was done |
+|---|---|---|---|---|---|
+| 2026-11-25 | main, the merge of #745 | 45585557212 | macos arm64+x86_64 · apple clang · libc++ | adi_scan_process_tests: "timeout terminates child descendants as well as their inherited output writer" | Rerun, attempt 2 passed. Recorded at the time as DF-E80. |
+| 2026-11-25 | #773 | 45704290609 | the whole adi_daw run | none: the run was cancelled by hand before a build leg started, rerun, and cancelled again | No line was written. |
+| 2026-11-28 | main, the merge of #845 | 46150771099 | GUI shell / windows-latest | adi_ui_shell_tests: "JUCE's always-on-top makes a window topmost over every program" | Not rerun. Main's Step 7 UI stayed red on this commit. No line was written. |
+| 2026-11-28 | #846 | 46161858597 | GUI shell / windows-latest | adi_ui_shell_tests: the same check | Rerun, attempt 2 passed, #846 merged. No line was written. Second failure of this test: no row was opened. |
+| 2026-11-28 | #846 | 46176230332 | four adi_daw legs: zero warnings + hardened libstdc++ (clang); JUCE on · windows x86_64 · msvc; ubuntu x86_64 · clang · libstdc++; windows x86_64 · msvc · ms stl | none: GitHub cancelled the four jobs, and none left a log | Rerun the next day, attempt 2 passed. No line was written. |
+| 2026-11-29 | main, the merge of #848 | 46242129740 | GUI shell / windows-latest | adi_ui_shell_tests: the same check | Not rerun. No line was written. |
+| 2026-11-29 | #849 | 46245440923 | GUI shell / windows-latest | adi_ui_shell_tests: the same check | Rerun, attempt 2 passed, #849 merged. No line was written. |
+| 2026-11-29 | #850 | 46260907598 | GUI shell / windows-latest | adi_ui_shell_tests: the same check | Rerun, attempt 2 passed, #850 merged. No line was written. |
+| 2026-11-29 | main, the merge of #853 | 46283729967 | GUI shell / windows-latest | adi_ui_shell_tests: "SC-313: the hidden editor starts unowned and desktop-wide topmost" and "SC-313: a peerless owner leaves the native state intact for the fallback" | Not rerun. No line was written. |
+| 2026-11-29 | #854 | 46285566292 | GUI shell / windows-latest | adi_ui_shell_tests: the same two SC-313 checks | Rerun, attempt 2 passed, #854 merged. No line was written. Two commits for SC-313 are on main since (edd5337e7, d6dfa7486). Seventh failure of this test: a register row is owed. |
+| 2026-11-29 | #854 | 46285566293 | zero warnings + hardened libstdc++ (gcc) | adi_link_playback_tests: "peer change publishes already requested streaming source pages", "Link Warp playback advances without an extra locate or tempo preparation", "warped repeats follow the new peer tempo within method tolerance" | Rerun, attempt 2 passed, #854 merged. No line was written. |
+| 2026-11-29 | a side branch with no pull request (verify/audio-files-ordered-retraction-msvc) | 46304902716 | full-headless (song-package, 2), workflow "Ordered song media verification" | adi_collect_export_tests, adi_media_reachability_fuzz_tests | Rerun, attempt 2 passed. Not a landing. No line was written. |
+| 2026-11-30 | #857 | 46386253189 | operator new suites (gcc · ASan) | adi_warp_playback_tests: "a reopened project reuses the complete prepared warp" | Rerun, attempt 2 passed, #857 merged. No line was written. |
+| 2026-11-30 | main, the merge of #857 | 46399176291 | zero warnings + hardened libc++ (apple clang) | adi_scan_process_tests: "timeout terminates child descendants as well as their inherited output writer" | Rerun the same day (attempt 2 started 11:36 UTC). Second failure of this test (the first is the top line): DF-E80 is its row, and its "sooner if it fails again" has come. Attempt 2 passed. Diagnosed the same day as a fault of ADI on macOS, not of the test: one kill of the scan's process group can pass over a process that is still being made. Fixed in `11ed4e14a`, with a check aimed at that moment (`6c2f02479`). |
+| 2026-11-30 | main, the merge of #857 | 46399176291 | zero warnings + hardened libstdc++ (clang) | adi_param_live_replay_tests: "shared ring writer exclusion accounts for every accepted or explicitly refused concurrent publication" | Rerun the same day with the leg above. First failure on record. Attempt 2 passed. Diagnosed the same day as a fault of the test: it asked that each of two free-running writers be accepted at least once, which the ring does not promise. The test is rewritten in `92bb4f708`. |
+| 2026-11-30 | #858 | 46435747602 | windows x86_64 · msvc · ms stl | adi_ui_document_tests: "opening yields to the owner between slow plug-in loads" | Not rerun. The test compared the longest owner turn with a third of the wall time; the longest turn is the project's opening, not a load. Its fix was already written on basics/review-saving-chain (69c310c69, 29 November) and is taken onto #858 as 822d7f6b6: no turn may make more than one loader call. |
+| 2026-11-30 | #858 | 46435747602 | zero warnings + hardened libc++ (apple clang) | none: the job never started ("not acquired by a runner", GitHub's macOS capacity) | Not a test failure. Runs again with the push of 822d7f6b6. |
+
+Every line above was written on 30 November from GitHub's own record of each run's first attempt.
+Only the last two were written the day the leg failed. The lines from here on are written before
+the rerun.

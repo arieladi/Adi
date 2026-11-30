@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 extern char** environ;
 #endif
@@ -296,6 +297,36 @@ ProcessResult launch(const std::filesystem::path& executable,
         pid_t pid;
         ~ChildGuard() {
             ::kill(-pid, SIGKILL);
+#if !defined(__linux__)
+            // One kill of the group is not enough outside Linux. A member that
+            // is inside fork() or posix_spawn() when the group is signalled
+            // still finishes that call, and the process it makes joins the
+            // group unsignalled: macOS does not show a process to kill() until
+            // it is fully made. That is read from the kernel's source and fits
+            // the macOS CI failures of "timeout terminates child descendants",
+            // whose 80 ms deadline lands near the child's fork; it was not
+            // reproduced on a Mac.
+            // Linux needs none of this: there a fatal signal that is pending
+            // makes fork() fail, and both sides hold one lock.
+            //
+            // So signal the group again until kill() finds no live member. A
+            // member that is making a process is itself alive, so "no live
+            // member" also means no process is still on its way in. The child
+            // is waited for but not reaped first: as a zombie it keeps its PID,
+            // which is the group's ID, from being given to a stranger, and a
+            // zombie does not count as a member for kill() here (the scanner
+            // process test checks that the system still behaves so). With no
+            // descendant the second kill() fails at once and nothing waits.
+            // A descendant that will not die, stuck in the kernel, ends the
+            // sweep after about a second.
+            siginfo_t ended{};
+            while (waitid(P_PID, static_cast<id_t>(pid), &ended, WEXITED | WNOWAIT) != 0 &&
+                   errno == EINTR) {}
+            timespec pause{};
+            pause.tv_nsec = 1000000;
+            for (unsigned pass = 0; pass < 1000U && ::kill(-pid, SIGKILL) == 0; ++pass)
+                ::nanosleep(&pause, nullptr);
+#endif
             int status = 0;
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         }
