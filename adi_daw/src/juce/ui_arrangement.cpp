@@ -328,6 +328,9 @@ void ArrangementOverview::mouseMagnify(const juce::MouseEvent &e, float factor) 
     // The root places the Overview beside the Arrangement rather than inside it.
     view.mouseMagnify(e, factor);
 }
+void ArrangementOverview::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+    view.mouseWheelMove(e, w);
+}
 ScrubArea::ScrubArea(ArrangementView &v) : view(v) {
     setTitle("Scrub area");
     setTooltip("Click to play from that point. Click a time signature marker to select it; "
@@ -2577,7 +2580,7 @@ bool ArrangementView::edgeScroll(int x, int y, bool sideways, bool upAndDown) {
         root.mark(DirtySet::Layout);
     return moved;
 }
-void ArrangementView::wheel(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+void ArrangementView::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     const auto inLanes = e.getEventRelativeTo(&canvas);
     if (const auto zoom = wheelTimeZoom(e.mods); zoom != WheelTimeZoom::None) {
         const auto selected = zoom == WheelTimeZoom::Selection && root.commands().zoomOnSelection()
@@ -3567,9 +3570,6 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         repaint();
         view.root.moveTracks(dragged, (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
     }
-}
-void TrackHeaderList::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
-    view.wheel(e, w);
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
@@ -7568,10 +7568,6 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     if (view.geometry.selection.clip != c->id)
         view.selectClip(t->id, c->id);
     view.root.showClipView();
-}
-void ArrangementCanvas::mouseWheelMove(const juce::MouseEvent &e,
-                                       const juce::MouseWheelDetails &w) {
-    view.wheel(e, w);
 }
 std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automationKeyboardLane() const {
     if (!view.root.automationMode() || view.root.drawMode() || view.loopSelected ||

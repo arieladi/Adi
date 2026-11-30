@@ -12118,6 +12118,21 @@ void editorPinchZoom(AppCommands &commands, const std::filesystem::path &dir) {
     arrange.geometry.selection.marked = true;
     wheelNotches(arrange.canvas, arrange.geometry, 4., lanesAt, lanesAt.x, "Arrangement wheel notch");
     shiftWheel(arrange.canvas, arrange.geometry, lanesAt, 75., "Arrangement Shift-wheel");
+    const auto wheelForwarding = [&](juce::Component &component, juce::Point<float> at, std::string_view label) {
+        arrange.geometry.left = 4.;
+        arrange.geometry.scale = 64.;
+        const auto pointer = arrange.canvas.getLocalPoint(&component, at).x;
+        const auto tick = arrange.geometry.tick(pointer);
+        component.mouseWheelMove(pressAt(component, at, juce::ModifierKeys::commandModifier),
+                                 {0.f, nativeWheelNotch(), false, false, false});
+        check(std::abs(arrange.geometry.scale / 64. - 1.6) < 1e-9 && std::abs(arrange.geometry.x(tick) - pointer) < .01,
+              (std::string(label) + " forwards the wheel with the lane's time coordinates").c_str());
+    };
+    wheelForwarding(arrange.ruler, {anchorX, 6.f}, "Arrangement beat-time ruler");
+    wheelForwarding(arrange.scrub, {anchorX, 6.f}, "Arrangement scrub area");
+    wheelForwarding(arrange.overview, {anchorX, 6.f}, "Arrangement Overview");
+    wheelForwarding(arrange, {static_cast<float>(arrange.canvas.getX()) + anchorX,
+                              static_cast<float>(arrange.canvas.getBottom() + 4)}, "Arrangement elapsed ruler");
     arrange.geometry.selection = original;
     arrange.changed();
     const auto pinchArrangement = [&](juce::Component &component, juce::Point<float> at, std::string_view label) {

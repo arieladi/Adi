@@ -2747,7 +2747,7 @@ void MixerPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWhee
         return;
     }
     // The rows belong to the arrangement's lanes: the wheel scrolls both.
-    root.arrangement.wheel(e.getEventRelativeTo(&root.arrangement.canvas), w);
+    root.arrangement.mouseWheelMove(e, w);
 }
 MixerViewResizer::MixerViewResizer(AdiRootComponent &r) : root(r) {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);

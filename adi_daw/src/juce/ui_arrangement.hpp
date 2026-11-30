@@ -36,6 +36,7 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     void mouseMagnify(const juce::MouseEvent &, float) override;
+    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     // The span the overview draws, in ticks: the arrangement, or what is on screen if longer.
     std::int64_t span() const noexcept;
     // The outline around the visible part, in the overview's pixels.
@@ -171,7 +172,6 @@ class TrackHeaderList final : public juce::Component,
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseMove(const juce::MouseEvent &) override;
-    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool isInterestedInDragSource(const SourceDetails &) override;
     void itemDragEnter(const SourceDetails &details) override { itemDragMove(details); }
     void itemDragMove(const SourceDetails &) override;
@@ -274,7 +274,6 @@ class ArrangementCanvas final : public juce::Component,
     void mouseDoubleClick(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
-    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool keyPressed(const juce::KeyPress &) override;
     bool editMaterialSelection(bool deactivate);
     // Automation Mode (AU-01): each track's lane body, where its envelope is drawn and edited; the
@@ -735,6 +734,7 @@ class ArrangementView final : public juce::Component {
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseMagnify(const juce::MouseEvent &, float) override;
+    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     // The colour of the track at `position` down the rows: its own, an index into Live's palette
     // (ADR-0211), else the colour of its place, as Live's auto-assigned colours.
     juce::Colour colourFor(std::size_t position) const;
@@ -756,7 +756,6 @@ class ArrangementView final : public juce::Component {
     void changed();
     bool command(int);
     void fit(bool selection);
-    void wheel(const juce::MouseEvent &, const juce::MouseWheelDetails &);
     // Live scrolls the lanes while a track, a clip or a selection is dragged to their edge: the mouse
     // at `y` within kScrollEdge of the lanes' top, or above it, scrolls up; near the foot, or the
     // lanes' bottom, down; with `sideways`, at `x` near the left or right edge, back or on. The
