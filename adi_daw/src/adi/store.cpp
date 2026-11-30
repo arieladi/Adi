@@ -752,8 +752,10 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
         }
         effectiveReadOnly = true;
     }
+    const bool olderSupportedFormat = major == kSchemaMajor && minor < kSchemaMinor;
     if (!effectiveReadOnly && folderRejectsJournals(openPath)) {
-        err = StoreError::ProjectFolderReadOnly;
+        // An upgrade also needs to publish its safety copy in this folder.
+        err = olderSupportedFormat ? StoreError::MigrationBackupFailed : StoreError::ProjectFolderReadOnly;
         return nullptr;
     }
 
@@ -766,7 +768,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     std::optional<int> upgradedFrom;
     std::filesystem::path upgradeBackup;
     int openedMinor = minor;
-    if (major == kSchemaMajor && minor < kSchemaMinor) {
+    if (olderSupportedFormat) {
         if (!effectiveReadOnly) {
             // Refuse a still-busy WAL before any schema writes can succeed and leave a
             // newer on-disk project after the application reports a failed open.
