@@ -1,16 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_content.hpp"
 #include "adi/history_compaction.hpp"
+#include "adi/history_manifest_memo.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 namespace adi::history_detail {
 namespace {
+constexpr std::size_t kManifestMemoBytes = 16 * 1024 * 1024;
+constexpr std::size_t kManifestMemoEntries = 2048;
+
+CheckpointManifestMemo::Result decodeManifestRows(std::span<const std::byte> encoded, std::string_view errorPrefix) {
+    std::string error;
+    const auto manifest = decodeFromLog(encoded, error);
+    if (!manifest) throw std::runtime_error(std::string(errorPrefix) + error);
+    auto rows = std::make_shared<CheckpointManifestMemo::Rows>();
+    for (const auto &table : manifest->at("tables"))
+        for (const auto &rowHash : table.at("row_hashes"))
+            rows->push_back(rowHash.get<std::string>());
+    std::sort(rows->begin(), rows->end());
+    rows->erase(std::unique(rows->begin(), rows->end()), rows->end());
+    return rows;
+}
+
 std::string contentHash(const std::vector<std::byte>& bytes) {
     const auto hash=media::blake3Bytes(bytes);
     if(!hash)throw std::runtime_error("cannot hash checkpoint content");
@@ -138,6 +157,76 @@ void visitKeptRedoStates(SQLite::Database& db, const std::function<bool(Payload&
     }
 }
 }
+
+CheckpointManifestMemo::Result CheckpointManifestMemo::get(Store &store, std::string_view hash,
+                                                            std::span<const std::byte> encoded,
+                                                            std::string_view errorPrefix) {
+    auto &memo = store.checkpointManifestMemo_;
+    if (memo) {
+        const auto found = memo->index_.find(hash);
+        if (found != memo->index_.end() && std::ranges::equal(found->second->encoded, encoded)) {
+            const auto entry = found->second;
+            memo->entries_.splice(memo->entries_.begin(), memo->entries_, entry);
+            return entry->rows;
+        }
+    }
+
+    auto rows = decodeManifestRows(encoded, errorPrefix);
+    const auto bytes = weight(hash, encoded, *rows);
+    if (bytes != 0) {
+        try {
+            if (!memo) memo = std::make_unique<CheckpointManifestMemo>();
+            memo->insert(hash, encoded, rows, bytes);
+        } catch (const std::bad_alloc &) {
+            // The decoded result is usable even if it cannot be retained.
+        }
+    }
+    return rows;
+}
+
+std::size_t CheckpointManifestMemo::weight(std::string_view hash, std::span<const std::byte> encoded,
+                                          const Rows &rows) noexcept {
+    // Include the two hash keys, vector capacity, strings, and node overhead.
+    constexpr auto overhead = sizeof(Entry) + sizeof(Index::value_type) + sizeof(Rows) + 8 * sizeof(void*) + 2;
+    auto available = kManifestMemoBytes - overhead;
+    const auto charge = [&](std::size_t count, std::size_t width = 1) {
+        if (count > available / width) return false;
+        available -= count * width;
+        return true;
+    };
+    if (!charge(hash.size(), 2) || !charge(encoded.size()) || !charge(rows.capacity(), sizeof(std::string)))
+        return 0;
+    for (const auto &row : rows)
+        if (!charge(row.capacity()) || !charge(1)) return 0;
+    return kManifestMemoBytes - available;
+}
+
+void CheckpointManifestMemo::erase(Entries::iterator entry) {
+    bytes_ -= entry->bytes;
+    index_.erase(entry->hash);
+    entries_.erase(entry);
+}
+
+void CheckpointManifestMemo::insert(std::string_view hash, std::span<const std::byte> encoded,
+                                     const Result &rows, std::size_t bytes) {
+    if (const auto found = index_.find(hash); found != index_.end()) erase(found->second);
+    while (bytes > kManifestMemoBytes - bytes_ || entries_.size() >= kManifestMemoEntries)
+        erase(std::prev(entries_.end()));
+    entries_.push_front({std::string(hash), {encoded.begin(), encoded.end()}, rows, bytes});
+    try {
+        index_.emplace(entries_.front().hash, entries_.begin());
+    } catch (...) {
+        entries_.pop_front();
+        throw;
+    }
+    bytes_ += bytes;
+}
+
+std::shared_ptr<const std::vector<std::string>> checkpointManifestRows(Store &store, std::string_view hash,
+                                                                    std::span<const std::byte> encoded) {
+    return CheckpointManifestMemo::get(store, hash, encoded, "invalid retained history manifest: ");
+}
+
 std::string storeCheckpointContent(SQLite::Database& db,const Payload& state) {
     if(state.at("format")!=1)throw std::runtime_error("unsupported checkpoint content format");
     Payload manifest={{"format",1},{"schema_major",state.at("schema_major")},
@@ -322,7 +411,8 @@ void visitCheckpointState(SQLite::Database& db,const std::function<bool(Payload&
         const auto hash=storeCheckpointContent(db,*state);SQLite::Statement link(db,"INSERT INTO history_checkpoint_content(id,state_hash) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET state_hash=excluded.state_hash");link.bind(1,hash);link.exec();
     }
 }
-void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& checkCancellation) {
+void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& checkCancellation,
+                            Store *memoOwner) {
     const auto restoreHashes = historyRestoreStateHashes(db);
     db.exec("DELETE FROM adi_meta AS m WHERE key GLOB 'history.pending_redo.*' AND NOT EXISTS "
             "(SELECT 1 FROM ops o WHERE o.seq=CAST(substr(m.key,length('history.pending_redo.')+1) AS INTEGER) "
@@ -353,10 +443,12 @@ void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& c
         SQLite::Statement manifests(db, "SELECT hash FROM history_state_manifests");
         while (manifests.executeStep()) {
             checkCancellation();
-            const auto manifest = decodeObject(db, "history_state_manifests", manifests.getColumn(0).getString());
-            for (const auto& table : manifest.at("tables"))
-                for (const auto& hash : table.at("row_hashes"))
-                    needed.insert(hash.get<std::string>());
+            const auto hash = manifests.getColumn(0).getString();
+            const auto encoded = objectBytes(db, "history_state_manifests", hash);
+            constexpr std::string_view errorPrefix = "invalid checkpoint content: ";
+            const auto rows = memoOwner ? CheckpointManifestMemo::get(*memoOwner, hash, encoded, errorPrefix)
+                                        : decodeManifestRows(encoded, errorPrefix);
+            needed.insert(rows->begin(), rows->end());
         }
     }
     std::vector<std::string> obsolete;

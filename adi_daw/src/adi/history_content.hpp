@@ -6,6 +6,11 @@
 namespace adi::history_detail {
 inline constexpr std::string_view kRestoreRedoOp = "history.restoreState";
 
+// The owner has already read the manifest blob. Renewed or changed bytes are
+// decoded even when the content key was seen earlier in this Store.
+[[nodiscard]] std::shared_ptr<const std::vector<std::string>>
+checkpointManifestRows(Store &, std::string_view hash, std::span<const std::byte> encoded);
+
 // In the owner's journal transaction, read the still-live tip into memory
 // before applying an inverse. Persist it only after the history move succeeds.
 struct PendingRedoTip {
@@ -29,5 +34,6 @@ void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
 // Older read-only backups may lack the new main-schema content tables.
 void visitCheckpointState(SQLite::Database&,const std::function<bool(Payload&)>&,bool write);
 // Owner transaction: remove old objects left behind by rewritten roots.
-void pruneCheckpointContent(SQLite::Database&, const std::function<void()>& checkCancellation);
+void pruneCheckpointContent(SQLite::Database&, const std::function<void()>& checkCancellation,
+                            Store* memoOwner = nullptr);
 }

@@ -31,7 +31,7 @@ namespace history_detail {
 // Called only inside the owner's SQLite transaction; never from audio.
 UndoRetentionPolicy undoPolicy(SQLite::Database &);
 bool undoDefinitelyWithinBudget(SQLite::Database &, const UndoRetentionPolicy &);
-UndoRetentionStatus undoRetentionStatus(SQLite::Database &, std::int64_t baseSeq);
+UndoRetentionStatus undoRetentionStatus(Store &, std::int64_t baseSeq);
 void writeUndoPolicy(SQLite::Database &, const UndoRetentionPolicy &);
 UndoCompactionResult compactUndo(Store &, const UndoRetentionPolicy &);
 // Isolate optional retention work from an existing edit transaction.

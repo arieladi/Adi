@@ -10,7 +10,10 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 namespace adi::history_detail {
 namespace {
 constexpr auto undoRowBytes =
@@ -72,12 +75,17 @@ struct CheckpointBytes {
     };
     struct Manifest {
         Object object;
-        std::set<std::string> rows;
+        // References into the node-based row map stay valid across rehash and move.
+        std::vector<Object*> rows;
     };
     std::int64_t all = 0, protectedOnly = 0;
-    std::map<std::string, Manifest> manifests;
-    std::map<std::string, Object> rows;
-    std::map<std::int64_t, std::set<std::string>> byTransaction;
+    std::unordered_map<std::string, Manifest> manifests;
+    std::unordered_map<std::string, Object> rows;
+    std::unordered_map<std::int64_t, std::unordered_set<std::string>> byTransaction;
+
+    CheckpointBytes() = default;
+    CheckpointBytes(const CheckpointBytes&) = delete;
+    CheckpointBytes(CheckpointBytes&&) = default;
 
     // A candidate only releases its edges. A saved point, other restore or
     // another manifest may still require the exact same immutable bytes.
@@ -89,9 +97,8 @@ struct CheckpointBytes {
             auto &manifest = manifests.at(hash);
             if (--manifest.object.references != 0) continue;
             reclaimed += manifest.object.bytes;
-            for (const auto &rowHash : manifest.rows) {
-                auto &row = rows.at(rowHash);
-                if (--row.references == 0) reclaimed += row.bytes;
+            for (auto* row : manifest.rows) {
+                if (--row->references == 0) reclaimed += row->bytes;
             }
         }
         byTransaction.erase(found);
@@ -99,14 +106,17 @@ struct CheckpointBytes {
     }
 };
 
-CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_t> &protectedTxns) {
+CheckpointBytes checkpointBytes(Store &store, const std::set<std::int64_t> &protectedTxns, bool collectReclaimEdges) {
+    auto &db = store.db();
     SQLite::Statement references(db, std::string(protectedPoints) +
         "SELECT r.state_hash,1 FROM protected_points p JOIN history_roots r ON r.seq=p.seq "
         "UNION SELECT r.state_hash,1 FROM protected_points p JOIN history_origin_root o ON p.seq IS NULL "
         "JOIN history_roots r ON r.seq=o.root_seq "
         "UNION SELECT a.value,1 FROM adi_meta a JOIN op_branches b ON a.key='history.kept_redo.' || b.id "
-        "UNION SELECT a.value,0 FROM adi_meta a JOIN ops o ON a.key='history.pending_redo.' || o.seq "
-        "WHERE o.op_type<>'history.root'");
+        "UNION SELECT a.value,0 FROM adi_meta a JOIN ops o "
+        "ON o.seq=CAST(substr(a.key,length('history.pending_redo.')+1) AS INTEGER) "
+        "WHERE a.key GLOB 'history.pending_redo.*' AND a.key='history.pending_redo.' || o.seq "
+        "AND o.op_type<>'history.root'");
     CheckpointBytes result;
     while (references.executeStep()) {
         auto &object = result.manifests[references.getColumn(0).getString()].object;
@@ -124,7 +134,7 @@ CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_
             if (!edge) throw std::runtime_error("invalid stored history restore edge: " + error);
             const auto hash = edge->at("state_hash").get<std::string>();
             auto &object = result.manifests[hash].object;
-            if (result.byTransaction[txn].insert(hash).second) ++object.references;
+            if (collectReclaimEdges && result.byTransaction[txn].insert(hash).second) ++object.references;
             object.protectedState = object.protectedState || protectedStep;
         }
     }
@@ -135,21 +145,22 @@ CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_
         manifest.reset();
         manifest.bind(1, hash);
         if (!manifest.executeStep()) throw std::runtime_error("retained history manifest is missing");
-        const auto encoded = bytesOf(manifest.getColumn(0));
+        const auto field = manifest.getColumn(0);
+        const std::span encoded(static_cast<const std::byte*>(field.getBlob()),
+                                static_cast<std::size_t>(field.getBytes()));
         content.object.bytes = static_cast<std::int64_t>(encoded.size());
         result.all += content.object.bytes;
         if (content.object.protectedState) result.protectedOnly += content.object.bytes;
-        std::string error;
-        const auto decoded = decodeFromLog(encoded, error);
-        if (!decoded) throw std::runtime_error("invalid retained history manifest: " + error);
-        for (const auto &table : decoded->at("tables"))
-            for (const auto &rowHash : table.at("row_hashes")) {
-                const auto name = rowHash.get<std::string>();
-                if (!content.rows.insert(name).second) continue;
-                auto &object = result.rows[name];
+        const auto rowHashes = checkpointManifestRows(store, hash, encoded);
+        if (collectReclaimEdges) content.rows.reserve(rowHashes->size());
+        for (const auto &rowHash : *rowHashes) {
+            auto &object = result.rows[rowHash];
+            if (collectReclaimEdges) {
                 ++object.references;
-                object.protectedState = object.protectedState || content.object.protectedState;
+                content.rows.push_back(&object);
             }
+            object.protectedState = object.protectedState || content.object.protectedState;
+        }
     }
     SQLite::Statement row(db, "SELECT length(data) FROM history_state_rows WHERE hash=?");
     for (auto &[hash, object] : result.rows) {
@@ -171,7 +182,7 @@ UndoRetentionStatus budgetUsage(const UndoRetentionPolicy &policy, const std::ve
     result.maxBytes = policy.maxBytes;
     result.protectedBytes = content.protectedOnly;
     result.bytes = content.all;
-    std::set<std::int64_t> seen;
+    std::unordered_set<std::int64_t> seen;
     std::optional<std::int64_t> previous;
     for (const auto &row : rows) {
         const auto isProtected = protectedTxns.contains(row.txn);
@@ -248,9 +259,10 @@ bool undoDefinitelyWithinBudget(SQLite::Database &db, const UndoRetentionPolicy 
            totals.getColumn(1).getInt64() <= policy.maxBytes;
 }
 
-UndoRetentionStatus undoRetentionStatus(SQLite::Database &db, std::int64_t baseSeq) {
+UndoRetentionStatus undoRetentionStatus(Store &store, std::int64_t baseSeq) {
+    auto &db = store.db();
     const auto protectedTxns = protectedGroups(db);
-    auto result = budgetUsage(undoPolicy(db), undoRows(db, baseSeq), protectedTxns, checkpointBytes(db, protectedTxns));
+    auto result = budgetUsage(undoPolicy(db), undoRows(db, baseSeq), protectedTxns, checkpointBytes(store, protectedTxns, false));
     SQLite::Statement boundary(db, "SELECT value FROM adi_meta WHERE key=?");
     boundary.bind(1, boundaryKey(baseSeq));
     if (boundary.executeStep()) {
@@ -273,7 +285,7 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
     result.baseSeq = legacyBase.value_or(0);
     const auto rows = undoRows(db, result.baseSeq);
     const auto protectedTxns = protectedGroups(db);
-    auto content = checkpointBytes(db, protectedTxns);
+    auto content = checkpointBytes(store, protectedTxns, true);
     const auto setUsage = [&](UndoRetentionStatus usage) {
         result.retention = usage;
         result.transactions = usage.transactions;
@@ -501,10 +513,10 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
             unused);
     db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE "
             "ops.txn_id=agent_requests.txn_id)");
-    pruneCheckpointContent(db, [] {});
+    pruneCheckpointContent(db, [] {}, &store);
     const auto current = rootForPoint(db, OpJournal(store).headSeq());
     result.baseSeq = current;
-    setUsage(undoRetentionStatus(db, current));
+    setUsage(undoRetentionStatus(store, current));
     result.ok = true;
     return result;
 }

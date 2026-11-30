@@ -47,6 +47,7 @@ std::vector<std::int64_t> staleVolumeTracks(Store&);
 }
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
+namespace history_detail {class CheckpointManifestMemo;}
 
 // SPEC §2. 0x41444931 == 'ADI1'.
 inline constexpr std::int32_t kApplicationId = 1094994225;
@@ -336,6 +337,8 @@ private:
     std::shared_ptr<gesture::detail::Domain> gestureDomain_;
     friend struct detail::AppliedSourceAccess;
     std::shared_ptr<detail::AppliedDomain> appliedDomain_;
+    friend class history_detail::CheckpointManifestMemo;
+    std::unique_ptr<history_detail::CheckpointManifestMemo> checkpointManifestMemo_;
     friend bool freeze::validated(Store&) noexcept;
     friend void freeze::remember(Store&) noexcept;
     friend void freeze::validate(Store&, bool source);

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/history.hpp"
-#include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/store.hpp"
 
@@ -130,15 +129,16 @@ History::Timeline History::readTimeline() const {
         // Read directly, without the legacy convenience readers' empty-on-error
         // contract: a broken metadata table must not look like empty history.
         SQLite::Statement branchesQuery(db,
-            "SELECT id,name,head_seq,is_current,created_utc FROM op_branches b WHERE NOT EXISTS("
-            "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id) ORDER BY id");
+            "SELECT b.id,b.name,b.head_seq,b.is_current,b.created_utc,kept.value FROM op_branches b "
+            "LEFT JOIN adi_meta kept ON kept.key='history.kept_redo.' || b.id WHERE NOT EXISTS("
+            "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id) ORDER BY b.id");
         while (branchesQuery.executeStep()) {
             Branch branch;
             branch.id = branchesQuery.getColumn(0).getInt64(); branch.name = branchesQuery.getColumn(1).getString();
             if (!branchesQuery.getColumn(2).isNull()) branch.headSeq = branchesQuery.getColumn(2).getInt64();
             branch.isCurrent = branchesQuery.getColumn(3).getInt64() != 0;
             branch.createdUtc = branchesQuery.getColumn(4).getInt64();
-            branch.keptRedoStateHash = history_detail::keptRedoStateHash(db, branch.id);
+            if (!branchesQuery.getColumn(5).isNull()) branch.keptRedoStateHash = branchesQuery.getColumn(5).getString();
             if (branch.isCurrent) {
                 if (result.currentBranchId) throw std::runtime_error("history has multiple current branches");
                 result.currentBranchId = branch.id; result.headSeq = branch.headSeq;
@@ -223,7 +223,7 @@ History::Timeline History::readTimeline() const {
         std::sort(result.steps.begin(), result.steps.end(), [](const TimelineStep& a, const TimelineStep& b) {
             return a.step.lastSeq > b.step.lastSeq; // monotonic journal order, not wall-clock timestamps
         });
-        result.retention = history_detail::undoRetentionStatus(db, result.baseSeq);
+        result.retention = history_detail::undoRetentionStatus(store_, result.baseSeq);
         transaction.commit();
     } catch (const std::exception& e) {
         result = Timeline{};

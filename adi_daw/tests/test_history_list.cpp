@@ -406,6 +406,21 @@ void checkpointErrors() {
                   OpJournal(*f.store).count() == 3 && projectName(f) == "4",
               std::string(corruption.reason) + " refusal does not repair or mutate the project");
     }
+
+    Fixture f("changed_manifest");
+    History history(*f.store);
+    names(f, 1, 2);
+    const auto saved = history.takeSnapshot("Saved", 100, 0);
+    names(f, 3, 7);
+    const auto compacted = history.setUndoRetentionPolicy(budget(3));
+    const auto warm = history.readTimeline();
+    check(saved.ok && compacted.ok && warm.error.empty() && !warm.snapshots.empty() &&
+              warm.snapshots.front().storedStateHash.has_value(),
+          "the protected snapshot has a readable content manifest before corruption");
+    f.store->db().exec("UPDATE history_state_manifests SET data=X'FF'");
+    const auto frozen = history.readTimeline();
+    check(clearedFailure(frozen) && frozen.error.find("invalid retained history manifest") != std::string::npos,
+          "a repeated history read still detects changed manifest bytes under a previously seen hash");
 }
 
 void errors() {
