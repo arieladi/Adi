@@ -2,6 +2,8 @@
 
 Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934a4505823370d01a101363d1d8c`. Report branch `basics/navigation-log`.
 
+The chain touches the Window seat's Arrangement, Clip View, theme, settings, value controls, and transport UI. The engine changes cover metronome playback and durable clip scale settings. The Mix View changes cover Classic Scope value controls and the shared analysis views.
+
 | Item | Code commit | Change | Verification | State |
 |---|---|---|---|---|
 | 1 | `a63d1e84` | Mac Control-wheel anchors at the pointer. Command-wheel uses the selection, and track-name positions are translated into the lanes. | Synthesized wheel events on lanes, names and both editors. | PR requested |
@@ -48,12 +50,14 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 | Item | Code commit | Change | Verification | State |
 |---|---|---|---|---|
 | C | `802de5f7` | Note Editor themes use dedicated white, darker black and octave-line colours. Highlight Scale defaults off. The Scale and Highlight header targets and their keyboard actions follow the clip's Scale Mode. | Software paint and synthesized input checks across all four themes. | Integrated verification running |
-| D | `a3882282` | Audio and MIDI Clip View show Scale, Root and Name in one row. Each chooser has its own mixed indicator. A clip remembers its root and name while Scale Mode is off through a clip-scoped advisory extension in the existing `.adi` format. | The focused Linux Debug/Werror clip-properties suite passed 101 checks, including reopen, Undo/Redo, copy, split, deletion and clip ID reuse. Synthesized picker and mixed-selection input checks are in the shell suite. | Integrated verification running |
-| E | `3efb9a84` | The Info spectrogram shows a one-pixel crosshair and a bounded frequency, pitch with cents, and dBFS readout drawn from the displayed history cell. It polls the pointer so the Info box receives clicks. The change reuses `e4db45806`, `a31c571e3` and `d6eff615e` from the Mix View chain. | The focused Linux shared-analysis suite passed 558 checks, including a 440 Hz sine near A3 at −6 dBFS, crosshair and box geometry, and parent hit testing. | Integrated verification running |
+| D | `436ccae4` | Audio and MIDI Clip View show Scale, Root and Name in one row. Each chooser has its own mixed indicator. A clip remembers its root and name while Scale Mode is off through a clip-scoped advisory extension in the existing `.adi` format. | The integrated Linux Debug/Werror clip-properties suite passed 101 checks, including reopen, Undo/Redo, copy, split, deletion and clip ID reuse. Synthesized picker and mixed-selection input checks passed in the first shell run. | Integrated verification running |
+| E | `938217f0` | The Info spectrogram shows a one-pixel crosshair and a bounded frequency, pitch with cents, and dBFS readout drawn from the displayed history cell. It polls the pointer so the Info box receives clicks. The change reuses `e4db45806`, `a31c571e3` and `d6eff615e` from the Mix View chain. | The integrated Linux shared-spectrum suite passed 558 checks, including a 440 Hz sine near A3 at −6 dBFS, crosshair and box geometry, and parent hit testing. | Integrated verification running |
 
 ## Third-part verification
 
-- Full Linux Debug/Werror headless and window verification is running. Windows MSVC Debug headless verification with `ADI_WERROR=ON` is running on the integrated third-part source. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46506186874)
+- Full Linux Debug/Werror headless and window verification is running. Windows MSVC Debug headless verification with `ADI_WERROR=ON` is running on `3efb9a84`. The published head `938217f00f6a13b3ce4b78d7aefc94dca77fc28c` differs only in the shell-only masked image and the shell-only Info visibility fixture. The hosted Linux, macOS and Windows window matrix is running at the published head. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46506186874) · [Window run](https://github.com/arieladi/Adi/actions/runs/46508234080)
+- C and D each update the masked Clip View reference for their own visual change. C changes only the Note Editor region. D changes 1,773 pixels within Main around the relocated Scale and Loop controls.
+- The first integrated window run showed the old D reference and a failed Info hit test. The hit test now makes its software root visible during hit testing, as JUCE requires.
 
 ## For win
 
@@ -65,5 +69,5 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 - The shared value controls give the requested gestures priority across the Live, Cubase and Bitwig modifier presets. Bitwig's manual assigns its own Cmd/Ctrl-click and numeric double-click to typing. A separate preset-specific mapping would need Win's ruling. [Bitwig User Guide](https://www.bitwig.com/userguide/latest/user_interfacing/)
 - Settings and view controls save their own state. Project-backed parameter resets and typed edits use project Undo. The Arrangement Position field moves the insert marker as a transport navigation action.
 - The Live manual describes moving and selecting clips. A direct Live reading is still needed for the selection span after moving disjoint clip picks. The current implementation keeps the moved clips picked and displays their enclosing span. [Live 12 Arrangement View](https://www.ableton.com/en/live-manual/12/arrangement-view/)
-- Native `.adi` projects retain the inactive scale choice without a file-format bump. The `.aditxt` projection omits advisory extensions, so a round trip through it loses that choice. Choosing a root or name while Scale Mode is off retains ADI's existing activation behaviour. Win can check Live's off-state chooser behaviour on the director's Mac. [Live 12 Clip View](https://www.ableton.com/en/live-manual/12/clip-view/)
+- Native `.adi` projects retain the inactive scale choice without a file-format bump. The `.aditxt` projection omits advisory extensions, so a round trip through it loses that choice. Choosing a root or name while Scale Mode is off retains ADI's existing activation behaviour. The Live 12 manual describes inactive clips retaining scale settings. Live 11.0.5 describes those values as grayed out. Win can check the chooser interaction in the current Live version on the director's Mac. [Live 12 Editing MIDI](https://www.ableton.com/en/live-manual/12/editing-midi/#folding-and-scales) · [Live 11.0.5 release notes](https://www.ableton.com/en/release-notes/live-11/#live-1105)
 - The director's Mac can confirm pointer polling and Info box clicks over the compact spectrogram on the native desktop, and the three new Clip View controls at his display scale.
