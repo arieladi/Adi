@@ -2773,7 +2773,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     if (committed && !document_->synchronise())
                         report(document_->error());
                     const auto &first = job.batch.imports.front();
-                    finished(committed ? first.clipId : 0, first.track, committed ? std::string{} : document_->error());
+                    finished(committed ? first.clipId : 0, first.track, committed ? why : document_->error());
                 });
             });
             return true;

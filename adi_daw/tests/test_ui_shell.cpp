@@ -7693,7 +7693,7 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
         const bool committed = document->commitMaterialBatch(prepared, job);
         document->synchronise();
         const auto &first = job.batch.imports.front();
-        done(committed ? first.clipId : 0, first.track, committed ? std::string{} : document->error());
+        done(committed ? first.clipId : 0, first.track, committed ? failure : document->error());
         return true;
     };
     root.setSize(1440, 900);
@@ -8462,6 +8462,31 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(bothLanded(), "one Redo restores both parts of the mixed drop");
     check(root.command(AppCommands::Undo), "restore the MIDI fixture before the Browser drop");
+
+    const auto malformed = dir / "Malformed mixed track.mid";
+    {
+        std::ofstream file(malformed, std::ios::binary);
+        file << "Not an SMF";
+        check(file.good(), "write malformed MIDI for the mixed drop fixture");
+    }
+    root.importAudio = [&](const std::string &pathToRead, AudioImport &out, std::string &why) {
+        if (document->prepareImport(pathToRead, 1'700'000'000'000'000, out))
+            return true;
+        why = document->error();
+        return false;
+    };
+    root.frame();
+    arrangement.canvas.filesDropped({audioPath, juce::String::fromUTF8(media::pathUtf8(malformed).c_str())},
+                                    x, laneTop(root, 4) + 10);
+    root.frame();
+    check(History(document->store()).head() != beforeMixed && count() == 1 &&
+              clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio' AND track_id=4") == 1 &&
+              root.reader().tracks().size() == tracksBeforeMixed &&
+              root.error().find("Malformed mixed track.mid") != std::string::npos,
+          "a malformed MIDI file is named and skipped while the good WAV lands");
+    check(root.command(AppCommands::Undo) && History(document->store()).head() == beforeMixed &&
+              clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio'") == 0,
+          "one Undo reverses the good WAV import after a malformed mixed drop");
 
     // A MIDI file the Browser lists loads by a double-click, where Create > Import MIDI File puts it.
     auto &browser = root.browser;

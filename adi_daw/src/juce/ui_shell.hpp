@@ -616,6 +616,7 @@ class AdiRootComponent final : public juce::Component,
     // The drop with Warp, edge fades and copy is prepared off the message thread and committed as
     // one undo step. `done` gives the first clip and track, or 0 and the reason for refusal.
     // A mixed drop stages its MIDI requests after audio preparation and before the shared commit.
+    // `why` can name skipped files on success, or explain a refusal on failure.
     using StageDrop = std::function<bool(std::vector<OpRequest> &, std::string &why)>;
     using MaterialDone = std::function<void(std::int64_t clip, std::int64_t track, const std::string &why)>;
     std::function<bool(const std::vector<std::pair<std::string, std::string>> &files,
@@ -1284,9 +1285,10 @@ class AdiRootComponent final : public juce::Component,
     };
     MidiDropEdit prepareMidiDrop(const std::vector<std::pair<std::string, std::string>> &files,
                                 std::int64_t track, std::int64_t pos, bool separate,
-                                std::span<const OpRequest> preceding = {}) const;
+                                std::span<const OpRequest> preceding = {}, std::string *skipped = nullptr) const;
     bool landPlainDrop(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped, const StageDrop &);
+                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped, const StageDrop &,
+                       std::string &stageNotice);
     bool landWhatRead(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped,
                       const std::vector<std::pair<std::string, std::string>> &failed, const StageDrop &);
