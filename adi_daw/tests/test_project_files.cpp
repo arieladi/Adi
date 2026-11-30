@@ -883,6 +883,43 @@ void unknownMajorAndReaders() {
     check(!newer->saveAs(refused).ok && !fs::exists(refused),"Save As cannot turn an unsupported major into an editable project");
 }
 
+void failedFirstSaveRollsBackPublishedMedia() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    const auto destination = fixture.target("failed-first-save", "Song.adi");
+    const auto destinationAudio = destination.parent_path() / "audio";
+    const auto ownedTake = destinationAudio / "tone.wav";
+    const auto unrelated = destinationAudio / "unrelated.wav";
+    fs::create_directory(destinationAudio);
+    std::ofstream(unrelated, std::ios::binary) << "another take";
+    const auto unrelatedHash = media::blake3File(unrelated).hex;
+    const auto original = fixture.folder / "audio" / "tone.wav";
+    const auto originalHash = media::blake3File(original).hex;
+    const auto before = digestProject(store).text;
+
+    StoreFileSave saveTask;
+    const auto prepared = store.prepareFileSave(destination, StoreSaveKind::firstSave, saveTask);
+    check(prepared.ok, "first-save rollback fixture pins the unnamed song");
+    if (!prepared.ok) return;
+
+    std::string collisionHash;
+    const auto result = saveTask.write({}, [&](StoreSaveProgress progress) {
+        if (progress.phase != StoreSavePhase::publishing) return;
+        // The chooser's name was free at admission. This file wins the race at publication,
+        // after the save has prepared its media and before it publishes the staged database.
+        std::ofstream(destination, std::ios::binary) << "another writer won the destination";
+        collisionHash = media::blake3File(destination).hex;
+    });
+    check(!collisionHash.empty() && !result.ok && result.error.find("publish project:") != std::string::npos,
+          "first save fails at database publication after publishing its media");
+    check(!fs::exists(ownedTake) && media::blake3File(unrelated).hex == unrelatedHash &&
+          media::blake3File(destination).hex == collisionHash,
+          "failed first save removes its published take and keeps the other writer's files");
+    check(store.path() == fixture.source && fs::exists(fixture.source) && !originalHash.empty() &&
+          media::blake3File(original).hex == originalHash && digestProject(store).text == before && resolves(store),
+          "failed first save keeps the unnamed song and its original take");
+}
+
 void stagedFileSaves() {
     Fixture fixture;
     auto& store = *fixture.store;
@@ -1025,5 +1062,5 @@ void firstSaveRetryKeepsPublishedAudio() {
     }
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();firstSaveRetryKeepsPublishedAudio();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();failedFirstSaveRollsBackPublishedMedia();stagedFileSaves();firstSaveRetryKeepsPublishedAudio();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
