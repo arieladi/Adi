@@ -22091,3 +22091,210 @@ the drum machine and nothing on quantizing warped audio; the director tests the 
 | ADR-0242 | Strum and a timed stretch of selected notes join its note tools (d3) |
 | `collab/README.md` | ADR 0277 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0278 |
+
+## ADR-0278 — The rulings of 30 November: a save while he works, backups and the clock, a read-only project, the trash, the lock on main and the landing rules, plug-ins on another computer, a stale AI proposal, the file format's minors, meters, resetting a control, the metronome, zoom on the Mac, and new features paused — `DECIDED` (2026-11-30) — **DIRECTOR'S ANSWERS OF 30 NOVEMBER; THE LEAD'S RULINGS ON THE MINORS AND THE LANDING RULES, HIS TO STRIKE; AMENDS ADR-0213 d4; ADDS TO ADR-0271 d8, ADR-0261 d7 AND ADR-0203 d7; CORRECTS A LINE OF ADR-0267 d1; CLOSES `docs/AWAITING.md` ROWS 32, 33, 34 AND 42, ROW 43 (A) AND ROW 44 (1)**
+
+**What this records.** On 30 November the lead put to the director the questions that had sat only in
+the sessions' logs (`docs/AWAITING.md` rows 32 to 51), the choices of the sessions report of that day,
+and what his own test on the Mac turned up (main at `787c4ebe3`). He answered most of them in letters,
+some after the lead explained what a choice means. In the same day he gave an order about what is built
+next. Two rulings here are the lead's, made under rules that let the lead make them, and told to him:
+the file format's minors (d9) and the landing rules (d6). Each decision says whose it is.
+
+### Decisions
+
+1. **A save while he keeps working: the copy is made again and the save succeeds (his "A a"; SC-149).**
+   When the project is written to while a save copies it (Play, Stop or a click is enough), the copy is
+   made again, up to twice more, and the save succeeds with what he did. Nothing is lost, and Play is not
+   stopped during a long save. It is built on `basics/review-saving-chain` (`e0fb0f7d6`), not on main.
+   The gemini seat's review says part of that fix does nothing on macOS and Linux (DF-E105); the chain
+   lands when that is answered. Closes AWAITING row 33.
+2. **Backups when the computer's clock goes back are ordered by the project's own count of edits, and by
+   time second (his "5 A", that is "3c"; amends ADR-0213 d4).** ADR-0213 d4 ordered the ten copies by a
+   UTC time stored in each. When the clock goes back, as it can on a computer that starts two operating
+   systems, the newest copy could be the one sent to the Recycle Bin. Each copy now stores the project's
+   count of edits. Copies are ordered by that count, and by the stored time only where two counts are
+   equal. He answered after the lead explained that case. The saving review built the narrower fix (its
+   "3b": the copy just written is never the one that goes; `ff10e56e1`) and the count itself
+   (`6deecc8fa`), both on `basics/review-saving-chain`, not on main. Closes AWAITING row 34; SC-157.
+3. **A timed backup keeps the audio it refers to out of the song's trash while the backup exists (his
+   "B a" of the sessions report; adds to ADR-0271 d8).** ADR-0271 d8 keeps a file while the present state,
+   a snapshot or a reachable branch needs it. A timed backup (ADR-0266 d2) now counts too: an audio file it
+   refers to does not go to the song's trash until that backup itself expires. Closes point 1 of AWAITING
+   row 44; its points 2 and 3 stay open.
+4. **A write-protected project opens read-only, with this sentence (his "6"; SC-167):** "This project's
+   file is write-protected, so it opened read-only. Use Save As to keep your changes." The lead told him
+   first that this is not a matter of security: it is Live's behaviour for a locked Set, which opens and
+   asks for another name on saving. Built on `basics/review-saving-chain` (`da8dfc619`), not on main.
+   Closes AWAITING row 32.
+5. **A lock on main (his "B a").** A GitHub ruleset refuses a merge while checks are red, for every
+   account, his own included. It is switched on only once the gate check reports on every pull request:
+   today a pull request that changes only logs runs no checks, and under the ruleset it would wait for
+   ever. The lead says when that point is reached; the director makes the change, because only he changes
+   GitHub settings. DF-R13 holds it.
+6. **The landing rules of 30 November (the lead's rules, his to strike).** They are written in
+   `collab/win.md`, in the entry of 30 November, after main had been red on macOS for three days and
+   nobody saw it; the rerun rule is kept in `collab/win/RERUNS.md`. Recorded here as decisions:
+   - (a) a landing pull request carries the label `full-ci`; since a label given at opening does not reach
+     the first run, an empty commit follows, and both heavy macOS legs are confirmed present in the run
+     before anything lands;
+   - (b) after every landing the lead reads main's own run on the merge commit and reports it leg by leg;
+   - (c) a failure on the director's Mac is never put down to disk or load before main's own run has been
+     read;
+   - (d) a rerun needs a line in `collab/win/RERUNS.md` that names the failing test, written before the
+     rerun; a second failure of the same test opens a register row;
+   - (e) the landing tool refuses to land on a red main, with one marked exception: the pull request
+     that repairs it.
+   Rules (a), (b) and (e) are built into `collab/win/tools/land_top.sh` and
+   `collab/win/tools/merge_stack.sh` (#858).
+7. **Plug-ins on another computer: the stock AudioGridder server is studied first (his "A: study"; choice
+   A of AWAITING row 43).** ADI's own server is the only path the work continues on, and nothing in ADI is
+   bent to the stock server's protocol. A short study says three things: what keeping both servers would
+   cost; what the stock server's VST2 hosting means, since ADI does not host VST2; and whether a
+   compatibility connection, labelled as such, could sit beside ADI's own without touching its fast path.
+   He decides after the study (DF-E116). Choice B of row 43 (a command-line flag that grants hosting for
+   one run) is still his.
+8. **A stale AI proposal: Apply disappears and "Ask again" takes its place (his "C a"; AWAITING row 42;
+   adds to ADR-0261 d7).** This is as built on `held/agent-chain`. His addition, in his words: "with the
+   ai stuff it did saved as extra project or another branch we can go to offline or online". What the AI
+   proposed is kept as a separate version of the song, a branch of its history, that he can open later,
+   with or without a network. Before anything of it is built, the lead looks up how far the history's
+   branches already reach (ADR-0030 d1 to d3, ADR-0140 d3, and ADR-0111's read-only tab of any point in
+   history) and writes what is missing into PLAN AGT-05.
+9. **The file format's minors (the lead's ruling, told to the director; his to strike).**
+   `collab/RESERVATIONS.md` says the lead lands or renumbers. The fade system was on main with its button
+   and its key, but its tables were staged for minor 1.29, behind four minors none of which is on main, so
+   its edits were refused in every real song. So the fade system's stored part takes minor **1.24** now.
+   Session View takes **1.25**. The rack macro tables move to **1.29**. Modulation (1.26), pitch (1.27),
+   routing (1.28) and TM-WT-02 (1.30) keep their numbers, and 1.31 is the next free. Nothing was on main
+   under 1.24, 1.25 or 1.29, so nothing is burned. It is carried by `basics/fades-format-on`, which cites
+   this entry.
+10. **A meter on a plug-in or a device is his choice, device by device (his word: "i never said any device
+    have a meter").** ADR-0267 d1 lists "every card has its meter" among what the third devices sheet
+    fixes. That line was the lead's description of a picture he agreed for ADI's built-in device cards,
+    not his rule. It is corrected here; ADR-0267 is not edited. Whether a device shows a meter is settled
+    for each device from its sheet.
+11. **Resetting and fine-tuning a control are Live's, with one addition (his word).** As in Live 12's
+    manual (41.4, p. 987): Delete or a double-click puts a control back to its default. Shift while
+    dragging gives a fixed finer resolution (41.6), not a speed that follows the mouse. A value is typed
+    in the control's own units. His addition: Ctrl+click on Windows and Cmd+click on macOS also reset; on
+    a Mac, Ctrl+click stays the context menu. This holds for every value control: device knobs, faders,
+    sends, the Clip View's fields, Settings. SC-496; built on `basics/navigation-chain` (`a158335b5`).
+12. **The metronome (his word; SC-494, beside SC-246).** The click is 12 dB louder than before: its level
+    goes from 0.2 to 0.8. A Metronome level for the click only, from silence (-inf) to +12 dB, is his
+    addition; Live's Cue Volume keeps its range and still scales cueing and preview too. Past full scale,
+    his "B": a soft ceiling on the click with a longer decay at the top, so the full +12 dB is heard as
+    loudness. Built on `basics/navigation-chain` (`b24f09c69`).
+13. **On macOS, Control and the scroll wheel zoom time at the pointer, like a pinch (his "7 a").** Cmd and
+    the wheel keep Live's zoom around the selection (ADR-0203 d7). Whether Live does the same with Control
+    is a reading owed in Live (DF-W75); it says only whether this is Live's way or his addition, and the
+    ruling stands either way. SC-490; built on
+    `basics/navigation-chain` (`a63d1e84c`).
+14. **New features of ADI pause (his order).** What is cooking is finished and landed. Then his eight
+    stand-alone plug-ins are built as VST3 and CLAP from their sheets in his private plug-ins repository:
+    ADI-Q, ADI-L, ADI-Clip, ADI-Still, ADI-C, ADI-DS, ADI-G, and ADI-View with ADI-View Send. Rebuilding
+    the repositories is a question only after that (ADR-0276 d3 stands). The lead's reading, his to
+    strike: a fix to a fault of the basics (`docs/SANITY-CHECK.md`) is not a new feature and goes on
+    (ADR-0257 d1).
+15. **ADI-View's own rules, given the same day, are recorded with its sheet in the private plug-ins
+    repository, not here.** Nothing in them changes ADI: the Mix View's Reference is a track of its own
+    (ADR-0209 §4), not a side-chain, so ADI's own analysers take no rule from them.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | SC-149; `basics/review-saving-chain`; DF-E105 |
+| d2 | SC-157; PLAN PD-07; `basics/review-saving-chain` |
+| d3 | SC-157; PLAN PD-16; the audio-files queue (`seats/audio-files-chain`) |
+| d4 | SC-167; `basics/review-saving-chain` |
+| d5 | DF-R13 |
+| d6 | `collab/win.md` (30 November); `collab/win/RERUNS.md`; `collab/win/tools/land_top.sh`, `collab/win/tools/merge_stack.sh` |
+| d7 | PLAN DEV-27; DF-E116 |
+| d8 | PLAN AGT-05; `held/agent-chain` |
+| d9 | `collab/RESERVATIONS.md` and the format's files on `basics/fades-format-on`; PLAN AU-07 and ED-12 with that branch |
+| d10 | PLAN DEV-36 |
+| d11 | SC-82, SC-289, SC-496; `basics/navigation-chain` |
+| d12 | SC-494, SC-495; `basics/navigation-chain` |
+| d13 | SC-490, SC-501; DF-W75; `basics/navigation-chain` |
+| d14 | `collab/SEATS.md`; the private plug-ins repository |
+| d15 | the private plug-ins repository's sheets |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0213 d4 | backups are ordered by the project's count of edits, time second (d2) |
+| ADR-0271 d8 | a timed backup keeps its audio out of the trash while it exists (d3) |
+| ADR-0266 d2 | its timed backups keep their audio (d3) |
+| ADR-0261 d7 | a stale card's "Ask again", and the proposal kept as a branch of the song's history (d8) |
+| ADR-0261 d20 to d23 | the stock server is studied before he rules on it (d7) |
+| ADR-0267 d1 | "every card has its meter" was not his rule (d10) |
+| ADR-0203 d7 | Control and the wheel zoom at the pointer on macOS (d13) |
+| ADR-0272 d8 | Session View's minor is 1.25 (d9) |
+| ADR-0276 d3 | stands; the plug-ins come first (d14) |
+| `docs/AWAITING.md` | rows 32, 33, 34 and 42 struck; row 43's A and row 44's point 1 struck |
+| `collab/README.md` | ADR 0278 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0280 (with ADR-0279) |
+
+## ADR-0279 — The Grid: ADI's own Grid window over the same Pd patch, Thru on every Grid device, ready-made connections, three kinds of Grid device, and the panel's readings — `DECIDED` (2026-11-30) — **DIRECTOR'S WORD OF 30 NOVEMBER ("G = A", "i want it all in adi"); REOPENS ADR-0215 d1 AND ADR-0145 d8 FOR THE GRID ONLY; AMENDS PLAN DEV-15; THE LEAD'S READINGS FROM AN OUTSIDE PANEL, HIS TO STRIKE**
+
+**What this records.** The Grid is PLAN DEV-15: modular patching in the style of Bitwig's Grid, on the Pd
+tier, at M7. It had no editor of its own. ADR-0215 d1 gave every Pd device vanilla Pd's own editor ("Edit
+in Pd"), and DEV-15 listed a second editor among what is not taken. On 30 November the director chose an
+editor inside ADI for the Grid ("G = A") and said "i want it all in adi". The lead then put the design to
+an outside panel of three; what it added is recorded below as the lead's readings, his to strike. Nothing
+of the Grid is built while new features pause (ADR-0278 d14).
+
+### Decisions
+
+1. **ADI has its own Grid window, inside ADI (his "G = A").** A palette of modules, typed cables, each
+   module's help, and probes on cables. Every cable drawn is one step of Undo, and an agent can make the
+   same edits through the same operations. Underneath, the window writes the same Pd patch the device
+   runs: there is one graph, never a copy beside it. Pd's own editor stays as the expert's back door.
+   This reopens ADR-0215 d1 and ADR-0145 d8 for the Grid only. Every other Pd device keeps ADR-0215 d1
+   whole: Pd's own editor, and no plugdata canvas inside ADI. What the Grid window is built on is not
+   ruled.
+2. **Thru on every Grid device (his "i want it all in adi").** A switch for each of notes, controller
+   messages and audio passes that input on through the device.
+3. **Ready-made connections (his word).** A module has a toggle that joins it to the note's gate, the
+   note's pitch or the device's phase, with no cable drawn.
+4. **Three kinds of Grid device (his word):** notes, instrument and effect.
+5. **The lead's readings, from an outside panel of three; his to strike:**
+   - (a) a device's face is chosen by the patch's author: which controls show, their names, ranges and
+     defaults;
+   - (b) one voice is drawn and the host makes the polyphony; each voice has the inputs note id, pitch,
+     velocity, gate, pressure, slide, bend, voice number and voice count;
+   - (c) each module declares what keeps a voice alive: the gate, the end of an envelope, or silence at
+     the output with a hold;
+   - (d) a cable between different types is allowed, with a visible warning; only an impossible
+     connection is refused: a port that does not exist, or feedback with no delay;
+   - (e) feedback needs a delay of at least one block, as in Bitwig's Grid (checked in Bitwig's user
+     guide, "Making Feedback with Long Delay"); tight loops, such as plucked strings and FM feedback at
+     the sample level, are native kernels;
+   - (f) every modulation source states its rate: audio rate or block rate;
+   - (g) one versioned description of each module drives the window, the engine, the help and what an
+     agent sees;
+   - (h) a native kernel is made only where a measurement justifies it.
+6. **Owed before anything is built:** a first drawing of the Grid window (ADR-0243; DF-W73), and a
+   measured trial of the two voice designs, one Pd instance per voice or one instance with numbered
+   voices (DF-E115).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | PLAN DEV-38 (new), DEV-15, DEV-11 |
+| d2 to d5 | PLAN DEV-15, DEV-38; DEV-14 for the voices |
+| d6 | DF-W73, DF-E115 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0215 d1 | for the Grid only, ADI's own window edits the patch; Edit in Pd stays beside it (d1) |
+| ADR-0145 d8 | an editor inside ADI again, for the Grid only (d1) |
+| ADR-0245 d5 | stands: cables appear only in the Grid, which now has a window of its own (d1) |
+| PLAN DEV-15 | an editor is no longer among what is not taken; the window is DEV-38 (d1) |
+| `collab/README.md` | ADR 0279 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0280 |
