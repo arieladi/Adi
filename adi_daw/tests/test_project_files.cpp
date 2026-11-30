@@ -5,6 +5,7 @@
 #include "adi/history.hpp"
 #include "adi/history_compaction.hpp"
 #include "adi/digest.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/applied_batches.hpp"
