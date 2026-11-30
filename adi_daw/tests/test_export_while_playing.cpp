@@ -379,7 +379,7 @@ void secondInstance() {
     check(f.clean(), "refused exports leave no copy and no stage");
 }
 
-void stateRestoreOutOfMemory() {
+void offlineOutOfMemory() {
     Fixture f;
     f.effect(1, 1, "Restored Sampler");
     f.state(1, 32);
@@ -425,6 +425,17 @@ void stateRestoreOutOfMemory() {
           "Freeze names the plug-in that ran out of memory restoring its state");
     check(attempts == 2 && probe.created == 2 && probe.destroyed == 2 && progress == 0 && f.clean(),
           "failed freeze state restoration releases the plug-in and removes its private capture");
+
+    bool freezeLoad = false;
+    const auto loaderFailed = captureFreezeAudio(*f.store, spec,
+        [&](const DeviceRequest& request, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+            freezeLoad = request.offline && !request.exporting;
+            throw std::bad_alloc();
+        }, control);
+    check(freezeLoad && !loaderFailed.ready() && !loaderFailed.cancelled() &&
+              loaderFailed.error().find("Restored Sampler") != std::string::npos &&
+              loaderFailed.error().find("memory") != std::string::npos && progress == 0 && f.clean(),
+          "Freeze names the plug-in that ran out of memory before loading its state");
 }
 
 // Two engines on one project file: the playing one is not touched.
@@ -597,7 +608,7 @@ int main() {
         staleCopies();
         openEditorState();
         secondInstance();
-        stateRestoreOutOfMemory();
+        offlineOutOfMemory();
         twoEngines();
         freezeDuringExport();
         secondSetMemory();
