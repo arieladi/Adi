@@ -12,7 +12,6 @@ A fix for a branch is one commit on `wincheck/<branch>`, made from that branch's
 
 | When (UTC) | Branch and head | Built | Headless suites | Errors (file:line) and the smallest fix |
 |---|---|---|---|---|
-| 2026-11-28 19:10 | `basics/oneshot-chain` `7316f5428ef5703f5ff1ed682732d0bca802b1a4` | Yes, both builds | 289 of 291. `adi_agent_log_tests` (the three child-writer checks) and `adi_scan_cache_tests` ("two deadline failures reap two children then reuse the negative result") fail under load; both pass alone | None: both known load-sensitive suites (the agent log's 1 s lock deadline, see 15:45; the scan cache's 500 ms child deadline) |
 | 2026-11-28 19:10 | `basics/oneshot-chain` `7316f5428ef5703f5ff1ed682732d0bca802b1a4` | Yes, both builds | 289 of 291. `adi_agent_log_tests` (the three child-writer checks) and `adi_scan_cache_tests` ("two deadline failures reap two children then reuse the negative result") fail under load; both pass alone | None: both known load-sensitive suites (the agent log's 1 s lock deadline, see 15:45; the scan cache's 500 ms child deadline). Row written on 29 Nov from the checking session's record: its push had hung on 28 Nov |
 | 2026-11-28 18:35 | `seats/stretcher-chain` `b0de0fe6af640eefabe9042ad8cda33c3ec06510` | Yes, both builds | 296 of 296 | None |
 | 2026-11-28 18:00 | `basics/review-undo-chain` `6245622aea1682c33d35de6a34d9c68e6736bb90` | Yes, both builds | 291 of 291 | None |
