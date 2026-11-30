@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_details.hpp"
+#include "adi/clip_property_ops.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/store.hpp"
 
@@ -221,6 +222,14 @@ ClipDetailsRead readClipDetails(const Store& store,std::int64_t clipId,bool incl
             }
         }
         localProperties(db, clip);
+        if (!clip.scale.local)
+            if (const auto memory = clip_properties::readScaleMemory(db, clip.id)) {
+                ClipScale remembered;
+                remembered.root = memory->at("root").get<std::int64_t>();
+                remembered.id = memory->at("scale").get<std::string>();
+                remembered.mask = memory->at("mask").get<std::int64_t>();
+                clip.rememberedScale = std::move(remembered);
+            }
         if(includeNotes && clip.kind=="midi") {
             readNotes(clip,db);
             if(includeExpression)clip.noteExpressions=readNoteExpressions(store,clip.id);

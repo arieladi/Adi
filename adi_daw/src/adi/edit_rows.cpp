@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/edit_rows.hpp"
 #include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/row_capture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -22,7 +23,7 @@ constexpr auto specs = std::to_array<RowSpec>({
     {"marker_details","marker_id"},{"project","id"},{"arranger_sections","id"},
     {"key_map_tunings","key_map_id"},{"key_map_degrees","key_map_id","degree"},{"arranger_chain","id"},
     {"clip_pitch_edits","clip_id"},{"clip_pitch_extractions","clip_id"},{clip_volume::kTable,"clip_id"},
-    {clip_fade_shapes::kTable,"clip_id"}
+    {clip_fade_shapes::kTable,"clip_id"},{"extensions","id"}
 });
 std::string sqlName(const std::string& value) {
     std::string result="\"";for(char c:value){result+=c;if(c=='"')result+=c;}return result+'"';
@@ -87,6 +88,12 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
             if(!value->is_null() && (!value->is_object() || keyOf(spec,*value)!=key))
                 throw std::runtime_error("captured row identity differs");
         storedRow(db,spec,before);storedRow(db,spec,after);
+        if(table=="extensions") {
+            if((!before.is_null() && !clip_properties::isScaleMemoryRow(before)) ||
+               (!after.is_null() && !clip_properties::isScaleMemoryRow(after)) ||
+               (before.is_object() && after.is_object() && before.at("scope_id")!=after.at("scope_id")))
+                throw std::runtime_error("captured clip edits may only address remembered clip scales");
+        }
         const auto current=rowKey(db,spec.table,key);
         if((!current && !before.is_null()) || (current && *current!=before))
             throw std::runtime_error(std::string(spec.table)+" changed after edit preparation");
@@ -104,12 +111,28 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
 void guardReferences(SQLite::Database& db,const std::vector<Change>& changes) {
     std::map<Key,const Change*> byKey;
     for(const auto& change:changes)byKey[{change.spec->table,change.key.dump()}]=&change;
+    for(const auto& change:changes) {
+        if(std::string_view(change.spec->table)!="extensions" || change.after.is_null())continue;
+        const auto id=change.after.at("scope_id");
+        const auto key=Payload{{"id",id}};
+        const auto owner=byKey.find({"clips",key.dump()});
+        if(owner==byKey.end() ? !detail::captureRowKey(db,"clips",key) : owner->second->after.is_null())
+            throw std::runtime_error("remembered scale needs its owner clip");
+    }
     std::vector<std::string> tables;
     SQLite::Statement list(db,"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
     while(list.executeStep())tables.push_back(list.getColumn(0).getString());
     struct Foreign {std::string parent,action;std::vector<std::string> from,to;};
     for(const auto& removed:changes) {
         if(!removed.after.is_null())continue;
+        if(std::string_view(removed.spec->table)=="clips") {
+            if(const auto scale=clip_properties::scaleMemoryRow(db,removed.id); scale && clip_properties::isScaleMemoryRow(*scale)) {
+                const auto key=Payload{{"id",scale->at("id")}};
+                const auto found=byKey.find({"extensions",key.dump()});
+                if(found==byKey.end() || !found->second->after.is_null())
+                    throw std::runtime_error("clip deletion has an uncaptured remembered scale");
+            }
+        }
         for(const auto& table:tables) {
             std::map<int,Foreign> foreign;
             SQLite::Statement keys(db,"SELECT id,\"table\",\"from\",\"to\",on_delete FROM pragma_foreign_key_list(?) ORDER BY id,seq");keys.bind(1,table);

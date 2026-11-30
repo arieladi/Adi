@@ -3,7 +3,7 @@
 #include "adi/edit_rows.hpp"
 #include "adi/row_ids.hpp"
 namespace adi::clip_edit {
-struct ChildTable {const char* table;const char* key;};
+struct ChildTable {const char* table;const char* key;const char* owner="clip_id";};
 [[nodiscard]] std::span<const ChildTable> childTables();
 [[nodiscard]] bool tablePresent(const SQLite::Database&,const std::string&);
 /// Capture complete known material without assuming the root will be deleted.
