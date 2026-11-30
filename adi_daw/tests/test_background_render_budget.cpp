@@ -191,7 +191,32 @@ struct Measurement {
     std::uint32_t underruns = 0;
     double p99 = 0, longest = 0;
     std::uint64_t renderDeviceBlocks = 0;
+    double secondsAfterStop = 0;
 };
+
+const char *phaseName(render::HeavyJobPhase phase) {
+    switch (phase) {
+    case render::HeavyJobPhase::preparing: return "preparing";
+    case render::HeavyJobPhase::loadingDevices: return "loading devices";
+    case render::HeavyJobPhase::buildingGraph: return "building the graph";
+    case render::HeavyJobPhase::rendering: return "rendering";
+    case render::HeavyJobPhase::finalizing: return "finalizing";
+    }
+    return "unknown";
+}
+
+// What a job that did not finish was doing, so a failure on a machine nobody
+// can watch says whether the job was slow or stuck.
+std::string jobState(double waitedSeconds) {
+    std::string text = " (waited " + std::to_string(waitedSeconds) + " s; ";
+    const auto job = render::currentHeavyJob();
+    if (!job)
+        return text + "no heavy job admitted)";
+    return text + "job '" + job->label + "' " + phaseName(job->phase) + ", devices " +
+           std::to_string(job->completedDevices) + "/" + std::to_string(job->totalDevices) + ", progress " +
+           (job->fraction < 0 ? std::string("unknown") : std::to_string(job->fraction)) +
+           (job->cancelling ? ", cancelling)" : ")");
+}
 
 Measurement run(Pressure &pressure, Run kind) {
     Fixture fixture(pressure);
@@ -284,6 +309,7 @@ Measurement run(Pressure &pressure, Run kind) {
     if (!document->mailbox().post(ui::TransportMailbox::Command::Stop))
         throw std::runtime_error("acknowledge the benchmark Stop");
     driver.callback(*document);
+    const auto stopped = Clock::now();
     if (kind != Run::Alone && !start())
         throw std::runtime_error("start after Stop: " + document->error());
     if (preview.valid()) {
@@ -297,8 +323,10 @@ Measurement run(Pressure &pressure, Run kind) {
         document->tick(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count());
         std::this_thread::sleep_for(200us);
     }
+    const auto waited = std::chrono::duration<double>(Clock::now() - stopped).count();
     if (document->trackRenderRunning())
-        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop");
+        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop" + jobState(waited));
+    result.secondsAfterStop = waited;
     if (kind != Run::Alone && kind != Run::Proposal) {
         const auto status = document->takeTrackRenderStatus();
         if (!status || !status->ends_with("complete."))
@@ -332,9 +360,10 @@ int main(int argc, char **argv) {
             const auto alone = run(pressure, Run::Alone);
             const auto attempted = run(pressure, kind);
             std::printf("%s: late %d/%d alone, %d/%d with job refused while playing; p99 process %.1f / %.1f us; "
-                        "maximum %.1f / %.1f us; underrun frames %u / %u; completed after Stop\n",
+                        "maximum %.1f / %.1f us; underrun frames %u / %u; completed %.2f s after Stop\n",
                         label(kind), alone.late, callbacks, attempted.late, callbacks, alone.p99, attempted.p99,
-                        alone.longest, attempted.longest, alone.underruns, attempted.underruns);
+                        alone.longest, attempted.longest, alone.underruns, attempted.underruns,
+                        attempted.secondsAfterStop);
         }
         return 0;
     } catch (const std::exception &error) {
