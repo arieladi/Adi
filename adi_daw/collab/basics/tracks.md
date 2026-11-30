@@ -2,6 +2,18 @@
 
 **Newest branch** `basics/tracks-chain` at `ad7d31fc2a9c55667418d6906ceb8d39e8d98025` for the 29 November fades follow-up. Linux verified. **PR requested** after Win's MSVC check at this head. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
 
+## Undo deep check, 30 November
+
+| Job | Branch and head | Result and proof | State |
+|---|---|---|---|
+| 1. Undo budget slowdown | `basics/undo-budget-performance` `37becf2e7b768dbc8120ec46bde1c4a82a2cb359` | In Linux Debug the same protected-history seed took 9.17 s at `39eb77ed8` and 118.74 s at `17faaa0ea`. The separate 3,000-edit active-line case took 57.18 s and 51.69 s. At the slow endpoint a profiling run spent 62.51 s in journal commits, 33.39 s in Undo History reads, and 0.76 s checking test rows. The user-facing paths account for the regression. The branch stages bounded exact-byte memoization of immutable manifests and a 600 s CTest limit. | Git bisect and repaired measurements in progress |
+| 2. Review chain split | `basics/undo-proofs-chain` `8d664fdb918c4bf311cb7b5a6684a253a3619edc` | Starts at main `787c4ebe3`. Carries the two Delete Clip fixes and the deterministic sequences, replay comparison and seeded walks. Main already contains the Loop-switch fix. The transaction guard proof includes the digest-backed table fix. The Linux Debug warnings-as-errors build passed 13 focused tests, including the seven individually registered `WILL_FAIL` witnesses labelled `pending`. | Whole headless check in progress |
+| 3. Outside review | `basics/undo-audit-fixes` `0f55794eb4add56a53e9d99330ae4a36555eb4b9` | Regressions cover time-signature ID restoration and earlier Insert Silence, both historical Delete Time cases, one mixed audio/MIDI drop transaction, and live device state on Track Copy and Cut. | Build and headless verification pending |
+
+### For win
+
+Please name an engine or Store seat for ADR-0272 d5's declared-reads runtime. I am carrying the pending witnesses on the proofs branch. The runtime is a separate job.
+
 Merged `origin/main` at `be815bcd4753d0d2a3e54d769548be9f7524d39c` after #849 landed. All three document-test conflict resolutions retain both sets of checks. The lifecycle test refuses cached Bounce while playing, acknowledges Stop, undoes Freeze once, and checks manual Arm across Freeze Redo and Undo. It clears the temporary Arm before the later Bounce cases. The manual Arm and Export gate fixtures still run separately.
 
 The exact merge built in Linux Clang 20 Debug with libc++, Pd, JUCE and warnings as errors. All 381 non-performance tests passed with `ctest -LE performance` and both display variables unset. The run included the UI document, shell and window-state suites.
