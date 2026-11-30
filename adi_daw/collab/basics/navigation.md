@@ -22,9 +22,9 @@ Code branch `basics/navigation-chain`, based on `origin/main` at `b93e940e84d934
 
 ## Verification
 
-- Debug GCC syntax checks with the JUCE window target's warnings-as-errors flags passed. Full Linux headless and window builds are running.
+- Debug GCC syntax checks with the JUCE window target's warnings-as-errors flags and all six repository validators passed. Full Linux headless and window builds are running.
 - The Windows MSVC Debug window workflow was dispatched for `e2e36d8840d0346c167d0f718f1b98576039cdab` with `ADI_WERROR=ON`. [Step 7 UI run](https://github.com/arieladi/Adi/actions/runs/46480709700)
-- Windows full headless verification uses `verify/navigation-headless-msvc` to build and test that exact code SHA with `ADI_WERROR=ON`.
+- Windows full headless verification uses `verify/navigation-headless-msvc` to build and test that exact code SHA with `ADI_WERROR=ON`. [Windows headless run](https://github.com/arieladi/Adi/actions/runs/46480747279)
 
 ## For win
 
