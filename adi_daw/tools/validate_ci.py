@@ -333,6 +333,17 @@ class Tree:
         self.functions: dict[str, tuple] = {}
         self.visited_dirs: set[pathlib.Path] = set()
         self.reached: set[pathlib.Path] = set()
+        self.active: set[str] = set()          # the functions being walked now
+
+    def registers(self, name: str, seen: set) -> bool:
+        """Whether a call of this function or macro can reach an add_test: one
+        in its own body, or in the body of a function it calls, however deep.
+        Reading the body alone missed a helper that registers through a second
+        helper."""
+        if name in seen or name not in self.functions:
+            return False
+        seen.add(name)
+        return any(c[1] == "add_test" or self.registers(c[1], seen) for c in self.functions[name][1])
 
     def expand(self, s: str, scopes: list[dict[str, str]]) -> str:
         for _ in range(8):
@@ -423,7 +434,7 @@ class Tree:
                 elif rest and rest[0] not in ("RANGE", "IN"):
                     items = [self.expand(a, scopes) for a in rest]
                 if items is None:
-                    if any(c[1] in ("add_test", "include", "add_subdirectory") or c[1] in self.functions
+                    if any(c[1] in ("add_test", "include", "add_subdirectory") or self.registers(c[1], set())
                            for c in body):
                         self.unread.append(f"{rel}:{line}: a foreach whose items are not written out "
                                            f"may register tests")
@@ -482,11 +493,13 @@ class Tree:
                 self.tests.setdefault(tname, []).append((f"{rel}:{line}", in_force))
             elif name in self.functions:
                 fpath, body, nparams = self.functions[name]
-                if any(c[1] == "add_test" for c in body):
+                if self.registers(name, set()):
                     if nparams:
                         self.unread.append(f"{rel}:{line}: {name}() registers a test from its arguments")
-                    else:
+                    elif name not in self.active:
+                        self.active.add(name)
                         self.walk(body, fpath, in_force, variables, here, loops)
+                        self.active.discard(name)
 
 
 # Conditions are three-valued: True, False, or None for "cannot tell".
