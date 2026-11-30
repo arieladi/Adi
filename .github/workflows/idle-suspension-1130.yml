@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Hosted suspension verification
+
+on:
+  push:
+    branches: [verify/idle-suspension-1130]
+
+permissions:
+  contents: read
+
+jobs:
+  msvc:
+    name: Hosted suspension / Windows x64 MSVC Debug
+    runs-on: windows-latest
+    timeout-minutes: 115
+    defaults:
+      run:
+        shell: bash
+    env:
+      ADI_SUBJECT: dccc4768993cc3adb708e322d5c30045ba3e166a
+      ADI_BUILD: C:/b/adi-idle
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ADI_SUBJECT }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Verify revision and fetch pinned sources
+        run: |
+          set -euo pipefail
+          printf 'Verified checkout: %s\n' "$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$ADI_SUBJECT"
+          bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Configure and build with warnings as errors
+        id: build
+        run: |
+          set -euo pipefail
+          df -h /c
+          export CXXFLAGS=/bigobj
+          export MSYS2_ENV_CONV_EXCL=CXXFLAGS
+          cmake -S adi_daw -B "$ADI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON \
+            '-DCMAKE_EXE_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO' \
+            '-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO' \
+            '-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=/DEBUG:NONE /INCREMENTAL:NO'
+          cmake --build "$ADI_BUILD" --parallel 2 --target \
+            adi_app adi_ui_param_capture_tests adi_ui_seams_tests adi_ui_analysis_comparison_tests \
+            adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_shared_analysis_tests \
+            adi_ui_document_tests adi_ui_window_state_tests adi_ui_stack_model_tests adi_ui_note_geometry_tests \
+            adi_ui_note_edits_tests adi_ui_shell_tests adi_ui_shared_spectrum_tests adi_ui_mix_functions_tests \
+            adi_ui_eq_pages_tests adi_ui_triggered_scope_tests adi_graph_tests adi_session_tests \
+            adi_clap_tests adi_device_tests adi_device_host_tests adi_device_model_tests \
+            adi_bypass_delay_tests adi_vst3_key_tests adi_mix_eq_host_tests adi_mix_compressor_host_tests
+      - name: Run hosted-device engine suites
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --verbose --timeout 600 --parallel 2 \
+            -R '^adi_(graph|session|clap|device|device_host|device_model|bypass_delay|vst3_key|mix_eq_host|mix_compressor_host)_tests$' \
+            | tee "$ADI_BUILD/hosted-suites.txt"
+      - name: Run the peerless window suites
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --output-on-failure --timeout 600 --parallel 2 -R '^adi_ui_' \
+            | tee "$ADI_BUILD/window-suites.txt"
+      - name: Build the remaining targets
+        id: build_full
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          df -h /c
+          cmake --build "$ADI_BUILD" --parallel 2
+      - name: Run the full headless set
+        if: always() && steps.build_full.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ctest --test-dir "$ADI_BUILD" -C Debug \
+            --no-tests=error --output-on-failure --timeout 600 --parallel 2 --repeat until-pass:2 -LE performance \
+            | tee "$ADI_BUILD/headless-suites.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-suspension-msvc-evidence
+          path: |
+            ${{ env.ADI_BUILD }}/hosted-suites.txt
+            ${{ env.ADI_BUILD }}/window-suites.txt
+            ${{ env.ADI_BUILD }}/headless-suites.txt
+            ${{ env.ADI_BUILD }}/Testing/Temporary/*.log
+          if-no-files-found: ignore
