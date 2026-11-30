@@ -6952,7 +6952,7 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     commands.clipClipboard().held = std::monostate{};
     int captures = 0;
     bool allowCapture = false;
-    root.captureTrackClipboardDevices = [&](const Payload &, Payload &, std::vector<OpStateBlob> &, std::string &reason) {
+    root.captureTrackClipboardDevices = [&](const Payload &, bool, Payload &, std::vector<OpStateBlob> &, std::string &reason) {
         ++captures;
         if (!allowCapture)
             reason = "Plug-in state capture refused.";
@@ -6997,11 +6997,17 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
             patch = bytes.front();
             return true;
         }
+        std::uint64_t stateEpoch() const noexcept override { return epoch_; }
+        void publishStateChange() {
+            const auto signal = beginStateSignal();
+            ++epoch_;
+        }
         std::uint8_t patch = 1;
         mutable int reads = 0;
 
       private:
         device::DeviceIdentity identity_{"clap", "test.track-clipboard-state", "Clipboard state fixture", "", "1"};
+        std::uint64_t epoch_ = 0;
     };
     constexpr std::int64_t sourceTrack = 4, otherTrack = 80;
     const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
@@ -7055,6 +7061,7 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
     peer.addToDesktop(0);
     root.setSize(1440, 900);
     root.afterEdit = [&] { document->synchronise(); };
+    root.settleEdits = [&] { return document->settleParameters(); };
     root.retainedDeviceId = [&] { return document->retainedDeviceId(); };
     root.beforeDeleteTrack = [&](std::string &reason) {
         if (document->requirePluginState()) return true;
@@ -7062,8 +7069,8 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
         return false;
     };
     root.captureTrackClipboardDevices =
-        [&](const Payload &image, Payload &deviceRows, std::vector<OpStateBlob> &blobs, std::string &reason) {
-            if (document->captureTrackClipboardDevices(image, deviceRows, blobs)) return true;
+        [&](const Payload &image, bool removing, Payload &deviceRows, std::vector<OpStateBlob> &blobs, std::string &reason) {
+            if (document->captureTrackClipboardDevices(image, removing, deviceRows, blobs)) return true;
             reason = document->error();
             return false;
         };
@@ -7115,8 +7122,33 @@ void trackClipboardLiveState(AppCommands &commands, const std::filesystem::path 
     check(restored && journal.headSeq() == before && restoredPlugin && restoredPlugin->patch == 19 &&
               hosted(otherTrack) && hosted(otherTrack)->patch == 27,
           "one Undo restores the removed track and its latest live chunk while leaving the unrelated runtime untouched");
-    check(restored && root.command(AppCommands::Redo) && !root.current()->findTrack(sourceTrack),
+    const bool redone = restored && root.command(AppCommands::Redo);
+    check(redone && !root.current()->findTrack(sourceTrack),
           "one Redo removes the same track again");
+    const bool reopened = redone && root.command(AppCommands::Undo);
+    check(!redone || reopened, "one Undo of the Redo still restores the track before testing pending input");
+    if (reopened) {
+        selectSource();
+        if (auto *pending = hosted(sourceTrack)) {
+            pending->patch = 31;
+            pending->publishStateChange();
+            const auto guardHead = journal.headSeq();
+            const auto guardCount = journal.count();
+            const auto guardPool = document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+            const bool copiedPending = root.command(AppCommands::Copy);
+            const auto *observed = std::get_if<AppCommands::TrackCopy>(&commands.clipClipboard().held);
+            const auto copiedRows = observed ? observed->contents : Payload{};
+            const bool refused = !root.command(AppCommands::Cut);
+            const auto *retained = std::get_if<AppCommands::TrackCopy>(&commands.clipClipboard().held);
+            check(copiedPending && retained && retained->contents == copiedRows && refused && root.current()->findTrack(sourceTrack) &&
+                      root.error().find("pending device edit") != std::string::npos && journal.headSeq() == guardHead &&
+                      journal.count() == guardCount &&
+                      document->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64() == guardPool,
+                  "Copy can observe a published plug-in change, while Cut refuses to orphan its pending input fence");
+        } else {
+            check(false, "restore the hosted plug-in before testing an undrained state signal");
+        }
+    }
     commands.clipClipboard().held = std::monostate{};
 }
 void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
@@ -7693,7 +7725,7 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
         const bool committed = document->commitMaterialBatch(prepared, job);
         document->synchronise();
         const auto &first = job.batch.imports.front();
-        done(committed ? first.clipId : 0, first.track, committed ? std::string{} : document->error());
+        done(committed ? first.clipId : 0, first.track, committed ? failure : document->error());
         return true;
     };
     root.setSize(1440, 900);
@@ -8462,6 +8494,31 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(bothLanded(), "one Redo restores both parts of the mixed drop");
     check(root.command(AppCommands::Undo), "restore the MIDI fixture before the Browser drop");
+
+    const auto malformed = dir / "Malformed mixed track.mid";
+    {
+        std::ofstream file(malformed, std::ios::binary);
+        file << "Not an SMF";
+        check(file.good(), "write malformed MIDI for the mixed drop fixture");
+    }
+    root.importAudio = [&](const std::string &pathToRead, AudioImport &out, std::string &why) {
+        if (document->prepareImport(pathToRead, 1'700'000'000'000'000, out))
+            return true;
+        why = document->error();
+        return false;
+    };
+    root.frame();
+    arrangement.canvas.filesDropped({audioPath, juce::String::fromUTF8(media::pathUtf8(malformed).c_str())},
+                                    x, laneTop(root, 4) + 10);
+    root.frame();
+    check(History(document->store()).head() != beforeMixed && count() == 1 &&
+              clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio' AND track_id=4") == 1 &&
+              root.reader().tracks().size() == tracksBeforeMixed &&
+              root.error().find("Malformed mixed track.mid") != std::string::npos,
+          "a malformed MIDI file is named and skipped while the good WAV lands");
+    check(root.command(AppCommands::Undo) && History(document->store()).head() == beforeMixed &&
+              clipsNamed("SELECT count(*) FROM clips WHERE name='Mixed Drop Audio'") == 0,
+          "one Undo reverses the good WAV import after a malformed mixed drop");
 
     // A MIDI file the Browser lists loads by a double-click, where Create > Import MIDI File puts it.
     auto &browser = root.browser;

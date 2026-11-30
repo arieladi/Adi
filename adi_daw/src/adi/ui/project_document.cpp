@@ -2206,7 +2206,7 @@ void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &ins
 }
 } // namespace
 
-bool ProjectDocument::captureTrackClipboardDevices(const Payload &trackImage, Payload &deviceRows,
+bool ProjectDocument::captureTrackClipboardDevices(const Payload &trackImage, bool removing, Payload &deviceRows,
                                                    std::vector<OpStateBlob> &stateBlobs) {
     if (refuseDuringExport()) return false;
     try {
@@ -2221,9 +2221,15 @@ bool ProjectDocument::captureTrackClipboardDevices(const Payload &trackImage, Pa
                 if (row.at("plugin_ref_id").is_null()) continue; // Nested rack containers have no hosted state.
                 const auto id = adi::detail::signedInteger(row.at("id"));
                 const auto *entry = session_.entryFor(id);
-                if (!entry || entry->placeholder || entry->parked || entry->retired ||
-                    mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+                if (!entry || entry->placeholder || entry->parked || entry->retired) continue;
+                if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid)) {
+                    // Hosted observations use the capture fence below. Mix
+                    // controls have only document-owned parameter gestures.
+                    if (removing && std::ranges::any_of(parameterOps_.pendingGestures(),
+                            [id](const auto &pending) { return pending.deviceId == id; }))
+                        throw std::runtime_error("Finish the pending device edit before capturing its state.");
                     continue;
+                }
                 const auto reference = adi::detail::signedInteger(row.at("plugin_ref_id"));
                 const auto &identity = trackImage.at("assets").at("plugin_refs").at(std::to_string(reference));
                 const auto remoteHost = row.at("remote_host_id").is_null() ? std::nullopt
@@ -2233,7 +2239,7 @@ bool ProjectDocument::captureTrackClipboardDevices(const Payload &trackImage, Pa
                 if (!instance || entry->resolvedPluginRef != reference || entry->resolvedRemoteHost != remoteHost ||
                     identity.at("format") != entry->resolvedFormat || identity.at("uid") != entry->resolvedUid)
                     throw std::runtime_error("The device changed before the track was copied.");
-                auto live = parameterOps_.readChangedDeviceCopyState(id, error_);
+                auto live = parameterOps_.readChangedDeviceCopyState(id, removing, error_);
                 if (!live) return false;
                 if (session_.resolveDevice(token) != instance)
                     throw std::runtime_error("The device changed while the track was being copied.");

@@ -2944,8 +2944,9 @@ std::optional<ParamOps::DevicePresetState> ParamOps::readDevicePresetState(std::
 std::optional<ParamOps::DevicePresetState> ParamOps::readDeviceCopyState(std::int64_t id, std::string& error) {
     return runtime_->readDeviceState(id, error, true);
 }
-std::optional<ParamOps::DevicePresetState> ParamOps::readChangedDeviceCopyState(std::int64_t id, std::string& error) {
-    return runtime_->readDeviceState(id, error, true, true);
+std::optional<ParamOps::DevicePresetState> ParamOps::readChangedDeviceCopyState(std::int64_t id, bool removing,
+                                                                              std::string& error) {
+    return runtime_->readDeviceState(id, error, !removing, true);
 }
 std::vector<StateBlob> ParamOps::takeBlobs() { return runtime_->takeBlobs(); }
 bool ParamOps::writeBlobs(Store& store,std::string& error) { return runtime_->writeBlobs(store,error); }

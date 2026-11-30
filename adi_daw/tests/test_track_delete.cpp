@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/applied_batches.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
