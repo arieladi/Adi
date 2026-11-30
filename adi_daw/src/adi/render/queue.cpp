@@ -9,6 +9,7 @@
 #include "adi/device_param_ref.hpp"
 #include "adi/engine/mixer.hpp"
 #include "adi/engine/plan.hpp"
+#include "adi/media/checked_publication.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/blake3.hpp"
@@ -794,6 +795,23 @@ bool checkPublicationTarget(const Result& result, const char* collisionMessage) 
 void detail::publishOutput(const fs::path& stage, Result& result, media::PublishHooks hooks,
                           const char* collisionMessage, const std::function<void()>& beforePublish) {
     const bool replacing = checkPublicationTarget(result, collisionMessage);
+    std::exception_ptr validationFailure;
+    std::function<std::error_code()> validate;
+    if (beforePublish) {
+        validate = [&] {
+            try {
+                beforePublish();
+            } catch (const Cancelled&) {
+                return std::make_error_code(std::errc::operation_canceled);
+            } catch (...) {
+                // Keep the renderer's exact diagnostic across the native
+                // publisher's non-throwing rename boundary.
+                validationFailure = std::current_exception();
+                return std::make_error_code(std::errc::operation_not_permitted);
+            }
+            return std::error_code{};
+        };
+    }
     media::ReplaceHooks replaceHooks;
     if(replacing) {
         replaceHooks.rename=hooks.rename;replaceHooks.syncDirectory=hooks.syncDirectory;
@@ -801,24 +819,16 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
         replaceHooks.expectedTarget=result.replacement->existing;
         replaceHooks.validateTarget=[&](const fs::path&) {
             verifyReplacement(result);
-            try {
-                if (beforePublish) beforePublish();
-            } catch (const Cancelled&) {
-                // replaceFile is noexcept; turn the render's cancel exception
-                // into its native cancellation status.
-                return std::make_error_code(std::errc::operation_canceled);
-            }
-            return std::error_code{};
+            return validate ? validate() : std::error_code{};
         };
     }
-    if (!replacing && beforePublish) beforePublish();
     // Reserve the fallback message before the irreversible commit point.
     result.publication.emplace(PublicationReport{false, false,
         "file published; durability could not be confirmed"});
     auto published = [&] {
         try {
             return replacing ? media::replaceFile(stage, result.output, std::move(replaceHooks)) :
-                media::publishFile(stage, result.output, hooks, media::PublishPolicy::AtomicOnly);
+                media::detail::publishCheckedFile(stage, result.output, std::move(hooks), validate);
         } catch (...) {
             result.publication.reset();
             throw;
@@ -826,6 +836,8 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
     }();
     if (published.status != media::PublishStatus::published) {
         result.publication.reset();
+        if (validationFailure)
+            std::rethrow_exception(validationFailure);
         if (published.status == media::PublishStatus::cancelled)
             throw Cancelled{};
         throw std::runtime_error(published.status == media::PublishStatus::exists

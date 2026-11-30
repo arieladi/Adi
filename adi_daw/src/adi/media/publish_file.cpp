@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // All publication platform code lives here (ADR-0109).
 #include "publish_file.hpp"
+#include "checked_publication.hpp"
 #include "publication_receipt.hpp"
 #include "blake3.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -1037,7 +1038,9 @@ void PublicationReceipt::release() noexcept {
     impl_->file.value = invalidFile;
 }
 
-PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,PublishPolicy policy) noexcept {
+namespace {
+PublishResult publishFileImpl(const fs::path& source, const fs::path& target, const PublishHooks& hooks,
+                              PublishPolicy policy, const std::function<std::error_code()>& beforeRename) noexcept {
     if(audio::onAudioThread)return {};
     bool copying = false;
     try {
@@ -1072,6 +1075,13 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         if(synced)return {PublishStatus::failed,false,"sync staging file: "+synced.message()};
         std::error_code error;
         do {
+            if (beforeRename) {
+                if (const auto refusal = beforeRename()) {
+                    if (refusal == std::errc::operation_canceled)
+                        return {PublishStatus::cancelled, false, {}};
+                    return {PublishStatus::failed, false, refusal.message()};
+                }
+            }
             if(!sameStage())return {PublishStatus::failed,false,"staging file changed before publication"};
             if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
             error=hooks.rename?hooks.rename(source,target):renameExclusive(source,target);
@@ -1125,4 +1135,15 @@ PublishResult publishFile(const fs::path& source, const fs::path& target, Publis
         return result;
     } catch (const std::exception& e) { return {PublishStatus::failed, copying, e.what()}; }
 }
+} // namespace
+
+PublishResult publishFile(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                          PublishPolicy policy) noexcept {
+    return publishFileImpl(source, target, hooks, policy, {});
 }
+
+PublishResult detail::publishCheckedFile(const fs::path& source, const fs::path& target, PublishHooks hooks,
+                                         const std::function<std::error_code()>& beforeRename) noexcept {
+    return publishFileImpl(source, target, hooks, PublishPolicy::AtomicOnly, beforeRename);
+}
+} // namespace adi::media

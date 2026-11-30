@@ -222,7 +222,7 @@ void run() {
         require(!entry.path().filename().string().starts_with(".adi-export-"), "the worker releases the batch snapshot");
 }
 
-void rawSqlFreshness() {
+void rawSqlFreshness(bool atNativeSync = false) {
     test::TempDirectory temp("tracked_render", "raw_sql");
     const auto path = temp.path() / "project.adi";
     StoreError error{};
@@ -254,8 +254,8 @@ void rawSqlFreshness() {
 
         bool changed = false;
         render::Control renderControl;
-        renderControl.progress = [&](render::JobId, std::uint64_t written, std::uint64_t) {
-            if (!rewrite || changed || written == 0) return;
+        const auto rewriteProject = [&] {
+            if (changed) return;
             SQLite::Database writer(media::pathUtf8(path), SQLite::OPEN_READWRITE);
             SQLite::Transaction edit(writer);
             writer.exec("UPDATE project SET name='After raw SQL' WHERE id=1;"
@@ -265,7 +265,20 @@ void rawSqlFreshness() {
         };
         std::async(std::launch::async, [&] {
             require(render::lowerCurrentWorkerPriority(), "lower priority for the raw SQL fixture");
+            static thread_local decltype(rewriteProject)* editAtSync = nullptr;
+            if (rewrite && atNativeSync) {
+                editAtSync = &rewriteProject;
+                renderControl.publicationHooks.syncFile = [](const std::filesystem::path&) {
+                    (*editAtSync)();
+                    return std::error_code{};
+                };
+            } else {
+                renderControl.progress = [&](render::JobId, std::uint64_t written, std::uint64_t) {
+                    if (rewrite && written != 0) rewriteProject();
+                };
+            }
             queue.run({}, std::move(renderControl));
+            editAtSync = nullptr;
         }).get();
 
         const auto completed = book.get("owner", receipt->id);
@@ -279,7 +292,8 @@ void rawSqlFreshness() {
         if (rewrite) {
             require(completed->state == control::JobState::Failed && completed->conflict && result->projectStale &&
                     !result->publication && !std::filesystem::exists(destination),
-                    "an external raw SQL edit marks the tracked preview stale and prevents publication");
+                    atNativeSync ? "a raw SQL edit during native file sync marks the tracked preview stale before rename"
+                                 : "an external raw SQL edit marks the tracked preview stale and prevents publication");
         } else {
             require(completed->state == control::JobState::Completed && !completed->conflict && !result->projectStale &&
                     result->publication && std::filesystem::exists(destination),
@@ -291,8 +305,10 @@ void rawSqlFreshness() {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2 || std::string_view(argv[1]) != "--raw-sql-freshness-only") run();
-        rawSqlFreshness();
+        const std::string_view argument = argc == 2 ? argv[1] : "";
+        if (argument != "--raw-sql-freshness-only" && argument != "--raw-sql-native-sync-only") run();
+        if (argument != "--raw-sql-native-sync-only") rawSqlFreshness();
+        if (argument != "--raw-sql-freshness-only") rawSqlFreshness(true);
         std::puts("PASS -- tracked render ownership, cancellation, start revision and stale refusal");
         return 0;
     } catch (const std::exception& exception) {
