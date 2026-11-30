@@ -531,7 +531,9 @@ schema. The snapshot reads null on older schemas and preserves native role text
 | `clip.setContentOffset` | e | S | sym | P1 |
 | `clip.setFade` | e | S | sym | P0 |
 | `clip.setFades` | e | S | cap | P0 |
+| `clip.setVolumeEnvelope` | e | S | cap | P1 |
 | `arranger.splice` | e | G | cap | P0 |
+| `arranger.setAutoFades` | e | G | cap | P1 |
 | `clip.setAlias` | e | S | sym | P2 |
 | `clip.makeUnique` | e | S | cap | P2 |
 | `clip.consolidate` | e | S | cap | P2 |
@@ -599,14 +601,57 @@ updating in place without cascading children; clearing retains extensions.
 links. Legacy captured create payloads remain readable. No unknown child-table
 capture is claimed.
 
-The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?},out?:{...}}.
+The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?,source?,shape?},out?:{...}}.
 It is audio-only; ticks are nonnegative and no longer than the clip's musical
 span, curve is 0..5, tension is finite [-1,1] or null for legacy arithmetic.
 The two distances are inward from each side's clip edge. `ticks` locates the
 peak, and `startTicks` locates the zero-gain handle. A positive `startTicks`
 must precede its peak, and a zero or omitted value puts it at the clip edge.
+An explicit `source {base, begin, end}` supplies captured source endpoints in
+Warp ticks (`base=0`) or unwarped nanoseconds (`base=1`). This gives prepared
+manual fades and paired overlap fades a common position while retaining each
+clip's source clock. A source interval replaces the `startTicks` field.
+With schema 1.29, `shape` takes any number of ordered interior points
+between fixed silence and unity endpoints. Each point has normalized
+`position`, `gain`, and the `tension` of the segment leaving it. An empty
+array clears the custom shape. Changing a length preserves those points.
 Each selected side must set at least one known field. Both sides are one edit;
-its inverse captures native fields and the full typed details row or absence.
+its inverse captures native fields and the typed details and shape rows or absence.
+
+Manual fade commands prepare one batch across the selected audio clips.
+Lengths can be equal, graded by the clips' times, proportional to each clip,
+or fitted to the pointer or next clip. A plain drag uses equal lengths.
+Shift defaults to chronological grading and accepts a different gesture policy.
+The explicit menu retains every relation. Linked lengths keep independent zero
+handles and shapes. Crossfade uses equal gain or equal power, aligns both
+ramps to the same available overlap, and reports a touching or silent edge.
+Copy carries both fades and their shapes. Paste, per-side removal, and Repeat
+each use one Undo step when they change stored fades. Smooth Comp Edges uses
+native fades with one Undo and keeps the clip's level curve intact. Punch adds
+short native crossfades where playable audio spans the enabled recording edges.
+
+`clip.setVolumeEnvelope {id,points}` replaces the level curve on one audio
+clip. Each point has an absolute source `frame`, `db` from −150 to +12, and
+`tension` from −1 to +1 for the segment leaving it. A stored slice
+keeps the original segment when a split inserts a point. Frames increase
+strictly, a zero-point curve plays at unity, and −150 dB represents silence.
+Submit clip requests in one batch to make a single Undo step. The renderer
+evaluates the curve at the source position after Warp or reverse and applies
+it before the track's devices in Arrangement and Session View. Clip gain and
+authored fade ramps multiply the curve independently. Trims leave its stored
+points intact. Copy takes the source's visible curve from the start or scales
+it to the destination's visible length when fitted. A volume-only
+change marks a frozen cache stale until its source matches again or the
+user unfreezes. Renders that depend on a stale cache require a fresh freeze.
+
+Write Fades into Audio prepares a new owned WAV and swaps it into the clip
+in one journal transaction. The original media and authored ramps are
+available through Undo. For ordinary clips the native source geometry stays
+intact. Warp, Loop and active pitch transforms require an explicitly
+authorized derived render. Use copy-only for a transformed clip with an
+authored level curve. The result is an owned WAV with the fades applied, and
+the original clip keeps its source and level curve. The engine returns the
+actual media-pool ID even when it reuses an identical WAV.
 
 The clip.split op and its captured inverse clip.join take {id,changes}:
 full typed before/after rows, never ambient ID allocation. One cut creates one
@@ -625,6 +670,12 @@ commit and one Undo.
 The clip.duplicate op creates only one captured clip and its children; its inverse
 is clip.delete.
 Delete captures full native rows, opaque children and external alias links.
+`arranger.setAutoFades` saves zero or one Arrangement playback policy at project
+or track scope. Omit `track` for the project and omit `settings` to clear the row.
+An absent track inherits the project. An absent project row leaves all three
+switches off. The op captures the previous row for Undo. Its automatic gains
+are computed at playback without changing any clip's stored fades or render.
+
 The arranger.splice op applies arrangement-only captured row deltas; its inverse
 swaps them. Project changes are limited to length_ticks. Before-image mismatch,
 unknown/generated columns or uncaptured foreign-key effects refuse the edit.
@@ -1718,6 +1769,14 @@ separately from the already committed SQL result. State bytes and the final
 parameter projection for state-touched devices belong to that exact receipt,
 so delayed replay does not read a newer transaction's rows. See
 [Live parameter replay](ENGINE-PARAM-REPLAY.md) for ownership and admission.
+
+`device.loadState` may carry `undoLiveHash` for the live plug-in state captured
+at window opening. The value is a 64-character lowercase BLAKE3 string. Its
+bytes must already exist in `state_blobs` or be admitted with the request in
+the same transaction. Undo records that hash as `liveHash` in the inverse,
+alongside the previous stored `hash` and `hint`. A null stored `hash` clears
+the stored row and still allows delivery of `liveHash` to the live instance.
+Redo uses the forward `hash`. Existing packets can omit the optional field.
 
 Device clipboard (N18): readDeviceCopy(Store&,id), in device_copy.hpp,
 returns the device's stored root as a device.insert payload, plus the referenced

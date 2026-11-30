@@ -24,6 +24,7 @@
 #include "adi/clip_image.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/clip_edit_ops.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/blob.hpp"
 #include "adi/automation_edits.hpp"
@@ -42,6 +43,7 @@
 #include "adi/store.hpp"
 #include "adi/cue_settings.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/auto_fades.hpp"
 #include "adi/marker_ops.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/return_send_tap.hpp"
@@ -1482,7 +1484,10 @@ constexpr Field kFDeviceParam[] = {{"dev", FieldType::Int, true},
 constexpr Field kFDeviceState[] = {{"dev", FieldType::Int, true},
                                    {"role", FieldType::Text, true},
                                    {"hash", FieldType::Text, false},
-                                   {"hint", FieldType::Text, false}};
+                                   {"hint", FieldType::Text, false},
+                                   {"undoLiveHash", FieldType::Text, false,
+                                    "BLAKE3 of the actual opening state to deliver to the live plugin on Undo",
+                                    {}, std::nullopt, std::nullopt, 64}};
 // ADR-0146, ADR-0149: `route` optional-and-nullable, `device.setParam`'s
 // `norm` convention: null (or absent in an inverse) clears the row, which is
 // Auto. The handler still insists the key is present.
@@ -2322,6 +2327,24 @@ bool deviceSetParamInverse(OpContext& c, const Payload& p, Payload& inv, std::st
 
 // --- device.loadState -------------------------------------------------------
 
+bool validateDeviceStateLiveHash(OpContext& c, const Payload& p, const char* key, std::string& err) {
+    const auto field = p.find(key);
+    if (field == p.end()) return true;
+    const auto* hash = field->get_ptr<const std::string*>();
+    if (!hash || hash->size() != 64 || !std::all_of(hash->begin(), hash->end(), [](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); })) {
+        err = std::string("device.loadState ") + key + " must be a lower-case BLAKE3 hash";
+        return false;
+    }
+    SQLite::Statement blob(c.db, "SELECT 1 FROM state_blobs WHERE hash_blake3 = ?");
+    blob.bind(1, *hash);
+    if (!blob.executeStep()) {
+        err = std::string("device.loadState ") + key + " references a missing state blob";
+        return false;
+    }
+    return true;
+}
+
 bool deviceLoadStateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto dev  = p.at("dev").get<std::int64_t>();
@@ -2331,6 +2354,8 @@ bool deviceLoadStateApply(OpContext& c, const Payload& p, std::string& err) {
             err = "device.loadState needs a 'hash' key; use null to clear";
             return false;
         }
+        const char* liveKey = c.replay && c.replay->asInverse ? "liveHash" : "undoLiveHash";
+        if (!validateDeviceStateLiveHash(c, p, liveKey, err)) return false;
         if (p.at("hash").is_null()) {
             SQLite::Statement del(c.db,
                 "DELETE FROM plugin_state WHERE device_id = ? AND stream_role = ?");
@@ -2368,6 +2393,9 @@ bool deviceLoadStateInverse(OpContext& c, const Payload& p, Payload& inv, std::s
         inv = Payload::object();
         inv["dev"]  = dev;
         inv["role"] = role;
+        // The runtime opener can differ from the last saved image, including
+        // when that image has no row. Keep the canonical before-image below.
+        if (const auto live = p.find("undoLiveHash"); live != p.end()) inv["liveHash"] = *live;
 
         SQLite::Statement st(c.db,
             "SELECT state_hash, format_hint FROM plugin_state "
@@ -2680,6 +2708,8 @@ std::span<const OpDescriptor> builtinOps() {
         appendScalars(v, std::make_index_sequence<kScalarCount>{});
         const auto split=splitPanOps();v.insert(v.end(),split.begin(),split.end());
         const auto editing=clipEditOps();v.insert(v.end(),editing.begin(),editing.end());
+        const auto fadeSettings=autoFadeOps();v.insert(v.end(),fadeSettings.begin(),fadeSettings.end());
+        v.push_back(clip_volume::operation());
         const auto pitchEdits=pitchEditStoreOps();v.insert(v.end(),pitchEdits.begin(),pitchEdits.end());
         const auto takeLanes=takeLaneOps();v.insert(v.end(),takeLanes.begin(),takeLanes.end());
         const auto builtins=builtinReferenceOps();v.insert(v.end(),builtins.begin(),builtins.end());

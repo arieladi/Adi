@@ -504,28 +504,38 @@ CommitResult OpJournal::commitCaptured(std::span<const OpRequest> reqs, const Ap
     return commitImpl(reqs, options, &source, &inputs);
 }
 
+namespace {
+std::string groupedCommitError(std::span<const OpRequest> reqs, std::span<const std::size_t> groupEnds) {
+    if (groupEnds.empty() || groupEnds.back() != reqs.size())
+        return "Undo groups must cover the complete batch";
+    std::size_t previous = 0;
+    for (const auto end : groupEnds) {
+        if (end <= previous || end > reqs.size())
+            return "Undo group ends must increase within the batch";
+        previous = end;
+    }
+    for (const auto& request : reqs)
+        if (request.capturedTransaction) return "sealed captured packets need their own transaction admission";
+    return {};
+}
+} // namespace
+
 CommitResult OpJournal::commitGrouped(std::span<const OpRequest> reqs,
     std::span<const std::size_t> groupEnds, const CommitOptions& options) {
     CommitResult result;
-    if (groupEnds.empty() || groupEnds.back() != reqs.size()) {
-        result.error = "Undo groups must cover the complete batch";
-        return result;
-    }
-    std::size_t previous = 0;
-    for (const auto end : groupEnds) {
-        if (end <= previous || end > reqs.size()) {
-            result.error = "Undo group ends must increase within the batch";
-            return result;
-        }
-        previous = end;
-    }
-    for (const auto& request : reqs) {
-        if (request.capturedTransaction) {
-            result.error = "sealed captured packets need their own transaction admission";
-            return result;
-        }
-    }
+    result.error = groupedCommitError(reqs, groupEnds);
+    if (!result.error.empty()) return result;
     return commitImpl(reqs, options, nullptr, nullptr, groupEnds);
+}
+
+CommitResult OpJournal::commitGroupedCaptured(std::span<const OpRequest> reqs,
+    std::span<const std::size_t> groupEnds, const AppliedSource& source,
+    const CommitOptions& options, const OpTransactionInputs& inputs) {
+    CommitResult result;
+    result.error = groupedCommitError(reqs, groupEnds);
+    if (!result.error.empty()) return result;
+    if (!options.expectHead) { result.error = "captured commit requires expected head"; return result; }
+    return commitImpl(reqs, options, &source, &inputs, groupEnds);
 }
 
 CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const CommitOptions& options,

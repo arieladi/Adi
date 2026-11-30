@@ -3,6 +3,7 @@
 
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/engine/process.hpp"
 
 #include <cstdint>
@@ -31,6 +32,7 @@ struct LaunchWarpMedia {
     int channelMode = 0;
     float gain = 1;
     std::int64_t endTick = 0;
+    clip_volume::Envelope volumeEnvelope{};
 };
 
 /// Prepared audio in the driver's sample rate. Its zero frame is associated

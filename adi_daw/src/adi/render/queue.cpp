@@ -12,6 +12,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/plugin_editor_save.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/Backup.h>
@@ -481,12 +482,20 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         if (route.midiOutput) output.midi = true;
         else output.audio = true;
     }
-    if (hardwareOutputs.empty() && std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
+    if (model.staleFrozenTracks.empty() && hardwareOutputs.empty() &&
+        std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
         return {};
     const auto tracks = offlineTracks(model, sources);
     std::string error;
     for (const auto& track : model.tracks) {
-        if (track.frozen || !tracks.contains(track.id)) continue;
+        if (!tracks.contains(track.id)) continue;
+        if (std::binary_search(model.staleFrozenTracks.begin(), model.staleFrozenTracks.end(), track.id)) {
+            if (!error.empty()) error.push_back('\n');
+            error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
+            error += " has a stale freeze after editing clip volume. Unfreeze and freeze it again before rendering.";
+            continue;
+        }
+        if (track.frozen) continue;
         const bool midi = track.kind == "midi" || track.kind == "instrument";
         const auto output = hardwareOutputs.find(track.id);
         const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
@@ -1121,8 +1130,11 @@ std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
             if (backup.executeStep() != SQLITE_DONE)
                 throw std::runtime_error("the song could not be copied for the export");
         }
-        // A rollback journal: the copy is only read, and leaves no WAL beside it.
+        // Use a rollback journal so the detached render leaves no WAL beside it.
         (void)copy.execAndGet("PRAGMA journal_mode=DELETE");
+        SQLite::Transaction transaction(copy);
+        plugin_editor_save::materialize(copy);
+        transaction.commit();
     }
     return pinned;
 }

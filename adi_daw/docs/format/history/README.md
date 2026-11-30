@@ -31,3 +31,13 @@ the Session statements to `schema.sql`. Update `user_version`,
 together. The 1.26 registry entry activates at that bump. Check 9 and
 `adi_migrate_tests` then verify the complete migration chain and the
 Session schema against fresh and upgraded projects.
+
+Clip Volume, Auto Fades, and authored fade shapes are reserved together in 1.29. Once the released
+schema and migration registry reach 1.28, freeze that exact `schema.sql` as
+`schema-1.28.sql`, append the three `../pending/adr-0272-*.sql` fragments to the
+canonical schema, and update the version in the five places listed above.
+The 1.29 registry entry then creates the three tables and both sets of
+marker triggers. Keep the pending fragments for the isolated fixtures and
+make fixtures skip installation when the normal Store already has the tables.
+Check 9 and `adi_migrate_tests` verify the real migration from each released
+minor. Check 9c verifies the reserved fragments and their ownership rules.

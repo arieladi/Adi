@@ -120,7 +120,8 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
             auto scoped = stream.wholeGroup ? groupMembers(model, id) : std::set<std::int64_t>{id};
             if (stream.wholeGroup)
                 checkGroup(model, id, scoped, false);
-            if (fingerprint(store, spec).hash != stream.fingerprint)
+            const auto capturedSource = fingerprint(store, spec);
+            if (capturedSource.hash != stream.fingerprint)
                 throw std::runtime_error("source changed after freeze render");
             std::int64_t mediaIds[2]{};
             std::int64_t frames = 0, rate = 0, channels = 0;
@@ -182,7 +183,7 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
             for (const auto &contributor : stream.contributors)
                 for (const auto &identity : identities(contributor))
                     capturedIdentities.push_back(identity);
-            const auto bytes = encodePayload(capturedIdentities);
+            const auto bytes = encodePayload(cacheIdentities(std::move(capturedIdentities), capturedSource));
             std::vector<std::uint8_t> blob(bytes.size());
             for (std::size_t i = 0; i < bytes.size(); ++i)
                 blob[i] = static_cast<std::uint8_t>(bytes[i]);
@@ -314,16 +315,12 @@ CommitResult unfreeze(Store &store, std::span<const std::int64_t> tracks, bool a
                 FingerprintSpec spec;
                 spec.root = id;
                 spec.subtree = scopes.contains(id);
-                if (fingerprint(store, spec).hash != row.at("fingerprint").get<std::string>())
+                if (cacheMatch(row, fingerprint(store, spec)) == CacheMatch::SourceChanged)
                     throw std::runtime_error(
                         "frozen source changed outside native edits; acknowledge before unfreezing");
-                const auto &binary = row.at("identities").get_binary();
-                std::vector<std::byte> bytes(binary.size());
-                for (std::size_t i = 0; i < bytes.size(); ++i)
-                    bytes[i] = static_cast<std::byte>(binary[i]);
+                const auto devices = cachedDeviceIdentities(row);
                 std::string error;
-                const auto decoded = decodeFromLog(bytes, error);
-                if (!decoded || (installed && !installed(id, *decoded, error)))
+                if (installed && !installed(id, devices, error))
                     throw std::runtime_error(error.empty() ? "installed device identity changed" : error);
             }
             if (scopes.contains(id))

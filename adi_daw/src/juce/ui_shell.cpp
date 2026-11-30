@@ -17,6 +17,7 @@
 #include "adi/ui/clip_edits.hpp"
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/fade_edits.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/ui/meter_edits.hpp"
 #include "adi/ui/meters.hpp"
 #include "adi/ui/midi_tracks.hpp"
@@ -420,6 +421,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.audio-engine", "Options"}, // AudioEngine
         {"browser.back", "Browser"}, // BrowserBack
         {"browser.forward", "Browser"}, // BrowserForward
+        {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -670,7 +672,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Orange Collection", "Toggle Yellow Collection", "Toggle Green Collection",
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
-                                  "Browser Back", "Browser Forward"};
+                                  "Browser Back", "Browser Forward",
+                                  "Show or Hide Clip Volume Curve"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -755,6 +758,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         // SC-385: Live's Ctrl+Alt+Shift+E (Cmd+Alt+Shift+E): the audio engine off, freeing the interface for
         // another program or stopping a howl, and on again.
         info.addDefaultKeypress('e', cmd | alt | shift);
+        break;
+    case ToggleClipVolumeCurve:
+        info.addDefaultKeypress('v', alt | shift);
+        info.setActive(active_ != nullptr && active_->arrangement.isVisible() &&
+                       active_->arrangement.canvas.canToggleSelectedClipVolumeCurve());
         break;
     case SwitchDetailView:
         info.addDefaultKeypress(juce::KeyPress::tabKey, shift);
@@ -1922,18 +1930,39 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
         pluginHost->close(key);
         return true;
     }
+    if (openingPluginWindow_)
+        return false;
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
+    auto *host = pluginHost;
+    openingPluginWindow_ = true;
+    const juce::ScopeGuard opening{[safe] {
+        if (safe)
+            safe->openingPluginWindow_ = false;
+    }};
     // The editor first: a plug-in that has none refuses before any other window closes.
     std::string why;
     auto editor = pluginEditor(device, why);
+    const juce::ScopeGuard abandon{[&editor] {
+        if (editor.onClose) {
+            editor.view.reset();
+            editor.onClose(false);
+        }
+    }};
+    if (!safe || pluginHost != host)
+        return false;
     if (!isEnabled())
         return false; // The plug-in's opener may have pumped messages that started Export.
     if (!editor.view)
         return fail(why.empty() ? "This device has no plug-in window." : why);
     // One plug-in window at a time unless Multiple Plug-In Windows is on, or Ctrl/Cmd is held
     // (manual 23.3.1.1).
-    if (!several && !commands_.multiplePluginWindows())
-        for (const auto &other : pluginHost->keys("plugin:"))
-            pluginHost->close(other);
+    if (!several && !commands_.multiplePluginWindows()) {
+        for (const auto &other : host->keys("plugin:")) {
+            host->close(other);
+            if (!safe || pluginHost != host)
+                return false;
+        }
+    }
     // Titled as Live titles it: the track, then the device.
     std::string title;
     if (const auto feed = devices.publication ? devices.publication() : nullptr)
@@ -1945,7 +1974,6 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     auto frameEditor = std::move(editor.frame);
     auto gone = std::move(editor.gone);
     const bool resizable = editor.resizable;
-    const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
     // The window's own clock runs the editor's; an error it reports goes to the Status Bar once;
     // an editor the plug-in has dropped takes its window with it, at the next collect.
     auto onFrame = [safe, key, frameEditor, gone, said = std::make_shared<std::string>()](const SnapshotReader &) {
@@ -1963,14 +1991,16 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
             safe->pluginHost->requestClose(key);
         }
     };
-    if (!pluginHost->openView(key, device, std::move(editor.view), std::move(onFrame), false, title, resizable))
+    const bool opened = host->openView(key, device, std::move(editor.view), std::move(onFrame), false, title,
+                                       resizable, std::exchange(editor.onClose, {}));
+    if (!safe || pluginHost != host)
+        return false;
+    if (!opened)
         return fail("The plug-in window could not open.");
     pluginHost->setAlwaysOnTop(key, commands_.pluginWindowsOnTop());
     // A window opened on purpose shows, and with it the others Show/Hide had hidden.
-    if (!pluginWindowsShown_) {
-        pluginWindowsShown_ = true;
-        commands_.manager.commandStatusChanged();
-    }
+    pluginWindowsShown_ = true;
+    commands_.manager.commandStatusChanged();
     followPluginWindows();
     devices.repaint();
     return true;
@@ -2203,6 +2233,12 @@ bool AdiRootComponent::playFrom(std::int64_t tick) {
         return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
         return fail("Transport command queue is full");
+    const bool requestedRecording = start && recordPending_;
+    const bool inputReady = !requestedRecording || prepareArrangementRecording([tick](AdiRootComponent &owner) {
+        (void)owner.playFrom(tick);
+    });
+    if (requestedRecording && recordingPermissionPending_)
+        return true;
     if (start) {
         OpRequest request;
         request.opType = "transport.play";
@@ -2211,8 +2247,7 @@ bool AdiRootComponent::playFrom(std::int64_t tick) {
             return fail(result.error);
     }
     // Scrub playback keeps its explicitly requested position.
-    const bool requestedRecording = start && recordPending_;
-    const bool recordingFromHere = requestedRecording && beginArrangementRecording(tick, true);
+    const bool recordingFromHere = requestedRecording && inputReady && beginArrangementRecording(tick, true);
     if (requestedRecording && !recordingFromHere)
         setRecordPending(false);
     if (!locate(tick)) {
@@ -3639,7 +3674,10 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
 }
 namespace {
 FadeEdit createFadesFor(const engine::Snapshot &current, const Selection &sel, const std::vector<std::int64_t> &tracks) {
-    return createFades(current.tracks, tracks, sel.start, sel.end);
+    auto picked = sel.pickedClips;
+    if (!picked.empty() && sel.clip != 0)
+        picked.push_back(sel.clip);
+    return createFades(current.tracks, tracks, sel.start, sel.end, picked);
 }
 } // namespace
 bool AdiRootComponent::selectionCrossfades() const {
@@ -3657,9 +3695,14 @@ bool AdiRootComponent::createFades() {
     auto edit = createFadesFor(*current, sel, arrangement.geometry.selectedTracks(reader()));
     if (!edit.refusal.empty())
         return fail(edit.refusal);
-    if (!submitEdits(std::move(edit.ops)))
+    const bool committed = edit.crossfade
+        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips))
+        : submitEdits(std::move(edit.ops));
+    if (!committed)
         return false;
     arrangement.changed();
+    if (edit.crossfade && edit.touchingJoin)
+        say("Crossfaded overlaps. Skipped clips that only touch.");
     return true;
 }
 bool AdiRootComponent::deleteFades() {
@@ -5043,7 +5086,19 @@ void AdiRootComponent::setRecordPending(bool pending) {
     recordPending_ = pending;
     mark(DirtySet::Transport);
 }
+void AdiRootComponent::setRecordingPermissionPending(bool pending) {
+    if (recordingPermissionPending_ == pending)
+        return;
+    recordingPermissionPending_ = pending;
+    mark(DirtySet::Transport);
+}
 bool AdiRootComponent::toggleRecord(bool alternate) {
+    if (recordingPermissionPending_) {
+        ++recordingStartIntent_;
+        setRecordPending(false);
+        setRecordingPermissionPending(false);
+        return true;
+    }
     if (recordPending_) {
         setRecordPending(false);
         return true;
@@ -5062,7 +5117,38 @@ bool AdiRootComponent::toggleRecord(bool alternate) {
         setRecordPending(true);
         return true;
     }
-    return beginArrangementRecording(rolling ? timelineTick() : arrangement.geometry.selection.insert, rolling);
+    return requestArrangementRecording(rolling ? timelineTick() : arrangement.geometry.selection.insert, rolling) ||
+           recordingPermissionPending_;
+}
+bool AdiRootComponent::prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry) {
+    if (!prepareRecordingInput)
+        return true;
+    const auto intent = ++recordingStartIntent_;
+    const auto readiness = prepareRecordingInput(
+        [window = juce::Component::SafePointer<AdiRootComponent>(this), intent, retry = std::move(retry)](bool granted) {
+            auto *owner = window.getComponent();
+            if (!owner || owner->recordingStartIntent_ != intent)
+                return;
+            owner->setRecordingPermissionPending(false);
+            if (!granted) {
+                owner->setRecordPending(false);
+                owner->say("Microphone access was denied.");
+            } else if (!owner->mailbox_.playbackBlocked() && !owner->isRecording()) {
+                retry(*owner);
+            }
+        });
+    setRecordingPermissionPending(readiness == RecordingInput::waiting);
+    return readiness == RecordingInput::ready;
+}
+bool AdiRootComponent::requestArrangementRecording(std::int64_t takeStart, bool rolling) {
+    if (!rolling && !mailbox_.hasRoom())
+        return fail("Transport command queue is full");
+    if (!prepareArrangementRecording([takeStart](AdiRootComponent &owner) {
+            const bool playing = owner.mailbox_.desiredPlaying();
+            (void)owner.requestArrangementRecording(playing ? owner.timelineTick() : takeStart, playing);
+        }))
+        return false;
+    return beginArrangementRecording(takeStart, rolling);
 }
 bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool rolling) {
     if (!startRecording || !stopRecording || !recording)
@@ -6740,19 +6826,29 @@ bool AdiRootComponent::command(int id) {
             return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.
         if (!play) {
+            ++recordingStartIntent_;
             setRecordPending(false);
+            setRecordingPermissionPending(false);
             if (isRecording() && stopRecording)
                 stopRecording();
         }
         if (fromMarker && recordPending_) {
             // The Record command starts at the normal recording point with the saved Count-In.
-            if (beginArrangementRecording(arrangement.geometry.selection.insert, false))
+            if (requestArrangementRecording(arrangement.geometry.selection.insert, false))
                 break;
+            if (recordingPermissionPending_)
+                return true;
             recordStartRefused = true;
             setRecordPending(false);
         }
         if (!mailbox_.hasRoom(fromMarker ? 2 : 1))
             return fail("Transport command queue is full");
+        const bool continuingRecording = play && recordPending_;
+        const bool inputReady = !continuingRecording || prepareArrangementRecording([](AdiRootComponent &owner) {
+            (void)owner.command(AppCommands::ContinuePlay);
+        });
+        if (continuingRecording && recordingPermissionPending_)
+            return true;
         OpRequest request;
         request.opType = play ? "transport.play" : "transport.stop";
         request.payload = Payload::object();
@@ -6760,7 +6856,7 @@ bool AdiRootComponent::command(int id) {
         if (!result)
             return fail(result.error);
         // Continue keeps the exact stopped sample owned by the driver's mailbox.
-        if (play && recordPending_ && !beginArrangementRecording(timelineTick(), true)) {
+        if (continuingRecording && (!inputReady || !beginArrangementRecording(timelineTick(), true))) {
             recordStartRefused = true;
             setRecordPending(false);
         }
@@ -7163,6 +7259,8 @@ bool AdiRootComponent::command(int id) {
         return splitAtMarker();
     case AppCommands::ReverseAudio:
         return reverseAudio();
+    case AppCommands::ToggleClipVolumeCurve:
+        return arrangement.isVisible() && arrangement.canvas.toggleSelectedClipVolumeCurve();
     case AppCommands::CutTime:
     case AppCommands::CopyTime:
     case AppCommands::PasteTime:

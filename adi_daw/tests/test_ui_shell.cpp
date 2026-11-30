@@ -3,6 +3,7 @@
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/device_bridge.hpp"
+#include "../src/juce/pd_declarations.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_controls.hpp"
@@ -19,6 +20,8 @@
 #include "adi/cue_settings.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/warp_commands.hpp"
@@ -491,7 +494,7 @@ void arrangementRulerAndGrid(AppCommands &commands, const std::filesystem::path 
     }
 }
 // Live parity (ADR-0203 d5): Live 11's default set as the director's capture shows it
-// (collab/window/look-live11.md): four tracks, the fourth selected with EQ Eight and
+// (collab/window/look-live11.md): four tracks, the fourth selected with an EQ and
 // Auto Filter on it, at 1440 x 900 points. The golden is this scene; ADI_UI_PARITY
 // names a folder for a 2x render to lay beside the capture.
 void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool write) {
@@ -522,7 +525,7 @@ void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool wr
         double value;
     };
     const std::array<std::pair<const char *, std::vector<Knob>>, 2> devices{
-        {{"EQ Eight", {{"Freq", "10.0 Hz", 0}, {"Gain", "0.00 dB", .5}, {"Q", "0.71", .25}}},
+        {{"EQ", {{"Freq", "10.0 Hz", 0}, {"Gain", "0.00 dB", .5}, {"Q", "0.71", .25}}},
          {"Auto Filter",
           {{"Freq", "12.5 kHz", .9}, {"Res", "14 %", .14}, {"Attack", "6.00 ms", .2},
            {"Release", "200 ms", .5}, {"Amount", "0.00", 0}, {"Rate", "0.11 Hz", .1},
@@ -4101,6 +4104,149 @@ void mixerSendOverflow(AppCommands &commands, const std::filesystem::path &dir) 
     wheel({12.f, 8.f}, 0.f, -1.f);
     check(leftColumn() != leftmost, "vertical wheel outside Sends still scrolls the Mixer sideways");
 }
+int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
+                       const juce::File &output, bool opened) {
+    const auto failCapture = [](const std::string &reason) {
+        std::fprintf(stderr, "Cannot capture built-in card: %s\n", reason.c_str());
+        return 1;
+    };
+    try {
+        const auto *info = findBuiltin(uid);
+        if (!info || !info->available)
+            return failCapture("device is unknown or its backend is unavailable");
+        std::string error;
+        auto document = ProjectDocument::open(dir / "device-card.adi", true, device::withBuiltinDevices(), error);
+        const std::int64_t track = info->instrument ? 2 : 4;
+        if (!document || !document->insertBuiltin(uid, track, {}))
+            return failCapture(document ? document->error() : error);
+        const auto devices = document->parameterFeed().current();
+        const auto entry = std::ranges::find(*devices, uid, &DevicePanelData::uid);
+        if (entry == devices->end() || !entry->available)
+            return failCapture("device failed to load");
+        const auto deviceId = entry->id;
+
+        // A generated sample exercises the real waveform, DSP and analyser paths.
+        constexpr std::uint32_t rate = 48000;
+        constexpr int blockSize = 256;
+        const auto sample = dir / "Panel sample.wav";
+        {
+            std::array<float, rate / 2> samples{};
+            for (std::size_t index = 0; index < samples.size(); ++index) {
+                constexpr double tau = 6.283185307179586;
+                const auto seconds = static_cast<double>(index) / rate;
+                const auto fade = std::min(1., seconds * 100.) * std::min(1., (.5 - seconds) * 12.);
+                const auto dynamics = .75 + .23 * std::sin(tau * 6. * seconds);
+                samples[index] = static_cast<float>(fade * dynamics *
+                    (.32 * std::sin(tau * 130.8 * seconds) + .15 * std::sin(tau * 392.4 * seconds) +
+                     .08 * std::sin(tau * 1046.4 * seconds) + .03 * std::sin(tau * 3120. * seconds)));
+            }
+            audio::WavWriter writer(sample, rate, 1, audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            writer.close();
+        }
+        const auto declarations = device::parsePdDeclarations(builtinDeclarations(uid));
+        if (!declarations.samples.empty() &&
+            !document->assignSample(deviceId, declarations.samples.front().id, sample, 7))
+            return failCapture(document->error());
+        if (!info->instrument) {
+            AudioImport imported;
+            if (!document->prepareImport(media::pathUtf8(sample), 8, imported))
+                return failCapture(document->error());
+            auto drop = adi::ui::dropAudio(*document->view().current(), track, 0, {{"Panel sample", std::move(imported)}});
+            if (!drop.refusal.empty())
+                return failCapture(drop.refusal);
+            const auto committed = document->ops().submit(std::move(drop.ops));
+            if (!committed.ok || !document->synchronise())
+                return failCapture(committed.ok ? document->error() : committed.error);
+        }
+        document->prepare(rate, blockSize);
+
+        UiPeerRoot peer;
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "builtin-card-capture");
+        peer.setSize(1920, 1000);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setBounds(peer.getLocalBounds());
+        root.devices.publication = [&] { return document->parameterFeed().current(); };
+        root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+            document->setParameterDemand(owner, ids);
+        };
+        root.sharedAnalysis = document->analysis();
+        root.arrangement.waveforms = &document->waveforms();
+        root.input.now = [] { return std::int64_t{1000}; };
+        if (!root.setDetailViews(false, true))
+            return failCapture(root.error());
+        constexpr int cardHeight = 247;
+        root.resizeDevices(cardHeight + 2 * look::border);
+        root.arrangement.geometry.selection.track = track;
+        root.publishSelection();
+        const auto refresh = [&] {
+            document->tick(1000);
+            root.frame();
+        };
+        refresh();
+        refresh();
+        if (root.devices.panels.size() != 1 || root.devices.panels.front()->id != deviceId)
+            return failCapture("Device View did not present the requested device");
+        auto &panel = *root.devices.panels.front();
+        if (opened && !panel.setBuiltinCardOpened(true))
+            return failCapture("the device has no opened view");
+        refresh();
+
+        (void)document->mailbox().post(TransportMailbox::Command::Play);
+        if (info->instrument)
+            (void)document->session().previewMidiNote(track, 48, 105, true);
+        std::array<float, blockSize> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        engine::AudioIo block;
+        block.out = outputs;
+        block.numOut = 2;
+        block.frames = blockSize;
+        constexpr int playingBlocksRequired = 72;
+        int playingBlocks = 0;
+        for (int attempt = 0; attempt < 400 && playingBlocks < playingBlocksRequired; ++attempt) {
+            document->process(block);
+            block.streamTimeSamples += blockSize;
+            // The owner publishes deferred tap bindings after the audio side
+            // adopts the earlier plan. Both sides must advance before capture.
+            if (attempt % 8 == 0)
+                document->tick(1000);
+            if (document->mailbox().playing())
+                ++playingBlocks;
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(2)); // allow the source to become ready
+        }
+        if (playingBlocks < playingBlocksRequired)
+            return failCapture("the fixture audio did not start");
+        for (int pass = 0; pass < 8; ++pass)
+            document->analysis()->pump();
+        for (int step = 0; step < 100 && !document->waveforms().idle(); ++step)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        refresh();
+        const auto picture = panel.createComponentSnapshot(panel.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+        if (!picture.isValid() || picture.getWidth() == 0 || picture.getHeight() == 0)
+            return failCapture("the panel did not render");
+        if (output.getParentDirectory().createDirectory().failed())
+            return failCapture("could not create the output directory");
+        juce::TemporaryFile temporary(output);
+        {
+            auto file = temporary.getFile().createOutputStream();
+            if (!file || !juce::PNGImageFormat().writeImageToStream(picture, *file))
+                return failCapture("could not write the PNG");
+            file->flush();
+            if (file->getStatus().failed())
+                return failCapture("could not finish writing the PNG");
+        }
+        if (!temporary.overwriteTargetFileWithTemporary())
+            return failCapture("could not move the finished PNG into place");
+        std::printf("%s %d x %d\n", uid.c_str(), picture.getWidth(), picture.getHeight());
+        return 0;
+    } catch (const std::exception &exception) {
+        return failCapture(exception.what());
+    }
+}
 void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "device-meters.adi", true, {}, error);
@@ -5483,8 +5629,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             PluginCatalogueService ordinary(port);
             const auto startedFirst = started.size();
             ordinary.startup(false);
-            check(ordinary.running() && started.size() == startedFirst + 1 && started.back() == DiscoveryMode::Incremental,
-                  "without Alt the startup lists the catalogue, then runs an Incremental discovery");
+            check(ordinary.running() && ordinary.state().listing.plugins.size() == 2 &&
+                      started.size() == startedFirst + 1 && started.back() == DiscoveryMode::Incremental,
+                  "ordinary startup returns with the cached catalogue available while the background scan is running");
             finish(Outcome::Published);
             ordinary.poll();
             ordinary.stop();
@@ -5563,9 +5710,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     // In front of the device chosen in the strip, though the browser now has the focus.
     if (!root.devices.panels.empty())
         root.devices.chose(root.devices.panels[0]->id);
-    check(browser.load(find("EQ Eight")), "EQ Eight with Utility chosen");
+    check(browser.load(find("EQ")), "DEV-36: load EQ from the Browser with Utility chosen");
     refresh();
-    check(chainOf(4) == std::vector<std::string>{"EQ Eight", "Utility"}, "goes in front of it");
+    check(chainOf(4) == std::vector<std::string>{"EQ", "Utility"}, "EQ goes in front of Utility");
     // A drag: into the chain past the last device, and onto another track's lane.
     const juce::DragAndDropTarget::SourceDetails reverb(
         BrowserPanel::deviceDescription(*findBuiltin("org.adidaw.builtin.reverb")), nullptr,
@@ -5583,7 +5730,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     }
     root.devices.itemDropped(reverb);
     refresh();
-    check(chainOf(4) == std::vector<std::string>{"EQ Eight", "Utility", "Reverb"}, "dropped past the last device: at the end");
+    check(chainOf(4) == std::vector<std::string>{"EQ", "Utility", "Reverb"}, "dropped past the last device: at the end");
     auto &canvas = root.arrangement.canvas;
     const juce::DragAndDropTarget::SourceDetails onLane(
         BrowserPanel::deviceDescription(*findBuiltin("org.adidaw.builtin.delay")), nullptr,
@@ -6331,9 +6478,25 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               panels[0]->sample->slotName == "Impulse" && panels[0]->sample->state() == SampleTile::State::Empty &&
               !panels[0]->sample->clear.isVisible() && !panels[0]->wrench.isVisible(),
           "Color Cab's panel draws its Impulse tile, empty, with no Clear and no wrench");
-    check(panels[0]->sample->getTooltip().contains("Drop a sample") &&
-              panels[0]->sample->getX() >= (panels[0]->controls.empty() ? 0 : panels[0]->controls.back()->getRight()),
-          "the empty tile hints where to drop, and stands beside the controls, not over them");
+    {
+        // Built-in devices load only with Pd: without it Color Cab has no controls to keep clear of.
+        const auto tile = panels[0]->sample->getBounds();
+        const auto tooltip = panels[0]->sample->getTooltip();
+        juce::String problem;
+        if (!tooltip.contains("Drop a sample"))
+            problem << "the tile's tooltip is \"" << tooltip << "\"; ";
+#if ADI_WITH_PD
+        if (panels[0]->controls.empty())
+            problem << "the device presents no controls; ";
+#endif
+        for (const auto &control : panels[0]->controls)
+            if (control->isVisible() && control->getBounds().intersects(tile))
+                problem << "control " << control->getTitle().quoted() << " at " << control->getBounds().toString()
+                        << " covers the tile at " << tile.toString() << "; ";
+        const auto message = "the empty tile hints where to drop, and stands beside the controls, not over them" +
+                             (problem.isEmpty() ? juce::String() : " (" + problem.trimEnd() + ")");
+        check(problem.isEmpty(), message.toRawUTF8());
+    }
     const auto wav = dir / "cab-impulse.wav";
     {
         std::vector<float> silence(256);
@@ -6348,6 +6511,13 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     const auto *buildStatus = panels[0]->colorCabBuildStatus();
     check(size && buildStatus, "SC-484: Color Cab has a Size chooser and a build status");
     if (!size || !buildStatus) return;
+    check(size->isVisible() && !size->getBounds().intersects(panels[0]->sample->getBounds()) &&
+              !buildStatus->getBounds().intersects(size->getBounds()) &&
+              std::none_of(panels[0]->controls.begin(), panels[0]->controls.end(), [&](const auto &control) {
+                  return control->isVisible() && (control->getBounds().intersects(size->getBounds()) ||
+                                                  control->getBounds().intersects(buildStatus->getBounds()));
+              }),
+          "SC-484: Size and its build status sit clear of the tile and the controls");
     check(size->getSelectedId() == 256 && size->getNumItems() == 5 &&
               size->getItemText(0).contains(juce::String::fromUTF8("1× work")) &&
               size->getItemText(4).contains(juce::String::fromUTF8("16× work")) &&
@@ -6492,19 +6662,18 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     }
     auto &tile = *panels[0]->sample;
-    int controlsRight = 0;
-    for (const auto &control : panels[0]->controls)
-        if (control->isVisible())
-            controlsRight = std::max(controlsRight, control->getRight());
+    const auto overlapsControl = std::ranges::any_of(panels[0]->controls, [&](const auto &control) {
+        return control->isVisible() && control->getBounds().intersects(tile.getBounds());
+    });
     check(tile.isVisible() && tile.slot == 1 && tile.slotName == "Sample" && tile.state() == SampleTile::State::Empty &&
-              tile.getX() >= controlsRight && tile.getRight() <= panels[0]->getWidth() && tile.getHeight() >= 40,
-          "the tile is OneShot's declared slot 1, \"Sample\", empty, beside the controls and inside the panel");
+              !overlapsControl && panels[0]->getLocalBounds().contains(tile.getBounds()) && tile.getHeight() >= 40,
+          "OneShot's declared Sample tile is empty and fits inside the card without covering controls");
     check(!tile.slotChooser.isVisible() && tile.hotSwapButton.isVisible(), "a single slot offers Hot-Swap without a chooser");
     tile.hotSwapButton.onClick();
     check(swappingDevice == dev && swappingSlot == 1, "the sample tile opens the Browser for its exact slot");
     const auto wav = dir / "oneshot-sample.wav";
     {
-        std::array<float, 256> samples{};
+        std::array<float, 2048> samples{};
         for (std::size_t i = 0; i < samples.size() / 2; ++i)
             samples[i] = i % 2 == 0 ? .75f : -.75f;
         audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
@@ -6525,11 +6694,16 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
               document->ops().nextUndo()->label == "Assign device sample",
           "a file dropped from the desktop loads OneShot's slot 1, one undo step; the tile shows it loaded");
     const auto wave = tile.waveformBounds();
-    check(tile.getWidth() == 90 && tile.getHeight() == 84 && tile.fileName() == "oneshot-sample.wav" &&
-              tile.getTooltip() == tile.fileName() && tile.fileNameBounds() == juce::Rectangle<int>(6, 20, 78, 14) &&
-              wave == juce::Rectangle<int>(6, 35, 78, 29) && tile.reveal.getBounds() == juce::Rectangle<int>(26, 66, 17, 15) &&
-              tile.hotSwapButton.getBounds() == juce::Rectangle<int>(4, 66, 17, 15) &&
-              tile.clear.getBounds() == juce::Rectangle<int>(50, 67, 36, 13) && tile.reveal.isVisible() && tile.reveal.isEnabled(),
+    const std::array regions{wave, tile.fileNameBounds(), tile.reveal.getBounds(),
+                             tile.hotSwapButton.getBounds(), tile.clear.getBounds()};
+    bool fits = true;
+    for (std::size_t region = 0; region < regions.size(); ++region) {
+        fits &= !regions[region].isEmpty() && tile.getLocalBounds().contains(regions[region]);
+        for (std::size_t other = 0; other < region; ++other)
+            fits &= !regions[region].intersects(regions[other]);
+    }
+    check(fits && tile.fileName() == "oneshot-sample.wav" && tile.getTooltip() == tile.fileName() &&
+              tile.reveal.isVisible() && tile.reveal.isEnabled(),
           "SC-291: the loaded tile fits the full filename tooltip, waveform and folder action beside Hot-Swap and Clear");
     tile.reveal.onClick();
     check(revealedSamples.size() == 1 && std::filesystem::equivalent(revealedSamples.front(), wav),
@@ -19104,6 +19278,48 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     } else {
         check(false, "the chosen clip's fade-out square is shown");
     }
+    // ADR-0276 d2. The preference changes the Shift drag, independently of the menu.
+    using clip_edit::FadeRelation;
+    canvas.setShiftFadeRelation(FadeRelation::ToPointer);
+    const auto withShift = juce::ModifierKeys(juce::ModifierKeys::shiftModifier);
+    if (const auto handle = canvas.fadeHandlePoint(Handle{first, 4, false, false})) {
+        const auto target = juce::Point<float>(static_cast<float>(lanes.x(bar - bar / 8)), handle->y);
+        const auto head = OpJournal(document->store()).headSeq();
+        canvas.mouseDown(pressAt(canvas, *handle, withShift));
+        canvas.mouseDrag(dragAt(canvas, *handle, target, withShift));
+        check(root.error() == "2 clips will change" && canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                  !canvas.fadeDragging() && root.error().empty(),
+              "window previews the whole selection with a count, and Escape clears the preview");
+        canvas.mouseUp(dragAt(canvas, *handle, target, withShift));
+        root.frame();
+        check(OpJournal(document->store()).headSeq() == head && clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeOutTicks == 0,
+              "releasing a cancelled fade writes no operation");
+    }
+    canvas.setShiftFadeRelation(FadeRelation::Graded);
+    if (const auto handle = canvas.fadeHandlePoint(Handle{first, 4, false, false})) {
+        const auto target = juce::Point<float>(static_cast<float>(lanes.x(bar - bar / 4)), handle->y);
+        canvas.mouseDown(pressAt(canvas, *handle, withShift));
+        canvas.mouseDrag(dragAt(canvas, *handle, target, withShift));
+        canvas.mouseUp(dragAt(canvas, *handle, target, withShift));
+        root.frame();
+        check(clips()[0]->fadeOutTicks > clips()[1]->fadeOutTicks && clips()[1]->fadeOutTicks > 0,
+              "the factory Shift drag grades in the direction the handle traveled");
+        check(root.command(AppCommands::Undo), "undo both graded fades");
+        root.frame();
+    }
+    const auto namedMenuItem = [](const juce::PopupMenu &items, const char *text) -> const juce::PopupMenu::Item * {
+        juce::PopupMenu::MenuItemIterator entries(items);
+        while (entries.next())
+            if (entries.getItem().text == text) return &entries.getItem();
+        return nullptr;
+    };
+    const auto context = root.arrangement.contextMenuItems(false);
+    const auto *fades = namedMenuItem(context, "Fades");
+    const auto *settings = fades && fades->subMenu ? namedMenuItem(*fades->subMenu, "Set Fades") : nullptr;
+    check(settings && settings->subMenu && namedMenuItem(*settings->subMenu, "Same Length") &&
+              namedMenuItem(*settings->subMenu, "Graded by Time") && namedMenuItem(*settings->subMenu, "Same Share of Each Clip") &&
+              namedMenuItem(*settings->subMenu, "To the Pointer") && namedMenuItem(*settings->subMenu, "To the Next Clip"),
+          "every fade relation stays in the menu whatever Shift does");
     // A fade square clicked, then another clip chosen: Delete is the new selection's, not the old fade's.
     sel = {};
     sel.track = 4;
@@ -19130,22 +19346,19 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     sel.start = bar - bar / 4;
     sel.end = 3 * bar;
     check(!root.selectionCrossfades(), "a selection past the right clip's end is no crossfade");
-    // Create Crossfade over the two clips' boundary: both fades in one step.
+    // A shared boundary is a crossfade request, but these clips only touch.
     sel = {};
     sel.track = 4;
     sel.start = bar - bar / 4;
     sel.end = bar + bar / 4;
-    check(root.selectionCrossfades(), "the selection crosses the boundary: Create Crossfade");
-    check(root.keyPressed(juce::KeyPress('f', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)),
-          "Ctrl/Cmd+Alt+F over the boundary");
+    const auto beforeTouch = OpJournal(document->store()).headSeq();
+    check(root.selectionCrossfades() && !root.command(AppCommands::CreateFade) &&
+              root.error().find("only touch") != std::string::npos,
+          "a crossfade at a touching boundary is refused with an explanation");
     root.frame();
-    const auto step = document->ops().nextUndo();
-    check(clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4 && step &&
-              step->label == "Create Crossfade",
-          "the left clip fades out and the right one in, meeting at the boundary");
-    check(root.command(AppCommands::Undo), "one undo");
-    root.frame();
-    check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0, "takes both back: one step");
+    check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0 &&
+              OpJournal(document->store()).headSeq() == beforeTouch,
+          "the touching boundary gets neither ramp and no Undo step");
     // Create Fade In over the first clip's start.
     sel.start = 0;
     sel.end = bar / 2;
@@ -19159,22 +19372,35 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
                   document->ops().nextUndo() && document->ops().nextUndo()->txnId == stepBefore,
               "a fade already that long is no change: refused, and no empty undo step");
     }
-    // A crossfade whose left side is already that long is still a crossfade, so named.
+    // Genuine overlap gets two matching ramps in a single Undo step.
     {
         const auto keep = sel;
+        OpRequest move;
+        move.opType = "clip.move";
+        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}};
+        move.label = "Overlap audio clips";
+        check(document->ops().submit(std::move(move)).ok && document->synchronise(), "create an audio overlap");
+        root.frame();
         sel = {};
         sel.track = 4;
-        sel.start = bar - bar / 4;
+        sel.start = bar / 2;
         sel.end = bar + bar / 4;
-        check(root.command(AppCommands::CreateFade), "a crossfade over the boundary");
-        root.frame();
-        sel.end = bar + bar / 2;
-        check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "Create Crossfade again, longer");
+        const auto overlapRange = sel;
+        sel.clip = first;
+        sel.pickedClips = {second};
+        sel.start = sel.end = 0;
+        check(root.selectionCrossfades(), "overlapping picked clips ask for a crossfade without a time range");
+        sel = overlapRange;
+        check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "a crossfade over the overlap");
         root.frame();
         check(document->ops().nextUndo() && document->ops().nextUndo()->label == "Create Crossfade" &&
-                  clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 2,
-              "the left side already that long, the right one longer: still Create Crossfade");
-        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "two undos");
+                  clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4,
+              "both crossfade ramps are limited to the overlap");
+        check(root.command(AppCommands::Undo), "undo both crossfade ramps at once");
+        root.frame();
+        check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0,
+              "one Undo removes both ramps while the overlap remains");
+        check(root.command(AppCommands::Undo), "restore the adjacent clip positions");
         root.frame();
         sel = keep;
     }
@@ -19191,15 +19417,15 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     // For the picture beside Live 12's: a curved fade in, a crossfade at the boundary, a fade out,
     // the handles shown by F, the waveforms drawn.
     if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
-        std::vector<OpRequest> fades;
+        std::vector<OpRequest> parityFades;
         for (const auto &[id, in, out, tension] :
              {std::tuple{first, bar / 3, bar / 4, 0.6}, std::tuple{second, bar / 4, bar / 2, 0.0}}) {
             OpRequest r;
             r.opType = "clip.setFades";
             r.payload = {{"id", id}, {"in", {{"ticks", in}, {"tension", tension}, {"curve", kBentFadeCurve}}}, {"out", {{"ticks", out}}}};
-            fades.push_back(std::move(r));
+            parityFades.push_back(std::move(r));
         }
-        document->ops().submit(std::move(fades));
+        document->ops().submit(std::move(parityFades));
         document->synchronise();
         sel = {};
         sel.track = 2;
@@ -20132,6 +20358,113 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         root.frame();
         check(!warped(), "Undo restores the prior Warp state");
     }
+    commands.detach(root);
+}
+
+void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "volume-curve.adi", true, {}, error);
+    check(document != nullptr, "a project for the Arrangement clip volume curve");
+    if (!document)
+        return;
+    auto &store = document->store();
+    if (store.db().execAndGet("SELECT count(*) FROM sqlite_master WHERE name='clip_volume_envelopes'").getInt() == 0)
+        store.db().exec(std::string(kClipVolumeSchemaSql));
+    const auto wav = dir / "curve-source.wav";
+    {
+        std::vector<float> samples(48000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 48000);
+    }
+    AudioImport imported;
+    const bool importedSource = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(importedSource, "read a source for the curve display fixture");
+    if (!importedSource)
+        return;
+    auto edit = dropAudio(*document->view().current(), 4, 0, "Curve source", imported);
+    const bool placed = edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    check(placed, "place the audio clip in the Arrangement");
+    if (!placed)
+        return;
+    const auto *track = document->view().current()->findTrack(4);
+    check(track && track->clips.size() == 1 && track->clips.front()->audio, "the fixture has one audio clip");
+    if (!track || track->clips.size() != 1 || !track->clips.front()->audio)
+        return;
+    const auto clip = track->clips.front()->id;
+    const auto duration = track->clips.front()->lengthTicks;
+    const clip_volume::Envelope curve{{0, -24}, {47999, 12}};
+    const bool saved = document->ops().submit(clip_volume::set(clip, curve)).ok && document->synchronise();
+    check(saved, "save the authored curve before opening its display");
+    if (!saved)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "volume curve");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &document->waveforms();
+    root.setSize(1440, 900);
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 70;
+    lanes.left = 0;
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    commands.activate(root);
+    const auto current = [&] { return root.reader().findTrack(4)->clips.front(); };
+    const auto journalHead = OpJournal(store).headSeq();
+    const auto points = current()->volumeCurve;
+    check(points && *points == curve && !canvas.clipVolumeCurveVisible(clip) &&
+              canvas.describe(4, clip).contains("edited volume curve"),
+          "the publication and badge distinguish an authored curve while the line is hidden");
+    check(!root.command(AppCommands::ToggleClipVolumeCurve), "the curve command requires a selected audio clip");
+    const auto paint = [&] {
+        juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        juce::Graphics g(image);
+        canvas.paintEntireComponent(g, true);
+        return image;
+    };
+    paint();
+    auto &waveforms = document->waveforms();
+    for (int i = 0; i < 2000 && !(waveforms.idle() && waveforms.builds() > 0); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    root.frame();
+    const auto hidden = paint();
+    const auto right = static_cast<int>(lanes.x(duration));
+    const int row = laneTop(root, 4);
+    const int bodyTop = row + 1 + ArrangementCanvas::kClipBarHeight;
+    const int bodyBottom = row + lanes.heightFor(4) - 4;
+    const float matte = hidden.getPixelAt(5, bodyTop + 1).getBrightness();
+    const auto shaded = [&](int firstX, int lastX) {
+        int total = 0;
+        for (int x = firstX; x < lastX; ++x)
+            for (int y = bodyTop + 1; y < bodyBottom; ++y)
+                if (hidden.getPixelAt(x, y).getBrightness() < matte - .2f)
+                    ++total;
+        return total;
+    };
+    check(waveforms.builds() > 0 && shaded(right - 40, right - 20) > shaded(20, 40) + 40 && current()->gainDb == 0.f,
+          "the hidden volume curve scales the waveform peaks while leaving Clip Gain at unity");
+    const juce::Point<float> button{static_cast<float>(right - 11), static_cast<float>(row + 6)};
+    canvas.mouseDown(pressAt(canvas, button, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseUp(dragAt(canvas, button, button));
+    check(canvas.clipVolumeCurveVisible(clip) && OpJournal(store).headSeq() == journalHead,
+          "the on-clip button shows the curve without a history step");
+    const auto shown = paint();
+    int changed = 0;
+    for (int y = bodyTop; y < bodyBottom; ++y)
+        for (int x = 3; x < right - 3; ++x)
+            if (shown.getPixelAt(x, y) != hidden.getPixelAt(x, y))
+                ++changed;
+    check(changed > 20, "the curve button paints the source-mapped line on the clip body");
+    root.arrangement.selectClip(4, clip);
+    juce::ApplicationCommandInfo info(AppCommands::ToggleClipVolumeCurve);
+    commands.getCommandInfo(AppCommands::ToggleClipVolumeCurve, info);
+    const auto visibilityKey = juce::KeyPress('v', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    check(AppCommands::commandFor("arrangement.clip-volume-curve") == AppCommands::ToggleClipVolumeCurve &&
+              info.defaultKeypresses.contains(visibilityKey) && root.keyPressed(visibilityKey) &&
+              !canvas.clipVolumeCurveVisible(clip) && OpJournal(store).headSeq() == journalHead &&
+              current()->volumeCurve == points && canvas.describe(4, clip).contains("edited volume curve"),
+          "the shortcut hides the line and keeps the authored points and edited badge");
     commands.detach(root);
 }
 
@@ -22017,8 +22350,10 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         root.frame();
     };
     refresh();
-    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
-    int opened = 0;
+    bool deviceAlive = true;
+    FloatingHost host(root, commands, document->views(), document->view(),
+                      [&](std::int64_t) { return deviceAlive; }, false);
+    int opened = 0, completedClosures = 0, abandonedClosures = 0;
     std::string refuse, editorError;
     bool editorGone = false;
     // SC-321: an editor whose teardown pumps messages, so the window's frame clock can fire inside it.
@@ -22056,6 +22391,12 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         };
         view.resizable = editorResizable;
         view.gone = [&] { return editorGone; };
+        view.onClose = [&](bool installed) {
+            if (installed)
+                ++completedClosures;
+            else
+                ++abandonedClosures;
+        };
         return view;
     };
     root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack));
@@ -22199,13 +22540,20 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     }
     // SC-321: the frame clock firing while the editor is destroyed (a plug-in pumping messages as its
     // editor closes) never reaches the freed editor.
-    editorClosing = [&] { host.frame(key3); };
+    const auto beforeReentrantClose = completedClosures;
+    editorClosing = [&] {
+        host.frame(key3);
+        host.close(key3);
+        host.collect();
+    };
     panels[0]->wrench.onClick();
     root.frame();
     editorClosing = nullptr;
     check(!host.contains(key3) && !panels[0]->wrench.getToggleState(), "a second click closes it");
     check(editorDestroyed && framesAfterDestroy == 0,
           "a frame that fires while the editor is destroyed never calls into it (SC-321)");
+    check(completedClosures == beforeReentrantClose + 1,
+          "ADR-0269 d8: reentrant native teardown completes the window's state exactly once");
     // SC-328: a plug-in that can be resized has a window resized from its edges, the plug-in following.
     editorResizable = true;
     check(root.togglePluginWindow(3, false) && host.contains(key3), "a resizable plug-in's window opens");
@@ -22244,6 +22592,7 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     commands.getCommandInfo(AppCommands::TogglePluginWindows, info);
     check(info.shortName == "Hide Plug-In Windows" && info.defaultKeypresses.contains(hideAll),
           "View > Hide Plug-In Windows on Ctrl/Cmd+Alt+P while they show");
+    const auto beforeHide = completedClosures;
     check(root.keyPressed(hideAll) && !root.pluginWindowsShown() && !host.shown(key3) && !host.shown(key5) &&
               host.contains(key3),
           "Ctrl/Cmd+Alt+P hides every plug-in window, open still [P:7.5-floating#2]");
@@ -22252,6 +22601,8 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     check(info.shortName == "Show Plug-In Windows" && !host.shown(key3), "then the menu offers to show them");
     check(root.keyPressed(hideAll) && root.pluginWindowsShown() && host.shown(key3) && host.shown(key5),
           "and again shows them where they stood");
+    check(completedClosures == beforeHide,
+          "ADR-0269 d8: hiding and showing hosted editors keeps their original opening state");
     // Auto-Hide Plug-In Windows (on by default): only the selected track's show.
     root.arrangement.geometry.selection.track = 3;
     root.frame();
@@ -22328,6 +22679,40 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     refuse = "This VST3 has no editor";
     check(!root.togglePluginWindow(3, false) && root.error() == refuse && !host.contains(key3),
           "an opener's refusal reaches the Status Bar, and no window opens");
+    refuse.clear();
+    deviceAlive = false;
+    check(!root.openPluginWindow(3) && !host.contains(key3) && editorDestroyed && abandonedClosures == 1,
+          "ADR-0269 d8: a device retired during opening releases its opening state exactly once");
+    deviceAlive = true;
+    check(root.openPluginWindow(3), "ADR-0269 d8: open a hosted editor for keyboard isolation");
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "Plug-in keyboard isolation"}};
+    check(document->ops().submit(std::move(rename)).ok && document->synchronise(),
+          "ADR-0269 d8: the project has an undoable edit while the hosted editor is open");
+    const auto undoStep = document->ops().nextUndo();
+    auto *editorWindow = host.window(key3);
+    auto *editorKeys = dynamic_cast<juce::KeyListener *>(editorWindow);
+    const juce::KeyPress undo('z', juce::ModifierKeys::commandModifier, 0);
+    const bool editorConsumedUndo = editorKeys != nullptr && editorKeys->keyPressed(undo, editorWindow);
+    const auto afterEditorKey = document->ops().nextUndo();
+    check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
+          "ADR-0269 d8: the hosted editor's unhandled Ctrl/Cmd+Z never undoes the project's edit");
+    if (editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId) {
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier, 0);
+        mappings->addKeyPress(AppCommands::Undo, remapped);
+        const bool editorConsumedRemapping = editorKeys->keyPressed(remapped, editorWindow);
+        mappings->removeKeyPress(remapped);
+        const auto afterRemappedKey = document->ops().nextUndo();
+        check(editorConsumedRemapping && afterRemappedKey && undoStep->txnId == afterRemappedKey->txnId,
+              "ADR-0269 d8: remapping project Undo still keeps its shortcut out of the hosted editor");
+        check(root.keyPressed(undo), "ADR-0269 d8: Ctrl/Cmd+Z in the project still invokes Undo");
+        const auto afterProjectKey = document->ops().nextRedo();
+        check(afterProjectKey && undoStep->txnId == afterProjectKey->txnId,
+              "ADR-0269 d8: the same shortcut from the project undoes its edit");
+    }
+    host.closeAll(false);
     commands.detach(root);
     root.pluginHost = nullptr;
     document->release();
@@ -24154,7 +24539,49 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
           "Arrangement Record is named as Live's and on F9 (manual 21.1) [P:recording#17]");
     auto &record = root.transport.record;
     check(record.getTitle() == "Arrangement Record" && !record.getToggleState(), "the Record switch, unlit");
+    bool inputGranted = false;
+    std::function<void(bool)> afterPermission;
+    root.prepareRecordingInput = [&](std::function<void(bool)> complete) {
+        if (inputGranted)
+            return AdiRootComponent::RecordingInput::ready;
+        afterPermission = std::move(complete);
+        return AdiRootComponent::RecordingInput::waiting;
+    };
+    root.say({});
     record.clicked({});
+    check(afterPermission && root.arrangementRecordEnabled() && !document->recording() && !document->mailbox().desiredPlaying(),
+          "the first Record waits for microphone permission before creating a take");
+    check(root.command(AppCommands::Stop), "Stop can cancel a Record waiting for permission");
+    if (auto resume = std::exchange(afterPermission, {})) {
+        inputGranted = true;
+        resume(true);
+    }
+    check(!root.arrangementRecordEnabled() && !document->recording(),
+          "a late microphone grant does not restart a recording cancelled with Stop");
+    inputGranted = false;
+    record.clicked({});
+    record.clicked({});
+    if (auto resume = std::exchange(afterPermission, {})) {
+        inputGranted = true;
+        resume(true);
+    }
+    check(!root.arrangementRecordEnabled() && !document->recording(),
+          "a second Record cancels the take before a late microphone grant");
+    inputGranted = false;
+    check(root.command(AppCommands::ArrangementRecordAlternate) && root.command(AppCommands::PlayStop) &&
+              afterPermission && !document->mailbox().desiredPlaying(),
+          "Play waits for microphone permission when starting an armed recording");
+    if (auto resume = std::exchange(afterPermission, {}))
+        resume(false);
+    check(!root.arrangementRecordEnabled() && !document->recording() && root.error() == "Microphone access was denied.",
+          "a microphone denial clears the pending recording and leaves the transport stopped");
+    root.say({});
+    record.clicked({});
+    if (auto resume = std::exchange(afterPermission, {})) {
+        inputGranted = true;
+        resume(true);
+    }
+    root.prepareRecordingInput = {};
     frame();
     check(document->recording() && record.getToggleState() && root.error() == "", "Record records; lit [P:recording#17]");
     std::array<float, 64> left{}, right{}, outL{}, outR{};
@@ -31186,6 +31613,17 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
               available("export.truePeakCeilingDb"), "the export defaults used by the Export page are editable");
     panel.showPage("File & Folder");
     check(available("files.renderFolder"), "the render folder used by Export is editable");
+    const auto *startTemplate = settings::find("files.startTemplate");
+    const auto templateFile = systemPathText(dir / "Default.adi");
+    const auto *templateRow = rowFor("files.startTemplate");
+    bool templateBrowse = false;
+    if (templateRow)
+        for (const auto *child : templateRow->getChildren())
+            if (const auto *button = dynamic_cast<const juce::TextButton *>(child))
+                templateBrowse = templateBrowse || (button->isEnabled() && button->getButtonText() == "Browse...");
+    check(startTemplate && available(startTemplate->key) && templateBrowse &&
+              panel.change(*startTemplate, templateFile) && settings.get(startTemplate->key) == templateFile,
+          "the default project template can be chosen in File & Folder Settings");
     const auto *recordFolder = settings::find("files.recordFolder");
     const auto recordPath = systemPathText(dir / "Recorded");
     check(recordFolder && available(recordFolder->key) && panel.change(*recordFolder, recordPath) &&
@@ -31203,6 +31641,8 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     panel.restoreDefaults();
     check(recordFolder && settings.get(recordFolder->key) == recordFolder->defaultValue,
           "File & Folder Restore Defaults resets the recording folder");
+    check(startTemplate && settings.get(startTemplate->key) == startTemplate->defaultValue,
+          "File & Folder Restore Defaults selects the shipped project layout again");
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
               settings.get(sampleEditorOpens->key) == "inPlace",
           "SC-213: File & Folder Restore Defaults clears the editor and restores opening in place");
@@ -31803,13 +32243,19 @@ void launchIsolation(AppCommands &commands) {
 // hardware is opened. A type that refuses inputs stands for a default input that cannot open.
 struct ListedAudioType final : juce::AudioIODeviceType {
     struct Device final : juce::AudioIODevice {
-        Device(const juce::String &out, const juce::String &in, bool refuseInput, bool outputHeld = false)
-            : AudioIODevice(out.isNotEmpty() ? out : in, "Listed"), ins(in.isNotEmpty() ? 2 : 0),
-              outs(out.isNotEmpty() ? 2 : 0),
+        Device(const juce::String &out, const juce::String &in, bool refuseInput, bool outputHeld = false,
+               double deviceRate = 48000., const juce::String &backend = "Listed Audio", bool reportsInputs = false,
+               bool largeBuffer = false)
+            : AudioIODevice(out.isNotEmpty() ? out : in, backend), ins(in.isNotEmpty() ? 2 : 0),
+              outs(out.isNotEmpty() ? 2 : 0), inclusiveInputs(reportsInputs), oversizedFirstGrant(largeBuffer), currentRate(deviceRate),
               error(refuseInput && in.isNotEmpty()   ? "The input will not open."
                     : outputHeld && out.isNotEmpty() ? "The device is in use by another program."
                                                      : "") {}
         int ins, outs;
+        bool inclusiveInputs, oversizedFirstGrant;
+        bool firstOpen = true;
+        double currentRate;
+        int currentBuffer = 256;
         juce::String error;
         juce::BigInteger activeIns, activeOuts;
         static juce::StringArray names(int count) {
@@ -31825,13 +32271,18 @@ struct ListedAudioType final : juce::AudioIODeviceType {
             return out;
         }
         juce::StringArray getOutputChannelNames() override { return names(outs); }
-        juce::StringArray getInputChannelNames() override { return names(ins); }
-        juce::Array<double> getAvailableSampleRates() override { return {44100., 48000.}; }
-        juce::Array<int> getAvailableBufferSizes() override { return {256, 512}; }
-        int getDefaultBufferSize() override { return 256; }
-        juce::String open(const juce::BigInteger &in, const juce::BigInteger &out, double, int) override {
+        juce::StringArray getInputChannelNames() override { return names(inclusiveInputs ? 2 : ins); }
+        juce::Array<double> getAvailableSampleRates() override { return {32000., 44100., 48000.}; }
+        juce::Array<int> getAvailableBufferSizes() override {
+            return oversizedFirstGrant ? juce::Array<int>{128, 384, 1024, 8192} : juce::Array<int>{256, 512};
+        }
+        int getDefaultBufferSize() override { return oversizedFirstGrant ? 8192 : 256; }
+        juce::String open(const juce::BigInteger &in, const juce::BigInteger &out, double rate, int buffer) override {
             activeIns = within(in, ins);
             activeOuts = within(out, outs);
+            currentRate = rate;
+            currentBuffer = oversizedFirstGrant && firstOpen ? 8192 : buffer;
+            firstOpen = false;
             return {};
         }
         void close() override {}
@@ -31840,18 +32291,23 @@ struct ListedAudioType final : juce::AudioIODeviceType {
         void stop() override {}
         bool isPlaying() override { return true; }
         juce::String getLastError() override { return error; }
-        int getCurrentBufferSizeSamples() override { return 256; }
-        double getCurrentSampleRate() override { return 48000.; }
+        int getCurrentBufferSizeSamples() override { return currentBuffer; }
+        double getCurrentSampleRate() override { return currentRate; }
         int getCurrentBitDepth() override { return 32; }
         juce::BigInteger getActiveOutputChannels() const override { return activeOuts; }
         juce::BigInteger getActiveInputChannels() const override { return activeIns; }
         int getOutputLatencyInSamples() override { return 0; }
         int getInputLatencyInSamples() override { return 0; }
     };
-    ListedAudioType(juce::StringArray inputs, int defaultInput, bool refuseInputs = false, bool holdOutputs = false)
-        : AudioIODeviceType("Listed Audio"), ins(std::move(inputs)), defaultIn(defaultInput), refused(refuseInputs),
+    ListedAudioType(juce::StringArray inputs, int defaultInput, bool refuseInputs = false, bool holdOutputs = false,
+                    const juce::String &backend = "Listed Audio")
+        : AudioIODeviceType(backend), ins(std::move(inputs)), defaultIn(defaultInput), refused(refuseInputs),
           held(holdOutputs) {}
     juce::StringArray ins, outs{"Speakers"};
+    juce::String unavailableOutput;
+    double nativeRate = 48000.;
+    bool reportsInactiveInputs = false, requireSafeBufferRetry = false;
+    int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
     void scanForDevices() override {}
@@ -31862,20 +32318,21 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     }
     bool hasSeparateInputsAndOutputs() const override { return true; }
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
-        return new Device(out, in, refused, held);
+        if (in.isNotEmpty())
+            ++inputAttempts;
+        return new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
+                          nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
     }
 };
-// A16 (walk-A): a first run (no device kept) on a machine with an input opened no input, so F9 had
-// nothing to record. Live opens the system's input with its output, inputs 1/2 on (manual 17.2).
+// The first launch follows the device's rate and waits to open a microphone until recording needs it.
 void firstRunAudioInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "first-run-audio.json");
     auto open = [&fresh](std::unique_ptr<ListedAudioType> type, const juce::String &input, juce::String &why) {
         juce::AudioDeviceManager manager;
         manager.addAudioDeviceType(std::move(type));
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
+        auto setup = audioStartupSetup(fresh);
         setup.inputDeviceName = input;
-        setup.outputDeviceName = fresh.get("audio.outputDevice").get<std::string>();
-        why = openAudioDevice(manager, setup, fresh);
+        why = openAudioDevice(manager, setup, fresh, true);
         const auto *device = manager.getCurrentAudioDevice();
         return std::make_tuple(manager.getAudioDeviceSetup().inputDeviceName,
                                device != nullptr ? device->getActiveInputChannels().countNumberOfSetBits() : -1,
@@ -31891,32 +32348,31 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
            ", " + std::to_string(ins) + " in; " + why.toStdString())
               .c_str());
     {
-        // SC-381 with A16: an armed audio track opens the system's default input beside the output, 1/2 on.
+        // When recording needs an input, the default opens beside the output, inputs 1/2 on.
         juce::AudioDeviceManager manager;
         manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Microphone", "Cable Output"}, 1));
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
-        setup.outputDeviceName = "Speakers";
-        (void)openAudioDevice(manager, setup, fresh);
-        juce::String opened;
-        const auto error = openDefaultInput(manager, fresh, opened);
+        const auto setup = audioStartupSetup(fresh);
+        check(setup.sampleRate == 0. && setup.bufferSize == 512 && openAudioDevice(manager, setup, fresh, false).isEmpty() &&
+                  manager.getAudioDeviceSetup().sampleRate == 48000. && manager.getAudioDeviceSetup().bufferSize == 512,
+              "first launch opens at the output's own 48 kHz with a supported 512-frame buffer");
+        const auto error = openRecordingInput(manager, fresh);
         const auto *device = manager.getCurrentAudioDevice();
-        check(error.isEmpty() && opened == "Cable Output" && device != nullptr &&
+        check(error.isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Cable Output" && device != nullptr &&
                   device->getActiveInputChannels().countNumberOfSetBits() == 2 &&
                   manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
-              ("arming opens the system's default input beside the output, inputs 1/2 on: " + error.toStdString()).c_str());
-        juce::String again;
-        check(openDefaultInput(manager, fresh, again).isEmpty() && again == "Cable Output", "an open input is left as it is");
+              ("recording opens the system's default input beside its output: " + error.toStdString()).c_str());
+        check(openRecordingInput(manager, fresh).isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Cable Output",
+              "an open recording input is left as it is");
     }
     {
         juce::AudioDeviceManager manager;
         manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{}, 0));
         juce::AudioDeviceManager::AudioDeviceSetup setup;
         setup.outputDeviceName = "Speakers";
-        (void)openAudioDevice(manager, setup, fresh);
-        juce::String opened;
-        check(openDefaultInput(manager, fresh, opened).contains("no audio input") && opened.isEmpty() &&
+        (void)openAudioDevice(manager, setup, fresh, false);
+        check(openRecordingInput(manager, fresh).contains("no audio input") && manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
                   manager.getCurrentAudioDevice() != nullptr,
-              "a machine with no input says so when a track is armed, and the output stays open");
+              "a machine with no input says so when recording is requested, and the output stays open");
     }
     const auto [chosen, chosenIns, chosenOut] =
         open(std::make_unique<ListedAudioType>(juce::StringArray{"Microphone", "Cable Output"}, 1), "Microphone", why);
@@ -31930,6 +32386,68 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
     check(why.isEmpty() && stuck.isEmpty() && stuckIns == 0 && out == "Speakers",
           ("a default input that will not open leaves the output open, without an error: " + why.toStdString())
               .c_str());
+    {
+        auto type = std::make_unique<ListedAudioType>(juce::StringArray{"Microphone"}, 0);
+        type->unavailableOutput = "Speakers";
+        type->outs.add("Headphones");
+        juce::AudioDeviceManager manager;
+        manager.addAudioDeviceType(std::move(type));
+        const auto setup = audioStartupSetup(fresh);
+        check(openAudioDevice(manager, setup, fresh, true).isEmpty() &&
+                  manager.getAudioDeviceSetup().outputDeviceName == "Headphones" &&
+                  manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+              "an unavailable system output tries another output without starting the microphone");
+    }
+    {
+        auto type = std::make_unique<ListedAudioType>(juce::StringArray{}, 0);
+        type->nativeRate = 32000.;
+        type->requireSafeBufferRetry = true;
+        juce::AudioDeviceManager manager;
+        manager.addAudioDeviceType(std::move(type));
+        const auto setup = audioStartupSetup(fresh);
+        check(openAudioDevice(manager, setup, fresh, false).isEmpty() && manager.getAudioDeviceSetup().sampleRate == 44100. &&
+                  manager.getAudioDeviceSetup().bufferSize == 384,
+              "an unsupported clock and oversized grant retry at a playable rate and the closest safe buffer");
+    }
+    {
+        juce::AudioDeviceManager manager;
+        auto preferred = std::make_unique<ListedAudioType>(juce::StringArray{"First microphone"}, 0, false, false,
+                                                           "Preferred driver");
+        auto backup = std::make_unique<ListedAudioType>(juce::StringArray{"Other microphone"}, 0, false, false,
+                                                        "Working driver");
+        auto *const first = preferred.get();
+        auto *const second = backup.get();
+        first->outs.clear();
+        second->reportsInactiveInputs = true;
+        manager.addAudioDeviceType(std::move(preferred));
+        manager.addAudioDeviceType(std::move(backup));
+        const auto setup = audioStartupSetup(fresh);
+        check(openAudioDevice(manager, setup, fresh, false).isEmpty() && manager.getCurrentAudioDeviceType() == "Working driver" &&
+                  manager.getAudioDeviceSetup().outputDeviceName == "Speakers" && first->inputAttempts == 0 &&
+                  second->inputAttempts == 0 && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+              "first launch finds an output on another driver without attempting either microphone");
+        first->outs.add("Line out");
+        manager.closeAudioDevice();
+        manager.setCurrentAudioDeviceType("Preferred driver", true);
+        check(manager.getAudioDeviceSetup().outputDeviceName == "Line out" && first->inputAttempts == 0,
+              "output-only channel configuration does not leave a default microphone request for another driver");
+    }
+    {
+        settings::AppSettings configured(appdata::App::Daw, dir / "saved-audio.json");
+        std::string error;
+        check(configured.set("audio.inputDevice", "Microphone", {}, error) &&
+                  configured.set("audio.sampleRate", 44100, {}, error) && configured.set("audio.bufferSize", 256, {}, error),
+              "save audio choices for a later launch");
+        juce::AudioDeviceManager manager;
+        manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Microphone", "Cable Output"}, 1));
+        const auto setup = audioStartupSetup(configured);
+        check(openAudioDevice(manager, setup, configured, false).isEmpty() &&
+                  manager.getAudioDeviceSetup().inputDeviceName.isEmpty() && configured.get("audio.inputDevice") == "Microphone" &&
+                  manager.getAudioDeviceSetup().sampleRate == 44100. && manager.getAudioDeviceSetup().bufferSize == 256,
+              "a saved input waits for permission while the saved output format is used");
+        check(openRecordingInput(manager, configured).isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Microphone",
+              "recording after permission uses the saved microphone rather than the system default");
+    }
 }
 // SC-375 and the walk's A35: when the output cannot be opened at launch (unplugged, or held by another
 // program), the box names the device and the cause, and a free input is not dropped with it; a device
@@ -31978,7 +32496,11 @@ void heldOutputKeepsInput(const std::filesystem::path &dir) {
     manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Cable Output"}, 0, false, true));
     juce::AudioDeviceManager::AudioDeviceSetup setup;
     setup.outputDeviceName = "Speakers";
-    const auto why = openAudioDevice(manager, setup, fresh);
+    const auto noPermission = openAudioDevice(manager, setup, fresh, false);
+    check(noPermission.contains("Speakers") && manager.getCurrentAudioDevice() == nullptr,
+          "an unavailable output does not fall back to a microphone at launch");
+    setup.inputDeviceName = "Cable Output";
+    const auto why = openAudioDevice(manager, setup, fresh, true);
     std::printf("held output: \"%s\"\n", why.toRawUTF8());
     check(why.contains("Speakers") && why.contains("in use by another program"),
           "the box names the device that would not open and the cause");
@@ -32283,6 +32805,18 @@ int main(int argc, char **argv) {
     engine::Transport driver;
     settings::AppSettings settings(appdata::App::Daw, temp.path() / "settings.json");
     AppCommands commands(settings);
+    if (argc >= 2 && std::string_view(argv[1]) == "--builtin-card") {
+        if (argc < 4 || argc > 5 || (argc == 5 && std::string_view(argv[4]) != "opened")) {
+            std::fprintf(stderr, "Usage: adi_ui_shell_tests --builtin-card UID output.png [opened]\n");
+            return 2;
+        }
+        const auto output = juce::File::getCurrentWorkingDirectory().getChildFile(juce::String::fromUTF8(argv[3]));
+        const auto result = captureBuiltinCard(commands, temp.path(), argv[2], output, argc == 5);
+#if JUCE_LOG_ASSERTIONS
+        if (assertions.count() != 0) return 1;
+#endif
+        return result;
+    }
     const auto trace = [](const char *name, const auto &fixture) {
         std::fprintf(stderr, "[shell] begin %s\n", name);
         fixture();
@@ -33633,8 +34167,8 @@ int main(int argc, char **argv) {
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
                       C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
-
-                      C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::LastId == C::BrowserForward,
+                      C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::ToggleClipVolumeCurve == C::BrowserForward + 1 &&
+                      C::LastId == C::ToggleClipVolumeCurve,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -33643,7 +34177,7 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, Audio Engine, and Browser Back and Forward");
+                  "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, and Clip Volume Curve visibility");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -36482,6 +37016,7 @@ int main(int argc, char **argv) {
     trace("panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
+    trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
     trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
     trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });

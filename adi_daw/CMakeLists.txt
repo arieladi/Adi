@@ -15,6 +15,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(adi_daw LANGUAGES C CXX VERSION 0.1.0)
 
+option(ADI_WITH_JUCE "Build the JUCE-dependent targets (step 6)" OFF)
+if(APPLE AND ADI_WITH_JUCE)
+    enable_language(OBJCXX)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -292,6 +297,26 @@ add_custom_command(
     COMMENT "Embedding reserved Session schema"
     VERBATIM)
 
+set(ADI_CLIP_VOLUME_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
+set(ADI_CLIP_VOLUME_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_volume_schema_sql.hpp")
+add_custom_command(
+    OUTPUT "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
+    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_VOLUME_SCHEMA_SQL} -DOUT=${ADI_CLIP_VOLUME_SCHEMA_HPP}
+            -DSYMBOL=kClipVolumeSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
+    DEPENDS "${ADI_CLIP_VOLUME_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
+    COMMENT "Embedding pending clip volume schema"
+    VERBATIM)
+
+set(ADI_CLIP_FADE_SHAPES_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-fade-shapes.sql")
+set(ADI_CLIP_FADE_SHAPES_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_fade_shapes_schema_sql.hpp")
+add_custom_command(
+    OUTPUT "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
+    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL} -DOUT=${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}
+            -DSYMBOL=kClipFadeShapesSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
+    DEPENDS "${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
+    COMMENT "Embedding pending manual fade shape schema"
+    VERBATIM)
+
 add_library(adi_core STATIC
     src/adi/applied_batches.cpp
     src/adi/appdata.cpp
@@ -356,6 +381,8 @@ add_library(adi_core STATIC
     src/juce/pd_amxd.cpp
     src/adi/cue_settings.cpp
     src/adi/transport_settings.cpp
+    src/adi/auto_fades.cpp
+    src/adi/smooth_comp_edges.cpp
     src/adi/store.cpp
     src/adi/project_files.cpp
     src/adi/ops.cpp
@@ -472,6 +499,7 @@ add_library(adi_core STATIC
     src/adi/engine/param_automation.cpp
     src/adi/engine/play_quantize.cpp
     src/adi/engine/param_ops.cpp
+    src/adi/plugin_editor_save.cpp
     src/adi/engine/param_edits.cpp
     src/adi/engine/mpe_input.cpp
     src/adi/engine/mpe_output.cpp
@@ -480,6 +508,8 @@ add_library(adi_core STATIC
     src/adi/textproj_store.cpp
     "${ADI_SCHEMA_HPP}"
     "${ADI_SESSION_SCHEMA_HPP}"
+    "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
+    "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
 )
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)
@@ -492,7 +522,9 @@ target_sources(adi_core PRIVATE src/adi/audio/streaming_warp.cpp src/adi/audio/r
 target_sources(adi_core PRIVATE src/adi/engine/warp_r3_pages.cpp)
 target_link_libraries(adi_core PRIVATE adi_rubberband)
 target_sources(adi_core PRIVATE src/adi/row_capture.cpp src/adi/clip_edit_ops.cpp src/adi/take_lane_ops.cpp src/adi/edit_rows.cpp src/adi/edit_time.cpp
-  src/adi/row_ids.cpp src/adi/automation_time_edit.cpp src/adi/automation_clipboard.cpp src/adi/automation_splice.cpp src/adi/automation_splice_store.cpp src/adi/clip_image.cpp src/adi/clip_commands.cpp
+  src/adi/clip_volume.cpp
+  src/adi/clip_fade_shapes.cpp
+  src/adi/row_ids.cpp src/adi/automation_time_edit.cpp src/adi/automation_clipboard.cpp src/adi/automation_splice.cpp src/adi/automation_splice_store.cpp src/adi/clip_image.cpp src/adi/clip_commands.cpp src/adi/fade_commands.cpp
   src/adi/edit_placement.cpp src/adi/edit_plan.cpp
   src/adi/material_commands.cpp src/adi/sample_defaults.cpp src/adi/warp_commands.cpp)
 target_include_directories(adi_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -1671,8 +1703,6 @@ endif()
 #   cmake -S adi_daw -B build-juce -DADI_WITH_JUCE=ON
 #   ./build-juce/adi_audio_probe --block 8192
 # ---------------------------------------------------------------------------
-option(ADI_WITH_JUCE "Build the JUCE-dependent targets (step 6)" OFF)
-
 if(ADI_WITH_JUCE)
     set(ADI_JUCE_DIR "${ADI_THIRD_PARTY}/JUCE")
     if(NOT EXISTS "${ADI_JUCE_DIR}/CMakeLists.txt")
@@ -2464,7 +2494,9 @@ add_executable(adi_clip_playback_tests tests/test_clip_playback.cpp)
 target_link_libraries(adi_clip_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_clip_playback_tests COMMAND adi_clip_playback_tests)
 target_compile_definitions(adi_clip_playback_tests PRIVATE
-    ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode")
+    ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode"
+    ADI_AUTO_FADES_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-auto-fades.sql"
+    ADI_SMOOTH_COMP_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
 set_tests_properties(adi_clip_playback_tests PROPERTIES TIMEOUT 600)
 
 # ADR-0207 d2: 64-bit summing at every mix point, Live's Fact Sheet case.

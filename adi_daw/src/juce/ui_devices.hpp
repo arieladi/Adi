@@ -25,6 +25,7 @@ class ClockedView : public juce::Component {
 class AdiRootComponent;
 class DeviceChainStrip;
 class SharedAnalysis;
+namespace builtin_card { struct Control; struct Profile; struct View; }
 // One parameter of the DAW-drawn panel (ADR-0150, ADR-0198): its name, a control
 // shaped as the plug-in declares it, and the plug-in's own text for the value.
 class ValueEntry;
@@ -59,10 +60,18 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     controls::PrimaryMouseControl<juce::ToggleButton> toggle;
     juce::ComboBox menu;
     std::function<bool(const std::string &, engine::ParamEventKind, double)> parameterGesture;
+    void setCardControl(const builtin_card::Control *, std::uint32_t colour = 0,
+                        juce::String readout = {}, std::function<void()> choose = {});
 
   private:
     bool gesture(engine::ParamEventKind, double);
     bool setOnce(double);
+    bool layoutCardControl();
+    void paintCardControl(juce::Graphics &);
+    void refreshCardChoices();
+    void chooseCardControl();
+    struct CardControl;
+    std::shared_ptr<CardControl> cardControl_;
     DeviceChainStrip &strip;
     const panel::Record *record = nullptr;
     double defaultValue = 0;
@@ -107,10 +116,17 @@ class SampleTile final : public juce::Component,
                          public juce::DragAndDropTarget {
   public:
     struct DeclaredSlot { std::int32_t id; juce::String name; };
+    struct CardPlayback {
+        double start = 0., end = 1., length = 1., loopLength = 1.;
+        bool loop = false;
+        bool operator==(const CardPlayback &) const = default;
+    };
     SampleTile(DeviceChainStrip &, std::int64_t device, std::vector<DeclaredSlot>);
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
     bool isInterestedInFileDrag(const juce::StringArray &files) override { return !files.isEmpty(); }
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragExit(const juce::StringArray &) override;
@@ -121,6 +137,7 @@ class SampleTile final : public juce::Component,
     void itemDropped(const SourceDetails &) override;
     // Refresh the selected slot from the project snapshot.
     void refresh();
+    void setCardPresentation(bool compact, std::optional<CardPlayback> playback = {});
     // A file dropped: assigns the slot (one undo step), or says why not.
     bool drop(const juce::String &path);
     enum class State { Empty, Loaded, Missing };
@@ -134,6 +151,7 @@ class SampleTile final : public juce::Component,
     HotSwapButton hotSwapButton;
     RevealSampleButton reveal;
     std::function<bool()> targetValid;
+    std::function<bool(const std::string &, engine::ParamEventKind, double)> cardTrimGesture;
     const std::int64_t device;
     std::int32_t slot;
     juce::String slotName;
@@ -141,10 +159,16 @@ class SampleTile final : public juce::Component,
   private:
     void choose(const DeclaredSlot &);
     void setDropPreview(bool);
+    void paintCardPlayback(juce::Graphics &) const;
+    int cardSideWidth() const noexcept;
     DeviceChainStrip &strip_;
     std::vector<DeclaredSlot> slots_;
     State state_ = State::Empty;
     bool dropPreview_ = false;
+    bool cardCompact_ = false;
+    std::optional<CardPlayback> cardPlayback_;
+    struct TrimDrag { std::string parameter; double initial; int origin; };
+    std::optional<TrimDrag> trimDrag_;
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
     WaveformCache *waveformsSeen_ = nullptr;
@@ -187,6 +211,8 @@ class DevicePanelView final : public juce::Component,
     juce::String getTooltip() override;
     bool frameEqSpectrum(const std::shared_ptr<SharedAnalysis> &);
     void releaseEqSpectrum();
+    bool setBuiltinCardOpened(bool);
+    bool builtinCardOpened() const noexcept;
     void frameLimiterReduction(
         const std::function<mix::limiter::ReductionMailbox::Lease(const DevicePanelData &)>* observer);
     void releaseLimiterReduction();
@@ -321,6 +347,7 @@ class DevicePanelView final : public juce::Component,
     std::unique_ptr<ColorCabControls> colorCab_;
     void makeColorCabControls();
     void refreshColorCabControls();
+    void placeColorCabControls(juce::Rectangle<int> size, juce::Rectangle<int> status);
     bool playbackProblemPresented_ = false;
     bool textInteraction_ = false, menuInteraction_ = false;
     std::uint64_t menuEpoch_ = 0;
@@ -371,6 +398,17 @@ class DevicePanelView final : public juce::Component,
     static constexpr int kPageHeight = 22;
     static constexpr int kCompactCardHeight = 144;
     std::unique_ptr<LimiterPreview> limiterPreview_;
+    struct BuiltinCard;
+    std::shared_ptr<BuiltinCard> builtinCard_;
+    void presentBuiltinCard();
+    const builtin_card::View *builtinCardView() const noexcept;
+    int builtinCardWidth(int height) const noexcept;
+    bool layoutBuiltinCard(bool folded);
+    bool paintBuiltinCard(juce::Graphics &);
+    void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
+    bool pressBuiltinGraph(juce::Point<float>);
+    bool dragBuiltinGraph(juce::Point<float>);
+    void endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
 class DeviceChainStrip final : public juce::Component,

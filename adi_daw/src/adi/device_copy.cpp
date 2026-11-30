@@ -9,6 +9,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <set>
 #include <sqlite3.h>
 #include <stdexcept>
@@ -254,13 +255,39 @@ PreparedDevicePaste preparePaste(Store &store, std::span<const DeviceCopy> copie
             if (order[i].ord != index)
                 append("device.move", {{"id", order[i].id}, {"chain", chain}, {"ord", index}}, "device", order[i].id);
         }
+        std::map<std::string, const OpStateBlob *> stateBlobs;
         for (std::size_t i = 0; i < copies.size(); ++i) {
             auto insert = copies[i].insert;
             insert["id"] = newIds[i];
             insert["chain"] = chain;
             insert["ord"] = static_cast<std::int64_t>(position + i);
+            std::set<std::string> liveHashes;
+            for (const auto &blob : copies[i].stateBlobs) {
+                liveHashes.insert(blob.hash);
+                const auto [found, added] = stateBlobs.emplace(blob.hash, &blob);
+                if (!added && found->second->bytes != blob.bytes)
+                    throw std::runtime_error("copied device state bytes disagree for one hash");
+            }
+            std::vector<Payload> liveRoles;
+            if (!liveHashes.empty()) {
+                auto storedRoles = Payload::array();
+                for (auto &role : insert.at("state")) {
+                    if (liveHashes.contains(role.at("hash").get_ref<const std::string &>())) {
+                        role["dev"] = newIds[i];
+                        liveRoles.push_back(std::move(role));
+                    } else {
+                        storedRoles.push_back(std::move(role));
+                    }
+                }
+                insert["state"] = std::move(storedRoles);
+            }
             append("device.insert", std::move(insert), "device", newIds[i]);
+            for (auto &role : liveRoles)
+                append("device.loadState", std::move(role), "device", newIds[i]);
         }
+        guards.stateBlobs.reserve(stateBlobs.size());
+        for (const auto &entry : stateBlobs)
+            guards.stateBlobs.push_back(*entry.second);
         const auto packet = CapturedTransactionAccess::seal(appliedSource(store), *result.options.expectHead,
                                                             result.requests, std::move(guards));
         for (auto &request : result.requests)

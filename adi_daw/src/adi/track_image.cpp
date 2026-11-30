@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/track_image.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/row_capture.hpp"
@@ -61,8 +63,13 @@ struct Catalog {
             triggers.bind(1,table.name);
             while (triggers.executeStep()) {
                 const auto name = triggers.getColumn(0).getString();
-                if ((table.name != "clips" && table.name != "clip_slots") ||
-                    !isKnownSessionTrigger(name, triggers.getColumn(1).getString())) {
+                const auto definition = triggers.getColumn(1).getString();
+                const bool session = (table.name == "clips" || table.name == "clip_slots") &&
+                    isKnownSessionTrigger(name, definition);
+                const bool volume = table.name == clip_volume::kTable && clip_volume::isKnownTrigger(name, definition);
+                const bool manualFade =
+                    table.name == clip_fade_shapes::kTable && clip_fade_shapes::isKnownTrigger(name, definition);
+                if (!session && !volume && !manualFade) {
                     table.triggers = true;
                     break;
                 }
@@ -118,7 +125,7 @@ public:
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
                             name == "device_panel_params" || name == "controller_maps" ||
-                            name == "clip_slots" || name == "clip_launch");
+                            name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;
     void remove(const std::string& name,const Payload& before) {

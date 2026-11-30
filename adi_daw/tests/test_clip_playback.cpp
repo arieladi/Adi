@@ -3,8 +3,14 @@
 #include "adi/engine/session.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/clip_fade.hpp"
+#include "adi/engine/clip_playback.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_fade_shapes_schema_sql.hpp"
 #include "adi/digest.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
+#include "adi/freeze_fingerprint.hpp"
 #include "adi/history.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/audio/decode.hpp"
@@ -12,8 +18,12 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/auto_fades.hpp"
+#include "adi/smooth_comp_edges.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/tempo_edits.hpp"
@@ -26,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <numbers>
 #include <thread>
 #include <cstdlib>
@@ -760,6 +771,43 @@ void editedFades() {
               "undo restores both offset fade envelopes sample exactly");
     }
 }
+void manualShapePlayback() {
+    Fixture fixture(48000, 2, 1024, -1);
+    auto& store=*fixture.store;
+    auto& db=store.db();
+    if(!db.tableExists(clip_fade_shapes::kTable))
+        db.exec(std::string(kClipFadeShapesSchemaSql));
+    fixture.add(1,0,480,0,480);
+    const engine::FadeShape incoming{{0,0,0}, {0.25,0.1,0.72}, {0.5,0.2,-0.5}, {1,1,0}};
+    const engine::FadeShape outgoing{{0,0,0}, {0.5,0.75,0}, {1,1,0}};
+    const auto authoredSide = [](const engine::FadeShape& points,std::int64_t begin,std::int64_t end) {
+        return Payload{{"source",{{"base",1},{"begin",ns(begin)},{"end",ns(end)}}},
+                       {"shape",clip_fade_shapes::payload(points)}};
+    };
+    OpRequest request;
+    request.opType="clip.setFades";
+    request.payload={{"id",1},{"in",authoredSide(incoming,0,120)},{"out",authoredSide(outgoing,360,480)}};
+    const auto changed=OpJournal(store).commit(request);
+    if(!changed.ok)throw std::runtime_error(changed.error);
+    fixture.load(512);
+    const auto heard=fixture.render(480);
+    check(std::abs(heard[60]-0.1f)<1e-6f && heard[240]==0.5f &&
+          std::abs(heard[419]-0.375f)<1e-6f && heard[479]==0.0f,
+          "manual fade-in and fade-out use their independent custom points while playing");
+
+    const auto material=rows::readModel(store);
+    const auto output=fixture.dir.path()/"written-fades.wav";
+    writeClipFadesIntoSource(material.clips.front(),material.audioClips.front(),
+                             TempoMap::fromRows(material.tempo),fixture.dir.path()/"audio.wav",output);
+    audio::WavReader rendered(output);
+    std::array<float,960> pcm{};
+    const bool loaded=rendered.read(pcm.data(),480)==480;
+    bool same=loaded;
+    for(std::size_t frame=0;same && frame<480;++frame)
+        same=std::abs(pcm[frame*2]-heard[frame])<1e-6f;
+    check(same,"Write Fades renders exactly the custom ramp heard during playback");
+}
+
 void shortenedFade() {
     for (const int start : {0, 400}) {
         Fixture f(48000, 2, 4000, -1);
@@ -1008,6 +1056,180 @@ std::vector<double> renderSplitPcm(Fixture& f,Precision width,std::int32_t frame
     }
     return result;
 }
+
+void installVolumeEnvelopeTable(Store& store) {
+    if (!store.db().tableExists(clip_volume::kTable))
+        store.db().exec(std::string(kClipVolumeSchemaSql));
+}
+
+void volumeEnvelopePlayback() {
+    constexpr auto placementFrames = 800;
+    for (const auto width : {Precision::Float32, Precision::Float64}) {
+        Fixture fixture(48000, 2, 4000, -1);
+        installVolumeEnvelopeTable(*fixture.store);
+        fixture.add(1, 0, placementFrames, 17, 300);
+        fixture.store->db().exec(
+            "UPDATE clips SET gain_db=-6,fade_in_ticks=24024,fade_out_ticks=24024,loop_enabled=1,"
+            "loop_start_ticks=24024,loop_len_ticks=48048,content_offset_ticks=12012");
+        SessionSpec format{2, 48000, 1024};
+        format.precision = width;
+        fixture.session.graph().setFadeFrames(0);
+        if (!fixture.session.load(*fixture.store, {}, format))
+            throw std::runtime_error(fixture.session.error());
+
+        const auto plain = renderSplitPcm(fixture, width, placementFrames);
+        const std::array<clip_volume::Point, 4> points{{
+            {17, -12, 0, {}}, {117, 0, 0, {}}, {217, 12, 0, {}}, {316, -6, 0, {}}}};
+        const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+        if (!committed.ok || !fixture.session.refresh(*fixture.store))
+            throw std::runtime_error(committed.ok ? fixture.session.error() : committed.error);
+        const auto shaped = renderSplitPcm(fixture, width, placementFrames);
+        if (plain.empty() || shaped.empty()) throw std::runtime_error("prime clip volume envelope");
+        const auto tolerance = width == Precision::Float64 ? 1e-12 : 1e-6;
+        const auto same = [tolerance](double firstValue, double secondValue) {
+            return std::abs(firstValue - secondValue) < tolerance;
+        };
+        const auto plainGain = std::pow(10.0, -6.0 / 20);
+        const auto boost = std::pow(10.0, 12.0 / 20);
+        check(same(shaped[50], 0.25 * plainGain) && same(shaped[150], 0.5 * plainGain * boost) &&
+                  same(shaped[250], 0.5 * plainGain) && same(shaped[350], shaped[150]),
+              "source-window knots repeat inside the clip loop and keep plain gain and fades independent");
+        check(same(shaped[750], 0.5 * plainGain * boost * 0.49) && shaped[0] == 0 && shaped[799] == 0,
+              "the +12 dB peak multiplies the authored fade-out with exact silent endpoints");
+        check(History(*fixture.store).undo().ok && fixture.session.refresh(*fixture.store) &&
+                  renderSplitPcm(fixture, width, placementFrames) == plain,
+              "one Undo removes the volume envelope and restores bit-exact dry rendering");
+        check(History(*fixture.store).redo().ok && fixture.session.refresh(*fixture.store) &&
+                  renderSplitPcm(fixture, width, placementFrames) == shaped,
+              "one Redo restores the exact rendered volume envelope");
+
+        fixture.store->db().exec("UPDATE audio_clips SET reverse=1");
+        if (!fixture.session.refresh(*fixture.store)) throw std::runtime_error(fixture.session.error());
+        const auto reversed = renderSplitPcm(fixture, width, placementFrames);
+        check(!reversed.empty() && same(reversed[49], 0.5 * plainGain * boost * 0.49) &&
+                  same(reversed[149], 0.5 * plainGain),
+              "a reversed window keeps every volume knot attached to its original source frame");
+    }
+}
+
+void croppedVolumeEnvelopePlayback() {
+    constexpr auto placementFrames = 300;
+    constexpr auto cropFrames = 100;
+    Fixture fixture;
+    installVolumeEnvelopeTable(*fixture.store);
+    fixture.add(1, 0, placementFrames, 17, placementFrames);
+    const std::array<clip_volume::Point, 4> points{{
+        {17, -12, 0, {}}, {117, 0, 0, {}}, {217, 12, 0, {}}, {316, -6, 0, {}}}};
+    const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    fixture.load(1024);
+    const auto before = renderSplitPcm(fixture, Precision::Float32, placementFrames);
+    fixture.store->db().exec("UPDATE audio_clips SET src_start_frames=117,src_len_frames=200");
+    if (!fixture.session.refresh(*fixture.store)) throw std::runtime_error(fixture.session.error());
+    const auto cropped = renderSplitPcm(fixture, Precision::Float32, placementFrames);
+    bool exact = !before.empty() && !cropped.empty();
+    for (std::size_t channel = 0; exact && channel < 2; ++channel) {
+        const auto* original = before.data() + channel * placementFrames + cropFrames;
+        const auto* retained = cropped.data() + channel * placementFrames;
+        exact = std::equal(original, original + placementFrames - cropFrames, retained);
+    }
+    check(exact, "advancing the source-window offset keeps the retained envelope samples bit-exact");
+}
+
+void warpedVolumeEnvelopePlayback() {
+    constexpr auto lapFrames = 14400;
+    struct WarpCase { const char* mode; bool reversed; const char* witness; };
+    const std::array<WarpCase, 3> cases{{
+        {"re-pitch", false, "native Warp projects source volume knots through nonuniform markers and repeated loop laps"},
+        {"complex", false, "R3 Warp multiplies output PCM at source volume knots after compensation and loop wrapping"},
+        {"complex", true, "prepared reverse Warp retains original file-frame volume knots through every lap"}}};
+    for (const auto& item : cases) {
+        Fixture fixture(48000, 2, 16000, -1);
+        installVolumeEnvelopeTable(*fixture.store);
+        fixture.add(1, 0, 2 * lapFrames, 19, 12000);
+        auto& db = fixture.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0);"
+                "UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=6918912,pos_ns=NULL,length_ns=NULL,"
+                "loop_enabled=1,loop_len_ticks=3459456");
+        const std::array<WarpMarker, 3> markers{{{0, 0}, {6000, 1153152}, {12000, 3459456}}};
+        const auto markerMap = audio::writeWarpMap(markers, 12000);
+        if (!markerMap) throw std::runtime_error("prepare clip volume Warp map");
+        SQLite::Statement setMap(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=?,reverse=? WHERE clip_id=1");
+        setMap.bind(1, item.mode);
+        setMap.bind(2, markerMap.bytes.data(), static_cast<int>(markerMap.bytes.size()));
+        setMap.bind(3, item.reversed ? 1 : 0);
+        setMap.exec();
+        fixture.load(1024);
+        const auto plain = renderSplitPcm(fixture, Precision::Float32, 2 * lapFrames);
+        const std::array<clip_volume::Point, 2> points{{{3019, -6, 0, {}}, {9019, 12, 0, {}}}};
+        const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+        if (!committed.ok || !fixture.session.refresh(*fixture.store))
+            throw std::runtime_error(committed.ok ? fixture.session.error() : committed.error);
+        const auto shaped = renderSplitPcm(fixture, Precision::Float32, 2 * lapFrames);
+        const auto followsSource = [&](std::size_t frame, double decibels) {
+            const auto factor = std::pow(10.0, decibels / 20);
+            return !plain.empty() && !shaped.empty() && std::abs(plain[frame]) > 0.1 &&
+                std::abs(shaped[frame] - plain[frame] * factor) < 2e-6;
+        };
+        const std::size_t firstKnot = item.reversed ? lapFrames - 1 - 2400 : 2400;
+        const std::size_t lastKnot = item.reversed ? lapFrames - 1 - 9600 : 9600;
+        check(followsSource(firstKnot, -6) && followsSource(lastKnot, 12) &&
+                  followsSource(lapFrames + firstKnot, -6) && followsSource(lapFrames + lastKnot, 12),
+              item.witness);
+    }
+}
+
+class VolumeSquareDevice final : public device::DeviceInstance {
+public:
+    const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    void process(const NodeIo& io) noexcept override {
+        for (std::int32_t channel = 0; channel < io.channels; ++channel) {
+            for (std::int32_t frame = io.blockOffset; frame < io.blockOffset + io.frames; ++frame) {
+                const auto input = io.in[channel][frame];
+                io.out[channel][frame] = input * input;
+            }
+        }
+    }
+
+private:
+    device::DeviceIdentity identity_{"vst3", "volume-square", "Square", "", "1"};
+};
+
+void offlineVolumeEnvelopePlayback() {
+    Fixture fixture(48000, 2, 1024, -1);
+    installVolumeEnvelopeTable(*fixture.store);
+    fixture.add(1, 0, 256, 0, 1024);
+    const auto mediaHash = media::blake3File(fixture.dir.path() / "audio.wav");
+    if (!mediaHash) throw std::runtime_error("hash clip volume render source");
+    auto& db = fixture.store->db();
+    SQLite::Statement sourceHash(db, "UPDATE media_files SET hash_blake3=? WHERE id=1");
+    sourceHash.bind(1, mediaHash.hex);
+    sourceHash.exec();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name,version,subtype) "
+            "VALUES(1,'vst3','volume-square','Square','1','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Square')");
+    const std::array<clip_volume::Point, 1> points{{{0, -6, 0, {}}}};
+    const auto committed = OpJournal(*fixture.store).commit(clip_volume::set(1, points));
+    if (!committed.ok) throw std::runtime_error(committed.error);
+
+    render::FreezeCaptureSpec format;
+    format.tracks = {1};
+    format.endSample = 256;
+    format.session = {2, 48000, 64};
+    const auto capture = render::captureFreezeAudio(*fixture.store, format,
+        [](const DeviceRequest&, std::string&) { return std::make_unique<VolumeSquareDevice>(); });
+    if (!capture.ready()) throw std::runtime_error(capture.error());
+    const auto& streams = capture.streams().front();
+    audio::WavReader pre(streams.preFx), post(streams.postFx);
+    std::array<float, 512> dry{}, wet{};
+    const auto expected = 0.5 * std::pow(10.0, -6.0 / 20);
+    check(pre.read(dry.data(), 256) == 256 && post.read(wet.data(), 256) == 256 &&
+              std::abs(dry[200] - expected) < 1e-6 && std::abs(wet[200] - expected * expected) < 1e-6,
+          "offline freeze PCM applies clip volume before the track's nonlinear device");
+}
+
 bool twoSplitAudioRoundTrip(Fixture& f,Precision width,std::int32_t frames,
                            std::int32_t clipBegin,std::int32_t clipEnd,
                            std::int32_t firstCut,std::int32_t lastCut,
@@ -2180,6 +2402,168 @@ void highRates() {
 }
 
 
+void automaticFades() {
+    Fixture f(48000, 2, 100000, -1.0);
+    f.add(1, 0, 600);
+    f.add(2, 400, 600);
+    f.add(3, 1000, 600);
+    check(!readAutoFades(*f.store).project.enabled(), "old projects default all three Auto Fades switches off");
+    std::ifstream sql(ADI_AUTO_FADES_SCHEMA_PATH);
+    if (!sql) throw std::runtime_error("cannot open staged Auto Fades schema");
+    f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+
+    OpJournal journal(*f.store);
+    History history(*f.store);
+    freeze::FingerprintSpec source;
+    source.root = 1;
+    const auto originalFingerprint = freeze::fingerprint(*f.store, source).hash;
+    AutoFadeSettings project;
+    project.crossfade = true;
+    check(journal.commit(setAutoFades({}, project)).ok, "enable the project's playback-only crossfade");
+    check(journal.commit(setAutoFades(1, AutoFadeSettings{})).ok &&
+              !readAutoFades(*f.store).forTrack(1).enabled(), "an explicit Off track overrides project settings");
+    check(freeze::fingerprint(*f.store, source).hash == originalFingerprint,
+          "live Auto Fades settings leave the offline freeze fingerprint unchanged");
+    check(history.undo().ok && readAutoFades(*f.store).forTrack(1) == project && history.redo().ok &&
+              !readAutoFades(*f.store).forTrack(1).enabled(), "Undo and Redo keep absence distinct from an Off override");
+    check(journal.commit(setAutoFades(1, {})).ok && readAutoFades(*f.store).forTrack(1) == project,
+          "clearing the track override restores inheritance");
+
+    f.load(2048);
+    const auto crossfaded = f.render(1600);
+    check(crossfaded[399] == 0.5f && crossfaded[400] == 0.5f && crossfaded[499] > 0.70f &&
+              crossfaded[499] < 0.71f && crossfaded[599] == 0.5f && crossfaded[600] == 0.5f &&
+              crossfaded[999] == 0.5f && crossfaded[1000] == 0.5f,
+          "equal-power playback crosses only the real overlap and leaves touching clips unchanged");
+    check(f.store->db().execAndGet("SELECT SUM(fade_in_ticks+fade_out_ticks) FROM clips").getInt64() == 0,
+          "automatic playback writes no authored clip fades");
+
+    Session offline;
+    offline.graph().setFadeFrames(0);
+    SessionSpec offlineSpec;
+    offlineSpec.maxFrames = 2048;
+    offlineSpec.performanceState = false;
+    offlineSpec.offline = true;
+    offlineSpec.synchronousClipReads = true;
+    if (!offline.load(*f.store, {}, offlineSpec)) throw std::runtime_error(offline.error());
+    offline.transport().play();
+    if (!offline.clips()->prime()) throw std::runtime_error("cannot prime offline Auto Fades witness");
+    std::array<float, 1600> left{}, right{};
+    float *output[]{left.data(), right.data()};
+    offline.process({output, nullptr, 2, 0, 1600, 0});
+    check(left[400] == 1.0f && left[499] == 1.0f && left[599] == 1.0f,
+          "offline rendering leaves the overlap unmixed by Auto Fades");
+
+    project.fadeIn = project.fadeOut = true;
+    project.law = AutoFadeLaw::EqualGain;
+    check(journal.commit(setAutoFades({}, project)).ok && f.session.refresh(*f.store),
+          "publish revised settings without reopening the project");
+    f.session.transport().locate(0);
+    const auto shaded = f.render(1600);
+    check(shaded[0] == 0.0f && shaded[239] == 0.5f && std::abs(shaded[499] - 0.5f) < 1e-6f &&
+              shaded[999] == 0.0f && shaded[1000] == 0.0f && shaded[1239] == 0.5f && shaded[1599] == 0.0f,
+          "equal-gain crossfade and independent 5 ms edge ramps follow refreshed settings");
+
+    f.store->db().exec("UPDATE audio_clips SET src_len_frames=300 WHERE clip_id=1");
+    project.fadeIn = project.fadeOut = false;
+    project.law = AutoFadeLaw::EqualPower;
+    check(journal.commit(setAutoFades({}, project)).ok && f.session.refresh(*f.store),
+          "publish a clip whose playable source ends before its visible edge");
+    f.session.transport().locate(0);
+    const auto sourceLimited = f.render(1600);
+    check(sourceLimited[299] == 0.5f && sourceLimited[300] == 0.0f && sourceLimited[400] == 0.5f,
+          "a visual overlap with a silent source tail cannot trigger an automatic crossfade");
+
+    project.fadeIn = true;
+    OpRequest authored;
+    authored.opType = "clip.setFades";
+    authored.payload = {{"id", 3}, {"in", {{"ticks", textproj::kPPQ / 50}}}};
+    check(journal.commit(setAutoFades({}, project)).ok && journal.commit(authored).ok && f.session.refresh(*f.store),
+          "publish an authored fade alongside the fallback policy");
+    f.session.transport().locate(0);
+    const auto withAuthored = f.render(1600);
+    check(std::abs(withAuthored[1239] - 0.5f * (239.0f / 480.0f)) < 1e-6f,
+          "an authored fade takes precedence over automatic fade-in");
+}
+
+void smoothCompEdges() {
+    Fixture f(48000, 2, 100000, -1.0);
+    f.add(1, 0, 600, 0, 2000);
+    f.add(2, 400, 600, 2000, 2000);
+    f.add(3, 1000, 600, 4000, 2000);
+    f.add(4, 2000, 600, 6000, 2000);
+    f.store->db().exec("UPDATE media_files SET sample_rate=48000,frames=100000 WHERE id=1;"
+                       "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(71,1,0,'take','Take');"
+                       "UPDATE clips SET lane_id=71 WHERE id=4");
+    const auto verifiedMedia = media::blake3File(f.dir.path() / "audio.wav");
+    if (!verifiedMedia) throw std::runtime_error("cannot hash comp fixture media");
+    SQLite::Statement rememberMedia(f.store->db(), "UPDATE media_files SET hash_blake3=? WHERE id=1");
+    rememberMedia.bind(1, verifiedMedia.hex);
+    rememberMedia.exec();
+    const auto selected = std::array<std::int64_t, 3>{3, 1, 2};
+    const auto withoutVolume = clip_edit::prepareSmoothCompEdges(*f.store, selected);
+    check(withoutVolume.edit.ok && withoutVolume.edit.requests.size() == 3,
+          "Smooth Comp Edges prepares stored fades without the optional clip volume table");
+    std::ifstream sql(ADI_SMOOTH_COMP_SCHEMA_PATH);
+    if (!sql) throw std::runtime_error("cannot open staged clip volume schema");
+    f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+
+    const auto copy = clip_edit::prepareTakeToMain(*f.store, 1, 71, {1, ns(2000)}, {1, ns(2600)}, 48000);
+    check(copy.ok && clip_edit::commitPrepared(*f.store, copy).ok &&
+              f.store->db().execAndGet("SELECT SUM(fade_in_ticks+fade_out_ticks) FROM clips").getInt64() == 0 &&
+              f.store->db().execAndGet("SELECT count(*) FROM clip_volume_envelopes").getInt() == 0,
+          "copying a take to the comp authors no fades by default");
+
+    const clip_volume::Envelope authored{{4000, 0.0}, {4300, 1.0, 0.4}, {4500, -2.0}, {4700, 0.0}};
+    check(OpJournal(*f.store).commit(clip_volume::set(3, authored)).ok, "author a pre-existing comp volume curve");
+    const auto smooth = clip_edit::prepareSmoothCompEdges(*f.store, selected);
+    check(smooth.edit.ok && smooth.crossfades == 1 && smooth.cutsWithoutOverlap == 1 && smooth.edit.requests.size() == 3 &&
+              clip_edit::commitPrepared(*f.store, smooth.edit).ok,
+          "one Smooth Comp Edges submission handles a true overlap and reports a touching cut separately");
+    auto &db = f.store->db();
+    check(db.execAndGet("SELECT out_begin_ns FROM clip_playback_details WHERE clip_id=1").getInt64() == ns(400) &&
+              db.execAndGet("SELECT out_end_ns FROM clip_playback_details WHERE clip_id=1").getInt64() == ns(600) &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=2").getInt64() == 0 &&
+              db.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=2").getInt64() == ns(600) - ns(400),
+          "the equal-power fade sides pin the same overlap at each clip's own source origin");
+    check(clip_volume::read(*f.store, 1).empty() && clip_volume::read(*f.store, 2).empty() &&
+              clip_volume::read(*f.store, 3) == authored,
+          "comp smoothing preserves the independent authored Bezier curve exactly");
+    f.load(2048);
+    const auto rendered = f.render(1600);
+    check(rendered[499] > 0.70f && rendered[499] < 0.71f && rendered[999] == 0.0f && rendered[1000] == 0.0f,
+          "playback blends the overlap and applies short edge ramps at the touching cut");
+    check(f.store->db().execAndGet("SELECT pos_ns FROM clips WHERE id=2").getInt64() == ns(400) &&
+              f.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=2").getInt64() == ns(600),
+          "smoothing leaves clip geometry unchanged");
+    const auto repeated = clip_edit::prepareSmoothCompEdges(*f.store, selected);
+    check(repeated.edit.ok && repeated.edit.requests.empty(), "repeating Smooth Comp Edges makes no new step");
+    const auto smoothed = digestProject(*f.store).text;
+    History history(*f.store);
+    const auto step = history.nextUndo();
+    check(step && step->label == "Smooth Comp Edges" && step->opCount == 3 && history.undo().ok &&
+              db.execAndGet("SELECT SUM(fade_in_ticks+fade_out_ticks) FROM clips WHERE id IN (1,2,3)").getInt64() == 0 &&
+              clip_volume::read(*f.store, 3) == authored && history.redo().ok && digestProject(*f.store).text == smoothed,
+          "one Undo restores all prior fade sides and Redo restores the exact smoothed state");
+    check(history.undo().ok, "restore the unsmoothed comp before adding an explicit fade");
+    OpRequest protectedFade;
+    protectedFade.opType = "clip.setFades";
+    protectedFade.payload = {{"id", 1}, {"out", {{"ticks", textproj::kPPQ / 250}, {"curve", 2}}}};
+    check(OpJournal(*f.store).commit(protectedFade).ok, "author a protected fade in the overlap");
+    const std::array<std::int64_t, 2> join{1, 2};
+    const auto protectedJoin = clip_edit::prepareSmoothCompEdges(*f.store, join);
+    check(protectedJoin.edit.ok && protectedJoin.cutsWithProtectedFades == 1 && protectedJoin.crossfades == 0 &&
+              protectedJoin.edit.requests.size() == 1 && clip_edit::commitPrepared(*f.store, protectedJoin.edit).ok &&
+              db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=2").getInt64() > 0 &&
+              db.execAndGet("SELECT fade_out_curve FROM clips WHERE id=1").getInt() == 2,
+          "Smooth Comp Edges keeps an authored fade and smooths just the available side of the join");
+    check(history.undo().ok && history.undo().ok, "restore the cut before testing an occupied opposite fade");
+    protectedFade.payload = {{"id", 1}, {"in", {{"ticks", textproj::kPPQ / 40}, {"curve", 2}}}};
+    check(OpJournal(*f.store).commit(protectedFade).ok, "a fade in can occupy the first clip's whole span");
+    const auto noRoom = clip_edit::prepareSmoothCompEdges(*f.store, join);
+    check(!noRoom.edit.ok && noRoom.edit.requests.empty() && noRoom.edit.error.find("no shared fade room") != std::string::npos,
+          "smoothing refuses a crossfade that would alter the other fade side");
+}
 }
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -2192,7 +2576,13 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
         if(only=="all" || only=="take-lanes"){takeLanePlayback();takeAuditionWhilePlaying();}
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
-        if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
+        if(only=="all" || only=="volume-envelope"){
+            volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();
+            offlineVolumeEnvelopePlayback();
+        }
+        if(only=="all" || only=="fades"){editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
+        if(only=="all" || only=="auto-fades")automaticFades();
+        if(only=="all" || only=="smooth-comp-edges")smoothCompEdges();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}

@@ -3,8 +3,11 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/freeze_state.hpp"
 
 #include "adi/controller_lanes.hpp"
 #include "adi/store.hpp"
@@ -29,6 +32,35 @@
 
 namespace adi::engine {
 namespace {
+std::vector<float> colorCabResponse(const Payload &state) {
+    const auto derived = state.find("derived");
+    if (derived == state.end() || !derived->is_object()) return {};
+    const auto rate = derived->find("rate");
+    const auto target = derived->find("target");
+    if (rate == derived->end() || !rate->is_number() || target == derived->end() ||
+        !target->is_array() || target->size() < 2 || target->size() > 65537) return {};
+    const double sampleRate = rate->get<double>();
+    if (!std::isfinite(sampleRate) || sampleRate < 44100. || sampleRate > 768000.) return {};
+
+    constexpr std::size_t count = 128;
+    std::vector<float> response(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const double hz = 20. * std::pow(1000., static_cast<double>(i) / static_cast<double>(count - 1));
+        const double bin = hz * 2. * static_cast<double>(target->size() - 1) / sampleRate;
+        const auto lower = static_cast<std::size_t>(bin);
+        const auto upper = lower + 1;
+        if (!(*target)[lower].is_number() || !(*target)[upper].is_number()) return {};
+        const auto lowerMagnitude = (*target)[lower].get<double>();
+        const auto upperMagnitude = (*target)[upper].get<double>();
+        if (!std::isfinite(lowerMagnitude) || !std::isfinite(upperMagnitude) ||
+            lowerMagnitude < 0. || upperMagnitude < 0.) return {};
+        const double magnitude = std::lerp(lowerMagnitude, upperMagnitude, bin - static_cast<double>(lower));
+        const double db = 20. * std::log10(std::max(1.e-6, magnitude));
+        response[i] = static_cast<float>(std::clamp((db + 48.) / 60., 0., 1.));
+    }
+    return response;
+}
+
 bool same(const SendRoute& a, const SendRoute& b) {
     return a.id==b.id && a.sourceKind==b.sourceKind && a.destinationKind==b.destinationKind &&
         a.sourceId==b.sourceId && a.destinationId==b.destinationId && a.order==b.order &&
@@ -47,12 +79,13 @@ bool same(const ClipNode& a, const ClipNode& b) {
            a.muted == b.muted && a.gainDb == b.gainDb && a.color == b.color && a.fadeInTicks==b.fadeInTicks &&
            a.fadeOutTicks==b.fadeOutTicks && a.fadeInCurve==b.fadeInCurve && a.fadeOutCurve==b.fadeOutCurve &&
            a.fadeInTension==b.fadeInTension && a.fadeOutTension==b.fadeOutTension &&
+           a.manualFadeShapes==b.manualFadeShapes &&
            a.contentOffsetTicks==b.contentOffsetTicks && a.loopEnabled==b.loopEnabled &&
            a.loopStartTicks==b.loopStartTicks && a.loopLengthTicks==b.loopLengthTicks &&
            a.contentOffsetNs==b.contentOffsetNs && a.loopBeginNs==b.loopBeginNs &&
            a.loopEndNs==b.loopEndNs && a.sourceEndNs==b.sourceEndNs && a.fadeClockNs==b.fadeClockNs && a.fadeClockTicks==b.fadeClockTicks &&
            a.audio == b.audio && a.fadeInHandles == b.fadeInHandles && a.fadeOutHandles == b.fadeOutHandles &&
-           a.controllers == b.controllers && a.midiPreview == b.midiPreview;
+           a.controllers == b.controllers && a.midiPreview == b.midiPreview && a.volumeCurve == b.volumeCurve;
 }
 
 MidiClipPreview readMidiBars(const SQLite::Column& blob) {
@@ -117,7 +150,8 @@ bool same(const TrackNode& a, const TrackNode& b) {
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
         a.clips != b.clips || a.takeClips != b.takeClips || a.takeLanes != b.takeLanes || // pointer identity: already shared
-        a.frozen != b.frozen || a.frozenByGroup != b.frozenByGroup || a.freezeMediaId != b.freezeMediaId || a.freezeMode != b.freezeMode)
+        a.frozen != b.frozen || a.freezeStale != b.freezeStale || a.frozenByGroup != b.frozenByGroup ||
+        a.freezeMediaId != b.freezeMediaId || a.freezeMode != b.freezeMode)
         return false;
     return true;
 }
@@ -263,8 +297,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     }
 
-    struct FadeShape {std::optional<double> in,out;std::optional<std::int64_t> offset,loopBegin,loopLength,end;std::array<std::optional<std::int64_t>,4> clock{},warpClock{};};
-    std::map<std::int64_t,FadeShape> fadeShapes;
+    struct FadeGeometry {std::optional<double> in,out;std::optional<std::int64_t> offset,loopBegin,loopLength,end;std::array<std::optional<std::int64_t>,4> clock{},warpClock{};};
+    std::map<std::int64_t,FadeGeometry> fadeShapes;
     try {
         SQLite::Statement st(db,"SELECT clip_id,in_tension,out_tension,content_offset_ns,loop_begin_ns,loop_end_ns,source_end_ns,in_begin_ns,in_end_ns,out_begin_ns,out_end_ns FROM clip_playback_details");
         while(st.executeStep()) {
@@ -287,6 +321,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     } catch(const std::exception&) {}
 
+    auto manualFadeShapes = clip_fade_shapes::readProject(db);
     // Source metadata only: no pool peaks, decoding or filesystem work while
     // rebuilding a frame. Waveform data is read/built by media/peaks off-thread.
     std::map<std::int64_t,AudioClipSource> audioSources;
@@ -320,6 +355,12 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     using ClipList = std::vector<std::shared_ptr<const ClipNode>>;
     struct ClipRows { ClipList main, takes; };
     std::map<std::int64_t, ClipRows> clipsByTrack;
+    std::map<std::int64_t, clip_volume::Envelope> volumeCurves;
+    try {
+        volumeCurves = clip_volume::readProject(store);
+    } catch (const std::exception&) {
+        // A failed optional projection leaves the Arrangement's clips available.
+    }
     std::map<std::int64_t, MidiClipPreview> midiContents;
     try {
         SQLite::Statement notes(db, "SELECT e.clip_id,e.data FROM event_streams e JOIN clips c ON c.id=e.clip_id "
@@ -360,6 +401,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 c.loopEndNs=it->second.loopLength;c.sourceEndNs=it->second.end;c.fadeClockNs=it->second.clock;c.fadeClockTicks=it->second.warpClock;
             }
             if(const auto source=audioSources.find(c.id);source!=audioSources.end())c.audio=source->second;
+            if(const auto shapes=manualFadeShapes.find(c.id);shapes!=manualFadeShapes.end())
+                c.manualFadeShapes.emplace(std::move(shapes->second));
             const auto linear=[&](int column)->std::optional<std::int64_t> {
                 return st.getColumn(column).isNull()?std::nullopt:std::optional{st.getColumn(column).getInt64()};
             };
@@ -387,6 +430,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             auto& rows = clipsByTrack[trackId];
             auto& destination = c.laneId ? rows.takes : rows.main;
             const auto prev = prevClips.find(c.id);
+            if (const auto points = volumeCurves.find(c.id); points != volumeCurves.end() && !points->second.empty()) {
+                const auto prior = prev != prevClips.end() ? prev->second->volumeCurve : nullptr;
+                c.volumeCurve = prior && *prior == points->second ? prior
+                    : std::make_shared<const clip_volume::Envelope>(std::move(points->second));
+            }
             if (st.getColumn(17).getString() == "midi") {
                 MidiClipPreview preview;
                 if (const auto notes = midiContents.find(c.id); notes != midiContents.end()) preview = std::move(notes->second);
@@ -428,6 +476,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
 
     std::map<std::int64_t, std::int64_t> groupOwners;
     std::set<std::int64_t> groupRoots;
+    std::vector<std::int64_t> staleFrozenTracks;
     try {
         for (const auto &[root, members] : freeze::groups(db)) {
             groupRoots.insert(root);
@@ -435,6 +484,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 groupOwners[member.id] = root;
         }
     } catch (const std::exception &) {
+    }
+    try {
+        staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store&>(store));
+    } catch (const std::exception &) {
+        // Keep the track visible if its cache failed validation.
     }
     std::map<std::int64_t, std::int64_t> audioOutputs;
     try {
@@ -523,6 +577,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 t.freezeMode = "group-member";
             }
             if (t.frozen) t.recordArmed = false;
+            const auto cacheOwner = t.frozenByGroup ? t.frozenByGroup : t.id;
+            t.freezeStale = std::binary_search(staleFrozenTracks.begin(), staleFrozenTracks.end(), cacheOwner);
             if (auto it = clipsByTrack.find(t.id); it != clipsByTrack.end()) {
                 t.clips = std::move(it->second.main);
                 t.takeClips = std::move(it->second.takes);
@@ -681,7 +737,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 const auto value=Payload::from_cbor(first,first+bytes->size());const auto info=device::inspectBuiltinSample(value);
                 if(info.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");
                 node.uid=info.uid;node.empty=info.empty;node.mediaHash=info.mediaHash;node.hasDerivedState=!info.empty && value.contains("derived");
+                if (node.hasDerivedState && info.uid == "org.adidaw.builtin.color-cab")
+                    node.colorCabResponse = colorCabResponse(value);
                 node.colorCabSize=info.colorCabSize;
+
             }
             if(node.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");
             node.mediaId.reset();node.fileName.clear();node.missing=false;node.filePresent=false;

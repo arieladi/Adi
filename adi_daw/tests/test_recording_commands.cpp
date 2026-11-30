@@ -989,18 +989,85 @@ void latencyCompensationKeepsPunchProtection() {
 
         const auto heard=f.play(Precision::Float32);
         bool exact=true;
+        bool blended=true;
+        constexpr std::int64_t width=48;
+        const bool entering=placement.start==punchIn;
+        const auto edge=entering ? placement.start : placement.end-width;
         for(std::size_t frame=0;frame<heard.size();++frame) {
             const auto at=static_cast<std::int64_t>(frame);
-            const auto expected=at>=placement.start && at<placement.end
-                ? Fixture::sample(static_cast<std::size_t>(punchIn-streamStart+placement.source+at-placement.start))
-                : at>=oldStart && at<oldEnd ? Fixture::sample(static_cast<std::size_t>(at-oldStart)) : 0.0f;
-            exact=exact && heard[frame]==expected;
+            const auto oldLevel=at>=oldStart && at<oldEnd ? Fixture::sample(static_cast<std::size_t>(at-oldStart)) : 0.0f;
+            const bool inside=at>=placement.start && at<placement.end;
+            const auto newLevel=inside
+                ? Fixture::sample(static_cast<std::size_t>(punchIn-streamStart+placement.source+at-placement.start)) : 0.0f;
+            if(at>=edge && at<edge+width) {
+                const auto inGain=std::sqrt(static_cast<float>(at-edge)/static_cast<float>(width));
+                const auto outGain=std::sqrt(static_cast<float>(edge+width-1-at)/static_cast<float>(width));
+                const auto expected=entering ? oldLevel*outGain+newLevel*inGain : oldLevel*inGain+newLevel*outGain;
+                blended=blended && std::abs(heard[frame]-expected)<1e-5f;
+            } else {
+                exact=exact && heard[frame]==(inside ? newLevel : oldLevel);
+            }
         }
-        check(exact,"both correction signs preserve the audible surrounding clip and shifted samples");
+        check(exact,"both correction signs preserve surrounding audio and take samples outside the enabled punch transition");
+        check(blended,"the compensated punch boundary crossfades the old and newly captured samples in one interval");
         check(History(*f.store).undo().ok && digestProject(*f.store).text==before &&
                   History(*f.store).redo().ok && std::filesystem::is_regular_file(saved),
               "Undo and Redo replay the captured clip edit without replacing its WAV");
     }
+}
+void repeatedPunchCrossfade() {
+    Fixture f;
+    const auto old=f.capture(false,Precision::Float32,false,2100,{},128);
+    const std::array<recording::ClipIds,1> oldIds{{{7,8,"Surrounding source"}}};
+    auto original=recording::prepareCommit(*f.store,old,oldIds);
+    if(!recording::commit(*f.store,original).ok) throw std::runtime_error("cannot land the surrounding source");
+    const auto tempo=SnapshotBuilder::fromStore(*f.store)->tempo;
+    const auto tickAt=[&](std::int64_t samplePosition) {
+        return tempo->secondsToTicks(static_cast<double>(samplePosition)/48000);
+    };
+    constexpr std::int64_t start=512, end=1792, width=480;
+    OpRequest brace;
+    brace.opType="transport.setLoop";
+    brace.payload={{"on",false},{"start",tickAt(start)},{"end",tickAt(end)}};
+    OpRequest punch;
+    punch.opType="transport.setPunch";
+    punch.payload={{"in",true},{"out",true}};
+    auto &db=f.store->db();
+    if(!OpJournal(*f.store).commit(brace).ok || !OpJournal(*f.store).commit(punch).ok)
+        throw std::runtime_error("cannot enable the two punch edges");
+    const auto land=[&](std::int64_t withSource, std::int64_t emptyTrack) {
+        auto take=f.capture(true,Precision::Float32,false,1600,{},384);
+        const std::array<recording::ClipIds,2> ids{{{withSource,withSource+1,"Punched"},
+                                                  {emptyTrack,emptyTrack+1,"No surrounding source"}}};
+        auto prepared=recording::prepareCommit(*f.store,take,ids);
+        const auto committed=recording::commit(*f.store,prepared);
+        if(!committed.ok) throw std::runtime_error(committed.error);
+    };
+    const auto fadeInOf=[&](std::int64_t id) {
+        SQLite::Statement entry(db,"SELECT fade_in_ticks FROM clips WHERE id=?");
+        entry.bind(1,id);
+        return entry.executeStep() ? entry.getColumn(0).getInt64() : std::int64_t{-1};
+    };
+    const auto mainClipCount=[&] {
+        return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id IS NULL").getInt();
+    };
+    const auto inWidth=tickAt(start+width)-tickAt(start);
+    const auto outWidth=tickAt(end)-tickAt(end-width);
+    land(17,27);
+    check(mainClipCount()==3 && fadeInOf(17)==inWidth && fadeInOf(27)==0 &&
+              db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=17").getInt64()==outWidth &&
+              db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=27").getInt64()==0,
+          "a full punch blends 10 ms on both enabled edges and leaves a take over silence alone");
+    const auto before=digestProject(*f.store).text;
+    land(37,47);
+    check(mainClipCount()==3 && fadeInOf(37)==inWidth && fadeInOf(47)==0 &&
+              db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=37").getInt64()==outWidth,
+          "punching the same boundaries again reuses the neighboring spans without adding main-lane clips");
+    const auto later=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before && history.redo().ok &&
+              digestProject(*f.store).text==later,
+          "Undo and Redo preserve the exact captured neighboring and punched clips across a repeat");
 }
 void existingMediaAndHistoryPaths() {
     for(const bool sourceAlreadyInPool:{false,true}) {
@@ -1931,6 +1998,7 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
     const auto known=fs::canonical(directory);
     // Exercise both directory scans with a name outside the usual Windows code pages.
     const auto sessions=appdata::pathsFor(appdata::App::Daw).data/"recording-sessions";
+    check(recording_recovery::hasLaunchRegistry(), "a recording registry gates launch recovery after capture");
     const fs::path stray(u8"0\u05D0\u4E2D\U0001F3B5.txt");
     std::vector<fs::path> strays;
     for(const auto& session:fs::directory_iterator(sessions))
@@ -1992,6 +2060,7 @@ int main(int argc,char** argv){try{
     if (setenv("ADI_HOME", recoveryHome.path().c_str(), 1) != 0)
 #endif
         throw std::runtime_error("could not set the recording fixture's application directory");
+    check(!recording_recovery::hasLaunchRegistry(), "a fresh home opens directly without a recovery sweep");
     if(argc==2 && std::string_view(argv[1])=="--save-as-recovery-contract") {
         saveAsRecoveryContract();
         std::printf("%d checks, %d failures\n",checks,failures);
@@ -2000,6 +2069,7 @@ int main(int argc,char** argv){try{
     latencyCompensatedPlacement();
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
+    repeatedPunchCrossfade();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
     midiLoopTakes();midiLoopOverdubPasses();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");

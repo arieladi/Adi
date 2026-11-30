@@ -4,6 +4,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/automation_time_edit.hpp"
 #include "adi/automation_clipboard.hpp"
 #include "adi/edit_time.hpp"
@@ -116,7 +117,7 @@ Payload& ensurePlayback(Store& store,Payload& image) {
 }
 void retainDetails(edit::RowEdits& plan,const Payload& image) {
     const auto id=detail::signedInteger(image.at("id"));
-    for(const char* table:{"clip_playback_details","clip_warp_fade_domains"})
+    for(const char* table:{"clip_playback_details","clip_warp_fade_domains",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
 }
@@ -291,9 +292,72 @@ void keepRight(Payload& image,const ImageCut& cut) {
         (*clock)["content_offset_ns"]=*cut.rightOffsetNs;
     }
 }
+std::int64_t sourceSampleRate(Store& store,std::int64_t id);
+std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
+    if(begin>=0 && end>begin && position>=end)
+        return begin+(position-begin)%(end-begin);
+    return position;
+}
+std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
+    const auto& sources=image.at("children").at("audio_clips");
+    if(sources.empty())return std::nullopt;
+    const auto& source=sources.front();
+    const auto frames=detail::signedInteger(source.at("src_len_frames"));
+    const auto start=detail::signedInteger(source.at("src_start_frames"));
+    if(start<0 || frames<=0)return std::nullopt;
+    const double firstFrame=static_cast<double>(start);
+    const auto& clip=image.at("row");
+    const bool reversed=source.at("reverse")!=0;
+    const bool looping=clip.at("loop_enabled")!=0;
+    if(source.at("warp_enabled")!=0) {
+        if(!source.at("warp_markers").is_binary())return std::nullopt;
+        const auto& bytes=source.at("warp_markers").get_binary();
+        const auto map=audio::readWarpMap(std::as_bytes(std::span(bytes)),static_cast<std::uint64_t>(frames));
+        if(!map)return std::nullopt;
+        const auto lastTick=map.markers.back().tick;
+        auto tick=cut.rightOffsetTicks;
+        if(looping && !clip.at("loop_len_ticks").is_null()) {
+            const auto begin=detail::signedInteger(clip.at("loop_start_ticks"));
+            const auto end=edit::addTime(begin,detail::signedInteger(clip.at("loop_len_ticks")));
+            if(end<=lastTick)tick=wrapCut(tick,begin,end);
+        }
+        if(tick<0 || tick>lastTick)return std::nullopt;
+        if(reversed)tick=lastTick-tick;
+        const auto next=std::lower_bound(map.markers.begin(),map.markers.end(),tick,
+            [](const WarpMarker& marker,std::int64_t at){return marker.tick<at;});
+        if(next->tick==tick)return firstFrame+static_cast<double>(next->sourceFrame);
+        const auto& before=*(next-1);
+        const auto fraction=static_cast<double>(tick-before.tick)/static_cast<double>(next->tick-before.tick);
+        return firstFrame+std::lerp(static_cast<double>(before.sourceFrame),static_cast<double>(next->sourceFrame),fraction);
+    }
+    if(!cut.rightOffsetNs)return std::nullopt;
+    auto offset=*cut.rightOffsetNs;
+    if(looping) {
+        const auto* clock=playback(image);
+        if(clock && !clock->at("loop_begin_ns").is_null() && !clock->at("loop_end_ns").is_null())
+            offset=wrapCut(offset,detail::signedInteger(clock->at("loop_begin_ns")),
+                           detail::signedInteger(clock->at("loop_end_ns")));
+    }
+    double sourceRate=0;
+    try {
+        sourceRate=static_cast<double>(sourceSampleRate(store,detail::signedInteger(source.at("media_id"))));
+    } catch(const std::exception&) {
+        // Missing media with no known rate can still be split. Both pieces
+        // retain their untouched source curve when the file becomes available.
+        return std::nullopt;
+    }
+    const double rate=audio::pitchedSampleRate(sourceRate,source.at("transpose_semis").get<double>());
+    const double frame=static_cast<double>(offset)*1e-9*rate;
+    if(rate<=0 || frame<0 || frame>static_cast<double>(frames))return std::nullopt;
+    return firstFrame+(reversed?static_cast<double>(frames)-frame:frame);
+}
 Payload splitImage(Store& store,Payload& image,std::int64_t rightId,TimePoint point,
                    const edit::TimeMap& time,double referenceRate,CopyIds& ids) {
     const auto cut=prepareImageCut(store,image,point,time,referenceRate);
+    if(auto envelope=image["children"].find(clip_volume::kTable);envelope!=image["children"].end()) {
+        if(const auto frame=volumeCutFrame(store,image,cut))
+            clip_volume::subdivideRow(envelope->front(),*frame);
+    }
     auto right=cloneImage(image,rightId,ids,ClonePurpose::SplitPiece);
     keepLeft(image,cut);keepRight(right,cut);
     return right;
@@ -480,7 +544,8 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
 }
 void expectedHead(Store& store,PreparedEdit& result) {result.options.expectHead.emplace(OpJournal(store).headSeq());}
 }
-std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const edit::TimeMap& time) {
+std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const edit::TimeMap& time,
+                                          bool keepExistingExtension) {
     SQLite::Statement query(store.db(),
         "SELECT c.time_base,c.pos_ticks,c.pos_ns,c.length_ticks,c.length_ns,c.content_offset_ticks,"
         "d.content_offset_ns,d.source_end_ns,p.end_marker_ticks,a.src_len_frames,"
@@ -509,6 +574,7 @@ std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const
         auto terminal=markers.markers.back().tick;
         if(!endMarker.is_null())terminal=std::min(terminal,detail::signedInteger(endMarker));
         const auto tick=edit::addTime(origin,std::max<std::int64_t>(0,terminal-offsetTicks));
+        if(!keepExistingExtension)return TimePoint{0,tick};
         end=linear?time.nanos(tick):tick;
     } else {
         double rate;
@@ -526,6 +592,7 @@ std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const
         const auto& pinnedOffset=row.at("content_offset_ns");
         const auto offset=pinnedOffset.is_null()?time.duration(origin,offsetTicks):detail::signedInteger(pinnedOffset);
         const auto endNs=edit::addTime(linear?first:time.nanos(first),std::max<std::int64_t>(0,terminal-offset));
+        if(!keepExistingExtension)return TimePoint{1,endNs};
         end=linear?endNs:time.ticks(endNs);
     }
     return TimePoint{linear?1:0,std::max(edit::addTime(first,length),end)};
@@ -879,6 +946,71 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
         packet(store,result,"arranger.splice","Reverse Clip(s)",clipIds.front(),plan);
         if(result.requests.empty()) {result.ok=false;result.error="No audio covers the selected range";}
     } catch(const std::exception& exception){result.error=exception.what();}
+    return result;
+}
+PreparedEdit prepareVolumeLevelMove(Store& store,std::span<const std::int64_t> clipIds,
+                                    double deltaDb,bool gradeByTime) {
+    PreparedEdit result;
+    try {
+        if(!std::isfinite(deltaDb))throw std::runtime_error("clip volume level move needs a finite dB delta");
+        Read read(store.db());
+        result.sourceFile=filename(store);
+        expectedHead(store,result);
+        if(clipIds.empty() || deltaDb==0.0) {
+            result.ok=true;
+            return result;
+        }
+        if(!tablePresent(store.db(),clip_volume::kTable))
+            throw std::runtime_error("this project schema does not support clip volume envelopes");
+        std::optional<edit::TimeMap> time;
+        if(gradeByTime)time.emplace(store.db());
+        struct Target {std::int64_t id=0,startNs=0,sourceStart=0;};
+        std::vector<Target> targets;
+        std::set<std::int64_t> seen;
+        SQLite::Statement clip(store.db(),
+            "SELECT c.kind,c.time_base,c.pos_ticks,c.pos_ns,COALESCE(a.src_start_frames,0) "
+            "FROM clips c LEFT JOIN audio_clips a ON a.clip_id=c.id WHERE c.id=?");
+        for(const auto id:clipIds) {
+            if(!seen.insert(id).second)continue;
+            clip.bind(1,id);
+            if(!clip.executeStep() || clip.getColumn(0).getString()!="audio")
+                throw std::runtime_error("clip volume level move requires selected audio clips");
+            std::int64_t startNs=0;
+            if(time) {
+                const bool musical=clip.getColumn(1).getInt()==0;
+                const auto position=clip.getColumn(musical?2:3);
+                if(position.isNull())throw std::runtime_error("selected clip has no position in its clock");
+                const auto start=position.getInt64();
+                if(!musical)startNs=start;
+                else if(start>=0)startNs=time->nanos(start);
+                else startNs=-edit::nanosFromSeconds(
+                    -static_cast<double>(start)*60.0/(textproj::kPPQ*time->bpmBefore(0)));
+            }
+            targets.push_back({id,startNs,clip.getColumn(4).getInt64()});
+            clip.reset();
+        }
+        const auto [first,last]=std::minmax_element(targets.begin(),targets.end(),
+            [](const Target& left,const Target& right){return left.startNs<right.startNs;});
+        const auto distance=[](std::int64_t from,std::int64_t to) {
+            return static_cast<std::uint64_t>(to)-static_cast<std::uint64_t>(from);
+        };
+        const auto timeSpan=distance(first->startNs,last->startNs);
+        for(const auto& target:targets) {
+            const double delta=timeSpan==0?deltaDb:std::lerp(0.0,deltaDb,
+                static_cast<double>(distance(first->startNs,target.startNs))/static_cast<double>(timeSpan));
+            if(delta==0.0)continue;
+            const auto before=clip_volume::read(store,target.id);
+            const auto after=clip_volume::moveLevel(before,delta,static_cast<double>(target.sourceStart));
+            if(after==before)continue;
+            auto request=clip_volume::set(target.id,after);
+            request.label="Move Clip Volume";
+            result.requests.push_back(std::move(request));
+        }
+        result.ok=true;
+    } catch(const std::exception& exception) {
+        result.error=exception.what();
+        result.requests.clear();
+    }
     return result;
 }
 namespace {

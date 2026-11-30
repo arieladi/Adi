@@ -20,7 +20,7 @@ constexpr std::array<BuiltinInfo,21> entries={{
  {"org.adidaw.builtin.chorus-ensemble","Chorus-Ensemble","Audio Effects","Pitch & Modulation",2,ready,false},
  {"org.adidaw.builtin.color-cab","Color Cab","ADI","Audio Effects",2,ready,false},
  {"org.adidaw.builtin.delay","Delay","Audio Effects","Delay & Loop",2,ready,false},
- {"org.adidaw.builtin.eq-eight","EQ Eight","Audio Effects","EQ & Filters",2,ready,false},
+ {kBuiltinEqUid,kBuiltinEqName,"Audio Effects","EQ & Filters",2,ready,false},
  {"org.adidaw.builtin.echo","Echo","Audio Effects","Delay & Loop",2,ready,false},
  {"org.adidaw.builtin.hybrid-reverb","Hybrid Reverb","Audio Effects","Reverb & Resonance",2,ready,false},
  {"org.adidaw.builtin.multiband-dynamics","Multiband Dynamics","Audio Effects","Dynamics",4,ready,false},
@@ -43,6 +43,9 @@ std::span<const BuiltinInfo> builtinCatalog() noexcept{return entries;}
 const BuiltinInfo* findBuiltin(std::string_view uid) noexcept {
     for(const auto& entry:entries)if(entry.uid==uid)return &entry;
     return nullptr;
+}
+std::string_view builtinDisplayName(std::string_view format, std::string_view uid, std::string_view savedName) noexcept {
+    return format == "internal" && uid == kBuiltinEqUid && savedName == kLegacyBuiltinEqName ? kBuiltinEqName : savedName;
 }
 std::string_view builtinCanvas(std::string_view uid) noexcept {
 #if ADI_WITH_PD

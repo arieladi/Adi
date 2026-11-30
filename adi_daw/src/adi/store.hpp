@@ -35,10 +35,16 @@ class Database;
 
 namespace adi {
 namespace media { struct FileIdentity; class ProjectFileLease; }
+namespace plugin_editor_save { struct Image; }
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
-namespace freeze {bool validated(Store&) noexcept;void remember(Store&) noexcept;}
+namespace freeze {
+bool validated(Store&) noexcept;
+void remember(Store&) noexcept;
+void validate(Store&, bool source);
+std::vector<std::int64_t> staleVolumeTracks(Store&);
+}
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
 
@@ -49,6 +55,7 @@ inline constexpr int kSchemaMajor = 1;
 inline constexpr int kSchemaMinor = 23;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1026; // TM-SV-02, reserved until 1.24 and 1.25 land
+inline constexpr int kFadeSchemaUserVersion = 1029; // ADR-0272, pending the intervening format releases
 
 enum class StoreError {
     Ok,
@@ -92,7 +99,7 @@ StoreFileResult prepare(Store&, std::int64_t, Job&);
 StoreFileResult recover(const std::filesystem::path&, const std::filesystem::path&, std::stop_token);
 }
 
-enum class StoreSaveKind { copy, saveAs, firstSave, sessionCopy };
+enum class StoreSaveKind { copy, saveAs, firstSave, sessionCopy, templateInstance };
 /// Backups and relocation preserve identity. Shared copies always remove private audit data.
 enum class StoreCopyPolicy { share, shareWithUndo, preserve };
 enum class StoreSavePhase { copying, relocating, publishing };
@@ -196,6 +203,9 @@ public:
     /// A session works on its own project. Give the staged copy a fresh
     /// identity before publishing it and refuse an existing destination.
     [[nodiscard]] StoreFileResult saveSessionCopy(const std::filesystem::path&) const;
+    /// Copy the current state into a new, unnamed Set with a fresh identity and Undo root.
+    [[nodiscard]] StoreFileResult createFromTemplate(const std::filesystem::path&,
+                                                      std::unique_ptr<Store>& instance) const;
     /// File-worker operations use their own read connection. The active
     /// project and the recovery source are kept in place.
     [[nodiscard]] static StoreFileResult writeProjectBackup(const std::filesystem::path& project,
@@ -227,7 +237,8 @@ public:
     [[nodiscard]] StoreFileResult prepareFileSave(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
                                                   StoreFileCollision = StoreFileCollision::Fail,
                                                   const media::FileIdentity* expectedTarget = nullptr,
-                                                  StoreCopyPolicy = StoreCopyPolicy::share);
+                                                  StoreCopyPolicy = StoreCopyPolicy::share,
+                                                  std::shared_ptr<const plugin_editor_save::Image> openEditors = {});
     /// Owner finalization for Save As. Retains the completed copy and the
     /// current Store if the source changed since preflight.
     [[nodiscard]] StoreFileResult adoptFileSave(StoreFileSave&);
@@ -327,13 +338,17 @@ private:
     std::shared_ptr<detail::AppliedDomain> appliedDomain_;
     friend bool freeze::validated(Store&) noexcept;
     friend void freeze::remember(Store&) noexcept;
+    friend void freeze::validate(Store&, bool source);
+    friend std::vector<std::int64_t> freeze::staleVolumeTracks(Store&);
     std::int64_t frozenValidationChanges_=-1,frozenValidationDataVersion_=-1;
     std::int64_t frozenValidationSchema_=-1,frozenValidationTempSchema_=-1;
+    std::vector<std::int64_t> frozenVolumeStaleTracks_;
 
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
     static std::unique_ptr<Store> openWithLease(const std::filesystem::path&, StoreError&,
-                                               bool readOnly, bool exclusive);
+                                                 bool readOnly, bool exclusive,
+                                                 const media::FileIdentity* expectedPublished = nullptr);
     struct CopyState;
     static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
                                                       const std::shared_ptr<media::ProjectFileLease>&);
