@@ -54,13 +54,14 @@ enum class StoreError {
     CannotOpen,
     ExclusiveAccessRequired,
     NotAnAdiFile,    // wrong application_id: a SQLite file, but not ours
-    SchemaTooNew,    // major > ours; opened read-only instead (SPEC §11)
+    SchemaTooNew,    // newer major opened read-only, or a newer format refused for headless Apply
     SchemaCorrupt,
     SqlError,
     MigrationFailed, // an older 1.x file could not be upgraded; it is unchanged (ADR-0144)
     SyncJournalUnavailable, // the writable connection could not leave WAL safely
     MigrationBackupFailed, // the safety copy could not be published, so no upgrade ran
     ProjectFolderReadOnly, // SQLite requires journal files, but cannot create them here
+    UnsupportedSchema, // no supported format major in the SQLite user_version
 };
 
 const char* toString(StoreError);
@@ -183,6 +184,7 @@ public:
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
+    /// If its format is newer than this build, return no writable Store.
     static std::unique_ptr<Store> openForHeadlessApply(const std::filesystem::path&, StoreError&);
 
     /// SPEC §3.3. Checkpoints the WAL and returns the journal to DELETE mode, so

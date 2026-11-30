@@ -370,7 +370,8 @@ const char* toString(StoreError e) {
         case StoreError::CannotOpen:    return "could not open the database";
         case StoreError::ExclusiveAccessRequired: return "the project requires exclusive access for headless Apply";
         case StoreError::NotAnAdiFile:  return "not a .adi file (application_id mismatch)";
-        case StoreError::SchemaTooNew:  return "schema is newer than this build; opened read-only";
+        case StoreError::SchemaTooNew:  return "the project format is newer than this build";
+        case StoreError::UnsupportedSchema: return "the project has an unsupported format version";
         case StoreError::SchemaCorrupt: return "schema present but unreadable";
         case StoreError::SqlError:      return "sql error";
         case StoreError::MigrationBackupFailed:
@@ -689,6 +690,14 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
 
     const int major = userVersion / 1000;
     const int minor = userVersion % 1000;
+    if (major <= 0) {
+        err = StoreError::UnsupportedSchema;
+        return nullptr;
+    }
+    if (exclusive && userVersion > kUserVersion) {
+        err = StoreError::SchemaTooNew;
+        return nullptr;
+    }
 
     // SPEC §11. A newer MAJOR opens read-only and never read-write: this build
     // does not know what a newer major means, and writing to it would destroy
@@ -699,7 +708,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     if (major > kSchemaMajor) {
         if (!readOnly) {
             try {
-                db = std::make_unique<SQLite::Database>(sqlitePath(path), SQLite::OPEN_READONLY);
+                db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
             } catch (const SQLite::Exception&) {
                 err = StoreError::CannotOpen;
                 return nullptr;
