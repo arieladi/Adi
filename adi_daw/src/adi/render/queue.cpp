@@ -621,6 +621,23 @@ struct detail::DeferredDelivery {
         std::optional<StageCleanupFailure> ignored;
         discardStage(std::move(directory), ignored);
     }
+
+    // Writers are closed once the renderer returns. Leave any residual
+    // working files for the ordinary final cleanup to retry and report.
+    void discardIntermediates() const noexcept {
+        try {
+            if (source.parent_path() != directory)
+                return;
+            std::vector<fs::path> intermediates;
+            for (const auto& entry : fs::directory_iterator(directory))
+                if (entry.path() != source)
+                    intermediates.push_back(entry.path());
+            for (const auto& path : intermediates) {
+                std::error_code ignored;
+                fs::remove_all(path, ignored);
+            }
+        } catch (...) {}
+    }
 };
 
 void detail::prepareOutput(Result& result,Collision collision,const char* suffix,const char* collisionMessage,
@@ -1627,10 +1644,12 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         }
         for (auto& e : jobs_) if (e.id==id) {
             e.result=std::move(result);
-            if (defer && !deferred[index].directory.empty())
+            if (defer && !deferred[index].directory.empty()) {
+                deferred[index].discardIntermediates();
                 e.result.state = JobState::Running;
-            else
+            } else {
                 settle(e, index);
+            }
             break;
         }
     }

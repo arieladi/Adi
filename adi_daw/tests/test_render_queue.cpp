@@ -771,6 +771,52 @@ void queueCancelDeliveryBoundary() {
     }
 }
 
+void deferredStageKeepsOnlyFinalPcm() {
+    Fixture f;
+    auto aiff = f.job("deferred-aiff");
+    aiff.container = PcmContainer::Aiff;
+    aiff.encoding.format = audio::WavFormat::Pcm24;
+    aiff.normalization.mode = NormalizeMode::Peak;
+    Queue queue;
+    const auto first = queue.add(aiff);
+    const auto second = queue.add(f.job("next-pcm"));
+    std::stop_source stop;
+    Control control;
+    control.stop = stop.get_token();
+
+    fs::path firstStage;
+    bool beganSecond = false;
+    bool finalStaged = false;
+    bool intermediatesRemoved = false;
+    control.progress = [&](JobId id, std::uint64_t written, std::uint64_t) {
+        if (written == 0) return;
+        if (id == first && firstStage.empty()) {
+            for (const auto& entry : fs::directory_iterator(aiff.directory)) {
+                if (fs::is_regular_file(entry.path() / "capture.f64")) {
+                    firstStage = entry.path();
+                    break;
+                }
+            }
+        } else if (id == second && !beganSecond) {
+            beganSecond = true;
+            if (firstStage.empty()) return;
+            finalStaged = fs::is_regular_file(firstStage / "render.aiff") &&
+                          !fs::exists(aiff.directory / "deferred-aiff.aiff");
+            intermediatesRemoved = !fs::exists(firstStage / "capture.f64") &&
+                                   !fs::exists(firstStage / "render.wav");
+        }
+    };
+    queue.run({}, control);
+
+    check(beganSecond && finalStaged, "the completed AIFF stays private while the next job writes PCM");
+    check(beganSecond && intermediatesRemoved,
+          "a deferred AIFF releases its float capture and intermediate WAV before the next job writes PCM");
+    const auto entries = queue.snapshot();
+    check(entries.at(0).result.state == JobState::Completed && entries.at(1).result.state == JobState::Completed &&
+          fs::exists(aiff.directory / "deferred-aiff.aiff") && fs::exists(aiff.directory / "next-pcm.wav") && f.noStage(),
+          "pruning intermediates retains both final files through batch delivery");
+}
+
 void latencyChanges() {
     for (const int when : {64,1080}) {
         Fixture f; f.effect();
@@ -2342,17 +2388,20 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "--implicit-heavy-cancel-only") {
             queueStopsBeforeBatchCommit(true);
             registryCancelsStandaloneWavWithCallerToken();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--deferred-stage-prune-only") {
+            deferredStageKeepsOnlyFinalPcm();
         } else if (argc == 2 && std::string_view(argv[1]) == "--queue-cancel-only") {
             queueStopsBeforeBatchCommit();
             queueStopsBeforeBatchCommit(true);
             registryCancelsStandaloneWavWithCallerToken();
             cancellationAtFinalPublication();
             queueCancelDeliveryBoundary();
+            deferredStageKeepsOnlyFinalPcm();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-batch-snapshot-only") {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
