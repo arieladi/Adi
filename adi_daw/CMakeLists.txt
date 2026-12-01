@@ -1387,6 +1387,11 @@ add_executable(adi_transport_settings_tests tests/test_transport_settings.cpp)
 target_link_libraries(adi_transport_settings_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_transport_settings_tests COMMAND adi_transport_settings_tests)
 
+# The metronome clicks on every beat through the window's document path.
+add_executable(adi_metronome_clicks_tests tests/test_metronome_clicks.cpp)
+target_link_libraries(adi_metronome_clicks_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_metronome_clicks_tests COMMAND adi_metronome_clicks_tests)
+
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_session_tests COMMAND adi_session_tests)

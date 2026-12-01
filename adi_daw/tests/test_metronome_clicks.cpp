@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The metronome clicks on every beat at its level, through the document the window uses: its ops,
+// its synchronise, its frame tick and its audio callback. An empty song and a song with one audio
+// clip, after a fresh load, toggling the metronome, changing its sound and level, moving the loop,
+// and a mixer fader drag (the director's report of 1 December: a click heard once, then silence).
+#include "adi/audio/wav_file.hpp"
+#include "adi/gesture_producers.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/ops.hpp"
+#include "adi/textproj.hpp"
+#include "adi/transport_settings.hpp"
+#include "adi/ui/project_document.hpp"
+#include "temp_directory.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace adi;
+namespace fs = std::filesystem;
+using Command = ui::TransportMailbox::Command;
+constexpr int kFrames = 512;
+constexpr int kRate = 48000;
+constexpr std::int64_t kTrack = 4;
+constexpr std::int64_t kBeat = kRate / 2;  // 120 BPM, the new song's tempo
+constexpr std::int64_t kBar = 4 * kBeat;   // 4/4
+// The click's amplitude at 0 dB. Builds before the metronome level (1 December) clicked at 0.2 and
+// had no level op; the same test then runs without step (d) so earlier builds can be compared.
+// Read in main(), after every static registration.
+bool hasLevel = false;
+double nominal = 0.8;
+int checks = 0, failures = 0;
+
+void check(bool condition, const std::string &message) {
+    ++checks;
+    if (!condition) {
+        ++failures;
+        std::printf("FAIL %s\n", message.c_str());
+    }
+}
+
+void require(bool condition, const std::string &message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+// A steady program level under the clicks, eight bars long.
+fs::path writeProgram(const fs::path &folder) {
+    const auto wav = folder / "program.wav";
+    audio::WavWriter writer(wav, kRate, 1, audio::WavFormat::Float32);
+    std::vector<float> samples(static_cast<std::size_t>(8 * kBar), .1f);
+    writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    writer.close();
+    return wav;
+}
+
+struct Song {
+    fs::path path;
+    std::unique_ptr<ui::ProjectDocument> document;
+    std::array<float, kFrames> left{}, right{};
+    float *out[2]{left.data(), right.data()};
+    engine::AudioIo io{out, nullptr, 2, 0, kFrames};
+    std::int64_t milliseconds = 0;
+
+    ui::ProjectDocument &doc() { return *document; }
+    void open(bool create) {
+        std::string error;
+        document = ui::ProjectDocument::open(path, create, {}, error);
+        require(document != nullptr, "open " + path.filename().string() + ": " + error);
+        document->prepare(kRate, kFrames);
+    }
+    // The window's frame timer.
+    void tick() {
+        milliseconds += 16;
+        document->tick(milliseconds);
+    }
+    bool op(const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        const auto result = document->ops().submit(std::move(request));
+        if (!result.ok) std::printf("op %s refused: %s\n", type, result.error.c_str());
+        const bool synced = result.ok && document->synchronise();
+        tick();
+        return synced;
+    }
+    void block() {
+        left.fill(0.f);
+        right.fill(0.f);
+        document->process(io);
+        io.streamTimeSamples += kFrames;
+    }
+    // Play from `start` as the window does, and keep `frames` of the left output from the first
+    // rolling block on. The frame timer runs about every 85 ms of audio, as it would beside it.
+    std::vector<float> play(std::int64_t start, std::int64_t frames) {
+        (void)document->mailbox().post(Command::Stop);
+        block();
+        require(document->mailbox().post(Command::Locate, start) && document->mailbox().post(Command::Play),
+                "post Locate and Play");
+        std::vector<float> heard;
+        heard.reserve(static_cast<std::size_t>(frames));
+        auto &transport = document->session().transport();
+        for (int waited = 0; static_cast<std::int64_t>(heard.size()) < frames; ++waited) {
+            require(waited < 20000, "the song never started playing");
+            const bool before = transport.playing();
+            const auto at = transport.position();
+            block();
+            if (heard.empty()) {
+                if (!transport.playing()) continue;
+                require(!before || at == start, "playback starts at the located beat");
+            }
+            heard.insert(heard.end(), left.begin(), left.end());
+            if (waited % 8 == 7) tick();
+        }
+        heard.resize(static_cast<std::size_t>(frames));
+        return heard;
+    }
+};
+
+// Every beat of `audio`, which starts on a beat, must click at `amplitude`: its peak above the
+// program level, within the first 10 ms of the beat. The program level is read mid-beat, where the
+// last click has died away.
+void expectClicks(const std::vector<float> &audio, double amplitude, const std::string &label) {
+    const auto beats = static_cast<std::int64_t>(audio.size()) / kBeat;
+    int clicked = 0;
+    std::string peaks;
+    for (std::int64_t beat = 0; beat < beats; ++beat) {
+        const auto start = static_cast<std::size_t>(beat * kBeat);
+        const double program = audio[start + static_cast<std::size_t>(kBeat / 2)];
+        double peak = 0;
+        for (std::size_t i = start; i < start + 480; ++i)
+            peak = std::max(peak, std::abs(static_cast<double>(audio[i]) - program));
+        const bool heard = peak >= .5 * amplitude && peak <= amplitude + 1e-3;
+        clicked += heard ? 1 : 0;
+        char text[32];
+        std::snprintf(text, sizeof text, " %.4f", peak);
+        peaks += text;
+    }
+    check(beats > 0 && clicked == beats,
+          label + ": " + std::to_string(clicked) + " of " + std::to_string(beats) + " beats click at " +
+              std::to_string(amplitude) + " (peaks" + peaks + ")");
+}
+
+void run(const fs::path &folder, bool withClip) {
+    const auto name = std::string(withClip ? "song with a clip" : "empty song");
+    Song song;
+    song.path = folder / (withClip ? "clip.adi" : "empty.adi");
+    song.open(true);
+    if (withClip) {
+        ui::AudioImport import;
+        require(song.doc().prepareImport(media::pathUtf8(writeProgram(folder)), 1, import), song.doc().error());
+        auto dropped = ui::dropAudio(*song.doc().view().current(), kTrack, 0, "Program", import);
+        require(dropped.refusal.empty() && song.doc().ops().submit(std::move(dropped.ops)).ok &&
+                    song.doc().synchronise(),
+                "drop the program clip");
+    }
+    require(song.op("transport.setMetronome", {{"on", true}}), "switch the metronome on");
+    // Bar two on: the clip's own start is behind the playhead.
+    const std::int64_t from = kBar;
+    const std::int64_t length = 3 * kBar;
+
+    // (a) A fresh load of the saved song.
+    song.document->release();
+    song.document.reset();
+    song.open(false);
+    expectClicks(song.play(from, length), nominal, name + ", (a) fresh load");
+
+    // (b) Off and on again, twice.
+    for (int round = 0; round < 2; ++round)
+        require(song.op("transport.setMetronome", {{"on", false}}) &&
+                    song.op("transport.setMetronome", {{"on", true}}),
+                "toggle the metronome");
+    expectClicks(song.play(from, length), nominal, name + ", (b) metronome off and on");
+
+    // (c) Each sound.
+    for (const auto sound : {MetronomeSound::Wood, MetronomeSound::Bell, MetronomeSound::Classic}) {
+        require(song.op("transport.setMetronomeOptions", {{"sound", static_cast<int>(sound)}}),
+                "change the click sound");
+        expectClicks(song.play(from, length), nominal,
+                     name + ", (c) sound " + std::to_string(static_cast<int>(sound)));
+    }
+
+    // (d) The level row's op.
+    if (hasLevel) {
+        require(song.op("transport.setMetronomeLevel", {{"levelDb", -12.0}}), "change the click level");
+        expectClicks(song.play(from, length), nominal * std::pow(10., -12. / 20.), name + ", (d) level -12 dB");
+        require(song.op("transport.setMetronomeLevel", {{"levelDb", 0.0}}), "click level back to 0 dB");
+    }
+
+    // (e) A loop, played across its end, then moved.
+    require(song.op("transport.setLoop", {{"on", true}, {"start", textproj::kWhole}, {"end", 3 * textproj::kWhole}}),
+            "set a two-bar loop");
+    expectClicks(song.play(kBar, 4 * kBar), nominal, name + ", (e) across the loop's end");
+    require(song.op("transport.setLoop", {{"on", true}, {"start", 2 * textproj::kWhole}, {"end", 4 * textproj::kWhole}}),
+            "move the loop");
+    expectClicks(song.play(2 * kBar, 4 * kBar), nominal, name + ", (e) after moving the loop");
+    require(song.op("transport.setLoopEnabled", {{"on", false}}), "loop off");
+
+    // (f) A fader drag on the mixer, held and then let go.
+    const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, kTrack, {}, {-70, 6, -150}};
+    require(song.doc().beginMixerDrag(fader, -3, "Change Track Volume"), "begin a fader drag: " + song.doc().error());
+    song.tick();
+    expectClicks(song.play(from, length), nominal, name + ", (f) during a fader drag");
+    require(song.doc().mixerDrag(-6) && song.doc().endMixerDrag(), "let the fader go: " + song.doc().error());
+    song.tick();
+    expectClicks(song.play(from, length), nominal, name + ", (f) after a fader drag");
+
+    // And a toggle after the drag, the director's next move.
+    require(song.op("transport.setMetronome", {{"on", false}}) && song.op("transport.setMetronome", {{"on", true}}),
+            "toggle after the drag");
+    expectClicks(song.play(from, length), nominal, name + ", (f) toggled after a fader drag");
+    song.document->release();
+}
+} // namespace
+
+int main() {
+    try {
+        hasLevel = OpRegistry::instance().find("transport.setMetronomeLevel") != nullptr;
+        nominal = hasLevel ? 0.8 : 0.2;
+        std::printf("click level op %s, nominal click %.1f\n", hasLevel ? "present" : "absent", nominal);
+        std::fflush(stdout);
+        test::TempDirectory folder("metronome_clicks", "songs");
+        run(folder.path(), false);
+        run(folder.path(), true);
+    } catch (const std::exception &error) {
+        check(false, error.what());
+    }
+    std::printf("%s -- %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}
