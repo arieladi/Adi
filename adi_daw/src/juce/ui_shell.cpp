@@ -1535,7 +1535,9 @@ void StatusBar::resized() {
     detailToggle.setBounds(w - 27, 9, 19, 19);
     clipToggle.setBounds(secondField());
     mixerToggle.setBounds(w - 86, 11, 36, 16);
-    mixerOptions.setBounds(w - 49, 11, 8, 16);
+    // The arrow is drawn small (mixerOptionsArrow); the button takes the whole gap between the Mixer
+    // View Control and the Device View's corner button, so a click near the arrow finds it.
+    mixerOptions.setBounds(w - 50, 9, 20, 19);
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
     if (showExportedFile.isVisible()) {
         showExportedFile.setBounds(actions.removeFromRight(64));
@@ -1682,7 +1684,7 @@ void StatusBar::paint(juce::Graphics &g) {
     }
     {
         // As the shared chooser's arrow (language.png part D): a chevron half as tall as it is wide.
-        const auto a = mixerOptions.getBounds().toFloat().withSizeKeepingCentre(7.f, 5.f);
+        const auto a = mixerOptionsArrow();
         const float top = a.getCentreY() - a.getWidth() / 4;
         juce::Path arrow;
         arrow.startNewSubPath(a.getX(), top);

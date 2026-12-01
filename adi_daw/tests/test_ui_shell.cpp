@@ -11792,6 +11792,43 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
     check(root.keyPressed(key) && hidden() && root.keyPressed(key) && !root.browserArea().isEmpty(),
           "and so does Ctrl/Cmd+Alt+B");
 }
+// Every pixel of `bounds`, in `parent`, reaches `control` and nothing else.
+bool everyPixelReaches(juce::Component &parent, juce::Rectangle<int> bounds, const juce::Component &control) {
+    for (int y = bounds.getY(); y < bounds.getBottom(); ++y)
+        for (int x = bounds.getX(); x < bounds.getRight(); ++x)
+            if (parent.getComponentAt(x, y) != &control)
+                return false;
+    return !bounds.isEmpty();
+}
+// The Mixer View Control's arrow (manual 18.1) was an 8 pixel wide button: a click had to land on
+// the arrow itself. Its button now takes the gap between the Mixer toggle and the corner button,
+// while the arrow is drawn where it was.
+void mixerOptionsHitArea(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mixer-options.adi", true, {}, error);
+    check(document != nullptr, "a project for the Mixer View Control's arrow");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "mixer-options");
+    root.setSize(1440, 900);
+    root.setVisible(true);
+    root.frame();
+    auto &bar = root.status;
+    const auto options = bar.mixerOptions.getBounds();
+    const auto arrow = bar.mixerOptionsArrow();
+    check(arrow == juce::Rectangle<float>(static_cast<float>(bar.getWidth()) - 48.5f, 16.5f, 7.f, 5.f),
+          "the arrow is drawn where it always was, 7 by 5");
+    check(options.toFloat().contains(arrow) && options.getWidth() >= 16 && options.getHeight() >= 16 &&
+              bar.getLocalBounds().contains(options) && everyPixelReaches(bar, options, bar.mixerOptions),
+          "its button holds the arrow with room around it, and every pixel of it reaches the button");
+    for (const auto *neighbour : std::initializer_list<const juce::Component *>{&bar.mixerToggle, &bar.detailToggle})
+        check(!options.intersects(neighbour->getBounds()), "it takes nothing from the Mixer toggle or the corner button");
+    bar.setSize(1000, bar.getHeight());
+    check(bar.mixerOptions.getBounds().toFloat().contains(bar.mixerOptionsArrow()) &&
+              bar.mixerOptions.getRight() <= bar.detailToggle.getX(),
+          "at another width it still holds its arrow, left of the corner button");
+}
 void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "adaptive-grid.adi", true, {}, error);
@@ -38660,6 +38697,7 @@ int main(int argc, char **argv) {
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
     trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
+    trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
     trace("clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
     trace("clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });

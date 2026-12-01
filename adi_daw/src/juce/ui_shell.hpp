@@ -453,8 +453,12 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::TextButton cancelTrackRender{"Cancel"};
     juce::Rectangle<float> clipViewFrame() const;
     juce::Rectangle<int> secondField() const noexcept { return {getWidth() - 376, 8, 206, 22}; }
-    // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1).
+    // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1). The arrow is
+    // drawn where it always was; the button around it is larger than the arrow.
     juce::TextButton mixerOptions{""};
+    juce::Rectangle<float> mixerOptionsArrow() const noexcept {
+        return juce::Rectangle<float>(static_cast<float>(getWidth() - 49), 11.f, 8.f, 16.f).withSizeKeepingCentre(7.f, 5.f);
+    }
 
   private:
     void setExportedFile(std::filesystem::path);
