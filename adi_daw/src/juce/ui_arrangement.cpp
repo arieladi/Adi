@@ -6652,10 +6652,10 @@ std::vector<float> ArrangementCanvas::CurveView::xsOf(double frame) const {
         const auto &a = frames[c], &b = frames[c + 1];
         if (!a || !b || *a == *b || wraps[c + 1])
             continue;
-        const bool first = c == 0 || !frames[c - 1] || wraps[c];
-        const bool last = c + 2 == frames.size() || !frames[c + 2] || wraps[c + 2];
+        const bool opensRun = c == 0 || !frames[c - 1] || wraps[c];
+        const bool closesRun = c + 2 == frames.size() || !frames[c + 2] || wraps[c + 2];
         const double t = (frame - *a) / (*b - *a);
-        if ((t >= 0. && t < 1.) || (first && t >= -1. && t < 0.) || (last && t >= 1. && t <= 2.))
+        if ((t >= 0. && t < 1.) || (opensRun && t >= -1. && t < 0.) || (closesRun && t >= 1. && t <= 2.))
             out.push_back(static_cast<float>(from) + static_cast<float>(c) + .5f + static_cast<float>(t));
     }
     return out;
