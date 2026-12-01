@@ -33,11 +33,28 @@ Main already carries the SC-186 fragment repair (`fcae7a1bd`), SC-187 Insert Sil
 - DAW CI at `b732dfd3b`: [Ubuntu x86_64 GCC headless](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394988), [Windows x86_64 MSVC headless](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394846) and [Windows MSVC JUCE](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394741) passed. The aggregate gate failed after two Apple jobs were cancelled. [DAW CI](https://github.com/arieladi/Adi/actions/runs/46728044499)
 - Windows MSVC Step 7 at `b732dfd3b`: the root window and UI test targets built with `ADI_WERROR=ON`. The software-render test step failed, four Export checks passed, and the native window probe was skipped. [Windows job](https://github.com/arieladi/Adi/actions/runs/46728035892/job/142932107936)
 - Local Linux Step 7 at `b732dfd3b`: 6,439/6,440 shell checks passed. Legato produced both expected durations. The test expected two journal operations, and main's scalar gesture path stores one batch per clip. The current head changes only the shell fixture and checks both durations across a single Undo and a single Redo. [Step 7 rerun](https://github.com/arieladi/Adi/actions/runs/46746714499)
-- The current local full Linux headless suite and shell test are running again. The headless build inputs are identical to `b732dfd3b`.
+- Local Linux Step 7 shell at `d44ac3de7` passed 6,444/6,444 checks in 95.70 seconds. The full headless suite is running again. Its build inputs are identical to `b732dfd3b`.
 - The earlier SC-450 head `aede83de7` passed the 27 Linux Step 7 UI suites. [Linux job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877427)
 - [First SC-450 Windows job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877198) failed at build, with zero suites run. The GitHub API reported exit 2. The redirected compiler log was blocked in Cloud. A shadowing name in the new code and the separately documented SC-232 test shadowing name were corrected in the current chain. The first run alone does not identify the Windows compiler diagnostic.
 - Linux compiler preflights passed the integrated Session, transport, ProjectDocument, track image, store, project files, migration and recording test translation units. The earlier UI preflight caught a duplicate declaration in SC-372 and the migration fixture's deduced return type. Both were corrected. The integrated arrangement, clip editor, app and shell fixture then passed their individual preflights before the last routing changes.
 - Cloud setup smoke on the original SC-450 head created and opened a schema 1.24 project and reported 28 integrity checks, zero errors and zero warnings. The Node helper ran 15/15. The schema, op, layout, CI and parity validators passed.
+
+### Proof by row
+
+The shell checks are reported as one suite. These are the fixtures behind each row:
+
+| Rows | Evidence |
+| --- | --- |
+| SC-450 | Shell, Control Bar command enablement and editor-open Undo and Redo. |
+| SC-236 and SC-237 | Shell, Legato undo/redo and Fold across clips. Note edits, 258 checks including selected range, loop and unlooped end. |
+| SC-232 and SC-233 | Shell, persisted command and keymap plus the four time-selection commands. MIDI clip playback, 763 checks including Arrangement chase. |
+| SC-189, SC-363, SC-365, SC-371, SC-372, SC-374 and SC-188 | Shell, clip drop and device chain, locator actions and colour, mapped selection, context menu and held keys, and the latest clipboard write. |
+| SC-373 | Shell, key handling and playback boundary. Transport, 66 checks. |
+| SC-169 | Migration, 474 checks including replacement at the 1.23 to 1.24 boundary. |
+| SC-252 and SC-253 | Recording commands, 416 checks including overwritten audio. Shell, take lane keyboard commands and header Delete. |
+| SC-261 | Shell, stale hardware menu and selected Audio To routing. Cue, 302 checks. |
+| SC-269 | Graph, 291 checks including the excluded route's compensation history. |
+| SC-276 and SC-404 | Shell, fake input retirement and distinct fake outputs for retry. |
 
 ## For win
 
@@ -63,4 +80,4 @@ No runtime finding from that WIP required applying the parked commit. The cumula
 
 ## Resume
 
-The requested code chain is published at `d44ac3de7d4b394af0199d66c248b14c8965a095`. The last change adjusts SC-236's shell fixture for the journal's gesture batching. Linux verification is running in `/workspace/Adi`. Read the CTest results and the Step 7 rerun above, repair any integration failures in their owning commits, and record the counts. Mark **PR requested** with the exact head after proof. Win lands it.
+The requested code chain is published at `d44ac3de7d4b394af0199d66c248b14c8965a095`. The last change adjusts SC-236's shell fixture for the journal's gesture batching. The Linux JUCE shell test has passed. The local Linux headless rerun is running in `/workspace/Adi`; Step 7 is running the MSVC build and tests at the published head. Read the CTest results and the Step 7 rerun above, repair any integration failures in their owning commits, and record the counts. Mark **PR requested** with the exact head after proof. Win lands it.
