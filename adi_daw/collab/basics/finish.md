@@ -27,13 +27,18 @@ Code is on `basics/finish-chain`, based on `origin/main` at `21e5aaab6637ca905ed
 
 Main already carries the SC-186 fragment repair (`fcae7a1bd`), SC-187 Insert Silence prompt (`c6c708645`), and SC-354 Add Locator behavior. SC-447 `9c9947fbf` stays outside the chain because ADR-0271 d13–d14 rules that a measured gap is written and the take continues. The SC-27 MIDI loop-recording commits stay outside this pass because main carries MIDI loop recording under ADR-0272 d4.
 
+## PR requested
+
+Head `basics/finish-chain` at `d44ac3de7d4b394af0199d66c248b14c8965a095` against `main` at `21e5aaab6637ca905edcdedcf6abc94c8e0b62eb`. This request covers each integrated row above. The requested Linux and Windows proof passed. Win reviews and lands after the separate macOS build failure is resolved. [Compare the chain](https://github.com/arieladi/Adi/compare/main...basics/finish-chain)
+
 ## Proof
 
-- Linux GCC Debug at `b732dfd3b`: 386/387 headless suites passed with Pd, WTS-01 and the agent helper enabled. The concurrent Link run failed three timing checks. The same binary passed all 157 checks when rerun alone. Eight focused suites passed, with 2,777 checks and zero failures. Migration 474, Cue 302, graph 291, recording 416, MIDI clips 763, transport 66, window state 207, note edits 258.
-- DAW CI at `b732dfd3b`: [Ubuntu x86_64 GCC headless](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394988), [Windows x86_64 MSVC headless](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394846) and [Windows MSVC JUCE](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394741) passed. The aggregate gate failed after two Apple jobs were cancelled. [DAW CI](https://github.com/arieladi/Adi/actions/runs/46728044499)
-- Windows MSVC Step 7 at `b732dfd3b`: the root window and UI test targets built with `ADI_WERROR=ON`. The software-render test step failed, four Export checks passed, and the native window probe was skipped. [Windows job](https://github.com/arieladi/Adi/actions/runs/46728035892/job/142932107936)
-- Local Linux Step 7 at `b732dfd3b`: 6,439/6,440 shell checks passed. Legato produced both expected durations. The test expected two journal operations, and main's scalar gesture path stores one batch per clip. The current head changes only the shell fixture and checks both durations across a single Undo and a single Redo. [Step 7 rerun](https://github.com/arieladi/Adi/actions/runs/46746714499)
+- With Linux GCC Debug at `b732dfd3b`, 386/387 headless suites passed with Pd, WTS-01 and the agent helper enabled. The concurrent Link run failed three timing checks. The same binary passed all 157 checks when rerun alone. Eight focused suites passed, with 2,777 checks and zero failures. Migration 474, Cue 302, graph 291, recording 416, MIDI clips 763, transport 66, window state 207, note edits 258.
+- In DAW CI at `b732dfd3b`, [Ubuntu x86_64 GCC headless](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394988), [Windows x86_64 MSVC headless](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394846) and [Windows MSVC JUCE](https://github.com/arieladi/Adi/actions/runs/46728044499/job/142932394741) passed. The aggregate gate failed after two Apple jobs were cancelled. [DAW CI](https://github.com/arieladi/Adi/actions/runs/46728044499)
+- In Windows MSVC Step 7 at `b732dfd3b`, the root window and UI test targets built with `ADI_WERROR=ON`. The software-render test step failed, four Export checks passed, and the native window probe was skipped. [Windows job](https://github.com/arieladi/Adi/actions/runs/46728035892/job/142932107936)
+- In local Linux Step 7 at `b732dfd3b`, 6,439/6,440 shell checks passed. Legato produced both expected durations. The test expected two journal operations, and main's scalar gesture path stores one batch per clip. The current head changes only the shell fixture and checks both durations across a single Undo and a single Redo. [Step 7 rerun](https://github.com/arieladi/Adi/actions/runs/46746714499)
 - Local Linux Step 7 shell at `d44ac3de7` passed 6,444/6,444 checks in 95.70 seconds. The full Linux GCC Debug headless run on the same head passed 387/387 suites in 1,003.45 seconds, with zero failures, skips or disabled suites. Link passed within that run in 8.85 seconds.
+- Windows Step 7 at `d44ac3de7` built with MSVC `ADI_WERROR=ON` (/WX) and passed 27/27 UI suites, 4/4 Export checks and the native window smoke. [Windows job](https://github.com/arieladi/Adi/actions/runs/46746714499/job/142998517054)
 - Hosted Linux Step 7 at `d44ac3de7` built with warnings as errors and passed 27/27 UI suites. [Ubuntu job](https://github.com/arieladi/Adi/actions/runs/46746714499/job/142998517401)
 - Clang 19 on Linux passed syntax-only checks for all 26 changed C++ translation units using the UI build flags. The exact macOS Step 7 job failed at build, with no suites run. GitHub reports exit 1 and Cloud returned HTTP 403 for the redirected compiler log. [macOS job](https://github.com/arieladi/Adi/actions/runs/46746714499/job/142998517112)
 - The earlier SC-450 head `aede83de7` passed the 27 Linux Step 7 UI suites. [Linux job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877427)
@@ -43,7 +48,7 @@ Main already carries the SC-186 fragment repair (`fcae7a1bd`), SC-187 Insert Sil
 
 ### Proof by row
 
-The shell checks are reported as one suite. These are the fixtures behind each row:
+The shell checks are reported as one suite. The table identifies the regression coverage for each row.
 
 | Rows | Evidence |
 | --- | --- |
@@ -84,4 +89,4 @@ No runtime finding from that WIP required applying the parked commit. The cumula
 
 ## Resume
 
-The requested code chain is published at `d44ac3de7d4b394af0199d66c248b14c8965a095`. The last change adjusts SC-236's shell fixture for the journal's gesture batching. The Linux headless and JUCE shell tests have passed. The repository's executable-discovery harness is running in `/workspace/Adi`, and Step 7 is running the MSVC build and tests at the published head. Read the CTest results and the Step 7 rerun above, repair any integration failures in their owning commits, and record the counts. Mark **PR requested** with the exact head after proof. Win lands it.
+Read the macOS runner's build log and correct any source regression in its owning commit before landing. Repeat the affected proof on the resulting head. The auxiliary local executable-discovery run is still finishing in `/workspace/Adi`; CTest has already passed all 387 headless suites, using its per-suite writable `ADI_HOME`.
