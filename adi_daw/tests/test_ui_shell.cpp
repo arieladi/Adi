@@ -11871,13 +11871,13 @@ void showHideControls(AppCommands &commands, const std::filesystem::path &dir) {
                    everyPixelReaches(*parent, control.getBounds(), control);
         };
         const bool first = isShown();
-        check(steady(), name + ": its control is on screen, as large as drawn, every pixel its own");
+        check(steady(), (name + ": its control is on screen, as large as drawn, every pixel its own").c_str());
         clickControl(control, control.getLocalBounds().getCentre());
-        check(isShown() != first && steady(), name + ": a click on its control toggles it, and the control stays");
+        check(isShown() != first && steady(), (name + ": a click on its control toggles it, and the control stays").c_str());
         clickControl(control, {0, 0});
-        check(isShown() == first && steady(), name + ": a click at the control's corner toggles it back");
-        check(root.keyPressed(key) && isShown() != first && steady(), name + ": its key toggles it, the control stays");
-        check(root.keyPressed(key) && isShown() == first && steady(), name + ": and its key toggles it back");
+        check(isShown() == first && steady(), (name + ": a click at the control's corner toggles it back").c_str());
+        check(root.keyPressed(key) && isShown() != first && steady(), (name + ": its key toggles it, the control stays").c_str());
+        check(root.keyPressed(key) && isShown() == first && steady(), (name + ": and its key toggles it back").c_str());
     };
     roundTrip("Info View", root.status.infoToggle, {19, 19}, juce::KeyPress('?', juce::ModifierKeys::shiftModifier, 0),
               [&] { return !root.infoArea().isEmpty(); });
