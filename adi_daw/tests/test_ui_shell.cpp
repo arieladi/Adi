@@ -11781,7 +11781,8 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
     check(root.command(AppCommands::SwapPanels), "the Browser to the window's right side");
     const auto right = root.browserArea();
     check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
-    const auto rightSpot = ownButton + right.getPosition();
+    // The open Browser's button stands at its inner edge; hidden, its column is the strip at the edge.
+    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - BrowserPanel::kStripWidth - look::gap, right.getY());
     check(reachable(rightSpot) && rightSpot.getRight() <= root.getWidth() - look::gap &&
               root.arrangement.getRight() <= rightSpot.getX(),
           "on the right the button stays at the window's right edge, beside the arrangement");
