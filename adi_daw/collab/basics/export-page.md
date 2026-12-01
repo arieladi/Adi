@@ -14,9 +14,20 @@ Chain: `basics/export-page-chain`. This log: `basics/export-page-log`.
 | SC-470 | `basics/export-page-chain` @ `62f6386a4` (`f02378f2f`) | **Show in Browser (ADR-0275 d3).** The Status Bar's one button after an export opens ADI's Browser at the file's folder with the file selected (several files: the first). In a Place: the Place chosen, its folders opened, the file selected; a file not yet indexed asks for a rescan and is selected when it comes in. Outside every Place: under Current Project, selected. The Done note says the same. | `adi_ui_shell_tests`: a file in a Place, one not yet indexed, one outside every Place; the button's words fit its width. | PR requested |
 | — | `basics/export-page-chain` @ `11c0bfb9a`, `62f6386a4` | **Merges of main**: #853 (the export-safety follow-ups) and main at `787c4ebe3` (#854 to #857). The page keeps the safety work: the owner's admission check given to the page and first under "Before it starts", every track a batch asks for admitted (`batchAdmissionTracks`), Selected Tracks Only for a hardware-MIDI-only track, the doors closed to edits and saves while an export runs, delivery settled only after the cancellation and rollback checks. | The full headless suite and the window suites (below). | PR requested |
 
+| — | `basics/export-page-chain` @ `cd300a515` (merge `a699f8d1b`, fix `cd300a515`) | **Left out of the last landing: MSVC `/W4 /WX` stopped on C4456** in `tests/test_ui_shell.cpp` (`exportPage`): the Show in Browser check (`f02378f2f`) named its file `exported`, hiding the function's `std::optional<ExportChoices> exported`. The file is now `inPlace`. **Merge of main at `21e5aaab6`** (#859: the export-safety, saving, navigation and recording chains), two conflicts, both sides kept: in `src/adi/render/queue.cpp` main's `unavailableDevices` (its `Control`, the bypass only for a foreground export with a warning handler) over this chain's `forEachUnavailable`, which `unavailableForExport` still shares; in `src/juce/ui_main.cpp` `beginAudioExport`, main's lease taken by the document's `beginExport` and this chain's `rendering` flag. | Linux, the whole tree, the full headless suite and the window suites (below). Windows: the repository's Step 7 UI workflow, dispatched on `cd300a515` (run 46677258054): MSVC 19.4 with `/W4 /WX` built the shell and every window suite, the 27 window tests passed, the four Export checks in the real program passed, the native window smoke passed. | PR requested |
 Files of other seats touched: `src/adi/render/queue.cpp` and `queue.hpp` (engine: `unavailableForExport`, the
 render's own filter for unavailable plug-ins), `src/adi/ui/export_choices.hpp` and `export_preferences.hpp`
 (export), `src/juce/ui_browser.cpp` and `.hpp` (the Browser: `revealExported`).
+
+## Proof at `cd300a515` (1 December)
+
+Linux (GCC 13, 4 cores), Debug, `ADI_WERROR=ON`, `ADI_WITH_JUCE=ON`, `ADI_WITH_PD=OFF`, `ADI_ACCEPTANCE=ON`, the
+whole tree built. With `DISPLAY` unset, `ctest -LE performance` passed **374 of 375** in 527 s, including all
+**21 window suites** (`adi_ui_*`). The one failure is `adi_acceptance_wts01`'s check 6b, the same as before (a
+build without Pd; win's ruling of 30 November). Windows: run 46677258054 of the Step 7 UI workflow, MSVC with
+`/W4 /WX`, green on the build, the 27 window tests, the four Export checks and the native smoke; the macOS leg of
+that run was cancelled by GitHub before it started, the Ubuntu leg passed. The full `ci.yml` matrix was also
+dispatched on `cd300a515` (run 46677272860).
 
 ## Proof at `62f6386a4`
 
@@ -81,6 +92,6 @@ Win shows the director the built page beside the sheets. Nothing further departs
   built or renamed here.
 - **The session suite's check 6b** ("Utility is not available through this built-in loader") fails in a build
   without Pd, as on main: recorded by win as the test's, not fixed on this chain.
-- **The Windows checker:** MSVC with warnings as errors at `62f6386a4` is asked of it; its row is in
-  `basics/wincheck-log`. Locally, clang's `-Wshadow-all` found no local hiding another local, a parameter, a
-  member or a namespace name in the new code, and no variable is named small, near, far, min or max.
+- **The Windows checker:** at `62f6386a4` MSVC stopped on C4456 in the Show in Browser check, which clang's
+  `-Wshadow-all` had not been run on (it was run on the page's sources only). Fixed at `cd300a515` and proved by
+  the repository's own Windows workflow (above), so the head to land is `cd300a515`.
