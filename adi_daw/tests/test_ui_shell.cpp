@@ -11845,6 +11845,59 @@ void mixerOptionsHitArea(AppCommands &commands, const std::filesystem::path &dir
               bar.mixerOptions.getRight() <= bar.detailToggle.getX(),
           "at another width it still holds its arrow, left of the corner button");
 }
+// The show and hide controls of the Arrangement's other panels (Live 12 manual 2.2.2, 3.12, 6.15,
+// 41.1): each stays on screen whether its panel is open or closed, is at least as large as it is
+// drawn with every pixel its own, and a click on it and its key each close and open the panel.
+void showHideControls(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "show-hide.adi", true, {}, error);
+    check(document != nullptr, "a project for the show and hide controls");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "show-hide");
+    root.setSize(1440, 900);
+    root.setVisible(true);
+    root.frame();
+    const juce::ModifierKeys cmdAlt(juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier);
+    const auto roundTrip = [&](const std::string &name, juce::Component &control, juce::Point<int> least,
+                               const juce::KeyPress &key, const std::function<bool()> &isShown) {
+        auto *parent = control.getParentComponent();
+        const auto steady = [&] {
+            root.frame();
+            return parent != nullptr && control.isVisible() && control.getWidth() >= least.x &&
+                   control.getHeight() >= least.y && parent->getLocalBounds().contains(control.getBounds()) &&
+                   everyPixelReaches(*parent, control.getBounds(), control);
+        };
+        const bool first = isShown();
+        check(steady(), name + ": its control is on screen, as large as drawn, every pixel its own");
+        clickControl(control, control.getLocalBounds().getCentre());
+        check(isShown() != first && steady(), name + ": a click on its control toggles it, and the control stays");
+        clickControl(control, {0, 0});
+        check(isShown() == first && steady(), name + ": a click at the control's corner toggles it back");
+        check(root.keyPressed(key) && isShown() != first && steady(), name + ": its key toggles it, the control stays");
+        check(root.keyPressed(key) && isShown() == first && steady(), name + ": and its key toggles it back");
+    };
+    roundTrip("Info View", root.status.infoToggle, {19, 19}, juce::KeyPress('?', juce::ModifierKeys::shiftModifier, 0),
+              [&] { return !root.infoArea().isEmpty(); });
+    roundTrip("Device View", root.status.detailToggle, {19, 19}, juce::KeyPress('4', cmdAlt, 0),
+              [&] { return !root.deviceArea().isEmpty() && root.devices.isVisible(); });
+    roundTrip("Clip View", root.status.clipToggle, {200, 20}, juce::KeyPress('3', cmdAlt, 0),
+              [&] { return !root.clipArea().isEmpty() && root.clipView.isVisible(); });
+    roundTrip("Mixer View", root.status.mixerToggle, {36, 16}, juce::KeyPress('m', cmdAlt, 0),
+              [&] { return root.state().mixerView && root.mixerView.isVisible(); });
+    roundTrip("In/Out", root.namesBar.inOut, {16, 16}, juce::KeyPress('i', cmdAlt, 0),
+              [&] { return root.state().inOut; });
+    // Live's Overview has no button of its own: the View menu and Ctrl/Cmd+Alt+O.
+    const bool overview = root.state().overview;
+    check(root.keyPressed(juce::KeyPress('o', cmdAlt, 0)) && root.state().overview != overview &&
+              root.arrangement.overview.isVisible() == root.state().overview,
+          "Overview: Ctrl/Cmd+Alt+O toggles it");
+    commands.activate(root);
+    check(commands.manager.invokeDirectly(AppCommands::ToggleOverview, false) && root.state().overview == overview &&
+              root.arrangement.overview.isVisible() == overview,
+          "Overview: the View menu's item toggles it back");
+}
 void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "adaptive-grid.adi", true, {}, error);
@@ -38714,6 +38767,7 @@ int main(int argc, char **argv) {
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
     trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
     trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
+    trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
     trace("clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
     trace("clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });
