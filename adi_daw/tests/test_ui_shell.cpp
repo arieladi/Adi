@@ -27063,14 +27063,14 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
             // ADR-0275 d3: Show in Browser opens ADI's Browser at the file's folder, the file selected.
             const auto lib = dir / "Lib";
             std::filesystem::create_directories(lib / "Exports");
-            const auto exported = lib / "Exports" / "Norway.wav";
+            const auto inPlace = lib / "Exports" / "Norway.wav";
             const auto later = lib / "Exports" / "Norway 2.wav";
             const auto elsewhere = dir / "Elsewhere.wav";
-            for (const auto &made : {exported, later, elsewhere})
+            for (const auto &made : {inPlace, later, elsewhere})
                 std::ofstream(made, std::ios::binary) << "RIFF";
             LibraryListing listing;
             listing.places.push_back({"Lib", lib, "vol-lib", false, {}, {"Exports"}});
-            listing.files.push_back({"Norway.wav", exported, "vol-lib"});
+            listing.files.push_back({"Norway.wav", inPlace, "vol-lib"});
             root.browser.setLibrarySnapshot(std::make_shared<const BrowserLibrarySnapshot>(listing));
             const auto hook = std::exchange(root.status.revealExportedFile, nullptr);
             int rescans = 0;
@@ -27084,9 +27084,9 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
             };
             if (!root.state().panels.find(Panel::Browser)->collapsed)
                 root.command(AppCommands::ToggleBrowser);
-            root.status.finishExport("Exported Norway.wav.", exported);
+            root.status.finishExport("Exported Norway.wav.", inPlace);
             root.status.showExportedFile.onClick();
-            check(!root.state().panels.find(Panel::Browser)->collapsed && selectedFile() == exported &&
+            check(!root.state().panels.find(Panel::Browser)->collapsed && selectedFile() == inPlace &&
                       root.browser.rows()[static_cast<std::size_t>(root.browser.list.getSelectedRow())].depth == 1 &&
                       rescans == 0,
                   "ADR-0275 d3: Show in Browser shows the Browser, at the Place's folder, the file selected");
