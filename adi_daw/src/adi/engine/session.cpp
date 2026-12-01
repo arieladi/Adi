@@ -1873,9 +1873,6 @@ bool Session::rebuild() {
     timing->sampleRate = spec_.sampleRate;
     timing->spec = spec_;
     timing->settings=spec_.performanceState ? transportSettings_ : TransportSettings{};
-    const auto& metronome = timing->settings.metronomeOptions;
-    timing->metronomeVoice = {metronome.sound, kMetronomeNominalAmplitude * std::pow(10., metronome.levelDb / 20.),
-                              clickDecay(metronome, spec_.sampleRate)};
     timing->inputSlice.resize(64);
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
@@ -4735,11 +4732,13 @@ bool Session::countInTailActive() const noexcept {
            transport_.revision() == countInTailRevision_ &&
            transport_.streamedFrames() < countInTailLag_;
 }
-void Session::triggerClick(bool accent, const MetronomeVoice& voice) noexcept {
-    clickVoice_ = voice;
+void Session::triggerClick(bool accent, const TimingView& timing) noexcept {
+    const auto& metronome = timing.settings.metronomeOptions;
+    clickVoice_ = {metronome.sound, kMetronomeNominalAmplitude * std::pow(10., metronome.levelDb / 20.),
+                   clickDecay(metronome, timing.sampleRate)};
     clickPhase_ = 0;
-    clickEnvelope_ = voice.amplitude;
-    switch (voice.sound) {
+    clickEnvelope_ = clickVoice_.amplitude;
+    switch (clickVoice_.sound) {
     case MetronomeSound::Wood: clickFrequency_ = accent ? 1200 : 690; break;
     case MetronomeSound::Bell: clickFrequency_ = accent ? 1280 : 960; break;
     case MetronomeSound::Classic: clickFrequency_ = accent ? 1760 : 880; break;
@@ -4768,7 +4767,7 @@ double Session::countInClick(std::int64_t heard, const TimingView& timing) noexc
         const auto boundary = static_cast<std::int64_t>(
             std::llround(static_cast<double>(beat) * countInBeatSamples_));
         if (heard == boundary)
-            triggerClick(beat % countInBeatsPerBar_ == 0, timing.metronomeVoice);
+            triggerClick(beat % countInBeatsPerBar_ == 0, timing);
     }
     return nextClickSample(timing.sampleRate);
 }
@@ -4876,7 +4875,7 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
         const bool adjacent = clickWasPlaying_ && sample > 0 && clickLastSample_ == sample - 1;
         const bool atBoundary = std::abs(static_cast<double>(sample) - boundary) <= 1.01;
         if ((adjacent && beatTick != clickLastBeat_) || (!adjacent && atBoundary))
-            triggerClick(accented, timing.metronomeVoice);
+            triggerClick(accented, timing);
         const double click = nextClickSample(rate);
         if (clickEnvelope_ < 1e-12) clickEnvelope_ = 0;
         // Default Cue pair until the separate Cue Out routing (N23) is built.
