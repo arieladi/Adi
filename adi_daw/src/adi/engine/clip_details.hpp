@@ -68,6 +68,7 @@ struct ClipDetails {
     bool endMarkerLocal = false;
     ClipSignature signature;
     ClipScale scale;
+    std::optional<ClipScale> rememberedScale; // Last authored 12-TET scale while the clip inherits.
     std::vector<ClipNote> notes;
     std::string notesProblem, propertiesProblem;
     std::uint16_t notesRecordSize = 0;

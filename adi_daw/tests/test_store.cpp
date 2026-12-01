@@ -27,6 +27,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -275,6 +278,77 @@ void testWalSidecarRule() {
     }
 }
 
+void testWalWithoutSharedIndexOnProtectedStorage() {
+#if !defined(_WIN32)
+    section("write-protected project and WAL without a shared index");
+    if (::geteuid() == 0) {
+        std::printf("  SKIP POSIX permission checks require an unprivileged user\n");
+        return;
+    }
+    Scratch s("protected-wal");
+    const auto input = s / "Source.adi";
+    StoreError error{};
+    auto original = Store::create(input, error);
+    const bool created = original && original->close();
+    check(created, "create and close the project used to prepare the WAL");
+    original.reset();
+    if (!created)
+        return;
+    const auto folder = s / "Protected";
+    fs::create_directory(folder);
+    const auto project = folder / "Song.adi";
+    const auto wal = folder / "Song.adi-wal";
+    const auto shm = folder / "Song.adi-shm";
+    {
+        SQLite::Database writer(input.string(), SQLite::OPEN_READWRITE);
+        writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+        writer.exec("UPDATE project SET name='Most recent edit in WAL'");
+        // Capture a stopped writer's uncheckpointed image, leaving the transient
+        // index behind as after a crash or when a song is copied with its WAL.
+        fs::copy_file(input, project);
+        fs::copy_file(s / "Source.adi-wal", wal);
+        check(writer.execAndGet("PRAGMA journal_mode=DELETE").getString() == "delete",
+              "the second fixture has a clean database before entering WAL mode");
+    }
+    check(fs::exists(wal) && fs::file_size(wal) > 32 && !fs::exists(shm),
+          "fixture has committed WAL frames and no shared index");
+    const auto closed = folder / "Closed.adi";
+    fs::copy_file(input, closed); // this copy remains writable, unlike Song.adi
+    struct RestorePermissions {
+        fs::path folder, project, wal;
+        ~RestorePermissions() {
+            std::error_code ignored;
+            for (const auto& path : {folder, project, wal})
+                fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored);
+        }
+    } restore{folder, project, wal};
+    for (const auto& path : {project, wal, folder})
+        fs::permissions(path, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                        fs::perm_options::remove);
+    const bool permissionsApply = ::access(project.c_str(), W_OK) == -1 &&
+                                  ::access(folder.c_str(), W_OK) == -1 &&
+                                  ::access(closed.c_str(), W_OK) == 0;
+    check(permissionsApply, "the protected file and its folder really refuse writes");
+    if (!permissionsApply)
+        return;
+    auto refused = Store::open(project, error);
+    const std::string protectedMessage = toString(error);
+    check(!refused && protectedMessage.find("folder") != std::string::npos &&
+              protectedMessage.find("journal") != std::string::npos,
+          "a protected WAL without its shared index reports the folder's journal restriction");
+    check(fs::exists(wal) && !fs::exists(shm), "the protected project and its WAL are left alone");
+    auto closedRefused = Store::open(closed, error);
+    check(!closedRefused && std::string(toString(error)).find("folder") != std::string::npos,
+          "a writable project in a folder that refuses new files explains why it cannot open for writing");
+
+    fs::permissions(folder, fs::perms::owner_write, fs::perm_options::add);
+    auto readable = Store::open(project, error);
+    check(readable && readable->readOnly() && error == StoreError::Ok &&
+              readable->db().execAndGet("SELECT name FROM project").getString() == "Most recent edit in WAL",
+          "with room for its shared index, the protected project opens read-only and sees the WAL edit");
+#endif
+}
+
 // Override an actual provider root so the same path check runs on every platform.
 class OneDriveRoot {
 public:
@@ -456,6 +530,20 @@ void testIdentityAndVersionGates() {
     check(bad == nullptr && err == StoreError::NotAnAdiFile,
           "a SQLite file with the wrong application_id is rejected, not parsed");
 
+    for (const auto version : {0, 999, -1001}) {
+        const auto unversioned = s.dir / ("unsupported-" + std::to_string(version) + ".adi");
+        {
+            auto store = Store::create(unversioned, err);
+            check(store != nullptr, "create the unsupported-version fixture");
+            if (!store)
+                continue;
+            store->db().exec("PRAGMA user_version = " + std::to_string(version));
+        }
+        for (const bool readOnly : {false, true})
+            check(!Store::open(unversioned, err, readOnly),
+                  "unsupported schema version " + std::to_string(version) + " refuses an ordinary open");
+    }
+
     // Not a database at all.
     const auto garbage = s / "garbage.adi";
     {
@@ -482,6 +570,10 @@ void testIdentityAndVersionGates() {
         check(fut->readOnly(), "a newer-major project is READ-ONLY, never read-write");
         check(fut->schemaMajor() == kSchemaMajor + 1, "its major is reported as found");
     }
+    fut.reset();
+    auto futureWriter = Store::openForHeadlessApply(future, err);
+    check(!futureWriter && err == StoreError::SchemaTooNew,
+          "a newer major refuses the exclusive headless writer");
 
     // A newer MINOR is fine and stays writable -- unknown tables and columns
     // survive because we never rewrite the file wholesale.
@@ -496,6 +588,10 @@ void testIdentityAndVersionGates() {
     auto mn = Store::open(minorer, err);
     check(mn != nullptr && err == StoreError::Ok, "a newer minor opens normally");
     if (mn) check(!mn->readOnly(), "a newer minor stays writable");
+    mn.reset();
+    auto newerMinorWriter = Store::openForHeadlessApply(minorer, err);
+    check(!newerMinorWriter && err == StoreError::SchemaTooNew,
+          "a newer minor refuses the exclusive headless writer");
 }
 
 // --- ADR-0009 blob persistence ----------------------------------------------
@@ -666,6 +762,7 @@ int main() {
     testProjectUuid();
     testHeadlessApplyLease();
     testWalSidecarRule();
+    testWalWithoutSharedIndexOnProtectedStorage();
     testSyncedProjectCopies();
     testSynchronizedProject();
     testIdentityAndVersionGates();

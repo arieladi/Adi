@@ -2,6 +2,7 @@
 #pragma once
 #include "juce/device_model.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <optional>
 
 namespace adi::device {
 
@@ -20,9 +21,11 @@ public:
     [[nodiscard]] const std::string& error()const noexcept{return error_;}
 private:
     friend std::unique_ptr<PluginEditorComponent> createEditorComponent(DeviceInstance&,std::string&);
-    explicit PluginEditorComponent(std::shared_ptr<DeviceEditor>);
+    PluginEditorComponent(std::shared_ptr<DeviceEditor>, DeviceInstance::EditorAwakeLease);
     void attachNative();
     void componentMovedOrResized(juce::Component&,bool,bool resized)override;
+    // Retain across hide and reparenting, through native editor teardown.
+    std::optional<DeviceInstance::EditorAwakeLease> awake_;
     std::shared_ptr<DeviceEditor> editor_;
     // The native window a non-component editor (CLAP's, a native view) is parented to. OPAQUE and
     // painted (SC-322): a non-opaque desktop child with no title bar is a per-pixel layered window on

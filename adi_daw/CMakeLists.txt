@@ -297,26 +297,6 @@ add_custom_command(
     COMMENT "Embedding reserved Session schema"
     VERBATIM)
 
-set(ADI_CLIP_VOLUME_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
-set(ADI_CLIP_VOLUME_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_volume_schema_sql.hpp")
-add_custom_command(
-    OUTPUT "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
-    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_VOLUME_SCHEMA_SQL} -DOUT=${ADI_CLIP_VOLUME_SCHEMA_HPP}
-            -DSYMBOL=kClipVolumeSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    DEPENDS "${ADI_CLIP_VOLUME_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    COMMENT "Embedding pending clip volume schema"
-    VERBATIM)
-
-set(ADI_CLIP_FADE_SHAPES_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-fade-shapes.sql")
-set(ADI_CLIP_FADE_SHAPES_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_fade_shapes_schema_sql.hpp")
-add_custom_command(
-    OUTPUT "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
-    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL} -DOUT=${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}
-            -DSYMBOL=kClipFadeShapesSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    DEPENDS "${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    COMMENT "Embedding pending manual fade shape schema"
-    VERBATIM)
-
 add_library(adi_core STATIC
     src/adi/applied_batches.cpp
     src/adi/appdata.cpp
@@ -508,8 +488,6 @@ add_library(adi_core STATIC
     src/adi/textproj_store.cpp
     "${ADI_SCHEMA_HPP}"
     "${ADI_SESSION_SCHEMA_HPP}"
-    "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
-    "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
 )
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)
@@ -1049,6 +1027,15 @@ target_link_libraries(adi_migrate_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_migrate_tests PRIVATE
     ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
 add_test(NAME adi_migrate_tests COMMAND adi_migrate_tests)
+
+# Schema 1.24: the clip volume curve, Auto Fades and authored fade shapes in a
+# real project file, new and upgraded from 1.23, through close, reopen, Undo
+# and Redo. It never installs a table by hand.
+add_executable(adi_fade_format_tests tests/test_fade_format.cpp)
+target_link_libraries(adi_fade_format_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_fade_format_tests PRIVATE
+    ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
+add_test(NAME adi_fade_format_tests COMMAND adi_fade_format_tests)
 
 # The engine skeleton. Its own binary because its concurrency test is the only
 # one in the tree that runs a second thread, and a failure there means something
@@ -2501,9 +2488,7 @@ add_executable(adi_clip_playback_tests tests/test_clip_playback.cpp)
 target_link_libraries(adi_clip_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_clip_playback_tests COMMAND adi_clip_playback_tests)
 target_compile_definitions(adi_clip_playback_tests PRIVATE
-    ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode"
-    ADI_AUTO_FADES_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-auto-fades.sql"
-    ADI_SMOOTH_COMP_SCHEMA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-clip-volume.sql")
+    ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode")
 set_tests_properties(adi_clip_playback_tests PROPERTIES TIMEOUT 600)
 
 # ADR-0207 d2: 64-bit summing at every mix point, Live's Fact Sheet case.
@@ -2653,6 +2638,9 @@ add_test(NAME adi_export_destination_tests COMMAND adi_export_destination_tests)
 add_executable(adi_heavy_job_playback_tests tests/test_heavy_job_playback.cpp)
 target_link_libraries(adi_heavy_job_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_heavy_job_playback_tests COMMAND adi_heavy_job_playback_tests)
+add_executable(adi_foreground_export_exclusion_tests tests/test_foreground_export_exclusion.cpp)
+target_link_libraries(adi_foreground_export_exclusion_tests PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_foreground_export_exclusion_tests COMMAND adi_foreground_export_exclusion_tests)
 
 # SC-479 tested the immutable render snapshot and a second plug-in load.
 add_executable(adi_export_while_playing_tests tests/test_export_while_playing.cpp)
@@ -2778,6 +2766,43 @@ add_test(NAME adi_freeze_commands_tests COMMAND adi_freeze_commands_tests)
 add_executable(adi_freeze_group_tests tests/test_freeze_group.cpp)
 target_link_libraries(adi_freeze_group_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_freeze_group_tests COMMAND adi_freeze_group_tests)
+
+add_executable(adi_undo_sequence_tests tests/test_undo_sequences.cpp)
+target_link_libraries(adi_undo_sequence_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_undo_sequence_tests COMMAND adi_undo_sequence_tests sequences)
+add_test(NAME adi_undo_walk_tests COMMAND adi_undo_sequence_tests walks)
+add_test(NAME adi_undo_walk_budget_tests COMMAND adi_undo_sequence_tests budget)
+set_tests_properties(adi_undo_sequence_tests adi_undo_walk_tests adi_undo_walk_budget_tests
+    PROPERTIES TIMEOUT 600)
+
+add_executable(adi_undo_declared_reads_tests tests/test_undo_declared_reads.cpp)
+target_link_libraries(adi_undo_declared_reads_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_undo_declared_reads_tests COMMAND adi_undo_declared_reads_tests)
+# Declared reads (ADR-0272 d5). Un-invert each witness as its cause is fixed.
+# Each case exits nonzero only when its specific defect is reproduced.
+# The names are written out so tools/validate_ci.py can read each one.
+add_test(NAME adi_undo_declared_reads_pending_insert_session_access
+         COMMAND adi_undo_declared_reads_tests --pending insert-session-access)
+add_test(NAME adi_undo_declared_reads_pending_delete_session_access
+         COMMAND adi_undo_declared_reads_tests --pending delete-session-access)
+add_test(NAME adi_undo_declared_reads_pending_insert_legacy_loop_replay
+         COMMAND adi_undo_declared_reads_tests --pending insert-legacy-loop-replay)
+add_test(NAME adi_undo_declared_reads_pending_delete_legacy_loop_replay
+         COMMAND adi_undo_declared_reads_tests --pending delete-legacy-loop-replay)
+add_test(NAME adi_undo_declared_reads_pending_drag_loop
+         COMMAND adi_undo_declared_reads_tests --pending drag-loop)
+add_test(NAME adi_undo_declared_reads_pending_drag_metronome
+         COMMAND adi_undo_declared_reads_tests --pending drag-metronome)
+add_test(NAME adi_undo_declared_reads_pending_drag_punch
+         COMMAND adi_undo_declared_reads_tests --pending drag-punch)
+set_tests_properties(adi_undo_declared_reads_pending_insert_session_access
+                     adi_undo_declared_reads_pending_delete_session_access
+                     adi_undo_declared_reads_pending_insert_legacy_loop_replay
+                     adi_undo_declared_reads_pending_delete_legacy_loop_replay
+                     adi_undo_declared_reads_pending_drag_loop
+                     adi_undo_declared_reads_pending_drag_metronome
+                     adi_undo_declared_reads_pending_drag_punch
+                     PROPERTIES WILL_FAIL TRUE LABELS pending)
 
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)

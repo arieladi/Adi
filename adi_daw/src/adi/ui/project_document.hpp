@@ -176,6 +176,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // driver's acknowledgement before capturing the device state and pinning.
     bool beginExport();
     bool exportReady() const noexcept;
+    [[nodiscard]] std::shared_ptr<render::HeavyJobLease> exportLease() const noexcept { return exportLease_; }
     bool captureExportState();
     void endExport() noexcept;
     bool exporting() const noexcept { return store_->exportInProgress(); }
@@ -374,6 +375,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool saveDefaultDevicePreset(const DevicePanelData &, const std::filesystem::path &library);
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
+    // The audio device's dropout count (its driver's under- and overruns), read on this thread when a
+    // take starts and when it lands; negative when the device cannot count them. A dropout while a
+    // take records is input that never reached ADI, so the landed take says so (SC-447, ADR-0271
+    // d13/d14: a take never loses audio silently). Empty: nothing is counted.
+    std::function<int()> deviceDropoutCount;
     std::int64_t loadDevicePreset(preset::Preset, std::int64_t track, std::optional<std::int64_t> before,
                                   const std::optional<rows::PluginRef> &installed = {});
     struct HotSwapTargetInfo {
@@ -522,7 +528,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool recoverOpenPluginEditorStates();
     void clearOpenPluginEditorSave(std::int64_t);
     StoreFileResult prepareFileSaveWithOpenEditors(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
-        StoreFileCollision, const media::FileIdentity*, StoreCopyPolicy = StoreCopyPolicy::share);
+        StoreFileCollision, const media::FileIdentity*, StoreCopyPolicy = StoreCopyPolicy::share,
+        const StoreFileSave* previousAttempt = nullptr);
     bool markStalePluginStates(std::span<const std::int64_t> stale, bool complete);
     // What the drain and a gesture both do with the requests the capture appended: the state
     // blobs first (ADR-0142), then ONE transaction, then the session follows. Nothing appended
@@ -634,6 +641,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::atomic<bool> captureReady_{false};
     std::atomic<bool> deviceStopped_{true}; // `release` without a `prepare` since
     std::optional<TakeLanded> landed_;
+    // deviceDropoutCount when the take started, and what the landed take adds about the dropouts.
+    std::optional<int> dropoutsAtStart_;
+    std::string dropoutNote_;
+    std::optional<int> deviceDropouts() const;
     std::unique_ptr<TakePublication> takePublication_;
     // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open session.
     std::shared_ptr<gesture::Coordinator> coordinator_;
@@ -648,6 +659,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<engine::ScopeSource, AnalysisSource> analysisSources_;
     std::shared_ptr<SharedAnalysis> analysis_;
     TransportMailbox mailbox_;
+    std::shared_ptr<render::HeavyJobLease> exportLease_;
     render::LivePlaybackReservation playbackActivity_;
     render::LivePlaybackReservation recordingActivity_;
     std::uint64_t realisedGeneration_ = 0;

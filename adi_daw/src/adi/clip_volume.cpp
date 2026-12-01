@@ -2,9 +2,9 @@
 #include "adi/clip_volume.hpp"
 
 #include "adi/clip_image.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/row_capture.hpp"
+#include "adi/schema_trigger.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -378,13 +378,7 @@ const OpDescriptor& operation() {
 bool isKnownTrigger(std::string_view name, std::string_view sql) noexcept {
     if (name != "clip_volume_mark_essential" && name != "clip_volume_unmark_essential")
         return false;
-    constexpr std::string_view prefix = "CREATE TRIGGER ";
-    const auto position = kClipVolumeSchemaSql.find(name);
-    if (position == std::string_view::npos || position < prefix.size())
-        return false;
-    const auto start = position - prefix.size();
-    const auto end = kClipVolumeSchemaSql.find("END;", position);
-    return end != std::string_view::npos && sql == kClipVolumeSchemaSql.substr(start, end + 3 - start);
+    return detail::matchesSchemaTrigger(name, sql);
 }
 
 void subdivideRow(Payload& row, double sourceFrame) {

@@ -15,6 +15,36 @@ namespace {
 using detail::signedInteger;
 constexpr std::int64_t tickLimit = std::int64_t{1} << 50;
 std::int64_t id(const Payload& payload) { return signedInteger(payload.at("id")); }
+bool validScale(const Payload& value) {
+    if (!value.is_object() || !value.contains("root") || !value.contains("scale") || !value.contains("mask"))
+        return false;
+    const auto root = signedInteger(value.at("root")), mask = signedInteger(value.at("mask"));
+    const auto& name = value.at("scale");
+    return root >= 0 && root <= 11 && mask >= 1 && mask <= 4095 && (mask & 1) != 0 &&
+           name.is_string() && !name.get_ref<const std::string&>().empty();
+}
+void bindScaleMemoryScope(SQLite::Statement& query, std::int64_t clipId) {
+    query.bind(1, scaleMemoryNamespace);
+    query.bind(2, scaleMemoryKey);
+    query.bind(3, clipId);
+}
+constexpr auto scaleMemoryWhere = " WHERE ns=? AND key=? AND scope_kind='clip' AND scope_id=? "
+                                  "AND criticality='advisory' AND mime='application/json' AND min_reader=0";
+void eraseScaleMemory(SQLite::Database& db, std::int64_t clipId) {
+    SQLite::Statement erase(db, std::string("DELETE FROM extensions") + scaleMemoryWhere);
+    bindScaleMemoryScope(erase, clipId);
+    erase.exec();
+}
+void writeScaleMemory(SQLite::Database& db, std::int64_t clipId, const Payload& value) {
+    const auto bytes = value.dump();
+    if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error("remembered clip scale is too large");
+    SQLite::Statement query(db, "INSERT INTO extensions(ns,key,scope_kind,scope_id,mime,data) "
+                                "VALUES(?,?,'clip',?,'application/json',?)");
+    bindScaleMemoryScope(query, clipId);
+    query.bind(4, static_cast<const void*>(bytes.data()), static_cast<int>(bytes.size()));
+    query.exec();
+}
 Payload core(OpContext& context, std::int64_t clipId) {
     auto row = detail::captureRow(context.db, "clips", "id", clipId);
     if (!row) throw std::runtime_error("no such clip");
@@ -187,12 +217,45 @@ bool restore(OpContext& context, const Payload& payload) {
 }
 } // namespace
 
+std::optional<Payload> scaleMemoryRow(SQLite::Database& db, std::int64_t clipId) {
+    SQLite::Statement query(db, std::string("SELECT * FROM extensions") + scaleMemoryWhere);
+    bindScaleMemoryScope(query, clipId);
+    return query.executeStep() ? std::optional{detail::captureQueryRow(query)} : std::nullopt;
+}
+bool isScaleMemoryRow(const Payload& row) {
+    return row.at("ns") == scaleMemoryNamespace && row.at("key") == scaleMemoryKey &&
+           row.at("scope_kind") == "clip" && row.at("scope_id").is_number_integer() &&
+           row.at("criticality") == "advisory" && row.at("mime") == "application/json" && row.at("min_reader") == 0;
+}
+std::optional<Payload> readScaleMemory(SQLite::Database& db, std::int64_t clipId) {
+    const auto row = scaleMemoryRow(db, clipId);
+    if (!row || !isScaleMemoryRow(*row) || !row->at("data").is_binary())
+        return std::nullopt;
+    const auto& data = row->at("data").get_binary();
+    try {
+        auto value = Payload::parse(data.begin(), data.end(), nullptr, false);
+        if (validScale(value))
+            return value;
+    } catch (const std::exception&) {
+        // Malformed advisory memory must neither break a clip nor make a scale effective.
+    }
+    return std::nullopt;
+}
+
 bool inverse(OpContext& context, const Payload& payload, Payload& captured, std::string& error) {
     try {
         captured = {{"id",id(payload)},{"row",core(context,id(payload))},
             {"properties",detail::captureRow(context.db,"clip_properties","clip_id",id(payload)).value_or(Payload(nullptr))}};
         if(present(context.db,"clip_playback_details"))
             captured["playback"]=detail::captureRow(context.db,"clip_playback_details","clip_id",id(payload)).value_or(Payload(nullptr));
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+bool inverseScale(OpContext& context, const Payload& payload, Payload& captured, std::string& error) {
+    if (!inverse(context, payload, captured, error))
+        return false;
+    try {
+        captured["scale_memory"] = scaleMemoryRow(context.db, id(payload)).value_or(Payload(nullptr));
         return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
@@ -273,17 +336,35 @@ bool signature(OpContext& context, const Payload& payload, std::string& error) {
 }
 bool scale(OpContext& context, const Payload& payload, std::string& error) {
     try {
-        if (restore(context,payload)) return true;
-        (void)core(context,id(payload));
-        Payload columns = {{"scale_root",nullptr},{"scale_id",nullptr},{"scale_mask",nullptr}};
-        if (payload.contains("root") || payload.contains("scale") || payload.contains("mask")) {
-            if (!payload.contains("root") || !payload.contains("scale") || !payload.contains("mask")) throw std::runtime_error("scale needs root, scale id and mask");
-            const auto root = signedInteger(payload.at("root")), mask = signedInteger(payload.at("mask"));
-            const auto name = payload.at("scale").get<std::string>();
-            if (root < 0 || root > 11 || mask < 1 || mask > 4095 || (mask & 1) == 0 || name.empty()) throw std::runtime_error("invalid clip scale");
-            columns["scale_root"] = root; columns["scale_mask"] = mask; columns["scale_id"] = name;
+        const auto clipId = id(payload);
+        if (restore(context,payload)) {
+            if (const auto memory = payload.find("scale_memory"); memory != payload.end()) {
+                eraseScaleMemory(context.db, clipId);
+                if (!memory->is_null()) {
+                    if (!isScaleMemoryRow(*memory) || signedInteger(memory->at("scope_id")) != clipId)
+                        throw std::runtime_error("captured scale memory belongs to another clip");
+                    detail::restoreRow(context.db, "extensions", *memory);
+                }
+            }
+            return true;
         }
-        setProperties(context,id(payload),columns);
+        (void)core(context,clipId);
+        Payload columns = {{"scale_root",nullptr},{"scale_id",nullptr},{"scale_mask",nullptr}};
+        const auto remember = payload.find("remember");
+        const bool local = payload.contains("root") || payload.contains("scale") || payload.contains("mask");
+        if (local) {
+            if (remember != payload.end() || !validScale(payload))
+                throw std::runtime_error("invalid active clip scale");
+            columns["scale_root"] = payload.at("root");
+            columns["scale_mask"] = payload.at("mask");
+            columns["scale_id"] = payload.at("scale");
+        }
+        if (remember != payload.end() && !validScale(*remember))
+            throw std::runtime_error("invalid remembered clip scale");
+        setProperties(context,clipId,columns);
+        eraseScaleMemory(context.db, clipId);
+        if (remember != payload.end())
+            writeScaleMemory(context.db, clipId, *remember);
         return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }

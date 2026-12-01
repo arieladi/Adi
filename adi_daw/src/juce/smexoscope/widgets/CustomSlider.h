@@ -1,8 +1,8 @@
 #pragma once
 
-#include <juce_gui_basics/juce_gui_basics.h>
+#include "../../ui_controls.hpp"
 
-class CustomSlider : public juce::Slider
+class CustomSlider : public adi::ui::ValueSlider
 {
 public:
     CustomSlider(const juce::Image& handleImage);

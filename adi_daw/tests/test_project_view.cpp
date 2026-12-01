@@ -159,12 +159,48 @@ void midiPreviewNotes() {
           main(view.current())->midiPreview->bars == main(undone)->midiPreview->bars,
           "a loop edit changes the drawing clock and retains the native note bars");
 }
+
+// Since schema 1.24 every project holds the fade system's four marker
+// triggers. The quick edit path lets exactly those through. The same name
+// over another body is an unknown trigger again.
+void fadeTriggersKeepTheQuickPath() {
+    adi::test::TempDirectory temp("project_view", "fade-triggers");
+    StoreError error{};
+    auto store = Store::createEmpty(temp.path() / "fades.adi", error);
+    check(store != nullptr, "a project for the fade trigger check opens");
+    if (!store) return;
+    auto& db = store->db();
+    db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Fade triggers',48000);"
+            "INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Keys')");
+    check(db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name IN "
+                        "('clip_volume_envelopes','clip_fade_shapes')").getInt() == 4,
+          "a new project holds the four fade marker triggers");
+    OpRequest rename;
+    rename.opType = "track.rename";
+    rename.payload = {{"id",1},{"name","Piano"}};
+    const auto quick = [&] {
+        ProjectView view;
+        view.refresh(*store);
+        return view.prepareLocalEdit(*store, rename).has_value();
+    };
+    check(quick(), "the released fade triggers leave the quick edit path open");
+    const auto released =
+        db.execAndGet("SELECT sql FROM sqlite_master WHERE name='clip_volume_mark_essential'").getString();
+    db.exec("DROP TRIGGER clip_volume_mark_essential;"
+            "CREATE TRIGGER clip_volume_mark_essential AFTER INSERT ON clip_volume_envelopes "
+            "BEGIN UPDATE tracks SET name='changed by a trigger'; END");
+    check(!quick(), "a trigger that only borrows a fade marker's name closes the quick path");
+    db.exec("DROP TRIGGER clip_volume_mark_essential");
+    db.exec(released);
+    check(quick(), "the released definition opens it again");
+}
 }  // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     run();
     midiPreviewNotes();
+    fadeTriggersKeepTheQuickPath();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

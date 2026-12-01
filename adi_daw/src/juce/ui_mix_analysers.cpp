@@ -522,6 +522,7 @@ void MixAnalysers::frame(const std::shared_ptr<SharedAnalysis> &broker, const Sn
             tile.setChannel(detail.view.channel());
             tile.setPalette(detail.view.palette(), detail.view.paletteReversed());
             tile.setSpectrumSlope(detail.view.spectrumSlope());
+            if (tile.mode() == Mode::Spectrogram) tile.setSpectrogramScale(detail.view.spectrogramScale());
             tile.present(broker, track);
             tile.frame();
         }

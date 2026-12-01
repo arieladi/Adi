@@ -25,7 +25,11 @@ struct RecordingPunchWindow {
 // concurrently. Nodes read the same block origin; Session advances it once.
 class Transport {
 public:
+  // Live Sessions install their process-wide playback gate when they load.
+  // Stand-alone and offline clocks have no gate.
+  void setPlaybackBlocker(bool (*blocker)() noexcept) noexcept { playbackBlocker_ = blocker; }
   void play(bool enabled = true) noexcept {
+      if (enabled && playbackBlocker_ && playbackBlocker_()) return;
       if (playing_ != enabled || countInLeft_ > 0) {
           countInLeft_ = 0;
           playing_ = enabled;
@@ -81,5 +85,6 @@ private:
     std::int64_t firstWrap_ = -1; ///< stream offset of this run's first wrap
     std::int64_t retimedLeadInWrap_ = -1; ///< first wrap after a newly projected lead-in
     std::int64_t countInTotal_ = 0, countInLeft_ = 0;
+    bool (*playbackBlocker_)() noexcept = nullptr;
 };
 }

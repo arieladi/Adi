@@ -176,18 +176,26 @@ inline TrackEdit recolourClip(const engine::ClipDetails &clip, std::int64_t colo
     return edit;
 }
 
-// Scale Mode (manual 8.2.4): on, the clip holds the scale it shows as its own; off, it holds none
-// and follows the project's again.
+// The chooser values can outlive an inactive local scale. The effective scale still follows the
+// project while Scale Mode is off.
+inline const engine::ClipScale &clipScaleChoice(const engine::ClipDetails &clip) noexcept {
+    return !clip.scale.local && clip.rememberedScale ? *clip.rememberedScale : clip.scale;
+}
+
+// Scale Mode (manual 8.2.4): make the chooser values active, or inherit from the project while
+// remembering them for the next activation.
 inline TrackEdit setClipScaleMode(const engine::ClipDetails &clip, bool on) {
     using track_edits_detail::op;
     TrackEdit edit;
     if (on == clip.scale.local)
         return edit;
+    const auto &chosen = clipScaleChoice(clip);
     if (on)
-        edit.ops.push_back(op("clip.setScale", {{"id", clip.id}, {"root", clip.scale.root}, {"scale", clip.scale.id}, {"mask", clip.scale.mask}},
+        edit.ops.push_back(op("clip.setScale", {{"id", clip.id}, {"root", chosen.root}, {"scale", chosen.id}, {"mask", chosen.mask}},
                               "Activate Scale"));
     else
-        edit.ops.push_back(op("clip.setScale", {{"id", clip.id}}, "Deactivate Scale"));
+        edit.ops.push_back(op("clip.setScale", {{"id", clip.id}, {"remember", {{"root", chosen.root}, {"scale", chosen.id}, {"mask", chosen.mask}}}},
+                              "Deactivate Scale"));
     return edit;
 }
 

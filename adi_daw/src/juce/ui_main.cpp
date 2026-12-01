@@ -32,6 +32,7 @@
 #include "adi/ui/project_document.hpp"
 #include "adi/ui/project_library.hpp"
 #include "adi/ui/recording_edits.hpp"
+#include "adi/ui/save_as_target.hpp"
 #include "juce/device_bridge.hpp"
 #include "juce/editor_host_component.hpp"
 #include "juce/juce_device_loader.hpp"
@@ -1168,18 +1169,16 @@ class AdiApplication final : public juce::JUCEApplication,
                 reportAudioExport(error);
                 return;
             }
-            auto lease = render::tryStartHeavyJob("Audio export");
-            if (!lease) {
-                const auto running = render::currentHeavyJob();
-                reportAudioExport((running ? running->label : std::string("Another render")) + " is already running.");
-                return;
-            }
-            audioExport_.emplace(AudioExport{c, output, target, std::move(lease), {}, false, false});
             if (!document_->beginExport()) {
-                finishAudioExport({document_->error(), {}});
+                reportAudioExport(document_->error());
                 return;
             }
-            audioExport_->documentLocked = true;
+            try {
+                audioExport_.emplace(AudioExport{c, output, target, document_->exportLease(), {}, true, false});
+            } catch (...) {
+                document_->endExport();
+                throw;
+            }
             audioExport_->stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             root_->releaseComputerMidiKeys();
             if (root_->stopSamplePreview)
@@ -1267,11 +1266,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     static bool moveConfirmedExportReplacement(const std::filesystem::path &path,
-                                                const std::optional<ConfirmedExportDestination> &target,
-                                                std::stop_token stop, const std::function<bool()> &moveToTrash) {
+                                                const media::FileRevision &expected, std::stop_token stop,
+                                                const std::function<bool()> &moveToTrash) {
         std::error_code error;
-        return !stop.stop_requested() && target && target->existing &&
-               media::readFileRevision(path, error) == target->existing && !stop.stop_requested() && moveToTrash();
+        return !stop.stop_requested() && media::readFileRevision(path, error) == expected &&
+               !stop.stop_requested() && moveToTrash();
     }
     void startRender(std::vector<render::Job> jobs) {
         // The transport has stopped and plug-in state has been captured. Each
@@ -1324,7 +1323,7 @@ class AdiApplication final : public juce::JUCEApplication,
                               (render::JobId id, double current) mutable {
             const double fraction = (static_cast<double>(id - 1) + current) / static_cast<double>(count);
             const auto percent = static_cast<int>(fraction * 100);
-            if (percent == lastPercent)
+            if (percent <= lastPercent)
                 return;
             lastPercent = percent;
             juce::MessageManager::callAsync([this, alive, active, fraction] {
@@ -1347,10 +1346,11 @@ class AdiApplication final : public juce::JUCEApplication,
             std::unique_ptr<ExportDestinationTransaction> delivery;
             try {
                 delivery = std::make_unique<ExportDestinationTransaction>(folder);
-                delivery->prepare(jobs, target, [&control, &target](const std::filesystem::path &path) {
+                delivery->prepare(jobs, target, [&control](const std::filesystem::path &path,
+                                                         const media::FileRevision &expected) {
                     bool moved = false;
                     control.onHost([&] {
-                        moved = moveConfirmedExportReplacement(path, target, control.stop, [&] {
+                        moved = moveConfirmedExportReplacement(path, expected, control.stop, [&] {
                             return juce::File(juce::String::fromUTF8(media::pathUtf8(path).c_str())).moveToTrash();
                         });
                     });
@@ -1613,8 +1613,10 @@ class AdiApplication final : public juce::JUCEApplication,
     // Discovery may finish during those turns and wake newly available placeholders after install.
     void requestProjectBackup() {
         const auto now = backup::Schedule::Clock::now();
+        // A backup is known by its stamp, not by its folder's name: a song kept in a folder named "Backup"
+        // (an external drive's, say) is backed up like any other.
         const bool enabled = !testLaunch() && document_ && !document_->store().readOnly() && root_ &&
-            !root_->needsFirstSave && document_->store().path().parent_path().filename() != "Backup";
+            !root_->needsFirstSave && !backup::isBackup(document_->store());
         backupSchedule_.arm(now, enabled);
         backupScheduleSource_ = enabled ? appliedSource(document_->store()) : AppliedSource{};
         if (enabled)
@@ -1627,10 +1629,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         auto &store = document_->store();
         try {
-            const backup::Schedule::Revision revision{
-                sqlite3_total_changes64(store.db().getHandle()),
-                store.db().execAndGet("PRAGMA data_version").getInt64()
-            };
+            const auto revision = backup::revisionOf(store.db());
             if (!backupSchedule_.claim(now, revision))
                 return;
             const auto path = store.path();
@@ -1656,8 +1655,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (!backup.outcome.ok)
                 status = "Project backup could not be saved. " + backup.outcome.error;
             for (const auto &obsolete : backup.obsolete) {
-                const auto lease = obsolete.leaseForTrash();
-                if (lease && adi::backup::moveToTrash(juce::File(juce::String(media::pathUtf8(obsolete.path)))))
+                if (adi::backup::trashExpiredBackup(obsolete))
                     continue;
                 if (!status.empty()) status += ' ';
                 status += "An old project backup could not be moved to the Recycle Bin.";
@@ -1678,10 +1676,13 @@ class AdiApplication final : public juce::JUCEApplication,
             queueProjectBackup(now);
         if (backupJob_.valid() || pendingProjectBackups_.empty())
             return;
+        auto lease = render::tryStartHeavyJob("Project backup");
+        if (!lease)
+            return;
         auto request = std::move(pendingProjectBackups_.front());
         pendingProjectBackups_.erase(pendingProjectBackups_.begin());
         const auto created = juce::Time::currentTimeMillis() * 1000;
-        const auto stop = backupStop_.get_token();
+        const auto shutdown = backupStop_.get_token();
         try {
             backup::Job prepared;
             if (document_ && request.source.sameConnection(appliedSource(document_->store())) &&
@@ -1693,16 +1694,20 @@ class AdiApplication final : public juce::JUCEApplication,
                 }
             }
             backupJob_ = std::async(std::launch::async, [request = std::move(request), prepared = std::move(prepared),
-                                                         created, stop]() mutable {
+                                                         created, shutdown, lease = std::move(lease)]() mutable {
+                const std::stop_callback cancel(shutdown, [&] { lease->requestStop(); });
+                const auto stop = lease->stopToken();
+                lease->setStage(render::HeavyJobPhase::rendering);
                 if (!prepared.path.empty()) {
                     auto result = backup::write(prepared, stop);
                     return BackupJobResult{std::move(request), std::move(result.file), std::move(result.expired)};
                 }
-                auto outcome = Store::writeProjectBackup(request.project, created, stop);
+                std::filesystem::path writtenPath;
+                auto outcome = Store::writeProjectBackup(request.project, created, stop, &writtenPath);
                 std::vector<ProjectBackup> obsolete;
                 if (outcome.ok && outcome.warning.empty() && !stop.stop_requested()) {
                     try {
-                        obsolete = backup::expiredBackups(request.project);
+                        obsolete = backup::expiredBackups(request.project, writtenPath);
                     } catch (const std::exception &error) {
                         outcome.warning = "Could not check backup retention. " + std::string(error.what());
                     }
@@ -2228,6 +2233,8 @@ class AdiApplication final : public juce::JUCEApplication,
         live_.reset();
     }
     void auditionSample(std::filesystem::path path, double fraction) {
+        if (audioExport_)
+            return;
         if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
         previewError_.clear();
@@ -2258,16 +2265,8 @@ class AdiApplication final : public juce::JUCEApplication,
         document_->flushDailyHistory();
         document_.reset();
         if (untitledIdentity_) {
-            if (mayDiscard && discardUntouchedProject(path, *untitledIdentity_)) {
-                std::error_code error;
-                if (!untitledFolder_.empty() &&
-                    std::filesystem::is_directory(std::filesystem::symlink_status(untitledFolder_, error)))
-                    (void)std::filesystem::remove(untitledFolder_, error); // empty directory only
-            } else if (!testLaunch()) {
-                const auto file = juce::File(juce::String(media::pathUtf8(path)));
-                if (file.existsAsFile())
-                    commands_->rememberProject(file);
-            }
+            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard,
+                                         testLaunch() ? nullptr : commands_.get());
             untitledIdentity_.reset();
             untitledFolder_.clear();
         }
@@ -2369,6 +2368,8 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
+        // The driver's under- and overruns and the callbacks that overran their time (SC-447).
+        document_->deviceDropoutCount = [this] { return manager_.getXRunCount(); };
         document_->pluginRouteDefault = [](const std::string &format, const std::string &uid)
             -> std::optional<engine::RouteChoice> {
             std::string why;
@@ -2548,6 +2549,13 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.targetCurrent = [this](std::int64_t id, const engine::DeviceRuntimeToken &expected,
                                             std::uint64_t instance) {
             return document_->deviceTargetCurrent(id, expected, instance);
+        };
+        root->devices.parseParameterText = [this](const DevicePanelData &target, const std::string &parameter,
+                                                  const std::string &text) {
+            if (document_ && document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
+                if (const auto *instance = document_->session().instanceFor(target.id))
+                    return instance->paramValueFromText(parameter, text);
+            return device::ParameterTextValue{};
         };
         root->devices.submit = [this](const std::string &op, Payload p) {
             const bool ok = document_->deviceAction(op, std::move(p));
@@ -3687,13 +3695,21 @@ class AdiApplication final : public juce::JUCEApplication,
 
     // Save As uses the chosen song folder. Keep the existing project in use
     // until the owner has successfully switched its Store to the finished copy.
+    using CreateSaveFolder = std::function<bool(const std::filesystem::path &, std::error_code &)>;
     void saveAs(const juce::File &file, StoreFileCollision collision = StoreFileCollision::Fail,
-                const media::FileIdentity *expectedTarget = nullptr) {
+                const media::FileIdentity *expectedTarget = nullptr,
+                const CreateSaveFolder &createFolder = [](const std::filesystem::path &folder, std::error_code &error) {
+                    return std::filesystem::create_directory(folder, error);
+                }) {
         if (!document_ || !root_ || !window_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
+        if (audioExport_ || document_->exporting()) {
+            root_->say(kExportEditRefusal);
+            return;
+        }
         const auto path = pathFromUtf8(file.getFullPathName().toStdString());
         std::error_code folderError;
-        const bool created = std::filesystem::create_directory(path.parent_path(), folderError);
+        const bool created = createFolder(path.parent_path(), folderError);
         if (folderError) {
             root_->say("Cannot create the project folder: " + folderError.message());
             return;
@@ -3701,24 +3717,54 @@ class AdiApplication final : public juce::JUCEApplication,
         startProjectSave(file, path, root_->needsFirstSave ? SaveKind::firstSave : SaveKind::as,
                          created, collision, expectedTarget);
     }
+    // N6: the first save chose the unnamed song's own file (the chooser suggests Untitled.adi, which
+    // resolves to <Projects>/Untitled/Untitled.adi). Nothing is copied: the song keeps its file,
+    // its folder and its media, and stops being unnamed, so closing it no longer discards it or
+    // removes its folder. Plug-in states are written into the file as a save does.
+    void keepUnnamedProjectInPlace(const juce::File &file) {
+        if (!document_->capturePluginState()) {
+            root_->say(document_->error());
+            return;
+        }
+        untitledIdentity_.reset();
+        untitledFolder_.clear();
+        root_->needsFirstSave = false;
+        if (!testLaunch()) {
+            commands_->rememberProject(file);
+            window_->menu()->menuItemsChanged();
+        }
+        commands_->manager.commandStatusChanged();
+        if (diagnosticLog_)
+            diagnosticLog_->write("Saved project as", file.getFileName().toStdString());
+        window_->setName("ADI - " + file.getFileNameWithoutExtension());
+        // As a Save As that succeeded: nothing to say unless a plug-in's state could not be read.
+        if (const auto &warning = document_->pluginStateWarning(); !warning.empty())
+            root_->say(withWarning("Project saved.", warning));
+        requestProjectBackup();
+    }
     void requestSaveAs(const juce::File &chosenFile) {
         if (!document_ || !root_ || !window_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
         const auto file = songProjectFile(chosenFile);
-        if (file == juce::File{}) {
+        const auto destination =
+            file == juce::File{} ? std::filesystem::path{} : pathFromUtf8(file.getFullPathName().toStdString());
+        switch (saveAsTarget(destination, document_->store().path(), root_->needsFirstSave)) {
+        case SaveAsTarget::needsName:
             root_->say("Choose a name for the project.");
             return;
-        }
-        if (!file.existsAsFile()) {
+        case SaveAsTarget::newFile:
             saveAs(file);
             return;
-        }
-        const auto destination = pathFromUtf8(file.getFullPathName().toStdString());
-        std::error_code error;
-        if (std::filesystem::equivalent(destination, document_->store().path(), error)) {
+        case SaveAsTarget::keepInPlace:
+            keepUnnamedProjectInPlace(file);
+            return;
+        case SaveAsTarget::alreadyOpenHere:
             root_->say("The current project is already at this location. Choose another name or folder.");
             return;
+        case SaveAsTarget::replaceExisting:
+            break;
         }
+        std::error_code error;
         const auto expected = media::readFileIdentity(destination, error);
         if (!expected) {
             root_->say("Save As could not identify the existing project: " + error.message());
@@ -3884,6 +3930,12 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say("Collect and Export is already running.");
             return;
         }
+        auto lease = render::tryStartHeavyJob("Collect and Export");
+        if (!lease) {
+            const auto running = render::currentHeavyJob();
+            root_->say((running ? running->label : std::string("Another job")) + " is already running.");
+            return;
+        }
         ProjectDocument::ExportJob job;
         if (!document_->prepareCollectAndExport(pathFromUtf8(file.getFullPathName().toStdString()), job, keepUndoHistory)) {
             root_->say(document_->error());
@@ -3893,8 +3945,11 @@ class AdiApplication final : public juce::JUCEApplication,
         std::promise<StoreFileResult> completion;
         auto result = completion.get_future();
         try {
-            export_ = std::thread([job = std::move(job), control = std::move(control),
+            export_ = std::thread([job = std::move(job), control = std::move(control), lease = std::move(lease),
                                    completion = std::move(completion)]() mutable {
+                const std::stop_callback cancel(control.stop, [&] { lease->requestStop(); });
+                control.stop = lease->stopToken();
+                lease->setStage(render::HeavyJobPhase::rendering);
                 completion.set_value_at_thread_exit(ProjectDocument::runCollectAndExport(job, control));
             });
         } catch (const std::system_error &error) {
@@ -4088,6 +4143,24 @@ class AdiApplication final : public juce::JUCEApplication,
             cancelAttempt();
             chooser_.reset();
 
+            std::vector<OpRequest> midiFixture(3);
+            midiFixture[0].opType = "track.create";
+            midiFixture[0].payload = {{"id", 815}, {"kind", "midi"}, {"name", "Chooser MIDI"}, {"index", 20}};
+            midiFixture[1].opType = "clip.create";
+            midiFixture[1].payload = {{"id", 816}, {"track", 815}, {"kind", "midi"},
+                                      {"pos", 0}, {"length", textproj::kWhole}};
+            midiFixture[2].opType = "note.insert";
+            midiFixture[2].payload = {{"clip", 816}, {"note", 1}, {"start", 0},
+                                      {"dur", textproj::kWhole / 2}, {"key", 60}};
+            const bool preparedMidi = root_->submitEdits(std::move(midiFixture)) && document_->synchronise();
+            root_->frame();
+            root_->arrangement.geometry.selection.clip = 816;
+            const bool midiChooser = preparedMidi && chooseMidiFile(true, false);
+            accept();
+            check(midiChooser && refused("dialog"), "an open Export MIDI Clip dialog excludes Audio Export");
+            cancelAttempt();
+            chooser_.reset();
+
             std::promise<BackupJobResult> backup;
             backupJob_ = backup.get_future();
             accept();
@@ -4102,26 +4175,70 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (progress.phase == media::ArchivePhase::WriteArchive && !archive->checkpoint.exchange(true))
                     archive->watchdog.store(!archive->resume.try_acquire_for(std::chrono::seconds(3)));
             }});
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            // Ten seconds bounds a hang, and the loop ends as soon as the worker is held. Two seconds failed
+            // on a loaded machine: the worker had not yet reached its first ZIP checkpoint.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             while (exportResult_.valid() && !archive->checkpoint.load() && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const bool held = archive->checkpoint.load();
             check(held, "Collect and Export is held in the archive worker");
             if (held) {
+                auto competingRender = render::tryStartHeavyJob("Competing Render");
+                check(!competingRender, "Collect and Export occupies the shared heavy-job slot");
+                competingRender.reset();
                 accept();
-                check(refused("Collect and Export"), "an active Collect and Export excludes Audio Export");
+                check(!audioExport_ && !document_->exporting() &&
+                          root_->error().find("Collect and Export") != std::string::npos,
+                      "an active Collect and Export excludes Audio Export");
                 cancelAttempt();
             }
             archive->resume.release();
             if (exportResult_.valid()) {
-                exportResult_.wait_for(std::chrono::seconds(2));
+                exportResult_.wait_for(std::chrono::seconds(10));
                 pollCollectAndExport();
             }
             check(!export_.joinable(), "the held archive finishes after release");
 
+            auto competingRender = render::tryStartHeavyJob("Competing Render");
+            pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
+            pollProjectBackups();
+            check(competingRender && !backupJob_.valid() && pendingProjectBackups_.size() == 1,
+                  "a shared render keeps a due timed backup queued");
+            pendingProjectBackups_.clear();
+            competingRender.reset();
+            if (backupJob_.valid()) {
+                backupJob_.wait();
+                pollProjectBackups();
+            }
+
+            const auto sample = exportDoorsProbe_.getSiblingFile("Audition.wav");
+            const auto samplePath = pathFromUtf8(sample.getFullPathName().toStdString());
+            {
+                std::vector<float> samples(4800, .2f);
+                audio::WavWriter wave(samplePath, 48000, 1, audio::WavFormat::Pcm16);
+                wave.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            }
+            auditionSample(samplePath, 0.);
+            const bool auditionRequested = samplePreview_.active();
             accept();
             check(audioExport_ && document_->exporting(), "Audio Export is admitted when the file jobs finish");
             if (audioExport_) {
+                check(auditionRequested && !samplePreview_.active(), "Audio Export stops the Browser audition");
+                samplePreview_.stop();
+                auditionSample(samplePath, 0.);
+                check(!samplePreview_.active(), "an audition cannot start during Audio Export");
+                samplePreview_.stop();
+                const auto newFolder = exportDoorsProbe_.getSiblingFile("Refused Song");
+                const auto newSong = newFolder.getChildFile("Refused Song.adi");
+                int folderAttempts = 0;
+                saveAs(newSong, StoreFileCollision::Fail, nullptr,
+                       [&](const std::filesystem::path &path, std::error_code &error) {
+                           ++folderAttempts;
+                           return std::filesystem::create_directory(path, error);
+                       });
+                check(folderAttempts == 0 && !newFolder.exists() && !projectSave_ &&
+                          root_->error().find("export") != std::string::npos,
+                      "Save As refuses before trying to create its destination folder");
                 collectAndExport(exportDoorsProbe_.getSiblingFile("Refused.zip"));
                 check(!export_.joinable(), "Audio Export refuses a new Collect and Export");
                 pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
@@ -4135,7 +4252,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto existing = exportDoorsProbe_.getSiblingFile("Former.wav");
             const auto formerPath = pathFromUtf8(existing.getFullPathName().toStdString());
             if (existing.replaceWithText("previous export")) {
-                const auto target = std::optional{confirmExportDestination(formerPath)};
+                const auto target = confirmExportDestination(formerPath);
                 std::stop_source stop;
                 stop.request_stop(); // Cancel arrives before the pending action reaches the owner.
                 int trashCalls = 0;
@@ -4143,7 +4260,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     ++trashCalls;
                     return existing.moveFileTo(exportDoorsProbe_.getSiblingFile("Simulated Trash.wav"));
                 };
-                const bool moved = moveConfirmedExportReplacement(formerPath, target, stop.get_token(), move);
+                const bool moved = target.existing &&
+                    moveConfirmedExportReplacement(formerPath, *target.existing, stop.get_token(), move);
                 check(!moved && trashCalls == 0 && existing.loadFileAsString() == "previous export",
                       "Cancel before the owner action leaves the former export in place");
             } else {
@@ -4217,11 +4335,12 @@ class AdiApplication final : public juce::JUCEApplication,
         ExportChoices initial;
         initial.lengthTicks = textproj::kWhole;
         const std::array outboardSource{render::Source{outboard, engine::OfflineTap::PostFader}};
-        if (!check(track && track->midiOutput && named(render::offlineAdmissionError(document_->session().model(), outboardSource)) &&
-                      exportAdmissionError(initial).empty(), "outboard requires real time and is outside the local Main signal")) {
+        if (!check(track && track->midiOutput && named(render::offlineAdmissionError(document_->session().model(), outboardSource)),
+                   "outboard MIDI directly requires real time")) {
             finish();
             return;
         }
+        check(named(exportAdmissionError(initial)), "Main names outboard MIDI outside its local audio signal");
         const auto openPage = [&, this](std::int64_t selected, std::vector<std::int64_t> alsoSelected = {}) {
             closeExport();
             auto &selection = root_->arrangement.geometry.selection;
@@ -4309,7 +4428,7 @@ class AdiApplication final : public juce::JUCEApplication,
         check(!chooser_ && !exportBatchProbe_.existsAsFile(), "the probe never opens a chooser or delivers audio");
         finish();
     }
-    bool chooseMidiFile(bool exporting) {
+    bool chooseMidiFile(bool exporting, bool showDialog = true) {
         if (chooser_ || !document_ || !root_)
             return false;
         const auto current = juce::File(juce::String::fromUTF8(reinterpret_cast<const char *>(
@@ -4338,6 +4457,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const juce::Component::SafePointer<AdiRootComponent> root(root_);
         chooser_ = std::make_unique<juce::FileChooser>(exporting ? "Export MIDI Clip" : "Import MIDI File",
                                                       suggested, exporting ? "*.mid" : "*.mid;*.smf");
+        if (!showDialog)
+            return true;
         const auto mode = exporting ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
                                     : juce::FileBrowserComponent::openMode;
         chooser_->launchAsync(mode | juce::FileBrowserComponent::canSelectFiles,
@@ -4501,7 +4622,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return true;
         }
         const bool firstSave = root_ && root_->needsFirstSave;
-        if (id == AppCommands::TakeSnapshot && !firstSave) {
+        if (id == AppCommands::TakeSnapshot && !firstSave && document_ && !document_->store().readOnly()) {
             promptSnapshot();
             return true;
         }

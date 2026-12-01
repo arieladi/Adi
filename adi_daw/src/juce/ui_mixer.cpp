@@ -46,10 +46,6 @@ const juce::var kAccentButtonLit{juce::String("accent")}, kValueButtonLit{juce::
 // on: -70 dB is quiet, not silent.
 constexpr double kFloorDb = -70, kTopDb = 6, kSilenceDb = -150;
 double writtenVolume(double db) noexcept { return db <= kFloorDb ? kSilenceDb : db; }
-// R13 will settle the reset gestures for Live's fader and sends.
-constexpr bool kMixerResetOnDoubleClick = true;
-constexpr bool kMixerResetOnDelete = true;
-
 std::optional<double> levelValue(juce::String text, double floor) {
     text = text.trim().toLowerCase();
     if (text.endsWith("db"))
@@ -180,65 +176,6 @@ std::optional<Monitor> monitorCellAt(juce::Rectangle<float> box, juce::Point<int
     return std::nullopt;
 }
 } // namespace
-PrimaryButtonSlider::PrimaryButtonSlider() = default;
-PrimaryButtonSlider::~PrimaryButtonSlider() = default;
-
-void PrimaryButtonSlider::enableValueEdits(double defaultValue, double step) {
-    default_ = defaultValue;
-    step_ = step;
-    setWantsKeyboardFocus(true);
-    // While clicked, the strip takes Esc for a live drag. Give the control
-    // the keyboard on release so the same click also enables typed entry.
-    setMouseClickGrabsKeyboardFocus(false);
-    setTextBoxIsEditable(false);
-    setVelocityModeParameters(1.0, 1, 0.0, true, juce::ModifierKeys::shiftModifier);
-}
-
-void PrimaryButtonSlider::mouseUp(const juce::MouseEvent &event) {
-    if (!std::exchange(primary_, false))
-        return;
-    const SafePointer<PrimaryButtonSlider> alive(this);
-    juce::Slider::mouseUp(event);
-    if (alive && alive->default_)
-        focusIfShowing(*alive);
-}
-
-void PrimaryButtonSlider::mouseDoubleClick(const juce::MouseEvent &event) {
-    if (event.mods.isPopupMenu() || !isEnabled())
-        return;
-    if (default_ && kMixerResetOnDoubleClick)
-        setValue(*default_, juce::sendNotificationSync);
-    else
-        juce::Slider::mouseDoubleClick(event);
-}
-
-bool PrimaryButtonSlider::keyPressed(const juce::KeyPress &key) {
-    if (!isEnabled())
-        return false;
-    if (!default_ || key.getModifiers().isAnyModifierKeyDown())
-        return juce::Slider::keyPressed(key);
-    if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) {
-        if (kMixerResetOnDelete)
-            setValue(*default_, juce::sendNotificationSync);
-        return true;
-    }
-    if (key == juce::KeyPress::upKey || key == juce::KeyPress::downKey) {
-        setValue(getValue() + (key == juce::KeyPress::upKey ? step_ : -step_), juce::sendNotificationSync);
-        return true;
-    }
-    const auto first = valueEntryStart(key);
-    if (key != juce::KeyPress::returnKey && first == 0)
-        return juce::Slider::keyPressed(key);
-    if (!valueEntry_)
-        valueEntry_ = std::make_unique<ValueEntry>(getTitle(), [this](const juce::String &text) {
-            if (isEnabled())
-                setValue(getValueFromText(text), juce::sendNotificationSync);
-        });
-    const auto bounds = getLocalBounds().withHeight(std::min(getHeight(), 20)).withCentre(getLocalBounds().getCentre());
-    valueEntry_->open(*this, bounds, getTextFromValue(getValue()), first);
-    return true;
-}
-
 double meterDepth(double db) noexcept {
     if (db >= kScale.front().first)
         return 0;
@@ -343,14 +280,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         return n == 0 ? juce::String("C") : juce::String(n) + (v < 0 ? "L" : "R");
     };
     pan.updateText();
-    // Double-clicking the Pan control resets it to its default (manual 18.1).
-    pan.setDoubleClickReturnValue(true, 0);
     pan.setTitle("Track Panning");
     pan.setTooltip("Places the track in the stereo field. Right-click for the pan mode.");
     pan.valueFromTextFunction = [this](const juce::String &text) { return panValue(text).value_or(pan.getValue()); };
     pan.enableValueEdits(0, .02);
     for (auto *s : {&volume, &pan}) {
         addAndMakeVisible(*s);
+        s->applyInputSettings(panel_.root.commandSettings());
         // The wheel only scrolls, as Live (lookfeel.wheelChangesParameters).
         s->setScrollWheelEnabled(false);
     }
@@ -360,32 +296,34 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     // commits on release, as before.
     volume.onDragStart = [this] {
         dragging_ = true;
-        beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change Track Volume");
+        if (!volume.isDiscreteEdit())
+            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change Track Volume");
     };
     pan.onDragStart = [this] {
         dragging_ = true;
-        beginLive(gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change Track Panning");
+        if (!pan.isDiscreteEdit())
+            beginLive(gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change Track Panning");
     };
     volume.onDragEnd = [this] {
         dragging_ = false;
-        if (!endLive())
+        if (volume.isDiscreteEdit() || !endLive())
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
                           "Change Track Volume");
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
-        if (!endLive())
+        if (pan.isDiscreteEdit() || !endLive())
             panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change Track Panning");
     };
     volume.onValueChange = [this] {
-        if (live_)
+        if (live_ && !volume.isDiscreteEdit())
             panel_.root.mixerDrag(volume.getValue());
         else if (!dragging_)
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
                           "Change Track Volume");
     };
     pan.onValueChange = [this] {
-        if (live_)
+        if (live_ && !pan.isDiscreteEdit())
             panel_.root.mixerDrag(pan.getValue());
         else if (!dragging_)
             panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change Track Panning");
@@ -423,6 +361,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     setDelayTooltip("Delays the track's output by this many milliseconds; a negative value pre-delays it.");
     delay.setScrollWheelEnabled(false);
     delay.enableValueEdits(0, .1);
+    delay.applyInputSettings(panel_.root.commandSettings());
     delay.onDragStart = [this] { dragging_ = true; };
     delay.onDragEnd = [this] {
         dragging_ = false;
@@ -448,10 +387,11 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         return levelValue(text, kCueFloorDb).value_or(cueVolume.getValue());
     };
     cueVolume.enableValueEdits(0, .1);
+    cueVolume.applyInputSettings(panel_.root.commandSettings());
     cueVolume.onDragStart = [this] { cueDragging_ = true; };
     cueVolume.onDragEnd = [this] {
         cueDragging_ = false;
-        panel_.root.setCueVolume(cueVolume.getValue());
+        panel_.root.setCueVolume(cueVolume.getValue(), cueVolume.isDiscreteEdit());
     };
     cueVolume.onValueChange = [this] {
         if (!cueDragging_)
@@ -1919,7 +1859,7 @@ void MixerStrip::throwPrePost(std::int64_t ret) {
     panel_.root.submitEdits({clickReturnSendTap(ret)});
 }
 std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
-    auto knob = std::make_unique<PrimaryButtonSlider>();
+    auto knob = std::make_unique<ValueSlider>();
     if (panel_.vertical()) {
         knob->setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         knob->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
@@ -1948,25 +1888,28 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         return levelValue(text, kSendFloorDb).value_or(control->getValue());
     };
     knob->enableValueEdits(kSendFloorDb, .1);
+    knob->applyInputSettings(panel_.root.commandSettings());
     knob->setScrollWheelEnabled(false);
     // A drag is one undo step: it commits when the mouse lets go. A typed value commits at once.
     // A send that has its row is dragged live, as the fader is (MX-23); one with none yet is made when
     // the mouse lets go (its row and id come with the commit).
-    knob->onDragStart = [this, index] {
+    knob->onDragStart = [this, index, control = knob.get()] {
         dragging_ = true;
+        if (control->isDiscreteEdit())
+            return;
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
             if (const auto *send = findSend(current->sends, track_, returns_[index]))
                 beginLive(gesture::ScalarKind::RoutingGain, send->id, {kSendFloorDb, kSendTopDb, kSendSilenceDb},
                           "Change Send Level");
     };
-    knob->onDragEnd = [this, index] {
+    knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;
-        if (!endLive())
+        if (control->isDiscreteEdit() || !endLive())
             commitSend(index);
     };
-    knob->onValueChange = [this, index] {
-        if (live_)
+    knob->onValueChange = [this, index, control = knob.get()] {
+        if (live_ && !control->isDiscreteEdit())
             panel_.root.mixerDrag(sends_[index]->getValue());
         else if (!dragging_)
             commitSend(index);
@@ -2747,7 +2690,7 @@ void MixerPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWhee
         return;
     }
     // The rows belong to the arrangement's lanes: the wheel scrolls both.
-    root.arrangement.wheel(e.getEventRelativeTo(&root.arrangement.canvas), w);
+    root.arrangement.mouseWheelMove(e, w);
 }
 MixerViewResizer::MixerViewResizer(AdiRootComponent &r) : root(r) {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);

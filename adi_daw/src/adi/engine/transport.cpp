@@ -81,6 +81,7 @@ std::int64_t Transport::contiguousFrames(std::int64_t offset, std::int64_t count
     return looping() ? std::min(count, end_ - sampleAt(offset)) : count;
 }
 void Transport::countIn(std::int64_t frames) noexcept {
+    if (playbackBlocker_ && playbackBlocker_()) return;
     countInTotal_ = countInLeft_ = std::max<std::int64_t>(0, frames);
     playing_ = countInLeft_ == 0;
     streamed_ = 0;

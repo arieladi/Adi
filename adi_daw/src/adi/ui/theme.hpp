@@ -121,6 +121,9 @@ enum class ThemeId { Dark, MidGrey, Light, MixView };
     ADI_THEME_ROLE(pianoWhite) /* a white key */ \
     ADI_THEME_ROLE(pianoBlack) /* a black key */ \
     ADI_THEME_ROLE(pianoLine) /* the line where two white keys meet */ \
+    ADI_THEME_ROLE(noteWhiteRow) /* the Note Editor's white-key track */ \
+    ADI_THEME_ROLE(noteBlackRow) /* its darker black-key track */ \
+    ADI_THEME_ROLE(noteOctaveLine) /* the bottom edge of each C track */ \
     ADI_THEME_ROLE(noteOff) /* a deactivated note's velocity stem */ \
     ADI_THEME_ROLE(noteInactive) /* a note of another clip, or deactivated, in the editor */ \
     ADI_THEME_ROLE(noteOutOfScale) /* a note outside the scale, coloured by degree */

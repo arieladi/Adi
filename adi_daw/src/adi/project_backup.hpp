@@ -3,6 +3,8 @@
 
 #include "adi/store.hpp"
 
+#include <cstdint>
+
 namespace adi::backup {
 
 struct Job {
@@ -25,7 +27,10 @@ struct Result {
 // which takes only a short source read lock per copy step.
 [[nodiscard]] StoreFileResult prepare(Store&, std::int64_t utcMicros, Job&);
 [[nodiscard]] Result write(Job&, std::stop_token = {});
-[[nodiscard]] std::vector<ProjectBackup> expiredBackups(const std::filesystem::path& project);
+// The owned backups past the ten kept, ordered by project edits first, stored UTC second.
+// The exact file just written counts as one of the ten, even when the clock goes back.
+[[nodiscard]] std::vector<ProjectBackup> expiredBackups(const std::filesystem::path& project,
+                                                        const std::filesystem::path& writtenPath = {});
 
 // Restore to a new path. The backup and the original project remain intact.
 [[nodiscard]] StoreFileResult recover(const std::filesystem::path& backup, const std::filesystem::path& destination,

@@ -8,6 +8,7 @@
 #include "adi/ui/track_edits.hpp"
 #include "adi/ui/waveform.hpp"
 #include "adi/ui/track_tree.hpp"
+#include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <array>
@@ -35,6 +36,8 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
+    void mouseMagnify(const juce::MouseEvent &, float) override;
+    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     // The span the overview draws, in ticks: the arrangement, or what is on screen if longer.
     std::int64_t span() const noexcept;
     // The outline around the visible part, in the overview's pixels.
@@ -170,7 +173,6 @@ class TrackHeaderList final : public juce::Component,
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseMove(const juce::MouseEvent &) override;
-    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool isInterestedInDragSource(const SourceDetails &) override;
     void itemDragEnter(const SourceDetails &details) override { itemDragMove(details); }
     void itemDragMove(const SourceDetails &) override;
@@ -273,7 +275,6 @@ class ArrangementCanvas final : public juce::Component,
     void mouseDoubleClick(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
-    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool keyPressed(const juce::KeyPress &) override;
     bool editMaterialSelection(bool deactivate);
     // Automation Mode (AU-01): each track's lane body, where its envelope is drawn and edited; the
@@ -300,7 +301,6 @@ class ArrangementCanvas final : public juce::Component,
     // The lane whose envelope line, as drawn, passes within a few pixels of a point (A14).
     std::optional<LaneBody> automationLineAt(juce::Point<float>) const;
     const std::optional<AutomationPick> &chosenAutomationPoint() const noexcept { return chosenPoint_; }
-    void mouseMagnify(const juce::MouseEvent &, float) override;
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragMove(const juce::StringArray &, int, int) override;
@@ -618,6 +618,7 @@ class ArrangementCanvas final : public juce::Component,
     // Delete or 0 on a time selection, on every selected track, as one undo step.
     bool rangeEdit(bool deactivate);
     bool moveTimeSelection(std::int64_t target, bool linkBrace = false);
+    void selectPlacedClips(std::int64_t primary);
     struct RangeDrag {
         Selection from;
         std::int64_t to;
@@ -732,6 +733,10 @@ class ArrangementView final : public juce::Component {
     enum class TopButton { Set, Previous, Next };
     juce::Rectangle<float> topButton(TopButton) const noexcept;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    void mouseMagnify(const juce::MouseEvent &, float) override;
+    void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     // The colour of the track at `position` down the rows: its own, an index into Live's palette
     // (ADR-0211), else the colour of its place, as Live's auto-assigned colours.
     juce::Colour colourFor(std::size_t position) const;
@@ -753,7 +758,6 @@ class ArrangementView final : public juce::Component {
     void changed();
     bool command(int);
     void fit(bool selection);
-    void wheel(const juce::MouseEvent &, const juce::MouseWheelDetails &);
     // Live scrolls the lanes while a track, a clip or a selection is dragged to their edge: the mouse
     // at `y` within kScrollEdge of the lanes' top, or above it, scrolls up; near the foot, or the
     // lanes' bottom, down; with `sideways`, at `x` near the left or right edge, back or on. The
@@ -908,6 +912,7 @@ class ArrangementView final : public juce::Component {
 
   private:
     friend class ArrangementCanvas;
+    juce::Rectangle<int> elapsedTimeRulerBounds() const noexcept;
     bool assignColourToClips(std::int64_t track, bool grouped);
     juce::PopupMenu clipFadeMenu(const engine::Snapshot &, std::span<const std::int64_t> selected, std::int64_t pointer);
     void enterFadeLength(clip_edit::FadeRelation, clip_edit::FadeEdge, std::vector<std::int64_t> clips);
@@ -915,7 +920,7 @@ class ArrangementView final : public juce::Component {
                       std::optional<clip_edit::TimePoint> length, std::int64_t pointer);
     clip_edit::FadeClipboard copiedFades_;
     std::optional<clip_edit::FadeChange> lastFade_;
-    juce::Slider waveformZoom_;
+    ValueSlider waveformZoom_;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
     void refreshTree();
@@ -927,5 +932,6 @@ class ArrangementView final : public juce::Component {
     std::unique_ptr<juce::LookAndFeel_V4> menuLook_;
     bool namesFirst_ = false;
     int controlsGap_ = 0;
+    std::optional<float> elapsedTimeRulerDragX_;
 };
 } // namespace adi::ui

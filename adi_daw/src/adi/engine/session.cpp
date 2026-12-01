@@ -26,6 +26,7 @@
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/gesture_capture_detail.hpp"
+#include "adi/render/heavy_job.hpp"
 
 #include <algorithm>
 #include <numbers>
@@ -46,7 +47,29 @@ namespace {
 // Preserve playback with Monitor Off until the overlap behavior is measured (R45).
 constexpr bool kMonitorOffMutesPreviousTake = false;
 constexpr std::size_t kMaximumStoredLaunchTracks = 1024;
+constexpr double kMetronomeNominalAmplitude = 0.8;
+constexpr double kMetronomeCeilingKnee = 0.95;
+constexpr double kMetronomeDecayBoostStartDb = 2.0;
+constexpr double kMetronomeLongestDecay = 2.0; // multiplier at the top of the level range
 std::atomic<std::uint64_t> nextLaunchIncarnation{1};
+
+double clickDecay(const MetronomeOptions& click, double rate) noexcept {
+    const double seconds = click.sound == MetronomeSound::Wood ? 0.002 : click.sound == MetronomeSound::Bell ? 0.016 : 0.004;
+    const double boost = std::max(0., click.levelDb - kMetronomeDecayBoostStartDb) /
+                         (kMetronomeMaxLevelDb - kMetronomeDecayBoostStartDb);
+    const double duration = seconds * (1. + boost * (kMetronomeLongestDecay - 1.));
+    return std::exp(-1. / (duration * rate));
+}
+
+double softCeilingClick(double sample) noexcept {
+    const auto magnitude = std::abs(sample);
+    if (magnitude <= kMetronomeCeilingKnee)
+        return sample;
+    // A slope of one at the knee, then a smooth approach to full scale.
+    constexpr double headroom = 1. - kMetronomeCeilingKnee;
+    const auto excess = magnitude - kMetronomeCeilingKnee;
+    return std::copysign(kMetronomeCeilingKnee + headroom * excess / (headroom + excess), sample);
+}
 
 bool pinnedLegatoTarget(const LaunchSlot& slot, std::int64_t scene) noexcept {
     return slot.scene == scene && slot.legato && slot.physicalFrames > 0;
@@ -452,11 +475,33 @@ bool Session::configureArrangementLoopRecording(AudioRecordingSpec& options, std
     options.loop = std::move(loop);
     return true;
 }
+void Session::syncInstrumentAwake(std::int64_t track) noexcept {
+    if (track == 0) return;
+    const auto row = std::find_if(model_.tracks.begin(), model_.tracks.end(), [track](const auto& value) {
+        return value.id == track;
+    });
+    const bool awake = row != model_.tracks.end() && (track == selectedTrack_ || recordArmed(*row));
+    for (const auto& entry : entries_) {
+        if (entry.retired || entry.placeholder || entry.trackId != track) continue;
+        auto& node = devices_.nodeAt(entry.hostIndex);
+        node.setInstrumentAwake(awake && node.instance().eventFlow() == EventFlow::Consume);
+    }
+}
+void Session::setSelectedTrack(std::int64_t track) noexcept {
+    if (track == selectedTrack_) return;
+    const auto previous = std::exchange(selectedTrack_, track);
+    syncInstrumentAwake(previous);
+    syncInstrumentAwake(track);
+}
 bool Session::setSelectionArmedTrack(std::int64_t track) {
     if (track == selectionArmedTrack_) return true;
     const auto previous = std::exchange(selectionArmedTrack_, track);
+    syncInstrumentAwake(previous);
+    syncInstrumentAwake(track);
     if (!loaded_ || rebuild()) return true;
     selectionArmedTrack_ = previous;
+    syncInstrumentAwake(previous);
+    syncInstrumentAwake(track);
     return false;
 }
 
@@ -701,15 +746,14 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         rq.exporting = spec_.exporting;
         rq.offline = spec_.offline || spec_.exporting;
         rq.project = &store;
-        if (spec_.exporting) {
-            // SC-479: the export's second set of plug-ins and samples may not
-            // fit beside the playing one. The export then stops and names the
-            // device, instead of ending with an allocator's word or leaving
-            // the device out of the file.
+        if (rq.offline) {
+            // SC-479: a render's separate plug-in instance and samples may
+            // not fit in memory. Keep the device name in the diagnostic.
             try {
                 inst = loader_(rq, err);
             } catch (const std::bad_alloc &) {
-                throw std::runtime_error(e.name + ": there is not enough memory to load it for the export");
+                const auto purpose = rq.exporting ? "the export" : "this offline render";
+                throw std::runtime_error(e.name + ": there is not enough memory to load it for " + purpose);
             }
         } else {
             inst = loader_(rq, err);
@@ -881,6 +925,9 @@ void Session::syncFlags() {
     std::set<std::int64_t> keyed;
     for(const auto& route:model_.routing)
         if(route.enabled && route.kind=="sidechain" && route.dstKind=="device")keyed.insert(route.dstId);
+    std::set<std::int64_t> awakeTracks;
+    for (const auto& track : model_.tracks)
+        if (track.id == selectedTrack_ || recordArmed(track)) awakeTracks.insert(track.id);
     for (Entry& e : entries_) {
         if (e.retired) continue;
         for (const rows::Device& d : model_.devices) {
@@ -891,8 +938,11 @@ void Session::syncFlags() {
             const bool bypassed = e.placeholder || !d.enabled;
             if (node.bypassed() != bypassed) node.setBypassed(bypassed);
             if (node.alwaysProcess() != d.alwaysProcess) node.setAlwaysProcess(d.alwaysProcess);
+            node.setOfflineRender(spec_.offline || spec_.exporting);
             if (const rows::DeviceChain* c = chainOf(d.chainId))
                 e.trackId = c->trackId.value_or(0);
+            node.setInstrumentAwake(!e.placeholder && awakeTracks.contains(e.trackId) &&
+                                    node.instance().eventFlow() == EventFlow::Consume);
             if (!e.placeholder) {
                 syncRoute(e, node.instance());
                 if(!node.instance().configureSidechain(keyed.contains(e.deviceId))) {
@@ -1823,6 +1873,9 @@ bool Session::rebuild() {
     timing->sampleRate = spec_.sampleRate;
     timing->spec = spec_;
     timing->settings=spec_.performanceState ? transportSettings_ : TransportSettings{};
+    const auto& metronome = timing->settings.metronomeOptions;
+    timing->metronomeVoice = {metronome.sound, kMetronomeNominalAmplitude * std::pow(10., metronome.levelDb / 20.),
+                              clickDecay(metronome, spec_.sampleRate)};
     timing->inputSlice.resize(64);
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
@@ -2481,6 +2534,8 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         if(!registered.ok()) {error_=registered.message;return false;}
     }
     spec_ = spec;
+    transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
+                                      ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
     graph_.setDelayCompensation(spec_.delayCompensation);
     stats_ = Stats{};
@@ -4680,54 +4735,47 @@ bool Session::countInTailActive() const noexcept {
            transport_.revision() == countInTailRevision_ &&
            transport_.streamedFrames() < countInTailLag_;
 }
-namespace {
-double clickDecay(MetronomeSound sound, double rate) noexcept {
-    const double seconds = sound == MetronomeSound::Wood ? 0.002 : sound == MetronomeSound::Bell ? 0.016 : 0.004;
-    return std::exp(-1.0 / (seconds * rate));
-}
-}
-void Session::triggerClick(bool accent, MetronomeSound sound) noexcept {
+void Session::triggerClick(bool accent, const MetronomeVoice& voice) noexcept {
+    clickVoice_ = voice;
     clickPhase_ = 0;
-    clickEnvelope_ = 0.2;
-    switch (sound) {
+    clickEnvelope_ = voice.amplitude;
+    switch (voice.sound) {
     case MetronomeSound::Wood: clickFrequency_ = accent ? 1200 : 690; break;
     case MetronomeSound::Bell: clickFrequency_ = accent ? 1280 : 960; break;
     case MetronomeSound::Classic: clickFrequency_ = accent ? 1760 : 880; break;
     }
 }
-double Session::nextClickSample(double rate, double decay, MetronomeSound sound) noexcept {
+double Session::nextClickSample(double rate) noexcept {
     const double fundamental = std::sin(clickPhase_);
     double shape = fundamental;
-    if (sound == MetronomeSound::Wood)
+    if (clickVoice_.sound == MetronomeSound::Wood)
         shape = 0.6 * fundamental - 0.4 * std::sin(3 * clickPhase_);
-    else if (sound == MetronomeSound::Bell)
+    else if (clickVoice_.sound == MetronomeSound::Bell)
         shape = 0.65 * fundamental + 0.25 * std::sin(2 * clickPhase_) + 0.1 * std::sin(3 * clickPhase_);
     clickPhase_ += 2 * std::numbers::pi * clickFrequency_ / rate;
     if (clickPhase_ >= 2 * std::numbers::pi)
         clickPhase_ -= 2 * std::numbers::pi;
-    const double value = shape * clickEnvelope_;
-    clickEnvelope_ *= decay;
+    const double value = softCeilingClick(shape * clickEnvelope_);
+    clickEnvelope_ *= clickVoice_.decay;
     return value;
 }
 // One count-in frame at `heard` frames after the first heard count-in beat;
 // before that beat it only carries the (silent) envelope on.
-double Session::countInClick(std::int64_t heard, double rate, double decay, MetronomeSound sound) noexcept {
+double Session::countInClick(std::int64_t heard, const TimingView& timing) noexcept {
     if (heard >= 0) {
         const auto beat = static_cast<std::int64_t>(
             std::llround(static_cast<double>(heard) / countInBeatSamples_));
         const auto boundary = static_cast<std::int64_t>(
             std::llround(static_cast<double>(beat) * countInBeatSamples_));
         if (heard == boundary)
-            triggerClick(beat % countInBeatsPerBar_ == 0, sound);
+            triggerClick(beat % countInBeatsPerBar_ == 0, timing.metronomeVoice);
     }
-    return nextClickSample(rate, decay, sound);
+    return nextClickSample(timing.sampleRate);
 }
 void Session::renderCountIn(const TimingView &timing, const AudioIo &io) noexcept {
     const auto heard = transport_.countInElapsed() - countInLag(graph_.renderedLatency());
-    const auto sound = timing.settings.metronomeOptions.sound;
-    const double decay = clickDecay(sound, timing.sampleRate);
     for (std::int32_t frame = 0; frame < io.frames; ++frame) {
-        const double value = countInClick(heard + frame, timing.sampleRate, decay, sound);
+        const double value = countInClick(heard + frame, timing);
         for (std::int32_t channel = 0; channel < io.numOut; ++channel) {
             if (io.out && io.out[channel])
                 io.out[channel][frame] += static_cast<float>(value);
@@ -4768,7 +4816,6 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
     const auto& tempo=timing.tempo;const double rate=timing.sampleRate;
     const auto latency=graph_.renderedLatency();
     const auto options = timing.settings.metronomeOptions;
-    const double decay = clickDecay(options.sound, rate);
     const auto captureEdges = std::span{clickCaptureEdges_}.first(options.recordingOnly ? clickCaptureEdgeCount_ : 0);
     auto edge = captureEdges.begin();
     bool clickAllowed = !options.recordingOnly;
@@ -4785,7 +4832,7 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
         if(sample<0 && tail && heard+i<countInTailTotal_) {
             // The compensated program is not heard yet: the count-in's last
             // clicks and their decay play on, on the count-in grid.
-            const double click=countInClick(heard+i,rate,decay,options.sound);
+            const double click=countInClick(heard+i,timing);
             for(std::int32_t c=0;c<std::min<std::int32_t>(io.numOut,2);++c) {
                 if(io.out && io.out[c])io.out[c][i]+=static_cast<float>(click);
                 if(io.out64 && io.out64[c])io.out64[c][i]+=click;
@@ -4829,8 +4876,8 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
         const bool adjacent = clickWasPlaying_ && sample > 0 && clickLastSample_ == sample - 1;
         const bool atBoundary = std::abs(static_cast<double>(sample) - boundary) <= 1.01;
         if ((adjacent && beatTick != clickLastBeat_) || (!adjacent && atBoundary))
-            triggerClick(accented, options.sound);
-        const double click = nextClickSample(rate, decay, options.sound);
+            triggerClick(accented, timing.metronomeVoice);
+        const double click = nextClickSample(rate);
         if (clickEnvelope_ < 1e-12) clickEnvelope_ = 0;
         // Default Cue pair until the separate Cue Out routing (N23) is built.
         for(std::int32_t c=0;c<std::min<std::int32_t>(io.numOut,2);++c) {

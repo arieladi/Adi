@@ -223,7 +223,7 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
     bool midi=false,audio=false,extraction=false,fadeOrVolume=false;
@@ -236,7 +236,8 @@ void validDuplicate(const Payload& payload) {
             if(detail::signedInteger(row.at("id"))!=id)throw std::runtime_error("duplicate clip id differs");
             ++roots;midi=row.at("kind")=="midi";audio=row.at("kind")=="audio";
         } else {
-            if(detail::signedInteger(row.at("clip_id"))!=id)throw std::runtime_error("duplicate child belongs to another clip");
+            if(detail::signedInteger(row.at(table=="extensions"?"scope_id":"clip_id"))!=id)
+                throw std::runtime_error("duplicate child belongs to another clip");
             extraction|=table==pitchExtractions;
             fadeOrVolume|=table==clip_volume::kTable || table==clip_fade_shapes::kTable;
         }
@@ -299,7 +300,7 @@ void validSplit(const Payload& payload,bool joining) {
             throw std::runtime_error("fade shape ownership requires an audio clip");
         if(table=="clips")continue;
         for(const auto* row:{&change.at("before"),&change.at("after")})if(!row->is_null()) {
-            const auto owner=detail::signedInteger(row->at("clip_id"));
+            const auto owner=detail::signedInteger(row->at(table=="extensions"?"scope_id":"clip_id"));
             if(owner!=id && !createdOwner(owner))throw std::runtime_error("split child belongs to another clip");
             if(owner==id && table!="clip_playback_details" && table!="clip_warp_fade_domains" && table!=clip_volume::kTable)
                 throw std::runtime_error("split cannot rewrite the original material");
@@ -314,7 +315,7 @@ void validSplit(const Payload& payload,bool joining) {
                 throw std::runtime_error("split must preserve the original clip volume curve");
             continue;
         }
-        if(before.is_object() && after.is_object() && detail::signedInteger(before.at("clip_id"))==id)
+        if(before.is_object() && after.is_object() && detail::signedInteger(before.at(table=="extensions"?"scope_id":"clip_id"))==id)
             for(auto it=before.begin();it!=before.end();++it)
                 if(!clocks.contains(it.key()) && after.at(it.key())!=it.value())
                     throw std::runtime_error("split cannot rewrite unrelated playback details");

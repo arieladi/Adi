@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -88,13 +89,51 @@ void testTimeline() {
           "each project has exactly one database with a safe filename");
 }
 
+// A child reports a failed append on its standard output, which the parent
+// prints: which append failed, after how long, and the log's own reason.
 int appendAsChild(const fs::path& directory, std::string_view child) {
+    const auto start = std::chrono::steady_clock::now();
     AgentLog log(directory);
     for (int number = 0; number < 8; ++number) {
         const auto id = std::string(child) + "-" + std::to_string(number);
-        if (!log.append(kProject, {AgentLogKind::Request, id, "concurrent write"})) return 3;
+        std::string why;
+        if (!log.append(kProject, {AgentLogKind::Request, id, "concurrent write"}, &why)) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            std::printf("append %d of 8 failed after %lld ms: %s\n", number + 1,
+                        static_cast<long long>(elapsed.count()), why.c_str());
+            std::fflush(stdout);
+            return 3;
+        }
     }
     return 0;
+}
+
+const char* statusName(adi::scan::ProcessStatus status) {
+    using adi::scan::ProcessStatus;
+    switch (status) {
+    case ProcessStatus::Invalid: return "invalid";
+    case ProcessStatus::CallbackRefused: return "refused";
+    case ProcessStatus::LaunchFailed: return "launch failed";
+    case ProcessStatus::Exited: return "exited";
+    case ProcessStatus::Crashed: return "ended by a signal";
+    case ProcessStatus::TimedOut: return "timed out";
+    case ProcessStatus::Cancelled: return "cancelled";
+    case ProcessStatus::OutputLimit: return "output limit";
+    case ProcessStatus::IoFailed: return "wait or read failed";
+    }
+    return "unknown";
+}
+
+// Say why a child writer failed: how it ended and what it printed.
+void describeChild(std::string_view name, const adi::scan::ProcessResult& result) {
+    if (result.succeeded()) return;
+    std::printf("    child %.*s: %s, exit code %lld, signal %d, system error %u\n",
+                static_cast<int>(name.size()), name.data(), statusName(result.status),
+                static_cast<long long>(result.exitCode), result.signal, static_cast<unsigned>(result.osError));
+    if (!result.output.empty())
+        std::printf("    child %.*s said: %s", static_cast<int>(name.size()), name.data(), result.output.c_str());
+    if (!result.output.empty() && result.output.back() != '\n') std::puts("");
 }
 
 void testConcurrentProcesses(const fs::path& executable) {
@@ -111,8 +150,20 @@ void testConcurrentProcesses(const fs::path& executable) {
     const auto b = second.get();
     const auto c = third.get();
     check(a.succeeded() && b.succeeded() && c.succeeded(), "all three child writers append successfully");
+    describeChild("first", a);
+    describeChild("second", b);
+    describeChild("third", c);
     const auto rows = AgentLog(directory).read(kProject);
     check(rows && rows->size() == 24, "competing processes lose no entries");
+    if (rows && rows->size() != 24) {
+        constexpr std::array<std::string_view, 3> prefixes{"first-", "second-", "third-"};
+        std::array<int, 3> counts{};
+        for (const auto& row : *rows)
+            for (std::size_t i = 0; i < prefixes.size(); ++i)
+                if (row.event.id.starts_with(prefixes[i])) ++counts[i];
+        std::printf("    %zu entries: %d from first, %d from second, %d from third\n", rows->size(),
+                    counts[0], counts[1], counts[2]);
+    }
     if (!rows) return;
     std::set<std::string> ids;
     std::int64_t last = 0;

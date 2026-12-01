@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -10,7 +11,8 @@
 
 namespace adi::render {
 enum class HeavyJobPhase { preparing, loadingDevices, buildingGraph, rendering, finalizing };
-enum class HeavyJobPlayback { unrestricted, stoppedOnly };
+enum class HeavyJobPlayback { unrestricted, stoppedOnly, foregroundExport };
+class LivePlaybackReservation;
 
 struct HeavyJobStatus {
     std::string label;
@@ -27,6 +29,7 @@ class HeavyJobLease {
 public:
     ~HeavyJobLease();
     [[nodiscard]] bool blocksPlayback() const noexcept { return stoppedOnly_; }
+    [[nodiscard]] bool readyForRender() const noexcept;
     [[nodiscard]] std::stop_token stopToken() const noexcept { return stop_.get_token(); }
     void requestStop() noexcept { stop_.request_stop(); }
     [[nodiscard]] HeavyJobStatus status() const;
@@ -35,7 +38,8 @@ public:
     void setProgress(double fraction);
 
 private:
-    friend std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string, HeavyJobPlayback);
+    friend std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string, HeavyJobPlayback,
+                                                          const LivePlaybackReservation*);
     explicit HeavyJobLease(std::string label);
 
     mutable std::mutex mutex_;
@@ -44,8 +48,11 @@ private:
     bool stoppedOnly_ = false;
 };
 
+// Foreground export can reserve stopped playback while its own driver is
+// still rolling, then waits for readyForRender() after acknowledging Stop.
 [[nodiscard]] std::shared_ptr<HeavyJobLease> tryStartHeavyJob(
-    std::string label, HeavyJobPlayback playback = HeavyJobPlayback::unrestricted);
+    std::string label, HeavyJobPlayback playback = HeavyJobPlayback::unrestricted,
+    const LivePlaybackReservation* exportDriver = nullptr);
 [[nodiscard]] bool heavyJobBlocksPlayback() noexcept;
 
 // Kept by a live document from Play/Count-In admission until Stop. Only the
@@ -60,9 +67,11 @@ public:
 
     [[nodiscard]] bool tryAcquire() noexcept;
     void release() noexcept;
+    // Owner observation after new reservations have been blocked globally.
+    [[nodiscard]] bool active() const noexcept { return active_.load(std::memory_order_acquire); }
 
 private:
-    bool active_ = false;
+    std::atomic<bool> active_{false};
 };
 // Observers can cancel the job they displayed without retaining admission.
 [[nodiscard]] std::weak_ptr<HeavyJobLease> currentHeavyJobLease();

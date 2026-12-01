@@ -25,6 +25,11 @@ TransportSettings readTransportSettings(const Store& store) {
                 if (const auto item = value.find("sound"); item != value.end() && item->is_number_integer() &&
                     *item >= 0 && *item <= static_cast<int>(MetronomeSound::Bell))
                     result.metronomeOptions.sound = static_cast<MetronomeSound>(item->get<int>());
+                if (const auto item = value.find("levelDb"); item != value.end() && item->is_number()) {
+                    const auto levelDb = item->get<double>();
+                    if (validMetronomeLevelDb(levelDb))
+                        result.metronomeOptions.levelDb = levelDb;
+                }
             } else if (rows.getColumn(0).getString() == "transport.loopEnabled") {
                 if (value.is_boolean()) loopEnabled = value.get<bool>();
             } else if (rows.getColumn(0).getString() == "transport.countIn") {
