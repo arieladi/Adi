@@ -34,6 +34,8 @@ Main already carries the SC-186 fragment repair (`fcae7a1bd`), SC-187 Insert Sil
 - Windows MSVC Step 7 at `b732dfd3b`: the root window and UI test targets built with `ADI_WERROR=ON`. The software-render test step failed, four Export checks passed, and the native window probe was skipped. [Windows job](https://github.com/arieladi/Adi/actions/runs/46728035892/job/142932107936)
 - Local Linux Step 7 at `b732dfd3b`: 6,439/6,440 shell checks passed. Legato produced both expected durations. The test expected two journal operations, and main's scalar gesture path stores one batch per clip. The current head changes only the shell fixture and checks both durations across a single Undo and a single Redo. [Step 7 rerun](https://github.com/arieladi/Adi/actions/runs/46746714499)
 - Local Linux Step 7 shell at `d44ac3de7` passed 6,444/6,444 checks in 95.70 seconds. The full Linux GCC Debug headless run on the same head passed 387/387 suites in 1,003.45 seconds, with zero failures, skips or disabled suites. Link passed within that run in 8.85 seconds.
+- Hosted Linux Step 7 at `d44ac3de7` built with warnings as errors and passed 27/27 UI suites. [Ubuntu job](https://github.com/arieladi/Adi/actions/runs/46746714499/job/142998517401)
+- Clang 19 on Linux passed syntax-only checks for all 26 changed C++ translation units using the UI build flags. The exact macOS Step 7 job failed at build, with no suites run. GitHub reports exit 1 and Cloud returned HTTP 403 for the redirected compiler log. [macOS job](https://github.com/arieladi/Adi/actions/runs/46746714499/job/142998517112)
 - The earlier SC-450 head `aede83de7` passed the 27 Linux Step 7 UI suites. [Linux job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877427)
 - [First SC-450 Windows job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877198) failed at build, with zero suites run. The GitHub API reported exit 2. The redirected compiler log was blocked in Cloud. A shadowing name in the new code and the separately documented SC-232 test shadowing name were corrected in the current chain. The first run alone does not identify the Windows compiler diagnostic.
 - Linux compiler preflights passed the integrated Session, transport, ProjectDocument, track image, store, project files, migration and recording test translation units. The earlier UI preflight caught a duplicate declaration in SC-372 and the migration fixture's deduced return type. Both were corrected. The integrated arrangement, clip editor, app and shell fixture then passed their individual preflights before the last routing changes.
@@ -57,6 +59,8 @@ The shell checks are reported as one suite. These are the fixtures behind each r
 | SC-276 and SC-404 | Shell, fake input retirement and distinct fake outputs for retry. |
 
 ## For win
+
+- The macOS UI build needs its compiler diagnostic before landing. The Actions job linked above has the log. The Cloud draft includes the exact log host for review.
 
 - SC-372. Verify the physical Menu key on hardware. The software-peer fixture exercises the key state and the Shift+F10 route.
 
