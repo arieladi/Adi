@@ -11779,6 +11779,18 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
           "the Mix View puts the show control away with the rest of the Arrangement");
     check(root.setMixView(false, false) && hidden() && reachable(leftSpot) && root.keyPressed(key) && shown(),
           "back in the Arrangement the control is there again, and the key opens the Browser");
+
+    // A window narrower than the stored widths and the arrangement's floor together (316 + 221 + 240)
+    // still lets the Browser open again: the layout squeezes both side panels toward their minima.
+    root.setSize(700, 900);
+    check(root.browser.isVisible() && !root.browserShow.isVisible(), "the Browser is open in a narrow window");
+    check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(!root.browserArea().isEmpty() && root.browser.isVisible() && !root.browserShow.isVisible() &&
+              root.arrangement.getWidth() > 0 && root.state().panels.find(Panel::Browser)->width == 316,
+          "its button opens it again, at its stored width squeezed to fit, the stored width kept");
+    check(root.keyPressed(key) && hidden() && root.keyPressed(key) && !root.browserArea().isEmpty(),
+          "and so does Ctrl/Cmd+Alt+B");
 }
 void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

@@ -144,14 +144,18 @@ public:
 
     /// Collapse or expand a panel. Always allowed in the collapsing direction --
     /// it only ever gives width back -- and refused when expanding would not
-    /// fit, for the same reason as `setWidth`.
+    /// fit even with every shown panel at its own minimum (`fits`, d3). The
+    /// window squeezes the stored widths down to the minima when it is narrow,
+    /// so a stored width the window no longer has room for must not keep a
+    /// hidden panel hidden: that read the Browser as unopenable once the window
+    /// had shrunk after the width was chosen.
     LayoutRefusal setCollapsed(Panel p, bool collapsed, int totalWidth) {
         const auto i = slotOf(p);
         if (i == npos) return {true, "That panel is not in the layout."};
 
         auto candidate = *this;
         candidate.slots_[i].collapsed = collapsed;
-        if (!collapsed && candidate.arrangementWidth(totalWidth) < arrangementMin_) {
+        if (!collapsed && candidate.fits(totalWidth)) {
             return {true, "There is not enough room to show that panel."};
         }
         slots_ = std::move(candidate.slots_);
