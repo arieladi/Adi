@@ -4125,16 +4125,21 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
         // Keep the first audible block at the held playhead. A source that
         // has already failed is silent and cannot hold otherwise valid clips.
         return block.sourcesReadyAt(sample, io.frames, true);
-    }, admit);
+    }, admit, [&block](std::int64_t tick) noexcept { return block.sampleAtTick(tick); });
+    const bool playingSelection = transport.playing() && transport.playbackRemaining() > 0;
     (void)block.process(io, captureReady_.load(std::memory_order_acquire));
-    mailbox_.publish(transport, block.countInPosition());
+    mailbox_.publish(transport, block.countInPosition(), playingSelection && !transport.playing());
     if (!rolling())
         playbackActivity_.release();
 }
 void ProjectDocument::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
     auto block = session_.beginRender();
+    const auto &transport = session_.transport();
+    const bool playingSelection = transport.playing() && transport.playbackRemaining() > 0;
     block.processDropout(streamStart, frames, captureReady_.load(std::memory_order_acquire));
-    mailbox_.publish(session_.transport(), block.countInPosition());
+    mailbox_.publish(transport, block.countInPosition(), playingSelection && !transport.playing());
+    if (!transport.playing() && transport.countInRemaining() == 0)
+        playbackActivity_.release();
 }
 RecordStates ProjectDocument::recordStates() const {
     RecordStates out;

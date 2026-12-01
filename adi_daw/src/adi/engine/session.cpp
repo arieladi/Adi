@@ -4058,6 +4058,7 @@ void Session::publishDriverClock() noexcept {
     driverLoopEnd_.store(transport_.looping() ? transport_.loopEnd() : 0);
     driverRevision_.store(transport_.revision());
     driverPlaying_.store(transport_.playing());
+    driverSelectionPlayback_.store(transport_.playbackRemaining() > 0);
     driverClockSequence_.fetch_add(1);
 }
 bool Session::readDriverClock(DriverClock& result) const noexcept {
@@ -4071,6 +4072,7 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
         candidate.loopEnd = driverLoopEnd_.load();
         candidate.revision = driverRevision_.load();
         candidate.playing = driverPlaying_.load();
+        candidate.selectionPlayback = driverSelectionPlayback_.load();
         if (driverClockSequence_.load() == before) { result = candidate; return true; }
     }
     return false;
@@ -4090,10 +4092,11 @@ void Session::primeWhilePlaying(ClipPlayback& clips, const TimingView& timing) {
     if (driverClockSequence_.load() == 0 || !readDriverClock(clock)) return;
     Transport requested;
     requested.locate(clock.sample);
-    if (timing.settings.hasLoop) requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
+    if (timing.settings.hasLoop && !clock.selectionPlayback)
+        requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
     requested.play();
     constexpr auto timeout = std::chrono::milliseconds(100);
-    if (!timing.settings.hasLoop || !timing.settings.loopEnabled) {
+    if (!requested.looping()) {
         (void)clips.primeAt(requested, timeout, false);
         return;
     }
@@ -4155,7 +4158,12 @@ bool Session::RenderBlock::sourcesReadyAt(std::int64_t sample, std::int32_t fram
                                          bool allowFailedSources) const noexcept {
     if (sample < 0) return false;
     Transport requested = session_.transport_; // this is the single driver, not the owner
+    const auto selectionLength = sample == requested.position() ? requested.playbackRemaining() : 0;
     requested.locate(sample);
+    if (selectionLength > 0) {
+        requested.setPlaybackEnd(sample + selectionLength);
+        frames = static_cast<std::int32_t>(std::min<std::int64_t>(frames, selectionLength));
+    }
     requested.play();
     return sourcesReady(requested, frames, allowFailedSources);
 }
@@ -4299,7 +4307,10 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
     const auto& transport = session_.transport_;
     const auto remaining = transport.countInRemaining();
-    const auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);
+    auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);
+    const auto selectionRemaining = transport.playing() ? transport.playbackRemaining() : 0;
+    if (selectionRemaining > 0 && selectionRemaining < prefix)
+        prefix = static_cast<std::int32_t>(selectionRemaining);
     if ((remaining > 0 || prefix < io.frames) && timing &&
         (static_cast<std::size_t>(io.numIn) > timing->inputSlice.size() ||
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||

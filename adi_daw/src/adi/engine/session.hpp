@@ -316,6 +316,7 @@ public:
         std::int64_t sample = 0, streamedFrames = 0, loopBegin = 0, loopEnd = 0;
         std::uint64_t revision = 0;
         bool playing = false;
+        bool selectionPlayback = false;
     };
     bool readDriverClock(DriverClock&) const noexcept; // bounded owner observation
 
@@ -841,7 +842,7 @@ private:
     void primeWhilePlaying(ClipPlayback&, const TimingView&); // owner, an unpublished candidate only; stopped too (B12)
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
     std::atomic<std::int64_t> driverSample_{0}, driverStreamed_{0}, driverLoopBegin_{0}, driverLoopEnd_{0};
-    std::atomic<bool> driverPlaying_{false};
+    std::atomic<bool> driverPlaying_{false}, driverSelectionPlayback_{false};
     std::atomic<bool> recordingForDevices_{false}; // SC-333
     bool loopApplied_=false,loopOn_=false;
     std::int64_t loopBegin_=0,loopEnd_=0;

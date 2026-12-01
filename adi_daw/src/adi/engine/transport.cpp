@@ -5,6 +5,7 @@
 namespace adi::engine {
 void Transport::locate(std::int64_t sample) noexcept {
     countInLeft_ = 0;
+    playbackEnd_ = -1;
     position_ = std::max<std::int64_t>(0, sample);
     streamed_ = 0;
     firstWrap_ = -1;
@@ -82,6 +83,7 @@ std::int64_t Transport::contiguousFrames(std::int64_t offset, std::int64_t count
 }
 void Transport::countIn(std::int64_t frames) noexcept {
     if (playbackBlocker_ && playbackBlocker_()) return;
+    playbackEnd_ = -1;
     countInTotal_ = countInLeft_ = std::max<std::int64_t>(0, frames);
     playing_ = countInLeft_ == 0;
     streamed_ = 0;
@@ -103,6 +105,12 @@ void Transport::advance(std::int32_t frames) noexcept {
         ++revision_;
     }
     if (playing_ && frames > 0) {
+        if (const auto remaining = playbackRemaining(); remaining > 0 && frames >= remaining) {
+            position_ = playbackEnd_;
+            streamed_ += std::min(remaining, std::numeric_limits<std::int64_t>::max() - streamed_);
+            play(false);
+            return;
+        }
         if (looping() && firstWrap_ < 0) {
             const auto toWrap = end_ - position_;
             if (frames >= toWrap)

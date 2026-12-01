@@ -428,6 +428,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"arrangement.next-locator", "Arrangement"}, // NextLocator
         {"options.chase-midi-notes", "Options"}, // ChaseMidiNotes
         {"navigate.focus-clip-panels", "Navigate"}, // FocusClipPanels
+        {"transport.play-selection", "Transport"}, // PlaySelection
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -687,7 +688,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -734,6 +735,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case BrowserForward:
         info.addDefaultKeypress(']', cmd);
         info.setActive(active_ != nullptr && active_->browser.canGoForward());
+        break;
+    case PlaySelection: // Live 12 manual 42.20: stop playback at the end of the selection.
+#if JUCE_MAC
+        info.addDefaultKeypress(juce::KeyPress::spaceKey, alt);
+#else
+        info.addDefaultKeypress(juce::KeyPress::spaceKey, cmd);
+#endif
+        info.setActive(active_ != nullptr && active_->playbackSelection().has_value());
         break;
     case Undo:
         info.addDefaultKeypress('z', cmd);
@@ -3848,6 +3857,26 @@ bool AdiRootComponent::canTimeCommand(int id) const {
     if (id == AppCommands::InsertSilence && sel.marked && promptInsertSilence)
         return true;
     return sel.start != sel.end;
+}
+std::optional<std::pair<std::int64_t, std::int64_t>> AdiRootComponent::playbackSelection() const {
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    auto from = std::min(sel.start, sel.end);
+    auto to = std::max(sel.start, sel.end);
+    if (!sel.pickedClips.empty()) {
+        for (const auto &track : reader().tracks())
+            if (track)
+                for (const auto &clip : track->clips)
+                    if (clip && geo.clipSelected(clip->id)) {
+                        from = std::min(from, clip->posTicks);
+                        to = std::max(to, clip->posTicks + clip->lengthTicks);
+                    }
+    } else if (sel.clip != 0 && sel.marked && sel.insert >= from && sel.insert < to) {
+        from = sel.insert;
+    }
+    if (from < 0 || to <= from)
+        return std::nullopt;
+    return std::pair{from, to};
 }
 bool AdiRootComponent::insertSilence(std::int64_t at, std::int64_t length) {
     if (at < 0 || length <= 0 || at > std::numeric_limits<std::int64_t>::max() - length)
@@ -6998,6 +7027,26 @@ bool AdiRootComponent::command(int id) {
     // current store/history state on arrival, even when this window is a frame behind.
     bool recordStartRefused = false;
     switch (id) {
+    case AppCommands::PlaySelection: {
+        const auto range = playbackSelection();
+        if (!range)
+            return fail("Select a clip or a range of time first.");
+        if (isRecording())
+            return fail("Stop recording before playing the selection.");
+        if (mailbox_.playbackBlocked())
+            return fail("Wait for the background render before starting playback.");
+        if (!mailbox_.hasRoom())
+            return fail("Transport command queue is full");
+        OpRequest request;
+        request.opType = "transport.play";
+        request.payload = Payload::object();
+        const auto result = submitter_.submit(std::move(request));
+        if (!result)
+            return fail(result.error);
+        if (!mailbox_.post(TransportMailbox::Command::PlaySelection, range->first, range->second))
+            return fail("The transport could not start selection playback.");
+        break;
+    }
     case AppCommands::PlayStop:
     case AppCommands::Stop:
     case AppCommands::ContinuePlay: {

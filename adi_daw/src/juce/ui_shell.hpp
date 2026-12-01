@@ -223,7 +223,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         NextLocator,
         ChaseMidiNotes, // Live's Options > Chase MIDI Notes (SC-232)
         FocusClipPanels,
-        LastId = FocusClipPanels
+        PlaySelection,
+        LastId = PlaySelection
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -960,6 +961,7 @@ class AdiRootComponent final : public juce::Component,
     // says whether there is something to act on.
     bool timeCommand(int commandId);
     bool canTimeCommand(int commandId) const;
+    std::optional<std::pair<std::int64_t, std::int64_t>> playbackSelection() const;
     bool insertSilence(std::int64_t at, std::int64_t length);
     // The rate an edit's seconds and ticks convert at: the device's, else the project's.
     double editRate() const noexcept;

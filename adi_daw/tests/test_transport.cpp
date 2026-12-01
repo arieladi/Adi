@@ -110,6 +110,30 @@ void saturation() {
     check(t.sampleAt(-7) == max - 5, "a negative offset is read as 0");
 }
 
+void boundedPlayback() {
+    Transport t;
+    t.loop(30, 60, true);
+    t.locate(80);
+    t.setPlaybackEnd(103);
+    t.play();
+    check(!t.looping() && t.sampleAt(0) == 80 && t.playbackRemaining() == 23,
+          "SC-373: selection starts on the linear timeline with the loop enabled");
+    t.retimeLoop(40, 70, true);
+    t.advance(19);
+    check(t.position() == 99 && t.playing() && t.playbackRemaining() == 4,
+          "SC-373: retiming the loop preserves the selection run");
+    t.advance(16);
+    check(!t.playing() && t.position() == 103 && !t.looping() && t.loopBegin() == 40 && t.loopEnd() == 70,
+          "SC-373: a straddling block stops at the end and retains the authored brace");
+    t.locate(82);
+    t.setPlaybackEnd(90);
+    t.play();
+    t.locate(45);
+    t.advance(30);
+    check(t.playing() && t.position() == 45 && t.playbackRemaining() == 0,
+          "SC-373: an explicit seek cancels the selection end and resumes the normal loop");
+}
+
 // Every combination in a small box, against the walking model: begin 0..12,
 // end 0..16, position 0..40, offsets and counts 0..40. Both sides of every
 // boundary (at the loop end, one before, one after, far past) are inside it.
@@ -212,6 +236,7 @@ int main() {
     pastTheEnd();
     stoppedAndEmptyAdvance();
     saturation();
+    boundedPlayback();
     againstTheModel();
     advanceComposes();
     authoredRamps();
