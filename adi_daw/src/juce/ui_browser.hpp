@@ -163,6 +163,11 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void choose(int);
     // Selects this exact sample, with a temporary Current Project row for an unindexed source.
     void revealSample(std::filesystem::path);
+    // SC-470 (ADR-0275 d3): an exported file in the Browser, at its folder: the Place that holds it chosen, its
+    // folders opened down to it and the file selected. A file the index has not reached yet is selected when
+    // the rescan it asks for comes in (its folder until then). Outside every Place, the file is shown as an
+    // unindexed source is, under Current Project. Its folder on the computer is the row's own right-click.
+    void revealExported(std::filesystem::path);
     std::function<void()> requestAddFolder;
     std::function<void(std::span<const std::filesystem::path>)> addFolders;
     std::function<void(const std::filesystem::path &)> removeFolder;
@@ -348,6 +353,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const BrowserLibrarySnapshot> library_;
     std::shared_ptr<const BrowserLibrarySnapshot> projectLibrary_;
     std::optional<LibraryFile> revealedSample_;
+    std::optional<std::filesystem::path> pendingExported_; // an export to select when the index has it
+    bool selectExported(const std::filesystem::path &);
     std::map<std::string, std::set<std::filesystem::path>> openFolders_;
     std::set<std::string, std::less<>> openGroups_;
     bool ready_ = false;

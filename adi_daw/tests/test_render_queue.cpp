@@ -397,6 +397,17 @@ void missingSources() {
           "foreground export uses the plugin name when a bypassed device has no row name");
     check(notices == missingPlugin.warnings && !startedBeforeNotice,
           "foreground export names a bypassed device before writing PCM");
+    {
+        // ADR-0270 d2: the Export page names the same device before the export starts, by the render's filter.
+        engine::Session playing;
+        const auto spec = f.job("names-before-start").session;
+        check(playing.load(*f.store, {}, spec), "the playing session loads with the effect unavailable");
+        const std::vector<Source> mix{Source{0, engine::OfflineTap::PostFader}};
+        const std::vector<Source> other{Source{2, engine::OfflineTap::PostFader}};
+        const auto named = unavailableForExport(playing, mix);
+        check(named.size() == 1 && named.front().find("Delay") != std::string::npos && unavailableForExport(playing, other).empty(),
+              "ADR-0270 d2: the page names the unavailable effect the mix plays through, and not for another track");
+    }
     Control background;
     background.offlineAdmission = OfflineAdmission::Background;
     const auto blocked = renderWav(f.job("missing-in-background"), {}, background);
