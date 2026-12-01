@@ -434,6 +434,24 @@ bool eraseFile(const fs::path& file) {
     return syncFile(directory.handle, true);
 }
 
+// macOS can fail a plain open(O_CREAT) with ENOENT while another process is
+// creating the same name, although the folder exists (seen on APFS when
+// several agent-log writers start at once). An exclusive create cannot lose
+// that race: it either makes the file or reports EEXIST, and then the file is
+// opened as an existing one. A file removed between the two steps is retried.
+int openLockFile(int directory, const fs::path& name, bool create) {
+    constexpr int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    if (!create) return ::openat(directory, name.c_str(), flags);
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        const int made = ::openat(directory, name.c_str(), flags | O_CREAT | O_EXCL, 0600);
+        if (made >= 0 || errno != EEXIST) return made;
+        const int existing = ::openat(directory, name.c_str(), flags);
+        if (existing >= 0 || errno != ENOENT) return existing;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
 PrivateFileLockAttempt tryLock(const fs::path& file, bool create) {
     const auto folder = file.parent_path();
     if (create && !makeDirectory(folder)) return {};
@@ -442,8 +460,7 @@ PrivateFileLockAttempt tryLock(const fs::path& file, bool create) {
 
     auto lock = file.filename();
     lock += ".lock";
-    const int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (create ? O_CREAT : 0);
-    NativeFile guard(::openat(directory.handle, lock.c_str(), flags, 0600));
+    NativeFile guard(openLockFile(directory.handle, lock, create));
     if (!guard || !verifies(guard.handle, false)) return {};
     int status;
     do { status = ::flock(guard.handle, LOCK_EX | LOCK_NB); } while (status < 0 && errno == EINTR);
