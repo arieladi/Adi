@@ -4,16 +4,20 @@
 // clip, after a fresh load, toggling the metronome, changing its sound and level, moving the loop,
 // and a mixer fader drag (the director's report of 1 December: a click heard once, then silence).
 #include "adi/audio/wav_file.hpp"
+#include "adi/engine/session.hpp"
 #include "adi/gesture_producers.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/store.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -61,8 +65,53 @@ fs::path writeProgram(const fs::path &folder) {
     return wav;
 }
 
+// A plug-in on Main that delays its input by `delay` frames and reports it, as a look-ahead
+// limiter does. The click then waits for the compensated program.
+struct LatentDevice final : device::DeviceInstance {
+    device::DeviceIdentity identity_;
+    std::int32_t delay;
+    std::array<std::vector<float>, 2> ring;
+    std::size_t at = 0;
+    explicit LatentDevice(std::int32_t frames) : delay(frames) {
+        identity_.format = "internal";
+        identity_.uid = "metronome-latent-fixture";
+        identity_.name = "Latent fixture";
+        for (auto &lane : ring) lane.assign(static_cast<std::size_t>(frames), 0.f);
+    }
+    const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    std::int32_t latencySamples() const noexcept override { return delay; }
+    void prepare(double, std::int32_t) override {
+        for (auto &lane : ring) std::fill(lane.begin(), lane.end(), 0.f);
+        at = 0;
+    }
+    void process(const engine::NodeIo &io) noexcept override {
+        for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
+            for (int c = 0; c < io.channels; ++c) {
+                auto &cell = ring[static_cast<std::size_t>(std::min(c, 1))][at];
+                const float input = io.in && io.in[c] ? io.in[c][i] : 0.f;
+                io.out[c][i] = cell;
+                if (c < 2) cell = input;
+            }
+            at = (at + 1) % ring[0].size();
+        }
+    }
+};
+
+// Put the latent plug-in on Main of a closed song.
+void addLatentMain(const fs::path &path) {
+    StoreError error{};
+    auto store = Store::open(path, error);
+    require(store != nullptr, "open the song to add a latent plug-in");
+    const auto master = store->db().execAndGet("SELECT id FROM tracks WHERE kind='master'").getInt64();
+    store->db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(901,'internal','metronome-latent-fixture','Latent');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(902," + std::to_string(master) + ");"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(903,902,0,901,'Latent')");
+}
+
 struct Song {
     fs::path path;
+    std::int32_t latency = 0;
     std::unique_ptr<ui::ProjectDocument> document;
     std::array<float, kFrames> left{}, right{};
     float *out[2]{left.data(), right.data()};
@@ -72,7 +121,12 @@ struct Song {
     ui::ProjectDocument &doc() { return *document; }
     void open(bool create) {
         std::string error;
-        document = ui::ProjectDocument::open(path, create, {}, error);
+        engine::DeviceLoader loader;
+        if (latency > 0)
+            loader = [frames = latency](const engine::DeviceRequest &, std::string &) {
+                return std::make_unique<LatentDevice>(frames);
+            };
+        document = ui::ProjectDocument::open(path, create, std::move(loader), error);
         require(document != nullptr, "open " + path.filename().string() + ": " + error);
         document->prepare(kRate, kFrames);
     }
@@ -98,8 +152,12 @@ struct Song {
         io.streamTimeSamples += kFrames;
     }
     // Play from `start` as the window does, and keep `frames` of the left output from the first
-    // rolling block on. The frame timer runs about every 85 ms of audio, as it would beside it.
-    std::vector<float> play(std::int64_t start, std::int64_t frames) {
+    // rolling block on, less its first `skip` frames (a start between beats). The frame timer runs
+    // about every 85 ms of audio, as it would beside it.
+    // With a latent plug-in the first beat is heard `latency` frames after the start.
+    std::vector<float> play(std::int64_t start, std::int64_t frames, std::int64_t skip = 0) {
+        skip += latency;
+        frames += skip;
         (void)document->mailbox().post(Command::Stop);
         block();
         require(document->mailbox().post(Command::Locate, start) && document->mailbox().post(Command::Play),
@@ -120,6 +178,7 @@ struct Song {
             if (waited % 8 == 7) tick();
         }
         heard.resize(static_cast<std::size_t>(frames));
+        heard.erase(heard.begin(), heard.begin() + static_cast<std::ptrdiff_t>(skip));
         return heard;
     }
 };
@@ -148,10 +207,11 @@ void expectClicks(const std::vector<float> &audio, double amplitude, const std::
               std::to_string(amplitude) + " (peaks" + peaks + ")");
 }
 
-void run(const fs::path &folder, bool withClip) {
-    const auto name = std::string(withClip ? "song with a clip" : "empty song");
+void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
+    auto name = std::string(withClip ? "song with a clip" : "empty song");
+    if (latency > 0) name += " and " + std::to_string(latency) + " frames of plug-in latency";
     Song song;
-    song.path = folder / (withClip ? "clip.adi" : "empty.adi");
+    song.path = folder / ((withClip ? "clip" : "empty") + std::to_string(latency) + ".adi");
     song.open(true);
     if (withClip) {
         ui::AudioImport import;
@@ -169,8 +229,15 @@ void run(const fs::path &folder, bool withClip) {
     // (a) A fresh load of the saved song.
     song.document->release();
     song.document.reset();
+    if (latency > 0) {
+        addLatentMain(song.path);
+        song.latency = latency;
+    }
     song.open(false);
     expectClicks(song.play(from, length), nominal, name + ", (a) fresh load");
+    // Read once the callback has adopted the graph.
+    check(song.doc().session().graph().renderedLatency() == latency,
+          name + ": the rendered latency is " + std::to_string(song.doc().session().graph().renderedLatency()));
 
     // (b) Off and on again, twice.
     for (int round = 0; round < 2; ++round)
@@ -201,7 +268,13 @@ void run(const fs::path &folder, bool withClip) {
     require(song.op("transport.setLoop", {{"on", true}, {"start", 2 * textproj::kWhole}, {"end", 4 * textproj::kWhole}}),
             "move the loop");
     expectClicks(song.play(2 * kBar, 4 * kBar), nominal, name + ", (e) after moving the loop");
+    // The playhead between beats inside the loop, and past the loop's end with the loop on.
+    expectClicks(song.play(2 * kBar + kBeat / 3, 4 * kBar, kBeat - kBeat / 3), nominal,
+                 name + ", (e) started between beats inside the loop");
+    expectClicks(song.play(5 * kBar, 2 * kBar), nominal, name + ", (e) started past the loop's end");
     require(song.op("transport.setLoopEnabled", {{"on", false}}), "loop off");
+    expectClicks(song.play(kBar + kBeat / 3, length, kBeat - kBeat / 3), nominal,
+                 name + ", (e) loop off, started between beats");
 
     // (f) A fader drag on the mixer, held and then let go.
     const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, kTrack, {}, {-70, 6, -150}};
@@ -229,6 +302,8 @@ int main() {
         test::TempDirectory folder("metronome_clicks", "songs");
         run(folder.path(), false);
         run(folder.path(), true);
+        // More than one callback of latency, as a look-ahead limiter on Main can have.
+        run(folder.path(), true, 3000);
     } catch (const std::exception &error) {
         check(false, error.what());
     }
