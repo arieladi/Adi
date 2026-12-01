@@ -21580,6 +21580,260 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
               !canvas.clipVolumeCurveVisible(clip) && OpJournal(store).headSeq() == journalHead &&
               current()->volumeCurve == points && canvas.describe(4, clip).contains("edited volume curve"),
           "the shortcut hides the line and keeps the authored points and edited badge");
+
+    // Sheet fades-3, 1 (ADR-0273 d9): the shown line is set on the clip, each gesture one step of Undo.
+    check(root.keyPressed(visibilityKey) && canvas.clipVolumeCurveVisible(clip), "the shortcut shows the line again");
+    root.frame();
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    const auto curveNow = [&] {
+        const auto points = current()->volumeCurve;
+        return points ? *points : clip_volume::Envelope{};
+    };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    check(canvas.volumeCurvePointsOnScreen(clip).size() == 2, "the shown line draws a dot at each of its two points");
+    const float midX = static_cast<float>(right) / 2.f;
+    const auto lineY = canvas.volumeCurveLineY(clip, midX);
+    check(lineY.has_value(), "the line has a height in the middle of the clip");
+    if (lineY) {
+        const auto before = head();
+        const juce::Point<float> on{midX, *lineY};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseUp(pressAt(canvas, on));
+        root.frame();
+        const auto added = curveNow();
+        check(head() == before + 1 && added.size() == 3 && root.undoTitle(false) == "Undo Add Volume Point" &&
+                  std::abs(clip_volume::decibels(added, added[1].sourceFrame) -
+                           clip_volume::decibels(curve, added[1].sourceFrame)) < 1e-6,
+              "a click on the line adds a point where the level already is, one step of Undo");
+
+        const juce::Point<float> lower{midX + 20.f, std::min(*lineY + 12.f, static_cast<float>(bodyBottom) - 12.f)};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseDrag(dragAt(canvas, on, lower, left));
+        canvas.mouseUp(dragAt(canvas, on, lower));
+        root.frame();
+        const auto moved = curveNow();
+        check(head() == before + 2 && moved.size() == 3 && moved[1].db < added[1].db - 1. &&
+                  moved[1].sourceFrame > added[1].sourceFrame && moved.front().sourceFrame == added.front().sourceFrame &&
+                  moved.front().db == added.front().db &&
+                  root.undoTitle(false) == "Undo Move Volume Point",
+              "a drag on a point moves it in time and level, one step of Undo");
+
+        const auto movedDots = canvas.volumeCurvePointsOnScreen(clip);
+        const auto held = movedDots.size() == 3 ? movedDots[1] : lower;
+        canvas.mouseDown(pressAt(canvas, held, left));
+        canvas.mouseDrag(dragAt(canvas, held, on, left));
+        check(canvas.volumeCurveGestureClip() == clip && canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Escape takes the gesture in hand");
+        canvas.mouseUp(dragAt(canvas, held, on));
+        root.frame();
+        check(head() == before + 2 && curveNow() == moved, "Escape cancels the drag: nothing is written");
+
+        const float bendX = midX / 2.f;
+        const auto bendY = canvas.volumeCurveLineY(clip, bendX);
+        check(bendY.has_value(), "the stretch between the first two points has a height");
+        if (bendY) {
+            const juce::Point<float> from{bendX, *bendY}, up{bendX, *bendY - 30.f};
+            const auto alt = left.withFlags(juce::ModifierKeys::altModifier);
+            canvas.mouseDown(pressAt(canvas, from, alt));
+            canvas.mouseDrag(dragAt(canvas, from, up, alt));
+            canvas.mouseUp(dragAt(canvas, from, up, juce::ModifierKeys::altModifier));
+            root.frame();
+            const auto bent = curveNow();
+            const auto after = canvas.volumeCurveLineY(clip, bendX);
+            check(head() == before + 3 && bent.size() == 3 && bent[0].tension != moved[0].tension &&
+                      bent[1] == moved[1] && after && *after < *bendY - 2.f && root.undoTitle(false) == "Undo Bend Volume Curve",
+                  "Alt and a drag up on a stretch bends it up and moves no point, one step of Undo");
+        }
+
+        const auto dots = canvas.volumeCurvePointsOnScreen(clip);
+        check(dots.size() == 3, "three dots before the double-click");
+        if (dots.size() == 3) {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), dots[1], left, 1.f, 0.f, 0.f,
+                                         0.f, 0.f, &canvas, &canvas, now, dots[1], now, 2, false};
+            const auto selectedBefore = root.arrangement.geometry.selection.clip;
+            canvas.mouseDown(twice);
+            canvas.mouseUp(twice);
+            canvas.mouseDoubleClick(twice);
+            root.frame();
+            const auto removed = curveNow();
+            check(head() == before + 4 && removed.size() == 2 && removed.back() == moved.back() &&
+                      root.undoTitle(false) == "Undo Delete Volume Point" &&
+                      root.arrangement.geometry.selection.clip == selectedBefore,
+                  "a double-click on a point removes it and opens nothing, one step of Undo");
+        }
+
+        const auto ctrl = left.withFlags(juce::ModifierKeys::commandModifier);
+        const juce::Point<float> start{static_cast<float>(right) * .2f, *lineY + 10.f};
+        canvas.mouseDown(pressAt(canvas, start, ctrl));
+        for (int step = 1; step <= 10; ++step)
+            canvas.mouseDrag(dragAt(canvas, start,
+                                    {start.x + static_cast<float>(step) * 12.f, start.y + static_cast<float>(step % 3) * 6.f},
+                                    ctrl));
+        canvas.mouseUp(dragAt(canvas, start, {start.x + 120.f, start.y}, juce::ModifierKeys::commandModifier));
+        root.frame();
+        const auto drawn = curveNow();
+        check(head() == before + 5 && drawn.size() >= 8 && root.undoTitle(false) == "Undo Draw Volume Curve",
+              "Ctrl and a drag draws the line freehand, one step of Undo");
+
+        check(root.command(AppCommands::Undo), "Undo the freehand line");
+        root.frame();
+        check(curveNow().size() == 2, "one Undo takes back the whole freehand stroke");
+        check(root.command(AppCommands::Undo), "Undo the removal");
+        root.frame();
+        check(curveNow().size() == 3, "the next Undo brings the removed point back");
+    }
+
+    // Auto Fades (sheet fades-1, 1; ADR-0273 d6): off by default, set for the song or for one track.
+    const auto menuHas = [](const juce::PopupMenu &menu, const juce::String &text) {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == text)
+                return true;
+        return false;
+    };
+    const auto header = root.arrangement.headerMenu(4);
+    check(menuHas(header, "Auto Fades...") && menuHas(header, "Auto Fades on This Track..."),
+          "a track name's right-click reaches Auto Fades for the song and for the track");
+    root.arrangement.showAutoFades(std::nullopt);
+    auto *song = root.arrangement.autoFadesPanel();
+    check(song != nullptr && !song->track() && !song->on.getToggleState() && song->on.getButtonText() == "Off" &&
+              song->in.getText() == "5 ms" && song->out.getText() == "5 ms" && song->law.getText() == "Equal power" &&
+              song->getWidth() == AutoFadesPanel::kWidth && song->getHeight() == AutoFadesPanel::kHeight,
+          "the song's Auto Fades start off, 5 ms in and out, equal power, the sheet's box");
+    if (song) {
+        // Undo's history branches, so one step is proved by one Undo taking it back and one Redo again.
+        const auto oneStep = [&](auto &&undone, auto &&redone) {
+            const bool back = root.command(AppCommands::Undo);
+            root.frame();
+            const bool before = undone(readAutoFades(store));
+            const bool again = root.command(AppCommands::Redo);
+            root.frame();
+            return back && before && again && redone(readAutoFades(store));
+        };
+        song->on.setToggleState(true, juce::dontSendNotification);
+        song->on.onClick();
+        root.frame();
+        auto fades = readAutoFades(store);
+        const auto allOn = [](const AutoFadeConfiguration &f) { return f.project.fadeIn && f.project.fadeOut && f.project.crossfade; };
+        check(allOn(fades) && song->on.getButtonText() == "On" && root.undoTitle(false) == "Undo Set Auto Fades" &&
+                  oneStep([](const AutoFadeConfiguration &f) { return !f.project.enabled(); }, allOn),
+              "the switch turns the three on together, one step of Undo");
+        song->refresh();
+        song->in.setText("12", false);
+        song->in.onReturnKey();
+        root.frame();
+        check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms" &&
+                  oneStep([](const AutoFadeConfiguration &f) { return f.project.inMilliseconds == 5.; },
+                          [](const AutoFadeConfiguration &f) { return f.project.inMilliseconds == 12.; }),
+              "a length typed is one step of Undo");
+        song->refresh();
+        song->law.setSelectedId(2, juce::sendNotificationSync);
+        root.frame();
+        fades = readAutoFades(store);
+        check(fades.project.law == AutoFadeLaw::EqualGain && fades.project.outMilliseconds == 5. &&
+                  oneStep([](const AutoFadeConfiguration &f) { return f.project.law == AutoFadeLaw::EqualPower; },
+                          [](const AutoFadeConfiguration &f) { return f.project.law == AutoFadeLaw::EqualGain; }),
+              "a law chosen is one step of Undo");
+        song->refresh();
+        const auto unchanged = head();
+        song->out.setText("none", false);
+        song->out.onReturnKey();
+        check(head() == unchanged && song->out.getText() == "5 ms", "a length that is not a time changes nothing");
+
+        root.arrangement.showAutoFades(4);
+        auto *own = root.arrangement.autoFadesPanel();
+        check(own != nullptr && own->track() == 4 && own->on.getToggleState() && own->in.getText() == "12 ms",
+              "a track without its own Auto Fades shows the song's");
+        if (own) {
+            own->on.setToggleState(false, juce::dontSendNotification);
+            own->on.onClick();
+            root.frame();
+            fades = readAutoFades(store);
+            check(!fades.forTrack(4).enabled() && fades.project.enabled(),
+                  "switching them off on the track leaves the song's on");
+            check(root.command(AppCommands::Undo), "Undo the track's Auto Fades");
+            root.frame();
+            check(readAutoFades(store).forTrack(4).enabled(), "Undo gives the track the song's again");
+        }
+    }
+
+    // The fade editor (sheet fades-1, 3; ADR-0273 d3): a fade's curve takes as many points as wanted.
+    check(document->ops().submit(fade_edits_detail::setFades(clip, duration / 4, std::nullopt, "Fade")).ok &&
+              document->synchronise(),
+          "give the clip a plain fade in, with no shape of its own");
+    root.frame();
+    if (canvas.clipVolumeCurveVisible(clip))
+        root.keyPressed(visibilityKey);
+    const juce::Point<float> inFade{static_cast<float>(lanes.x(duration / 8)), static_cast<float>(bodyBottom - 6)};
+    {
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), inFade, left, 1.f, 0.f, 0.f, 0.f,
+                                     0.f, &canvas, &canvas, now, inFade, now, 2, false};
+        canvas.mouseDown(twice);
+        canvas.mouseUp(twice);
+        canvas.mouseDoubleClick(twice);
+    }
+    auto *editor = root.arrangement.fadeEditorPanel();
+    check(editor != nullptr && editor->fadeIn() && editor->clipCount() == 1 && editor->shape() == FadeEditorPanel::preset(0) &&
+              editor->getWidth() == FadeEditorPanel::kWidth,
+          "a double-click on a fade opens its editor, from the straight line it plays");
+    if (editor) {
+        const auto start = head();
+        const auto area = editor->curveArea();
+        const auto at = [&](float u) { return juce::Point<float>{area.getX() + area.getWidth() * u, editor->lineY(area.getX() + area.getWidth() * u)}; };
+        const auto click = [&](juce::Point<float> p, juce::ModifierKeys mods, int clicks = 1) {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent press{juce::Desktop::getInstance().getMainMouseSource(), p, mods, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                         editor, editor, now, p, now, clicks, false};
+            editor->mouseDown(press);
+            editor->mouseUp(press);
+        };
+        click(at(.5f), left);
+        check(editor->shape().size() == 3, "a click on the line adds a point");
+        const auto added = editor->pointOnScreen(editor->shape()[1]);
+        const juce::Point<float> lower{added.x + 40.f, added.y + 60.f};
+        editor->mouseDown(pressAt(*editor, added, left));
+        editor->mouseDrag(dragAt(*editor, added, lower, left));
+        editor->mouseUp(dragAt(*editor, added, lower));
+        check(editor->shape().size() == 3 && editor->shape()[1].position > .5 && editor->shape()[1].gain < .45,
+              "a drag moves the point later and lower");
+        click(editor->pointOnScreen(editor->shape()[1]), left, 2);
+        check(editor->shape().size() == 2, "a double-click removes it");
+        click(at(.5f), left);
+        click(at(.75f), left);
+        const auto bendFrom = at(.6f);
+        const auto alt = left.withFlags(juce::ModifierKeys::altModifier);
+        editor->mouseDown(pressAt(*editor, bendFrom, alt));
+        editor->mouseDrag(dragAt(*editor, bendFrom, {bendFrom.x, bendFrom.y - 40.f}, alt));
+        editor->mouseUp(dragAt(*editor, bendFrom, {bendFrom.x, bendFrom.y - 40.f}));
+        check(editor->shape().size() == 4 && editor->shape()[1].tension != 0. && editor->lineY(bendFrom.x) < bendFrom.y - 2.f,
+              "Alt and a drag up bends the stretch between two points up");
+        editor->mouseDown(pressAt(*editor, editor->tileArea(2).getCentre(), left));
+        check(editor->shape() == FadeEditorPanel::preset(2), "a shape tile starts the curve again from it");
+        check(head() == start, "nothing is written while the editor is open");
+        click(at(.3f), left);
+        const auto chosen = editor->shape();
+        check(editor->done(), "Done writes the shape");
+        root.frame();
+        const auto shapes = current()->manualFadeShapes;
+        const auto written = head();
+        check(written != start && shapes && (*shapes)[0] == chosen && root.undoTitle(false) == "Undo Change Fade Shape",
+              "Done gives the clip the shape, one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the shape");
+        root.frame();
+        check(!current()->manualFadeShapes || (*current()->manualFadeShapes)[0].empty(),
+              "one Undo takes the whole shape back");
+        check(root.command(AppCommands::Redo), "Redo the shape");
+        root.frame();
+        const auto redone = head();
+        root.arrangement.showFadeEditor({clip}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        check(editor && editor->shape() == chosen, "the editor opens again on the clip's own points");
+        if (editor) {
+            editor->setSide(false);
+            check(!editor->done() && head() == redone, "a side without a fade is refused, nothing written");
+        }
+    }
     commands.detach(root);
 }
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "adi/auto_fades.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/fade_edits.hpp"
@@ -340,6 +342,16 @@ class ArrangementCanvas final : public juce::Component,
     bool canToggleSelectedClipVolumeCurve() const;
     bool toggleSelectedClipVolumeCurve();
     bool clipVolumeCurveVisible(std::int64_t clip) const { return visibleClipVolumeCurves_.contains(clip); }
+    // The clip's volume curve set on the clip (sheet fades-3, 1; ADR-0273 d9), where its line is shown:
+    // a click on the line adds a point and a drag moves it, a drag on a point moves it, a double-click on
+    // a point removes it, Alt and a drag on a stretch between two points bends it, Ctrl (Cmd on the Mac)
+    // and a drag draws freehand. Each gesture is one `clip.setVolumeEnvelope`, one step of Undo; Escape
+    // cancels the one in hand. The points as a gesture leaves them, where each is drawn.
+    std::optional<std::int64_t> volumeCurveGestureClip() const noexcept {
+        return curveDrag_ ? std::optional{curveDrag_->clip} : std::nullopt;
+    }
+    std::vector<juce::Point<float>> volumeCurvePointsOnScreen(std::int64_t clip) const;
+    std::optional<float> volumeCurveLineY(std::int64_t clip, float x) const;
     void mouseMove(const juce::MouseEvent &) override;
     // Whether the clip's length is being changed from the keyboard: Enter with the insert
     // marker at its end, the arrows, then Enter to keep it or Esc to cancel (§41.4.1.3).
@@ -399,6 +411,35 @@ class ArrangementCanvas final : public juce::Component,
                               float top, float bottom) const;
     std::set<std::int64_t> visibleClipVolumeCurves_;
     bool clipVolumeCurveButtonPressed_ = false;
+    struct CurveDrag {
+        enum class Kind { Point, Bend, Draw };
+        std::int64_t clip = 0;
+        Kind kind = Kind::Point;
+        clip_volume::Envelope before, points;
+        std::size_t index = 0; // the point moved, or the first point of the stretch bent
+        double tensionFrom = 0, bendSign = 1;
+        float fromY = 0, drawnX = 0;
+        bool added = false, changed = false, cancelled = false;
+        std::vector<std::pair<double, double>> drawn; // frame and dB, freehand
+    };
+    std::optional<CurveDrag> curveDrag_;
+    bool curvePress_ = false;
+    // The curve's frames under the clip's columns and its mapping of level to height, as painted.
+    struct CurveView {
+        float left = 0, right = 0, top = 0, bottom = 0, unity = 0;
+        int from = 0;
+        std::vector<std::optional<double>> frames; // one per column from `from`
+        std::vector<bool> wraps;                   // a column that starts a new pass of a loop
+        float y(double level) const;
+        double db(float y) const;
+        std::optional<double> frameAt(float x) const;
+        std::vector<float> xsOf(double frame) const;
+    };
+    std::optional<CurveView> curveView(const engine::ClipNode &, float left, float right, float top, float bottom) const;
+    std::span<const clip_volume::Point> volumeCurveOf(const engine::ClipNode &) const;
+    bool beginCurveGesture(const juce::MouseEvent &);
+    void dragCurve(const juce::MouseEvent &);
+    void endCurveGesture();
     // A clip's body on screen (under its title strip), and the clip and track: every clip drawn.
     struct ClipBody {
         const engine::TrackNode *track = nullptr;
@@ -721,6 +762,76 @@ class ArrangementPlayhead final : public juce::Component {
     ArrangementPlayhead() { setInterceptsMouseClicks(false, false); }
     void paint(juce::Graphics &g) override { g.fillAll(look::dropTarget); }
 };
+// Auto Fades (sheet fades-1, 1; ADR-0273 d6), as Cubase's: off by default, a short fade at every clip edge
+// applied only while playing and never stored on a clip; for the song, or for one track (which otherwise
+// follows the song). Its switch turns the three on or off together (fade in, fade out, crossfade); In and
+// Out are their lengths; the law is the crossfade's. Each change is one `arranger.setAutoFades`, one step
+// of Undo. Shown in a call-out from a track name's right-click.
+class AutoFadesPanel final : public juce::Component {
+  public:
+    AutoFadesPanel(AdiRootComponent &, std::optional<std::int64_t> scope);
+    static constexpr int kWidth = 830, kHeight = 62;
+    void paint(juce::Graphics &) override;
+    void resized() override;
+    // What the store holds for this scope now, into the controls.
+    void refresh();
+    const AutoFadeSettings &settings() const noexcept { return settings_; }
+    std::optional<std::int64_t> track() const noexcept { return track_; }
+    juce::ToggleButton on;
+    juce::TextEditor in, out;
+    juce::ComboBox law;
+
+  private:
+    AdiRootComponent &root_;
+    std::optional<std::int64_t> track_;
+    AutoFadeSettings settings_;
+    void commit(AutoFadeSettings next);
+    void commitLength(juce::TextEditor &, double AutoFadeSettings::*field);
+};
+// The fade editor (sheet fades-1, 3; ADR-0273 d3), opened by a double-click on a fade: its curve takes
+// as many points as wanted. A click on the line adds one, a drag moves one, a double-click removes one,
+// Alt and a drag on a stretch between two points bends it; the shape tiles start it again. Done writes the
+// shape to every selected clip with that fade, one `clip.setFades` batch, one step of Undo; Cancel writes
+// nothing. A fade without points of its own starts from the curve it plays.
+class FadeEditorPanel final : public juce::Component {
+  public:
+    FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in);
+    static constexpr int kWidth = 1096, kHeight = 520;
+    void paint(juce::Graphics &) override;
+    void resized() override;
+    void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    bool fadeIn() const noexcept { return in_; }
+    void setSide(bool in);
+    const engine::FadeShape &shape() const noexcept { return shape_; }
+    void setShape(engine::FadeShape);
+    // Where a point of the shape is drawn, and the curve's height at a place along it.
+    juce::Point<float> pointOnScreen(const engine::FadeShapePoint &) const;
+    float lineY(float x) const;
+    juce::Rectangle<float> curveArea() const noexcept { return {16.f, 80.f, 700.f, 330.f}; }
+    bool done(); // write the shape; false when nothing could be
+    std::size_t clipCount() const noexcept { return clips_.size(); }
+    juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, cancel{"Cancel"}, doneButton{"Done"};
+    // The six shape tiles (Linear, Equal power, Slow start, Fast start, S-curve, Steep S): a click starts
+    // the curve again from one.
+    juce::Rectangle<float> tileArea(int index) const;
+    static engine::FadeShape preset(int index);
+    std::function<void()> onClose;
+
+  private:
+    AdiRootComponent &root_;
+    std::vector<std::int64_t> clips_;
+    bool in_ = true;
+    engine::FadeShape shape_;
+    std::optional<std::size_t> dragging_;
+    bool bending_ = false;
+    double tensionFrom_ = 0, bendSign_ = 1;
+    float fromY_ = 0;
+    engine::FadeShape startingShape(bool in) const;
+    double valueAt(double position) const;
+    double positionAt(float x) const;
+};
 // The Overview is the root's child, not the view's: Live draws it across the track
 // headers as well, up to the H and W buttons.
 class ArrangementView final : public juce::Component {
@@ -800,6 +911,12 @@ class ArrangementView final : public juce::Component {
     // A track header's menu: Insert Audio and MIDI Track; with a track selected, Rename, Delete, Group
     // and Ungroup, then Live's clip colour assignment and colour chooser (manual 8.1.1.3, 18.3).
     juce::PopupMenu headerMenu(std::int64_t contextTrack = 0);
+    // The Auto Fades call-out for the song (no track) or one track; the one open, for a test.
+    void showAutoFades(std::optional<std::int64_t> track);
+    AutoFadesPanel *autoFadesPanel() const noexcept { return autoFades_.getComponent(); }
+    // The fade editor for a side of the given clips' fades; the one open, for a test.
+    void showFadeEditor(std::vector<std::int64_t> clips, bool in);
+    FadeEditorPanel *fadeEditorPanel() const noexcept { return fadeEditor_.getComponent(); }
     bool toggleTakeLanes(std::int64_t track);
     bool insertTakeLane(std::int64_t track);
     bool toggleTakeAudition(std::int64_t track, std::int64_t lane);
@@ -911,6 +1028,10 @@ class ArrangementView final : public juce::Component {
     void firstShownIfHidden();
 
   private:
+    juce::Component::SafePointer<AutoFadesPanel> autoFades_;
+    std::unique_ptr<AutoFadesPanel> heldAutoFades_;
+    juce::Component::SafePointer<FadeEditorPanel> fadeEditor_;
+    std::unique_ptr<FadeEditorPanel> heldFadeEditor_;
     friend class ArrangementCanvas;
     juce::Rectangle<int> elapsedTimeRulerBounds() const noexcept;
     bool assignColourToClips(std::int64_t track, bool grouped);
