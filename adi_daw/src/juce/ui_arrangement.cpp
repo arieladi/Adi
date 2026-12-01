@@ -2241,6 +2241,54 @@ void ArrangementView::presentContextMenu(juce::Point<int> where, bool header,
     else
         menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea({where.x, where.y, 1, 1}));
 }
+bool ArrangementView::selectionMenu(bool header) {
+    const auto at = [](const juce::Component &component, double x, int y) {
+        return component.localPointToGlobal(juce::Point<int>(
+            juce::roundToInt(std::clamp(x, 0., static_cast<double>(std::max(0, component.getWidth() - 1)))),
+            std::clamp(y, 0, std::max(0, component.getHeight() - 1))));
+    };
+    if (!header && (loopSelected || selectedLocator != 0 || selectedMeter >= 0)) {
+        auto tick = loopSelected ? loopOf(reader().transport()).start : selectedMeter;
+        if (selectedLocator != 0)
+            if (const auto *snapshot = reader().get()) {
+                const auto locators = locatorsOf(*snapshot);
+                if (const auto *locator = locatorById(locators, selectedLocator))
+                    tick = locator->pos;
+            }
+        if (tick >= 0 && scrub.isShowing()) {
+            const auto where = at(scrub, geometry.x(tick),
+                                  loopSelected ? 0 : static_cast<int>(ScrubArea::kBraceHeight));
+            scrub.menu(loopSelected ? -1 : tick, loopSelected).showMenuAsync(
+                juce::PopupMenu::Options{}.withTargetComponent(&scrub).withTargetScreenArea({where.x, where.y, 1, 1}));
+        }
+        return true;
+    }
+    const auto &selection = geometry.selection;
+    const int rowTop = geometry.rowTop(reader(), selection.track);
+    const bool trackOnly = selection.track != 0 && !selection.marked && selection.start == selection.end &&
+                           selection.clip == 0 && selection.pickedClips.empty();
+    if (header || trackOnly)
+        contextMenu(at(headers, headers.getWidth() / 2, rowTop + 8), true);
+    else {
+        const auto tick = selection.start == selection.end ? selection.insert : std::min(selection.start, selection.end);
+        const auto y = rowTop + geometry.heightFor(selection.track) / 2;
+        contextMenu(at(canvas, geometry.x(tick), y), false, automationLaneAt(y));
+    }
+    return true;
+}
+bool ArrangementView::menuKeyChanged(bool isKeyDown, bool header) {
+#if JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+    // JUCE reports the physical Menu key through keyStateChanged on Windows and X11.
+    const bool down = root.input.down(kMenuKey);
+    const bool pressed = isKeyDown && down && !menuKeyHeld_;
+    menuKeyHeld_ = down;
+    if (pressed && !juce::ModifierKeys::getCurrentModifiers().isAnyModifierKeyDown())
+        return selectionMenu(header);
+#else
+    juce::ignoreUnused(isKeyDown, header);
+#endif
+    return false;
+}
 const engine::AutomationLaneNode *ArrangementView::automationLaneAt(int y) const {
     if (!root.automationMode())
         return nullptr;
@@ -2999,6 +3047,10 @@ void TrackHeaderList::paint(juce::Graphics &g) {
                 }
             }
         }
+        if (t->id == view.geometry.selection.track && hasKeyboardFocus(false)) {
+            g.setColour(look::focus);
+            g.drawRect(x, y, getWidth() - x, std::min(h - 2, 18), 2);
+        }
         // ADI's Rec-Q and Play-Q (MR V.2 §9) on a MIDI track's header: what new recordings are
         // quantized to ([1/16] or [Free]) and the live quantization (a grid or Off).
         if (isMidiTrack(*t))
@@ -3241,6 +3293,23 @@ juce::PopupMenu TrackHeaderList::quantizeMenu(std::int64_t track, bool record) {
                      [this, track, record, choice] { view.root.setQuantize(track, record, choice); });
     return menu;
 }
+bool TrackHeaderList::focusSelected() {
+    auto &selection = view.geometry.selection;
+    if (selection.track == 0 || !view.geometry.shown(selection.track) || !view.reader().findTrack(selection.track))
+        return false;
+    selection.start = selection.end = selection.insert;
+    selection.marked = false;
+    selection.clip = 0;
+    selection.pickedClips.clear();
+    view.loopSelected = false;
+    view.selectedLocator = 0;
+    view.selectedMeter = -1;
+    view.geometry.reveal(view.reader(), selection.track);
+    view.changed();
+    focusIfShowing(*this);
+    return true;
+}
+bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     // A lane action can change the row under a double-click before the second press arrives.
     const bool repeated = e.getNumberOfClicks() > 1;
@@ -3622,6 +3691,8 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     }
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
+        return view.selectionMenu(true);
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
@@ -6205,9 +6276,9 @@ void ArrangementCanvas::clearReleasedFadeHandles() {
         repaint();
     }
 }
-bool ArrangementCanvas::keyStateChanged(bool) {
+bool ArrangementCanvas::keyStateChanged(bool down) {
     clearReleasedFadeHandles();
-    return false;
+    return !keyResizing() && view.menuKeyChanged(down, false);
 }
 void ArrangementCanvas::paintClipVolumeCurve(juce::Graphics &g, const engine::ClipNode &clip, float left, float right,
                                               float top, float bottom) const {
@@ -8102,6 +8173,23 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             announce("Resize cancelled");
             return true;
         }
+    }
+    if (k == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
+        return view.selectionMenu(false);
+    if (k == juce::KeyPress::escapeKey && (moving_ != 0 || resizing_ != 0 || pointDrag_ || panning)) {
+        moving_ = resizing_ = 0;
+        pointDrag_.reset();
+        panning = false;
+        if (std::exchange(movingToNewTrack_, false))
+            clearDropPreview();
+        contextMenuPress_ = true; // consume the cancelled drag through mouse-up
+        repaint();
+        return true;
+    }
+    if (k == juce::KeyPress::escapeKey && view.headers.focusSelected()) {
+        chosenPoint_.reset();
+        selectedFade_.reset();
+        return true;
     }
     // U folds or unfolds the selected track; Alt+U unfolds every track.
     if (k == juce::KeyPress('u')) {

@@ -164,6 +164,10 @@ class TrackHeaderList final : public juce::Component,
     explicit TrackHeaderList(ArrangementView &);
     void paint(juce::Graphics &) override;
     void resized() override;
+    bool focusSelected();
+    bool keyStateChanged(bool) override;
+    void focusGained(FocusChangeType) override { repaint(); }
+    void focusLost(FocusChangeType) override { repaint(); }
     // Rename (Ctrl/Cmd+R, the Edit menu): edit this track's name in its title bar.
     bool beginRename(std::int64_t track, bool selectTrack = true);
     std::int64_t renaming() const noexcept { return renaming_; }
@@ -796,6 +800,13 @@ class ArrangementView final : public juce::Component {
                                     std::optional<std::int64_t> pointerTick = std::nullopt);
     // Headless tests receive the menu and its hit context without opening a native popup.
     std::function<void(juce::Point<int>,bool,const engine::AutomationLaneNode *,const juce::PopupMenu &)> onContextMenu;
+    bool selectionMenu(bool header);
+    bool menuKeyChanged(bool isKeyDown, bool header);
+#if JUCE_WINDOWS
+    static constexpr int kMenuKey = 0x1005d; // JUCE's extended key bit and VK_APPS
+#elif JUCE_LINUX || JUCE_BSD
+    static constexpr int kMenuKey = 0xff67; // X11's XK_Menu
+#endif
     // In Automation Mode, the Volume lane of the track at `y` that the engine plays, else null; a pointer into
     // the root's current snapshot, for use at once.
     const engine::AutomationLaneNode *automationLaneAt(int y) const;
@@ -933,6 +944,7 @@ class ArrangementView final : public juce::Component {
     // The menu's own look, Bitwig's; a menu keeps only a weak reference to it.
     std::unique_ptr<juce::LookAndFeel_V4> menuLook_;
     bool namesFirst_ = false;
+    bool menuKeyHeld_ = false;
     int controlsGap_ = 0;
     std::optional<float> elapsedTimeRulerDragX_;
 };

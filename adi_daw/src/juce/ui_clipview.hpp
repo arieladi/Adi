@@ -513,6 +513,9 @@ class ClipViewPanel final : public juce::Component,
     void frame(const SnapshotReader &);
     void paint(juce::Graphics &) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress &) override;
+    void focusGained(FocusChangeType) override { repaint(); }
+    void focusLost(FocusChangeType) override { repaint(); }
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
@@ -861,6 +864,7 @@ class ClipViewPanel final : public juce::Component,
     bool resetField(Field);
     juce::String fieldText(Field);
     void openEditor(Field, int part = 0, juce::juce_wchar first = 0);
+    void showTitleMenu(const juce::PopupMenu::Options &);
     void closeEditor();
     bool stepEditedField(const juce::KeyPress &);
     juce::Rectangle<int> scaleRow() const noexcept;

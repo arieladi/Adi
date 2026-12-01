@@ -159,3 +159,4 @@
 29086 Previous Locator: 
 29087 Next Locator: 
 29088 Chase MIDI Notes: 
+29089 Clip Panels: Alt+8, Alt+Shift+P

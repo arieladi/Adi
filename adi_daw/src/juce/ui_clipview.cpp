@@ -4205,6 +4205,8 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
 
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
     setTitle("Clip View");
+    setWantsKeyboardFocus(true);
+    setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
     labels_.reserve(24); // Holds the audio panel's labels through its first paint.
     addChildComponent(notes);
@@ -6300,13 +6302,25 @@ bool ClipViewPanel::stepEditedField(const juce::KeyPress &key) {
     }
     return true;
 }
+void ClipViewPanel::showTitleMenu(const juce::PopupMenu::Options &options) {
+    juce::Component::SafePointer<ClipViewPanel> safe(this);
+    titleMenu().showMenuAsync(options.withTargetComponent(this), [safe](int item) {
+        if (safe != nullptr && item > 0)
+            safe->chooseTitleItem(item);
+    });
+}
+bool ClipViewPanel::keyPressed(const juce::KeyPress &key) {
+    if (!details_ || !hasKeyboardFocus(false))
+        return false;
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) {
+        showTitleMenu(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(titleArea())));
+        return true;
+    }
+    return false;
+}
 void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
     if (details_ && e.mods.isPopupMenu() && titleArea().contains(e.getPosition())) {
-        juce::Component::SafePointer<ClipViewPanel> safe(this);
-        titleMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(), [safe](int item) {
-            if (safe != nullptr && item > 0)
-                safe->chooseTitleItem(item);
-        });
+        showTitleMenu(juce::PopupMenu::Options{}.withMousePosition());
         return;
     }
     if (!details_ || e.mods.isPopupMenu())
@@ -6743,6 +6757,10 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     if (!panelsFolded_)
         text(r.title, title.withTrimmedLeft(20).withTrimmedRight(4), juce::Justification::centredLeft,
              audioGroup ? look::text : look::ink, look::fontField, true);
+    if (hasKeyboardFocus(false)) {
+        g.setColour(look::focus);
+        g.drawRect(title, 2);
+    }
     // A scrolled column is cut at the title, which stays over it.
     const bool scrolled = columnScroll() > 0;
     if (scrolled) {

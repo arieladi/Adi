@@ -222,7 +222,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         PreviousLocator,
         NextLocator,
         ChaseMidiNotes, // Live's Options > Chase MIDI Notes (SC-232)
-        LastId = ChaseMidiNotes
+        FocusClipPanels,
+        LastId = FocusClipPanels
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

@@ -427,6 +427,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"arrangement.previous-locator", "Arrangement"}, // PreviousLocator
         {"arrangement.next-locator", "Arrangement"}, // NextLocator
         {"options.chase-midi-notes", "Options"}, // ChaseMidiNotes
+        {"navigate.focus-clip-panels", "Navigate"}, // FocusClipPanels
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -686,7 +687,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1114,6 +1115,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         break;
     case FocusClipView: // §41.2: the Clip View's editor
         info.addDefaultKeypress('3', alt);
+        break;
+    case FocusClipPanels: // §42.2: both panel shortcuts reach ADI's shared clip properties
+        info.addDefaultKeypress('8', alt);
+        info.addDefaultKeypress('p', alt | shift);
         break;
     case FocusDeviceView:
         info.addDefaultKeypress('4', alt);
@@ -6825,6 +6830,12 @@ bool AdiRootComponent::focusView(int id) {
         else
             focusIfShowing(clipView.sample);
         return true;
+    case AppCommands::FocusClipPanels:
+        if (!showClipView())
+            return false;
+        clipView.foldPanels(false);
+        focusIfShowing(clipView);
+        return true;
     case AppCommands::FocusDeviceView:
         if (!state_.docked && !command(AppCommands::ToggleDeviceView))
             return false;
@@ -7524,6 +7535,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::FocusControlBar:
     case AppCommands::FocusArrangement:
     case AppCommands::FocusClipView:
+    case AppCommands::FocusClipPanels:
     case AppCommands::FocusDeviceView:
     case AppCommands::FocusBrowser:
     case AppCommands::SearchBrowser:
@@ -7637,7 +7649,7 @@ const std::vector<MenuEntries> &menuBar() {
         // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
         // Learn View come with those views; the Mixer with its keyboard.
         {"Navigate",
-         {C::FocusControlBar, C::FocusArrangement, C::FocusClipView, C::FocusDeviceView, C::FocusBrowser, 0,
+         {C::FocusControlBar, C::FocusArrangement, C::FocusClipView, C::FocusDeviceView, C::FocusBrowser, C::FocusClipPanels, 0,
           C::NextNeighbor, C::PreviousNeighbor, 0, C::TabMovesFocus,
           C::WrapTabNavigation}},
         // WIN-09: the manual and the keyboard reference, so the Mac's Cmd+? search finds ADI's menus;
