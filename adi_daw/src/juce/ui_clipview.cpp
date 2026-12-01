@@ -653,76 +653,76 @@ std::vector<std::uint64_t> NoteEditor::notesInTime() const {
     return ids;
 }
 bool NoteEditor::copySelected() {
+    return copyOrCutSelected(false);
+}
+bool NoteEditor::cutSelected() {
+    return copyOrCutSelected(true);
+}
+bool NoteEditor::copyOrCutSelected(bool cut) {
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
-    if (!anySelected()) {
-        // SC-233: time selected and no note: the notes that begin in it, counted from the selection's
-        // start, so a paste keeps their place in the time copied.
-        const auto span = timeSelection();
-        const auto ids = notesInTime();
-        if (!span || ids.empty())
-            return false;
-        const auto window = ClipWindow::of(*clip);
-        std::vector<engine::ClipNote> copied;
-        for (const auto &n : clip->notes)
-            if (std::find(ids.begin(), ids.end(), n.id) != ids.end()) {
-                copied.push_back(n);
-                copied.back().startTicks = window.toArrangement(n.startTicks) - span->first;
-            }
-        panel.noteClipboardClips.assign(copied.size(), clip->id);
-        panel.noteClipboard = std::move(copied);
-        panel.noteClipboardShown = panel.shownClips();
-        panel.noteClipboardEdited = clip->id;
-        return true;
-    }
-    // Each note with its place in the song, so notes of several clips keep their places to each
-    // other; then counted from the earliest.
+    // Count a time selection from its start. Explicitly selected notes are
+    // counted from the earliest onset, in song time across the edited clips.
+    const auto timed = notesInTime();
+    const auto span = timed.empty() ? std::nullopt : timeSelection();
     std::vector<engine::ClipNote> copied;
     std::vector<std::int64_t> from;
-    const auto take = [&](const engine::ClipDetails &of) {
-        const auto *selection = selectionFor(of.id);
-        if (!selection || selection->empty())
-            return;
+    const auto take = [&](const engine::ClipDetails &of, auto includes) {
         const auto window = ClipWindow::of(of);
-        for (const auto &n : of.notes)
-            if (selection->contains(n.id)) {
-                copied.push_back(n);
-                copied.back().startTicks = window.toArrangement(n.startTicks);
+        for (const auto &note : of.notes)
+            if (includes(note.id)) {
+                copied.push_back(note);
+                copied.back().startTicks = window.toArrangement(note.startTicks);
                 from.push_back(of.id);
             }
     };
-    take(*clip);
-    if (!panel.focus())
-        for (const auto &layer : panel.others())
-            take(layer.details);
+    if (span) {
+        take(*clip, [&](auto id) { return std::find(timed.begin(), timed.end(), id) != timed.end(); });
+    } else {
+        const auto takeSelected = [&](const engine::ClipDetails &of) {
+            if (const auto *selection = selectionFor(of.id); selection && !selection->empty())
+                take(of, [&](auto id) { return selection->contains(id); });
+        };
+        takeSelected(*clip);
+        if (!panel.focus())
+            for (const auto &layer : panel.others())
+                takeSelected(layer.details);
+    }
     if (copied.empty())
         return false;
-    auto first = copied.front().startTicks;
-    for (const auto &n : copied)
-        first = std::min(first, n.startTicks);
-    for (auto &n : copied)
-        n.startTicks -= first;
+    auto first = span ? span->first : copied.front().startTicks;
+    for (const auto &note : copied)
+        first = std::min(first, note.startTicks);
+    for (auto &note : copied)
+        note.startTicks -= first;
+    auto shown = panel.shownClips();
+    const auto edited = clip->id;
+    if (cut) {
+        auto edit = span
+            ? deleteNotes(*clip, timed)
+            : across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                  return deleteNotes(of, ids);
+              });
+        for (auto &op : edit.ops)
+            op.label = edit.ops.size() == 1 ? "Cut Note" : "Cut Notes";
+        if (!commit(std::move(edit)))
+            return false;
+    }
     panel.noteClipboard = std::move(copied);
     panel.noteClipboardClips = std::move(from);
-    panel.noteClipboardShown = panel.shownClips();
-    panel.noteClipboardEdited = clip->id;
+    panel.noteClipboardShown = std::move(shown);
+    panel.noteClipboardEdited = edited;
+    auto &commands = panel.root.commands();
+    panel.noteClipboardGeneration = commands.clipboardWritten(AppCommands::ClipboardSource::Notes);
     return true;
 }
-bool NoteEditor::cutSelected() {
-    const auto timed = notesInTime();
-    if (!copySelected())
-        return false;
-    auto cut = !timed.empty() && panel.details() != nullptr
-                   ? deleteNotes(*panel.details(), timed)
-                   : across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return deleteNotes(of, ids); });
-    for (auto &o : cut.ops)
-        o.label = cut.ops.size() == 1 ? "Cut Note" : "Cut Notes";
-    return commit(std::move(cut));
+bool NoteEditor::hasNoteCopy() const {
+    return !panel.noteClipboard.empty() && panel.noteClipboardGeneration == panel.root.commands().clipboardGeneration();
 }
 bool NoteEditor::paste() {
     const auto *clip = panel.details();
-    if (clip == nullptr || panel.noteClipboard.empty())
+    if (clip == nullptr || !hasNoteCopy())
         return false;
     // At the insert marker or the time selection's start, else at the clip's start; into the clip being edited.
     const auto window = ClipWindow::of(*clip);
@@ -1773,7 +1773,7 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
     case kCopy:
         return {"Copy", notes || timedNotes};
     case kPaste:
-        return {"Paste", !panel.noteClipboard.empty()};
+        return {"Paste", hasNoteCopy()};
     case kDuplicate:
         return {"Duplicate", !selected_.empty() || (!notes && timed)};
     case kDelete:

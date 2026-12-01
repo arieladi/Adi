@@ -348,10 +348,11 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         }
     };
     ClipClipboard &clipClipboard() noexcept { return clipClipboard_; }
-    // A track title can accept either clipboard. Keep the copies for their own views and remember which was written last.
-    enum class ClipboardSource { Arrangement, Device };
+    // Only the most recent successful copy or cut can publish clipboard data.
+    enum class ClipboardSource { Arrangement, Device, Notes };
     ClipboardSource latestClipboardSource() const noexcept { return latestClipboardSource_; }
-    void clipboardWritten(ClipboardSource source) noexcept { latestClipboardSource_ = source; }
+    std::uint64_t clipboardWritten(ClipboardSource source);
+    std::uint64_t clipboardGeneration() const noexcept { return clipboardGeneration_; }
     void setArrangementClipboard(ClipClipboard::Material material) {
         clipClipboard_.held = std::move(material);
         clipboardWritten(ClipboardSource::Arrangement);
@@ -393,6 +394,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool splitAll_ = false;
     ClipClipboard clipClipboard_;
     ClipboardSource latestClipboardSource_ = ClipboardSource::Arrangement;
+    std::uint64_t clipboardGeneration_ = 0;
 };
 // WIN-04: the Settings window's Shortcuts page, in place of the shortcuts.overrides row: JUCE's key
 // mapping editor on the application's commands, under Live's menus, in the theme's colours. Each change

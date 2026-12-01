@@ -3536,11 +3536,8 @@ bool DeviceChainStrip::clipboard(Clip c, std::optional<std::int64_t> device, boo
     case Clip::Copy: {
         const SafePointer<DeviceChainStrip> alive(this);
         const bool copied = useSelection ? clipboardSelection(c) : data && copy && copy(*device, c == Clip::Cut);
-        if (copied && alive) {
-            auto &commands = alive->root.commands();
-            commands.clipboardWritten(AppCommands::ClipboardSource::Device);
-            commands.manager.commandStatusChanged();
-        }
+        if (copied && alive)
+            alive->root.commands().clipboardWritten(AppCommands::ClipboardSource::Device);
         return copied;
     }
     case Clip::Paste:

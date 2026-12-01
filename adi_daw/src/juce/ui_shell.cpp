@@ -3215,6 +3215,14 @@ std::string imageKind(const Payload &image) {
 }
 std::string kindWord(std::string_view kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+std::uint64_t AppCommands::clipboardWritten(ClipboardSource source) {
+    latestClipboardSource_ = source;
+    if (source != ClipboardSource::Arrangement)
+        clipClipboard_.held = std::monostate{};
+    ++clipboardGeneration_;
+    manager.commandStatusChanged();
+    return clipboardGeneration_;
+}
 bool AdiRootComponent::deviceClipboardFirst(DeviceChainStrip::Clip clip) const {
     // The device chain's when a device has the keyboard focus (Live's focus is where the command
     // goes); Paste also at the chain's chosen end while the Arrangement holds no copy.
@@ -3228,7 +3236,7 @@ std::int64_t AdiRootComponent::titleDevicePasteTrack() const {
     if (!kPasteDeviceFromTrackTitle || !trackClipboardContext() || arrangement.canvas.hasAutomationSelection() ||
         !devices.paste || !devices.holdsCopy || !devices.holdsCopy())
         return 0;
-    if (!commands_.clipClipboard().empty() && commands_.latestClipboardSource() != AppCommands::ClipboardSource::Device)
+    if (commands_.latestClipboardSource() != AppCommands::ClipboardSource::Device)
         return 0;
     const auto track = arrangement.geometry.selection.track;
     const auto current = view_.current();

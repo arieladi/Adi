@@ -2370,7 +2370,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return ok;
         };
         root->devices.paste = [this](std::int64_t track, std::optional<std::int64_t> before) {
-            const bool copied = !deviceClipboard_.empty();
+            const bool copied = !deviceClipboard_.empty() &&
+                                commands_->latestClipboardSource() == AppCommands::ClipboardSource::Device;
             const bool ok = copied && document_->pasteDevices(deviceClipboard_, track, before);
             if (!ok && root_)
                 root_->say(copied ? document_->error() : std::string("Copy a device first."));
@@ -2390,7 +2391,9 @@ class AdiApplication final : public juce::JUCEApplication,
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
-        root->devices.holdsCopy = [this] { return !deviceClipboard_.empty(); };
+        root->devices.holdsCopy = [this] {
+            return !deviceClipboard_.empty() && commands_->latestClipboardSource() == AppCommands::ClipboardSource::Device;
+        };
         // SC-325: a plug-in's expression route chosen from its menu is remembered for that plug-in in the
         // application's registry (ADR-0134 d7), the default its next instance starts with.
         root->devices.rememberRoute = [this](const DevicePanelData &target, engine::RouteChoice route) {
