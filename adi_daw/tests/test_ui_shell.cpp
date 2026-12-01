@@ -66,6 +66,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -26249,6 +26250,135 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
           "SC-261: choosing an unselected track changes only that track and keeps the grouped return");
     document->release();
 }
+
+void midiOutputBlockEpoch() {
+    constexpr std::uint32_t first = 0x20903c7fu, retired = 0x2090407fu, fresh = 0x2090437fu;
+    MidiOutputFeed feed;
+    const auto send = [](MidiOutputFeed::Block &block, std::uint32_t word) {
+        block.sink.send(block.sink.context, 1, 2, 0, word);
+    };
+    const auto oldEpoch = feed.revision();
+    {
+        MidiOutputFeed::Block block(feed, 0, 0, 48000);
+        send(block, first);
+        feed.reset();
+        send(block, retired);
+        block.sink.reset(block.sink.context);
+        send(block, retired);
+    }
+    MidiOutputFeed::Packet packet;
+    check(feed.pop(packet) && packet.word == first && packet.epoch == oldEpoch && packet.epoch != feed.revision(),
+          "SC-404: the worker can discard the queued prefix of an externally retired output callback");
+    check(!feed.pop(packet), "SC-404: an externally retired callback cannot enqueue a tail or claim a fresh epoch");
+    const auto nextEpoch = feed.revision();
+    {
+        MidiOutputFeed::Block block(feed, 0, 0, 48000);
+        send(block, first);
+        block.sink.reset(block.sink.context);
+        send(block, fresh);
+    }
+    check(feed.pop(packet) && packet.word == first && packet.epoch == nextEpoch && packet.epoch != feed.revision(),
+          "SC-404: an in-callback routing reset invalidates its earlier packets");
+    check(feed.pop(packet) && packet.word == fresh && packet.epoch == feed.revision() && !feed.pop(packet),
+          "SC-404: the same callback queues packets after its own routing reset");
+}
+
+void midiOutputReleaseDebt() {
+    constexpr std::uint32_t firstNote = 0x20963c5du, firstOff = 0x20863c2fu;
+    constexpr std::uint32_t sustain = 0x20b6407fu, sustainUp = 0x20b64015u;
+    constexpr std::uint32_t heldNote = 0x20963e5du, stale = 0x2096435du, fresh = 0x2096415du;
+    constexpr std::uint32_t sostenuto = 0x20b6427fu, hold = 0x20b6457fu;
+    MidiOutputFeed feed;
+    MidiPortHost::Port primary;
+    primary.id = "out:release-debt";
+    primary.name = "Identical Synth";
+    primary.output = true;
+    auto other = primary;
+    other.id = "out:other-synth";
+    auto ports = withMidiPortSwitch(settings::Value::object(), primary.id, "track", true, primary.name);
+    ports = withMidiPortSwitch(ports, other.id, "track", true, other.name);
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::uint32_t> delivered, refused, deliveredElsewhere;
+    bool rejectReleases = false;
+    MidiPortHost host([&] { return ports; }, {primary, other}, {}, {}, [&](const auto &port) {
+        return MidiPortHost::OutputConnection{
+            [&, id = port.id](std::uint32_t word) {
+                const auto family = (word >> 20) & 0x0fu;
+                const bool release = family == 8 || (family == 11 && (word & 0x7fu) < 64);
+                const std::lock_guard lock(mutex);
+                const bool failure = id == primary.id && rejectReleases && release;
+                auto &observed = id != primary.id ? deliveredElsewhere : failure ? refused : delivered;
+                observed.push_back(word);
+                changed.notify_all();
+                return !failure;
+            },
+            [] { return true; }};
+    });
+    host.setOutputFeed(&feed);
+    const auto send = [&](const MidiPortHost::Port &port, std::initializer_list<std::uint32_t> words,
+                          double delayMs = 0.0) {
+        MidiOutputFeed::Block block(feed, 0, juce::Time::getMillisecondCounterHiRes() + delayMs, 48000);
+        for (const auto word : words)
+            block.sink.send(block.sink.context, engine::midiPortKey(port.id), 1, 0, word);
+    };
+    const auto has = [](const std::vector<std::uint32_t> &words, std::uint32_t word) {
+        return std::find(words.begin(), words.end(), word) != words.end();
+    };
+    const auto waitFor = [&](const auto &predicate) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(1), predicate);
+    };
+    const auto reject = [&](bool on) {
+        const std::lock_guard lock(mutex);
+        rejectReleases = on;
+    };
+
+    send(primary, {firstNote, sustain});
+    check(waitFor([&] { return has(delivered, firstNote) && has(delivered, sustain); }),
+          "SC-404: the fake endpoint receives its initial note and pedal");
+    reject(true);
+    send(primary, {firstOff, sustainUp});
+    check(waitFor([&] { return has(refused, firstOff) && has(refused, sustainUp); }),
+          "SC-404: the still-open endpoint refuses a Note Off and a pedal lift");
+    reject(false);
+    check(waitFor([&] { return has(delivered, firstOff) && has(delivered, sustainUp); }),
+          "SC-404: the idle worker retries those exact MIDI releases on the same opening");
+
+    send(primary, {heldNote, sustain, sostenuto, hold});
+    check(waitFor([&] { return has(delivered, heldNote) && has(delivered, sostenuto) && has(delivered, hold); }),
+          "SC-404: the old opening holds a note and all three pedals before disconnect");
+    {
+        const std::lock_guard lock(mutex);
+        delivered.clear();
+        refused.clear();
+    }
+    send(primary, {stale}, 300);
+    reject(true);
+    ports = withMidiPortSwitch(ports, primary.id, "track", false, primary.name);
+    host.refresh();
+    {
+        const std::lock_guard lock(mutex);
+        check(!refused.empty() && delivered.empty(), "SC-404: disconnect cannot deliver the old opening's releases");
+    }
+    send(other, {0x2096485du});
+    check(waitFor([&] { return has(deliveredElsewhere, 0x2096485du); }),
+          "SC-404: an identically named endpoint with a different ID keeps playing");
+    reject(false);
+    ports = withMidiPortSwitch(ports, primary.id, "track", true, primary.name);
+    host.refresh();
+    // The fresh attack is due after the obsolete one, so waiting for fresh
+    // also gives an unfenced worker time to send the obsolete packet.
+    send(primary, {fresh}, 400);
+    check(waitFor([&] { return has(delivered, fresh); }), "SC-404: the reopened endpoint takes fresh output");
+    const std::lock_guard lock(mutex);
+    check(delivered == std::vector<std::uint32_t>{0x20b64000u, 0x20b64200u, 0x20b64500u, 0x20863e00u, fresh},
+          "SC-404: the exact reopened endpoint receives every old release before the fresh note");
+    check(!has(deliveredElsewhere, 0x20863e00u) && !has(deliveredElsewhere, 0x20b64000u),
+          "SC-404: release debt never reaches an endpoint with a different ID");
+}
+
 // SC-257: deferred Arrangement Record is UI intent until playback begins.
 void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     std::string why;
@@ -39423,6 +39553,8 @@ int main(int argc, char **argv) {
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
     trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
+    trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
+    trace("midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
