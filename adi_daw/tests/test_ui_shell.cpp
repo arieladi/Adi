@@ -11701,6 +11701,85 @@ void detailViewSwitch(AppCommands &commands, const std::filesystem::path &dir) {
               root.keyPressed(f12) && root.clipArea() == clipBounds(576) && root.deviceArea().isEmpty(),
           "with both detail panes hidden, F12 opens the Clip View");
 }
+// A press and a release on a control, where the pointer would be.
+void clickControl(juce::Component &control, juce::Point<int> at) {
+    control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
+    control.mouseUp(pressAt(control, at.toFloat()));
+}
+// The director's Mac test of 1 December: the Browser closed by its round button could not be opened
+// again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
+// Ctrl/Cmd+Alt+B each show it again, on either side of the window.
+void browserShowControl(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-show.adi", true, {}, error);
+    check(document != nullptr, "a project for the Browser's show control");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "browser-show");
+    root.setSize(1440, 900);
+    root.setVisible(true); // for the hit test: an unseen component answers no point
+    root.frame();
+    const auto cmdAlt = juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier);
+    const juce::KeyPress key('b', cmdAlt, 0);
+    const auto open = root.browserArea();
+    const auto hidden = [&] { return root.browserArea().isEmpty() && !root.browser.isVisible(); };
+    const auto shown = [&] { return root.browserArea() == open && root.browser.isVisible() && !root.browserShow.isVisible(); };
+    // The control is on screen, at least as large as the drawn button, and nothing else takes its
+    // pixels: a click anywhere on it reaches it.
+    const auto reachable = [&](juce::Rectangle<int> expected) {
+        const auto b = root.browserShow.getBounds();
+        bool everyPixel = true;
+        for (int y = b.getY(); y < b.getBottom(); ++y)
+            for (int x = b.getX(); x < b.getRight(); ++x)
+                everyPixel = everyPixel && root.getComponentAt(x, y) == &root.browserShow;
+        return root.browserShow.isVisible() && b == expected && b.getWidth() >= 19 && b.getHeight() >= 19 &&
+               root.getLocalBounds().contains(b) && !b.intersects(root.arrangement.getBounds()) && everyPixel;
+    };
+    check(shown() && !open.isEmpty(), "the Browser starts open, its show control put away");
+    const auto ownButton = BrowserPanel::hideButtonArea();
+    clickControl(root.browser, ownButton.getCentre());
+    const auto leftSpot = ownButton + open.getPosition();
+    check(hidden() && reachable(leftSpot) && root.arrangement.getX() >= leftSpot.getRight(),
+          "closed by its round button, the Browser leaves that button where it stood, beside the arrangement");
+    check(root.clipArea().isEmpty() && root.deviceArea().getX() == look::gap,
+          "and the detail row below keeps the window's full width");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(shown(), "the button left on screen opens the Browser again");
+    clickControl(root.browserShow, {1, 1});
+    check(shown(), "a put-away show control does nothing");
+
+    check(root.keyPressed(key) && hidden() && reachable(leftSpot), "Ctrl/Cmd+Alt+B hides the Browser");
+    check(root.keyPressed(key) && shown(), "and Ctrl/Cmd+Alt+B shows it again");
+    commands.activate(root);
+    check(commands.manager.invokeDirectly(AppCommands::ToggleBrowser, false) && hidden() &&
+              commands.manager.invokeDirectly(AppCommands::ToggleBrowser, false) && shown(),
+          "the View menu's Browser hides and shows it");
+    // Each corner of the control answers, not one pixel at its middle.
+    for (const auto corner : {juce::Point<int>(0, 0), juce::Point<int>(18, 0), juce::Point<int>(0, 19), juce::Point<int>(18, 19)}) {
+        check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide the Browser for a corner of its button");
+        clickControl(root.browserShow, corner);
+        check(shown(), "a click at any corner of the button shows the Browser");
+    }
+
+    check(root.command(AppCommands::SwapPanels), "the Browser to the window's right side");
+    const auto right = root.browserArea();
+    check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
+    const auto rightSpot = ownButton + right.getPosition();
+    check(reachable(rightSpot) && rightSpot.getRight() <= root.getWidth() - look::gap &&
+              root.arrangement.getRight() <= rightSpot.getX(),
+          "on the right the button stays at the window's right edge, beside the arrangement");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(root.browserArea() == right && root.browser.isVisible() && !root.browserShow.isVisible(),
+          "and opens the Browser there");
+    check(root.command(AppCommands::SwapPanels) && shown(), "swap back");
+
+    // The Mix View fills the window: no Browser and no button over it.
+    check(root.command(AppCommands::ToggleBrowser) && root.setMixView(true, false) && !root.browserShow.isVisible(),
+          "the Mix View puts the show control away with the rest of the Arrangement");
+    check(root.setMixView(false, false) && hidden() && reachable(leftSpot) && root.keyPressed(key) && shown(),
+          "back in the Arrangement the control is there again, and the key opens the Browser");
+}
 void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "adaptive-grid.adi", true, {}, error);
@@ -38568,6 +38647,7 @@ int main(int argc, char **argv) {
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
+    trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
     trace("clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
     trace("clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });

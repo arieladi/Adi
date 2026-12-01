@@ -487,6 +487,18 @@ class BrowserResizer final : public juce::Component {
     };
     std::optional<Drag> drag_;
 };
+// The Browser's round button, which stays when the Browser is hidden: Live 11's column of round
+// buttons keeps it at the window's edge, so the Browser always has a control on screen that shows
+// it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the Browser's own, in its place.
+class BrowserShowButton final : public juce::Button {
+  public:
+    explicit BrowserShowButton(AdiRootComponent &);
+    void paintButton(juce::Graphics &, bool over, bool down) override;
+    void clicked() override;
+
+  private:
+    AdiRootComponent &root_;
+};
 
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
 class AdiRootComponent final : public juce::Component,
@@ -779,6 +791,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;
     BrowserResizer browserResizer{*this};
+    BrowserShowButton browserShow{*this};
     void resizeBrowser(int width);
     // The bar over the track names and their controls (the Arrangement sheet; DF-W25): made before the
     // arrangement, which keeps its Show in step with the view chosen.
