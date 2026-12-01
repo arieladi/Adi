@@ -38111,6 +38111,81 @@ int main(int argc, char **argv) {
                   ("Hardware Setup stands under Channel Configuration, off with no panel to open, and says why: " +
                    (page != nullptr ? page->hardware.getTooltip().toStdString() : std::string()))
                       .c_str());
+            // 1 December 2026: microphone access the system has not decided, or refused, is never a silent dead
+            // end. A launch asks while undecided; the page says what is wrong and offers the way on.
+            check(askMicrophoneAtLaunch(AudioInputPermission::notDetermined, true) &&
+                      !askMicrophoneAtLaunch(AudioInputPermission::notDetermined, false) &&
+                      !askMicrophoneAtLaunch(AudioInputPermission::denied, true) &&
+                      !askMicrophoneAtLaunch(AudioInputPermission::granted, true),
+                  "an interactive launch asks for the microphone only while the system has not decided");
+            check(microphoneNotice(AudioInputPermission::granted).action == MicrophoneNotice::Action::none &&
+                      microphoneNotice(AudioInputPermission::notDetermined).action == MicrophoneNotice::Action::ask &&
+                      microphoneNotice(AudioInputPermission::denied).action == MicrophoneNotice::Action::openSettings,
+                  "granted says nothing, undecided asks, refused opens the system's settings");
+            if (page != nullptr) {
+                auto permission = AudioInputPermission::notDetermined;
+                std::function<void(bool)> answer;
+                int asked = 0, opened = 0;
+                bool opens = true;
+                const AudioDevicePage::MicrophoneHooks hooks{
+                    [&permission] { return permission; },
+                    [&asked, &answer](std::function<void(bool)> done) {
+                        ++asked;
+                        answer = std::move(done);
+                    },
+                    [&opened, &opens] {
+                        ++opened;
+                        return opens;
+                    }};
+                page->setMicrophoneHooks(hooks);
+                // Every panel row after the page starts at or below its bottom, whatever its height now.
+                auto followsPage = [&audio, page] {
+                    return std::all_of(audio.rows().begin(), audio.rows().end(), [page](const auto &row) {
+                        // A row the page holds is its own; one it hides (Channel Configuration) has no parent.
+                        return row->getParentComponent() == page || row->getParentComponent() == nullptr ||
+                               row->getY() < page->getY() || row->getY() >= page->getBottom();
+                    });
+                };
+                const int undecidedHeight = page->getHeight();
+                check(page->microphone.isVisible() && y("Audio Input Device") < y("Microphone Access") &&
+                          y("Microphone Access") < y("Audio Output Device") &&
+                          page->microphone.getY() == y("Microphone Access") + 3 &&
+                          page->microphone.button.getButtonText() == "Allow Microphone" &&
+                          page->microphone.text.getText().contains("not been allowed to use the microphone") &&
+                          followsPage(),
+                      "undecided: a Microphone Access line under the input says so and offers Allow Microphone");
+                if (page->microphone.button.onClick)
+                    page->microphone.button.onClick();
+                check(asked == 1 && answer != nullptr, "Allow Microphone asks the system");
+                permission = AudioInputPermission::granted;
+                if (auto done = std::exchange(answer, {}))
+                    done(true);
+                check(!page->microphone.isVisible() && y("Microphone Access") == -1 &&
+                          page->getHeight() < undecidedHeight && followsPage(),
+                      "allowed: the line goes and the rows below move up with the page");
+                permission = AudioInputPermission::notDetermined;
+                page->setMicrophoneHooks(hooks);
+                if (page->microphone.button.onClick)
+                    page->microphone.button.onClick();
+                permission = AudioInputPermission::denied;
+                if (auto done = std::exchange(answer, {}))
+                    done(false);
+                check(asked == 2 && page->error() == "Microphone access was not allowed." &&
+                          page->microphone.isVisible() && page->microphone.button.getButtonText() == "Open System Settings" &&
+                          page->microphone.text.getText().contains("Privacy & Security > Microphone") && followsPage(),
+                      "refused at the prompt: the page says so in plain words and offers Open System Settings");
+                if (page->microphone.button.onClick)
+                    page->microphone.button.onClick();
+                opens = false;
+                if (page->microphone.button.onClick)
+                    page->microphone.button.onClick();
+                check(opened == 2 && asked == 2 && page->error().contains("could not be opened"),
+                      "Open System Settings opens the microphone's privacy settings, and says when it cannot");
+                permission = AudioInputPermission::granted;
+                page->setMicrophoneHooks(hooks);
+                check(!page->microphone.isVisible() && followsPage(), "turned on in System Settings: the line goes");
+                page->setMicrophoneHooks({});
+            }
             // The two pages at twice their size, for the PR's pictures (ADI_UI_PARITY).
             if (const auto pictures = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
                 pictures.isNotEmpty())

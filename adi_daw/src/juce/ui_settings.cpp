@@ -470,7 +470,15 @@ SettingsPanel::SettingsPanel(settings::AppSettings &settingsStore,
     if (!pageNames_.empty())
         showPage(pageNames_.front());
 }
-SettingsPanel::~SettingsPanel() { setLookAndFeel(nullptr); }
+SettingsPanel::~SettingsPanel() {
+    if (audio_)
+        audio_->removeComponentListener(this);
+    setLookAndFeel(nullptr);
+}
+void SettingsPanel::componentMovedOrResized(juce::Component &component, bool, bool wasResized) {
+    if (wasResized && &component == audio_.get() && audio_->isVisible())
+        layoutRows();
+}
 void SettingsPanel::restoreDefaults() {
     // The tab's own settings, the application's (a project's are its ops', a device's its own).
     const settings::ChangeContext who{settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000};
@@ -501,8 +509,10 @@ void SettingsPanel::showPage(const std::string &name) {
     // The Audio page opens with Live's device choosers: driver, devices, rate, buffer.
     if (name == "Audio" && makeAudio_ && !audio_) {
         audio_ = makeAudio_();
-        if (audio_)
+        if (audio_) {
             content_.addChildComponent(*audio_);
+            audio_->addComponentListener(this);
+        }
     }
     if (name == "Tempo & MIDI" && midiPorts && !midi_) {
         midi_ = midiPorts();
