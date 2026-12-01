@@ -8,6 +8,7 @@
 #include "../src/juce/ui_backup_trash.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
+#include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
@@ -34,6 +35,7 @@
 #include "adi/ui/fade_edits.hpp"
 #include "adi/ui/audio_test_tone.hpp"
 #include "adi/ui/export_preferences.hpp"
+#include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/library_listing.hpp"
@@ -4933,6 +4935,22 @@ void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &di
     root.devices.fold(data.id);
     doubleClick(panel.foldSwitch().getCentre());
     check(!folded(), "SC-485: double-clicking the fold switch opens the device only once");
+
+    // The switch is drawn 11 across; its box takes the title bar's height between the activator and
+    // the name, so a click need not land on the drawn circle.
+    const auto hit = panel.foldSwitchHit();
+    check(hit.contains(panel.foldSwitch()) && hit.getWidth() >= 14 && hit.getHeight() >= DevicePanelView::kTitleHeight &&
+              !hit.intersects(panel.enabled.getBounds()) && !hit.intersects(panel.title.getBounds()) &&
+              !hit.intersects(panel.wrench.getBounds()),
+          "the fold switch's box holds the drawn switch and takes nothing from its neighbours");
+    for (const auto corner : {hit.getTopLeft(), hit.getTopRight() - juce::Point<int>(1, 0),
+                              hit.getBottomLeft() - juce::Point<int>(0, 1), hit.getBottomRight() - juce::Point<int>(1, 1)}) {
+        const bool before = folded();
+        click(corner);
+        check(folded() != before && panel.foldSwitchHit() == hit,
+              "a click at a corner of the fold switch's box folds or opens the device, open or folded");
+    }
+    check(!folded(), "four clicks leave the device open");
 
     root.devices.fold(data.id);
     doubleClick(panel.enabled.getBounds().getCentre());
@@ -11700,6 +11718,188 @@ void detailViewSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::ToggleDeviceView) && root.clipArea().isEmpty() && root.deviceArea().isEmpty() &&
               root.keyPressed(f12) && root.clipArea() == clipBounds(576) && root.deviceArea().isEmpty(),
           "with both detail panes hidden, F12 opens the Clip View");
+}
+// A press and a release on a control, where the pointer would be.
+void clickControl(juce::Component &control, juce::Point<int> at) {
+    control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
+    control.mouseUp(pressAt(control, at.toFloat()));
+}
+// The director's Mac test of 1 December: the Browser closed by its round button could not be opened
+// again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
+// Ctrl/Cmd+Alt+B each show it again, on either side of the window.
+void browserShowControl(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-show.adi", true, {}, error);
+    check(document != nullptr, "a project for the Browser's show control");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "browser-show");
+    root.setSize(1440, 900);
+    root.setVisible(true); // for the hit test: an unseen component answers no point
+    root.frame();
+    const auto cmdAlt = juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier);
+    const juce::KeyPress key('b', cmdAlt, 0);
+    const auto open = root.browserArea();
+    const auto hidden = [&] { return root.browserArea().isEmpty() && !root.browser.isVisible(); };
+    const auto shown = [&] { return root.browserArea() == open && root.browser.isVisible() && !root.browserShow.isVisible(); };
+    // The control is on screen, at least as large as the drawn button, and nothing else takes its
+    // pixels: a click anywhere on it reaches it.
+    const auto reachable = [&](juce::Rectangle<int> expected) {
+        const auto b = root.browserShow.getBounds();
+        bool everyPixel = true;
+        for (int y = b.getY(); y < b.getBottom(); ++y)
+            for (int x = b.getX(); x < b.getRight(); ++x)
+                everyPixel = everyPixel && root.getComponentAt(x, y) == &root.browserShow;
+        return root.browserShow.isVisible() && b == expected && b.getWidth() >= 19 && b.getHeight() >= 19 &&
+               root.getLocalBounds().contains(b) && !b.intersects(root.arrangement.getBounds()) && everyPixel;
+    };
+    check(shown() && !open.isEmpty(), "the Browser starts open, its show control put away");
+    const auto ownButton = BrowserPanel::hideButtonArea();
+    clickControl(root.browser, ownButton.getCentre());
+    const auto leftSpot = ownButton + open.getPosition();
+    check(hidden() && reachable(leftSpot) && root.arrangement.getX() >= leftSpot.getRight(),
+          "closed by its round button, the Browser leaves that button where it stood, beside the arrangement");
+    check(root.clipArea().isEmpty() && root.deviceArea().getX() == look::gap,
+          "and the detail row below keeps the window's full width");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(shown(), "the button left on screen opens the Browser again");
+    clickControl(root.browserShow, {1, 1});
+    check(shown(), "a put-away show control does nothing");
+
+    check(root.keyPressed(key) && hidden() && reachable(leftSpot), "Ctrl/Cmd+Alt+B hides the Browser");
+    check(root.keyPressed(key) && shown(), "and Ctrl/Cmd+Alt+B shows it again");
+    commands.activate(root);
+    check(commands.manager.invokeDirectly(AppCommands::ToggleBrowser, false) && hidden() &&
+              commands.manager.invokeDirectly(AppCommands::ToggleBrowser, false) && shown(),
+          "the View menu's Browser hides and shows it");
+    // Each corner of the control answers, not one pixel at its middle.
+    for (const auto corner : {juce::Point<int>(0, 0), juce::Point<int>(18, 0), juce::Point<int>(0, 19), juce::Point<int>(18, 19)}) {
+        check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide the Browser for a corner of its button");
+        clickControl(root.browserShow, corner);
+        check(shown(), "a click at any corner of the button shows the Browser");
+    }
+
+    check(root.command(AppCommands::SwapPanels), "the Browser to the window's right side");
+    const auto right = root.browserArea();
+    check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
+    // The open Browser's button stands at its inner edge; hidden, its column is the strip at the edge.
+    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - BrowserPanel::kStripWidth - look::gap, right.getY());
+    check(reachable(rightSpot) && rightSpot.getRight() <= root.getWidth() - look::gap &&
+              root.arrangement.getRight() <= rightSpot.getX(),
+          "on the right the button stays at the window's right edge, beside the arrangement");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(root.browserArea() == right && root.browser.isVisible() && !root.browserShow.isVisible(),
+          "and opens the Browser there");
+    check(root.command(AppCommands::SwapPanels) && shown(), "swap back");
+
+    // The Mix View fills the window: no Browser and no button over it.
+    check(root.command(AppCommands::ToggleBrowser) && root.setMixView(true, false) && !root.browserShow.isVisible(),
+          "the Mix View puts the show control away with the rest of the Arrangement");
+    check(root.setMixView(false, false) && hidden() && reachable(leftSpot) && root.keyPressed(key) && shown(),
+          "back in the Arrangement the control is there again, and the key opens the Browser");
+
+    // A window narrower than the stored widths and the arrangement's floor together (316 + 221 + 240)
+    // still lets the Browser open again: the layout squeezes both side panels toward their minima.
+    root.setSize(700, 900);
+    check(root.browser.isVisible() && !root.browserShow.isVisible(), "the Browser is open in a narrow window");
+    check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(!root.browserArea().isEmpty() && root.browser.isVisible() && !root.browserShow.isVisible() &&
+              root.arrangement.getWidth() > 0 && root.state().panels.find(Panel::Browser)->width == 316,
+          "its button opens it again, at its stored width squeezed to fit, the stored width kept");
+    check(root.keyPressed(key) && hidden() && root.keyPressed(key) && !root.browserArea().isEmpty(),
+          "and so does Ctrl/Cmd+Alt+B");
+}
+// Every pixel of `bounds`, in `parent`, reaches `control` and nothing else.
+bool everyPixelReaches(juce::Component &parent, juce::Rectangle<int> bounds, const juce::Component &control) {
+    for (int y = bounds.getY(); y < bounds.getBottom(); ++y)
+        for (int x = bounds.getX(); x < bounds.getRight(); ++x)
+            if (parent.getComponentAt(x, y) != &control)
+                return false;
+    return !bounds.isEmpty();
+}
+// The Mixer View Control's arrow (manual 18.1) was an 8 pixel wide button: a click had to land on
+// the arrow itself. Its button now takes the gap between the Mixer toggle and the corner button,
+// while the arrow is drawn where it was.
+void mixerOptionsHitArea(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mixer-options.adi", true, {}, error);
+    check(document != nullptr, "a project for the Mixer View Control's arrow");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "mixer-options");
+    root.setSize(1440, 900);
+    root.setVisible(true);
+    root.frame();
+    auto &bar = root.status;
+    const auto options = bar.mixerOptions.getBounds();
+    const auto arrow = bar.mixerOptionsArrow();
+    check(arrow == juce::Rectangle<float>(static_cast<float>(bar.getWidth()) - 48.5f, 16.5f, 7.f, 5.f),
+          "the arrow is drawn where it always was, 7 by 5");
+    check(options.toFloat().contains(arrow) && options.getWidth() >= 16 && options.getHeight() >= 16 &&
+              bar.getLocalBounds().contains(options) && everyPixelReaches(bar, options, bar.mixerOptions),
+          "its button holds the arrow with room around it, and every pixel of it reaches the button");
+    for (const auto *neighbour : std::initializer_list<const juce::Component *>{&bar.mixerToggle, &bar.detailToggle})
+        check(!options.intersects(neighbour->getBounds()), "it takes nothing from the Mixer toggle or the corner button");
+    bar.setSize(1000, bar.getHeight());
+    check(bar.mixerOptions.getBounds().toFloat().contains(bar.mixerOptionsArrow()) &&
+              bar.mixerOptions.getRight() <= bar.detailToggle.getX(),
+          "at another width it still holds its arrow, left of the corner button");
+}
+// The show and hide controls of the Arrangement's other panels (Live 12 manual 2.2.2, 3.12, 6.15,
+// 41.1): each stays on screen whether its panel is open or closed, is at least as large as it is
+// drawn with every pixel its own, and a click on it and its key each close and open the panel.
+void showHideControls(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "show-hide.adi", true, {}, error);
+    check(document != nullptr, "a project for the show and hide controls");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "show-hide");
+    root.setSize(1440, 900);
+    root.setVisible(true);
+    root.frame();
+    const juce::ModifierKeys cmdAlt(juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier);
+    const auto roundTrip = [&](const std::string &name, juce::Component &control, juce::Point<int> least,
+                               const juce::KeyPress &key, const std::function<bool()> &isShown) {
+        auto *parent = control.getParentComponent();
+        const auto steady = [&] {
+            root.frame();
+            return parent != nullptr && control.isVisible() && control.getWidth() >= least.x &&
+                   control.getHeight() >= least.y && parent->getLocalBounds().contains(control.getBounds()) &&
+                   everyPixelReaches(*parent, control.getBounds(), control);
+        };
+        const bool first = isShown();
+        check(steady(), (name + ": its control is on screen, as large as drawn, every pixel its own").c_str());
+        clickControl(control, control.getLocalBounds().getCentre());
+        check(isShown() != first && steady(), (name + ": a click on its control toggles it, and the control stays").c_str());
+        clickControl(control, {0, 0});
+        check(isShown() == first && steady(), (name + ": a click at the control's corner toggles it back").c_str());
+        check(root.keyPressed(key) && isShown() != first && steady(), (name + ": its key toggles it, the control stays").c_str());
+        check(root.keyPressed(key) && isShown() == first && steady(), (name + ": and its key toggles it back").c_str());
+    };
+    roundTrip("Info View", root.status.infoToggle, {19, 19}, juce::KeyPress('?', juce::ModifierKeys::shiftModifier, 0),
+              [&] { return !root.infoArea().isEmpty(); });
+    roundTrip("Device View", root.status.detailToggle, {19, 19}, juce::KeyPress('4', cmdAlt, 0),
+              [&] { return !root.deviceArea().isEmpty() && root.devices.isVisible(); });
+    roundTrip("Clip View", root.status.clipToggle, {200, 20}, juce::KeyPress('3', cmdAlt, 0),
+              [&] { return !root.clipArea().isEmpty() && root.clipView.isVisible(); });
+    roundTrip("Mixer View", root.status.mixerToggle, {36, 16}, juce::KeyPress('m', cmdAlt, 0),
+              [&] { return root.state().mixerView && root.mixerView.isVisible(); });
+    roundTrip("In/Out", root.namesBar.inOut, {16, 16}, juce::KeyPress('i', cmdAlt, 0),
+              [&] { return root.state().inOut; });
+    // Live's Overview has no button of its own: the View menu and Ctrl/Cmd+Alt+O.
+    const bool overview = root.state().overview;
+    check(root.keyPressed(juce::KeyPress('o', cmdAlt, 0)) && root.state().overview != overview &&
+              root.arrangement.overview.isVisible() == root.state().overview,
+          "Overview: Ctrl/Cmd+Alt+O toggles it");
+    commands.activate(root);
+    check(commands.manager.invokeDirectly(AppCommands::ToggleOverview, false) && root.state().overview == overview &&
+              root.arrangement.overview.isVisible() == overview,
+          "Overview: the View menu's item toggles it back");
 }
 void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -21578,6 +21778,260 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
               !canvas.clipVolumeCurveVisible(clip) && OpJournal(store).headSeq() == journalHead &&
               current()->volumeCurve == points && canvas.describe(4, clip).contains("edited volume curve"),
           "the shortcut hides the line and keeps the authored points and edited badge");
+
+    // Sheet fades-3, 1 (ADR-0273 d9): the shown line is set on the clip, each gesture one step of Undo.
+    check(root.keyPressed(visibilityKey) && canvas.clipVolumeCurveVisible(clip), "the shortcut shows the line again");
+    root.frame();
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    const auto curveNow = [&] {
+        const auto points = current()->volumeCurve;
+        return points ? *points : clip_volume::Envelope{};
+    };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    check(canvas.volumeCurvePointsOnScreen(clip).size() == 2, "the shown line draws a dot at each of its two points");
+    const float midX = static_cast<float>(right) / 2.f;
+    const auto lineY = canvas.volumeCurveLineY(clip, midX);
+    check(lineY.has_value(), "the line has a height in the middle of the clip");
+    if (lineY) {
+        const auto before = head();
+        const juce::Point<float> on{midX, *lineY};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseUp(pressAt(canvas, on));
+        root.frame();
+        const auto added = curveNow();
+        check(head() == before + 1 && added.size() == 3 && root.undoTitle(false) == "Undo Add Volume Point" &&
+                  std::abs(clip_volume::decibels(added, added[1].sourceFrame) -
+                           clip_volume::decibels(curve, added[1].sourceFrame)) < 1e-6,
+              "a click on the line adds a point where the level already is, one step of Undo");
+
+        const juce::Point<float> lower{midX + 20.f, std::min(*lineY + 12.f, static_cast<float>(bodyBottom) - 12.f)};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseDrag(dragAt(canvas, on, lower, left));
+        canvas.mouseUp(dragAt(canvas, on, lower));
+        root.frame();
+        const auto moved = curveNow();
+        check(head() == before + 2 && moved.size() == 3 && moved[1].db < added[1].db - 1. &&
+                  moved[1].sourceFrame > added[1].sourceFrame && moved.front().sourceFrame == added.front().sourceFrame &&
+                  moved.front().db == added.front().db &&
+                  root.undoTitle(false) == "Undo Move Volume Point",
+              "a drag on a point moves it in time and level, one step of Undo");
+
+        const auto movedDots = canvas.volumeCurvePointsOnScreen(clip);
+        const auto held = movedDots.size() == 3 ? movedDots[1] : lower;
+        canvas.mouseDown(pressAt(canvas, held, left));
+        canvas.mouseDrag(dragAt(canvas, held, on, left));
+        check(canvas.volumeCurveGestureClip() == clip && canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Escape takes the gesture in hand");
+        canvas.mouseUp(dragAt(canvas, held, on));
+        root.frame();
+        check(head() == before + 2 && curveNow() == moved, "Escape cancels the drag: nothing is written");
+
+        const float bendX = midX / 2.f;
+        const auto bendY = canvas.volumeCurveLineY(clip, bendX);
+        check(bendY.has_value(), "the stretch between the first two points has a height");
+        if (bendY) {
+            const juce::Point<float> from{bendX, *bendY}, up{bendX, *bendY - 30.f};
+            const auto alt = left.withFlags(juce::ModifierKeys::altModifier);
+            canvas.mouseDown(pressAt(canvas, from, alt));
+            canvas.mouseDrag(dragAt(canvas, from, up, alt));
+            canvas.mouseUp(dragAt(canvas, from, up, juce::ModifierKeys::altModifier));
+            root.frame();
+            const auto bent = curveNow();
+            const auto after = canvas.volumeCurveLineY(clip, bendX);
+            check(head() == before + 3 && bent.size() == 3 && bent[0].tension != moved[0].tension &&
+                      bent[1] == moved[1] && after && *after < *bendY - 2.f && root.undoTitle(false) == "Undo Bend Volume Curve",
+                  "Alt and a drag up on a stretch bends it up and moves no point, one step of Undo");
+        }
+
+        const auto dots = canvas.volumeCurvePointsOnScreen(clip);
+        check(dots.size() == 3, "three dots before the double-click");
+        if (dots.size() == 3) {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), dots[1], left, 1.f, 0.f, 0.f,
+                                         0.f, 0.f, &canvas, &canvas, now, dots[1], now, 2, false};
+            const auto selectedBefore = root.arrangement.geometry.selection.clip;
+            canvas.mouseDown(twice);
+            canvas.mouseUp(twice);
+            canvas.mouseDoubleClick(twice);
+            root.frame();
+            const auto removed = curveNow();
+            check(head() == before + 4 && removed.size() == 2 && removed.back() == moved.back() &&
+                      root.undoTitle(false) == "Undo Delete Volume Point" &&
+                      root.arrangement.geometry.selection.clip == selectedBefore,
+                  "a double-click on a point removes it and opens nothing, one step of Undo");
+        }
+
+        const auto ctrl = left.withFlags(juce::ModifierKeys::commandModifier);
+        const juce::Point<float> start{static_cast<float>(right) * .2f, *lineY + 10.f};
+        canvas.mouseDown(pressAt(canvas, start, ctrl));
+        for (int step = 1; step <= 10; ++step)
+            canvas.mouseDrag(dragAt(canvas, start,
+                                    {start.x + static_cast<float>(step) * 12.f, start.y + static_cast<float>(step % 3) * 6.f},
+                                    ctrl));
+        canvas.mouseUp(dragAt(canvas, start, {start.x + 120.f, start.y}, juce::ModifierKeys::commandModifier));
+        root.frame();
+        const auto drawn = curveNow();
+        check(head() == before + 5 && drawn.size() >= 8 && root.undoTitle(false) == "Undo Draw Volume Curve",
+              "Ctrl and a drag draws the line freehand, one step of Undo");
+
+        check(root.command(AppCommands::Undo), "Undo the freehand line");
+        root.frame();
+        check(curveNow().size() == 2, "one Undo takes back the whole freehand stroke");
+        check(root.command(AppCommands::Undo), "Undo the removal");
+        root.frame();
+        check(curveNow().size() == 3, "the next Undo brings the removed point back");
+    }
+
+    // Auto Fades (sheet fades-1, 1; ADR-0273 d6): off by default, set for the song or for one track.
+    const auto menuHas = [](const juce::PopupMenu &menu, const juce::String &text) {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == text)
+                return true;
+        return false;
+    };
+    const auto header = root.arrangement.headerMenu(4);
+    check(menuHas(header, "Auto Fades...") && menuHas(header, "Auto Fades on This Track..."),
+          "a track name's right-click reaches Auto Fades for the song and for the track");
+    root.arrangement.showAutoFades(std::nullopt);
+    auto *song = root.arrangement.autoFadesPanel();
+    check(song != nullptr && !song->track() && !song->on.getToggleState() && song->on.getButtonText() == "Off" &&
+              song->in.getText() == "5 ms" && song->out.getText() == "5 ms" && song->law.getText() == "Equal power" &&
+              song->getWidth() == AutoFadesPanel::kWidth && song->getHeight() == AutoFadesPanel::kHeight,
+          "the song's Auto Fades start off, 5 ms in and out, equal power, the sheet's box");
+    if (song) {
+        // Undo's history branches, so one step is proved by one Undo taking it back and one Redo again.
+        const auto oneStep = [&](auto &&undone, auto &&redone) {
+            const bool back = root.command(AppCommands::Undo);
+            root.frame();
+            const bool before = undone(readAutoFades(store));
+            const bool again = root.command(AppCommands::Redo);
+            root.frame();
+            return back && before && again && redone(readAutoFades(store));
+        };
+        song->on.setToggleState(true, juce::dontSendNotification);
+        song->on.onClick();
+        root.frame();
+        auto fades = readAutoFades(store);
+        const auto allOn = [](const AutoFadeConfiguration &f) { return f.project.fadeIn && f.project.fadeOut && f.project.crossfade; };
+        check(allOn(fades) && song->on.getButtonText() == "On" && root.undoTitle(false) == "Undo Set Auto Fades" &&
+                  oneStep([](const AutoFadeConfiguration &f) { return !f.project.enabled(); }, allOn),
+              "the switch turns the three on together, one step of Undo");
+        song->refresh();
+        song->in.setText("12", false);
+        song->in.onReturnKey();
+        root.frame();
+        check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms" &&
+                  oneStep([](const AutoFadeConfiguration &f) { return f.project.inMilliseconds == 5.; },
+                          [](const AutoFadeConfiguration &f) { return f.project.inMilliseconds == 12.; }),
+              "a length typed is one step of Undo");
+        song->refresh();
+        song->law.setSelectedId(2, juce::sendNotificationSync);
+        root.frame();
+        fades = readAutoFades(store);
+        check(fades.project.law == AutoFadeLaw::EqualGain && fades.project.outMilliseconds == 5. &&
+                  oneStep([](const AutoFadeConfiguration &f) { return f.project.law == AutoFadeLaw::EqualPower; },
+                          [](const AutoFadeConfiguration &f) { return f.project.law == AutoFadeLaw::EqualGain; }),
+              "a law chosen is one step of Undo");
+        song->refresh();
+        const auto unchanged = head();
+        song->out.setText("none", false);
+        song->out.onReturnKey();
+        check(head() == unchanged && song->out.getText() == "5 ms", "a length that is not a time changes nothing");
+
+        root.arrangement.showAutoFades(4);
+        auto *own = root.arrangement.autoFadesPanel();
+        check(own != nullptr && own->track() == 4 && own->on.getToggleState() && own->in.getText() == "12 ms",
+              "a track without its own Auto Fades shows the song's");
+        if (own) {
+            own->on.setToggleState(false, juce::dontSendNotification);
+            own->on.onClick();
+            root.frame();
+            fades = readAutoFades(store);
+            check(!fades.forTrack(4).enabled() && fades.project.enabled(),
+                  "switching them off on the track leaves the song's on");
+            check(root.command(AppCommands::Undo), "Undo the track's Auto Fades");
+            root.frame();
+            check(readAutoFades(store).forTrack(4).enabled(), "Undo gives the track the song's again");
+        }
+    }
+
+    // The fade editor (sheet fades-1, 3; ADR-0273 d3): a fade's curve takes as many points as wanted.
+    check(document->ops().submit(fade_edits_detail::setFades(clip, duration / 4, std::nullopt, "Fade")).ok &&
+              document->synchronise(),
+          "give the clip a plain fade in, with no shape of its own");
+    root.frame();
+    if (canvas.clipVolumeCurveVisible(clip))
+        root.keyPressed(visibilityKey);
+    const juce::Point<float> inFade{static_cast<float>(lanes.x(duration / 8)), static_cast<float>(bodyBottom - 6)};
+    {
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), inFade, left, 1.f, 0.f, 0.f, 0.f,
+                                     0.f, &canvas, &canvas, now, inFade, now, 2, false};
+        canvas.mouseDown(twice);
+        canvas.mouseUp(twice);
+        canvas.mouseDoubleClick(twice);
+    }
+    auto *editor = root.arrangement.fadeEditorPanel();
+    check(editor != nullptr && editor->fadeIn() && editor->clipCount() == 1 && editor->shape() == FadeEditorPanel::preset(0) &&
+              editor->getWidth() == FadeEditorPanel::kWidth,
+          "a double-click on a fade opens its editor, from the straight line it plays");
+    if (editor) {
+        const auto start = head();
+        const auto area = editor->curveArea();
+        const auto at = [&](float u) { return juce::Point<float>{area.getX() + area.getWidth() * u, editor->lineY(area.getX() + area.getWidth() * u)}; };
+        const auto click = [&](juce::Point<float> p, juce::ModifierKeys mods, int clicks = 1) {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent press{juce::Desktop::getInstance().getMainMouseSource(), p, mods, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                         editor, editor, now, p, now, clicks, false};
+            editor->mouseDown(press);
+            editor->mouseUp(press);
+        };
+        click(at(.5f), left);
+        check(editor->shape().size() == 3, "a click on the line adds a point");
+        const auto added = editor->pointOnScreen(editor->shape()[1]);
+        const juce::Point<float> lower{added.x + 40.f, added.y + 60.f};
+        editor->mouseDown(pressAt(*editor, added, left));
+        editor->mouseDrag(dragAt(*editor, added, lower, left));
+        editor->mouseUp(dragAt(*editor, added, lower));
+        check(editor->shape().size() == 3 && editor->shape()[1].position > .5 && editor->shape()[1].gain < .45,
+              "a drag moves the point later and lower");
+        click(editor->pointOnScreen(editor->shape()[1]), left, 2);
+        check(editor->shape().size() == 2, "a double-click removes it");
+        click(at(.5f), left);
+        click(at(.75f), left);
+        const auto bendFrom = at(.6f);
+        const auto alt = left.withFlags(juce::ModifierKeys::altModifier);
+        editor->mouseDown(pressAt(*editor, bendFrom, alt));
+        editor->mouseDrag(dragAt(*editor, bendFrom, {bendFrom.x, bendFrom.y - 40.f}, alt));
+        editor->mouseUp(dragAt(*editor, bendFrom, {bendFrom.x, bendFrom.y - 40.f}));
+        check(editor->shape().size() == 4 && editor->shape()[1].tension != 0. && editor->lineY(bendFrom.x) < bendFrom.y - 2.f,
+              "Alt and a drag up bends the stretch between two points up");
+        editor->mouseDown(pressAt(*editor, editor->tileArea(2).getCentre(), left));
+        check(editor->shape() == FadeEditorPanel::preset(2), "a shape tile starts the curve again from it");
+        check(head() == start, "nothing is written while the editor is open");
+        click(at(.3f), left);
+        const auto chosen = editor->shape();
+        check(editor->done(), "Done writes the shape");
+        root.frame();
+        const auto shapes = current()->manualFadeShapes;
+        const auto written = head();
+        check(written != start && shapes && (*shapes)[0] == chosen && root.undoTitle(false) == "Undo Change Fade Shape",
+              "Done gives the clip the shape, one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the shape");
+        root.frame();
+        check(!current()->manualFadeShapes || (*current()->manualFadeShapes)[0].empty(),
+              "one Undo takes the whole shape back");
+        check(root.command(AppCommands::Redo), "Redo the shape");
+        root.frame();
+        const auto redone = head();
+        root.arrangement.showFadeEditor({clip}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        check(editor && editor->shape() == chosen, "the editor opens again on the clip's own points");
+        if (editor) {
+            editor->setSide(false);
+            check(!editor->done() && head() == redone, "a side without a fade is refused, nothing written");
+        }
+    }
     commands.detach(root);
 }
 
@@ -26531,48 +26985,243 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     sel.end = 3840;
     check(root.command(AppCommands::ExportAudio) && asked->startTicks == 3840 && asked->lengthTicks == 3840 * 4,
           "a selection made right to left is the same range");
+    {
+        const auto ranges = root.exportRanges();
+        const auto now = root.reader().transport();
+        check(ranges.selection == ExportRange{3840, 3840 * 4} && ranges.song == ExportRange{0, songLength} &&
+                  ranges.loop == (now.loopEndTicks > now.loopStartTicks
+                                      ? std::optional<ExportRange>(ExportRange{now.loopStartTicks, now.loopEndTicks - now.loopStartTicks})
+                                      : std::nullopt),
+              "SC-471: the page's ranges: the selection made right to left, the song, the loop brace on or off");
+    }
     sel.start = sel.end = 0;
-    // The page: Live's rows in Live's order, Main and the tracks to render.
+    // SC-471, the agreed sheet (collab/window/design/proposals/export-1, ADR-0243 d1): one page in four parts,
+    // in the sheet's order and at its measures.
     ExportChoices c = *asked;
+    c.startTicks = 0;
     c.lengthTicks = textproj::kWhole * 2; // two 4/4 bars
+    c.sampleRate = 48000;
+    ExportSurroundings around;
+    around.song = ExportRange{0, songLength};
+    around.selection = ExportRange{textproj::kWhole, textproj::kWhole * 4};
+    around.projectRate = 48000;
+    around.secondsAt = [](std::int64_t tick) { return 2.0 * static_cast<double>(tick) / textproj::kWhole; }; // 2 s a bar
+    around.songFolder = dir / "Norway";
+    around.destination = dir / "Norway" / "Exports" / "Norway.wav";
+    std::vector<ExportNotice> blockers;
+    around.beforeItStarts = [&](const ExportChoices &) { return blockers; };
+    double clock = 0;
+    around.clock = [&] { return clock; };
     ExportPage page(c, {{4, "3 Audio", true}, {6, "A Reverb"}, {3, "2 MIDI", true, false}, {0, "Main"}},
-                    root.reader().meters());
+                    root.reader().meters(), around);
     std::vector<juce::String> titles;
-    for (auto *control : std::initializer_list<juce::Component *>{&page.renderedTrack, &page.start, &page.length,
-                                                                   &page.includeReturnAndMain, &page.renderAsLoop,
-                                                                   &page.convertToMono, &page.normalize,
-                                                                   &page.createAnalysisFile, &page.sampleRate,
-                                                                   &page.encodePcm, &page.fileType, &page.bitDepth,
-                                                                   &page.dither, &page.encodeMp3, &page.video})
+    for (auto *control : std::initializer_list<juce::Component *>{&page.renderedTrack, &page.range, &page.start, &page.length,
+                                                                   &page.includeTail, &page.renderAsLoop, &page.fileType,
+                                                                   &page.sampleRate, &page.bitDepth, &page.dither,
+                                                                   &page.monoFileToo, &page.loudness, &page.truePeak,
+                                                                   &page.choose})
         titles.push_back(control->getTitle());
-    check(titles == std::vector<juce::String>{"Rendered Track", "Render Start", "Render Length",
-                                              "Include Return and Main Effects", "Render as Loop", "Convert to Mono",
-                                              "Normalize", "Create Analysis File", "Sample Rate", "Encode PCM",
-                                              "File Type", "Bit Depth", "Dither Options", "Encode MP3", "Export Video"},
-          "Live's choices in Live's order [P:export#2]");
+    check(titles == std::vector<juce::String>{"Source", "Range", "Start", "Length",
+                                              "Include the tail of reverbs and delays", "Render as Loop", "File type",
+                                              "Sample rate", "Bit depth", "Dither", "Create a mono file too", "Loudness",
+                                              "True peak ceiling", "Choose..."},
+          "SC-471: the sheet's rows in its order: What, File, Level, Where");
+    {
+        const int x = ExportPage::kWidth - ExportPage::kPad - ExportPage::kControlWidth;
+        check(page.getWidth() == 590 && page.getHeight() == ExportPage::kHeight &&
+                  page.renderedTrack.getBounds() == juce::Rectangle<int>(x, ExportPage::kHead + 34, 250, 20) &&
+                  page.range.getY() - page.renderedTrack.getY() == 28 &&
+                  page.start.getBounds() == juce::Rectangle<int>(x, page.renderedTrack.getY() + 56, 120, 20) &&
+                  page.length.getBounds() == page.start.getBounds().translated(130, 0) &&
+                  page.fileType.getY() - page.renderAsLoop.getY() == 36 + 12 &&
+                  page.loudness.getY() - page.monoFileToo.getY() == 36 + 12 && page.truePeak.getWidth() == 120 &&
+                  page.choose.getBounds() == juce::Rectangle<int>(590 - 18 - 82, page.truePeak.getY() + 48, 82, 22) &&
+                  page.exportButton.getBounds() == juce::Rectangle<int>(590 - 18 - 100, page.getHeight() - 48, 100, 30) &&
+                  page.cancelButton.getBounds() == juce::Rectangle<int>(590 - 18 - 100 - 8 - 92, page.getHeight() - 48, 92, 30),
+              "SC-471: the sheet's measures: 590 wide, rows 28 apart, controls 250 by 20, a section 36 and its head 12");
+    }
     check(page.renderedTrack.getNumItems() == 6 && page.renderedTrack.getText() == "Main" &&
               page.start.getText() == "1.1.1" && page.length.getText() == "2.0.0" && page.refusals().empty() &&
-              page.exportButton.isEnabled(),
-          "Main, from 1.1.1 for 2.0.0: Export is offered [P:export#1] [P:export#3]");
+              page.exportButton.isEnabled() && page.exportButton.getToggleState() && page.state() == ExportPage::State::SetUp,
+          "Main, from 1.1.1 for 2.0.0: Export is offered, lit [P:export#1] [P:export#3]");
     check(page.dither.getText() == "No Dither", "SC-469: the Export command opens with No Dither");
-    {
-        // The range as filled is kept exact while its fields are unchanged; the project's rate is offered
-        // when the list lacks it.
-        ExportChoices odd = c;
-        odd.lengthTicks = textproj::kWhole + 7;
-        odd.sampleRate = 192000;
-        ExportPage exact(odd, {}, root.reader().meters());
-        check(exact.choices().lengthTicks == textproj::kWhole + 7 && exact.choices().sampleRate == 192000 &&
-                  exact.sampleRate.getText() == "192000",
-              "an unedited range stays exact past the sixteenths it shows, and 192 kHz stays 192 kHz [P:export#7]");
-    }
-    page.encodeMp3.setToggleState(true, juce::dontSendNotification);
-    page.encodeMp3.onClick();
+    check(page.sampleRate.getText() == "48000 Hz  (the project's)" && page.choices().sampleRate == 48000 &&
+              page.fileType.choice() == 0 && page.bitDepth.choice() == 1 &&
+              page.loudness.getText() == "Off  (as it plays)" && !page.truePeak.isEnabled() &&
+              page.truePeak.getText() == "-1.0 dBTP" && !page.includeTail.getToggleState(),
+          "SC-471: WAV, the project's 48 kHz, 24 bit, no loudness change, the ceiling -1 dBTP and idle, no tail");
+    // What: the Range fills the start and length; a range the song lacks cannot be chosen.
+    check(page.range.choice() == -1 && !page.range.isItemEnabled(0) && page.range.isItemEnabled(1) &&
+              page.range.isItemEnabled(2),
+          "SC-471: no loop brace, no Loop; two bars from the start are none of the three");
+    page.range.setChoice(2, juce::sendNotificationSync);
+    check(page.start.getText() == "1.1.1" && page.length.getText() == "11.0.0" &&
+              page.choices().startTicks == 0 && page.choices().lengthTicks == songLength,
+          "SC-471: Whole song is the song's start and length");
+    page.range.setChoice(1, juce::sendNotificationSync);
+    check(page.start.getText() == "2.1.1" && page.length.getText() == "4.0.0" &&
+              page.choices().startTicks == textproj::kWhole && page.choices().lengthTicks == 4 * textproj::kWhole,
+          "SC-471: Selection is the time selection's");
+    page.length.setText("3.0.0", false);
+    page.length.onTextChange();
+    check(page.range.choice() == -1 && page.choices().lengthTicks == 3 * textproj::kWhole,
+          "SC-471: a length typed away from the selection lights none of the three");
+    page.start.setText("1.1.1", false);
+    page.start.onTextChange();
+    page.length.setText("2.0.0", false);
+    page.length.onTextChange();
+    // The line under the box: the length in bars, its time on the tempo and the file's size.
+    check(page.summaryText() == juce::String::fromUTF8("Length 2 bars  \xc2\xb7  0:04  \xc2\xb7  about 1.2 MB") &&
+              page.whereText() == "Norway / Exports / Norway.wav",
+          "SC-471: the length, its time and its size, and the file from the song's folder");
+    // File: the type changes the file's extension; MP3 is one of the types and says why it cannot be made.
+    page.fileType.setChoice(1, juce::sendNotificationSync);
+    check(page.choices().fileType == "AIFF" && page.choices().encodePcm && page.destination().extension() == ".aiff" &&
+              page.whereText() == "Norway / Exports / Norway.aiff" && page.exportButton.isEnabled(),
+          "SC-471: AIFF writes Norway.aiff");
+    page.fileType.setChoice(3, juce::sendNotificationSync);
+    check(page.choices().encodeMp3 && !page.choices().encodePcm && page.destination().extension() == ".mp3" &&
+              page.refusals() == std::vector<std::string>{"MP3 export is unavailable. Choose WAV or AIFF."} &&
+              !page.exportButton.isEnabled() &&
+              page.summaryText().endsWith(juce::String::fromUTF8("about 0.2 MB")),
+          "SC-471: MP3 says why under Before it starts, and its size is 320 kbps's");
+    page.fileType.setChoice(0, juce::sendNotificationSync);
+    page.dither.setSelectedId(4, juce::sendNotificationSync); // Shaped 1, which the renderer cannot make
+    page.bitDepth.setChoice(2, juce::sendNotificationSync);
+    check(page.choices().bitDepth == 32 && !page.dither.isEnabled() && page.exportButton.isEnabled() &&
+              page.refusals().empty(),
+          "32 bit float greys the dither, as Live's, and a dither it holds counts for nothing");
+    page.dither.setSelectedId(1, juce::sendNotificationSync);
+    page.bitDepth.setChoice(1, juce::sendNotificationSync);
+    check(page.dither.isEnabled() && page.choices().bitDepth == 24, "24 bit offers the dither again");
+    // Level: a loudness target under its true-peak ceiling; Off and Live's Normalize leave the ceiling idle.
+    page.loudness.setSelectedId(3, juce::sendNotificationSync);
+    check(page.loudness.getText() == "-14 LUFS" && page.choices().normalize &&
+              page.choices().normalization.mode == render::NormalizeMode::Loudness &&
+              page.choices().normalization.targetLufs == -14 && page.choices().normalization.truePeakCeilingDb == -1 &&
+              page.truePeak.isEnabled(),
+          "SC-471: -14 LUFS under the -1 dBTP ceiling");
+    page.truePeak.setText("3", false);
+    page.truePeak.onTextChange();
+    check(!page.exportButton.isEnabled() &&
+              page.refusals() == std::vector<std::string>{"The true peak ceiling is a level from -12 to 0 dBTP."},
+          "a ceiling above 0 dBTP is refused, by its reason");
+    page.truePeak.setText("-0.5 dBTP", false);
+    page.truePeak.onTextChange();
+    check(page.exportButton.isEnabled() && page.choices().normalization.truePeakCeilingDb == -0.5,
+          "the ceiling as typed, with its unit");
+    page.loudness.setSelectedId(2, juce::sendNotificationSync);
+    check(page.choices().normalize && page.choices().normalization.mode == render::NormalizeMode::Peak &&
+              !page.truePeak.isEnabled(),
+          "Peak at 0 dB is Live's Normalize, and the ceiling is idle");
+    page.loudness.setSelectedId(1, juce::sendNotificationSync);
+    check(!page.choices().normalize, "Off leaves the level as it plays");
+    // What the renderer cannot do yet is said under Before it starts, by the control to turn off.
+    page.includeTail.setToggleState(true, juce::dontSendNotification);
+    page.includeTail.onClick();
+    check(!page.exportButton.isEnabled() &&
+              page.refusals() == std::vector<std::string>{
+                                     "The tail of reverbs and delays cannot be rendered yet. Turn it off to export the range as it is."},
+          "the tail says it cannot be rendered yet");
+    page.includeTail.setToggleState(false, juce::dontSendNotification);
+    page.includeTail.onClick();
+    page.monoFileToo.setToggleState(true, juce::dontSendNotification);
+    page.monoFileToo.onClick();
     check(!page.exportButton.isEnabled() && page.refusals().size() == 1 &&
-              page.refusals()[0] == "MP3 export is unavailable. Turn off Encode MP3 to export audio.",
-          "MP3 on: Export names the unavailable format and the control to turn off");
-    page.encodeMp3.setToggleState(false, juce::dontSendNotification);
-    page.encodeMp3.onClick();
+              page.summaryText().endsWith(juce::String::fromUTF8("about 1.7 MB")),
+          "a mono file too says it cannot be written yet, and counts in the size");
+    page.monoFileToo.setToggleState(false, juce::dontSendNotification);
+    page.monoFileToo.onClick();
+    // ADR-0270 d2: what would make the file differ from what plays is named before it starts.
+    blockers = {{"Keys sends MIDI to hardware and needs real-time rendering.", true, std::nullopt},
+                {"\"Saturator X\" could not be loaded and is left out of the file, as it is in playback.", false, std::nullopt}};
+    page.renderAsLoop.onClick();
+    check(!page.exportButton.isEnabled() &&
+              page.refusals() == std::vector<std::string>{"Keys sends MIDI to hardware and needs real-time rendering."} &&
+              page.notes() == std::vector<std::string>{blockers[1].text},
+          "ADR-0270 d2: a track through a hardware MIDI output is named and keeps Export back; a plug-in that "
+          "could not be loaded is named as left out");
+    blockers.erase(blockers.begin());
+    page.renderAsLoop.onClick();
+    check(page.exportButton.isEnabled() && page.refusals().empty() && page.notes().size() == 1,
+          "ADR-0270 d2: a plug-in left out as in playback is said, and Export goes on");
+    blockers.clear();
+    page.renderAsLoop.onClick();
+    page.showProblem("Wait for the audio import to finish before exporting.");
+    check(page.state() == ExportPage::State::SetUp && page.exportButton.isEnabled() && page.refusals().empty() &&
+              page.notes() == std::vector<std::string>{"Wait for the audio import to finish before exporting."},
+          "a problem before anything ran keeps the page set up and says why, without keeping Export back");
+    {
+        int attempts = 0;
+        page.onExport = [&](const ExportChoices &) { ++attempts; };
+        page.exportButton.onClick();
+        check(attempts == 1 && page.notes().empty(), "the next attempt clears the last one's problem");
+        page.onExport = nullptr;
+    }
+    page.showProblem("Norway.wav could not be replaced.");
+    page.renderAsLoop.onClick();
+    check(page.notes().empty() && page.exportButton.isEnabled(), "a change of a choice clears the problem");
+    // Where: Choose... asks the owner for a file; the file keeps the type's extension.
+    int chooses = 0;
+    page.onChoose = [&] { ++chooses; };
+    page.choose.onClick();
+    page.setDestination(dir / "Mixes" / "Final.WAV");
+    check(chooses == 1 && page.destination() == dir / "Mixes" / "Final.wav" &&
+              page.whereText().endsWith("Mixes / Final.wav"),
+          "SC-471: Choose... picks the file Export writes");
+    check(page.destinationChosen(), "a chosen file is the page's from then on");
+    page.setDefaultDestination(dir / "Moved" / "Norway.wav", dir / "Moved");
+    check(page.destination() == dir / "Mixes" / "Final.wav",
+          "a song that moves (Save As) does not move a file chosen with Choose...");
+    {
+        // The default file follows the song when Choose... has not picked one.
+        ExportPage fresh(c, {{0, "Main"}}, root.reader().meters(), around);
+        fresh.setDefaultDestination(dir / "Moved" / "Norway.wav", dir / "Moved");
+        check(!fresh.destinationChosen() && fresh.destination() == dir / "Moved" / "Norway.wav" &&
+                  fresh.whereText() == "Moved / Norway.wav",
+              "the default file follows the song after Save As");
+        // A range chosen on the Range stays exact past the sixteenths its fields show; typing drops it.
+        ExportSurroundings odd = around;
+        odd.song = ExportRange{0, 11 * textproj::kWhole + 7};
+        ExportPage exact(c, {{0, "Main"}}, root.reader().meters(), odd);
+        exact.range.setChoice(2, juce::sendNotificationSync);
+        check(exact.choices().lengthTicks == 11 * textproj::kWhole + 7 && exact.length.getText() == "11.0.0" &&
+                  exact.range.choice() == 2,
+              "Whole song stays exact past the sixteenths it shows [P:export#7]");
+        exact.length.setText("11.0.1", false);
+        exact.length.onTextChange();
+        check(exact.choices().lengthTicks == 11 * textproj::kWhole + textproj::kWhole / 16 && exact.range.choice() == -1,
+              "a length typed is the length typed");
+        // The one-of answers the keyboard and the mouse, never on a choice the song lacks.
+        exact.range.setChoice(1, juce::sendNotificationSync);
+        check(exact.range.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && exact.range.choice() == 1,
+              "Left does not move onto Loop when the song has no loop brace");
+        check(exact.range.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && exact.range.choice() == 2 &&
+                  exact.choices().lengthTicks == 11 * textproj::kWhole + 7,
+              "Right moves to Whole song and fills it");
+        check(!exact.range.keyPressed(juce::KeyPress('a')), "another key is left to the page");
+        const auto click = [&](OneOfChoice &one, int cell) {
+            const auto at = controls::oneOfCell(one.getLocalBounds().toFloat(), one.labels().size(), cell).getCentre();
+            juce::MouseEvent e(juce::Desktop::getInstance().getMainMouseSource(), at, {}, juce::MouseInputSource::defaultPressure,
+                               0.f, 0.f, 0.f, 0.f, &one, &one, juce::Time::getCurrentTime(), at,
+                               juce::Time::getCurrentTime(), 1, false);
+            one.mouseDown(e);
+        };
+        click(exact.range, 0);
+        check(exact.range.choice() == 2, "a click on Loop does nothing when the song has no loop brace");
+        click(exact.fileType, 1);
+        check(exact.fileType.choice() == 1 && exact.choices().fileType == "AIFF", "a click on AIFF chooses it");
+        // The stored true-peak ceiling is kept exact while its field, at one decimal, is unchanged.
+        ExportChoices fine = c;
+        fine.normalize = true;
+        fine.normalization.mode = render::NormalizeMode::Loudness;
+        fine.normalization.truePeakCeilingDb = -1.25;
+        ExportPage ceiling(fine, {{0, "Main"}}, root.reader().meters(), around);
+        check(ceiling.truePeak.getText() == "-1.3 dBTP" || ceiling.truePeak.getText() == "-1.2 dBTP",
+              "the ceiling shows one decimal");
+        check(ceiling.choices().normalization.truePeakCeilingDb == -1.25 && ceiling.exportButton.isEnabled(),
+              "and keeps -1.25 dBTP exact until it is typed");
+    }
     check(page.dither.getItemText(3) == "Shaped 1" && page.dither.getItemText(4) == "Shaped 2" &&
               page.dither.getItemText(5) == "Shaped 3",
           "the dither menu uses the agreed shaped dither names");
@@ -26604,21 +27253,12 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "an individual track is ready to export on selection");
     for (const int target : {2, 3, 4}) {
         page.renderedTrack.setSelectedId(target, juce::sendNotificationSync);
-        page.includeReturnAndMain.setToggleState(true, juce::dontSendNotification);
-        page.includeReturnAndMain.onClick();
-        const auto refusals = page.refusals();
-        check(!page.exportButton.isEnabled() &&
-                  refusals == std::vector<std::string>{
-                                  "Turn Include Return and Main Effects off to export individual track signals."},
-              "individual and batch track exports name the unsupported Return and Main Effects setting");
-        page.includeReturnAndMain.setToggleState(false, juce::dontSendNotification);
-        page.includeReturnAndMain.onClick();
-        check(page.exportButton.isEnabled() && page.refusals().empty(),
-              "turning Return and Main Effects off enables direct track export again");
+        check(!page.choices().includeReturnAndMain && page.exportButton.isEnabled() && page.refusals().empty(),
+              "SC-471: a track or a batch exports its own signal; the sheet's page has no Return and Main switch");
     }
     page.length.setText("one bar", false);
     page.length.onTextChange();
-    check(!page.exportButton.isEnabled() && page.refusals()[0].find("Render Length is not a length") != std::string::npos,
+    check(!page.exportButton.isEnabled() && page.refusals()[0].find("The length is not a length") != std::string::npos,
           "a length that is not one is refused [P:export#7]");
     page.length.setText("1.2.0", false);
     page.length.onTextChange();
@@ -26695,10 +27335,67 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     page.cancelButton.onClick();
     check(cancelRequests == 1 && !page.cancelButton.isEnabled() && !page.exportButton.isEnabled(),
           "Cancel locks the page until the in-flight render has actually finished");
-    page.showDone("Exported.");
-    check(sawWork && disabledWhileRendering && page.exportButton.isEnabled() && page.length.isEnabled() &&
-              page.cancelButton.isEnabled(),
-          "render work locks the Export choices but keeps Cancel active until completion");
+    page.showDone("The export failed: the disk is full.");
+    check(sawWork && disabledWhileRendering && page.state() == ExportPage::State::Done && page.closeButton.isVisible() &&
+              !page.cancelButton.isVisible() && !page.exportButton.isEnabled() &&
+              page.headlineText() == "Nothing was written" && page.detailText() == "The export failed: the disk is full.",
+          "render work locks the Export choices, keeps Cancel until it ends, and a failure ends on Close");
+    {
+        // SC-471, the sheet's Running and Done (export-1, states 2 and 3).
+        ExportPage sheet(c, {{0, "Main"}}, root.reader().meters(), around);
+        int cancels = 0;
+        sheet.onCancel = [&] { ++cancels; };
+        sheet.showPreparing("Stopping playback\xe2\x80\xa6");
+        const auto index = [&](juce::Component &child) { return sheet.getIndexOfChildComponent(&child); };
+        check(sheet.state() == ExportPage::State::Running && sheet.veil.isVisible() &&
+                  sheet.headlineText() == "Exporting Norway.wav" &&
+                  sheet.progressText() == juce::String::fromUTF8("Stopping playback\xe2\x80\xa6") &&
+                  !sheet.exportButton.isEnabled() && !sheet.renderedTrack.isEnabled() && !sheet.choose.isEnabled() &&
+                  index(sheet.veil) > index(sheet.renderedTrack) && index(sheet.veil) > index(sheet.exportButton) &&
+                  index(sheet.cancelButton) > index(sheet.veil) && sheet.cancelButton.isEnabled() &&
+                  sheet.cancelButton.getBounds() == juce::Rectangle<int>(590 / 2 - 50, ExportPage::kHeight / 2 + 124, 100, 30),
+              "SC-471: Running dims the page under the file's name, with Cancel in its middle");
+        clock = 10;
+        sheet.showProgress(0);
+        clock = 11;
+        sheet.showProgress(0.5);
+        check(sheet.progressText() == "Bar 2 of 2" &&
+                  sheet.remainingText() == juce::String::fromUTF8("50 %  \xc2\xb7  about 1 s left"),
+              "SC-471: the bar being rendered of the range's last, the percent and the time left");
+        sheet.cancelButton.onClick();
+        sheet.showCancelling();
+        sheet.cancelButton.onClick();
+        check(cancels == 1 && !sheet.cancelButton.isEnabled() &&
+                  sheet.progressText() == juce::String::fromUTF8("Cancelling the export\xe2\x80\xa6"),
+              "Cancel is asked once and the page says it is cancelling");
+        ExportCompletion written("Exported Norway.wav.", dir / "Norway" / "Exports" / "Norway.wav");
+        written.files = 1;
+        written.seconds = 32;
+        written.sampleRate = 48000;
+        written.bitDepth = 24;
+        written.bytes = 9200000;
+        written.peakDb = -1.4;
+        written.lufs = -13.8;
+        sheet.showWritten(written);
+        bool pageShowsFolder = false;
+        for (auto *child : sheet.getChildren())
+            if (auto *button = dynamic_cast<juce::Button *>(child))
+                pageShowsFolder = pageShowsFolder || button->getButtonText().containsIgnoreCase("folder") ||
+                                  button->getButtonText().containsIgnoreCase("browser");
+        const auto dot = juce::String::fromUTF8("  \xc2\xb7  ");
+        check(sheet.state() == ExportPage::State::Done && sheet.headlineText() == "Norway.wav is written" &&
+                  sheet.detailText() == "0:32" + dot + "48 kHz" + dot + "24 bit" + dot + "9.2 MB" &&
+                  sheet.measureText() == "Peak -1.4 dBTP" + dot + "-13.8 LUFS integrated" &&
+                  sheet.closeButton.isVisible() && !sheet.cancelButton.isVisible() && !pageShowsFolder &&
+                  index(sheet.closeButton) > index(sheet.veil),
+              "SC-470, SC-471: Done names the file, its length, format, size and level, with Close and no second "
+              "Show in Browser");
+        sheet.closeButton.onClick();
+        check(cancels == 2, "Close hands the page back to its owner");
+        written.files = 3;
+        sheet.showWritten(written);
+        check(sheet.headlineText() == "Norway.wav and 2 more are written", "a batch counts the files written");
+    }
     {
         ExportInterruption interruption;
         int proceeded = 0;
@@ -26761,18 +27458,103 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         };
         std::vector<render::Entry> entries(1);
         entries.front().result = result;
+        entries.front().job = job;
         const auto completion = exportCompletion(entries, false);
+        check(completion.files == 1 && completion.bytes == std::filesystem::file_size(result.output) &&
+                  completion.sampleRate == 44100 && completion.bitDepth == 16 &&
+                  std::abs(completion.seconds - static_cast<double>(result.framesWritten) / 44100.0) < 1e-9,
+              "SC-471: the written file's length, rate, depth and bytes, as Done shows them");
+        {
+            // The level on Done: the source's moved by the gain applied, or the output's as measured.
+            auto measured = entries;
+            render::NormalizationReport report;
+            report.sourceTruePeakDb = -6;
+            report.sourceLufs = -20;
+            report.appliedGainDb = 4;
+            measured.front().result.normalization = report;
+            const auto moved = exportCompletion(measured, false);
+            report.outputTruePeakDb = -1;
+            report.outputLufs = -14;
+            measured.front().result.normalization = report;
+            const auto read = exportCompletion(measured, false);
+            check(moved.peakDb == -2.0 && moved.lufs == -16.0 && read.peakDb == -1.0 && read.lufs == -14.0 &&
+                      !completion.peakDb && !completion.lufs,
+                  "SC-471: Done's level is the one measured, or the source's moved by the gain; none when unmeasured");
+        }
+        {
+            // Sheet 2: the list of what was exported, beside the files, under a name of its own.
+            render::RunReport run;
+            const auto text = exportListText(entries, run, dir / "Norway.adi");
+            std::string listError;
+            const auto first = writeExportList(dir, "Norway", text, listError);
+            const auto second = writeExportList(dir, "Norway", text, listError);
+            std::ifstream in(first, std::ios::binary);
+            const std::string read((std::istreambuf_iterator<char>(in)), {});
+            check(first == dir / "Norway - what was exported.txt" && second == dir / "Norway - what was exported (2).txt" &&
+                      read == text && text.find("Song {mix}.wav") != std::string::npos &&
+                      text.find("the song's state: journal head") != std::string::npos && listError.empty() &&
+                      !std::filesystem::exists(dir / "Norway - what was exported.txt.part"),
+                  "sheet 2: a text file lists each file written and the state of the song, without taking another's name");
+        }
         root.status.finishExport(completion.message, completion.output);
         root.frame();
         const auto &showFile = root.status.showExportedFile;
         const auto box = showFile.getBounds();
         check(root.status.messageText() == "Exported Song {mix}.wav." && showFile.isVisible() &&
-                  box.getWidth() == 64 && box.getHeight() == 16 && root.status.messageField().contains(box) &&
+                  box.getWidth() == StatusBar::kShowInBrowserWidth && box.getHeight() == 16 &&
+                  showFile.getButtonText() == "Show in Browser" && root.status.messageField().contains(box) &&
+                  juce::GlyphArrangement::getStringWidth(
+                      showFile.getLookAndFeel().getTextButtonFont(root.status.showExportedFile, box.getHeight()), "Show in Browser") <=
+                      static_cast<float>(box.getWidth() - 4) &&
                   !box.intersects(root.status.secondField()),
-              "SC-470: the Status Bar names the completed export and places Show File in the message field");
+              "SC-470: the Status Bar names the completed export and places the one Show in Browser in the message field");
         showFile.onClick();
         check(reveals == 1 && revealed == result.output,
-              "SC-470: Show File hands the exact existing output path to the file-manager action");
+              "SC-470: Show in Browser hands the exact existing output path to its action");
+        {
+            // ADR-0275 d3: Show in Browser opens ADI's Browser at the file's folder, the file selected.
+            const auto lib = dir / "Lib";
+            std::filesystem::create_directories(lib / "Exports");
+            const auto inPlace = lib / "Exports" / "Norway.wav";
+            const auto later = lib / "Exports" / "Norway 2.wav";
+            const auto elsewhere = dir / "Elsewhere.wav";
+            for (const auto &made : {inPlace, later, elsewhere})
+                std::ofstream(made, std::ios::binary) << "RIFF";
+            LibraryListing listing;
+            listing.places.push_back({"Lib", lib, "vol-lib", false, {}, {"Exports"}});
+            listing.files.push_back({"Norway.wav", inPlace, "vol-lib"});
+            root.browser.setLibrarySnapshot(std::make_shared<const BrowserLibrarySnapshot>(listing));
+            const auto hook = std::exchange(root.status.revealExportedFile, nullptr);
+            int rescans = 0;
+            root.browser.requestLibraryRescan = [&] { ++rescans; };
+            const auto selectedFile = [&]() -> std::filesystem::path {
+                const int row = root.browser.list.getSelectedRow();
+                if (row < 0 || row >= static_cast<int>(root.browser.rows().size()))
+                    return {};
+                const auto *file = root.browser.rows()[static_cast<std::size_t>(row)].file;
+                return file ? file->path : std::filesystem::path{};
+            };
+            if (!root.state().panels.find(Panel::Browser)->collapsed)
+                root.command(AppCommands::ToggleBrowser);
+            root.status.finishExport("Exported Norway.wav.", inPlace);
+            root.status.showExportedFile.onClick();
+            check(!root.state().panels.find(Panel::Browser)->collapsed && selectedFile() == inPlace &&
+                      root.browser.rows()[static_cast<std::size_t>(root.browser.list.getSelectedRow())].depth == 1 &&
+                      rescans == 0,
+                  "ADR-0275 d3: Show in Browser shows the Browser, at the Place's folder, the file selected");
+            root.status.finishExport("Exported Norway 2.wav.", later);
+            root.status.showExportedFile.onClick();
+            check(rescans == 1 && selectedFile().empty(), "a file the index has not reached yet asks for a rescan");
+            listing.files.push_back({"Norway 2.wav", later, "vol-lib"});
+            root.browser.setLibrarySnapshot(std::make_shared<const BrowserLibrarySnapshot>(listing));
+            check(selectedFile() == later, "and is selected when the rescan comes in");
+            root.status.finishExport("Exported Elsewhere.wav.", elsewhere);
+            root.status.showExportedFile.onClick();
+            check(selectedFile() == elsewhere, "a file outside every Place is shown as an unindexed source is, selected");
+            root.status.revealExportedFile = hook;
+            root.browser.requestLibraryRescan = nullptr;
+            root.status.finishExport(completion.message, completion.output);
+        }
 
         entries.push_back(entries.front());
         entries.back().result.output = dir / "Second stem.wav";
@@ -26910,6 +27692,315 @@ void midiNoteMeter(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(shows(look::display), "stopping playback clears the held note indication");
 }
+// Sheet 2, the advanced side (collab/window/design/proposals/export-2): many sources, parts and formats in one
+// run, named by a pattern, kept as presets. The command line the sheet draws is not built.
+void exportAdvanced(const std::filesystem::path &dir) {
+    const auto bar = textproj::kWhole; // a 4/4 bar
+    {
+        const auto parts = partsBetweenLocators({{"Intro", 0}, {"", 4 * bar}, {"Outro", 8 * bar}, {"End", 10 * bar}}, 10 * bar);
+        check(parts.size() == 3 && parts[0].name == "Intro" && parts[0].length == 4 * bar && parts[1].name == "Locator 2" &&
+                  parts[2].name == "Outro" && parts[2].start == 8 * bar && parts[2].length == 2 * bar,
+              "sheet 2: a part runs from its locator to the next, the last to the song's end; one of no length is "
+              "left out, an unnamed one is named by its number");
+    }
+    ExportChoices c;
+    c.startTicks = 0;
+    c.lengthTicks = 12 * bar;
+    c.sampleRate = 48000;
+    std::vector<ExportTrack> tracks;
+    tracks.push_back({7, "Drums", true, true, "group", 0, 0xfff08a5d, false});
+    tracks.push_back({8, "Kick", false, true, "audio", 1, 0xffff6f61, false});
+    tracks.push_back({9, "Bass", false, true, "midi", 0, 0xfff2e15a, false});
+    tracks.push_back({10, "Arp", false, false, "midi", 0, 0xff8f8cff, false});
+    tracks.push_back({11, "A Reverb", false, true, "return", 0, 0xffb7b7c2, false});
+    tracks.push_back({0, "Main", false, true, "master", 0, 0xffe8e8ee, false});
+    ExportSurroundings around;
+    around.song = ExportRange{0, 12 * bar};
+    around.loop = ExportRange{4 * bar, 4 * bar};
+    around.projectRate = 48000;
+    around.secondsAt = [](std::int64_t tick) { return 2.0 * static_cast<double>(tick) / static_cast<double>(bar); };
+    around.tempoAt = [](std::int64_t) { return 120.0; };
+    around.songName = "Norway";
+    around.songFolder = dir / "Norway";
+    around.destination = dir / "Norway" / "Norway.wav";
+    around.locators = {{"Intro", 0}, {"Verse", 4 * bar}, {"Outro", 8 * bar}};
+    std::vector<ExportNotice> notices;
+    around.beforeItStarts = [&](const ExportChoices &) { return notices; };
+    std::filesystem::create_directories(dir / "Norway");
+    ExportPage page(c, tracks, {}, around);
+    check(!page.isAdvanced() && page.side.choice() == 0 && page.getWidth() == ExportPage::kWidth &&
+              page.getHeight() == ExportPage::kHeight && page.side.getBounds() == juce::Rectangle<int>(130, 4, 150, 22),
+          "sheet 2: the page opens Simple, with Simple or Advanced in its head strip");
+    page.side.setChoice(1, juce::sendNotificationSync);
+    auto &side = page.advanced();
+    const auto &b = page.choices().batch;
+    check(page.isAdvanced() && page.getWidth() == 1872 && page.getHeight() == 690 && side.isVisible() &&
+              !page.renderedTrack.isVisible() && page.preset.isVisible() && page.saveAsNew.isVisible() &&
+              side.getBounds() == juce::Rectangle<int>(16, 58, 1872 - 16, 560),
+          "sheet 2: Advanced opens the four columns, 1872 wide, with the presets in the strip");
+    check(b.sources == std::vector<std::int64_t>{0} && b.parts.size() == 6 && b.parts[0].name == "Whole song" &&
+              b.parts[0].on && !b.parts[1].on && b.parts[2].length == 0 && b.parts[3].name == "Intro" &&
+              b.formats.size() == 1 && b.formats[0].name == "WAV 24 bit" && b.formats[0].sampleRate == 0 &&
+              b.pattern == defaultExportPattern() && b.folder == dir / "Norway" &&
+              page.exportButton.getButtonText() == "Export 1 file" && page.exportButton.isEnabled(),
+          "sheet 2: it starts from the Simple side: Main, the whole song, the file as the one format, its folder");
+    // What to export.
+    const auto &lines = side.sourceList.lines();
+    check(lines.size() == 6 && lines[1].depth == 1 && lines[0].note == "group" && lines[2].note == "MIDI" &&
+              lines[5].note == "the mix" && !lines[3].enabled && lines[4].note == "return" &&
+              lines[0].swatch == juce::Colour(0xfff08a5d),
+          "sheet 2: each line with its colour and kind, indented under its group; a line with no audio cannot be ticked");
+    check(side.sourceList.whyAt(3 * ExportTickList::kPitch + 4) == "It has no audio to export: its devices make MIDI only." &&
+              side.sourceList.whyAt(4) == juce::String(),
+          "a line that cannot be ticked says why where the pointer rests on it");
+    check(side.chooseFolder.getBounds() == juce::Rectangle<int>(1264 - 16 + 592 - 92, 42, 78, 22) &&
+              side.name.getBounds() == juce::Rectangle<int>(1264 - 16 + 70, 72, 592 - 84, 46) &&
+              side.ifExists.getBounds() == juce::Rectangle<int>(1264 - 16 + 110, 126, 170, 22) &&
+              side.cardView.getBounds() == juce::Rectangle<int>(848 - 16 + 12, 52, 400 - 24, 4 * ExportFormatCards::kPitch),
+          "sheet 2: columns 3 and 4 at the sheet's places, column 4 592 wide");
+    side.all.onClick();
+    check(b.sources == std::vector<std::int64_t>{7, 8, 9, 11, 0}, "All ticks every line with audio");
+    side.groupsOnly.onClick();
+    check(b.sources == std::vector<std::int64_t>{7}, "Groups only ticks the groups");
+    side.selectedTracks.onClick();
+    check(b.sources == std::vector<std::int64_t>{7}, "Selected tracks ticks the selected ones");
+    side.none.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "Tick at least one track, group or return, or Main.") !=
+                  page.refusals().end(),
+          "None leaves nothing to export, and says so");
+    side.sourceList.onToggle(0, true);
+    side.sourceList.onToggle(2, true);
+    check(b.sources == std::vector<std::int64_t>{7, 9}, "a tick on a line exports it");
+    side.filter.setText("bass", false);
+    side.filter.onTextChange();
+    check(side.sourceList.lines().size() == 1 && side.sourceList.lines()[0].label == "Bass", "the filter keeps the lines it names");
+    side.filter.setText("group", false);
+    side.filter.onTextChange();
+    check(side.sourceList.lines().size() == 1 && side.sourceList.lines()[0].label == "Drums", "and filters by kind");
+    side.filter.setText({}, false);
+    side.filter.onTextChange();
+    for (auto *toggle : {&side.throughMix, &side.dry, &side.returnsPrinted}) {
+        toggle->setToggleState(true, juce::dontSendNotification);
+        toggle->onClick();
+        check(!page.exportButton.isEnabled() && page.refusals().size() == 1,
+              "a way of taking the tracks the renderer cannot do yet says why, and Export waits");
+        toggle->setToggleState(false, juce::dontSendNotification);
+        toggle->onClick();
+    }
+    side.frozenAsTheyAre.setToggleState(false, juce::dontSendNotification);
+    side.frozenAsTheyAre.onClick();
+    check(page.refusals() == std::vector<std::string>{"A frozen track renders as its freeze plays it. Unfreeze it to export its devices."},
+          "frozen tracks render as their freeze plays them");
+    side.frozenAsTheyAre.setToggleState(true, juce::dontSendNotification);
+    side.frozenAsTheyAre.onClick();
+    // Which parts.
+    const auto &partLines = side.partList.lines();
+    check(partLines.size() == 7 && partLines[2].label == "The time selection" && !partLines[2].enabled &&
+              partLines[2].start == juce::String(juce::CharPointer_UTF8("\xe2\x80\x94")) && partLines[3].heading &&
+              partLines[3].label == "Between locators" && partLines[4].label == "Intro" && partLines[4].note == "0:08",
+          "sheet 2: the song's ranges, then the parts between locators with their start and length; no selection, no tick");
+    side.partList.onToggle(0, false);
+    side.partList.mouseDown(pressAt(side.partList, {30.f, static_cast<float>(3 * ExportTickList::kPitch + 4)}));
+    check(exportPartsOn(b).empty(), "a click on the heading Between locators ticks nothing");
+    side.partList.mouseDown(pressAt(side.partList, {30.f, static_cast<float>(3 * ExportTickList::kPitch +
+                                                                          ExportTickList::kHeading + 4)}));
+    check(exportPartsOn(b).size() == 1 && exportPartsOn(b)[0]->name == "Intro", "a click on a part ticks it");
+    side.partList.onToggle(6, true);
+    check(exportPartsOn(b).size() == 2 && exportPartsOn(b)[0]->name == "Intro" && exportPartsOn(b)[1]->name == "Outro",
+          "a tick on a part exports it");
+    side.countIn.setToggleState(true, juce::dontSendNotification);
+    side.countIn.onClick();
+    check(!page.exportButton.isEnabled(), "a bar of silence before each part cannot be rendered yet");
+    side.countIn.setToggleState(false, juce::dontSendNotification);
+    side.countIn.onClick();
+    // Names and what will be written.
+    check(page.exportButton.getButtonText() == "Export 4 files" && page.exportButton.isEnabled() &&
+              side.factorText() == juce::String::fromUTF8("2 sources \xc3\x97 2 parts \xc3\x97 1 format") &&
+              side.countText() == juce::String::fromUTF8("4 files  \xc2\xb7  about 9.2 MB") &&
+              side.folderText() == "Norway",
+          "sheet 2: 2 sources, 2 parts, 1 format: 4 files, their size, into the song's folder");
+    const auto files = side.preview(10);
+    check(files.size() == 4 && files[0].first == "Norway_Intro_Drums.wav" && files[1].first == "Norway_Outro_Drums.wav" &&
+              files[2].first == "Norway_Intro_Bass.wav" && files[0].second == "2.3 MB",
+          "sheet 2: what will be written, by name and size");
+    // In which formats.
+    side.addFormat.onClick();
+    check(side.editing() == 1 && side.cardName.isVisible() && !side.cardView.isVisible() && b.formats.size() == 2,
+          "+ Add a format adds a card and edits it in place");
+    side.cardName.setText("AIFF to send", false);
+    side.cardName.onTextChange();
+    side.cardType.setChoice(1, juce::sendNotificationSync);
+    side.cardDepth.setChoice(0, juce::sendNotificationSync);
+    side.cardLoudness.setSelectedId(3, juce::sendNotificationSync);
+    side.cardDone.onClick();
+    const auto &aiff = b.formats[1];
+    check(side.editing() == -1 && aiff.name == "AIFF to send" && aiff.container == "AIFF" && aiff.bitDepth == 16 &&
+              aiff.normalize && aiff.normalization.mode == render::NormalizeMode::Loudness && aiff.normalization.targetLufs == -14 &&
+              ExportFormatCards::firstLine(aiff, 48000) == juce::String::fromUTF8("the project's rate  \xc2\xb7  16 bit  \xc2\xb7  no dither") &&
+              ExportFormatCards::secondLine(aiff) == "loudness -14 LUFS, true peak -1.0 dBTP" &&
+              page.exportButton.getButtonText() == "Export 8 files" && page.exportButton.isEnabled(),
+          "sheet 2: a card's file type, depth and loudness, as its two lines say; WAV and AIFF are told apart by "
+          "their extension");
+    side.edit(1);
+    side.cardType.setChoice(0, juce::sendNotificationSync);
+    side.cardDone.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "The name does not tell the formats apart. Add Format to it.") !=
+                  page.refusals().end(),
+          "two cards of one file type need Format in the name");
+    side.name.clickAdd(4); // Format
+    check(page.exportButton.isEnabled() && side.preview(1)[0].first == "Norway_Intro_Drums_WAV 24 bit.wav",
+          "Format in the name tells them apart");
+    side.edit(1);
+    side.cardType.setChoice(3, juce::sendNotificationSync);
+    side.cardDone.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "\"AIFF to send\": MP3 export is unavailable. Choose WAV or AIFF.") !=
+                  page.refusals().end(),
+          "an MP3 card says it cannot be written yet, by its name");
+    side.cards.onToggle(1);
+    check(page.exportButton.isEnabled() && exportFormatsOn(b).size() == 1, "an unticked card is not written");
+    side.edit(0);
+    side.cardLoudness.setSelectedId(3, juce::sendNotificationSync);
+    side.cardPeak.setText("2", false);
+    side.cardPeak.onTextChange();
+    side.cardDone.onClick();
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(),
+                        "\"WAV 24 bit\": the true peak ceiling is a level from -12 to 0 dBTP.") != page.refusals().end(),
+          "a card's ceiling out of range is refused by its reason, not left at its old value");
+    {
+        auto &first = page.choices().batch.formats[0];
+        const_cast<ExportFormat &>(first).normalization.targetLufs = -18;
+        side.edit(0);
+        check(side.cardLoudness.getText() == "-18.0 LUFS" && side.cardPeak.getText() == "2.0 dBTP",
+              "a card's own loudness target, which the list lacks, is offered as it is");
+        side.cardPeak.setText("-1 dBTP", false);
+        side.cardPeak.onTextChange();
+        side.cardDone.onClick();
+        check(page.choices().batch.formats[0].normalization.targetLufs == -18 && page.exportButton.isEnabled(),
+              "and kept when the card is edited");
+        side.edit(0);
+        side.cardLoudness.setSelectedId(1, juce::sendNotificationSync);
+        side.cardDone.onClick();
+    }
+    // The name: a token out, Date refused, a separator in turn.
+    side.name.clickAdd(0); // Date
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "Date cannot be part of a name yet. Take it out of the name.") !=
+                  page.refusals().end(),
+          "Date cannot be part of a name yet");
+    side.name.clickPart(side.name.pattern().size() - 1);
+    side.name.clickPart(side.name.pattern().size() - 1);
+    side.name.clickPart(1);
+    check(page.exportButton.isEnabled() && b.pattern[1].text == " - " &&
+              side.preview(1)[0].first == "Norway - Intro_Drums.wav",
+          "the text between two tokens changes in turn");
+    side.name.clickPart(4); // Track
+    check(!page.exportButton.isEnabled() &&
+              std::find(page.refusals().begin(), page.refusals().end(), "The name does not tell the tracks apart. Add Track to it.") !=
+                  page.refusals().end(),
+          "a name without Track for two tracks is refused");
+    side.name.setPattern(defaultExportPattern());
+    side.name.onChange();
+    side.ifExists.setSelectedId(2, juce::sendNotificationSync);
+    // The jobs: one for each source, part and format, into the folder, named by the pattern.
+    const engine::TempoMap tempo{{{0, 120}}};
+    const auto jobs = exportJobs(page.choices(), dir / "Norway" / "Norway.adi", dir / "unused.wav", tempo);
+    check(jobs.size() == 4 && jobs[0].directory == dir / "Norway" && jobs[0].nameTemplate == "Norway_Intro_Drums" &&
+              jobs[0].source.trackId == 7 && jobs[1].nameTemplate == "Norway_Outro_Drums" &&
+              jobs[2].source.trackId == 9 && jobs[0].collision == render::Collision::Fail && !jobs[0].exactPcmFilename &&
+              jobs[0].session.sampleRate == 48000 && jobs[1].beginSample == exportSample(tempo, 8 * bar, 48000),
+          "sheet 2: one job for each source, part and format, into the folder, named as the list shows; Stop when "
+          "a file exists");
+    // Two files that would take one name are refused by that name: two locators named alike, two tracks.
+    {
+        ExportChoices twice = page.choices();
+        twice.batch.parts[5].name = "Intro"; // "Outro" renamed as the first part
+        check(exportBatchRefusals(twice) == std::vector<std::string>{"Two files would be named Norway_Intro_Drums.wav. "
+                                                                    "Rename a locator, a format or a track, or add "
+                                                                    "Number to the name."},
+              "sheet 2: two parts of one name would write one file twice, and say so by its name");
+        twice.batch.pattern.push_back({ExportNamePart::Kind::Text, "_"});
+        twice.batch.pattern.push_back({ExportNamePart::Kind::Number, {}});
+        const auto numbered = exportBatchFileNames(twice.batch, {}, nullptr);
+        check(exportBatchRefusals(twice).empty() && numbered.size() == 4 && numbered[0] == "Norway_Intro_Drums_1.wav" &&
+                  numbered[1] == "Norway_Intro_Drums_2.wav",
+              "Number tells them apart, the file's place in the run");
+        twice = page.choices();
+        twice.batch.names = {{7, "Bass"}, {9, "bass"}};
+        check(!exportBatchRefusals(twice).empty(), "names that differ only in case are one name to a file system");
+        twice = page.choices();
+        twice.batch.leftOut = twice.batch.sources;
+        check(exportBatchRefusals(twice) == std::vector<std::string>{"Every ticked line is left out (named under Before "
+                                                                    "it starts). Tick another."},
+              "every ticked line left out leaves nothing to export, and says so");
+    }
+    // ADR-0270 d2: a source that cannot be rendered is left out by name, and Export goes on.
+    notices = {{"Bass is left out (2 files): Bass sends MIDI to hardware and needs real-time rendering.", false, 9}};
+    side.onChange();
+    check(page.exportButton.isEnabled() && page.exportButton.getButtonText() == "Export 2 files" &&
+              page.notes().size() == 1 && b.leftOut == std::vector<std::int64_t>{9} &&
+              exportJobs(page.choices(), dir / "x.adi", dir / "x.wav", tempo).size() == 2,
+          "ADR-0270 d2: a track through a hardware MIDI output is left out with its files, by name");
+    notices.clear();
+    side.onChange();
+    // Presets: Save as new... asks the name in the strip; a preset carries by name to another song.
+    ExportPresets presets;
+    int saved = 0;
+    page.setPresets(&presets);
+    page.onPresetsChanged = [&] { ++saved; };
+    page.saveAsNew.onClick();
+    check(page.presetName.isVisible() && page.keepPreset.isVisible(), "Save as new... asks for the preset's name");
+    page.presetName.setText("Stems for mastering", false);
+    page.keepPreset.onClick();
+    check(saved == 1 && presets.find("Stems for mastering") != nullptr && page.preset.getText() == "Stems for mastering" &&
+              page.choices().batch.preset == "Stems for mastering" && !page.presetName.isVisible(),
+          "sheet 2: a preset is kept by its name and shown in the chooser");
+    side.all.onClick();
+    page.preset.setSelectedId(0, juce::dontSendNotification);
+    page.preset.setSelectedId(1, juce::sendNotificationSync);
+    check(page.choices().batch.sources == std::vector<std::int64_t>{7, 9} && exportPartsOn(page.choices().batch).size() == 2 &&
+              page.choices().batch.formats.size() == 2 && !page.choices().batch.addNumber,
+          "choosing a preset puts back what it holds");
+    ExportPresets reread;
+    reread.load(presets.dump());
+    ExportBatch other = page.choices().batch;
+    ExportChoices otherChoices;
+    other.sources.clear();
+    for (auto &part : other.parts)
+        part.on = false;
+    const std::vector<ExportTrack> otherSong{{40, "Bass", false, true, "audio"}, {41, "Drums", false, true, "group"},
+                                             {0, "Main", false, true, "master"}};
+    check(reread.names() == std::vector<std::string>{"Stems for mastering"} &&
+              ExportPresets::apply(*reread.find("Stems for mastering"), other, otherChoices, otherSong) &&
+              other.sources == std::vector<std::int64_t>{41, 40} && exportPartsOn(other).size() == 2,
+          "sheet 2: the preset file is read back, and a preset ticks another song's lines by their names");
+    check(!ExportPresets::apply(nlohmann::json{{"version", 99}}, other, otherChoices, otherSong),
+          "a preset of another version is not applied");
+    reread.load("not a preset file");
+    check(reread.names().empty(), "a file that cannot be read gives no presets");
+    side.edit(0);
+    page.preset.setSelectedId(0, juce::dontSendNotification);
+    page.preset.setSelectedId(1, juce::sendNotificationSync);
+    check(side.editing() == -1 && side.cardView.isVisible(), "a preset closes a card open in the editor");
+    {
+        ExportPreferences remembered;
+        remembered.remember(page.choices());
+        remembered.forgetTrack();
+        settings::AppSettings fresh(appdata::App::Daw, dir / "export-advanced-settings.json");
+        fresh.setLogUserChanges(false);
+        const auto next = remembered.open(ExportChoices{}, fresh);
+        check(next.batch.sources.empty() && next.batch.folder.empty() && next.batch.advanced && !next.batch.formats.empty(),
+              "a new song starts without the last song's lines and folder; its cards and name carry on");
+    }
+    // Back to Simple: the sheet 1 page, as it was.
+    page.side.setChoice(0, juce::sendNotificationSync);
+    check(!page.isAdvanced() && page.getWidth() == ExportPage::kWidth && page.renderedTrack.isVisible() && !side.isVisible() &&
+              !page.preset.isVisible() && page.exportButton.getButtonText() == "Export",
+          "sheet 2: Simple gives the sheet 1 page back");
+}
 void exportPreferences(const std::filesystem::path &dir) {
     settings::AppSettings settings(appdata::App::Daw, dir / "export-settings.json");
     settings.setLogUserChanges(false);
@@ -26945,11 +28036,13 @@ void exportPreferences(const std::filesystem::path &dir) {
           "the first Export page reads the configured defaults and render folder");
 
     first.renderedTrack.setSelectedId(5, juce::sendNotificationSync);
-    first.fileType.setSelectedId(1, juce::sendNotificationSync);
-    first.bitDepth.setSelectedId(2, juce::sendNotificationSync);
+    check(first.fileType.choice() == 2 && first.bitDepth.choice() == 0 && first.loudness.getText() == "-16 LUFS" &&
+              first.truePeak.getText() == "-2.0 dBTP" && first.truePeak.isEnabled(),
+          "SC-471: the page shows the configured FLAC, 16 bit and -16 LUFS under -2 dBTP");
+    first.fileType.setChoice(0, juce::sendNotificationSync);
+    first.bitDepth.setChoice(1, juce::sendNotificationSync);
     first.dither.setSelectedId(1, juce::sendNotificationSync);
-    first.normalize.setToggleState(false, juce::dontSendNotification);
-    first.normalize.onClick();
+    first.loudness.setSelectedId(1, juce::sendNotificationSync);
     preferences.remember(first.choices());
     preferences.rememberFolder(settings, lastFolder);
 
@@ -34385,6 +35478,7 @@ int main(int argc, char **argv) {
     };
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
+        exportAdvanced(temp.path());
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -38494,6 +39588,7 @@ int main(int argc, char **argv) {
     trace("midiTakePreview", [&] { midiTakePreview(commands, temp.path()); });
     trace("computerMidiKeyboard", [&] { computerMidiKeyboard(commands, temp.path()); });
     trace("exportPage", [&] { exportPage(commands, temp.path()); });
+    trace("exportAdvanced", [&] { exportAdvanced(temp.path()); });
     trace("exportPreferences", [&] { exportPreferences(temp.path()); });
     trace("midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
@@ -38568,6 +39663,9 @@ int main(int argc, char **argv) {
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
+    trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
+    trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
+    trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
     trace("clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
     trace("clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });

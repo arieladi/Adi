@@ -55,3 +55,4 @@ the rerun.
 | Date | Pull request or main | Run | Leg | Failing test | What was done |
 |---|---|---|---|---|---|
 | 2026-11-30 | main, the merge of #858 | 46477710008 | zero warnings + hardened libc++ (apple clang) | adi_agent_log_tests: "all three child writers append successfully", "competing processes lose no entries" (one test of 370) | Rerun twice. Attempt 2 (19:39 UTC) was cancelled on this leg; attempt 3 (21:50 UTC) passed at 22:07 UTC. This line was written after the reruns, against rule 1. The lock's fix of 29 November (#854) did not end it; its row is DF-C11. |
+| 2026-12-01 | build PC, basics/metronome-silent 64aef1c36 | slot 22 | MSVC Debug, full check | adi_warp_playback_tests: "a reopened project reuses the complete prepared warp" | Run again alone with the metronome and document tests: 3 of 3 passed. Second failure of this check on record (DF-E117 holds it, with adi_link_playback_tests). |

@@ -447,14 +447,23 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     void setExportProgress(std::optional<int> percent);
     const juce::String &exportProgressText() const noexcept { return exportProgressText_; }
     void finishExport(std::string message, std::filesystem::path output = {});
-    juce::TextButton showExportedFile{"Show File"};
+    // SC-470: the one button after an export, on the line that names the file: it shows the file in ADI's own
+    // Browser (ADR-0275 d3; the director: "if there is shown in browser ... no need twice the same"). The
+    // computer's folder is the Browser row's own right-click. As wide as its words need, as the sheet's
+    // button was (98 for "Show in folder").
+    juce::TextButton showExportedFile{"Show in Browser"};
+    static constexpr int kShowInBrowserWidth = 104;
     std::function<void(const std::filesystem::path &)> revealExportedFile;
     void setTrackRenderProgress(juce::String text, bool canCancel);
     juce::TextButton cancelTrackRender{"Cancel"};
     juce::Rectangle<float> clipViewFrame() const;
     juce::Rectangle<int> secondField() const noexcept { return {getWidth() - 376, 8, 206, 22}; }
-    // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1).
+    // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1). The arrow is
+    // drawn where it always was; the button around it is larger than the arrow.
     juce::TextButton mixerOptions{""};
+    juce::Rectangle<float> mixerOptionsArrow() const noexcept {
+        return juce::Rectangle<float>(static_cast<float>(getWidth() - 49), 11.f, 8.f, 16.f).withSizeKeepingCentre(7.f, 5.f);
+    }
 
   private:
     void setExportedFile(std::filesystem::path);
@@ -486,6 +495,18 @@ class BrowserResizer final : public juce::Component {
         int visibleWidth, storedWidth, direction;
     };
     std::optional<Drag> drag_;
+};
+// The Browser's round button, which stays when the Browser is hidden: Live 11's column of round
+// buttons keeps it at the window's edge, so the Browser always has a control on screen that shows
+// it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the Browser's own, in its place.
+class BrowserShowButton final : public juce::Button {
+  public:
+    explicit BrowserShowButton(AdiRootComponent &);
+    void paintButton(juce::Graphics &, bool over, bool down) override;
+    void clicked() override;
+
+  private:
+    AdiRootComponent &root_;
 };
 
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
@@ -648,6 +669,10 @@ class AdiRootComponent final : public juce::Component,
     juce::File writeKeyboardReference() const;
     // The Export page's starting choices, from the frame's snapshot and selection.
     ExportChoices exportDefaults() const;
+    // The Export page's Range: the loop's brace and the time selection where they are set, and the song.
+    ExportRanges exportRanges() const;
+    // SC-470 (ADR-0275 d3): an exported file in ADI's own Browser, the Browser shown if it is hidden.
+    void showInBrowser(const std::filesystem::path &);
     // A mixer drag heard while it moves (MX-23, SRF-02): the document's live gesture. The strip begins it
     // on the control's drag start with its kind and its track or send, and the selected tracks go with
     // it when the dragged one is among them; each value goes to `mixerDrag`; the release commits one undo
@@ -779,6 +804,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;
     BrowserResizer browserResizer{*this};
+    BrowserShowButton browserShow{*this};
     void resizeBrowser(int width);
     // The bar over the track names and their controls (the Arrangement sheet; DF-W25): made before the
     // arrangement, which keeps its Show in step with the view chosen.

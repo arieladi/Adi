@@ -739,7 +739,6 @@ private:
         Session* session=nullptr; // retained Session owns every published graph
         mutable TransportInfo blockInfo{}; // the single audio driver's scratch
         TransportSettings settings;
-        MetronomeVoice metronomeVoice;
         // Allocated on the owner for exact count-in and punch boundary splits.
         // Input supports 64 physical channels and output covers the full graph.
         mutable std::vector<const float *> inputSlice;
@@ -869,7 +868,9 @@ private:
     std::int64_t countInTailTotal_ = 0, countInTailLag_ = 0;
     [[nodiscard]] std::int64_t countInLag(std::int32_t latency) const noexcept;
     [[nodiscard]] bool countInTailActive() const noexcept;
-    void triggerClick(bool accent, const MetronomeVoice &) noexcept;
+    // The voice comes from the view's own settings and rate at the beat, so
+    // every published view (a rebuild, a gesture preview) clicks as it says.
+    void triggerClick(bool accent, const TimingView &) noexcept;
     double nextClickSample(double rate) noexcept;
     double countInClick(std::int64_t heard, const TimingView &) noexcept;
     void renderCountIn(const TimingView &, const AudioIo &) noexcept;
