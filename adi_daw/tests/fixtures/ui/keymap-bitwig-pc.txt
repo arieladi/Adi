@@ -161,3 +161,5 @@
 29088 Chase MIDI Notes: 
 29089 Clip Panels: Alt+8, Alt+Shift+P
 29090 Play Selection: Cmd+Space
+29091 Show Take Lanes: Cmd+Alt+U
+29092 Insert Take Lane: Alt+Shift+T

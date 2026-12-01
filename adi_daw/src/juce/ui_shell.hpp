@@ -224,7 +224,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ChaseMidiNotes, // Live's Options > Chase MIDI Notes (SC-232)
         FocusClipPanels,
         PlaySelection,
-        LastId = PlaySelection
+        ShowTakeLanes,
+        InsertTakeLane,
+        LastId = InsertTakeLane
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

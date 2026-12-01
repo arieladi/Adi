@@ -429,6 +429,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.chase-midi-notes", "Options"}, // ChaseMidiNotes
         {"navigate.focus-clip-panels", "Navigate"}, // FocusClipPanels
         {"transport.play-selection", "Transport"}, // PlaySelection
+        {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
+        {"create.insert-take-lane", "Create"}, // InsertTakeLane
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -688,7 +690,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -857,6 +859,23 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case InsertMidiTrack:
         info.addDefaultKeypress('t', cmd | shift);
         break;
+    case ShowTakeLanes:
+    case InsertTakeLane: {
+        const bool show = id == ShowTakeLanes;
+        if (show)
+            info.addDefaultKeypress('u', cmd | alt);
+        else
+            info.addDefaultKeypress('t', shift | alt);
+        const auto track = active_ ? active_->arrangement.geometry.selection.track : 0;
+        const auto *target = active_ ? active_->reader().findTrack(track) : nullptr;
+        const bool lanesShown = active_ && active_->arrangement.geometry.shownTakeLanes.contains(track) &&
+                                !active_->arrangement.geometry.foldedTracks.contains(track);
+        info.setActive(ArrangementView::supportsTakeLanes(target) &&
+                       (show ? lanesShown || !target->takeLanes.empty() : !target->frozen));
+        if (show)
+            info.setTicked(lanesShown);
+        break;
+    }
     case InsertMidiClip:
         // Live 12's Create menu: Insert Empty MIDI Clip(s), on a time selection (§41.1).
         info.addDefaultKeypress('m', cmd | shift);
@@ -870,6 +889,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         if (active_ != nullptr && active_->devices.focusedDevice()) {
             info.shortName = "Delete";
             info.setActive(true);
+            break;
+        }
+        if (active_ != nullptr && active_->arrangement.takeHeaderTarget) {
+            info.shortName = "Delete Take Lane";
+            info.setActive(active_->arrangement.canDeleteTakeHeader());
             break;
         }
         if (active_ != nullptr && active_->arrangement.canvas.hasAutomationSelection()) {
@@ -1397,6 +1421,8 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         root.command(id);
         return true;
     }
+    if (id == ShowTakeLanes)
+        return root.command(id); // The mapped key can explain why an empty track has nothing to show.
     if (id == SwitchDetailView && tabMovesFocus_ &&
         key == juce::KeyPress(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0))
         return false;
@@ -7398,6 +7424,10 @@ bool AdiRootComponent::command(int id) {
             return fail(why);
         break;
     }
+    case AppCommands::ShowTakeLanes:
+        return arrangement.toggleTakeLanes(arrangement.geometry.selection.track);
+    case AppCommands::InsertTakeLane:
+        return arrangement.insertTakeLane(arrangement.geometry.selection.track);
     case AppCommands::InsertMidiClip: {
         const auto &sel = arrangement.geometry.selection;
         if (!insertMidiClips(arrangement.geometry.selectedTracks(reader()), std::min(sel.start, sel.end),
@@ -7431,6 +7461,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteTrack:
         if (devices.focusedDevice())
             return devices.deleteDevices();
+        if (arrangement.takeHeaderTarget)
+            return arrangement.deleteTakeHeader();
         if (arrangement.canvas.hasAutomationSelection())
             return deleteAutomationRange();
         if (arrangement.selectedLocator != 0)
@@ -7679,8 +7711,8 @@ const std::vector<MenuEntries> &menuBar() {
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create
         // menu is to be read on Live.
-        {"Create", {C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack, 0, C::InsertMidiClip, C::ImportMidiFile,
-                    C::ImportAudioFile, 0,
+        {"Create", {C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack, C::InsertTakeLane, 0,
+                    C::InsertMidiClip, C::ImportMidiFile, C::ImportAudioFile, 0,
                     C::InsertTimeSignatureChange, 0,
                     C::AddLocator, C::DeleteLocator, 0, C::CreateFade, C::DeleteFades}},
         // The show and hide toggles in §42.1's order, ADI's Channel EQ after the Mixer. Automation Mode

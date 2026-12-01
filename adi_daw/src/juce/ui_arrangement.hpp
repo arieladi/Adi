@@ -167,7 +167,6 @@ class TrackHeaderList final : public juce::Component,
     bool focusSelected();
     bool keyStateChanged(bool) override;
     void focusGained(FocusChangeType) override { repaint(); }
-    void focusLost(FocusChangeType) override { repaint(); }
     // Rename (Ctrl/Cmd+R, the Edit menu): edit this track's name in its title bar.
     bool beginRename(std::int64_t track, bool selectTrack = true);
     std::int64_t renaming() const noexcept { return renaming_; }
@@ -190,6 +189,7 @@ class TrackHeaderList final : public juce::Component,
     void filesDropped(const juce::StringArray &, int, int) override;
 
     bool keyPressed(const juce::KeyPress &) override;
+    void focusLost(FocusChangeType) override;
     // Main and the Returns at the foot grow upwards. Other rows resize at their bottom edge.
     static constexpr int kSplitLine = 5;
     static constexpr bool onResizeEdge(int y, int height, bool anchored) noexcept {
@@ -226,6 +226,8 @@ class TrackHeaderList final : public juce::Component,
     juce::PopupMenu automationChooserMenu(std::int64_t track, bool device);
     juce::Rectangle<int> automationLaneButtonBox(std::int64_t track, std::uint32_t depth, int top,
                                                  bool add) const noexcept;
+    juce::Rectangle<int> takeLaneToggleBox(const engine::TrackNode &, std::uint32_t depth, int top) const noexcept;
+    juce::Rectangle<int> takeLaneInsertBox(std::uint32_t depth, int top) const noexcept;
     juce::Rectangle<int> automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept;
     // The bands drawn at most: deeper groups share the last one's place.
     static constexpr std::uint32_t kMaxBands = 16;
@@ -246,7 +248,7 @@ class TrackHeaderList final : public juce::Component,
     // Whether the press was on a fold switch, which does all it does on the press: its release keeps
     // what the Status Bar says.
     bool foldPressed_ = false;
-    bool automationLaneButtonPressed_ = false;
+    bool laneButtonPressed_ = false;
     Drop drop_;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
@@ -813,6 +815,7 @@ class ArrangementView final : public juce::Component {
     // A track header's menu: Insert Audio and MIDI Track; with a track selected, Rename, Delete, Group
     // and Ungroup, then Live's clip colour assignment and colour chooser (manual 8.1.1.3, 18.3).
     juce::PopupMenu headerMenu(std::int64_t contextTrack = 0);
+    static bool supportsTakeLanes(const engine::TrackNode *track);
     bool toggleTakeLanes(std::int64_t track);
     bool insertTakeLane(std::int64_t track);
     bool toggleTakeAudition(std::int64_t track, std::int64_t lane);
@@ -822,6 +825,12 @@ class ArrangementView final : public juce::Component {
     };
     std::optional<TakeSelection> takeSelection;
     bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
+    struct TakeHeaderTarget {
+        std::int64_t track, lane; // lane 0 remembers a focused header whose lane disappeared
+    };
+    std::optional<TakeHeaderTarget> takeHeaderTarget;
+    bool canDeleteTakeHeader() const;
+    bool deleteTakeHeader();
 
     // The colour chooser's pick: the colour at `index` of Live's palette on every selected track, one
     // undo step ("Recolour Track").

@@ -17912,6 +17912,7 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     ViewStateStore persistence(*store);
     SessionState session(*store);
     AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "arrangement-takes");
+    root.setAutomationMode(false);
     root.setBounds(0, 0, 1200, 740);
     root.frame();
     auto &arrangement = root.arrangement;
@@ -17930,17 +17931,80 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     constexpr auto command = juce::ModifierKeys::ctrlModifier;
 #endif
     const auto rowWithoutTakes = geo.rowTop(root.reader(), 2);
+    const auto takeRowsHeight = [](int count) {
+        return count * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight;
+    };
     const juce::KeyPress show('u', command | juce::ModifierKeys::altModifier, 0);
-    check(headers.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
-              rowWithoutTakes + 2 * ArrangementGeometry::takeLaneHeight,
-          "SC-253: Show Take Lanes exposes both passes before the next track");
+    geo.selection.track = 2;
+    for (const bool folded : {false, true}) {
+        if (folded)
+            arrangement.toggleFold(2);
+        const auto menu = arrangement.headerMenu(2);
+        bool showDisabled = false, insertEnabled = false;
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();) {
+            const auto &entry = item.getItem();
+            if (entry.text == "Show Take Lanes")
+                showDisabled = !entry.isEnabled;
+            if (entry.text == "Insert Take Lane")
+                insertEnabled = entry.isEnabled;
+        }
+        const int height = geo.tracksHeight(root.reader());
+        root.say({});
+        root.keyPressed(show);
+        check(showDisabled && insertEnabled &&
+                  root.error().find("Insert Take Lane") != std::string::npos &&
+                  !geo.shownTakeLanes.contains(2) && (geo.foldedTracks.contains(2) == folded) &&
+                  geo.tracksHeight(root.reader()) == height,
+              "SC-253: empty Show is disabled and its shortcut points to Insert without changing the row");
+    }
+    arrangement.toggleFold(2);
+    geo.selection.track = 1;
+    check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
+              rowWithoutTakes + takeRowsHeight(2),
+          "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
     const auto firstLaneY = geo.rowTop(root.reader(), 1) + geo.heightFor(1) + 5;
     const auto secondLaneY = firstLaneY + ArrangementGeometry::takeLaneHeight;
-    const auto click = [](auto &component, int x, int y) {
+    const auto click = [](auto &component, int x, int y,
+                          juce::ModifierKeys mods = juce::ModifierKeys::leftButtonModifier) {
         const auto point = juce::Point<int>{x, y}.toFloat();
-        component.mouseDown(pressAt(component, point));
+        component.mouseDown(pressAt(component, point, mods));
         component.mouseUp(pressAt(component, point));
     };
+    const int countX = headers.getWidth() - 14;
+    const int headerY = geo.rowTop(root.reader(), 1) + 8;
+    click(headers, countX, headerY);
+    check(geo.rowTop(root.reader(), 2) == rowWithoutTakes,
+          "SC-253: the lane count button hides the take rows and Insert button");
+    click(headers, countX, headerY);
+    check(geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
+          "SC-253: the lane count button reopens the take rows");
+
+    click(headers, 11, headerY);
+    check(geo.foldedTracks.contains(1) && !geo.takeLanesOpen(*root.reader().findTrack(1)),
+          "SC-253: folding the track hides its open take rows");
+    click(headers, countX, headerY);
+    check(!geo.foldedTracks.contains(1) && geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
+          "SC-253: the count button unfolds and restores its take rows in a single press");
+
+    const int insertY = geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) +
+                        2 * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight / 2;
+    const auto *footer = geo.takeLaneFooterAt(root.reader(), insertY);
+    check(footer && footer->id == 1 && !geo.takeLaneAt(root.reader(), insertY),
+          "SC-253: the Insert button occupies a separate row after the existing takes");
+    click(headers, 1, insertY);
+    click(headers, headers.getWidth() / 2, insertY, juce::ModifierKeys::middleButtonModifier);
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 2, "SC-253: blank footer and middle presses leave the takes alone");
+    click(headers, headers.getWidth() / 2, insertY);
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 3 &&
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
+          "SC-253: the Insert button creates one take and keeps the next track below it");
+    check(root.command(AppCommands::Undo), "SC-253: pressing Insert Take Lane is one Undo step");
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 2,
+          "SC-253: Undo the Insert button without removing earlier takes");
+
     click(headers, 7, firstLaneY);
     click(headers, 7, secondLaneY);
     check(auditions == std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 31}, {1, 32}} &&
@@ -17998,8 +18062,19 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         }
     root.frame();
     check(insert && root.reader().findTrack(1)->takeLanes.size() == 3 &&
-              geo.rowTop(root.reader(), 2) == rowWithoutTakes + 3 * ArrangementGeometry::takeLaneHeight,
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
           "SC-253: Insert Take Lane adds a visible empty row through the peerless header menu");
+
+    const juce::KeyPress insertShortcut('t', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    check(root.keyPressed(insertShortcut), "SC-253: Alt+Shift+T invokes the global Insert Take Lane command");
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 4 &&
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(4),
+          "SC-253: the shortcut inserts another visible take lane through the landed edit");
+    check(root.command(AppCommands::Undo), "SC-253: Undo the shortcut insertion in one step");
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 3,
+          "SC-253: Undo preserves the lanes that preceded the shortcut insertion");
     check(headers.keyPressed(show) && geo.rowTop(root.reader(), 2) == rowWithoutTakes,
           "SC-253: Hide Take Lanes restores the normal track layout");
     {
@@ -18028,7 +18103,8 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-339/253: show and author Pan in a separate lane above the takes");
     const auto followingWithoutTakes = geo.rowTop(root.reader(), 2);
     geo.selection.track = 1;
-    const bool takesReopened = headers.keyPressed(show);
+    click(headers, headers.getWidth() - 49, geo.rowTop(root.reader(), 1) + 8);
+    const bool takesReopened = geo.takeLanesOpen(*root.reader().findTrack(1));
     root.frame();
     const auto trackTop = geo.rowTop(root.reader(), 1);
     const auto automationHeight = geo.stackHeightFor(1) - geo.heightFor(1);
@@ -18041,7 +18117,7 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
               shiftedTake && takeTrack && !takeTrack->takeLanes.empty() &&
               shiftedTake->track->id == 1 && shiftedTake->lane->id == takeTrack->takeLanes.front().id &&
               followingWithoutTakes == rowWithoutTakes + automationHeight &&
-              geo.rowTop(root.reader(), 2) == followingWithoutTakes + 3 * ArrangementGeometry::takeLaneHeight,
+              geo.rowTop(root.reader(), 2) == followingWithoutTakes + takeRowsHeight(3),
           "SC-339/253: separate automation shifts the takes and the following track without becoming a take hit");
     if (shiftedTake) {
         const auto lane = shiftedTake->lane->id;
@@ -18050,6 +18126,34 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         check(auditions.size() == calls + 1 && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, lane},
               "SC-339/253: the shifted take header auditions the lane below automation");
     }
+
+    const auto deleteY = takeY + ArrangementGeometry::takeLaneHeight;
+    const auto deleteHit = geo.takeLaneAt(root.reader(), deleteY);
+    check(deleteHit && deleteHit->lane->id == 31, "SC-253: locate the first recorded take header");
+    if (!deleteHit || deleteHit->lane->id != 31)
+        return;
+    geo.selection.clip = 11;
+    geo.selection.start = 0;
+    geo.selection.end = bar;
+    click(headers, 7, deleteY);
+    check(headers.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+          "SC-253: Delete on a selected take header takes the lane");
+    root.frame();
+    const auto *remaining = root.reader().findTrack(1);
+    check(remaining && remaining->clips.size() == 1 && remaining->clips.front()->id == 11 &&
+              remaining->takeLanes.size() == 2 && remaining->takeClips.size() == 1 &&
+              remaining->takeClips.front()->id == 13,
+          "SC-253: Delete leaves the owning track, selected Main clip and other take intact");
+
+    geo.selection.clip = 0;
+    geo.selection.start = geo.selection.end;
+    check(!root.command(AppCommands::DeleteTrack) && root.current()->findTrack(1),
+          "SC-253: repeated Delete from the old take header cannot delete the track");
+    check(root.command(AppCommands::Undo), "SC-253: the take lane deletion is Undoable");
+    root.frame();
+    const auto *restored = root.reader().findTrack(1);
+    check(restored && restored->takeLanes.size() == 3 && restored->takeClips.size() == 2,
+          "SC-253: one Undo restores the deleted lane and its take");
 }
 
 void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::path &dir) {
@@ -35125,6 +35229,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Automation Mode demand)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
+        arrangementTakeLanes(commands, temp.path());
+        std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
         // Deliberately before every UiPeerRoot/addToDesktop/reference() branch below.
         // Fake plug-ins and UiFakePeer only; no native window, desktop input/capture or audio device.
@@ -36425,7 +36534,8 @@ int main(int argc, char **argv) {
                       C::ChaseMidiNotes == C::NextLocator + 1 &&
                       C::FocusClipPanels == C::ChaseMidiNotes + 1 &&
                       C::PlaySelection == C::FocusClipPanels + 1 &&
-                      C::LastId == C::PlaySelection,
+                      C::ShowTakeLanes == C::PlaySelection + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
+                      C::LastId == C::InsertTakeLane,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -36435,7 +36545,7 @@ int main(int argc, char **argv) {
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
-                  "Previous and Next Locator, Chase MIDI Notes, Clip Panels, and Play Selection");
+                  "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, and the take lane commands");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -36535,10 +36645,12 @@ int main(int argc, char **argv) {
                       view.current()->findTrack(victim) != nullptr,
                   "and undo brings the track back");
         }
-        check(items("Create") == std::vector<int>{C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack, 0,
-                                                  C::InsertMidiClip, C::ImportMidiFile, C::ImportAudioFile, 0, C::InsertTimeSignatureChange, 0, C::AddLocator,
-                                                  C::DeleteLocator, 0, C::CreateFade, C::DeleteFades},
-              "the Create menu inserts tracks, returns too (§18.4), then an empty MIDI clip, a MIDI file or an audio file, then a time signature "
+        check(items("Create") == std::vector<int>{C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack,
+                                                  C::InsertTakeLane, 0, C::InsertMidiClip, C::ImportMidiFile, C::ImportAudioFile,
+                                                  0, C::InsertTimeSignatureChange, 0, C::AddLocator, C::DeleteLocator, 0,
+                                                  C::CreateFade, C::DeleteFades},
+              "the Create menu inserts tracks, returns too (§18.4), then a take lane, an empty MIDI clip, a MIDI file "
+              "or an audio file, then a time signature "
               "change (§6.5), then Add and Delete Locator (§6.4), then Create Fade In/Out and Delete "
               "Fades/Crossfades (§6.8)");
         check(items("Navigate") == std::vector<int>{C::FocusControlBar, C::FocusArrangement, C::FocusClipView,
