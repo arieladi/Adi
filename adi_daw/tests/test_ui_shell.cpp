@@ -13492,7 +13492,8 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         return engine::ClipNote{};
     };
     const auto undoIs = [&](const char *label, int ops) {
-        return submitter.nextUndo()->label == label && submitter.nextUndo()->opCount == ops;
+        const auto undo = submitter.nextUndo();
+        return undo && undo->label == label && undo->opCount == ops;
     };
 
     // An audio clip has the Main panel only; a MIDI clip has the Pitch and Time panel beside it.
@@ -13532,14 +13533,31 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
     click(panel.toolBox(Tool::Halve));
     check(note(2).startTicks == beat && note(3).startTicks == 2 * beat && note(3).durationTicks == beat && undoIs("Stretch Notes", 1),
           "/2 halves them again");
-    // Legato: with the middle note gone, the first lasts until the last begins.
-    const auto beforeLegato = submitter.nextUndo()->txnId;
-    check(panel.runTool(Tool::Legato) && submitter.nextUndo()->txnId == beforeLegato, "Legato on notes that already touch writes nothing");
+    // Legato (SC-236): the notes already touch, so only the last changes: it reaches the clip's end.
+    check(panel.runTool(Tool::Legato) && note(1).durationTicks == beat && note(3).durationTicks == 2 * bar - 2 * beat &&
+              undoIs("Legato", 1),
+          "SC-236: Legato on notes that already touch carries the last to the end of the clip");
+    check(root.command(AppCommands::Undo), "undo");
+    root.frame();
+    check(note(3).durationTicks == beat && undoIs("Stretch Notes", 1),
+          "SC-236: Undo restores the original end and exposes the previous edit");
+    // With the middle note gone, the first lasts until the last begins.
     ed.select({2});
     check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "the middle note deleted");
+    root.frame();
+    check(!ed.timeSelection() && panel.details()->notes.size() == 2, "SC-236: two notes left and no time selected");
     click(panel.toolBox(Tool::Legato));
-    check(note(1).durationTicks == 2 * beat && note(3).durationTicks == beat && undoIs("Legato", 1),
-          "Legato makes the first note last until the next begins");
+    const auto legatoLengths = [&] {
+        return note(1).durationTicks == 2 * beat && note(3).durationTicks == 2 * bar - 2 * beat;
+    };
+    check(legatoLengths(), "SC-236: Legato reaches the next note and the clip end");
+    check(root.command(AppCommands::Undo), "SC-236: undo Legato");
+    root.frame();
+    check(note(1).durationTicks == beat && note(3).durationTicks == beat && panel.details()->notes.size() == 2,
+          "SC-236: one Undo restores both lengths and keeps the middle note deleted");
+    check(root.command(AppCommands::Redo), "SC-236: redo Legato");
+    root.frame();
+    check(legatoLengths(), "SC-236: one Redo extends both notes again");
 
     // Transpose: dragged, it reads the semitones while held and moves the notes when let go; typed too.
     const auto semitones = panel.fieldBox(Field::Transpose);

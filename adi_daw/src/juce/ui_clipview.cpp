@@ -5575,8 +5575,13 @@ bool ClipViewPanel::runTool(Tool tool) {
         return notes.apply(stretchNotes(d, ids, 2, 1));
     case Tool::Halve:
         return notes.apply(stretchNotes(d, ids, 1, 2));
-    case Tool::Legato:
-        return notes.apply(legatoNotes(d, ids));
+    case Tool::Legato: {
+        // The last notes reach the end of the time selection, else the loop end (SC-236).
+        std::optional<std::int64_t> end;
+        if (const auto range = notes.timeSelection())
+            end = ClipWindow::of(d).toSource(range->second);
+        return notes.apply(legatoNotes(d, ids, end));
+    }
     case Tool::FixedLength: {
         // Set Length (manual 10.5.9.6): the Duration chooser's length for the selected notes, or all;
         // with Time Range chosen, Fit to Time Range (10.5.5).
