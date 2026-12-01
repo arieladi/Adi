@@ -280,3 +280,70 @@ The remaining items in that section are design notes and rulings for Win, not Ma
 - `~/Applications/ADI Director Test/Build 2026-12-01` holds the test programs, fixtures and CTest files (5.8 GiB). Rerun it with `ctest --test-dir "…/Build 2026-12-01" -LE performance`. I deleted its object files, static libraries and the duplicate app bundle, and confirmed a suite still runs. I also removed the scratch fix build, the worktree, and the temporary logging in `consent_file.cpp`.
 - Logs are next to it: `ctest-full.log`/`.xml` (run 1), `ctest-rerun.log`, `ctest-full2.log`/`.xml` (run 2), `agent-log-50.log`, and `proofs/`.
 - **Free disk after: 11.9 GiB.**
+
+## Microphone permission, 1 December 2026
+
+**The fault.** On the director's Mac, ADI's audio input and its settings were greyed out. macOS never asked for microphone access, so nothing could be recorded.
+
+**Diagnosis**, on the installed `ADI.app` built from `21e5aaab6`:
+
+- `Info.plist` has `NSMicrophoneUsageDescription`: "ADI uses audio input to record audio tracks."
+- The signature is `flags=0x2(adhoc)`, with no hardened runtime and no entitlements. So `com.apple.security.device.audio-input` was not required for this build.
+- The TCC database could not be read (`authorization denied`; it needs Full Disk Access). So whether ADI is listed under Privacy & Security > Microphone is unconfirmed.
+- `log show --predicate 'subsystem == "com.apple.TCC"' --last 1h` shows the fault:
+  - `Failed to match existing code requirement for subject org.adi.daw and service kTCCServiceMicrophone`: an earlier build's record does not match this ad hoc signature.
+  - Every launch made only `service=kTCCServiceMicrophone, preflight=yes`, answered `authValue=1` (not determined).
+  - No request ever showed the prompt.
+- **The dead end:** ADI asked only at Record, but no input opens while access is undecided. Input Config then stays grey, no armed track needs an input, and Record never reaches the request.
+
+**Fix.** Branch `basics/mac-permissions`, commit `6f54d1c502e8726e96e8002e1710f5e0e2a70124`, based on `origin/main` `21e5aaab6` and pushed. It changes 8 files, +296/−10.
+
+- **The three launch prompts.** ADI asks once per interactive launch, never in a test, probe or smoke run:
+  1. **Microphone** (`AVCaptureDevice requestAccessForMediaType:`): asked while undecided. If granted, the input kept in Settings > Audio opens at once. A Record pressed during the prompt carries on with the answer.
+  2. **Local Network** (macOS 15+): needed by Ableton Link and the network plug-in server browse. The `Info.plist` gains `NSLocalNetworkUsageDescription` ("ADI uses the local network for Ableton Link and to find plug-in servers."). One browse of at most 300 ms at launch brings macOS's question forward.
+  3. **Documents folder:** the default projects folder is `~/Documents/ADI/Projects`, which macOS protects. ADI reads it once at launch so macOS asks then, not at the first save. This is skipped when `ADI_HOME` isolates the launch.
+
+  MIDI needs no permission on macOS (CoreMIDI; ADI has no Bluetooth MIDI pairing). Files chosen in an open or save dialog need none either.
+- **Settings > Audio is never a silent dead end.** While access is not granted, a **Microphone Access** line stands under Audio Input Device:
+  - Undecided: "ADI has not been allowed to use the microphone yet, so no audio input can open." with **Allow Microphone**.
+  - Refused: "Microphone access is off for ADI, so no audio input can open or record. Turn ADI on in Privacy & Security > Microphone, then reopen ADI." with **Open System Settings**, which opens `x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone`.
+  - The settings panel re-lays its rows when the line comes or goes.
+- **Signing:** `juce_add_gui_app` gains `HARDENED_RUNTIME_ENABLED TRUE` and `HARDENED_RUNTIME_OPTIONS com.apple.security.device.audio-input`. JUCE writes it to `adi_app_artefacts/JuceLibraryCode/adi_app.entitlements`, and a build signed with `--options runtime` must use `--entitlements` with that file. The Ninja build stays ad hoc.
+
+**Tests.** Release arm64, JUCE and Pd on, `ADI_WERROR=ON`, all targets built:
+
+- `adi_ui_shell_tests`: **6,344 checks, 0 failures**. The 7 new checks cover:
+  - the launch rule
+  - the three notices
+  - Allow Microphone asking
+  - a grant removing the line
+  - a refusal showing Open System Settings
+  - that button opening the pane, and saying so when it cannot
+  - the panel's rows following the page
+- `adi_ui_microphone_usage_tests`, plus the new `adi_ui_local_network_usage_tests` and `adi_ui_audio_input_entitlement_tests` (prints `true`): PASS.
+- All **24** `adi_ui_*` CTest suites: **24 passed, 0 failed**, including the four real-process Export probes.
+
+**Live test on this Mac** (MacBook Air, macOS 26.6.2). It used the branch's build with a separate empty `ADI_HOME` (`Permission Test Data 2026-12-01`):
+
+1. `tccutil reset Microphone org.adi.daw` replied `Successfully reset Microphone approval status for org.adi.daw`.
+2. The first launch quit after 0.1 s because the director's ADI was still open (one instance per user). After he quit it, the second launch ran.
+3. 23:21:40, at launch: `AUTHREQ_CTX … service=kTCCServiceMicrophone, preflight=no`. The real request, so **the prompt appeared at launch**.
+4. 23:21:43: the director clicked Allow, logged as `AUTHREQ_RESULT … authValue=2, authReason=2` (allowed by the user).
+5. Recording from the MacBook microphone (mono, 48 kHz, Float32) worked:
+
+| Take | Length | Level |
+|---|---|---|
+| `1 Audio 0001.wav` | 4.85 s | peak 0.0 dBFS (clipped), RMS −8.5 dBFS |
+| `1 Audio 0002.wav` | 7.84 s | peak −23.4 dBFS, RMS −36.7 dBFS |
+| `3 Audio 0001.wav` | 3.30 s | silent, −90.3 dBFS throughout |
+| `3 Audio 0002.wav` | 0.69 s | silent, −90.3 dBFS throughout |
+
+Track 3's input was not checked.
+
+Not shown on this Mac:
+
+- Local Network: `nehelper` evaluated ADI at 23:21:40, at the launch browse. Whether macOS showed its Local Network question is not in the log, and the director did not report one.
+- Documents: the check is skipped under `ADI_HOME`, so it was not exercised.
+- The installed `~/Applications/ADI Director Test/ADI.app` is still the build from `21e5aaab6`, without this fix.
+
+PR requested · `6f54d1c502e8726e96e8002e1710f5e0e2a70124`
