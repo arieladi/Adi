@@ -518,7 +518,12 @@ void ScrubArea::paint(juce::Graphics &g) {
             if (box.getRight() < 0 || box.getX() > static_cast<float>(getWidth()))
                 continue;
             const bool lit = l.id == view.selectedLocator;
-            g.setColour(lit ? look::selection : look::marker);
+            if (l.colour) {
+                const auto colour = look::paletteColour(*l.colour);
+                g.setColour(lit ? colour.brighter(.25f) : colour);
+            } else {
+                g.setColour(lit ? look::selection : look::marker);
+            }
             g.fillRect(box);
             g.setColour(look::separator);
             g.drawRect(box, 1.5f);
@@ -758,8 +763,14 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
         out.addItem("Loop to Next Locator", [this, id = view.selectedLocator] { view.root.loopToNextLocator(id); });
         if (current) {
             const auto locators = locatorsOf(*current);
-            if (const auto *locator = locatorById(locators, view.selectedLocator))
+            if (const auto *locator = locatorById(locators, view.selectedLocator)) {
                 addSongStart(locator->pos);
+                const juce::Component::SafePointer<ScrubArea> safe(this);
+                out.addCustomItem(1, std::make_unique<ColourChooser>([safe, id = locator->id](int colour) {
+                    if (safe != nullptr)
+                        safe->recolourLocator(id, colour);
+                }, locator->colour.value_or(-1)), nullptr, "Colour");
+            }
         }
     }
     out.addSeparator();
@@ -782,6 +793,14 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
         });
     }
     return out;
+}
+void ScrubArea::recolourLocator(std::int64_t id, std::int64_t colour) {
+    if (const auto current = view.root.current()) {
+        const auto locators = locatorsOf(*current);
+        if (const auto *locator = locatorById(locators, id); locator != nullptr && locator->colour != colour)
+            if (view.root.submitEdit("marker.setColor", {{"id", id}, {"color", colour}}, "Change Locator Color"))
+                repaint();
+    }
 }
 void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
     const auto current = view.root.current();

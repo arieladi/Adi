@@ -19662,6 +19662,41 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     check(located().size() == 2 && located()[0].pos == 2 * bar && root.error().find("Another") != std::string::npos,
           "onto the other locator: it stays, and the Status Bar says why");
 
+    {
+        const auto markerColour = [&](std::int64_t id) -> std::optional<std::int64_t> {
+            for (const auto &marker : root.current()->markers)
+                if (marker && marker->id == id)
+                    return marker->color;
+            return std::nullopt;
+        };
+        const auto other = located()[1].id;
+        const auto firstColour = markerColour(first.id), otherColour = markerColour(other);
+        const auto beforeColour = step();
+        const auto menu = scrub.menu(first.pos);
+        constexpr int colour = 3;
+        bool chose = false;
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            auto *chooser = item.customComponent.get();
+            if (item.text != "Colour" || !item.isEnabled || chooser == nullptr)
+                continue;
+            int width = 0, height = 0;
+            chooser->getIdealSize(width, height);
+            chooser->setSize(width, height);
+            chooser->mouseUp(pressAt(*chooser, {4.f + 17.f * colour + 7.f, 11.f}));
+            chose = true;
+            break;
+        }
+        root.frame();
+        check(chose && markerColour(first.id) == colour && markerColour(other) == otherColour && step() != beforeColour,
+              "SC-365: choosing a swatch changes only the selected locator's stored colour");
+        if (step() != beforeColour)
+            check(root.command(AppCommands::Undo), "SC-365: undo the locator colour");
+        root.frame();
+        check(markerColour(first.id) == firstColour && step() == beforeColour,
+              "SC-365: one Undo restores the original colour");
+    }
+
     // Loop to Next Locator: from it to the next.
     const auto beforeBrace = step();
     check(root.loopToNextLocator(first.id), "Loop to Next Locator");
