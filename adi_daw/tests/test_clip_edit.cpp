@@ -5,9 +5,7 @@
 #include "adi/engine/clip_fade.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
-#include "adi/clip_fade_shapes_schema_sql.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
@@ -28,7 +26,9 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <optional>
 #include <string>
 #include <utility>
@@ -56,8 +56,6 @@ void authoredManualFadeShapes() {
     Project fixture;
     auto& store=*fixture.store;
     auto& db=store.db();
-    if(!db.tableExists(clip_fade_shapes::kTable))
-        db.exec(std::string(kClipFadeShapesSchemaSql));
     db.exec("INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'fade-shapes',48000,48000);"
             "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,70,48000)");
     const engine::FadeShape authored{{0,0,0}, {0.2,0.08,-0.9}, {0.4,0.5,0.5},
@@ -124,10 +122,18 @@ void authoredClipVolumeEnvelope() {
     OpJournal journal(store);
     History history(store);
     const Envelope shape{{500, -24, 0.8}, {48500, 12}};
-    check(readProject(store).empty() && gain(read(store, 7), 800) == 1.0 &&
-              !journal.commit(set(7, shape)).ok,
-          "legacy schema reads unit clip volume and refuses unsupported writes");
-    db.exec(std::string(kClipVolumeSchemaSql));
+    {
+        // A writable project always has the table since schema 1.24. A file that
+        // lost it by another hand reads unit gain and refuses the write.
+        Project damaged;
+        damaged.store->db().exec("DROP TABLE clip_volume_envelopes");
+        const auto refused = OpJournal(*damaged.store).commit(set(7, shape));
+        check(readProject(*damaged.store).empty() && gain(read(*damaged.store, 7), 800) == 1.0 && !refused.ok &&
+                  refused.error.find("does not support clip volume envelopes") != std::string::npos,
+              "a file without the clip volume table reads unit gain and refuses the write");
+    }
+    check(db.tableExists(clip_volume::kTable) && readProject(store).empty() && gain(read(store, 7), 800) == 1.0,
+          "a new project has the clip volume table and no curve");
     db.exec("INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
             "VALUES(70,'clip-volume-source','source.wav',48000,1,49000);"
             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000);"
@@ -229,7 +235,6 @@ void clipVolumeThroughFirstBeatWarp() {
     Project project;
     auto& store = *project.store;
     auto& db = store.db();
-    db.exec(std::string(kClipVolumeSchemaSql));
     const auto file = project.temporary.path() / "leading.wav";
     constexpr std::size_t leading = 1234;
     std::vector<float> pcm(44100 + leading, 0.0f);
@@ -266,7 +271,6 @@ void selectedClipVolumeLevelMove() {
     Project project;
     auto& store = *project.store;
     auto& db = store.db();
-    db.exec(std::string(kClipVolumeSchemaSql));
     db.exec("DELETE FROM tempo_map;"
             "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(5765760,60,0);"
             "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'level-move',48000,49000);"
@@ -327,7 +331,6 @@ void copyClipVolumeWindows() {
     using namespace clip_volume;
     Project project;
     auto& store = *project.store;
-    store.db().exec(std::string(kClipVolumeSchemaSql));
     store.db().exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(11,21,'audio',0,10000);"
                     "UPDATE clips SET gain_db=-3,fade_in_ticks=200,fade_out_ticks=500 WHERE id=9");
     Envelope original{{50, -30, 0.6}, {125, -12, -0.3}, {325, 0, 0.9}, {475, 6}, {550, 12}};
@@ -1318,6 +1321,141 @@ void fragmentaryBarRepair() {
     }
 }
 
+// Delete Clip takes the lanes the clip itself owns (owner_kind 'clip'), which
+// no foreign key removes; Undo and Redo compare every stored row. A split
+// keeps the lane on the left piece. A clip.delete logged before such lanes were
+// captured keeps its recorded meaning: its Redo leaves them, so its Undo can
+// still restore everything.
+void clipOwnedLaneDeletion() {
+    const auto orphans=[](Store& store) {
+        return store.db().execAndGet("SELECT COUNT(*) FROM automation_lanes WHERE owner_kind='clip' AND "
+                                     "owner_id NOT IN (SELECT id FROM clips)").getInt();
+    };
+    const auto lane=[](std::int64_t id,std::int64_t clip) {
+        OpRequest request;request.opType="automation.createLane";
+        request.payload={{"id",id},{"row",{{"id",id},{"owner_kind","clip"},{"owner_id",clip},{"param_ref","gain"},
+            {"param_name","Gain"},{"time_base",0},{"value_domain","normalized"},{"unit",""},{"default_value",0.5},
+            {"min_value",nullptr},{"max_value",nullptr},{"enabled",1},{"visible",0},{"height",0}}}};
+        return request;
+    };
+    const auto deletion=[](std::int64_t clip) {
+        OpRequest request;request.opType="clip.delete";request.payload={{"id",clip}};return request;
+    };
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(lane(501,8)).ok,"a lane owned by a clip is created");
+        p.store->db().exec("INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(601,501,NULL,X'00')");
+        const auto before=digestProject(*p.store).text;
+        check(OpJournal(*p.store).commit(deletion(8)).ok && orphans(*p.store)==0,
+              "Delete Clip takes the lanes the clip owns with it");
+        const auto after=digestProject(*p.store).text;
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "Undo of Delete Clip brings back the clip and its own lane, row for row");
+        check(History(*p.store).redo().ok && digestProject(*p.store).text==after && orphans(*p.store)==0,
+              "Redo of Delete Clip takes them again, row for row");
+    }
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(lane(502,7)).ok,"a lane owned by a clip is created");
+        const auto split=clip_edit::prepareSplit(*p.store,7,17,{0,2882880},48000);
+        check(split.ok && clip_edit::commitPrepared(*p.store,split).ok &&
+              p.store->db().execAndGet("SELECT owner_id FROM automation_lanes WHERE id=502").getInt64()==7 &&
+              p.store->db().execAndGet("SELECT COUNT(*) FROM automation_lanes").getInt()==1,
+              "a split keeps the clip's own lane on the left piece and gives the right piece none");
+    }
+    {
+        // A log written before: its recorded inverse has no lanes.
+        Project p;
+        check(OpJournal(*p.store).commit(lane(503,8)).ok,"a lane owned by a clip is created");
+        const auto before=digestProject(*p.store).text;
+        const auto removed=OpJournal(*p.store).commit(deletion(8));
+        check(removed.ok,"Delete Clip commits");
+        if(!removed.ok)return;
+        auto& db=p.store->db();
+        SQLite::Statement read(db,"SELECT inverse FROM ops WHERE seq=?");read.bind(1,removed.seqs.back());
+        check(read.executeStep(),"the deletion's inverse is logged");
+        const auto* bytes=static_cast<const std::byte*>(read.getColumn(0).getBlob());
+        std::string error;const std::span<const std::byte> logged(bytes,static_cast<std::size_t>(read.getColumn(0).getBytes()));
+        auto inverse=decodeFromLog(logged,error);
+        read.reset();
+        check(inverse && inverse->contains("owned_lanes"),"the inverse records the clip's own lane");
+        if(!inverse)return;
+        inverse->erase("owned_lanes");
+        // The deletion of an older build left the lane where it was.
+        check(History(*p.store).undo().ok,"Undo before writing the older log");
+        const auto legacy=encodePayload(*inverse);
+        SQLite::Statement replace(db,"UPDATE ops SET inverse=? WHERE seq=?");
+        replace.bind(1,legacy.data(),static_cast<int>(legacy.size()));replace.bind(2,removed.seqs.back());replace.exec();
+        check(History(*p.store).redo().ok && db.execAndGet("SELECT COUNT(*) FROM automation_lanes WHERE id=503").getInt()==1,
+              "Redo of an older Delete Clip leaves the lane its Undo cannot restore");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "and its Undo still restores every stored row");
+    }
+    // A MIDI mapping that targets the clip (MIDI Learn on a clip's own lane
+    // makes one) goes with it, as a deleted track takes its clips' mappings.
+    const auto mapping=[](std::int64_t id,std::int64_t clip) {
+        OpRequest request;request.opType="controller.bind";
+        request.payload={{"id",id},{"binding",{{"device_name","Port"},{"protocol","midi"},{"channel",1},
+            {"msg_type","cc"},{"msg_num",20},{"osc_path",nullptr},{"target_kind","clip"},{"target_id",clip},
+            {"target_param","gain"},{"mode",0},{"takeover",0},{"range_min",0.0},{"range_max",1.0},{"enabled",true}}}};
+        return request;
+    };
+    const auto mapped=[](Store& store) {
+        return store.db().execAndGet("SELECT COUNT(*) FROM controller_maps WHERE target_kind='clip' AND "
+                                     "target_id NOT IN (SELECT id FROM clips)").getInt();
+    };
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(lane(504,8)).ok && OpJournal(*p.store).commit(mapping(71,8)).ok &&
+              OpJournal(*p.store).commit(mapping(72,7)).ok,"two clips get a mapping each");
+        const auto before=digestProject(*p.store).text;
+        check(OpJournal(*p.store).commit(deletion(8)).ok && mapped(*p.store)==0 && orphans(*p.store)==0 &&
+              p.store->db().execAndGet("SELECT COUNT(*) FROM controller_maps WHERE id=72").getInt()==1,
+              "Delete Clip takes the mapping that targets it, and no other");
+        const auto after=digestProject(*p.store).text;
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "Undo of Delete Clip brings back its mapping, row for row");
+        check(History(*p.store).redo().ok && digestProject(*p.store).text==after && mapped(*p.store)==0,
+              "Redo of Delete Clip takes the mapping again, row for row");
+    }
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(mapping(73,7)).ok,"a clip gets a mapping");
+        const auto split=clip_edit::prepareSplit(*p.store,7,17,{0,2882880},48000);
+        check(split.ok && clip_edit::commitPrepared(*p.store,split).ok &&
+              p.store->db().execAndGet("SELECT target_id FROM controller_maps WHERE id=73").getInt64()==7 &&
+              p.store->db().execAndGet("SELECT COUNT(*) FROM controller_maps").getInt()==1,
+              "a split keeps the mapping on the left piece and gives the right piece none");
+    }
+    {
+        // A log written before mappings were captured: Redo leaves the mapping.
+        Project p;
+        check(OpJournal(*p.store).commit(mapping(74,8)).ok,"a clip gets a mapping");
+        const auto before=digestProject(*p.store).text;
+        const auto removed=OpJournal(*p.store).commit(deletion(8));
+        check(removed.ok,"Delete Clip commits");
+        if(!removed.ok)return;
+        auto& db=p.store->db();
+        SQLite::Statement read(db,"SELECT inverse FROM ops WHERE seq=?");read.bind(1,removed.seqs.back());
+        check(read.executeStep(),"the deletion's inverse is logged");
+        const auto* bytes=static_cast<const std::byte*>(read.getColumn(0).getBlob());
+        std::string error;const std::span<const std::byte> logged(bytes,static_cast<std::size_t>(read.getColumn(0).getBytes()));
+        auto inverse=decodeFromLog(logged,error);
+        read.reset();
+        check(inverse && inverse->contains("controller_maps"),"the inverse records the clip's mapping");
+        if(!inverse)return;
+        inverse->erase("controller_maps");
+        check(History(*p.store).undo().ok,"Undo before writing the older log");
+        const auto legacy=encodePayload(*inverse);
+        SQLite::Statement replace(db,"UPDATE ops SET inverse=? WHERE seq=?");
+        replace.bind(1,legacy.data(),static_cast<int>(legacy.size()));replace.bind(2,removed.seqs.back());replace.exec();
+        check(History(*p.store).redo().ok && db.execAndGet("SELECT COUNT(*) FROM controller_maps WHERE id=74").getInt()==1,
+              "Redo of an older Delete Clip leaves the mapping its Undo cannot restore");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "and its Undo still restores every stored row");
+    }
+}
+
 void reusedMediaIds() {
     Project p;auto& db=p.store->db();const std::string original(64,'a'),replacement(64,'b');
     SQLite::Statement media(db,"INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(300,?,'original.wav','wav')");
@@ -2140,4 +2278,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

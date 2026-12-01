@@ -21,6 +21,7 @@
 #include <new>
 #include <thread>
 #include <utility>
+#include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -672,6 +673,256 @@ void punchCapturesOnlyTheBrace() {
           "a sub-sample linear punch brace accepts neither audio nor MIDI");
     subSample.discard();
 }
+void boundedOverflowWithoutGapCapacity() {
+    for(const bool looping:{false,true}) {
+    test::TempDirectory directory{"audio_recording","overflow"};AudioInputRecorder recorder;std::string error;auto request=spec(directory.path());request.maxFrames=8;request.ringFrames=8;request.targets={{21,{0}}};
+    // No room for gaps: an overflow stops the take, as it did for every take before ADR-0271 d13.
+    // gapsKeepTheTakeInTime covers the gap a take now writes instead.
+    request.maxGaps=0;
+    if(looping)request.loop=AudioRecordingLoop{0,5,8};
+    const auto blocked=std::make_shared<Blocked>();
+    struct ReleaseOnExit {
+        std::shared_ptr<Blocked> state;
+        ~ReleaseOnExit(){std::lock_guard lock(state->mutex);state->release=true;state->condition.notify_all();}
+    } release{blocked};
+    check(recorder.start(request,error,[blocked](const auto& file,auto rate,auto channels,auto format) {
+        return std::make_unique<BlockingSink>(file,rate,channels,format,blocked);
+    }),"start with an off-thread blocked writer");
+    Transport transport;if(looping)transport.loop(0,5);transport.play();std::array<float,8> values{};const float* channels[]={values.data()};AudioIo io;io.in=channels;io.numIn=1;io.frames=8;input(recorder,transport,io);
+    {std::unique_lock lock(blocked->mutex);if(!blocked->condition.wait_for(lock,std::chrono::seconds(5),[&]{return blocked->entered;}))throw std::runtime_error("writer did not enter");}
+    io.streamTimeSamples=8;input(recorder,transport,io);io.streamTimeSamples=16;input(recorder,transport,io);
+    recorder.stop();io.streamTimeSamples=24;input(recorder,transport,io);
+    {std::lock_guard lock(blocked->mutex);blocked->release=true;}blocked->condition.notify_all();
+    auto result=finish(recorder);check(result.failure==RecordingFailure::Overflow && result.frames==16 && result.hasAttachableAudio(),
+        "overflow reports the failure and offers only the finalized prefix for attachment");
+    if(looping)check(result.passes().size()==4 && result.passes().back().sourceStartFrame==15 && result.passes().back().frames==1 && result.passes().back().timelineEndSample==1,"ring overflow does not append or extend pass metadata for rejected input");
+    result.discard();
+    }
+}
+struct Gate {
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool hold=false,entered=false;
+    std::uint64_t written=0;
+};
+// A real WAV writer whose writes wait while the gate is held: a disk that stalls.
+class GatedWaveSink final:public AudioRecordingSink {
+    audio::WavWriter writer_;
+    std::shared_ptr<Gate> gate_;
+public:
+    GatedWaveSink(const std::filesystem::path& file,std::uint32_t rate,std::uint16_t channels,audio::WavFormat format,
+                  std::shared_ptr<Gate> gate):writer_(file,rate,channels,format),gate_(std::move(gate)){}
+    void write(std::span<const float> values,std::uint32_t frames)override {
+        {
+            std::unique_lock lock(gate_->mutex);
+            gate_->entered=true;
+            gate_->condition.notify_all();
+            gate_->condition.wait(lock,[&]{return !gate_->hold;});
+        }
+        writer_.write(values.data(),frames);
+        const std::lock_guard lock(gate_->mutex);
+        gate_->written+=frames;
+        gate_->condition.notify_all();
+    }
+    void close()override{writer_.close();}
+};
+// ADR-0271 d13: input the writer has no room for is written into the take as silence and
+// counted, and the take goes on in time. Only a full gap log stops it, keeping what came before.
+void gapsKeepTheTakeInTime() {
+    for(const bool looping:{false,true}) {
+        test::TempDirectory directory{"audio_recording","gaps"};
+        auto request=spec(directory.path());
+        request.maxFrames=8;
+        request.ringFrames=16;
+        request.targets={{21,{0}}};
+        request.maxGaps=1;
+        if(looping)request.loop=AudioRecordingLoop{1000,1020,16};
+        const auto gate=std::make_shared<Gate>();
+        AudioInputRecorder recorder;
+        struct OpenOnExit {
+            std::shared_ptr<Gate> gate;
+            ~OpenOnExit(){std::lock_guard lock(gate->mutex);gate->hold=false;gate->condition.notify_all();}
+        } openGate{gate};
+        std::string error;
+        if(!recorder.start(request,error,[gate](const auto& file,auto rate,auto channels,auto format) {
+            return std::make_unique<GatedWaveSink>(file,rate,channels,format,gate);
+        }))throw std::runtime_error(error);
+        Transport transport;
+        if(looping)transport.loop(1000,1020);
+        transport.locate(1000);
+        transport.play();
+        std::array<float,8> values{};
+        const float* channels[]={values.data()};
+        AudioIo io;io.in=channels;io.numIn=1;io.frames=8;
+        std::uint64_t offered=0;
+        std::vector<float> expected;
+        const auto block=[&](bool lands) {
+            for(std::size_t frame=0;frame<values.size();++frame) {
+                values[frame]=static_cast<float>(offered+frame+1)/128.f;
+                expected.push_back(lands?values[frame]:0.f);
+            }
+            io.streamTimeSamples=static_cast<std::int64_t>(offered);
+            input(recorder,transport,io);
+            offered+=values.size();
+        };
+        const auto waitFor=[&](const auto& ready) {
+            std::unique_lock lock(gate->mutex);
+            if(!gate->condition.wait_for(lock,std::chrono::seconds(5),[&]{return ready();}))
+                throw std::runtime_error("the gated writer did not reach the expected state");
+        };
+        const auto hold=[&](bool on) {
+            {
+                std::lock_guard lock(gate->mutex);
+                gate->hold=on;
+                gate->entered=false;
+            }
+            gate->condition.notify_all();
+        };
+        block(true); // A
+        waitFor([&]{return gate->written==8;});
+        hold(true);
+        block(true); // B: the writer takes it out of the ring and stalls writing it
+        waitFor([&]{return gate->entered;});
+        block(true); // C
+        block(true); // D: the ring is full
+        block(false); // E: a gap
+        block(false); // F: the same gap grows
+        check(recorder.acceptedFrames()==48,"input the ring had no room for still advances the take");
+        const auto deviceGapFrames=looping?values.size():0U;
+        if(looping) {
+            // The two losses are adjacent in the file, but only one counts
+            // against the disk-gap limit and their notices have different causes.
+            AudioIo missing;
+            missing.frames=static_cast<std::int32_t>(deviceGapFrames);
+            missing.streamTimeSamples=static_cast<std::int64_t>(offered);
+            recorder.captureDropout(missing,transport,RecordingPunch::Within,{},nullptr,0);
+            transport.advance(missing.frames);
+            offered+=deviceGapFrames;
+            expected.insert(expected.end(),deviceGapFrames,0.f);
+        }
+        hold(false);
+        waitFor([&]{return gate->written==48+deviceGapFrames;});
+        block(true); // G: the writer caught up, the take goes on in time
+        waitFor([&]{return gate->written==56+deviceGapFrames;});
+        hold(true);
+        block(true); // H
+        waitFor([&]{return gate->entered;});
+        block(true); // I
+        block(true); // J
+        block(false); // K: a second gap, and the log holds one: the take stops here
+        recorder.stop();
+        AudioIo idle;
+        input(recorder,transport,idle);
+        hold(false);
+        auto result=finish(recorder);
+        const auto finalFrames=80+deviceGapFrames;
+        check(result.failure==RecordingFailure::Overflow && result.frames==finalFrames && result.hasAttachableAudio(),
+              "a full gap log stops the take and keeps everything before it");
+        check(result.gaps().size()==(looping?2U:1U) && result.gaps()[0].sourceStartFrame==32 &&
+              result.gaps()[0].frames==16 && result.gaps()[0].diskBacklog,
+              "the take counts its gap: where it is in the file and how long");
+        if(!looping)
+            check(!result.gaps().empty() && result.gaps()[0].timelineStartSample==1032,
+                  "the gap knows where it was in the song");
+        if(looping) {
+            check(result.gaps().size()==2 && result.gaps()[1]==RecordedGap{48,deviceGapFrames},
+                  "adjacent device and disk gaps retain their distinct causes and exact file extents");
+            std::uint64_t covered=0;
+            bool contiguous=true;
+            for(const auto& pass:result.passes()) {
+                contiguous=contiguous && pass.sourceStartFrame==covered;
+                covered+=pass.frames;
+            }
+            check(contiguous && covered==result.frames,"loop passes run through the gap without a hole");
+        }
+        expected.resize(finalFrames);
+        std::vector<float> heard(finalFrames,-1.f);
+        {
+            audio::WavReader reader(result.tracks.at(0).file);
+            check(reader.frames()==finalFrames && reader.read(heard.data(),static_cast<std::uint32_t>(finalFrames))==finalFrames,
+                  "the file holds the gap's frames");
+        }
+        check(heard==expected,"every sample that reached the ring is in the file at its own place; the gap is silence");
+        result.discard();
+    }
+}
+// ADR-0271 d13: the free space is checked before a take starts, and a take is stopped
+// cleanly, with everything recorded kept, when the disk is nearly full.
+void freeSpaceBeforeAndDuring() {
+    test::TempDirectory directory{"audio_recording","free_space"};
+    auto request=spec(directory.path());
+    request.maxFrames=8;
+    request.targets={{21,{0}}};
+    const auto need=recordingSpaceNeed(request);
+    check(need.stop>static_cast<std::uint64_t>(request.ringFrames)*4 && need.start>need.stop,
+          "a take needs room for its ring when stopped, and more to start");
+    const auto freeBytes=std::make_shared<std::atomic<std::uint64_t>>(need.start-1);
+    const auto known=std::make_shared<std::atomic<bool>>(true);
+    request.freeSpace=[freeBytes,known](const std::filesystem::path&)->std::optional<std::uintmax_t> {
+        if(!known->load())return std::nullopt;
+        return freeBytes->load();
+    };
+    const auto leftovers=[&] {
+        std::size_t count=0;
+        for(const auto& entry:std::filesystem::directory_iterator(directory.path()))
+            if(entry.path().filename().string().rfind(".adi-record-",0)==0)++count;
+        return count;
+    };
+    AudioInputRecorder recorder;
+    std::string error;
+    check(!recorder.start(request,error) && error.find("MB free")!=std::string::npos && !recorder.pending() &&
+          leftovers()==0,"a take does not start without the space it needs, says why and leaves nothing behind");
+    known->store(false);
+    check(recorder.start(request,error),"an unknown free space refuses nothing");
+    recorder.stop(true);
+    {AudioIo idle;Transport stopped;input(recorder,stopped,idle);}
+    (void)finish(recorder);
+    known->store(true);
+    freeBytes->store(need.start);
+    const auto drained=std::make_shared<std::atomic<std::uint64_t>>(0);
+    check(recorder.start(request,error,[drained](const auto& file,auto rate,auto channels,auto format) {
+        return std::make_unique<ObservedWaveSink>(file,rate,channels,format,drained);
+    }),"a take starts with the space it needs");
+    Transport transport;
+    transport.play();
+    std::array<float,8> values{};
+    const float* channels[]={values.data()};
+    AudioIo io;io.in=channels;io.numIn=1;io.frames=8;
+    std::vector<float> offered;
+    const auto block=[&] {
+        for(std::size_t frame=0;frame<values.size();++frame) {
+            values[frame]=static_cast<float>(offered.size()%97+1)/128.f;
+            offered.push_back(values[frame]);
+        }
+        io.streamTimeSamples=static_cast<std::int64_t>(offered.size()-values.size());
+        input(recorder,transport,io);
+    };
+    block();
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(drained->load()<8 && std::chrono::steady_clock::now()<until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    freeBytes->store(need.stop-1);
+    std::optional<AudioRecordingResult> result;
+    while(!result && std::chrono::steady_clock::now()<until) {
+        block();
+        result=recorder.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(result && result->failure==RecordingFailure::DiskFull && result->hasAttachableAudio() &&
+          result->frames>=8 && result->frames<offered.size(),
+          "a nearly full disk stops the take and offers what was recorded");
+    if(result) {
+        {
+            std::vector<float> heard(static_cast<std::size_t>(result->frames));
+            audio::WavReader reader(result->tracks.at(0).file);
+            check(reader.frames()==result->frames &&
+                  reader.read(heard.data(),static_cast<std::uint32_t>(heard.size()))==result->frames &&
+                  std::equal(heard.begin(),heard.end(),offered.begin()),
+                  "every frame the stopped take accepted is in its file");
+        }
+        result->discard();
+    }
+}
 void boundedOverflow() {
     for(const bool looping:{false,true}) {
         test::TempDirectory directory{"audio_recording","overflow"};
@@ -744,7 +995,7 @@ void boundedOverflow() {
                 "WAV preserves earlier and later PCM around exact silence, including a gap at Stop");
         }
         check(result.failure==RecordingFailure::None && result.frames==total && result.hasAttachableAudio() &&
-              result.gaps().size()==1 && result.gaps().front()==RecordedGap{16,16} &&
+              result.gaps().size()==1 && result.gaps().front()==RecordedGap{16,16,looping?1:16,true} &&
               result.preview && result.preview->peaks.frames==total,
               "adjacent dropped blocks become one exact range with a complete waveform and attachable take");
         if(looping)check(result.passes().size()==8 && result.passes().back().sourceStartFrame==35 &&
@@ -980,6 +1231,78 @@ void loopPunchKeepsEveryPass() {
         result.discard();
     }
 }
+// Parity row 29: with a Count-In a linear take begins only when it is done, at the launch
+// point, holding none of the input heard during it; with Punch-In it begins at the brace.
+// One callback crossing the whole Count-In and both punch edges, and the same input in
+// blocks that split the Count-In's end inside a callback.
+void linearTakeStartsAfterTheCountIn() {
+    for(const bool punchIn:{false,true})for(const bool oneBlock:{true,false}) {
+        test::TempDirectory directory{"audio_recording","linear_count_in"};
+        StoreError storeError{};
+        auto store=Store::createEmpty(directory.path()/"song.adi",storeError);
+        if(!store)throw std::runtime_error(toString(storeError));
+        store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES"
+                         "(21,'audio','Audio',1),(9,'master','Main',0)");
+        Session session;
+        if(!session.load(*store,{},SessionSpec{2,48000,128}))throw std::runtime_error(session.error());
+        constexpr std::int64_t start=19,end=33,countIn=7;
+        OpRequest brace;
+        brace.opType="transport.setLoop";
+        const auto [startTick,endTick]=[&] {
+            auto clock=session.beginRender();
+            return std::pair{clock.tickAtSample(start),clock.tickAtSample(end)};
+        }();
+        brace.payload={{"on",false},{"start",startTick},{"end",endTick}};
+        OpRequest punch;
+        punch.opType="transport.setPunch";
+        punch.payload={{"in",punchIn},{"out",true}};
+        if(!OpJournal(*store).commit(brace).ok || !OpJournal(*store).commit(punch).ok || !session.refresh(*store))
+            throw std::runtime_error("could not set the linear punch range");
+        auto request=spec(directory.path());
+        request.sampleRate=48000;
+        request.targets={{21,{0}}};
+        std::string reason;
+        if(!session.startRecording(request,reason))throw std::runtime_error(reason);
+        session.transport().locate(0);
+        session.transport().countIn(countIn);
+
+        std::array<float,71> signal{},left{},right{};
+        for(std::size_t i=0;i<signal.size();++i)signal[i]=static_cast<float>(i+1)/128.f;
+        float* outputs[]{left.data(),right.data()};
+        std::int64_t physical=0;
+        for(const int frames:oneBlock?std::vector<int>{71}:std::vector<int>{5,5,61}) {
+            const float* inputs[]{signal.data()+physical};
+            AudioIo io{outputs,inputs,2,1,frames,physical};
+            session.process(io);
+            physical+=frames;
+            if(physical<=countIn)
+                check(session.recording().acceptedFrames()==0 && session.transport().countInRemaining()>0,
+                      "nothing is recorded while the Count-In runs [P:recording#29]");
+        }
+        const auto first=punchIn?start:std::int64_t{0};
+        const auto frames=static_cast<std::uint64_t>(end-first);
+        check(session.recording().acceptedFrames()==frames && session.transport().playing() &&
+              session.transport().position()==static_cast<std::int64_t>(signal.size())-countIn,
+              "the linear take starts after the Count-In (at the brace with Punch-In) and ends at Punch-Out");
+        auto& recorder=session.recording();
+        (void)recorder.poll();
+        AudioIo idle{outputs,nullptr,2,0,1,physical};
+        session.process(idle);
+        auto result=finish(recorder);
+        check(result.failure==RecordingFailure::None && result.startSample==first && result.frames==frames &&
+              result.gaps().empty(),
+              "the take is placed at the launch point, or at Punch-In, not at the Count-In's first beat [P:recording#29]");
+        if(result.hasAttachableAudio()) {
+            std::vector<float> recorded(static_cast<std::size_t>(frames));
+            audio::WavReader wav(result.tracks[0].file);
+            check(wav.frames()==frames &&
+                  wav.read(recorded.data(),static_cast<std::uint32_t>(frames))==frames &&
+                  std::equal(recorded.begin(),recorded.end(),signal.begin()+countIn+first),
+                  "the WAV holds the input from the Count-In's end (or Punch-In) to Punch-Out, none from during it");
+        }
+        result.discard();
+    }
+}
 void sessionLoopPasses() {
     for(const auto width:{Precision::Float32,Precision::Float64})for(const bool partialFirst:{false,true}) {
         test::TempDirectory directory{"audio_recording","session_loop"};StoreError storeError{};auto store=Store::createEmpty(directory.path()/"song.adi",storeError);
@@ -1085,7 +1408,8 @@ void loopDiscontinuities() {
 int main() {
     try {
         actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();
-        boundedOverflow();explicitDropoutPreservesPunch();markedInputsKeepResampling();
+        boundedOverflow();boundedOverflowWithoutGapCapacity();gapsKeepTheTakeInTime();freeSpaceBeforeAndDuring();
+        explicitDropoutPreservesPunch();markedInputsKeepResampling();
         actualQueueWraps();waveformPreviewUsesCapturedFrames();
         discontinuityAndWriterFailures();closeFailureAfterDiscontinuity();
         keepPrefixAfterPartialDiskFailure();cancelAfterPartialDiskFailure();
@@ -1093,7 +1417,7 @@ int main() {
         cancelReportsCleanupDenial();
 #endif
         stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();
-        sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
+        linearTakeStartsAfterTheCountIn();sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
         loopBoundsAndCapacity();loopDiscontinuities();
     } catch(const std::exception& error) {
         check(false,error.what());

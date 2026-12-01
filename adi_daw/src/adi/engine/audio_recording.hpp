@@ -27,7 +27,7 @@ struct AudioMemoryTakeSpec {
 struct RecordingTarget {
     std::int64_t trackId=0;
     std::vector<std::uint32_t> channels; // indices in AudioIo.in, or 0/1 for MainMix
-    std::optional<std::int64_t> placementOffsetSamples{}; // linear take override for this track
+    std::optional<std::int64_t> placementOffsetSamples{}; // this track's override of the take's correction
     RecordingSource source = RecordingSource::PhysicalInput;
 };
 /// Explicit frozen sample-domain loop contract. One row per nonempty pass,
@@ -44,8 +44,19 @@ struct RecordedPass {
 struct RecordedGap {
     std::uint64_t sourceStartFrame = 0;
     std::uint64_t frames = 0;
+    // The recorder captures the first song position of disk gaps, which may
+    // span a loop wrap. Device gaps use the take-file position for the notice.
+    std::int64_t timelineStartSample = 0;
+    bool diskBacklog = false;
     bool operator==(const RecordedGap&) const = default;
 };
+// Bytes a take needs free on its disk. Below `stop` a running take is stopped,
+// keeping what was recorded; a take does not start below `start`.
+struct RecordingSpaceNeed {
+    std::uint64_t stop=0,start=0;
+};
+struct AudioRecordingSpec;
+[[nodiscard]] RecordingSpaceNeed recordingSpaceNeed(const AudioRecordingSpec&) noexcept;
 // Subtract the signed correction from the captured timeline position and clamp
 // at song zero. An unrepresentable sample position cannot be placed.
 [[nodiscard]] std::optional<std::int64_t> recordingPlacementStart(std::int64_t startSample,
@@ -55,6 +66,12 @@ struct RecordedGap {
 // Intersect a latency-corrected linear take with its captured punch bounds.
 [[nodiscard]] std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,
     std::uint64_t frames,std::int64_t offsetSamples,const RecordingPunchWindow&) noexcept;
+// The part of one loop pass the clip plays after the round-trip correction. What was heard
+// at the pass's timeline reached the input `offsetSamples` later, so the pass reads the shared
+// file that much further on (into the next pass, or past the end of the last). Empty when
+// the file holds nothing of it: a last pass shorter than the correction.
+[[nodiscard]] std::optional<RecordedPass> loopPassPlacement(const RecordedPass& captured,
+    std::uint64_t sourceFrames,std::int64_t offsetSamples) noexcept;
 struct AudioRecordingSpec {
     std::filesystem::path workFolder;
     std::string sourceProject; // Session supplies its resolved project identity
@@ -62,12 +79,16 @@ struct AudioRecordingSpec {
     audio::WavFormat format=audio::WavFormat::Float32;
     std::vector<RecordingTarget> targets;
     std::optional<AudioRecordingLoop> loop; // absent retains linear capture
-    std::int64_t placementOffsetSamples = 0; // captured with the device settings for a linear take
+    std::int64_t placementOffsetSamples = 0; // captured with the device settings, for linear and loop takes
     // The document owner supplies this through recording::configureRecovery.
     // Empty keeps transient callers and custom recorder sinks unchanged.
     std::string recoveryProjectUuid{};
+    // Gaps a take may hold before an overflow stops it instead (0: the first overflow stops it).
+    std::uint32_t maxGaps=1024;
+    // Free bytes on the take's disk, nothing when unknown. Empty uses std::filesystem::space.
+    std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> freeSpace{};
 };
-enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,UnmeasuredInputGap};
+enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull,UnmeasuredInputGap};
 struct RecordedTrack {
     std::int64_t trackId=0;
     std::uint16_t channels=0;
@@ -81,7 +102,8 @@ struct AudioRecordingPreview {
         std::optional<std::int64_t> placementOffsetSamples{}; // linear track override
     };
     std::int64_t startSample=0; // clip position on the timeline after the default placement correction
-    std::int64_t rawStartSample=0; // captured start used by a track's linear override
+    std::int64_t rawStartSample=0; // captured start, before any placement correction
+    std::int64_t placementOffsetSamples=0; // the linear take's default correction; a track may override it
     media::MediaPeaks peaks; // in file-frame order, shared by tracks with the same input
     std::vector<Track> tracks;
     struct PunchedPlacement {
@@ -107,6 +129,9 @@ public:
     std::uint64_t frames=0;
     std::int64_t startSample=0;
     std::int64_t placementOffsetSamples=0;
+    // With Discontinuity: input frames the device's clock passed over while the song did
+    // not move (a refused or skipped callback). Zero for a locate, a loop or a seek.
+    std::uint64_t skippedInputFrames=0;
     std::vector<RecordedTrack> tracks;
     std::shared_ptr<const AudioRecordingPreview> preview;
     [[nodiscard]] const std::filesystem::path& directory()const noexcept;
@@ -205,6 +230,8 @@ public:
     // Owner-thread status queries.
     [[nodiscard]] bool pending()const noexcept;
     [[nodiscard]] std::uint64_t acceptedFrames()const noexcept;
+    // Accepted frames the writer has not taken from the ring yet.
+    [[nodiscard]] std::uint64_t queuedFrames()const noexcept;
     // Writer-published peaks for the prefix written to every target so far.
     [[nodiscard]] std::shared_ptr<const AudioRecordingPreview> preview()const noexcept;
 private:

@@ -50,7 +50,7 @@ struct WindowState {
     bool noteGridSnap = true, noteGridFixed = true, noteGridTriplet = false;
     int noteGridNarrow = 0;
     double noteGridFixedQuarters = .25;
-    bool highlightScale = true;
+    bool highlightScale = false;
     int noteColours = 0;
     int noteLaneHeight = 56; // the Velocity lane, as its divider left it
     int noteSpelling = 0;    // sharps, flats, both, auto, numbers (manual 10.6)

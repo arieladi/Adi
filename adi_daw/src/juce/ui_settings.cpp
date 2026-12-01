@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_settings.hpp"
+#include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/settings_availability.hpp"
@@ -107,9 +108,13 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
     case Type::Real:
         if (s.max > s.min) {
             // Live's value box: drag it, or type into it.
-            auto box = std::make_unique<juce::Slider>(juce::Slider::LinearBar, juce::Slider::TextBoxLeft);
+            auto box = std::make_unique<ValueSlider>();
+            box->setSliderStyle(juce::Slider::LinearBar);
+            box->setTextBoxStyle(juce::Slider::TextBoxLeft, true, 80, 20);
             box->setRange(s.min, s.max, s.type == Type::Int ? 1. : 0.);
-            box->setTextBoxIsEditable(true);
+            box->enableValueEdits(s.defaultValue.get<double>());
+            box->applyInputSettings(panel.store);
+            box->setTypedEntryOnClick(true);
             box->setScrollWheelEnabled(false);
             // With the focus, the arrows step it: by one, or a hundredth of its range.
             box->setWantsKeyboardFocus(true);
@@ -124,7 +129,7 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
             };
             box->onDragEnd = send;
             box->onValueChange = [raw, send] {
-                if (!raw->isMouseButtonDown())
+                if (!raw->isValueDragging() && !raw->isDiscreteEdit())
                     send();
             };
             control = std::move(box);

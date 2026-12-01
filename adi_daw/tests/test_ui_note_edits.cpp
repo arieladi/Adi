@@ -961,16 +961,29 @@ void scaleMode() {
     c.scale.root = 2;
     c.scale.id = "minor";
     c.scale.mask = 1453;
+    const Payload active{{"id", 7}, {"root", 2}, {"scale", "minor"}, {"mask", 1453}};
     const auto on = setClipScaleMode(c, true);
     check(on.ops.size() == 1 && on.ops[0].opType == "clip.setScale" &&
-              on.ops[0].payload == Payload({{"id", 7}, {"root", 2}, {"scale", "minor"}, {"mask", 1453}}) && on.ops[0].label == "Activate Scale",
+              on.ops[0].payload == active && on.ops[0].label == "Activate Scale",
           "Scale Mode on: the clip takes the scale it shows as its own");
     check(setClipScaleMode(c, false).ops.empty(), "off, when it holds none, writes nothing");
     c.scale.local = true;
     const auto off = setClipScaleMode(c, false);
-    check(off.ops.size() == 1 && off.ops[0].payload == Payload({{"id", 7}}) && off.ops[0].label == "Deactivate Scale",
-          "Scale Mode off: the clip holds no scale and follows the project's");
+    check(off.ops.size() == 1 && off.ops[0].opType == "clip.setScale" &&
+              off.ops[0].payload == Payload({{"id", 7}, {"remember", {{"root", 2}, {"scale", "minor"}, {"mask", 1453}}}}) &&
+              off.ops[0].label == "Deactivate Scale",
+          "turning Scale Mode off remembers the clip's chooser values while it follows the project's scale");
     check(setClipScaleMode(c, true).ops.empty(), "on, when it already holds one, writes nothing");
+
+    c.rememberedScale = c.scale;
+    c.rememberedScale->local = false;
+    c.scale.local = false;
+    c.scale.root = 9;
+    c.scale.id = "major";
+    c.scale.mask = 2741;
+    const auto reactivated = setClipScaleMode(c, true);
+    check(reactivated.ops.size() == 1 && reactivated.ops[0].payload == active,
+          "turning Scale Mode back on activates the remembered values over a different project scale");
 }
 
 void noteFilters() {

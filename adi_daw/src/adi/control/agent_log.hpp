@@ -35,7 +35,11 @@ public:
     AgentLog();
     explicit AgentLog(std::filesystem::path directory);
 
-    [[nodiscard]] bool append(std::string_view projectUuid, const AgentLogEvent&) const;
+    /// When `why` is given, a refused or failed append leaves a short reason
+    /// there: the step that failed and the system or SQLite error. It is for
+    /// diagnostics and tests, never shown as a user message.
+    [[nodiscard]] bool append(std::string_view projectUuid, const AgentLogEvent&,
+                              std::string* why = nullptr) const;
 
     /// Chronological page, excluding afterSequence. A missing log gives an
     /// empty page; invalid storage or an unavailable lock gives nullopt.

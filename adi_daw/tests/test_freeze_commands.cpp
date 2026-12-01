@@ -527,9 +527,6 @@ void schemaInvalidation() {
 void clipVolumeFreezeStaleness() {
     for (const bool authoredAtCapture : {false, true}) {
         Project project;
-        auto& db = project.store->db();
-        db.exec("CREATE TABLE IF NOT EXISTS clip_volume_envelopes ("
-                "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE, data BLOB NOT NULL) STRICT");
         const std::array<clip_volume::Point, 1> points{{{0, -6, 0, {}}}};
         if (authoredAtCapture) {
             const auto initial = OpJournal(*project.store).commit(clip_volume::set(1, points));

@@ -128,6 +128,7 @@ void AppCommands::reload() {
     const auto delay = settings_.get("lookfeel.tooltipDelayMs");
     tooltipDelayMs_ = delay.is_number_integer() ? delay.get<int>() : 600;
     zoomOnSelection_ = flag(settings_, "lookfeel.zoomOnSelection", true);
+    zoomInRuler_ = flag(settings_, "editing.zoomInRuler", true);
     multiplePluginWindows_ = flag(settings_, "plugins.multipleWindows", false);
     autoHidePluginWindows_ = flag(settings_, "plugins.autoHideWindows", true);
     autoOpenPluginWindows_ = flag(settings_, "plugins.autoOpenWindows", true);
@@ -422,6 +423,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"browser.back", "Browser"}, // BrowserBack
         {"browser.forward", "Browser"}, // BrowserForward
         {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
+        {"arrangement.previous-locator", "Arrangement"}, // PreviousLocator
+        {"arrangement.next-locator", "Arrangement"}, // NextLocator
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -673,7 +676,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1025,6 +1028,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case LoopSelection: // manual 6.6, §42.16: Ctrl/Cmd+L, the Edit menu's
         info.addDefaultKeypress('l', cmd);
         info.setActive(active_ != nullptr);
+        break;
+    case PreviousLocator: // Manual 6.4: users can map the locator controls to keys.
+    case NextLocator:
+        info.setActive(active_ != nullptr && active_->arrangement.isVisible());
         break;
     case AddLocator: // manual 6.4: the Create menu's and the scrub area's
         info.setActive(active_ != nullptr);
@@ -1800,6 +1807,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addAndMakeVisible(arrangement);
     addAndMakeVisible(devices);
     addChildComponent(infoSpectrum);
+    infoSpectrum.applyInputSettings(commandSettings());
+    mixViewPanel.analysis.detail.view.applyInputSettings(commandSettings());
     applyInfoAnalyserMode();
     addAndMakeVisible(dockResizer);
     addChildComponent(clipView);
@@ -4256,7 +4265,8 @@ bool AdiRootComponent::insertReturnTrack(std::int64_t group) {
 }
 bool AdiRootComponent::deleteTrack() {
     const SnapshotReader current(view_.current());
-    const auto selected = arrangement.geometry.selectedTracks(current);
+    const auto &geometry = arrangement.geometry;
+    const auto selected = geometry.selectedTracks(current);
     if (selected.empty())
         return fail("Select a track to delete.");
     std::vector<OpRequest> requests;
@@ -4285,10 +4295,38 @@ bool AdiRootComponent::deleteTrack() {
     std::string error;
     if (beforeDeleteTrack && !beforeDeleteTrack(error))
         return fail(std::move(error));
+
+    // A second Delete can arrive before the next frame refreshes the presented order.
+    TrackOrder freshOrder;
+    const auto *order = &geometry.order;
+    if (!order->fits(current)) {
+        std::vector<TrackRow> trackRows;
+        rowsFromSnapshot(current, trackRows);
+        freshOrder.build(current, trackRows);
+        order = &freshOrder;
+    }
+    const auto &places = order->places();
+    const auto first = std::ranges::find_if(places, [&](const TrackPlace &place) {
+        return std::ranges::find(selected, place.id) != selected.end();
+    });
+    // Capture the neighbouring visible rows before submitting, in case afterEdit redraws the view.
+    std::vector<std::int64_t> neighbours;
+    if (first != places.end()) {
+        const auto addNeighbour = [&](const TrackPlace &place) {
+            if (!place.main && place.foot() == first->foot() && geometry.shown(place.id))
+                neighbours.push_back(place.id);
+        };
+        std::for_each(std::next(first), places.end(), addNeighbour);
+        std::for_each(std::make_reverse_iterator(first), places.rend(), addNeighbour);
+    }
     if (!submitEdits(std::move(requests)))
         return false;
+    const SnapshotReader updated(view_.current());
+    // Group deletion can remove descendants that were never individually selected.
+    const auto next = std::ranges::find_if(neighbours, [&](std::int64_t id) { return updated.findTrack(id) != nullptr; });
     auto &selection = arrangement.geometry.selection;
-    selection.track = selection.toTrack = 0;
+    selection.track = next == neighbours.end() ? 0 : *next;
+    selection.toTrack = 0;
     selection.picked.clear();
     selection.clearMaterial();
     publishSelection();
@@ -6062,9 +6100,12 @@ bool AdiRootComponent::cueTrack(std::int64_t track) {
     return submitCue(current ? cueTrackEdit(*current, track, !cued(*current, track)) : TrackEdit{},
                      "Cueing needs an open project.");
 }
-bool AdiRootComponent::setCueVolume(double db) {
+bool AdiRootComponent::setCueVolume(double db, bool undoable) {
     const auto current = view_.current();
-    return submitCue(current ? cueVolumeEdit(*current, db) : TrackEdit{}, "Cue Volume needs an open project.");
+    auto edit = current ? cueVolumeEdit(*current, db) : TrackEdit{};
+    if (undoable && !edit.ops.empty())
+        edit.ops.front().opType = "cue.changeVolume";
+    return submitCue(std::move(edit), "Cue Volume needs an open project.");
 }
 bool AdiRootComponent::setMainOutput(int firstChannel) {
     const auto current = view_.current();
@@ -6155,6 +6196,17 @@ bool AdiRootComponent::setMetronomeSound(MetronomeSound sound) {
         return fail("The metronome needs an open project.");
     return current->transport.metronomeOptions.sound == sound ||
            submitTransport(::adi::ui::setMetronomeOptions({{"sound", static_cast<int>(sound)}}));
+}
+bool AdiRootComponent::setMetronomeLevel(double db) {
+    const auto current = view_.current();
+    if (!current)
+        return fail("The metronome needs an open project.");
+    if (std::abs(current->transport.metronomeOptions.levelDb - db) < 1e-9)
+        return true;
+    auto edit = ::adi::ui::setMetronomeOptions({{"levelDb", db}});
+    edit.ops.front().opType = "transport.setMetronomeLevel";
+    edit.ops.front().label = "Change Metronome Level";
+    return submitTransport(std::move(edit));
 }
 bool AdiRootComponent::setCountIn(int bars) {
     const auto current = view_.current();
@@ -6302,15 +6354,35 @@ bool AdiRootComponent::setLocator() {
     // quantization arrives with the Session View's launch settings (ADR-0203 d10).
     return playing_ ? addLocatorAt(timelineTick(), false) : addLocatorAt(stoppedSetLocatorTick());
 }
-bool AdiRootComponent::jumpLocator(bool forward) {
+bool AdiRootComponent::jumpLocator(bool forward, bool selectTarget) {
     const auto current = view_.current();
     if (!current)
         return fail("Locators need an open project.");
-    const auto &sel = arrangement.geometry.selection;
+    auto &sel = arrangement.geometry.selection;
     const auto from = playing_ ? timelineTick() : sel.insert;
-    const auto to = nextLocator(locatorsOf(*current), from, forward);
+    const auto locators = locatorsOf(*current);
+    const auto to = nextLocator(locators, from, forward);
     // Past the first or the last locator, the arrangement's start or end (manual 6.4).
-    return jumpTo(to ? *to : forward ? arrangementEnd() : 0);
+    const auto tick = to ? *to : forward ? arrangementEnd() : 0;
+    if (!jumpTo(tick))
+        return false;
+    if (selectTarget) {
+        const auto *locator = to ? locatorAt(locators, *to) : nullptr;
+        arrangement.selectedLocator = locator != nullptr ? locator->id : 0;
+        arrangement.selectedMeter = -1;
+        arrangement.loopSelected = false;
+        arrangement.takeSelection.reset();
+        arrangement.canvas.clearAutomationSelection();
+        if (playing_) {
+            sel.clearMaterial();
+            arrangement.follow(tick, true);
+            arrangement.changed();
+        }
+        arrangement.canvas.repaint();
+        arrangement.scrub.repaint();
+        focusIfShowing(arrangement.canvas);
+    }
+    return true;
 }
 bool AdiRootComponent::deleteLocator(std::int64_t id) {
     const auto current = view_.current();
@@ -7289,6 +7361,9 @@ bool AdiRootComponent::command(int id) {
         return loopSelection();
     case AppCommands::SelectLoop:
         return arrangement.selectLoop();
+    case AppCommands::PreviousLocator:
+    case AppCommands::NextLocator:
+        return jumpLocator(id == AppCommands::NextLocator, true);
     case AppCommands::AddLocator:
         return addLocatorAt(timelineTick());
     case AppCommands::DeleteLocator:
@@ -7613,6 +7688,20 @@ juce::File nextUntitledProject(const settings::AppSettings &settings) {
             return directory.getChildFile(name + ".adi");
         if (error && error != std::errc::file_exists)
             return {};
+    }
+}
+void finishClosingUntitledProject(const std::filesystem::path &path, const media::FileIdentity &identity,
+                                  const std::filesystem::path &privateFolder, bool mayDiscard,
+                                  AppCommands *recentProjects) {
+    if (mayDiscard && discardUntouchedProject(path, identity)) {
+        std::error_code error;
+        if (!privateFolder.empty() &&
+            std::filesystem::is_directory(std::filesystem::symlink_status(privateFolder, error)))
+            (void)std::filesystem::remove(privateFolder, error); // empty directory only
+    } else if (recentProjects) {
+        const auto file = juce::File(juce::String(media::pathUtf8(path)));
+        if (file.existsAsFile())
+            recentProjects->rememberProject(file);
     }
 }
 juce::File songProjectFile(const juce::File &file) {

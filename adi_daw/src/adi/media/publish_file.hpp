@@ -17,7 +17,7 @@ namespace adi::media {
 // replacement bytes. This must never publish authoritative user media/settings.
 [[nodiscard]] std::error_code replaceCacheFile(const std::filesystem::path& source,
                                               const std::filesystem::path& target) noexcept;
-enum class PublishStatus { published, exists, failed };
+enum class PublishStatus { published, exists, failed, cancelled };
 enum class FileIdentityScheme { Posix, Windows128, WindowsLegacy64 };
 struct FileIdentity {
     // Windows FileIdInfo: full 64-bit volume and both little-endian halves of
@@ -50,12 +50,13 @@ struct FileRevisionDigest {
 /// Read the digest and its cacheable revision through the same open file.
 /// Symlinks and storage without a reliable revision still produce an uncached digest.
 [[nodiscard]] FileRevisionDigest blake3FileWithRevision(const std::filesystem::path&, std::stop_token) noexcept;
-// Roll back one exposed publication only when a Windows DELETE handle proves
-// its expected identity. The handle denies concurrent opens/rename/delete and
-// never follows a final reparse point. Missing paths are already clean.
-// Other hosts conservatively retain the path: pathname unlink is not a
-// compare-and-remove operation. Errors require the owner to report retention.
-// This verifies object identity, not unchanged contents; owner/off-callback.
+// Roll back a publication by object identity on the owner thread. Missing
+// paths are already clean. Windows uses an exclusive DELETE handle. POSIX
+// atomically captures into a private sibling directory and checks the leaf
+// again before unlinking. Neither follows a final link. A captured mismatch
+// is restored without overwriting a later arrival. If restoration fails, the
+// entry remains under its basename in a sibling .adi-rollback-* directory.
+// Errors require the owner to report retention. This checks identity, not contents.
 [[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
                                                   const FileIdentity&) noexcept;
 [[nodiscard]] std::error_code syncPublishedDirectory(const std::filesystem::path&) noexcept;
@@ -107,6 +108,7 @@ struct PublishHooks {
     std::error_code (*syncDirectory)(const std::filesystem::path&) = nullptr;
     std::error_code (*syncFile)(const std::filesystem::path&) = nullptr;
     void (*retryWait)(unsigned milliseconds) = nullptr;
+    std::stop_token stop{}; // last chance to cancel before the native publication
 };
 // Source is a private, closed staging file on the destination filesystem.
 // Never replaces a destination. Fallback flushes, closes and verifies a private
@@ -133,8 +135,9 @@ struct ReplaceHooks {
     std::optional<FileIdentity> expectedTarget{};
     // Optional settings revision check immediately before a portable rename.
     std::function<std::error_code(const std::filesystem::path&)> validateFallback;
+    std::stop_token stop{};
 };
-enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle };
+enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle, RetryOwnCopy };
 // The replacing rename replaceFile uses (test hooks reuse it). On Windows it
 // replaces a destination held open only by handles that share delete -- the
 // replacement's own exclusive lease -- which std::filesystem::rename cannot.
@@ -143,8 +146,10 @@ enum class ReplacePolicy { LeaseOnly, PortableSettings, PortableBundle };
 [[nodiscard]] std::error_code renameReplacing(const std::filesystem::path& source,
                                               const std::filesystem::path& target) noexcept;
 // Authoritative closed-stage replacement. No copy fallback. Every failure
-// before rename leaves the destination unchanged; post-rename sync failure is
-// published with a warning. A live Store lease refuses replacement.
+// before rename leaves the destination unchanged under the ordinary policies.
+// RetryOwnCopy may discard this save's own earlier, closed copy after the new
+// file is ready, then publish without overwriting any new occupant. The active
+// project and audio stay in place. A live Store lease refuses replacement.
 [[nodiscard]] PublishResult replaceFile(const std::filesystem::path& source,
     const std::filesystem::path& target, ReplaceHooks hooks = {},
     ReplacePolicy policy = ReplacePolicy::LeaseOnly) noexcept;

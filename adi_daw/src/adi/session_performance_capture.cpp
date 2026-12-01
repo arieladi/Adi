@@ -794,7 +794,7 @@ void validateCaptureRows(OpContext& context, const Payload& changes) {
                 throw std::runtime_error("Session performance capture may only change the Arrangement main lane");
             if (hasSlots) {
                 SQLite::Statement slot(context.db, "SELECT 1 FROM main.clip_slots WHERE clip_id=?");
-                slot.bind(1, detail::signedInteger(row.at(root ? "id" : "clip_id")));
+                slot.bind(1, detail::signedInteger(row.at(root ? "id" : table == "extensions" ? "scope_id" : "clip_id")));
                 if (slot.executeStep())
                     throw std::runtime_error("Session performance capture may not edit its source slot clips");
             }

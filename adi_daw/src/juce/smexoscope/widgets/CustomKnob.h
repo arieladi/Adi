@@ -1,11 +1,11 @@
 #pragma once
 
-#include <juce_gui_basics/juce_gui_basics.h>
+#include "../../ui_controls.hpp"
 
 /*
   This knob class assumes square knob images.
  */
-class CustomKnob : public juce::Slider
+class CustomKnob : public adi::ui::ValueSlider
 {
 public:
     CustomKnob(const juce::Image& filmstrip, bool vertical, double defaultValue);

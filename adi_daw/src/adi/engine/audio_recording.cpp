@@ -18,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 namespace adi::engine {
 namespace fs=std::filesystem;
 std::optional<std::int64_t> recordingPlacementStart(std::int64_t startSample,
@@ -47,9 +48,10 @@ std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,std
     const auto placed = recordingPlacementStart(startSample,offsetSamples);
     if(!placed || frames > static_cast<std::uint64_t>(ceiling))
         return {};
-    // A punched take keeps the original sample mapping even when the correction
-    // crosses song zero. An unpunched take retains the song-zero placement rule.
-    const auto start = punch.active() && offsetSamples > startSample ? startSample-offsetSamples : *placed;
+    // A take keeps its sample mapping when the correction crosses song zero: the
+    // frames it puts before the song are hidden, and the rest stays in time. A
+    // whole file moved to zero would sound late by the part that did not fit.
+    const auto start = offsetSamples > startSample ? startSample-offsetSamples : *placed;
     const auto count = static_cast<std::int64_t>(frames);
     if(start > ceiling-count)
         return {};
@@ -62,24 +64,86 @@ std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,std
                         keptStart,keptEnd};
 }
 
+std::optional<RecordedPass> loopPassPlacement(const RecordedPass& captured,std::uint64_t sourceFrames,
+    std::int64_t offsetSamples) noexcept {
+    constexpr auto ceiling = std::numeric_limits<std::int64_t>::max();
+    if(captured.frames==0 || captured.frames>static_cast<std::uint64_t>(ceiling) ||
+       sourceFrames>static_cast<std::uint64_t>(ceiling) || captured.sourceStartFrame>sourceFrames ||
+       captured.timelineStartSample>ceiling-static_cast<std::int64_t>(captured.frames))
+        return {};
+    const auto source = static_cast<std::int64_t>(captured.sourceStartFrame);
+    if((offsetSamples>0 && source>ceiling-offsetSamples) || (offsetSamples<0 && offsetSamples<-ceiling))
+        return {};
+    const auto begin = source+offsetSamples;
+    const auto length = static_cast<std::int64_t>(captured.frames);
+    const auto end = begin>ceiling-length ? ceiling : begin+length;
+    // Keep the timeline the pass was heard at; only the part the file holds is placed.
+    const auto keptBegin = std::max<std::int64_t>(begin,0);
+    const auto keptEnd = std::min(end,static_cast<std::int64_t>(sourceFrames));
+    if(keptBegin>=keptEnd)
+        return {};
+    const auto timeline = captured.timelineStartSample+(keptBegin-begin);
+    return RecordedPass{static_cast<std::uint64_t>(keptBegin),static_cast<std::uint64_t>(keptEnd-keptBegin),
+                        timeline,timeline+(keptEnd-keptBegin)};
+}
+
+RecordingSpaceNeed recordingSpaceNeed(const AudioRecordingSpec& spec) noexcept {
+    std::uint64_t bytesPerSample = 4;
+    if (spec.format == audio::WavFormat::Pcm16)
+        bytesPerSample = 2;
+    else if (spec.format == audio::WavFormat::Pcm24)
+        bytesPerSample = 3;
+    std::uint64_t channels = 0;
+    for (const auto& target : spec.targets)
+        channels += target.channels.size();
+    const auto frameBytes = channels * bytesPerSample;
+    // When a running take is stopped the writer still drains its ring and closes every file:
+    // keep room for a full ring, the file headers and the recovery notes.
+    constexpr std::uint64_t margin = 64ULL * 1024 * 1024;
+    const auto stop = margin + static_cast<std::uint64_t>(spec.ringFrames) * frameBytes;
+    // A take that could not last ten seconds is not started.
+    const auto start = stop + 10ULL * spec.sampleRate * frameBytes;
+    return {stop, start};
+}
+
 AudioRecordingPreview::Range AudioRecordingPreview::latestPass(std::uint64_t acceptedFrames,
     std::optional<std::int64_t> trackOffsetSamples) const noexcept {
     const auto frames = std::max(peaks.frames, acceptedFrames);
-    if (!loop && trackOffsetSamples) {
-        const auto placed = recordingPlacementRange(rawStartSample, frames, *trackOffsetSamples, {});
-        return placed ? Range{placed->timelineStartSample, 0, placed->frames} : Range{startSample, 0, 0};
+    const auto offset = trackOffsetSamples.value_or(placementOffsetSamples);
+    if (!loop) {
+        // The same range the landed clip will play, hidden frames before song zero included.
+        const auto placed = recordingPlacementRange(rawStartSample, frames, offset, {});
+        return placed ? Range{placed->timelineStartSample, placed->sourceStartFrame, placed->frames}
+                      : Range{startSample, 0, 0};
     }
-    if (!loop || loop->beginSample < 0 || loop->endSample <= loop->beginSample ||
-        startSample < 0 || startSample >= loop->endSample)
+    if (loop->beginSample < 0 || loop->endSample <= loop->beginSample ||
+        startSample < 0 || startSample >= loop->endSample || frames > static_cast<std::uint64_t>(
+            std::numeric_limits<std::int64_t>::max()) || offset == std::numeric_limits<std::int64_t>::min())
         return {startSample, 0, frames};
+    // A positive correction waits for later file samples before showing them.
+    // A negative correction can use earlier samples, but never advance the
+    // visible pass or its end beyond the current playhead.
+    const auto signedFrames = static_cast<std::int64_t>(frames);
+    if (offset >= signedFrames)
+        return {startSample, 0, 0};
+    const auto heard = static_cast<std::uint64_t>(signedFrames - std::max(offset, std::int64_t{0}));
     const auto firstFrames = static_cast<std::uint64_t>(loop->endSample - startSample);
-    if (frames <= firstFrames)
-        return {startSample, 0, frames};
-    const auto loopFrames = static_cast<std::uint64_t>(loop->endSample - loop->beginSample);
-    // An exact wrap still shows the last complete pass until the next one
-    // has audio. Source offsets include a partial first pass.
-    const auto passFrames = (frames - firstFrames - 1) % loopFrames + 1;
-    return {loop->beginSample, frames - passFrames, passFrames};
+    RecordedPass pass{0, heard, startSample, 0};
+    if (heard > firstFrames) {
+        const auto loopFrames = static_cast<std::uint64_t>(loop->endSample - loop->beginSample);
+        // An exact wrap still shows the last complete pass until the next one
+        // has audio. Source offsets include a partial first pass.
+        const auto passFrames = (heard - firstFrames - 1) % loopFrames + 1;
+        pass = {heard - passFrames, passFrames, loop->beginSample, 0};
+    }
+    pass.timelineEndSample = pass.timelineStartSample + static_cast<std::int64_t>(pass.frames);
+    // In heard frames the pass starts at `sourceStartFrame`; in the file, `offset` later.
+    const auto heardStart = static_cast<std::int64_t>(pass.sourceStartFrame);
+    pass.sourceStartFrame = 0;
+    const auto inFile = loopPassPlacement({0, pass.frames, pass.timelineStartSample, pass.timelineEndSample},
+                                          frames, heardStart + offset);
+    return inFile ? Range{inFile->timelineStartSample, inFile->sourceStartFrame, inFile->frames}
+                  : Range{startSample, 0, 0};
 }
 
 struct AudioRecordingResult::Files {
@@ -107,7 +171,8 @@ bool AudioRecordingResult::hasAttachableAudio()const noexcept {
     case RecordingFailure::BlockSize:
     case RecordingFailure::Discontinuity:
     case RecordingFailure::UnmeasuredInputGap:
-    case RecordingFailure::PassLimit:return finalizedPrefix_;
+    case RecordingFailure::PassLimit:
+    case RecordingFailure::DiskFull:return finalizedPrefix_;
     default:return false;
     }
 }
@@ -189,6 +254,7 @@ struct Job {
     AudioRecordingPreview accumulatingPreview;
     bool previewDisabled=false;
     Clock::time_point nextPreview=Clock::time_point::min();
+    std::uint64_t publishedPreviewFrames=0; // writer only
     mutable std::mutex previewMutex;
     std::shared_ptr<const AudioRecordingPreview> publishedPreview;
     bool finalized=false; // written before publishing done
@@ -198,11 +264,109 @@ struct Job {
     // Callback-owned continuity state; observed only after its quiescence.
     bool begun=false;
     std::int64_t nextTimeline=0,nextStream=0;
+    std::uint64_t skippedInput=0;
     std::uint64_t transportRevision=0;
     std::optional<std::uint64_t> verifiedClockGeneration;
     std::vector<RecordedPass> passes; // sized before publication, never grown here
     std::size_t passCount=0;
     std::vector<RecordedGap> gaps; // writer only, moved after completion
+    // Gaps: the callback appends or grows the last one (only while it ends at the
+    // logical head) before publishing `logicalWritten`; the writer classifies silence by cause.
+    struct Gap {
+        std::atomic<std::uint64_t> start{0},frames{0};
+        std::atomic<std::int64_t> timeline{0};
+    };
+    std::unique_ptr<Gap[]> diskGaps;
+    std::size_t gapCapacity=0;
+    std::atomic<std::size_t> gapCount{0};
+    std::size_t gapCursor=0; // writer only
+    // Free space, checked by the writer while the take runs.
+    RecordingSpaceNeed space;
+    Clock::time_point nextSpaceCheck=Clock::time_point::min();
+    [[nodiscard]] bool gapFits(std::uint64_t head) const noexcept {
+        const auto count=gapCount.load(std::memory_order_relaxed);
+        if(count && diskGaps[count-1].start.load(std::memory_order_relaxed)+diskGaps[count-1].frames.load(std::memory_order_relaxed)==head)
+            return true;
+        return count<gapCapacity;
+    }
+    void addGap(std::uint64_t head,std::uint32_t frames,std::int64_t timeline) noexcept {
+        const auto count=gapCount.load(std::memory_order_relaxed);
+        if(count) {
+            auto& last=diskGaps[count-1];
+            const auto length=last.frames.load(std::memory_order_relaxed);
+            if(last.start.load(std::memory_order_relaxed)+length==head) {
+                last.frames.store(length+frames,std::memory_order_relaxed);
+                return;
+            }
+        }
+        auto& gap=diskGaps[count];
+        gap.start.store(head,std::memory_order_relaxed);
+        gap.frames.store(frames,std::memory_order_relaxed);
+        gap.timeline.store(timeline,std::memory_order_relaxed);
+        gapCount.store(count+1,std::memory_order_release);
+    }
+    // Split a silent range at a disk-backlog boundary, if it has one.
+    [[nodiscard]] std::pair<std::optional<std::int64_t>,std::uint64_t> gapRun(std::uint64_t at,std::uint64_t limit) noexcept {
+        const auto count=gapCount.load(std::memory_order_acquire);
+        // Only the last gap can still grow, so the cursor never passes it.
+        while(gapCursor+1<count && at>=diskGaps[gapCursor].start.load(std::memory_order_relaxed)+
+                                         diskGaps[gapCursor].frames.load(std::memory_order_relaxed))
+            ++gapCursor;
+        if(gapCursor<count) {
+            const auto start=diskGaps[gapCursor].start.load(std::memory_order_relaxed);
+            const auto end=start+diskGaps[gapCursor].frames.load(std::memory_order_relaxed);
+            if(at<start)return {std::nullopt,std::min(start,limit)};
+            if(at<end)return {diskGaps[gapCursor].timeline.load(std::memory_order_relaxed),std::min(end,limit)};
+        }
+        return {std::nullopt,limit};
+    }
+    void checkSpace(Clock::time_point now) noexcept {
+        if(now<nextSpaceCheck)return;
+        nextSpaceCheck=now+std::chrono::milliseconds(250);
+        if(failure.load(std::memory_order_relaxed)!=RecordingFailure::None)return;
+        try {
+            std::optional<std::uintmax_t> available;
+            if(spec.freeSpace) {
+                available=spec.freeSpace(directory);
+            } else {
+                std::error_code error;
+                const auto info=fs::space(directory,error);
+                if(!error)available=info.available;
+            }
+            // Stop while the ring and the files' ends still fit; what came before is kept.
+            if(available && *available<space.stop)fail(RecordingFailure::DiskFull);
+        } catch(...) {
+            // An unreadable free space refuses nothing (ADR-0271 d7).
+        }
+    }
+    // The gaps noted for a recovery after a crash (writer only): what the note says,
+    // and when it may be replaced again. One failed note ends the noting.
+    std::size_t notedGaps=0;
+    std::uint64_t notedLastGapFrames=0;
+    Clock::time_point nextGapNote=Clock::time_point::min();
+    bool gapNoteFailed=false;
+    void noteGaps(Clock::time_point now,bool last) noexcept {
+        if(!recovery || gapNoteFailed || (!last && now<nextGapNote))return;
+        const auto count=gaps.size();
+        if(count==0)return;
+        const auto lastFrames=gaps.back().frames;
+        if(count==notedGaps && lastFrames==notedLastGapFrames)return;
+        nextGapNote=now+std::chrono::milliseconds(250);
+        try {
+            if(count>recording_recovery::maxNotedGaps)
+                throw std::runtime_error("more gaps than a note holds");
+            recording_recovery::writeGaps(directory,recovery->plan.recordingId,gaps);
+            notedGaps=count;
+            notedLastGapFrames=lastFrames;
+        } catch(const std::exception& refused) {
+            gapNoteFailed=true;
+            if(recoveryWarning.empty())
+                recoveryWarning=std::string("If ADI stops before this take lands, its recovery will not say where "
+                                            "the disk could not keep up or the device lost input (")+refused.what()+").";
+        } catch(...) {
+            gapNoteFailed=true;
+        }
+    }
     void fail(RecordingFailure value)noexcept{auto expected=RecordingFailure::None;failure.compare_exchange_strong(expected,value,std::memory_order_relaxed);}
     ~Job() {
         stopWriter.store(true,std::memory_order_release);
@@ -245,6 +409,7 @@ struct Job {
                 const std::lock_guard lock(previewMutex);
                 publishedPreview.swap(snapshot);
             }
+            publishedPreviewFrames = accumulatingPreview.peaks.frames;
         } catch (...) {
             // Preview publication is optional. A resource failure cannot stop recording.
         }
@@ -257,9 +422,12 @@ struct Job {
         if (peaks.frames == 0) {
             try {
                 const auto start = firstSample.load(std::memory_order_relaxed);
-                const auto offset = spec.loop ? 0 : spec.placementOffsetSamples;
+                const auto offset = spec.placementOffsetSamples;
                 accumulatingPreview.rawStartSample = start;
-                accumulatingPreview.startSample = recordingPlacementStart(start, offset).value_or(start);
+                accumulatingPreview.placementOffsetSamples = offset;
+                // A loop pass keeps its timeline and reads the file later (loopPassPlacement).
+                accumulatingPreview.startSample =
+                    spec.loop ? start : recordingPlacementStart(start, offset).value_or(start);
                 if (punchWindow.active())
                     accumulatingPreview.punchedPlacement = AudioRecordingPreview::PunchedPlacement{start, offset, punchWindow};
                 accumulatingPreview.loop = spec.loop;
@@ -271,8 +439,7 @@ struct Job {
                 for (std::size_t target = 0; target < spec.targets.size(); ++target) {
                     AudioRecordingPreview::Track track;
                     track.trackId = spec.targets[target].trackId;
-                    if (!spec.loop)
-                        track.placementOffsetSamples = spec.targets[target].placementOffsetSamples;
+                    track.placementOffsetSamples = spec.targets[target].placementOffsetSamples;
                     track.channels.reserve(mappings[target].size());
                     for (const auto channel : mappings[target])
                         track.channels.push_back(static_cast<std::uint32_t>(channel));
@@ -330,21 +497,36 @@ struct Job {
     }
     void writeRecoveryStart() {
         if(!recovery)return;
-        auto warning=recording_recovery::writeStart(
-            directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
-        if(!warning.empty())recoveryWarning=std::move(warning);
+        try {
+            auto warning=recording_recovery::writeStart(
+                directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
+            if(!warning.empty())recoveryWarning=std::move(warning);
+        } catch(const std::exception& refused) {
+            recoveryWarning=std::string("This take could not be made recoverable after a crash (")+refused.what()+").";
+        }
     }
-    void markGap(std::uint64_t start,std::uint32_t frames) {
-        if(!gaps.empty() && gaps.back().sourceStartFrame+gaps.back().frames==start)
+    void markGap(std::uint64_t start,std::uint32_t frames,std::optional<std::int64_t> diskTimeline={}) {
+        if(!gaps.empty() && gaps.back().diskBacklog==diskTimeline.has_value() &&
+           gaps.back().sourceStartFrame+gaps.back().frames==start)
             gaps.back().frames+=frames;
         else
-            gaps.push_back({start,frames});
+            gaps.push_back({start,frames,diskTimeline.value_or(0),diskTimeline.has_value()});
+    }
+    void writeSilence(std::uint64_t& saved,std::uint64_t end) {
+        const auto [diskTimeline, boundary]=gapRun(saved,end);
+        const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,boundary-saved));
+        std::fill_n(readBuffer.data(),static_cast<std::size_t>(frames)*inputChannels.size(),0.f);
+        writeBlock(frames);
+        markGap(saved,frames,diskTimeline);
+        saved+=frames;
     }
     void run()noexcept {
         bool drained=false;
         try {
             std::uint64_t saved=0;
             while(true) {
+                checkSpace(Clock::now());
+                noteGaps(Clock::now(),false);
                 const auto tail=read.load(std::memory_order_relaxed);
                 // The callback publishes PCM before the logical extent. Read
                 // the logical extent first so queued PCM never looks like a gap.
@@ -354,24 +536,21 @@ struct Job {
                 if(head==tail) {
                     if(logicalEnd>saved) {
                         if(saved==0)writeRecoveryStart();
-                        const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,logicalEnd-saved));
-                        std::fill_n(readBuffer.data(),static_cast<std::size_t>(frames)*inputChannels.size(),0.f);
-                        writeBlock(frames);
-                        markGap(saved,frames);
-                        saved+=frames;
+                        writeSilence(saved,logicalEnd);
                     } else if(stopping)break;
-                    else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    else {
+                        if(const auto now=Clock::now();
+                           accumulatingPreview.peaks.frames!=publishedPreviewFrames && now>=nextPreview)
+                            publishPreview(now);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                     continue;
                 }
                 if(saved==0)writeRecoveryStart();
                 const auto stamp=ringStamp[static_cast<std::size_t>(tail%spec.ringFrames)];
                 const auto sourceStart=stamp&~kInputGap;
                 if(sourceStart>saved) {
-                    const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,sourceStart-saved));
-                    std::fill_n(readBuffer.data(),static_cast<std::size_t>(frames)*inputChannels.size(),0.f);
-                    writeBlock(frames);
-                    markGap(saved,frames);
-                    saved+=frames;
+                    writeSilence(saved,sourceStart);
                     continue;
                 }
                 if(sourceStart<saved)throw std::runtime_error("recording queue lost its take position");
@@ -391,6 +570,8 @@ struct Job {
             noteWriterError();
         }
         closeWriters();
+        // The last length of a gap that grew until the take ended.
+        noteGaps(Clock::now(),true);
         // A kept prefix needs the whole write loop and every close to succeed.
         finalized=drained && !writerError;
         publishPreview(Clock::now());
@@ -401,6 +582,7 @@ struct Job {
         std::int64_t position;
         std::uint32_t frames;
         bool dropout, finishAtUnmeasuredGap;
+        bool diskBacklog;
     };
     std::optional<Capture> prepareCapture(const AudioIo& io,const Transport& transport,RecordingPunch punch,
                                           const RecordingPunchWindow& window,const TempoMap* clock,
@@ -423,7 +605,13 @@ struct Job {
         auto frames=static_cast<std::uint32_t>(io.frames);
         const auto position=spec.loop?transport.sampleAt(0):transport.position();
         if(position<0 || io.streamTimeSamples<0 || io.streamTimeSamples>std::numeric_limits<std::int64_t>::max()-frames ||
-           (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))){fail(RecordingFailure::Discontinuity);return std::nullopt;}
+           (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))) {
+            // The song went on where it was but the device's clock moved on: input was skipped.
+            if(begun && position==nextTimeline && io.streamTimeSamples>nextStream)
+                skippedInput=static_cast<std::uint64_t>(io.streamTimeSamples-nextStream);
+            fail(RecordingFailure::Discontinuity);
+            return std::nullopt;
+        }
         bool finishAtUnmeasuredGap=false;
         if(physicalChannels>0 && !dropout) {
             if(io.unmeasuredInputGap) {
@@ -484,7 +672,9 @@ struct Job {
         const auto head=written.load(std::memory_order_relaxed),tail=read.load(std::memory_order_acquire);
         const auto source=logicalWritten.load(std::memory_order_relaxed);
         if(source>kInputGap-1-frames){fail(RecordingFailure::Overflow);return std::nullopt;}
-        return Capture{head,source,position,frames,dropout || head-tail+frames>spec.ringFrames,finishAtUnmeasuredGap};
+        const bool diskBacklog=!dropout && head-tail+frames>spec.ringFrames;
+        if(diskBacklog && !gapFits(source)){fail(RecordingFailure::Overflow);return std::nullopt;}
+        return Capture{head,source,position,frames,dropout || diskBacklog,finishAtUnmeasuredGap,diskBacklog};
     }
     void stagePhysical(const Capture& slice, const AudioIo& io) noexcept {
         const bool marked=physicalChannels>0 && !io.inputLoss.frames.empty();
@@ -506,7 +696,7 @@ struct Job {
     }
     void publishCapture(const Capture& slice, const AudioIo& io, const Transport& transport,
                         const RecordingPunchWindow& window) noexcept {
-        const auto [head,source,position,frames,dropout,finishAtUnmeasuredGap]=slice;
+        const auto [head,source,position,frames,dropout,finishAtUnmeasuredGap,diskBacklog]=slice;
         if(spec.loop)for(std::int64_t offset=0;offset<frames;) {
             const auto at=transport.sampleAt(offset),count=transport.contiguousFrames(offset,frames-offset);
             if(passCount==0 || passes[passCount-1].timelineEndSample!=at)
@@ -518,6 +708,7 @@ struct Job {
             firstSample.store(position,std::memory_order_relaxed);transportRevision=transport.revision();begun=true;
         }
         nextTimeline=spec.loop?transport.sampleAt(frames):position+frames;nextStream=io.streamTimeSamples+frames;
+        if(diskBacklog)addGap(source,frames,position);
         if(!dropout)written.store(head+frames,std::memory_order_release);
         logicalWritten.store(source+frames,std::memory_order_release);
         if(finishAtUnmeasuredGap)fail(RecordingFailure::UnmeasuredInputGap);
@@ -583,6 +774,20 @@ AudioRecordingResult AudioRecordingResult::fromInterrupted(recording_recovery::O
        frames>static_cast<std::uint64_t>((std::int64_t{1}<<50)-result.startSample))
         throw std::runtime_error("No complete, representable recording to recover");
     result.frames=frames;
+    // The gaps already written (ADR-0271 d13), as far as the recovered audio reaches. The
+    // silence is in the files either way; a note that cannot be read costs only its words.
+    try {
+        for(auto gap:recording_recovery::readGaps(directory,plan.recordingId)) {
+            if(gap.sourceStartFrame>=frames)break;
+            gap.frames=std::min(gap.frames,frames-gap.sourceStartFrame);
+            result.gaps_.push_back(gap);
+        }
+    } catch(const std::exception& unreadable) {
+        result.gaps_.clear();
+        const auto warning=std::string("Where the disk could not keep up or the device lost input in this take is not known (")+
+                           unreadable.what()+").";
+        result.recoveryWarning_=result.recoveryWarning_.empty()?warning:result.recoveryWarning_+" "+warning;
+    }
     if(plan.loop) {
         auto timeline=result.startSample;
         for(std::uint64_t offset=0;offset<frames;) {
@@ -624,6 +829,12 @@ AudioInputRecorder::AudioInputRecorder():impl_(std::make_unique<Impl>()){}
 AudioInputRecorder::~AudioInputRecorder()=default;
 bool AudioInputRecorder::pending()const noexcept{return static_cast<bool>(impl_->job);}
 std::uint64_t AudioInputRecorder::acceptedFrames()const noexcept{return impl_->job?impl_->job->logicalWritten.load(std::memory_order_acquire):0;}
+std::uint64_t AudioInputRecorder::queuedFrames()const noexcept {
+    if(!impl_->job)return 0;
+    const auto taken=impl_->job->read.load(std::memory_order_acquire);
+    const auto accepted=impl_->job->written.load(std::memory_order_acquire);
+    return accepted>taken?accepted-taken:0;
+}
 std::shared_ptr<const AudioRecordingPreview> AudioInputRecorder::preview()const noexcept {
     return impl_->job ? impl_->job->latestPreview() : nullptr;
 }
@@ -639,8 +850,11 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(spec.format!=audio::WavFormat::Float32 && spec.format!=audio::WavFormat::Pcm16 && spec.format!=audio::WavFormat::Pcm24)throw std::runtime_error("invalid recording encoding");
         if(spec.loop && (spec.loop->beginSample<0 || spec.loop->endSample<=spec.loop->beginSample || spec.loop->maxPasses==0 || spec.loop->maxPasses>65536))
             throw std::runtime_error("invalid recording loop bounds or pass capacity");
+        if(spec.maxGaps>65536)throw std::runtime_error("invalid recording gap capacity");
         auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<std::uint32_t> channels;
         if(spec.loop)job->passes.resize(spec.loop->maxPasses);
+        job->gapCapacity=spec.maxGaps;
+        job->diskGaps=std::make_unique<Job::Gap[]>(spec.maxGaps);
         for(const auto& target:spec.targets) {
             if(target.trackId<=0 || !targetIds.insert(target.trackId).second || target.channels.empty() || target.channels.size()>64)throw std::runtime_error("invalid or duplicate recording track");
             std::set<std::uint32_t> unique;
@@ -669,10 +883,26 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         owned=reserve(spec.workFolder);
         if(!spec.recoveryProjectUuid.empty())owned=fs::canonical(owned);
         job->directory=owned;
+        // ADR-0271 d13: check the free space before the take starts. Unknown space refuses nothing.
+        job->space=recordingSpaceNeed(spec);
+        std::optional<std::uintmax_t> available;
+        if(spec.freeSpace) {
+            available=spec.freeSpace(owned);
+        } else {
+            std::error_code spaceError;
+            const auto info=fs::space(owned,spaceError);
+            if(!spaceError)available=info.available;
+        }
+        if(available && *available<job->space.start) {
+            constexpr std::uintmax_t megabyte=1024*1024;
+            throw std::runtime_error("the recording drive has " + std::to_string(*available/megabyte) +
+                                     " MB free and a take needs at least " +
+                                     std::to_string((job->space.start+megabyte-1)/megabyte) + " MB");
+        }
         for(std::size_t index=0;index<spec.targets.size();++index) {
             const auto& target=spec.targets[index];const auto file=owned/("take-"+std::to_string(index)+".wav");
             const auto width=static_cast<std::uint16_t>(target.channels.size());
-            job->tracks.push_back({target.trackId,width,file,spec.loop ? std::nullopt : target.placementOffsetSamples});
+            job->tracks.push_back({target.trackId,width,file,target.placementOffsetSamples});
             std::vector<std::size_t> mapping;
             const auto base = target.source == RecordingSource::MainMix ? kMainChannelBase : 0U;
             for(const auto channel:target.channels)mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),channel + base)-job->inputChannels.begin()));
@@ -706,6 +936,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     AudioRecordingResult result;result.failure=job->failure.load(std::memory_order_acquire);result.sampleRate=job->spec.sampleRate;
     result.frames=job->logicalWritten.load(std::memory_order_acquire);result.startSample=job->firstSample.load(std::memory_order_acquire);result.tracks=job->tracks;
     result.placementOffsetSamples=job->spec.placementOffsetSamples;
+    if(result.failure==RecordingFailure::Discontinuity)result.skippedInputFrames=job->skippedInput;
     result.finalizedPrefix_=job->finalized;
     result.sourceProject_=job->spec.sourceProject;
     result.loop_=job->spec.loop;
@@ -737,6 +968,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
         case RecordingFailure::NoFrames:result.error="No audio was recorded";break;
         case RecordingFailure::InvalidCapture:result.error="Invalid retrospective audio capture";break;
         case RecordingFailure::PassLimit:result.error="Recording loop pass capacity exhausted";break;
+        case RecordingFailure::DiskFull:result.error="The recording drive is nearly full";break;
     }
     result.files_=std::make_shared<AudioRecordingResult::Files>();result.files_->directory=job->directory;
     if(job->recovery) {

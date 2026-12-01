@@ -34,6 +34,23 @@ struct SharedSpectrumViewTestAccess {
         view.shown_ = std::move(result);
     }
     static void pointFilled(SharedSpectrumView &view, juce::Point<int> pointer) { view.filledPointer_ = pointer; }
+    static juce::String cursorText(const SharedSpectrumView &view) {
+        if (view.spectrumCursorPosition_) {
+            if (const auto reading = view.spectrumCursorReading(*view.spectrumCursorPosition_)) return reading->text();
+        }
+        return {};
+    }
+    static juce::String moveCursor(SharedSpectrumView &view, juce::Point<float> at) {
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), at,
+            juce::ModifierKeys{}, 0.f, 0.f, 0.f, 0.f, 0.f, &view, &view, now, at, now, 0, false};
+        view.mouseMove(event);
+        return cursorText(view).removeCharacters(",");
+    }
+    static auto pollCompactCursor(SharedSpectrumView &view, juce::Point<float> at) {
+        view.updateSpectrumCursorPosition(at);
+        return view.spectrumCursorPosition_ ? view.spectrumCursorReading(*view.spectrumCursorPosition_) : std::nullopt;
+    }
 };
 }
 namespace {
@@ -429,6 +446,10 @@ void cappedFrozenHistoryAndIdleReset() {
     check(missingBlank && currentVisible,
           "software spectrogram leaves the missing hop blank instead of compressing history time");
     check(originalRasterPixels(live, *live.snapshot()), "default capped/gapped raster pixels match the original display law");
+    live.enableSpectrumCursor();
+    check(adi::ui::SharedSpectrumViewTestAccess::moveCursor(live, {131.5f, 149.f}).isEmpty() &&
+              adi::ui::SharedSpectrumViewTestAccess::moveCursor(live, {132.5f, 149.f}).contains("Heard 512 samples"),
+          "a dropped Spectrogram hop has no cursor while its adjacent recovered column is readable");
     live.clear();
     SharedAnalysis::Request scope{1}; scope.outputs = SharedAnalysis::Scope;
     auto extra = broker->acquire(scope); broker->pump(); live.frame();
@@ -1830,6 +1851,39 @@ void spectrumDeviceScale() {
             device.getPixelAt(x(37.), y(level) + 2) == look::display;
     check(grid, "Device uses 12 dB divisions and preserves the calibrated range");
 
+    const juce::Point<float> at{left + (width - 1.f) * static_cast<float>(std::log(44.) / std::log(2400.)),
+                                top + (height - 1.f) * .3f};
+    const auto move = [&](juce::Point<float> position) {
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), position,
+            juce::ModifierKeys(), 1.f, 0.f, 0.f, 0.f, 0.f, &pane.view, &pane.view, now, position, now, 0, false};
+        pane.view.mouseMove(event);
+        return event;
+    };
+    const auto event = move(at);
+    const auto withCursor = softwarePicture(pane.view);
+    const auto column = juce::roundToInt(at.x);
+    const auto probe = y(-60.f) + 3;
+    check(pane.view.getComponentAt(at.roundToInt()) == &pane.view &&
+              withCursor.getPixelAt(column, probe) != device.getPixelAt(column, probe),
+          "the full Device spectrum accepts a hover and paints its guide inside the graph");
+    check(pane.view.getTooltip().isEmpty(), "the stock tooltip does not cover the live pointer readout");
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view) == "440.0 Hz   A3 +0c   -36.0 dBFS",
+          "the cursor inverts the log frequency and level scales with ADI note spelling");
+    const auto hoverRepaints = root.fake->repaints;
+    move(at);
+    check(root.fake->repaints == hoverRepaints, "a repeated pointer position does not repaint");
+    pane.view.mouseExit(event);
+    check(softwarePicture(pane.view).getPixelAt(column, probe) == device.getPixelAt(column, probe) &&
+              SharedSpectrumViewTestAccess::cursorText(pane.view).isEmpty(), "the guide clears on pointer exit");
+    move(at);
+    move({at.x, top - 2.f});
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view).isEmpty(), "moving into the ruler clears the cursor");
+    const auto hovered = f.broker->stats();
+    check(pane.view.snapshot() == source && hovered.taps == after.taps && hovered.consumers == after.consumers &&
+              hovered.transforms == after.transforms && hovered.publications == after.publications &&
+              hovered.frameRequests == after.frameRequests, "cursor movement does not do analysis work");
+
     pane.setMode(SharedSpectrumView::Mode::SpectrumAverage);
     writeFrames(f, 1024); f.broker->pump(); pane.frame(f.broker, 1, 1);
     const auto measured = pane.view.snapshot();
@@ -1838,6 +1892,35 @@ void spectrumDeviceScale() {
     check(pane.scaleBox.getSelectedId() == 4 && measured && bins && measured == pane.view.snapshot() &&
               bins == pane.view.spectrumBins().data() && SharedSpectrumViewTestAccess::hasScaledPlot(pane.view),
           "Device projection also leaves the existing averaged publication intact");
+    Fixture lowRate;
+    lowRate.tap = std::make_shared<ScopeTap>(32000, SharedAnalysis::kTapSeconds);
+    pane.setMode(SharedSpectrumView::Mode::Spectrum);
+    pane.frame(lowRate.broker, 1, 1);
+    move(at);
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view).isEmpty(), "the cursor waits for the new source's picture");
+    lowRate.write(); lowRate.broker->pump(); pane.frame(lowRate.broker, 1, 1);
+    check(pane.view.snapshot() && pane.view.snapshot()->sampleRate == 32000.,
+          "the cursor boundary test uses the actual source's 32 kHz rate");
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view) == "440.0 Hz   A3 +0c   -36.0 dBFS",
+          "a stationary pointer becomes active as soon as fresh audio appears");
+    move({static_cast<float>(x(12000.)), at.y});
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view).isNotEmpty(), "the cursor reads below the measured Nyquist");
+    move({static_cast<float>(x(20000.)), at.y});
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view).isEmpty(),
+          "the wide device graph does not suggest bins above the source's measured Nyquist");
+    move(at);
+    pane.setVisible(false);
+    check(SharedSpectrumViewTestAccess::cursorText(pane.view).isEmpty() && !pane.view.subscribed(),
+          "hiding the analyser clears its cursor and releases its lease");
+
+    SharedSpectrumView compact;
+    compact.setBounds(0, 0, 320, 220);
+    compact.setSpectrumScale(Scale::Device);
+    root.addAndMakeVisible(compact);
+    compact.present(lowRate.broker, 1);
+    lowRate.write(1024); lowRate.broker->pump(); compact.frame();
+    check(compact.snapshot() && compact.getComponentAt(juce::Point<int>{100, 80}) == nullptr,
+          "a compact Device projection stays passive so the parent handles preview clicks");
 }
 
 void spectrogramHistoryMotion() {
@@ -1966,6 +2049,303 @@ void spectrogramHistoryMotion() {
               !SharedSpectrumViewTestAccess::hasRaster(view) && sameWork(hidden, f.broker->stats()) &&
               f.acquired == 1 && f.released == 1,
           "hiding the last observers releases their raster and acquisition and hidden settings do no analysis work");
+}
+
+void spectrogramFrequencyScales() {
+    using namespace adi::ui;
+    using Mode = SharedSpectrumView::Mode;
+    using Motion = SharedSpectrumView::HistoryMotion;
+    constexpr int left = 5, top = 21, width = 128, height = 256, fft = 1024, hop = fft / 4, toneBin = 86;
+    constexpr std::array names{"Linear", "Log", "Mel", "Bark", "ERB"};
+    const auto findScale = [](AnalysisPane &pane) -> juce::ComboBox * {
+        for (auto *child : pane.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child);
+                box && box->getTitle() == "Spectrogram frequency scale") return box;
+        return nullptr;
+    };
+    const auto pick = [](juce::ComboBox &box, int id) {
+        box.setSelectedId(id, juce::dontSendNotification);
+        if (box.onChange) box.onChange();
+    };
+    const auto sameWork = [](const auto &before, const auto &after) {
+        return before.transforms == after.transforms && before.analysisWindows == after.analysisWindows &&
+            before.publications == after.publications && before.cursorReads == after.cursorReads &&
+            before.workerPasses == after.workerPasses && before.frameRequests == after.frameRequests &&
+            before.consumers == after.consumers && before.domains == after.domains &&
+            before.taps == after.taps && before.spectralPlans == after.spectralPlans &&
+            before.historyBytes == after.historyBytes;
+    };
+    const auto ordinate = [](int id, double frequency) {
+        switch (id) {
+            case 1: return frequency;
+            case 2: return std::log(frequency);
+            case 3: return std::log10(1. + frequency / 700.);
+            case 4: return 26.81 * frequency / (1960. + frequency) - .53;
+            default: return std::log10(1. + .00437 * frequency);
+        }
+    };
+    const auto toneRow = [&](int id, double rate) {
+        const auto hz = rate * toneBin / fft;
+        const auto low = ordinate(id, 20.);
+        const auto high = ordinate(id, std::min(20000., rate * .5));
+        const auto normalized = (ordinate(id, hz) - low) / (high - low);
+        return top + height - 1 - static_cast<int>(normalized * height);
+    };
+    const auto ridgeAt = [&](const juce::Image &image, const SharedAnalysis::Result &result, int x, int id) {
+        if (result.columns.empty() || !result.columns.back().binsDbfs) return false;
+        const auto &bins = *result.columns.back().binsDbfs;
+        if (bins.empty() || std::ranges::max_element(bins) - bins.begin() != toneBin) return false;
+        const auto intensity = static_cast<std::uint8_t>(255.f *
+            std::clamp((bins[static_cast<std::size_t>(toneBin)] + 96.f) / 96.f, 0.f, 1.f));
+        const auto expected = analysisPaletteColour(palettes::defaultIndex, intensity);
+        const auto y = toneRow(id, result.sampleRate);
+        for (int offset = -1; offset <= 1; ++offset)
+            if (image.getPixelAt(x, y + offset) == expected) return true;
+        return false;
+    };
+
+    AnalysisPane controls;
+    auto *scale = findScale(controls);
+    check(scale && !scale->isVisible(), "the Spectrogram frequency scale does not occupy another analysis mode");
+    if (!scale) return;
+    controls.setMode(Mode::Spectrogram);
+    bool ordered = scale->isVisible() && scale->getSelectedId() == 2 &&
+                   scale->getNumItems() == static_cast<int>(names.size());
+    for (std::size_t i = 0; i < names.size(); ++i)
+        ordered = ordered && scale->getItemText(static_cast<int>(i)) == names[i];
+    check(ordered, "Spectrogram offers Linear, Log, Mel, Bark and ERB with Log selected by default");
+    pick(*scale, 5);
+    controls.setMode(Mode::Spectrum); controls.setMode(Mode::Spectrogram);
+    check(scale->isVisible() && scale->getSelectedId() == 5,
+          "the Spectrogram frequency scale is retained across mode changes");
+
+    for (const double rate : {48000., 32000.}) {
+        Fixture f;
+        f.tap = std::make_shared<ScopeTap>(rate, SharedAnalysis::kTapSeconds);
+        Root root;
+        AnalysisPane pane;
+        SharedSpectrumView sibling;
+        root.setBounds(0, 0, 460, 420); root.setVisible(true); root.addToDesktop(0);
+        root.addAndMakeVisible(pane); pane.setBounds(0, 0, 280, 420);
+        pane.setMode(Mode::Spectrogram);
+        // A logical pixel per raster cell exposes the real projected bin edges.
+        pane.view.setBounds(0, 0, 156, 311);
+        root.addAndMakeVisible(sibling); sibling.setBounds(295, 0, 156, 311);
+        sibling.setMode(Mode::Spectrogram);
+        const auto frame = [&] {
+            pane.frame(f.broker, 1, 1);
+            sibling.present(f.broker, 1); sibling.frame();
+        };
+        const auto write = [&](int frames) {
+            std::vector<float> samples(static_cast<std::size_t>(frames));
+            const auto start = f.tap->written();
+            for (std::size_t i = 0; i < samples.size(); ++i)
+                samples[i] = .5f * static_cast<float>(std::sin(2. * std::numbers::pi * toneBin *
+                    static_cast<double>((start + static_cast<std::int64_t>(i)) % fft) / fft));
+            f.tap->write(samples.data(), samples.data(), frames, start, true);
+            f.broker->pump(); frame();
+        };
+        auto *picker = findScale(pane);
+        check(picker && picker->isShowing(), "the software-peer Spectrogram exposes its frequency scale");
+        if (!picker) continue;
+        frame();
+        write(fft + 2 * hop);
+        const auto initial = pane.view.snapshot();
+        const auto started = f.broker->stats();
+        const auto logImage = softwarePicture(pane.view), siblingImage = softwarePicture(sibling);
+        check(initial && initial == sibling.snapshot() && initial->columns.size() == 3 &&
+                  initial->request.fftSize == fft && initial->sampleRate == rate && started.consumers == 2 &&
+                  originalRasterPixels(pane.view, *initial) && ridgeAt(logImage, *initial, left + width - 1, 2),
+              "default Log exactly preserves the existing pixels on the shared history at the actual source rate");
+        if (!initial || initial->columns.empty()) continue;
+        for (const auto id : {1, 3, 4, 5}) {
+            pick(*picker, id);
+            const auto projected = softwarePicture(pane.view);
+            check(!samePixels(logImage, projected) && ridgeAt(projected, *initial, left + width - 1, id) &&
+                      pane.view.snapshot() == initial && sibling.snapshot() == initial &&
+                      samePixels(siblingImage, softwarePicture(sibling)) && sameWork(started, f.broker->stats()),
+                  "an independent frequency mapping moves the tone ridge on the same columns without broker work");
+        }
+        pick(*picker, 2);
+        check(samePixels(logImage, softwarePicture(pane.view)),
+              "returning to Log restores every pixel without replacing the immutable publication");
+
+        pane.setHistoryMotion(Motion::Sweep);
+        pane.view.clear();
+        write(hop);
+        const auto fresh = pane.view.snapshot();
+        check(fresh && fresh == sibling.snapshot() && fresh->historySerial == initial->historySerial + 1 &&
+                  fresh->columns.size() == initial->columns.size() + 1,
+              "the local Clear keeps pre-fence history available to its sibling");
+        if (!fresh) continue;
+        pane.view.freeze(true);
+        const auto held = f.broker->stats();
+        const auto frozenLog = softwarePicture(pane.view);
+        pick(*picker, 1);
+        const auto frozenLinear = softwarePicture(pane.view);
+        bool noRetiredPixels = true;
+        // Only x=0 is a post-Clear data column. x=1 is the sweep cursor.
+        for (int x = 2; x < width; ++x) for (int y = 0; y < height; ++y)
+            noRetiredPixels = noRetiredPixels && frozenLinear.getPixelAt(left + x, top + y) == look::display;
+        pane.view.frame();
+        check(held.consumers == 1 && !pane.view.subscribed() && pane.view.snapshot() == fresh &&
+                  pane.view.historyMotion() == Motion::Sweep && noRetiredPixels &&
+                  !samePixels(frozenLog, frozenLinear) && ridgeAt(frozenLinear, *fresh, left, 1) &&
+                  sameWork(held, f.broker->stats()),
+              "a frozen scale change keeps the Sweep origin and never restores pixels from before Clear");
+        pick(*picker, 2);
+        check(samePixels(frozenLog, softwarePicture(pane.view)) && sameWork(held, f.broker->stats()),
+              "restoring the frozen scale preserves the exact held raster with no work");
+        const auto repaints = root.fake->repaints;
+        for (int i = 0; i < 5; ++i) pane.view.frame();
+        check(root.fake->repaints == repaints && sameWork(held, f.broker->stats()),
+              "unchanged frozen frames do no repaint or analysis after switching scales");
+        root.removeFromDesktop();
+    }
+}
+
+void spectrogramCursor() {
+    using namespace adi::ui;
+    using Mode = SharedSpectrumView::Mode;
+    using Motion = SharedSpectrumView::HistoryMotion;
+    constexpr int fft = 1024, hop = fft / 4, left = 5, width = 128;
+    constexpr float centreY = 149.f;
+    constexpr std::int64_t heardStart = 48000, parkedPlayhead = 192000;
+    Fixture f;
+    Root root; root.setBounds(0, 0, 360, 420); root.setVisible(true); root.addToDesktop(0);
+    AnalysisPane pane;
+    root.addAndMakeVisible(pane); pane.setBounds(root.getLocalBounds());
+    pane.setMode(Mode::Spectrogram);
+    pane.view.setBounds(0, 0, 156, 311);
+    const auto frame = [&] { pane.frame(f.broker, 1, 1); };
+    const auto write = [&](int frames, float amplitude, bool advancing) {
+        const auto from = f.tap->written();
+        std::vector<float> samples(static_cast<std::size_t>(frames));
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = amplitude * static_cast<float>(std::sin(2. * std::numbers::pi * 13. *
+                static_cast<double>((from + static_cast<std::int64_t>(i)) % fft) / fft));
+        f.tap->write(samples.data(), samples.data(), frames, advancing ? heardStart + from : parkedPlayhead,
+                     advancing, advancing ? 1 : 2);
+        f.broker->pump(); frame();
+    };
+    const auto read = [&](int column) {
+        return SharedSpectrumViewTestAccess::moveCursor(pane.view,
+            {static_cast<float>(left + column) + .5f, centreY});
+    };
+    const auto sameWork = [](const auto &before, const auto &after) {
+        return before.transforms == after.transforms && before.analysisWindows == after.analysisWindows &&
+            before.publications == after.publications && before.cursorReads == after.cursorReads &&
+            before.workerPasses == after.workerPasses && before.frameRequests == after.frameRequests &&
+            before.consumers == after.consumers && before.domains == after.domains &&
+            before.taps == after.taps && before.historyBytes == after.historyBytes;
+    };
+
+    frame();
+    check(read(width - 1).isEmpty(), "Spectrogram has no cursor reading before the first published window");
+    write(fft, .415f, true);
+    write(fft, .1f, true);
+    const auto shown = pane.view.snapshot();
+    check(shown && shown->advancing && shown->columns.size() == 5 &&
+              pane.view.getComponentAt(juce::Point<int>{left + width - 1, static_cast<int>(centreY)}) == &pane.view,
+          "the expanded Spectrogram observes five historical columns and accepts hover");
+    const auto stable = f.broker->stats();
+    const auto first = read(width - 5);
+    const auto newest = read(width - 1);
+    check(first.contains("632.5 Hz") && first.contains("-7.6 dBFS") &&
+              first.contains("Heard 48000 samples") && first.contains("1000.0 ms"),
+          "the centre reads the Log frequency and the older cell's raw peak and heard stamp");
+    check(newest.contains("-20.0 dBFS") && newest.contains("Heard 49024 samples") &&
+              newest.contains("1021.3 ms"),
+          "the newest column reads its own sample and level rather than the older column or colour");
+    check(read(width - 6).isEmpty(), "the unwritten Scroll raster has no invented sample or frequency");
+    pane.setHistoryMotion(Motion::Sweep);
+    check(!first.isEmpty() && read(0) == first && !newest.isEmpty() && read(4) == newest &&
+              read(10).isEmpty() && pane.view.snapshot() == shown && sameWork(stable, f.broker->stats()),
+          "Sweep maps back to the same retained columns and does no analysis work");
+
+    pane.setHistoryMotion(Motion::Scroll);
+    pane.view.clear();
+    check(read(width - 1).isEmpty(), "Clear immediately fences the old Spectrogram cursor reading");
+    write(hop, .1f, true);
+    const auto fresh = pane.view.snapshot();
+    check(fresh && fresh->columns.size() == 6 && read(width - 2).isEmpty() &&
+              read(width - 1).contains("Heard 49280 samples"),
+          "the cursor rejects Clear-masked retained columns and reads the first fresh hop");
+
+    const auto capturedAt = f.tap->written();
+    write(fft, .415f, false);
+    write(hop, .415f, false);
+    const auto monitoring = pane.view.snapshot();
+    const auto monitored = f.broker->stats();
+    const auto captured = [&](std::int64_t sequence) {
+        return "Capture " + juce::String(static_cast<juce::int64>(sequence)) + " samples";
+    };
+    const auto previousMonitor = read(width - 2), currentMonitor = read(width - 1);
+    check(monitoring && !monitoring->advancing && monitoring->columns.size() == 2 &&
+              monitoring->columns[0].firstStamp == parkedPlayhead &&
+              monitoring->columns[1].firstStamp == parkedPlayhead &&
+              previousMonitor.contains(captured(capturedAt)) && currentMonitor.contains(captured(capturedAt + hop)) &&
+              previousMonitor.contains("48.0 ms") && currentMonitor.contains("53.3 ms") &&
+              !previousMonitor.contains("Heard") && !currentMonitor.contains("Heard") &&
+              sameWork(monitored, f.broker->stats()),
+          "stopped monitoring reports advancing capture samples, independently of the repeated playhead stamp");
+    write(fft, .00000316227766f, false);
+    check(read(width - 1).contains("-110.0 dBFS"),
+          "the cursor retains level precision below the palette floor");
+    pane.setVisible(false);
+    check(!pane.view.subscribed() && SharedSpectrumViewTestAccess::cursorText(pane.view).isEmpty(),
+          "hiding Spectrogram releases its demand and clears the pointer reading");
+    root.removeFromDesktop();
+}
+
+void compactSpectrogramCursor() {
+    using Access = adi::ui::SharedSpectrumViewTestAccess;
+    constexpr int fft = 1024, rows = 256;
+    // 440 Hz is exactly the tenth bin here, so the expected level has no window scalloping.
+    constexpr double sampleRate = 440. * fft / 10.;
+    Fixture f;
+    f.tap = std::make_shared<ScopeTap>(sampleRate, SharedAnalysis::kTapSeconds);
+    Root root;
+    root.setBounds(0, 0, 220, 290);
+    root.setVisible(true);
+    root.addToDesktop(0);
+    SharedSpectrumView info(true);
+    info.setMode(SharedSpectrumView::Mode::Spectrogram);
+    root.addAndMakeVisible(info);
+    info.setBounds(13, 9, 128, rows);
+    info.present(f.broker, 1);
+    info.frame();
+    const auto hzRow = juce::roundToInt(rows * (1. - std::log(440. / 20.) / std::log(20000. / 20.)));
+    const juce::Point<int> local{127, hzRow};
+    check(!Access::pollCompactCursor(info, local.toFloat()), "the compact cursor leaves unwritten cells blank");
+    std::array<float, fft> tone{};
+    for (std::size_t i = 0; i < tone.size(); ++i)
+        tone[i] = .5f * static_cast<float>(std::sin(2. * std::numbers::pi * 440. * static_cast<double>(i) / sampleRate));
+    f.tap->write(tone.data(), tone.data(), fft, 0, true);
+    f.broker->pump();
+    info.frame();
+    const auto before = softwarePicture(info);
+    const auto reading = Access::pollCompactCursor(info, local.toFloat());
+    check(reading && std::abs(std::log(reading->frequency / 440.)) <= std::log(1000.) / rows &&
+              std::abs(reading->level + 6.0206f) < .05f,
+          "the full compact plot reads a 440 Hz sine within one row and measures its cell's -6.0 dBFS peak");
+    const auto caption = reading ? reading->text(false) : juce::String{};
+    check(caption.contains(" Hz   A3 +") && caption.contains("c   -6.0 dBFS"),
+          "the compact caption gives frequency, Live's octave, signed cents, and dBFS");
+    const auto visible = softwarePicture(info);
+    check(visible.getPixelAt(20, hzRow) != before.getPixelAt(20, hzRow) &&
+              visible.getPixelAt(20, hzRow - 1) == before.getPixelAt(20, hzRow - 1) &&
+              visible.getPixelAt(local.x, 20) != before.getPixelAt(local.x, 20) &&
+              visible.getPixelAt(local.x - 1, 20) == before.getPixelAt(local.x - 1, 20),
+          "the compact crosshair uses one horizontal and one vertical pixel at the pointer");
+    check(visible.getPixelAt(0, hzRow + 7) != before.getPixelAt(0, hzRow + 7) &&
+              visible.getPixelAt(0, hzRow + 6) == before.getPixelAt(0, hzRow + 6),
+          "the dark readout is clamped into the narrow plot beside its right edge");
+    check(root.getComponentAt(info.getPosition() + local) == &root,
+          "the parent still receives primary and popup hits under the compact cursor");
+    check(!Access::pollCompactCursor(info, {-1.f, -1.f}) && samePixels(before, softwarePicture(info)),
+          "polling outside clears the complete compact overlay");
+    root.removeFromDesktop();
 }
 
 void classicScopeSurface() {
@@ -2732,7 +3112,7 @@ int main() {
           linkedMainMeter(); parkedMainLoudnessProjection();
           compactAnalyzerDock(); wordsMaskedInComparison(); paletteMenuTheme(); palettesAndFrozenRaster(); restartedRasterDomain();
           clearSpectrogramWhileWorkerAhead(); freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); filledSpectrumProjection(); thirdOctaveAndPeriodSurface(); colourWaveformSurface(); spectrumDetailScale(); spectrumExtendedScale();
-          spectrumDeviceScale(); spectrogramHistoryMotion(); classicScopeSurface();
+          spectrumDeviceScale(); spectrogramHistoryMotion(); spectrogramFrequencyScales(); spectrogramCursor(); compactSpectrogramCursor(); classicScopeSurface();
           classicScopeUnchangedTrace(); mixAnalyserPages(); compareAndAveragePages(); compareHoldSurvivesInvalidA(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);

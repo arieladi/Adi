@@ -268,6 +268,7 @@ public:
     [[nodiscard]] bool processesDouble() const noexcept override { return double64_; }
     [[nodiscard]] std::int32_t sidechainInputChannels() const noexcept override { return keyChannels_; }
     [[nodiscard]] bool wantsDeviceTransport() const noexcept override { return true; }
+    [[nodiscard]] std::uint64_t processWakeRevision() const noexcept override;
     [[nodiscard]] bool canProcessOnWorker() const noexcept override { return true; }
     void release() override;
     void process(const engine::NodeIo& io) noexcept override;
@@ -282,6 +283,7 @@ public:
     [[nodiscard]] ParamValue getParam(const std::string& paramId) const noexcept override;
     [[nodiscard]] std::string paramText(const std::string& paramId,
                                         double normalized) const override;
+    [[nodiscard]] ParameterTextValue paramValueFromText(const std::string&, const std::string&) const override;
     bool setParam(const std::string& paramId, const ParamValue& v) override;
     [[nodiscard]] bool hasPendingParamChanges() const noexcept override {
         return pendingRead_.load(std::memory_order_acquire) != pendingWrite_.load(std::memory_order_acquire);

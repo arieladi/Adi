@@ -592,6 +592,17 @@ bool clipCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string& 
 bool clipDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         auto image=clip_edit::captureDeleted(c,detail::signedInteger(p.at("id")));
+        // Redo deletes what its recorded Undo puts back. A clip.delete logged
+        // before a clip's own lanes (or the mappings that target it) were
+        // captured has an inverse without them; its Redo leaves them, or the
+        // next Undo could not restore them.
+        if(c.replay && !c.replay->asInverse && c.replay->hasInverse &&
+           (image.contains("owned_lanes") || image.contains("controller_maps"))) {
+            std::string decodeError;const auto recorded=decodeFromLog(c.replay->inverse,decodeError);
+            if(!recorded)throw std::runtime_error("cannot decode the recorded clip deletion: "+decodeError);
+            for(const char* key:{"owned_lanes","controller_maps"})
+                if(!recorded->contains(key))image.erase(key);
+        }
         if (const auto slot = image.find("session_slot"); slot != image.end()) {
             if (image.contains("session_launch"))
                 (void)detail::eraseRowKey(c.db, "clip_launch", {{"clip_id", p.at("id")}});
@@ -1285,14 +1296,28 @@ bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &erro
         error = "Choose a supported metronome sound";
         return false;
     }
+    const auto levelDb = p.value("levelDb", options.levelDb);
+    if (!validMetronomeLevelDb(levelDb)) {
+        error = "Metronome level must be between -70 and +12 dB";
+        return false;
+    }
     const Payload value{{"recordingOnly", p.value("recordingOnly", options.recordingOnly)},
                         {"eighthNotes", p.value("eighthNotes", options.eighthNotes)},
-                        {"sound", sound}};
+                        {"sound", sound},
+                        {"levelDb", levelDb}};
     SQLite::Statement set(
         c.store.db(),
         "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.metronomeOptions',?)");
     set.bind(1, value.dump());
     set.exec();
+    return true;
+}
+bool metronomeLevelInverse(OpContext &c, const Payload &, Payload &inverse, std::string &) {
+    inverse = {{"levelDb", readTransportSettings(c.store).metronomeOptions.levelDb}};
+    return true;
+}
+bool cueVolumeInverse(OpContext &c, const Payload &, Payload &inverse, std::string &) {
+    inverse = {{"db", readCueSettings(c.store).volumeDb}};
     return true;
 }
 bool transportCountIn(OpContext &c, const Payload &p, std::string &error) {
@@ -1524,7 +1549,9 @@ constexpr Field kFTransportSeek[] = {{"pos", FieldType::Int, true}};
 constexpr Field kFTransportFlag[] = {{"on", FieldType::Bool, true}};
 constexpr Field kFMetronomeOptions[] = {{"recordingOnly", FieldType::Bool, false},
                                         {"eighthNotes", FieldType::Bool, false},
-                                        {"sound", FieldType::Int, false}};
+                                        {"sound", FieldType::Int, false},
+                                        {"levelDb", FieldType::Real, false}};
+constexpr Field kFMetronomeLevel[] = {{"levelDb", FieldType::Real, true}};
 constexpr Field kFTransportCountIn[] = {{"bars", FieldType::Int, true}};
 constexpr Field kFTransportQuantization[] = {{"code", FieldType::Int, true}};
 constexpr Field kFTransportPunch[] = {{"in", FieldType::Bool, true}, {"out", FieldType::Bool, true}};
@@ -1542,8 +1569,10 @@ constexpr Field kFClipMarker[] = {{"id",FieldType::Int,true},{"ticks",FieldType:
 constexpr Field kFClipLoop[] = {{"id",FieldType::Int,true},{"on",FieldType::Bool,true},
     {"start",FieldType::Int,false},{"length",FieldType::Int,false}};
 constexpr Field kFClipSignature[] = {{"id",FieldType::Int,true},{"num",FieldType::Int,false},{"den",FieldType::Int,false}};
+constexpr Field kFRememberClipScale[] = {{"root", FieldType::Int}, {"scale", FieldType::Text}, {"mask", FieldType::Int}};
 constexpr Field kFClipScale[] = {{"id",FieldType::Int,true},{"root",FieldType::Int,false},
-    {"scale",FieldType::Text,false},{"mask",FieldType::Int,false}};
+    {"scale",FieldType::Text,false},{"mask",FieldType::Int,false},
+    {.key="remember", .type=FieldType::Object, .required=false, .description="Scale remembered while inheriting", .items=kFRememberClipScale}};
 constexpr Field kFMarkerId[]={{"id",FieldType::Int,true}};
 constexpr Field kFMarkerMove[]={{"id",FieldType::Int,true},{"pos",FieldType::Int,true}};
 constexpr Field kFMarkerName[]={{"id",FieldType::Int,true},{"name",FieldType::Text,true}};
@@ -2643,6 +2672,8 @@ const OpDescriptor kHandWritten[] = {
      kFCueFirst,false,true,cueOutputApply,nullptr,""},
     {"cue.setVolume", "Set Cue Volume", Scope::Transport, EngineImpact::Snapshot,
      kFCueDb,false,true,cueVolumeApply,nullptr,""},
+    {"cue.changeVolume", "Change Cue Volume with Undo", Scope::Transport, EngineImpact::Snapshot,
+     kFCueDb,false,false,cueVolumeApply,cueVolumeInverse,""},
     {"cue.setTrack", "Cue a track without changing its solo", Scope::Transport, EngineImpact::GraphRebuild,
      kFCueTrack,false,true,cueTrackApply,nullptr,""},
     {"cue.setReference", "Select and audition the exclusive reference", Scope::Transport, EngineImpact::GraphRebuild,
@@ -2656,7 +2687,7 @@ const OpDescriptor kHandWritten[] = {
     {"clip.setEndMarker","Set the clip source End marker",Scope::Edit,EngineImpact::Snapshot,kFClipMarker,false,false,clip_properties::end,clip_properties::inverse,""},
     {"clip.setLoop","Set the clip loop switch and window",Scope::Edit,EngineImpact::Snapshot,kFClipLoop,false,false,clip_properties::loop,clip_properties::inverse,""},
     {"clip.setTimeSignature","Set or inherit the clip signature",Scope::Edit,EngineImpact::Snapshot,kFClipSignature,false,false,clip_properties::signature,clip_properties::inverse,""},
-    {"clip.setScale","Set or inherit the clip scale",Scope::Edit,EngineImpact::Snapshot,kFClipScale,false,false,clip_properties::scale,clip_properties::inverse,""},
+    {"clip.setScale","Set or inherit the clip scale",Scope::Edit,EngineImpact::Snapshot,kFClipScale,false,false,clip_properties::scale,clip_properties::inverseScale,""},
 
     {"arranger.setLoopRange", "Set Arrangement loop and punch positions", Scope::Edit, EngineImpact::Snapshot,
      kFTransportLoopRange, false, false, transportLoopRange, transportLoopRangeInverse, ""},
@@ -2690,6 +2721,8 @@ const OpDescriptor kHandWritten[] = {
      transportMetronome, nullptr, ""},
     {"transport.setMetronomeOptions", "Set how the metronome clicks", Scope::Transport, EngineImpact::Snapshot,
      kFMetronomeOptions, false, true, transportMetronomeOptions, nullptr, ""},
+    {"transport.setMetronomeLevel", "Change the metronome level with Undo", Scope::Transport, EngineImpact::Snapshot,
+     kFMetronomeLevel, false, false, transportMetronomeOptions, metronomeLevelInverse, ""},
 };
 
 }  // namespace

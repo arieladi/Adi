@@ -10,6 +10,10 @@ namespace adi::device {
 
 DeviceHost::DeviceHost() = default;
 
+DeviceHost::~DeviceHost() {
+    if (offlineTeardown_) offlineTeardown_->devices_.swap(devices_);
+}
+
 void DeviceHost::attachGraph(engine::Graph& g) noexcept { coalescer_.attach(g); }
 
 DeviceNode& DeviceHost::add(std::unique_ptr<DeviceInstance> dev, std::string name,

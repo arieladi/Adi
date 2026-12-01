@@ -37,8 +37,10 @@ inline void applySessionSchema(SQLite::Database& db,
 }
 
 inline void seedSessionMarker(SQLite::Database& db) {
-    db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
-            "VALUES('org.adidaw.session','clip_slots','essential',1026)");
+    SQLite::Statement insert(db, "INSERT INTO extensions(ns,key,criticality,min_reader) "
+                                 "VALUES('org.adidaw.session','clip_slots','essential',?)");
+    insert.bind(1, kSessionSchemaUserVersion);
+    insert.exec();
 }
 
 } // namespace adi::test

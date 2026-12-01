@@ -14,6 +14,7 @@ byte for byte, taken from git history:
 | `schema-1.6.sql` | `35ebce8` | op clients and clocks (ADR-0161) |
 | `schema-1.7.sql` | `7585a9c` | group summing (ADR-0174) |
 | `schema-1.9.sql` | `61eb28d` | 44.1 kHz project default (ADR-0203 d18); frozen before undo checkpoint |
+| `schema-1.23.sql` | `056ac81b8` | individual send taps (ADR-0245 d10); frozen when 1.24 took the fade tables |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -24,20 +25,23 @@ give the current schema (ADR-0144).
 `schema-1.<old minor>.sql`, then add the new minor's objects to
 `migrationSteps()` in `src/adi/store.cpp`. Check 9 fails until the copy exists.
 
-Session's reserved `../schema-session-1.26.sql` is tested over the current
-schema. Once the real 1.24 and 1.25 migrations land, freeze 1.25 and append
-the Session statements to `schema.sql`. Update `user_version`,
-`adi_meta.schema_minor`, `kSchemaMinor`, `SPEC_USER_VERSION`, and SPEC §3.1
-together. The 1.26 registry entry activates at that bump. Check 9 and
-`adi_migrate_tests` then verify the complete migration chain and the
-Session schema against fresh and upgraded projects.
+The version lives in five places, changed together: `user_version` and
+`adi_meta.schema_minor` in `schema.sql`, `kSchemaMinor`, `SPEC_USER_VERSION`
+in `tools/validate_schema.py`, and SPEC §3.1.
 
-Clip Volume, Auto Fades, and authored fade shapes are reserved together in 1.29. Once the released
-schema and migration registry reach 1.28, freeze that exact `schema.sql` as
-`schema-1.28.sql`, append the three `../pending/adr-0272-*.sql` fragments to the
-canonical schema, and update the version in the five places listed above.
-The 1.29 registry entry then creates the three tables and both sets of
-marker triggers. Keep the pending fragments for the isolated fixtures and
-make fixtures skip installation when the normal Store already has the tables.
-Check 9 and `adi_migrate_tests` verify the real migration from each released
-minor. Check 9c verifies the reserved fragments and their ownership rules.
+**1.24 is the fade system** (ADR-0272, ADR-0278): Clip Volume, Auto Fades and
+authored fade shapes. It was staged for 1.29 behind work that had not landed,
+which left it switched off in every real project. On 30 November 2026 it took
+the next number instead. `schema-1.23.sql` was frozen, the three staged
+fragments moved from `../pending/` into `schema.sql`, and the 1.24 entry of
+`migrationSteps()` creates the three tables and both pairs of marker triggers
+in an existing project. Check 9 and `adi_migrate_tests` prove the migration
+from every frozen minor. Check 9c proves that 1.24 only adds, that the rows
+follow their owners, and that the markers leave `min_reader` at 0 as the fades
+seat staged them, so a reader that has the tables keeps editing the song.
+
+**1.25 is reserved for Session View.** Its staged `../schema-session-1.26.sql`
+keeps the name it was first reserved under and is tested over the current
+schema (check 9b). To switch it on: freeze `schema-1.24.sql`, append the
+Session statements to `schema.sql`, change the version in the five places, and
+the registry entry activates at that bump (`kSessionSchemaUserVersion`, 1025).

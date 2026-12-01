@@ -165,6 +165,13 @@ class Driver {
         // the driver gives the writer a turn every sixteenth block, about 85 ms of audio.
         if (doc_->recording() && blocks_ % 16 == 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        // That turn was still too short on a build machine whose disk other builds kept busy: the
+        // ring filled and the take ended (28 November). A device cannot run ahead of real time, so
+        // the driver also waits while more than a second of input is queued for the writer.
+        for (const auto waited = std::chrono::steady_clock::now();
+             doc_->recording() && doc_->session().recording().queuedFrames() > static_cast<std::uint64_t>(kRate) &&
+             std::chrono::steady_clock::now() - waited < std::chrono::seconds(30);)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (heard)
             for (std::size_t c = 0; c < 2; ++c)
                 heard->c[c].insert(heard->c[c].end(), out_[c].begin(), out_[c].end());

@@ -898,6 +898,116 @@ void driverMidiCapture() {
     check(capture.state() == MidiCaptureState::DeviceStopped && capture.drain(packets) == 0,
           "closing the audio device terminates even a capture waiting for its first slice");
 }
+// Only the owner's timer drains the MIDI capture. A window that stalls for a few seconds (a slow
+// save, a plug-in opening) must not end the take: at 64-frame blocks the ring held 4096 slices,
+// about five and a half seconds, and the take stopped with "the MIDI recording buffer filled".
+// Here the owner drains nothing for eight seconds while notes are played; the take goes on and
+// holds every frame and every note.
+void midiCaptureOutlastsAStalledOwner() {
+    Fixture f(48000, 64);
+    f.store->db().exec("UPDATE tracks SET record_armed=1 WHERE id=1");
+    f.load();
+    auto& capture = f.session.midiInputCapture();
+    std::string error;
+    check(f.session.startMidiInputCapture(std::array<std::int64_t,1>{1}, error), "start a MIDI take");
+    const auto startClock = f.clock;
+    constexpr int blocks = 6000;
+    constexpr int noteOnBlock = 1100, noteOffBlock = 5500;
+    const auto noteOn = startClock + noteOnBlock * 64 + 5, noteOff = startClock + noteOffBlock * 64 + 9;
+    bool sent = true;
+    for (int block = 0; block < blocks; ++block) {
+        if (block == noteOnBlock) sent = sent && f.session.enqueueMidiInput(noteOn, {0, EventType::NoteOn, 3, 60, 700, 0, 0.5});
+        if (block == noteOffBlock) sent = sent && f.session.enqueueMidiInput(noteOff, {0, EventType::NoteOff, 3, 60, 700, 0, 0.5});
+        f.render();
+    }
+    check(sent && capture.state() == MidiCaptureState::Recording,
+          "eight seconds without a drain do not end a MIDI take");
+    capture.stop();
+    f.render();
+    check(capture.state() == MidiCaptureState::Complete, "the stalled take completes when it is stopped");
+    std::vector<MidiCapturePacket> packets;
+    std::array<MidiCapturePacket, 256> batch{};
+    while (const auto count = capture.drain(batch))
+        packets.insert(packets.end(), batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(count));
+    std::int64_t stream = startClock, timeline = -1, frames = 0, spanStart = -1;
+    bool contiguous = !packets.empty(), relativeFrames = true;
+    std::vector<std::pair<EventType, std::int64_t>> events;
+    for (const auto& packet : packets) {
+        if (packet.kind == MidiCapturePacket::Kind::Event) {
+            events.emplace_back(packet.event.type, packet.streamSample);
+            const auto offset = packet.streamSample - spanStart;
+            relativeFrames = relativeFrames && spanStart >= 0 && offset >= 64 &&
+                packet.streamSample < stream && packet.event.frame == offset;
+            continue;
+        }
+        spanStart = packet.streamSample;
+        if (timeline < 0) timeline = packet.timelineSample;
+        contiguous = contiguous && packet.streamSample == stream && packet.timelineSample == timeline && packet.frames > 0;
+        stream += packet.frames;
+        timeline += packet.frames;
+        frames += packet.frames;
+    }
+    check(contiguous && frames == std::int64_t{blocks} * 64,
+          "the stalled take's spans cover every frame it recorded, in order, with no gap");
+    check(events.size() == 2 && events[0] == std::pair{EventType::NoteOn, noteOn} &&
+              events[1] == std::pair{EventType::NoteOff, noteOff},
+          "the notes played while the owner stalled are in the take at their samples");
+    check(relativeFrames && events.size() == 2,
+          "both events use the held span's start as their frame origin");
+}
+// The second reading of the reviews (N7): with a controller moving in every block, each held
+// block took a span and an event, so a stalled owner still ended the take after about 2.7 s at
+// 64 frames. A block's span now grows the last held span across the events after it.
+void midiControllerStreamOutlastsAStalledOwner() {
+    Fixture f(48000, 64);
+    f.store->db().exec("UPDATE tracks SET record_armed=1 WHERE id=1");
+    f.load();
+    auto& capture = f.session.midiInputCapture();
+    std::string error;
+    check(f.session.startMidiInputCapture(std::array<std::int64_t,1>{1}, error), "start a MIDI take with a controller stream");
+    const auto startClock = f.clock;
+    constexpr int blocks = 3000;
+    bool sent = true;
+    std::vector<std::int64_t> played;
+    for (int block = 0; block < blocks; ++block) {
+        const auto at = startClock + std::int64_t{block} * 64 + 3;
+        const auto value = static_cast<double>(block % 128) / 127.0;
+        sent = sent && f.session.enqueueMidiInput(at, {0, EventType::Controller, 3, 0, 0, 1, value});
+        played.push_back(at);
+        f.render();
+    }
+    check(sent && capture.state() == MidiCaptureState::Recording,
+          "a controller in every block for four seconds without a drain does not end a MIDI take");
+    capture.stop();
+    f.render();
+    check(capture.state() == MidiCaptureState::Complete, "the stalled controller take completes when it is stopped");
+    std::vector<MidiCapturePacket> packets;
+    std::array<MidiCapturePacket, 256> batch{};
+    while (const auto count = capture.drain(batch))
+        packets.insert(packets.end(), batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(count));
+    std::int64_t stream = startClock, timeline = -1, frames = 0, spanStart = -1;
+    bool contiguous = !packets.empty(), covered = true;
+    std::vector<std::int64_t> heard;
+    for (const auto& packet : packets) {
+        if (packet.kind == MidiCapturePacket::Kind::Event) {
+            heard.push_back(packet.streamSample);
+            // The owner places an event inside the span read before it.
+            covered = covered && spanStart >= 0 && packet.streamSample >= spanStart &&
+                packet.streamSample < stream && packet.event.frame == packet.streamSample - spanStart;
+            continue;
+        }
+        spanStart = packet.streamSample;
+        if (timeline < 0) timeline = packet.timelineSample;
+        contiguous = contiguous && packet.streamSample == stream && packet.timelineSample == timeline && packet.frames > 0;
+        stream += packet.frames;
+        timeline += packet.frames;
+        frames += packet.frames;
+    }
+    check(contiguous && frames == std::int64_t{blocks} * 64,
+          "the controller take's spans cover every frame it recorded, in order, with no gap");
+    check(heard == played && covered,
+          "every controller message keeps its sample and its frame relative to the preceding span");
+}
 void placement(){
     for(double rate:{44100.,48000.,88200.,96000.,176400.,192000.})for(int block:{64,128,256,512,1024,2048,4096}){
         Fixture f(rate,block);f.clip();f.load();
@@ -2445,6 +2555,10 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "note-preview") noteEditorAudition(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "driver-capture") driverMidiCapture(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "driver-capture") midiCaptureOutlastsAStalledOwner(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "driver-capture") midiControllerStreamOutlastsAStalledOwner(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "tempo-ramp") musicalRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }

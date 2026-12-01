@@ -364,6 +364,8 @@ subject, say so in your log instead of writing it twice.
 | 0275 | win | `win/decided-check` | the director's answers of 29 November to the fourteen choices of the audit (ADR-0274 d15) | used |
 | 0276 | win | `win/decided-check` | "A c, B b": a consolidated clip keeps what its pieces were; a setting chooses what Shift does on fades; the repositories are rebuilt later, on his word | used |
 | 0277 | win | `win/decided-check` | grooves and swing: the Groove Pool stays at P2; four small additions from Cubase beside it | used |
+| 0278 | win | `win/records-1130` | the rulings of 30 November: a save while he works, backups and the clock, a read-only project, the trash, the lock on main and the landing rules, plug-ins on another computer, a stale AI proposal, the file format's minors, meters, resetting a control, the metronome, zoom on the Mac, new features paused | used |
+| 0279 | win | `win/records-1130` | the Grid: ADI's own Grid window over the same Pd patch, Thru, ready-made connections, three kinds of Grid device, the panel's readings | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a

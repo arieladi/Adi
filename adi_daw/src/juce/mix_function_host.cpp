@@ -390,6 +390,15 @@ public:
         if(!descriptors_[i].unit.empty())out<<' '<<descriptors_[i].unit;
         return out.str();
     }
+    ParameterTextValue paramValueFromText(const std::string& id, const std::string& text) const override {
+        const auto i = indexFor(id);
+        if (!availableIndex(i) || descriptors_[i].shape != ParamShape::Continuous)
+            return {};
+        const auto& descriptor = descriptors_[i];
+        const auto value = parameterNumber(text, descriptor.unit);
+        return {true, value ? std::optional{std::clamp(normalized(i, static_cast<float>(std::clamp(
+            *value, descriptor.minReal, descriptor.maxReal))), 0., 1.)} : std::nullopt};
+    }
     std::vector<std::string> stateRoles() const override {return {"state"};}
     std::vector<std::uint8_t> saveState(const std::string& role) const override {
         if(role!="state")return {};

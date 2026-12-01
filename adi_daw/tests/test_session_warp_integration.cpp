@@ -7,7 +7,6 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_volume.hpp"
-#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/engine/capture_scene.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
@@ -272,7 +271,6 @@ void sessionClipVolumeEnvelope() {
         for (const bool resident : {false, true}) {
             test::TempDirectory folder{"session_clip_volume", resident ? "resident" : "paged"};
             auto store = sceneProject(folder.path());
-            store->db().exec(std::string(kClipVolumeSchemaSql));
             if (nativeWarp) enableTempoScene(*store);
             addClip(*store, folder.path(), slotId, 10, 3, false, sourcePulse, 1, sourceBeat);
             if (!resident) store->db().exec("UPDATE clip_launch SET ram_mode=0");

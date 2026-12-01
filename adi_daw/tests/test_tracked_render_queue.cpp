@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/render_jobs.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/store.hpp"
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <future>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -151,6 +153,36 @@ void run() {
             freshResult && freshResult->snapshot && freshResult->snapshot->names.project == "After start" &&
             std::filesystem::exists(output / "After start-fresh.wav"), "a fresh worker delivers the new revision");
 
+    const auto earlier = queue.enqueue("alice", project, job("before-batch-cancel"));
+    const auto interrupted = queue.enqueue("alice", project, job("during-batch-cancel"));
+    require(earlier && interrupted, "enqueue two members of a globally cancelled run");
+    const auto interruptedId = queue.snapshot().back().id;
+    std::stop_source stopBatch;
+    render::Control batchControl;
+    batchControl.stop = stopBatch.get_token();
+    bool stoppedAtSecond = false;
+    batchControl.progress = [&](render::JobId id, std::uint64_t written, std::uint64_t) {
+        if (id == interruptedId && written > 0 && !stoppedAtSecond) {
+            stoppedAtSecond = true;
+            stopBatch.request_stop();
+        }
+    };
+    std::async(std::launch::async, [&] {
+        require(render::lowerCurrentWorkerPriority(), "lower priority for the tracked batch cancellation fixture");
+        queue.run({}, std::move(batchControl));
+    }).get();
+    const auto retained = book.get("alice", earlier->id);
+    const auto cancelledMember = book.get("alice", interrupted->id);
+    require(stoppedAtSecond && cancelledMember && cancelledMember->state == control::JobState::Cancelled &&
+            queue.lastRun().members.at(0).result && queue.lastRun().members.at(0).result->framesWritten == 1024,
+            "tracked cancellation reaches the second member after the first rendered");
+    require(!std::filesystem::exists(output / "before-batch-cancel.wav") &&
+            !std::filesystem::exists(output / "during-batch-cancel.wav") &&
+            std::filesystem::exists(output / "After start-fresh.wav"),
+            "a tracked run-wide cancellation clears its batch and keeps earlier runs");
+    require(retained && retained->state == control::JobState::Cancelled,
+            "JobBook does not report a cancelled batch member as delivered");
+
     store->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.room','Tape Room','effect');"
                      "INSERT INTO device_chains(id,track_id) VALUES(1,9);"
                      "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'');");
@@ -189,11 +221,94 @@ void run() {
     for (const auto& entry : std::filesystem::directory_iterator(temp.path()))
         require(!entry.path().filename().string().starts_with(".adi-export-"), "the worker releases the batch snapshot");
 }
+
+void rawSqlFreshness(bool atNativeSync = false) {
+    test::TempDirectory temp("tracked_render", "raw_sql");
+    const auto path = temp.path() / "project.adi";
+    StoreError error{};
+    auto store = Store::createEmpty(path, error);
+    require(store && error == StoreError::Ok, "open the raw SQL freshness fixture");
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Old',48000);"
+                     "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                     "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(9,'master','Main',0);");
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "At capture"}};
+    const auto start = OpJournal(*store).commit(rename);
+    require(start.ok && !start.seqs.empty(), "establish the starting journal head");
+
+    const auto output = temp.path() / "out";
+    std::filesystem::create_directory(output);
+    control::JobBook book;
+    control::TrackedRenderQueue queue(book);
+    for (const bool rewrite : {false, true}) {
+        render::Job job;
+        job.project = path;
+        job.directory = output;
+        job.nameTemplate = rewrite ? "raw-change" : "unchanged";
+        job.endSample = 1024;
+        job.session = {2, 48000, 64};
+        const auto destination = output / (job.nameTemplate + ".wav");
+        const auto receipt = queue.enqueue("owner", store->projectUuid(), std::move(job));
+        require(receipt.has_value(), "queue a preview from the same journal head");
+
+        bool changed = false;
+        render::Control renderControl;
+        const auto rewriteProject = [&] {
+            if (changed) return;
+            SQLite::Database writer(media::pathUtf8(path), SQLite::OPEN_READWRITE);
+            SQLite::Transaction edit(writer);
+            writer.exec("UPDATE project SET name='After raw SQL' WHERE id=1;"
+                        "UPDATE tempo_map SET bpm=96 WHERE id=1;");
+            edit.commit();
+            changed = true;
+        };
+        std::async(std::launch::async, [&] {
+            require(render::lowerCurrentWorkerPriority(), "lower priority for the raw SQL fixture");
+            static thread_local decltype(rewriteProject)* editAtSync = nullptr;
+            if (rewrite && atNativeSync) {
+                editAtSync = &rewriteProject;
+                renderControl.publicationHooks.syncFile = [](const std::filesystem::path&) {
+                    (*editAtSync)();
+                    return std::error_code{};
+                };
+            } else {
+                renderControl.progress = [&](render::JobId, std::uint64_t written, std::uint64_t) {
+                    if (rewrite && written != 0) rewriteProject();
+                };
+            }
+            queue.run({}, std::move(renderControl));
+            editAtSync = nullptr;
+        }).get();
+
+        const auto completed = book.get("owner", receipt->id);
+        const auto& result = queue.lastRun().members.at(0).result;
+        require(changed == rewrite && OpJournal(*store).headSeq() == start.seqs.back() &&
+                store->db().execAndGet("SELECT bpm FROM tempo_map WHERE id=1").getInt() == (rewrite ? 96 : 120),
+                "the external raw SQL edit changes a render input without advancing the journal");
+        require(completed && result && result->snapshot && result->snapshot->journalHead == start.seqs.back() &&
+                result->snapshot->names.project == "At capture" && result->framesWritten == 1024,
+                "the worker staged the complete preview from the pinned start revision");
+        if (rewrite) {
+            require(completed->state == control::JobState::Failed && completed->conflict && result->projectStale &&
+                    !result->publication && !std::filesystem::exists(destination),
+                    atNativeSync ? "a raw SQL edit during native file sync marks the tracked preview stale before rename"
+                                 : "an external raw SQL edit marks the tracked preview stale and prevents publication");
+        } else {
+            require(completed->state == control::JobState::Completed && !completed->conflict && !result->projectStale &&
+                    result->publication && std::filesystem::exists(destination),
+                    "the same preview publishes when the running project is unchanged");
+        }
+    }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        run();
+        const std::string_view argument = argc == 2 ? argv[1] : "";
+        if (argument != "--raw-sql-freshness-only" && argument != "--raw-sql-native-sync-only") run();
+        if (argument != "--raw-sql-native-sync-only") rawSqlFreshness();
+        if (argument != "--raw-sql-freshness-only") rawSqlFreshness(true);
         std::puts("PASS -- tracked render ownership, cancellation, start revision and stale refusal");
         return 0;
     } catch (const std::exception& exception) {

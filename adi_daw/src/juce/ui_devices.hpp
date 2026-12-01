@@ -56,7 +56,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     static constexpr int kWidth = 58, kHeight = 54;
     std::int64_t device;
     std::string parameter;
-    controls::PrimaryMouseControl<juce::Slider> slider;
+    ValueSlider slider;
     controls::PrimaryMouseControl<juce::ToggleButton> toggle;
     juce::ComboBox menu;
     std::function<bool(const std::string &, engine::ParamEventKind, double)> parameterGesture;
@@ -66,6 +66,8 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
   private:
     bool gesture(engine::ParamEventKind, double);
     bool setOnce(double);
+    void openValueEntry(juce::juce_wchar);
+    device::ParameterTextValue parseValue(const juce::String &) const;
     bool layoutCardControl();
     void paintCardControl(juce::Graphics &);
     void refreshCardChoices();
@@ -78,6 +80,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     juce::Label name, value;
     const char *authoredHelp_ = nullptr;
     std::unique_ptr<ValueEntry> valueEntry_;
+    bool nativeEntry_ = false, sliderGestureOpen_ = false;
     int presentedMenuId_ = 0;
     std::int32_t menuSteps_ = 0;
     std::vector<std::string> menuLabels_;
@@ -498,6 +501,8 @@ class DeviceChainStrip final : public juce::Component,
     std::function<void()> pollParameterEdits;
     std::function<void(const void *, const std::vector<std::int64_t> &)> parameterDemand;
     std::function<bool(std::int64_t, const std::string &, engine::ParamEventKind, double)> gesture;
+    std::function<device::ParameterTextValue(const DevicePanelData &, const std::string &, const std::string &)>
+        parseParameterText;
     std::function<bool(std::int64_t, const std::string &, engine::ParamEventKind, double,
                        const engine::DeviceRuntimeToken &, std::uint64_t)> guardedGesture;
     std::function<bool(std::int64_t, const engine::ParameterPair &, engine::ParameterPairEvent,

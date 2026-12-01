@@ -764,6 +764,7 @@ bool ClapDevice::loadState(const std::string& role, const std::vector<std::uint8
     if (plugin_ == nullptr || stateExt_ == nullptr || stateExt_->load == nullptr ||
         role != "chunk") return false;
     const ReactivationGate::Hold hold(gate_);
+    invalidateMeasuredSilence();
     VecIn src(b);
     // ADR-0142: a plugin commonly answers a load with params.rescan(VALUES);
     // that answer is not the user's boundary. Both calls are main-thread.
@@ -796,6 +797,7 @@ bool ClapDevice::loadPresetFile(const std::string& path, std::string& error) {
     }
     if (glue_ != nullptr) (void)glue_->takePresetError();
     const ReactivationGate::Hold hold(gate_);
+    invalidateMeasuredSilence();
     const bool ok = ext->from_location(plugin_, CLAP_PRESET_DISCOVERY_LOCATION_FILE, path.c_str(), nullptr);
     std::string said = glue_ != nullptr ? glue_->takePresetError() : std::string();
     if (!ok || !said.empty()) {
@@ -966,6 +968,26 @@ std::string ClapDevice::paramText(const std::string& paramId,
     return buf;
 }
 
+ParameterTextValue ClapDevice::paramValueFromText(const std::string& paramId, const std::string& text) const {
+    const auto index = indexOfParamByText(paramId);
+    if (index < 0 || !plugin_ || !paramsExt_)
+        return {};
+    const auto at = static_cast<std::size_t>(index);
+    const auto& descriptor = params_[at];
+    double plain = 0;
+    if (!paramsExt_->text_to_value || !paramsExt_->text_to_value(plugin_, paramIds_[at], text.c_str(), &plain)) {
+        if (!descriptor.hasRealRange)
+            return {paramsExt_->text_to_value != nullptr, std::nullopt};
+        const auto numeric = parameterNumber(text, descriptor.unit);
+        if (!numeric)
+            return {true, std::nullopt};
+        plain = *numeric;
+    }
+    const auto span = descriptor.maxReal - descriptor.minReal;
+    const auto value = descriptor.hasRealRange && span > 0 ? (plain - descriptor.minReal) / span : plain;
+    return {true, std::isfinite(value) ? std::optional{std::clamp(value, 0., 1.)} : std::nullopt};
+}
+
 std::uint64_t ClapDevice::shapeEpoch() const noexcept {
     // The port changes the plug-in announced, and every activation that found
     // the 64-bit answer moved: the graph asked before that activation, so it
@@ -977,6 +999,10 @@ std::uint64_t ClapDevice::shapeEpoch() const noexcept {
 
 std::uint64_t ClapDevice::restartEpoch() const noexcept {
     return glue_ != nullptr ? glue_->unexplainedRestarts() : 0;
+}
+
+std::uint64_t ClapDevice::processWakeRevision() const noexcept {
+    return glue_ != nullptr ? glue_->processRequests() : 0;
 }
 
 std::uint64_t ClapDevice::stateEpoch() const noexcept {
@@ -1101,6 +1127,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // (`ReactivationGate`). Not before the early return, so a rebuild that
     // changes nothing here costs the device no block.
     const ReactivationGate::Hold hold(gate_);
+    invalidateMeasuredSilence();
     shapeSeen_ = shapeNow;
 
     if (activated_) {
@@ -1280,6 +1307,7 @@ bool ClapDevice::layoutMatches() const {
 void ClapDevice::release() {
     if (plugin_ == nullptr || !activated_) return;
     const ReactivationGate::Hold hold(gate_);   // as in `prepare`
+    invalidateMeasuredSilence();
     // The THIRD call site, and the one the guard audit found by arithmetic --
     // "stop_processing: guarded=2 calls=3" -- which I read and did not act
     // on. Counting is not checking. And stop is legal only while processing

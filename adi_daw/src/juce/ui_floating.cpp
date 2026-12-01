@@ -671,6 +671,7 @@ bool showAnalyzerWindow(FloatingHost &host, AdiRootComponent &root, std::int64_t
     }
     auto pane = std::make_unique<AnalysisPane>();
     pane->setSize(800, 420);
+    pane->view.applyInputSettings(root.commandSettings());
     const auto &settings = root.mixViewPanel.analysis.detail;
     pane->view.setClassicControls(settings.view.classicControls());
     pane->setMode(settings.mode());
