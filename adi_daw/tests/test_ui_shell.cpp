@@ -13836,6 +13836,24 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
           "and the notes are still in view");
     check(root.command(AppCommands::Undo), "undo the G3");
     root.frame();
+    // SC-237: Fold stays on when another clip is shown, and folds to that clip's notes.
+    check(submitter.submit(std::vector<OpRequest>{
+              op("clip.create", {{"id", 12}, {"track", 1}, {"kind", "midi"}, {"name", "Other"}, {"pos", 2 * bar}, {"length", bar}}, "Create clip"),
+              op("note.insert", {{"clip", 12}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 72}, {"vel", 90}}, "Add Note")}).ok,
+          "SC-237: a second clip with one C4");
+    root.frame();
+    check(ed.keyPressed(juce::KeyPress('f')) && ed.folded(), "SC-237: F folds the first clip");
+    canvas.mouseDoubleClick(pressAt(canvas, {static_cast<float>(geo.x(2 * bar)) + 20.f, static_cast<float>(laneTop(root, 1) + 30)}));
+    root.frame();
+    check(panel.clip() == 12 && ed.folded() && ed.keys.isFolded() && ed.keys.rowOf(72) == 0,
+          "SC-237: the other clip opens folded, to its own notes");
+    check(ed.keyPressed(juce::KeyPress('f')) && !ed.folded() && ed.keys.rowCount() == 128, "SC-237: F unfolds it");
+    canvas.mouseDoubleClick(pressAt(canvas, {static_cast<float>(geo.x(0)) + 20.f, static_cast<float>(laneTop(root, 1) + 30)}));
+    root.frame();
+    check(panel.clip() == 11 && !ed.folded() && ed.keys.rowCount() == 128 && panel.chooseGrid(15),
+          "SC-237: and the first clip opens unfolded again");
+    check(root.command(AppCommands::Undo), "undo the second clip");
+    root.frame();
 
     // Ctrl (Alt/Option on the Mac) and a drag copy: the original stays, the copy lands and is selected.
 #if JUCE_MAC

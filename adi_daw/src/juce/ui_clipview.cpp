@@ -2899,14 +2899,18 @@ void NoteEditor::resized() {
             }
             const auto length = std::max<std::int64_t>(textproj::kPPQ, to - from);
             time.fit(from, from + length + length / 24, area.getWidth(), false);
-            // Live opens on the notes; an empty clip opens around middle C.
-            folded_ = false;
+            // Live opens on the notes; an empty clip opens around middle C. Fold stays as the user
+            // left it and folds to the shown clip's notes (SC-237).
             insert_.reset();
             head_.reset();
-            keys.unfold(area.getHeight());
             keys.keyHeight = KeyTracks::kDefaultHeight;
-            const auto range = keyRange(every);
-            keys.show(range ? range->low : 60, range ? range->high : 71, area.getHeight());
+            if (folded_ && !every.empty()) {
+                setFold(true);
+            } else {
+                keys.unfold(area.getHeight());
+                const auto range = keyRange(every);
+                keys.show(range ? range->low : 60, range ? range->high : 71, area.getHeight());
+            }
         }
     }
     keys.clampScroll(area.getHeight());
