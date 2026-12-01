@@ -1,23 +1,60 @@
 # Finish queue
 
-Started from `origin/main` at `21e5aaab6637ca905edcdedcf6abc94c8e0b62eb`. Code goes on `basics/finish-chain`. Win reviews and lands the chain.
+Code is on `basics/finish-chain`, based on `origin/main` at `21e5aaab6637ca905edcdedcf6abc94c8e0b62eb`. Win reviews and lands the chain. The cumulative proof head is `af574a04163a3ae2101a8b48396bbe7bc5a00932`.
 
-| Row | Source | Integrated change | Proof |
+| Row | Source | Integrated change | Commit |
 | --- | --- | --- | --- |
-| SC-450 | `basics/test-chain-2` `d4ff06904`, with the Test and Integrate logs | Undo and Redo arrows, command state and Info text. Kept the open plug-in editor's Undo path and main's render polling. Added a fixture for editor-open and editor-closed arrow state. | Head `aede83de7136dd090b401de165910513eacfb52a`. Linux headless build and [Step 7 UI](https://github.com/arieladi/Adi/actions/runs/46722589631) in progress. |
-| SC-236 | `basics/midi-chain` `9d0446547`, `88a7e95b7`, `31f65c04c`, with the MIDI log | Legato extends the final notes to the range end, loop end or unlooped End marker. Updated the shell fixture to refresh after deleting the middle note, and made the undo assertions safe when history is absent. | Commit `f1a1addea`. Proof pending on the cumulative MIDI head below. |
-| SC-237 | `basics/midi-chain` `9d0446547` | Fold follows the editor into the next MIDI clip and uses that clip's pitches. Kept the clip-switch fixture. | Commit `177a42847`. Proof pending. |
-| SC-232 | `basics/midi-chain` `0e0b34eb3` | Persist the default-on Chase MIDI Notes switch (ADR-0203 d21). Appended command 29088 and updated the stable name, order check and three keymap fixtures. Kept main's Session MIDI handover with the Arrangement scheduler's chase control. | Commit `35fa1ac15`. Proof pending. |
-| SC-233 | `basics/midi-chain` `b193251fa` | Cut, Copy, Delete and Duplicate use note onsets in the edited clip's selected time. Copy preserves offsets from the start; Duplicate advances the selection. | Cumulative MIDI head `e658e9a03`. Dispatched both `ui.yml` and `ci.yml`. |
+| SC-450 | `basics/test-chain-2` `d4ff06904`; Test and Integrate logs | Undo and Redo arrows, command state and Info text. Preserve main's plug-in editor Undo path and render polling. The fixture now checks editor-open and editor-closed arrow state. | `84070f8e0` |
+| SC-236 | `basics/midi-chain` `9d0446547`, `88a7e95b7`, `31f65c04c`; MIDI log | Legato extends the final notes to the range end, loop end or unlooped End marker. Refresh the shell fixture after deleting the middle note and check the Undo step. | `6ffafe90d` |
+| SC-237 | `basics/midi-chain` `9d0446547` | Fold follows the editor into the next MIDI clip and uses that clip's pitches. | `b3ab2ef4e` |
+| SC-232 | `basics/midi-chain` `0e0b34eb3`; Wincheck log | Persist default-on Chase MIDI Notes (ADR-0203 d21). Append command 29088, extend the stable-name and title tables, order check and three keymaps. Preserve Session playback and adjust Arrangement chase. Rename the shadowed test variable from the Wincheck report, and rely on main's existing `/bigobj` for ProjectDocument. | `7fbe3ce73` |
+| SC-233 | `basics/midi-chain` `b193251fa` | Use note onsets in the edited clip's selected time. Copy preserves offsets from the start; Duplicate advances the range. | `17ea99da1` |
+| SC-189 | `basics/sc-374-held-mode-keys` `61faeea59`; Edit log | Drop one clip in the existing below-track target to create a track and clone its device chain. Capture live plug-in state first. Preserve move identity, remap envelopes and retain audio aliases. The mouse fixture checks move, copy and Undo. | `e8bd21e03` |
+| SC-363 | `d3022a429` | Set or clear Song Start from a locator or loop brace. Exercise both menus while retaining main's locator, recording and playback behavior. | `710a9b77c` |
+| SC-365 | `c742cf668`, `e37f58321` | Give locator labels the saved colour and use main's existing multi-row palette. Check the selected swatch, persisted colour and Undo. | `8c8bdc540` |
+| SC-371 | `8f65cd9e8`, `5f51a7d20`; main `05b5fefa3` | Main already selects locators with mappable Previous and Next commands and tests Delete. The Live 12 reading in SC-371 specifies no default keys, so main's IDs and bindings stand. | Main |
+| SC-372 | `6725df556`, `a823ea400`, `83c760568`, `d216c17a2` | Menu and Shift+F10 open the selection's menu. Escape cancels a drag before moving focus to a track title. Main's Left and Right folding stays in place. Clip Panels is command 29089. Keep existing field editors and the context-menu hook in the software peer regression. | `82a9343ee` |
+| SC-373 | `26f2d2d06`, `cab383214` | Ctrl+Space on PC and Option+Space on Mac play the selection to its exact end. Preserve main's loop and punch handling, Session handover, async Warp priming and render admission. The graph probe checks the boundary inside a buffer. | `6a47883b1` |
+| SC-374 | `0b1ac69a3` | Holding A restores the prior Automation Mode after release. A short tap keeps the new state. Main's held B path already restores Draw and Trim. | `43c4d75f8` |
+| SC-188 | `basics/sc-188-latest-clipboard` `cf5b9e1f8`, `61b85200f` | The latest successful clip, time, track, envelope, note or device copy owns Paste. A refused note Cut keeps the previous copy, and SC-233 still works on a time selection. | `796d00a4d` |
+| SC-169 | `basics/sc-169-pre-upgrade-copy` `39241218d`; ADR-0258 d9 and ADR-0278 d9/d16 | Compare the pre-upgrade reader and writer to the leased file at open, snapshot and publication. Preserve commit-only WAL reads and main's copy-before-DDL migration. The replaced-file probes use a real schema 1.23 song and exercise the 1.24 fade boundary. | `f941af56c` |
+| SC-252 | `basics/sc-252-empty-candidate` `501e5999f`; Routing log | Archive overwritten concrete audio aliases independently of the original. Check the main lane, archived audio, Undo and Redo. | `09290e3db` |
+| SC-253 | `e6d1d5bef`, `4d2d33508`, `7b850adb0`, `377a0ab43`, `0614f17dd` | Header Delete targets only its take lane, including on repeat. Restore the count and Insert controls, match their painted hit areas, and register Show and Insert aliases at IDs 29091–29092. The empty-lane guard extends main's existing implementation. | `e92dbdf88` |
+| SC-261 | `f26e1d35a`, `e01a309be`, `27a88fde7`, `98435aa65` | Revalidate Main and Cue menu selections against the current hardware. Route compatible selected Audio To tracks in one checked edit. Use pointer traversal in the published Cue control batch. Main already carries the physical-channel policy (`25c80ab59`) and pointer traversal in both Cue voice loops (`100e74e36`). | `4d1e20157` |
+| SC-269 | `basics/sc-269-main-candidate` `92a071309` | Retain compensation history on routes excluded during Resampling. Check precision and exclusion transitions. | `1c2e25ce0` |
+| SC-276 | `basics/sc-276-monitor-candidate` `30c8780f2`, `038ac1f4d` | Hold the MIDI input snapshot through enqueue so retirement cannot race the transfer. Main already implements the Auto-monitor raw-pointer search (`846bfa5bc`). | `0bd7c95ba` |
+| SC-404 | `basics/sc-404-main-epoch-candidate` `98b49cb04`, `0316a5812` | Retry failed note-off and pedal releases on the exact output before fresh packets. Pin the feed epoch for a whole block. Fake outputs cover reconnects and equal display names. | `af574a041` |
 
-SC-447 `9c9947fbf` stays outside the chain. Main writes the measured audio gap and continues the take (ADR-0271 d13–d14). The SC-27 MIDI loop-recording commits stay outside this pass. Main carries MIDI loop recording under ADR-0272 d4.
+Main already carries the SC-186 fragment repair (`fcae7a1bd`), SC-187 Insert Silence prompt (`c6c708645`), and SC-354 Add Locator behavior. SC-447 `9c9947fbf` stays outside the chain because ADR-0271 d13–d14 rules that a measured gap is written and the take continues. The SC-27 MIDI loop-recording commits stay outside this pass because main carries MIDI loop recording under ADR-0272 d4.
+
+## Proof
+
+- The current Linux GCC Debug build registers 387 headless suites with Pd, WTS-01 and the agent helper enabled. Full CTest and the separate JUCE shell run are building at the cumulative head. A registered count is not a pass count.
+- [Step 7 UI, cumulative head](https://github.com/arieladi/Adi/actions/runs/46726564738) and [DAW CI, cumulative head](https://github.com/arieladi/Adi/actions/runs/46726572761) were dispatched for the same SHA. Read the Windows `ADI_WERROR=ON` GUI job and both Linux results before requesting a PR.
+- [First SC-450 Windows job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877198) failed at build, with zero suites run. The GitHub API reported exit 2. The redirected compiler log was blocked in Cloud. A shadowing name in the new code and the separately documented SC-232 test shadowing name were corrected in the current chain. The first run alone does not identify the Windows compiler diagnostic.
+- Linux compiler preflights passed the integrated Session, transport, ProjectDocument, track image, store, project files, migration and recording test translation units. The earlier UI preflight caught a duplicate declaration in SC-372 and the migration fixture's deduced return type. Both were corrected. The integrated arrangement, clip editor, app and shell fixture then passed their individual preflights before the last routing changes.
+- Cloud setup smoke on the original SC-450 head created and opened a schema 1.24 project and reported 28 integrity checks, zero errors and zero warnings. The Node helper ran 15/15. The schema, op, layout, CI and parity validators passed.
 
 ## For win
 
-- SC-232. The MIDI log places the command beside Delay Compensation provisionally. Check Live 12's Options menu order and chase-off behavior at a loop wrap when a reference installation is available.
-- SC-277. The candidate stages two additive tables. `track_inputs` stores the destination track, source track and Pre FX, Post FX or Post Mixer tap. `track_outputs` stores Sends Only or No Output. Reserve one format minor and add both tables to the canonical schema and migration before taking the branch.
-- SC-406. Reserve a format step for MIDI output routing to persist the optional paired `mpeZone` (lower or upper) and `mpeMembers` (1–15) with the hardware destination. Define legacy defaults and reader compatibility for the route JSON. The candidate also applies the chosen zone to open plug-in instances.
+- SC-232. The MIDI log places the command beside Delay Compensation provisionally. Check Live 12's Options menu order and chase-off behavior at a loop wrap when the reference installation is available.
+- SC-253. This chain preserves main's combined Automation and take lane display. The Routing log asks whether Live's exit from Automation Mode on Show/Insert should supersede it.
+- SC-269. The candidate restores compensation history across the excluded route. The Routing log separately identifies the placement of a Resampling take with nonzero Main-path latency, including punch and loop boundaries.
+- SC-277. Reserve a format minor for `track_inputs` (destination, source track, and Pre FX, Post FX or Post Mixer tap) and `track_outputs` (Sends Only or No Output). Put the staged DDL in the canonical schema and migration. The Routing log also describes the separate nonexclusive MIDI routing and post-effects MIDI delivery gaps.
+- SC-406. Reserve a format step for the existing MIDI output route's CBOR `channel_map` to persist the optional paired `mpeZone` (lower or upper) and `mpeMembers` (1–15) with the hardware destination. Specify how earlier readers handle the added fields. The Routing log also asks for project-owned per-device zone storage when compatible plug-ins need independent settings across reopen.
+
+## Outside review WIP
+
+Compared `b33d59e00` with main. Main already incorporates the outside review's runtime fixes:
+
+- Recording discard releases its ownership lock before removing the folder (`b93390872`, with shared-preview cleanup in `96ba72860)). Recording recovery scans use UTF-8 and ignore unrelated Unicode entries, with tests at both directory levels. Startup matches a requested project's file identity when finding interrupted takes.
+- Backup restore checks directory identity on case-insensitive volumes (`f4d18439d`). Main checks the migration copy's folder by filesystem identity. Old Linux filesystem magic constants and direct headers are supplied on platforms that need them.
+- Missing Main Out stays off unrelated outputs (`25c80ab59`), and Main already uses pointer traversal for Cue voices (`100e74e36`) and MIDI Auto monitoring (`846bfa5bc`). First-open MIDI ports are published to the window and the first device processor is connected to the MIDI output feed.
+- Main sorts Favorites during a plug-in scan (`a2b0648e2`), imports MIDI files activated in Browser Places, refreshes open Undo History after a snapshot, and refreshes Current Project after Collect All and Save (`0bf77b33d`, with tests including `bb6f022bd`).
+- Main dims Show Take Lanes where there are none (`02816c4c5`), removes misleading sort flags on Project Files columns (`945d7e2c6`), and restores a hidden Browser when Settings enables Info View (`fcf37e6e6`). Portable test paths and header fixes are already included, including `d8c8467cf`.
+
+No runtime finding from that WIP required applying the parked commit. The cumulative runs cover the inherited regression fixtures where registered.
 
 ## Resume
 
-The first five fixes are committed and published through `e658e9a03`. Wait for the first Windows UI job and the cumulative MIDI UI and CI jobs and read their counts. The next code item is the edit queue, beginning with SC-189 and the held-mode branch. Main already has fragmentary-bar repair, the Insert Silence prompt, and its own implementation of the two locator command IDs. Compare the remaining effects against main before applying them. Then take SC-188, SC-169, and the allowed routing candidates in the requested order.
+The requested code chain is published at `af574a04163a3ae2101a8b48396bbe7bc5a00932`. Linux proof is running in `/workspace/Adi`, where the working checkout is on this head. Read the CTest results and the exact GitHub jobs above, repair any integration failures in their owning commits, and record passed and failed counts. Mark **PR requested** with the exact head after proof. Win lands it.
