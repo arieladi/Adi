@@ -1,6 +1,6 @@
 # Finish queue
 
-Code is on `basics/finish-chain`, based on `origin/main` at `21e5aaab6637ca905edcdedcf6abc94c8e0b62eb`. Win reviews and lands the chain. The cumulative proof head is `fe67fd937f25649c284393c03a21873e6b3056c8`.
+Code is on `basics/finish-chain`, based on `origin/main` at `21e5aaab6637ca905edcdedcf6abc94c8e0b62eb`. Win reviews and lands the chain. The cumulative proof head is `b732dfd3b741b95b2d123c92100bf29a5c5695aa`.
 
 | Row | Source | Integrated change | Commit |
 | --- | --- | --- | --- |
@@ -16,27 +16,29 @@ Code is on `basics/finish-chain`, based on `origin/main` at `21e5aaab6637ca905ed
 | SC-372 | `6725df556`, `a823ea400`, `83c760568`, `d216c17a2` | Menu and Shift+F10 open the selection's menu. Escape cancels a drag before moving focus to a track title. Main's Left and Right folding stays in place. Clip Panels is command 29089. Keep existing field editors and the context-menu hook in the software peer regression. | `82a9343ee` |
 | SC-373 | `26f2d2d06`, `cab383214` | Ctrl+Space on PC and Option+Space on Mac play the selection to its exact end. Preserve main's loop and punch handling, Session handover, async Warp priming and render admission. Keep the existing Count-In reset call unambiguous. The graph probe checks the boundary inside a buffer. | `796f77ad1` |
 | SC-374 | `0b1ac69a3` | Holding A restores the prior Automation Mode after release. A short tap keeps the new state. Main's held B path already restores Draw and Trim. | `9b51da28b` |
-| SC-188 | `basics/sc-188-latest-clipboard` `cf5b9e1f8`, `61b85200f` | The latest successful clip, time, track, envelope, note or device copy owns Paste. A refused note Cut keeps the previous copy, and SC-233 still works on a time selection. | `bdaa69eb4` |
-| SC-169 | `basics/sc-169-pre-upgrade-copy` `39241218d`; ADR-0258 d9 and ADR-0278 d9/d16 | Compare the pre-upgrade reader and writer to the leased file at open, snapshot and publication. Preserve commit-only WAL reads and main's copy-before-DDL migration. The replaced-file probes use a real schema 1.23 song and exercise the 1.24 fade boundary. | `252b7e087` |
-| SC-252 | `basics/sc-252-empty-candidate` `501e5999f`; Routing log | Archive overwritten concrete audio aliases independently of the original. Check the main lane, archived audio, Undo and Redo. | `99eda226a` |
-| SC-253 | `e6d1d5bef`, `4d2d33508`, `7b850adb0`, `377a0ab43`, `0614f17dd` | Header Delete targets only its take lane, including on repeat. Restore the count and Insert controls, match their painted hit areas, and register Show and Insert aliases at IDs 29091–29092. The empty-lane guard extends main's existing implementation. | `8e3b540e1` |
-| SC-261 | `f26e1d35a`, `e01a309be`, `27a88fde7`, `98435aa65` | Revalidate Main and Cue menu selections against the current hardware. Route compatible selected Audio To tracks in one checked edit. Use pointer traversal in the published Cue control batch. Main already carries the physical-channel policy (`25c80ab59`) and pointer traversal in both Cue voice loops (`100e74e36`). | `e39f4eaa8` |
-| SC-269 | `basics/sc-269-main-candidate` `92a071309` | Retain compensation history on routes excluded during Resampling. Check precision and exclusion transitions. | `cf89b94f4` |
-| SC-276 | `basics/sc-276-monitor-candidate` `30c8780f2`, `038ac1f4d` | Hold the MIDI input snapshot through enqueue so retirement cannot race the transfer. Main already implements the Auto-monitor raw-pointer search (`846bfa5bc`). | `762ef9f1d` |
-| SC-404 | `basics/sc-404-main-epoch-candidate` `98b49cb04`, `0316a5812` | Retry failed note-off and pedal releases on the exact output before fresh packets. Pin the feed epoch for a whole block. Fake outputs cover reconnects and equal display names. | `fe67fd937` |
+| SC-188 | `basics/sc-188-latest-clipboard` `cf5b9e1f8`, `61b85200f` | The latest successful clip, time, track, envelope, note or device copy owns Paste. A refused note Cut keeps the previous copy, and SC-233 still works on a time selection. The Device View fixture covers both directions of copy ownership. | `ded61b973` |
+| SC-169 | `basics/sc-169-pre-upgrade-copy` `39241218d`; ADR-0258 d9 and ADR-0278 d9/d16 | Compare the pre-upgrade reader and writer to the leased file at open, snapshot and publication. Preserve commit-only WAL reads and main's copy-before-DDL migration. The replaced-file probes use a real schema 1.23 song and exercise the 1.24 fade boundary. | `135064d7d` |
+| SC-252 | `basics/sc-252-empty-candidate` `501e5999f`; Routing log | Archive overwritten concrete audio aliases independently of the original. Check the main lane, archived audio, Undo and Redo. | `e0a6138f1` |
+| SC-253 | `e6d1d5bef`, `4d2d33508`, `7b850adb0`, `377a0ab43`, `0614f17dd` | Header Delete targets only its take lane, including on repeat. Restore the count and Insert controls, match their painted hit areas, and register Show and Insert aliases at IDs 29091–29092. The empty-lane guard extends main's implementation and the mapped key explains the refusal. | `e30414741` |
+| SC-261 | `f26e1d35a`, `e01a309be`, `27a88fde7`, `98435aa65` | Revalidate Main and Cue menu selections against the current hardware. Route compatible selected Audio To tracks in one checked edit. Use pointer traversal in the published Cue control batch. Main already carries the physical-channel policy (`25c80ab59`) and pointer traversal in both Cue voice loops (`100e74e36`). | `3173d9d11` |
+| SC-269 | `basics/sc-269-main-candidate` `92a071309` | Retain compensation history on routes excluded during Resampling. Check precision and exclusion transitions. | `c64bfd1ea` |
+| SC-276 | `basics/sc-276-monitor-candidate` `30c8780f2`, `038ac1f4d` | Hold the MIDI input snapshot through enqueue so retirement cannot race the transfer. Main already implements the Auto-monitor raw-pointer search (`846bfa5bc`). | `677dd6956` |
+| SC-404 | `basics/sc-404-main-epoch-candidate` `98b49cb04`, `0316a5812` | Retry failed note-off and pedal releases on the exact output before fresh packets. Pin the feed epoch for a whole block. Fake outputs cover reconnects and equal display names. | `b732dfd3b` |
 
 Main already carries the SC-186 fragment repair (`fcae7a1bd`), SC-187 Insert Silence prompt (`c6c708645`), and SC-354 Add Locator behavior. SC-447 `9c9947fbf` stays outside the chain because ADR-0271 d13–d14 rules that a measured gap is written and the take continues. The SC-27 MIDI loop-recording commits stay outside this pass because main carries MIDI loop recording under ADR-0272 d4.
 
 ## Proof
 
-- The current Linux GCC Debug build registers 387 headless suites with Pd, WTS-01 and the agent helper enabled. Full CTest and the separate JUCE shell run are building at the cumulative head. A registered count is not a pass count.
-- [Step 7 UI, cumulative head](https://github.com/arieladi/Adi/actions/runs/46727379724) and [DAW CI, cumulative head](https://github.com/arieladi/Adi/actions/runs/46727387824) were dispatched for the same SHA. Read the Windows `ADI_WERROR=ON` GUI job and both Linux results before requesting a PR.
+- The current Linux GCC Debug build registers 387 headless suites with Pd, WTS-01 and the agent helper enabled. Full CTest and the separate JUCE shell run are building at the cumulative head. A registered count is not a pass count. Eight focused suites passed in 16.52 seconds, 2,777 checks in total and zero failures. Migration 474, Cue 302, graph 291, recording 416, MIDI clips 763, transport 66, window state 207, note edits 258. The remaining two changes at this head touch only JUCE sources outside the headless build, so all eight executables match the current head's inputs.
+- [Step 7 UI, cumulative head](https://github.com/arieladi/Adi/actions/runs/46728035892) and [DAW CI, cumulative head](https://github.com/arieladi/Adi/actions/runs/46728044499) were dispatched for the same SHA. Read the Windows `ADI_WERROR=ON` GUI job and both Linux results before requesting a PR.
 - The earlier SC-450 head `aede83de7` passed the 27 Linux Step 7 UI suites. [Linux job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877427)
 - [First SC-450 Windows job](https://github.com/arieladi/Adi/actions/runs/46722589631/job/142911877198) failed at build, with zero suites run. The GitHub API reported exit 2. The redirected compiler log was blocked in Cloud. A shadowing name in the new code and the separately documented SC-232 test shadowing name were corrected in the current chain. The first run alone does not identify the Windows compiler diagnostic.
 - Linux compiler preflights passed the integrated Session, transport, ProjectDocument, track image, store, project files, migration and recording test translation units. The earlier UI preflight caught a duplicate declaration in SC-372 and the migration fixture's deduced return type. Both were corrected. The integrated arrangement, clip editor, app and shell fixture then passed their individual preflights before the last routing changes.
 - Cloud setup smoke on the original SC-450 head created and opened a schema 1.24 project and reported 28 integrity checks, zero errors and zero warnings. The Node helper ran 15/15. The schema, op, layout, CI and parity validators passed.
 
 ## For win
+
+- SC-372. Verify the physical Menu key on hardware. The software-peer fixture exercises the key state and the Shift+F10 route.
 
 - SC-232. The MIDI log places the command beside Delay Compensation provisionally. Check Live 12's Options menu order and chase-off behavior at a loop wrap when the reference installation is available.
 - SC-253. This chain preserves main's combined Automation and take lane display. The Routing log asks whether Live's exit from Automation Mode on Show/Insert should supersede it.
@@ -58,4 +60,4 @@ No runtime finding from that WIP required applying the parked commit. The cumula
 
 ## Resume
 
-The requested code chain is published at `fe67fd937f25649c284393c03a21873e6b3056c8`. Linux proof is running in `/workspace/Adi`, where the working checkout is on this head. Read the CTest results and the exact GitHub jobs above, repair any integration failures in their owning commits, and record passed and failed counts. Mark **PR requested** with the exact head after proof. Win lands it.
+The requested code chain is published at `b732dfd3b741b95b2d123c92100bf29a5c5695aa`. Linux proof is running in `/workspace/Adi`, where the working checkout is on this head. Read the CTest results and the exact GitHub jobs above, repair any integration failures in their owning commits, and record passed and failed counts. Mark **PR requested** with the exact head after proof. Win lands it.
