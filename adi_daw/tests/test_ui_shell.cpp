@@ -61,6 +61,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <future>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -34012,6 +34013,43 @@ void midiInputFeedCases() {
     check(std::any_of(got.begin(), got.end(), [](const Got &g) { return g.event.type == engine::EventType::NoteOn; }) &&
               got.size() <= MidiInputFeed::kMaxPerBlock,
           "the quiet port's note gets through in the same block as 900 messages from a busy port");
+
+    // Reopening a port may reset the Session immediately after publish returns.
+    // Its old opening's pending note must become visible before that reset.
+    feed.publish(std::span<const MidiInputFeed::Source>(sources.data(), 1));
+    keys.push(msg(190, 0x90, 63, 100));
+    std::promise<void> enqueueEntered, allowEnqueue, publishStarted, publishFinished;
+    auto entered = enqueueEntered.get_future();
+    auto allowed = allowEnqueue.get_future();
+    auto started = publishStarted.get_future();
+    auto finished = publishFinished.get_future();
+    bool sawAttack = false;
+    std::jthread audio([&] {
+        feed.pump(2400, 480, 48000, 191, [&](std::int64_t, const engine::Event &event, std::int64_t,
+                                                  std::uint64_t port) {
+            if (!sawAttack && event.type == engine::EventType::NoteOn && port == keyPort) {
+                sawAttack = true;
+                enqueueEntered.set_value();
+                allowed.wait();
+            }
+            return true;
+        });
+        if (!sawAttack)
+            enqueueEntered.set_value();
+    });
+    entered.wait();
+    const std::array<MidiInputFeed::Source, 1> reopened{{{&calm, 0, true, false, false, 7, keyPort}}};
+    std::jthread owner([&] {
+        publishStarted.set_value();
+        feed.publish(reopened);
+        publishFinished.set_value();
+    });
+    started.wait();
+    const bool publishedEarly = finished.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+    allowEnqueue.set_value();
+    audio.join();
+    owner.join();
+    check(sawAttack && !publishedEarly, "SC-276: a reopened input waits for events already read from the retired opening");
 }
 } // namespace
 // WTS-02's paint checks: the window painted whole and painted in 37-pixel strips agree within 4 per
