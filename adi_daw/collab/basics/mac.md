@@ -160,3 +160,123 @@ The Mac restarted at 11:06 local time and cleared the temporary checkout and bui
 **370 passed, 0 failed, 0 skipped.** Ran CTest with the native Debug configuration, JUCE off, Pd on, and acceptance enabled. WTS-01 session acceptance passed. The two suites labeled `performance` were excluded by the filter. Both `adi_agent_log_tests` and `adi_agent_runtime_tests` passed.
 
 The test executables and fixtures are in `~/Applications/ADI Director Test/Headless Tests 2026-11-30` (8.9 GiB). Removed the Release intermediates and headless compiler objects. Free disk after cleanup and testing was **11.6 GiB**.
+
+## Director test build, 1 December 2026
+
+Apple Silicon Mac, macOS 26.6.2, Xcode 27.0 / Apple Clang 21.0.0, CMake 4.3.3, Ninja 1.13.2.
+
+- **Commit tested:** `origin/main` at `21e5aaab6637ca905edcdedcf6abc94c8e0b62eb` ("Merge pull request #859 from arieladi/land/basics-1201a"). External code from `tools/fetch_external.sh --with-juce` (JUCE 9.0.5 `d60b7a780`, libpd 0.16.1 `ba0dc6326`).
+- **Build:** one Ninja tree, `CMAKE_BUILD_TYPE=Release`, `CMAKE_OSX_ARCHITECTURES=arm64`, `ADI_WITH_JUCE=ON`, `ADI_WITH_PD=ON`, `ADI_ACCEPTANCE=ON`. All 2,092 steps built. The app, every test suite and the VST3 proofs below come from that tree.
+- **App:** `~/Applications/ADI Director Test/ADI.app` replaced the 30 November app. arm64 only, 66,611,806 bytes (63.5 MiB). Its `Info.plist` sets `LSEnvironment` `ADI_HOME` to `~/Applications/ADI Director Test/Director Data 2026-12-01`, which was created empty. The bundle is re-signed ad hoc and `codesign --verify --deep --strict` passes. `Director Data 2026-11-30` and its two songs were left as they were. Not launched.
+- **For the director:** open `ADI.app` in that folder from Finder. Launching it this way picks up the new settings folder by itself. The first time this build opens a song saved by an earlier build, it upgrades the file from format 1.23 to 1.24. Before it does, it writes a copy named `Before upgrade from 1.23-<time>.adi` next to the song (`Store::copyBeforeMigration`, `kSchemaMinor = 24`).
+- **Space:** before building I deleted `Headless Tests 2026-11-30` (8.9 GiB of test programs and intermediates). Its CTest log and XML, plus the 30 November Release build log, are kept in `Previous Test Reports 2026-11-30`. Free space was 18 GiB before the build, so the build fit.
+
+### Headless suite
+
+`ctest -LE performance --parallel 8` registered 400 suites with JUCE and acceptance on. It excluded the two `performance` suites and included the 7 `pending` and 2 `acceptance` suites.
+
+**Run 1: 392 passed, 8 failed.** The 50× `adi_agent_log_tests` loop below ran at the same time. This was the first launch of every new binary, and the run took 397 s.
+
+| Suite | Its message |
+|---|---|
+| `adi_agent_log_tests` | `FAIL all three child writers append successfully` · `child first said: append 1 of 8 failed after 0 ms: the lock could not be opened or taken: last system error 2 (No such file or directory)` (the same for child second) · `FAIL competing processes lose no entries` · `FAIL every appended entry has a distinct chronological position` |
+| `adi_scan_self_test_tests` | `FAIL: positive control proves the actual helper loads the owned CLAP exactly once when explicitly scanned` · `FAIL: three unchanged actual-helper probes including reopen retain one module initialization` · `FAILED -- helper self-test: 16 checks, 2 failure(s)` |
+| `adi_audiogridder_transport_tests` | `subprocess.TimeoutExpired: ... adi_audiogridder_transport_tests 1 duplicate-binding timed out after 2 seconds` |
+| `adi_remote_session_tests` | `Catalogue runtime could not be loaded for the render. server #7: Fixture: Catalogue runtime [clap] uid org.adi.catalogue.runtime: server plug-in VST3-12ab: TCP operation timed out` · `render` child exit status 1 |
+| `adi_remote_tcp_playback_tests` | `actual = messages.get(timeout=8)` → `_queue.Empty` |
+| `adi_native_plugin_transport_tests` | `subprocess.TimeoutExpired: ... adi_native_plugin_transport_tests 1 loopback timed out after 2 seconds` |
+| `adi_native_plugin_host_tests` | `Native host test [clap] uid org.adi.test.native-host: server plug-in org.adi.test.native-host: TCP operation timed out` · `client` child exit status 1 |
+| `adi_play_render_tests` | `DISCOVERY_OPERATION {"error":"worker reaches adoption","passed":false}` (203.8 s) |
+
+**Rerun of those 8, one at a time:** 7 passed. Only `adi_agent_log_tests` failed again, with the same message. Its cause and fix are below.
+
+**Run 2, the whole suite again with nothing else running: 399 passed, 1 failed.** All 8 suites from run 1 passed, including `adi_agent_log_tests`. The run took 100 s.
+
+| Suite | Its message |
+|---|---|
+| `adi_ui_document_tests` | `FAIL the background Bounce starts loading from its pin before the source edit` |
+
+That check waits at most 10 s for the background render dispatch (`tests/test_ui_document.cpp:7168`). The suite then passed 5 of 5 runs on its own, in 19–21 s each. I did not change it.
+
+The seven first-run failures other than `adi_agent_log_tests` hit fixed 2–10 s budgets for a child or a TCP loopback. They all passed with nothing else running. They are timing failures under load, not reproduced failures. That macOS checks each new binary on its first launch would fit the slow first run, but I did not prove it.
+
+### a. Plug-in suites that had only run on Windows: PASS
+
+Each ran alone from the JUCE Release tree. The fixture `fixtures/ADI Expression Test.vst3` is built for macOS by `adi_test_vst3`.
+
+| Suite | Result | Output |
+|---|---|---|
+| `adi_vst3_key_tests` | **PASS** | `211 checks, 0 failures` |
+| `adi_vst3_scanner_tests` | **PASS** | `14 checks, 0 failures` |
+| `adi_play_render_tests` | **PASS** (18.5 s) | `PASS -- known VST3 identities and paths require no discovery during instance load` · `PASS -- persistent catalogue hydrates real VST3/CLAP without helper and fails closed on corrupt/blocked metadata` · `DISCOVERY_OPERATION {... "cold_vst3_classes":3, ... "passed":true}` · `DISCOVERY_REFRESH {... "passed":true}` · `ok -- 0.02 s rendered offline; master peak -18.1 dBFS`. Its usage text prints the line `FAILED -- plug-in discovery: plug-in catalogue does not exist` from a negative CLI case, and the suite passes. |
+| `adi_acceptance_wts01_vst3` | **PASS** | `WTS01 vst3: 0 FAIL` |
+| `adi_scan_self_test_tests` (built with `ADI_SCAN_WITH_VST3=1`) | **PASS** alone, FAIL in run 1 (above) | `SELF_TEST_PACKET {... "formats":["clap","vst3"] ...}` |
+| `adi_vst3_probe` (not a CTest) | **PASS** | `PASS -- 331 checks, 0 failure(s)` against the installed Surge XT VST3, including `state is byte-identical across a save/load/save round trip`, 610 parameters, and `JUCE editor: 19 checks, 0 failures` |
+| `adi_play --list --fixture` (not a CTest) | **PASS** | It lists all three fixture classes, `ADI Test Plain`, `ADI Test NoteExpr` and `ADI Test MPE`, from the built bundle. It also lists 44 installed VST3 entries out of `68 plugins`, and exits 0. |
+
+`adi_scanner_case_sequence_tests` also loads the VST3 fixture, but `CMakeLists.txt` builds it only `if(WIN32)`, so it cannot run on a Mac. The other suites that name `.vst3` (`adi_scan_cache`, `adi_scan_prune`, `adi_scan_catalogue`, `adi_browser_catalogue`, `adi_builtin_devices`, `adi_mix_document`, `adi_settings`, `adi_tracked_render_queue`, `adi_ui_shell`) only use synthetic paths. They load no VST3, and all of them passed in both full runs.
+
+### b. `adi_agent_log_tests` 50 times: FAIL, fixed on `mac/agent-log-create-race`
+
+The suite ran 50 times in a row on the `main` build while run 1 was going. **41 passed and 9 failed** (runs 4, 7, 9, 10, 20, 24, 32, 36 and 42). Every failure was the same: a child writer's first append fails at 0 ms.
+
+```
+[separate processes share one ordered timeline]
+  FAIL  all three child writers append successfully
+    child second: exited, exit code 3, signal 0, system error 0
+    child second said: append 1 of 8 failed after 0 ms: the lock could not be opened or taken: last system error 2 (No such file or directory), possibly left by an earlier step that succeeded
+  FAIL  competing processes lose no entries
+    16 entries: 8 from first, 0 from second, 8 from third
+  FAIL  every appended entry has a distinct chronological position
+FAIL -- 31 checks, 3 failure(s)
+```
+
+**Cause.** I added temporary logging to each step of `tryLock` (`src/adi/control/consent_file.cpp`). The call that fails is `openat(folder, "<hash>.sqlite.lock", O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_CREAT, 0600)`, and it returns `ENOENT`. The folder is already open and verified at that point, and nothing deletes the lock. A 30-line C program with no ADI code reproduces it. Three forked processes each open one new name with `O_CREAT` in a fresh folder per round:
+
+- With `O_NOFOLLOW`: 8 `ENOENT` in 10,000 rounds.
+- Without `O_NOFOLLOW`: 2 `ENOENT` in 10,000 rounds.
+- With `O_CREAT|O_EXCL`, then a plain open on `EEXIST`: **0 in 20,000 rounds.**
+
+So on macOS, a non-exclusive create that races another process creating the same name can fail as if the folder were missing.
+
+**Fix.** Branch `mac/agent-log-create-race`, commit `e33f35cb60830288c2bf8215a01d73d5b4bec9d7`, pushed, based on `21e5aaab6`. `openLockFile` creates the lock with `O_CREAT|O_EXCL`. On `EEXIST` it opens the existing file without `O_CREAT`. It retries, up to 32 times, if the file vanished between the two steps. Flags, mode and the ownership checks are otherwise unchanged. Windows is untouched.
+
+**Its test.** `adi_agent_log_tests` gains `[processes creating one lock file at the same instant]`. In each of 50 rounds, four children wait for the same agreed microsecond and then take the lock. Busy is fine; failing to open is not.
+
+- **Without the fix:** this check failed 3 of 3 runs, with 146–150 of 200 children reporting `the lock could not be opened: errno 2 (No such file or directory)`.
+- **With the fix, Release and `ADI_WERROR=ON`:** `adi_agent_log_tests` passed **50 of 50**. The other suites that use this lock also passed: `adi_consent_tests`, `adi_agent_runtime_tests`, `adi_app_control_tests`, `adi_control_mcp_tests`, `adi_loopback_bridge_tests`, `adi_plugin_admission_tests` and `adi_rpc_permissions_tests`.
+
+The fix is not on `main` yet, and the installed app is built without it.
+
+### c. `basics/navigation-log` "For win": Mac checks
+
+All navigation commits named there are in the tested `main`: `ec45f941`, `938217f0`, `bdb5ab59`, `7d303e7e`, `855ff7fe` and `c51e41a0`.
+
+Done without hands, on this Mac, from the same Release JUCE tree. The suites drive these features with synthesized JUCE events (wheel, magnify, ruler drags, locator keys, Delete, value controls, the spectrogram crosshair and Info box, the Clip View scale row and Note Editor themes):
+
+| Suite | Result |
+|---|---|
+| `adi_ui_shell_tests` | PASS in both runs |
+| `adi_ui_shared_analysis_tests` | PASS, `777 checks, 0 failures` |
+| `adi_ui_window_state_tests` | PASS, `207 checks, 0 failures` |
+| `adi_ui_document_tests` | PASS in run 1 and 5 of 5 alone; failed once in run 2 (see above) |
+
+These need the director's hands and eyes in `ADI.app`. I could not do them, because the director launches the app:
+
+1. Real trackpad pinch zoom at the pointer over lanes, track names, both rulers, the scrub area and Overview.
+2. Option-pinch resizing the track under the pointer.
+3. Control-wheel zooming at the pointer. Command-wheel zooming around the selection.
+4. With a real Mac mouse: one wheel notch zooms ×1.6, and Shift-wheel pans sideways and pauses Follow.
+5. Physical Cmd-click resetting a value control. Control-click opening context menus. Pressing or releasing Shift during a value drag.
+6. Pen-tablet cursor behaviour on value controls.
+7. Keyboard focus after the metronome menu opens a level editor.
+8. Pointer polling and Info box clicks over the compact spectrogram. The three new Clip View controls (Scale, Root, Name) at his display scale.
+9. In Live on his Mac, for Win: the scale chooser while Scale Mode is off, and the selection span after moving disjoint clips.
+
+The remaining items in that section are design notes and rulings for Win, not Mac checks.
+
+### Files and space after
+
+- `~/Applications/ADI Director Test/Build 2026-12-01` holds the test programs, fixtures and CTest files (5.8 GiB). Rerun it with `ctest --test-dir "…/Build 2026-12-01" -LE performance`. I deleted its object files, static libraries and the duplicate app bundle, and confirmed a suite still runs. I also removed the scratch fix build, the worktree, and the temporary logging in `consent_file.cpp`.
+- Logs are next to it: `ctest-full.log`/`.xml` (run 1), `ctest-rerun.log`, `ctest-full2.log`/`.xml` (run 2), `agent-log-50.log`, and `proofs/`.
+- **Free disk after: 11.9 GiB.**
