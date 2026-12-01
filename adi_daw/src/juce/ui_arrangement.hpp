@@ -763,28 +763,34 @@ class ArrangementPlayhead final : public juce::Component {
     void paint(juce::Graphics &g) override { g.fillAll(look::dropTarget); }
 };
 // Auto Fades (sheet fades-1, 1; ADR-0273 d6), as Cubase's: off by default, a short fade at every clip edge
-// applied only while playing and never stored on a clip; for the song, or for one track (which otherwise
-// follows the song). Its switch turns the three on or off together (fade in, fade out, crossfade); In and
-// Out are their lengths; the law is the crossfade's. Each change is one `arranger.setAutoFades`, one step
-// of Undo. Shown in a call-out from a track name's right-click.
+// applied only while playing and never stored on a clip; for the song, or for one track (which follows the
+// song until it has its own). Three switches, each its own field (the director's answer of 1 December): fade
+// in at clip starts, fade out at clip ends, crossfade where clips touch; In and Out are the lengths, the law
+// is the crossfade's. A track's box can give the track back to the song's setting. Each change is one
+// `arranger.setAutoFades`, one step of Undo. Shown in a call-out from a track name's right-click.
 class AutoFadesPanel final : public juce::Component {
   public:
     AutoFadesPanel(AdiRootComponent &, std::optional<std::int64_t> scope);
-    static constexpr int kWidth = 830, kHeight = 62;
+    static constexpr int kWidth = 830, kHeight = 90;
     void paint(juce::Graphics &) override;
     void resized() override;
     // What the store holds for this scope now, into the controls.
     void refresh();
     const AutoFadeSettings &settings() const noexcept { return settings_; }
     std::optional<std::int64_t> track() const noexcept { return track_; }
-    juce::ToggleButton on;
+    // A track's box: whether the track has Auto Fades of its own, or follows the song's.
+    bool trackHasOwn() const noexcept { return own_; }
+    juce::ToggleButton fadeInSwitch{"Fade in at clip starts"}, fadeOutSwitch{"Fade out at clip ends"},
+        crossfadeSwitch{"Crossfade where clips touch"};
     juce::TextEditor in, out;
     juce::ComboBox law;
+    juce::TextButton useSong{"Use the song's Auto Fades"}; // a track's box only
 
   private:
     AdiRootComponent &root_;
     std::optional<std::int64_t> track_;
     AutoFadeSettings settings_;
+    bool own_ = false;
     void commit(AutoFadeSettings next);
     void commitLength(juce::TextEditor &, double AutoFadeSettings::*field);
 };

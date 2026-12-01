@@ -2039,16 +2039,22 @@ bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeA
 }
 AutoFadesPanel::AutoFadesPanel(AdiRootComponent &root, std::optional<std::int64_t> scope)
     : root_(root), track_(scope) {
-    on.setButtonText("Off");
-    on.onClick = [this] {
-        auto next = settings_;
-        next.fadeIn = next.fadeOut = next.crossfade = on.getToggleState();
-        commit(next);
+    // Each switch writes its own field and leaves the other two as they are.
+    const auto wire = [this](juce::ToggleButton &button, bool AutoFadeSettings::*field) {
+        button.onClick = [this, &button, field] {
+            auto next = settings_;
+            next.*field = button.getToggleState();
+            commit(next);
+        };
+        addAndMakeVisible(button);
     };
-    for (auto *field : {&in, &out}) {
-        field->setJustification(juce::Justification::centred);
-        field->setSelectAllWhenFocused(true);
-        addAndMakeVisible(*field);
+    wire(fadeInSwitch, &AutoFadeSettings::fadeIn);
+    wire(fadeOutSwitch, &AutoFadeSettings::fadeOut);
+    wire(crossfadeSwitch, &AutoFadeSettings::crossfade);
+    for (auto *box : {&in, &out}) {
+        box->setJustification(juce::Justification::centred);
+        box->setSelectAllWhenFocused(true);
+        addAndMakeVisible(*box);
     }
     in.onReturnKey = in.onFocusLost = [this] { commitLength(in, &AutoFadeSettings::inMilliseconds); };
     out.onReturnKey = out.onFocusLost = [this] { commitLength(out, &AutoFadeSettings::outMilliseconds); };
@@ -2059,8 +2065,15 @@ AutoFadesPanel::AutoFadesPanel(AdiRootComponent &root, std::optional<std::int64_
         next.law = law.getSelectedId() == 2 ? AutoFadeLaw::EqualGain : AutoFadeLaw::EqualPower;
         commit(next);
     };
-    addAndMakeVisible(on);
     addAndMakeVisible(law);
+    // A track back to the song's setting: its own row cleared, one step of Undo.
+    useSong.onClick = [this] {
+        if (track_ && own_)
+            root_.submitEdits({setAutoFades(track_, std::nullopt)});
+        refresh();
+    };
+    addChildComponent(useSong);
+    useSong.setVisible(track_.has_value());
     setSize(kWidth, kHeight);
     refresh();
 }
@@ -2068,15 +2081,19 @@ void AutoFadesPanel::refresh() {
     try {
         const auto configuration = readAutoFades(root_.editStore());
         settings_ = track_ ? configuration.forTrack(*track_) : configuration.project;
+        own_ = track_ && configuration.tracks.contains(*track_);
     } catch (const std::exception &) {
         settings_ = {};
+        own_ = false;
     }
     const auto ms = [](double value) { return juce::String(value, value == std::floor(value) ? 0 : 1) + " ms"; };
-    on.setToggleState(settings_.enabled(), juce::dontSendNotification);
-    on.setButtonText(settings_.enabled() ? "On" : "Off");
+    fadeInSwitch.setToggleState(settings_.fadeIn, juce::dontSendNotification);
+    fadeOutSwitch.setToggleState(settings_.fadeOut, juce::dontSendNotification);
+    crossfadeSwitch.setToggleState(settings_.crossfade, juce::dontSendNotification);
     in.setText(ms(settings_.inMilliseconds), false);
     out.setText(ms(settings_.outMilliseconds), false);
     law.setSelectedId(settings_.law == AutoFadeLaw::EqualGain ? 2 : 1, juce::dontSendNotification);
+    useSong.setEnabled(own_);
     repaint();
 }
 void AutoFadesPanel::commit(AutoFadeSettings next) {
@@ -2092,7 +2109,8 @@ void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettin
     commit(next);
 }
 void AutoFadesPanel::paint(juce::Graphics &g) {
-    // The sheet's box: its title with the dot of an addition, what it is, and the row of controls.
+    // The sheet's box: its title with the dot of an addition, what it is, the three switches, then the
+    // lengths and the law.
     const auto r = getLocalBounds().toFloat();
     g.setColour(look::panel);
     g.fillRoundedRectangle(r, 6.f);
@@ -2105,23 +2123,28 @@ void AutoFadesPanel::paint(juce::Graphics &g) {
     g.drawText("Auto Fades", 24, 8, 80, 16, juce::Justification::centredLeft);
     g.setColour(look::textFaint);
     g.setFont(look::font(look::fontSmall));
-    g.drawText(track_ ? "three switches: fade in, fade out, crossfade; for this track"
-                      : "three switches: fade in, fade out, crossfade; for the song or for one track",
-               104, 8, 520, 16, juce::Justification::centredLeft);
+    const juce::String scope = !track_ ? "for the song or for one track"
+                               : own_  ? "for this track alone"
+                                       : "for this track, which follows the song's until one is changed";
+    g.drawText("three switches: fade in, fade out, crossfade; " + scope, 104, 8, 600, 16,
+               juce::Justification::centredLeft);
     g.setColour(look::textDim);
     g.setFont(look::font(look::fontBody));
-    g.drawText("In", 88, 33, 16, 18, juce::Justification::centredLeft);
-    g.drawText("Out", 172, 33, 26, 18, juce::Justification::centredLeft);
+    g.drawText("In", 12, 61, 16, 18, juce::Justification::centredLeft);
+    g.drawText("Out", 96, 61, 26, 18, juce::Justification::centredLeft);
     g.setColour(look::textFaint);
     g.setFont(look::font(look::fontSmall));
-    g.drawText("A tiny fade at every clip edge, only while playing; never stored on the clip.", 388, 33,
-               getWidth() - 396, 18, juce::Justification::centredLeft);
+    g.drawText("A tiny fade at every clip edge, only while playing; never stored on the clip.", 312, 61,
+               getWidth() - 320, 18, juce::Justification::centredLeft);
 }
 void AutoFadesPanel::resized() {
-    on.setBounds(12, 33, 66, 18);
-    in.setBounds(104, 33, 58, 18);
-    out.setBounds(198, 33, 58, 18);
-    law.setBounds(266, 33, 110, 18);
+    fadeInSwitch.setBounds(12, 33, 168, 18);
+    fadeOutSwitch.setBounds(188, 33, 168, 18);
+    crossfadeSwitch.setBounds(364, 33, 200, 18);
+    useSong.setBounds(getWidth() - 212, 31, 200, 22);
+    in.setBounds(30, 61, 58, 18);
+    out.setBounds(124, 61, 58, 18);
+    law.setBounds(192, 61, 110, 18);
 }
 namespace {
 constexpr std::array<const char *, 6> kFadeShapeNames{"Linear", "Equal power", "Slow start", "Fast start", "S-curve",
