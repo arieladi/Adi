@@ -197,7 +197,13 @@ void CueControlBatch::captureLatencies(std::map<const Node*, std::int32_t>& capt
     }
 }
 void CueControlBatch::apply() const noexcept {
-    for(const auto& entry:entries_)entry.apply(entry.target,entry.image);
+    // The graph applies this published batch during the audio callback.
+    const auto* entries=entries_.data();
+    const auto count=entries_.size();
+    for(std::size_t i=0;i<count;++i) {
+        const auto& entry=entries[i];
+        entry.apply(entry.target,entry.image);
+    }
 }
 std::shared_ptr<const CueControlBatch> CueMonitor::prepareControls(const rows::Model& model,const CueSettings& settings,
     const std::shared_ptr<StripAutomation>& automation,bool enabled) const {

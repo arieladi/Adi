@@ -1200,6 +1200,7 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t stoppedSetLocatorTick() const noexcept;
     bool restoreHistoryHead(std::optional<std::int64_t> head);
     bool quantizeArrangement();
+    std::vector<const rows::Track *> audioOutputSources(const rows::Model &, std::int64_t clicked) const;
     bool restoreHistory(const std::function<History::Result()> &, const std::function<bool()> &reload);
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
