@@ -5,7 +5,8 @@ The window seat builds the Export page from the three agreed sheets
 export the file in ADI's own Browser (ADR-0275 d3). The order is the director's: sheet 1 whole, then sheet 2's
 four columns and presets without the command line. Sheet 3 and the command line wait for the engine.
 
-Chain: `basics/export-page-chain`. This log: `basics/export-page-log`.
+Chains: `basics/export-page-chain`; since 1 December, stacked on it, `basics/fade-controls-chain` (the fade
+system's window controls, item 2 of that day's list). This log: `basics/export-page-log`.
 
 | SC | Branch and head | What changed | How it was proved | State |
 |---|---|---|---|---|
@@ -15,9 +16,17 @@ Chain: `basics/export-page-chain`. This log: `basics/export-page-log`.
 | — | `basics/export-page-chain` @ `11c0bfb9a`, `62f6386a4` | **Merges of main**: #853 (the export-safety follow-ups) and main at `787c4ebe3` (#854 to #857). The page keeps the safety work: the owner's admission check given to the page and first under "Before it starts", every track a batch asks for admitted (`batchAdmissionTracks`), Selected Tracks Only for a hardware-MIDI-only track, the doors closed to edits and saves while an export runs, delivery settled only after the cancellation and rollback checks. | The full headless suite and the window suites (below). | PR requested |
 
 | — | `basics/export-page-chain` @ `cd300a515` (merge `a699f8d1b`, fix `cd300a515`) | **Left out of the last landing: MSVC `/W4 /WX` stopped on C4456** in `tests/test_ui_shell.cpp` (`exportPage`): the Show in Browser check (`f02378f2f`) named its file `exported`, hiding the function's `std::optional<ExportChoices> exported`. The file is now `inPlace`. **Merge of main at `21e5aaab6`** (#859: the export-safety, saving, navigation and recording chains), two conflicts, both sides kept: in `src/adi/render/queue.cpp` main's `unavailableDevices` (its `Control`, the bypass only for a foreground export with a warning handler) over this chain's `forEachUnavailable`, which `unavailableForExport` still shares; in `src/juce/ui_main.cpp` `beginAudioExport`, main's lease taken by the document's `beginExport` and this chain's `rendering` flag. | Linux, the whole tree, the full headless suite and the window suites (below). Windows: the repository's Step 7 UI workflow, dispatched on `cd300a515` (run 46677258054): MSVC 19.4 with `/W4 /WX` built the shell and every window suite, the 27 window tests passed, the four Export checks in the real program passed, the native window smoke passed. | PR requested |
+| — (ADR-0273 d3, d6, d9; ADR-0275 d4; ADR-0278 d9) | `basics/fade-controls-chain` @ `a4092f49a` (the controls `a6f15d4ef`, an MSVC fix `a4092f49a`; on `basics/export-page-chain` @ `cd300a515`) | **The fade system's window controls,** from the agreed sheets fades-1 and fades-3, with the engine's existing ops. **The clip's volume curve on the clip** (fades-3, 1), where its line is shown (the clip's button, Alt+Shift+V): a click on the line adds a point where the level already is, and the drag goes on with it; a drag on a point moves it in time and level, between its neighbours; a double-click removes it; Alt and a drag on a stretch between two points bends it, up louder; Ctrl (Cmd) and a drag draws freehand, replacing the points under the stroke; a dot on each point; the waveform follows while dragging; Escape cancels. **Auto Fades** (fades-1, 1): the sheet's box (switch, In, Out, equal power or equal gain) in a call-out from a track name's right-click: "Auto Fades..." for the song, "Auto Fades on This Track..." for the track, which otherwise shows the song's. **The fade editor's curve** (fades-1, 3): a double-click on a fade opens it for the selected clips with that fade; points added, moved, removed and bent as on the clip; the six shape tiles; a fade with no shape of its own starts from the curve it plays, so any fade can now take points; Done writes all clips. Each gesture is one step of Undo (`clip.setVolumeEnvelope`, `arranger.setAutoFades`, one `clip.setFades` batch on Done). | `clipVolumeCurveVisibility` in `adi_ui_shell_tests`: each curve gesture is one step and its Undo; Escape writes nothing; the bend raises the line and moves no point; the dots at a clip's first and last frames; the Auto Fades box at its sheet size, each change one step by Undo and Redo, a typed non-time refused, the track's own beside the song's; the fade editor opened by a double-click, its points, tiles, Done in one step, Cancel and a side without a fade writing nothing. The full headless suite and the window suites (below); MSVC by the Windows workflow: at `a6f15d4ef` (run 46687542215) it stopped on C4458 (a local `last` hiding the canvas's member), fixed at `a4092f49a`: run 46690603357, MSVC with `/W4 /WX`, green on the build, the 27 window tests, the four Export checks and the native smoke. | PR requested |
 Files of other seats touched: `src/adi/render/queue.cpp` and `queue.hpp` (engine: `unavailableForExport`, the
 render's own filter for unavailable plug-ins), `src/adi/ui/export_choices.hpp` and `export_preferences.hpp`
 (export), `src/juce/ui_browser.cpp` and `.hpp` (the Browser: `revealExported`).
+
+## Proof of the fade controls (1 December)
+
+Linux, the same build as below, at `a6f15d4ef`: the whole tree built; `ctest -LE performance` with `DISPLAY` unset
+passed **374 of 375** in 542 s, all **21 window suites** among them, the one failure the same check 6b. At
+`a4092f49a` (one function's two flags renamed) the 21 window suites passed again. Windows: run 46690603357 at
+`a4092f49a`, green (the row). The chain lands after `basics/export-page-chain`, on which it stands.
 
 ## Proof at `cd300a515` (1 December)
 
@@ -85,6 +94,45 @@ Win shows the director the built page beside the sheets. Nothing further departs
 18. **The page is 1872 wide and 690 tall on the advanced side,** with its buttons under the columns where the
     sheet draws the command line (not built, by order). The window centres again on ADI's and stays on its screen.
 
+## The fade controls: where they depart from the sheets, and what is not built
+
+Built from fades-1 (parts 1 and 3) and fades-3 (part 1). Nothing else of the sheets' look was changed.
+
+1. **Auto Fades is reached from a track name's right-click,** in a call-out holding the sheet's box. The sheet
+   draws the box inside its picture of the Arrangement, with no entry to it; sheet 2 names the track's entry
+   "Fades on this track..." for a different page (a fade chosen for every clip, ticked for later clips), which
+   is not built. The two entries are "Auto Fades..." (the song) and "Auto Fades on This Track...".
+2. **The box's one switch turns all three on or off** (fade in, fade out, crossfade), as drawn; the sheet's own
+   line says "three switches", and the engine keeps three. See "For win".
+3. **The fade editor is 520 tall, not 646,** holding only what is built: the Fade In and Fade Out tabs, the
+   clip-count note, the curve with its points, the six shape tiles, Cancel and Done. **Not built:** the
+   Crossfade tab and its strip (both curves, equal power or gain, Link lengths, Mirror, Slide the cut), Length
+   and its unit, "Shared across clips", the Curve slider, Presets (Save, Delete), "Make this the fade new fades
+   start from", "Hear it while you change it", the clip's sound behind the curve, and the length's label.
+4. **Undo's names** are the window's: "Add Volume Point", "Move Volume Point", "Delete Volume Point", "Bend
+   Volume Curve", "Draw Volume Curve", "Change Fade Shape", and the engine's "Set Auto Fades".
+5. **Not built from fades-3:** part 2 (selected points with Move all, Scale, Tilt, Scale around the middle,
+   Stretch in time; a stretch of time lifted with ramps; snapping from hit to hit) and part 3's gestures on many
+   clips (moving the line on one moves all, Shift graded; Copy a curve, Fit to Clip). The curve's points are
+   set on the Arrangement's clips; Session View's clips (ADR-0275 d4) are not reached from here.
+
+## Item 3 of 1 December, parked: Color Cab's three controls and Echo's readouts (SC-504, SC-505)
+
+Not built; what was found, for the next session or the seat that owns it.
+
+- **Color Cab (SC-504, sheet devices-8).** Gamma, Smoothing and Pitch exist only as `dsp::ColorCabOptions`
+  (`src/adi/dsp/colorcab.hpp`). The saved sample state carries Size alone (`colorCabSize` in
+  `src/juce/builtin_samples.cpp`: `inspectBuiltinSample`, `design`, `resizeColorCabSample`), and the patch has
+  one parameter, Mix. So the three knobs need three more keys in that state, a rebuild of the colour off the
+  audio thread for any of the four (today only for Size), and the card (`src/juce/builtin_cards/color_cab.hpp`):
+  Size as the sheet's five buttons (64 to 1024), GAMMA 0.50, SMOOTHING 0.5 oct, PITCH 0 st (bipolar), and the
+  sheet's captions. `builtin_samples.cpp` is not the window's path: see "For win".
+- **Echo (SC-505).** The readout under each knob is drawn with `drawFittedText` inside the knob's own box
+  (`src/juce/ui_builtin_cards.cpp`, the end of the card button's paint), so the painted value cannot leave its
+  43-pixel box (`builtin_cards/echo.hpp`, ids 32 to 42). What overlapped in the walk is likely drawn while a
+  knob turns, outside that paint. Echo needs the Pd backend to be drawn at all (`adi_ui_shell_tests
+  --builtin-card org.adidaw.builtin.echo` refuses it in a build without Pd), so it could not be seen here.
+
 ## For win
 
 - **The Browser's right-click reaches the computer's folder already:** "Show in File Manager" on a file row and
@@ -95,3 +143,9 @@ Win shows the director the built page beside the sheets. Nothing further departs
 - **The Windows checker:** at `62f6386a4` MSVC stopped on C4456 in the Show in Browser check, which clang's
   `-Wshadow-all` had not been run on (it was run on the page's sources only). Fixed at `cd300a515` and proved by
   the repository's own Windows workflow (above), so the head to land is `cd300a515`.
+- **Auto Fades' three switches.** The box's one switch sets fade in, fade out and crossfade together, as the
+  sheet draws it; its own line names three switches, which the engine keeps apart. Three switches would be a
+  change of the sheet's look: yours to put to the director.
+- **A track's own Auto Fades cannot be cleared back to the song's from the box** (the op can: `settings`
+  omitted). Undo does it. A way in the box would be a change of its look.
+- **Who owns `src/juce/builtin_samples.cpp`** for Color Cab's three new keys (item 3): not in the paths table.
