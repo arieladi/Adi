@@ -4934,6 +4934,22 @@ void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &di
     doubleClick(panel.foldSwitch().getCentre());
     check(!folded(), "SC-485: double-clicking the fold switch opens the device only once");
 
+    // The switch is drawn 11 across; its box takes the title bar's height between the activator and
+    // the name, so a click need not land on the drawn circle.
+    const auto hit = panel.foldSwitchHit();
+    check(hit.contains(panel.foldSwitch()) && hit.getWidth() >= 14 && hit.getHeight() >= DevicePanelView::kTitleHeight &&
+              !hit.intersects(panel.enabled.getBounds()) && !hit.intersects(panel.title.getBounds()) &&
+              !hit.intersects(panel.wrench.getBounds()),
+          "the fold switch's box holds the drawn switch and takes nothing from its neighbours");
+    for (const auto corner : {hit.getTopLeft(), hit.getTopRight() - juce::Point<int>(1, 0),
+                              hit.getBottomLeft() - juce::Point<int>(0, 1), hit.getBottomRight() - juce::Point<int>(1, 1)}) {
+        const bool before = folded();
+        click(corner);
+        check(folded() != before && panel.foldSwitchHit() == hit,
+              "a click at a corner of the fold switch's box folds or opens the device, open or folded");
+    }
+    check(!folded(), "four clicks leave the device open");
+
     root.devices.fold(data.id);
     doubleClick(panel.enabled.getBounds().getCentre());
     flushClicks();

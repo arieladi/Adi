@@ -2287,7 +2287,7 @@ void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
     startedDeviceDrag_ = false;
     if (!validTarget()) return;
     const bool titleHit = e.eventComponent == &title ||
-                          (e.eventComponent == this && !foldSwitch().contains(e.getPosition()) &&
+                          (e.eventComponent == this && !foldSwitchHit().contains(e.getPosition()) &&
                            (e.y < kTitleHeight || strip.folded(id)));
     if (e.mods.isPopupMenu() && (e.eventComponent == &title || e.eventComponent == this)) {
         if (!mixCard_) {
@@ -2299,7 +2299,7 @@ void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
         selectOnRelease_ = !e.mods.isShiftDown() && strip.selectionActsOn(id);
         if (!selectOnRelease_) strip.selectTitle(*this, e.mods.isShiftDown());
         focusIfShowing(*this);
-    } else if (e.eventComponent == this && foldSwitch().contains(e.getPosition())) {
+    } else if (e.eventComponent == this && foldSwitchHit().contains(e.getPosition())) {
         if (e.mods.isLeftButtonDown() && e.getNumberOfClicks() == 1) {
             foldSwitchClick_ = true;
             focusIfShowing(*this);
@@ -2313,6 +2313,12 @@ void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
 juce::Rectangle<int> DevicePanelView::foldSwitch() const noexcept {
     return mixCard_ || (builtinCardView() && !strip.folded(id))
         ? juce::Rectangle<int>{} : juce::Rectangle<int>{19, 3, 11, 11};
+}
+juce::Rectangle<int> DevicePanelView::foldSwitchHit() const noexcept {
+    // The drawn switch and the title bar's height around it, from the activator's right edge to the
+    // wrench's left: 14 by 17, never on the activator, the wrench or the name.
+    const auto drawn = foldSwitch();
+    return drawn.isEmpty() ? drawn : drawn.getUnion({18, 0, 14, kTitleHeight});
 }
 void DevicePanelView::mouseMove(const juce::MouseEvent &e) {
     if (!eqPreview_ || eqPreview_->edit) return;
@@ -2342,7 +2348,7 @@ void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
     if (dragBuiltinGraph(e.position)) return;
     if (eqPreview_ && eqPreview_->edit) { dragEqHandle(e.position); return; }
     const auto pressed = e.getMouseDownPosition();
-    const bool panelTitle = e.eventComponent == this && !foldSwitch().contains(pressed) &&
+    const bool panelTitle = e.eventComponent == this && !foldSwitchHit().contains(pressed) &&
                             (pressed.y < kTitleHeight || strip.folded(id));
     if (dragTarget_ || startedDeviceDrag_ || e.getDistanceFromDragStart() < 4 || !e.mods.isLeftButtonDown() ||
         !(e.eventComponent == &title || panelTitle)) return;
