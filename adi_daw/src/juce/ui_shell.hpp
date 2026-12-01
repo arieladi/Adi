@@ -453,8 +453,12 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::TextButton cancelTrackRender{"Cancel"};
     juce::Rectangle<float> clipViewFrame() const;
     juce::Rectangle<int> secondField() const noexcept { return {getWidth() - 376, 8, 206, 22}; }
-    // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1).
+    // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1). The arrow is
+    // drawn where it always was; the button around it is larger than the arrow.
     juce::TextButton mixerOptions{""};
+    juce::Rectangle<float> mixerOptionsArrow() const noexcept {
+        return juce::Rectangle<float>(static_cast<float>(getWidth() - 49), 11.f, 8.f, 16.f).withSizeKeepingCentre(7.f, 5.f);
+    }
 
   private:
     void setExportedFile(std::filesystem::path);
@@ -486,6 +490,18 @@ class BrowserResizer final : public juce::Component {
         int visibleWidth, storedWidth, direction;
     };
     std::optional<Drag> drag_;
+};
+// The Browser's round button, which stays when the Browser is hidden: Live 11's column of round
+// buttons keeps it at the window's edge, so the Browser always has a control on screen that shows
+// it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the Browser's own, in its place.
+class BrowserShowButton final : public juce::Button {
+  public:
+    explicit BrowserShowButton(AdiRootComponent &);
+    void paintButton(juce::Graphics &, bool over, bool down) override;
+    void clicked() override;
+
+  private:
+    AdiRootComponent &root_;
 };
 
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
@@ -779,6 +795,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<void(std::filesystem::path, double fraction)> playSamplePreview;
     std::function<void()> stopSamplePreview;
     BrowserResizer browserResizer{*this};
+    BrowserShowButton browserShow{*this};
     void resizeBrowser(int width);
     // The bar over the track names and their controls (the Arrangement sheet; DF-W25): made before the
     // arrangement, which keeps its Show in step with the view chosen.

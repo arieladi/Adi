@@ -245,8 +245,10 @@ class DevicePanelView final : public juce::Component,
     void focusOfChildComponentChanged(FocusChangeType) override;
     // The width this device takes at a given strip height.
     int widthFor(int height) const noexcept;
-    // Live's round fold switch in the title bar, beside the activator.
+    // Live's round fold switch in the title bar, beside the activator: drawn 11 across. A click finds
+    // it anywhere in the title bar's height between the activator and the wrench (foldSwitchHit).
     juce::Rectangle<int> foldSwitch() const noexcept;
+    juce::Rectangle<int> foldSwitchHit() const noexcept;
     juce::Rectangle<float> eqPreviewBounds() const;
     void configure();
     // The title bar's menu, in Live's order: the editing commands, then the device's own.

@@ -4934,6 +4934,22 @@ void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &di
     doubleClick(panel.foldSwitch().getCentre());
     check(!folded(), "SC-485: double-clicking the fold switch opens the device only once");
 
+    // The switch is drawn 11 across; its box takes the title bar's height between the activator and
+    // the name, so a click need not land on the drawn circle.
+    const auto hit = panel.foldSwitchHit();
+    check(hit.contains(panel.foldSwitch()) && hit.getWidth() >= 14 && hit.getHeight() >= DevicePanelView::kTitleHeight &&
+              !hit.intersects(panel.enabled.getBounds()) && !hit.intersects(panel.title.getBounds()) &&
+              !hit.intersects(panel.wrench.getBounds()),
+          "the fold switch's box holds the drawn switch and takes nothing from its neighbours");
+    for (const auto corner : {hit.getTopLeft(), hit.getTopRight() - juce::Point<int>(1, 0),
+                              hit.getBottomLeft() - juce::Point<int>(0, 1), hit.getBottomRight() - juce::Point<int>(1, 1)}) {
+        const bool before = folded();
+        click(corner);
+        check(folded() != before && panel.foldSwitchHit() == hit,
+              "a click at a corner of the fold switch's box folds or opens the device, open or folded");
+    }
+    check(!folded(), "four clicks leave the device open");
+
     root.devices.fold(data.id);
     doubleClick(panel.enabled.getBounds().getCentre());
     flushClicks();
@@ -11700,6 +11716,188 @@ void detailViewSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::ToggleDeviceView) && root.clipArea().isEmpty() && root.deviceArea().isEmpty() &&
               root.keyPressed(f12) && root.clipArea() == clipBounds(576) && root.deviceArea().isEmpty(),
           "with both detail panes hidden, F12 opens the Clip View");
+}
+// A press and a release on a control, where the pointer would be.
+void clickControl(juce::Component &control, juce::Point<int> at) {
+    control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
+    control.mouseUp(pressAt(control, at.toFloat()));
+}
+// The director's Mac test of 1 December: the Browser closed by its round button could not be opened
+// again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
+// Ctrl/Cmd+Alt+B each show it again, on either side of the window.
+void browserShowControl(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-show.adi", true, {}, error);
+    check(document != nullptr, "a project for the Browser's show control");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "browser-show");
+    root.setSize(1440, 900);
+    root.setVisible(true); // for the hit test: an unseen component answers no point
+    root.frame();
+    const auto cmdAlt = juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier);
+    const juce::KeyPress key('b', cmdAlt, 0);
+    const auto open = root.browserArea();
+    const auto hidden = [&] { return root.browserArea().isEmpty() && !root.browser.isVisible(); };
+    const auto shown = [&] { return root.browserArea() == open && root.browser.isVisible() && !root.browserShow.isVisible(); };
+    // The control is on screen, at least as large as the drawn button, and nothing else takes its
+    // pixels: a click anywhere on it reaches it.
+    const auto reachable = [&](juce::Rectangle<int> expected) {
+        const auto b = root.browserShow.getBounds();
+        bool everyPixel = true;
+        for (int y = b.getY(); y < b.getBottom(); ++y)
+            for (int x = b.getX(); x < b.getRight(); ++x)
+                everyPixel = everyPixel && root.getComponentAt(x, y) == &root.browserShow;
+        return root.browserShow.isVisible() && b == expected && b.getWidth() >= 19 && b.getHeight() >= 19 &&
+               root.getLocalBounds().contains(b) && !b.intersects(root.arrangement.getBounds()) && everyPixel;
+    };
+    check(shown() && !open.isEmpty(), "the Browser starts open, its show control put away");
+    const auto ownButton = BrowserPanel::hideButtonArea();
+    clickControl(root.browser, ownButton.getCentre());
+    const auto leftSpot = ownButton + open.getPosition();
+    check(hidden() && reachable(leftSpot) && root.arrangement.getX() >= leftSpot.getRight(),
+          "closed by its round button, the Browser leaves that button where it stood, beside the arrangement");
+    check(root.clipArea().isEmpty() && root.deviceArea().getX() == look::gap,
+          "and the detail row below keeps the window's full width");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(shown(), "the button left on screen opens the Browser again");
+    clickControl(root.browserShow, {1, 1});
+    check(shown(), "a put-away show control does nothing");
+
+    check(root.keyPressed(key) && hidden() && reachable(leftSpot), "Ctrl/Cmd+Alt+B hides the Browser");
+    check(root.keyPressed(key) && shown(), "and Ctrl/Cmd+Alt+B shows it again");
+    commands.activate(root);
+    check(commands.manager.invokeDirectly(AppCommands::ToggleBrowser, false) && hidden() &&
+              commands.manager.invokeDirectly(AppCommands::ToggleBrowser, false) && shown(),
+          "the View menu's Browser hides and shows it");
+    // Each corner of the control answers, not one pixel at its middle.
+    for (const auto corner : {juce::Point<int>(0, 0), juce::Point<int>(18, 0), juce::Point<int>(0, 19), juce::Point<int>(18, 19)}) {
+        check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide the Browser for a corner of its button");
+        clickControl(root.browserShow, corner);
+        check(shown(), "a click at any corner of the button shows the Browser");
+    }
+
+    check(root.command(AppCommands::SwapPanels), "the Browser to the window's right side");
+    const auto right = root.browserArea();
+    check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
+    // The open Browser's button stands at its inner edge; hidden, its column is the strip at the edge.
+    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - BrowserPanel::kStripWidth - look::gap, right.getY());
+    check(reachable(rightSpot) && rightSpot.getRight() <= root.getWidth() - look::gap &&
+              root.arrangement.getRight() <= rightSpot.getX(),
+          "on the right the button stays at the window's right edge, beside the arrangement");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(root.browserArea() == right && root.browser.isVisible() && !root.browserShow.isVisible(),
+          "and opens the Browser there");
+    check(root.command(AppCommands::SwapPanels) && shown(), "swap back");
+
+    // The Mix View fills the window: no Browser and no button over it.
+    check(root.command(AppCommands::ToggleBrowser) && root.setMixView(true, false) && !root.browserShow.isVisible(),
+          "the Mix View puts the show control away with the rest of the Arrangement");
+    check(root.setMixView(false, false) && hidden() && reachable(leftSpot) && root.keyPressed(key) && shown(),
+          "back in the Arrangement the control is there again, and the key opens the Browser");
+
+    // A window narrower than the stored widths and the arrangement's floor together (316 + 221 + 240)
+    // still lets the Browser open again: the layout squeezes both side panels toward their minima.
+    root.setSize(700, 900);
+    check(root.browser.isVisible() && !root.browserShow.isVisible(), "the Browser is open in a narrow window");
+    check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(!root.browserArea().isEmpty() && root.browser.isVisible() && !root.browserShow.isVisible() &&
+              root.arrangement.getWidth() > 0 && root.state().panels.find(Panel::Browser)->width == 316,
+          "its button opens it again, at its stored width squeezed to fit, the stored width kept");
+    check(root.keyPressed(key) && hidden() && root.keyPressed(key) && !root.browserArea().isEmpty(),
+          "and so does Ctrl/Cmd+Alt+B");
+}
+// Every pixel of `bounds`, in `parent`, reaches `control` and nothing else.
+bool everyPixelReaches(juce::Component &parent, juce::Rectangle<int> bounds, const juce::Component &control) {
+    for (int y = bounds.getY(); y < bounds.getBottom(); ++y)
+        for (int x = bounds.getX(); x < bounds.getRight(); ++x)
+            if (parent.getComponentAt(x, y) != &control)
+                return false;
+    return !bounds.isEmpty();
+}
+// The Mixer View Control's arrow (manual 18.1) was an 8 pixel wide button: a click had to land on
+// the arrow itself. Its button now takes the gap between the Mixer toggle and the corner button,
+// while the arrow is drawn where it was.
+void mixerOptionsHitArea(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mixer-options.adi", true, {}, error);
+    check(document != nullptr, "a project for the Mixer View Control's arrow");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "mixer-options");
+    root.setSize(1440, 900);
+    root.setVisible(true);
+    root.frame();
+    auto &bar = root.status;
+    const auto options = bar.mixerOptions.getBounds();
+    const auto arrow = bar.mixerOptionsArrow();
+    check(arrow == juce::Rectangle<float>(static_cast<float>(bar.getWidth()) - 48.5f, 16.5f, 7.f, 5.f),
+          "the arrow is drawn where it always was, 7 by 5");
+    check(options.toFloat().contains(arrow) && options.getWidth() >= 16 && options.getHeight() >= 16 &&
+              bar.getLocalBounds().contains(options) && everyPixelReaches(bar, options, bar.mixerOptions),
+          "its button holds the arrow with room around it, and every pixel of it reaches the button");
+    for (const auto *neighbour : std::initializer_list<const juce::Component *>{&bar.mixerToggle, &bar.detailToggle})
+        check(!options.intersects(neighbour->getBounds()), "it takes nothing from the Mixer toggle or the corner button");
+    bar.setSize(1000, bar.getHeight());
+    check(bar.mixerOptions.getBounds().toFloat().contains(bar.mixerOptionsArrow()) &&
+              bar.mixerOptions.getRight() <= bar.detailToggle.getX(),
+          "at another width it still holds its arrow, left of the corner button");
+}
+// The show and hide controls of the Arrangement's other panels (Live 12 manual 2.2.2, 3.12, 6.15,
+// 41.1): each stays on screen whether its panel is open or closed, is at least as large as it is
+// drawn with every pixel its own, and a click on it and its key each close and open the panel.
+void showHideControls(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "show-hide.adi", true, {}, error);
+    check(document != nullptr, "a project for the show and hide controls");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "show-hide");
+    root.setSize(1440, 900);
+    root.setVisible(true);
+    root.frame();
+    const juce::ModifierKeys cmdAlt(juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier);
+    const auto roundTrip = [&](const std::string &name, juce::Component &control, juce::Point<int> least,
+                               const juce::KeyPress &key, const std::function<bool()> &isShown) {
+        auto *parent = control.getParentComponent();
+        const auto steady = [&] {
+            root.frame();
+            return parent != nullptr && control.isVisible() && control.getWidth() >= least.x &&
+                   control.getHeight() >= least.y && parent->getLocalBounds().contains(control.getBounds()) &&
+                   everyPixelReaches(*parent, control.getBounds(), control);
+        };
+        const bool first = isShown();
+        check(steady(), (name + ": its control is on screen, as large as drawn, every pixel its own").c_str());
+        clickControl(control, control.getLocalBounds().getCentre());
+        check(isShown() != first && steady(), (name + ": a click on its control toggles it, and the control stays").c_str());
+        clickControl(control, {0, 0});
+        check(isShown() == first && steady(), (name + ": a click at the control's corner toggles it back").c_str());
+        check(root.keyPressed(key) && isShown() != first && steady(), (name + ": its key toggles it, the control stays").c_str());
+        check(root.keyPressed(key) && isShown() == first && steady(), (name + ": and its key toggles it back").c_str());
+    };
+    roundTrip("Info View", root.status.infoToggle, {19, 19}, juce::KeyPress('?', juce::ModifierKeys::shiftModifier, 0),
+              [&] { return !root.infoArea().isEmpty(); });
+    roundTrip("Device View", root.status.detailToggle, {19, 19}, juce::KeyPress('4', cmdAlt, 0),
+              [&] { return !root.deviceArea().isEmpty() && root.devices.isVisible(); });
+    roundTrip("Clip View", root.status.clipToggle, {200, 20}, juce::KeyPress('3', cmdAlt, 0),
+              [&] { return !root.clipArea().isEmpty() && root.clipView.isVisible(); });
+    roundTrip("Mixer View", root.status.mixerToggle, {36, 16}, juce::KeyPress('m', cmdAlt, 0),
+              [&] { return root.state().mixerView && root.mixerView.isVisible(); });
+    roundTrip("In/Out", root.namesBar.inOut, {16, 16}, juce::KeyPress('i', cmdAlt, 0),
+              [&] { return root.state().inOut; });
+    // Live's Overview has no button of its own: the View menu and Ctrl/Cmd+Alt+O.
+    const bool overview = root.state().overview;
+    check(root.keyPressed(juce::KeyPress('o', cmdAlt, 0)) && root.state().overview != overview &&
+              root.arrangement.overview.isVisible() == root.state().overview,
+          "Overview: Ctrl/Cmd+Alt+O toggles it");
+    commands.activate(root);
+    check(commands.manager.invokeDirectly(AppCommands::ToggleOverview, false) && root.state().overview == overview &&
+              root.arrangement.overview.isVisible() == overview,
+          "Overview: the View menu's item toggles it back");
 }
 void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -38568,6 +38766,9 @@ int main(int argc, char **argv) {
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
+    trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
+    trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
+    trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
     trace("clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
     trace("clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });

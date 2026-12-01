@@ -131,6 +131,20 @@ void collapsingAlwaysGivesWidthBack() {
     check(l.find(Panel::Browser)->collapsed, "and it stayed collapsed");
 }
 
+void aStoredWidthNeverKeepsAPanelHidden() {
+    section("expanding is measured against the minima, as the window squeezes to them");
+    // Stored: 240 + 320 + 400 = 960. Minima: 180 + 200 + 400 = 780.
+    auto l = make();
+    check(!l.setCollapsed(Panel::Browser, true, 900), "collapse the browser in a 900 px window");
+    check(!l.setCollapsed(Panel::Browser, false, 900),
+          "it opens again although its stored width and the mixer's leave the arrangement 340 px: "
+          "the window squeezes both toward their minima");
+    check(!l.find(Panel::Browser)->collapsed && l.find(Panel::Browser)->width == 240,
+          "and it keeps the width the user chose for a wider window");
+    check(!l.setCollapsed(Panel::Browser, true, 779) && l.setCollapsed(Panel::Browser, false, 779).refused,
+          "one pixel short of the minima it is still refused");
+}
+
 void anAbsentPanelIsRefusedNotCrashed() {
     section("a panel that is not in the map");
     PanelLayout only{{Panel::Browser, 240, 180, false}, {Panel::Browser, 240, 180, false}, 400};
@@ -151,6 +165,7 @@ int main() {
     theArrangementGivesUpTheRemainder();
     aWidthClampsUpToItsOwnMinimum();
     collapsingAlwaysGivesWidthBack();
+    aStoredWidthNeverKeepsAPanelHidden();
     anAbsentPanelIsRefusedNotCrashed();
     std::printf("%s -- %d checks, %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

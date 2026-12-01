@@ -1535,7 +1535,9 @@ void StatusBar::resized() {
     detailToggle.setBounds(w - 27, 9, 19, 19);
     clipToggle.setBounds(secondField());
     mixerToggle.setBounds(w - 86, 11, 36, 16);
-    mixerOptions.setBounds(w - 49, 11, 8, 16);
+    // The arrow is drawn small (mixerOptionsArrow); the button takes the whole gap between the Mixer
+    // View Control and the Device View's corner button, so a click near the arrow finds it.
+    mixerOptions.setBounds(w - 50, 9, 20, 19);
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
     if (showExportedFile.isVisible()) {
         showExportedFile.setBounds(actions.removeFromRight(64));
@@ -1682,7 +1684,7 @@ void StatusBar::paint(juce::Graphics &g) {
     }
     {
         // As the shared chooser's arrow (language.png part D): a chevron half as tall as it is wide.
-        const auto a = mixerOptions.getBounds().toFloat().withSizeKeepingCentre(7.f, 5.f);
+        const auto a = mixerOptionsArrow();
         const float top = a.getCentreY() - a.getWidth() / 4;
         juce::Path arrow;
         arrow.startNewSubPath(a.getX(), top);
@@ -1738,6 +1740,19 @@ void BrowserResizer::mouseUp(const juce::MouseEvent &) {
         (void)root_.persist();
     drag_.reset();
 }
+BrowserShowButton::BrowserShowButton(AdiRootComponent &root) : juce::Button("Show Browser"), root_(root) {
+    setTitle("Browser");
+    setTooltip("Shows the Browser. Ctrl/Cmd+Alt+B.");
+    // The key and the View menu reach it; Tab keeps to the controls it always had.
+    setWantsKeyboardFocus(false);
+}
+void BrowserShowButton::paintButton(juce::Graphics &g, bool over, bool down) {
+    // The Browser's own round button (BrowserPanel::paint), at the same place in the same size.
+    const auto state = controls::stateOf(false, over, down, isEnabled());
+    controls::roundButton(g, {0, 0.5f, 19, 19}, state);
+    look::triangle(g, {7, 5.5f, 7, 9}, 0, controls::labelColour(state));
+}
+void BrowserShowButton::clicked() { root_.command(AppCommands::ToggleBrowser); }
 
 AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submitter,
                                    TransportMailbox &mailbox, AppCommands &commands,
@@ -1804,6 +1819,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addAndMakeVisible(status);
     addAndMakeVisible(browser);
     addChildComponent(browserResizer);
+    addChildComponent(browserShow);
     addAndMakeVisible(arrangement);
     addAndMakeVisible(devices);
     addChildComponent(infoSpectrum);
@@ -2303,7 +2319,7 @@ void AdiRootComponent::resized() {
     if (fullMix) {
         for (auto *child : std::initializer_list<juce::Component*>{
                  &arrangement, &arrangement.overview, &namesBar, &mixer, &strip, &browser, &browserResizer,
-                 &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
+                 &browserShow, &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
             child->setVisible(false);
         browserArea_ = mixerArea_ = mixerViewArea_ = stripArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
@@ -2338,12 +2354,23 @@ void AdiRootComponent::resized() {
     // lost space proportionally above each panel's own minimum; the centre
     // keeps its minimum. Stored preferences survive a temporary resize.
     const auto &slots = state_.panels.slots();
+    const bool browserLeft = slots[0].panel == Panel::Browser;
+    const bool browserHidden = slots[browserLeft ? 0 : 1].collapsed;
+    // Hidden, the Browser keeps its column of round buttons beside the arrangement, so the button that
+    // shows it again stays on screen (Live 11's column). The detail row below keeps the full width.
+    const int browserStrip = BrowserPanel::kStripWidth + gap;
     // Without In/Out, the track controls are narrower by its column, as Live's (§42.1); the
     // stored width is kept for when it comes back.
-    int left = shownPanelWidth(slots[0]);
-    int right = shownPanelWidth(slots[1]);
-    const int leftMin = slots[0].collapsed ? 0 : slots[0].minWidth;
-    const int rightMin = slots[1].collapsed ? 0 : slots[1].minWidth;
+    const auto sideWidth = [&](const PanelGeometry &p) {
+        return p.panel == Panel::Browser && p.collapsed ? browserStrip : shownPanelWidth(p);
+    };
+    const auto sideMinimum = [&](const PanelGeometry &p) {
+        return p.panel == Panel::Browser && p.collapsed ? browserStrip : p.collapsed ? 0 : p.minWidth;
+    };
+    int left = sideWidth(slots[0]);
+    int right = sideWidth(slots[1]);
+    const int leftMin = sideMinimum(slots[0]);
+    const int rightMin = sideMinimum(slots[1]);
     const int available = std::max(0, w - state_.panels.arrangementMinWidth());
     if (left + right > available) {
         const int extra = std::max(0, available - leftMin - rightMin);
@@ -2355,11 +2382,16 @@ void AdiRootComponent::resized() {
         right = rightMin + extra - leftExtra;
     }
     const int mid = std::max(0, rowY - gap - top);
-    const bool browserLeft = slots[0].panel == Panel::Browser;
     const int bw = browserLeft ? left : right;
     // The Browser column spans the working area. Info takes its width and sits at its foot.
-    browserArea_ = bw > gap ? juce::Rectangle<int>(browserLeft ? gap : w - right, top, bw - gap, body)
-                            : juce::Rectangle<int>{};
+    browserArea_ = !browserHidden && bw > gap
+                       ? juce::Rectangle<int>(browserLeft ? gap : w - right, top, bw - gap, body)
+                       : juce::Rectangle<int>{};
+    // Where the Browser's round button stands when it is shown (BrowserPanel::hideButtonArea), it
+    // stands while the Browser is hidden.
+    browserShow.setBounds(browserHidden ? BrowserPanel::hideButtonArea() + juce::Point<int>(browserLeft ? gap : w - right, top)
+                                        : juce::Rectangle<int>{});
+    browserShow.setVisible(browserHidden);
     infoArea_ = {};
     if (infoShown_ && !browserArea_.isEmpty()) {
         // Keep the Browser's search and preview bars usable in a short window.
@@ -2373,8 +2405,9 @@ void AdiRootComponent::resized() {
     infoSpectrum.setBounds(infoArea_.reduced(look::border));
     if (infoArea_.isEmpty())
         infoSpectrum.setVisible(false);
-    const int detailX = browserLeft ? gap + bw : gap;
-    const int detailWidth = std::max(0, w - bw - 2 * gap);
+    const int browserColumn = browserHidden ? 0 : bw;
+    const int detailX = browserLeft ? gap + browserColumn : gap;
+    const int detailWidth = std::max(0, w - browserColumn - 2 * gap);
     clipArea_ = clip > 0 ? juce::Rectangle<int>(detailX, rowY, detailWidth, clip) : juce::Rectangle<int>{};
     deviceArea_ = dock > 0 ? juce::Rectangle<int>(detailX, bottom - dock, detailWidth, dock)
                            : juce::Rectangle<int>{};
