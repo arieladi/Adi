@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -125,7 +126,8 @@ int createLockAsChild(const fs::path& directory, std::string_view startMicros) {
     const auto attempt = adi::control::detail::lockPrivateFile(directory / "contended.sqlite", true);
     if (attempt.lock || attempt.busy) return 0;
     const int error = errno;
-    std::printf("the lock could not be opened: errno %d (%s)\n", error, std::strerror(error));
+    std::printf("the lock could not be opened: errno %d (%s)\n", error,
+                std::generic_category().message(error).c_str());
     std::fflush(stdout);
     return 3;
 }
