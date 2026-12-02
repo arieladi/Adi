@@ -22666,6 +22666,33 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                   "a slip of a pixel or two under the drag threshold draws nothing either");
             sel = selectionBefore;
         }
+        {
+            // A double-click on the line where it has no point: the first click adds one, the second
+            // takes it back. Nothing changes and no step of Undo is left.
+            const auto titleBefore = root.undoTitle(false);
+            const auto curveBefore = curveNow();
+            const float atX = static_cast<float>(right) * .8f;
+            const auto atY = canvas.volumeCurveLineY(clip, atX);
+            check(atY.has_value(), "the line has a height near the clip's end");
+            if (atY) {
+                const juce::Point<float> at{atX, *atY};
+                const auto now = juce::Time::getCurrentTime();
+                const juce::MouseEvent once{juce::Desktop::getInstance().getMainMouseSource(), at, left, 1.f, 0.f, 0.f,
+                                            0.f, 0.f, &canvas, &canvas, now, at, now, 1, false};
+                const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), at, left, 1.f, 0.f, 0.f,
+                                             0.f, 0.f, &canvas, &canvas, now, at, now, 2, false};
+                canvas.mouseDown(once);
+                canvas.mouseUp(once);
+                root.frame();
+                const bool addedFirst = curveNow().size() == curveBefore.size() + 1;
+                canvas.mouseDown(twice);
+                canvas.mouseUp(twice);
+                canvas.mouseDoubleClick(twice);
+                root.frame();
+                check(addedFirst && curveNow() == curveBefore && root.undoTitle(false) == titleBefore,
+                      "a double-click on the empty line leaves it as it was, with no step of Undo");
+            }
+        }
     }
 
     // Auto Fades (sheet fades-1, 1; ADR-0273 d6): off by default, set for the song or for one track.

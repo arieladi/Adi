@@ -4,6 +4,7 @@
 #include "adi/automation_splice_store.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/history.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "adi/engine/audio_recording.hpp"
@@ -7054,6 +7055,15 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
                     hit = i;
                 }
         if (hit) {
+            if (e.getNumberOfClicks() >= 2 && lastCurveAdd_ && lastCurveAdd_->clip == c.id &&
+                lastCurveAdd_->sourceFrame == drag.points[*hit].sourceFrame &&
+                lastCurveAdd_->txn == undoHeadTxn()) {
+                // The second click of a double-click on the line, on the point its first click added:
+                // the double-click leaves the line as it was, and no step of Undo.
+                lastCurveAdd_.reset();
+                view.root.command(AppCommands::Undo);
+                return true;
+            }
             if (e.getNumberOfClicks() >= 2) {
                 drag.points.erase(drag.points.begin() + static_cast<std::ptrdiff_t>(*hit));
                 if (*hit > 0)
@@ -7202,16 +7212,28 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
 }
 void ArrangementCanvas::endCurveGesture() {
     auto d = std::exchange(curveDrag_, std::nullopt);
+    lastCurveAdd_.reset();
     repaint();
     if (!d || d->cancelled || !d->changed || d->points == d->before)
         return;
     auto request = clip_volume::set(d->clip, d->points);
     using Kind = CurveDrag::Kind;
+    const bool added = d->kind == Kind::Point && d->added;
     request.label = d->kind == Kind::Bend   ? "Bend Volume Curve"
                     : d->kind == Kind::Draw ? "Draw Volume Curve"
                     : d->added              ? "Add Volume Point"
                                             : "Move Volume Point";
-    view.root.submitEdits({std::move(request)});
+    if (view.root.submitEdits({std::move(request)}) && added && d->index < d->points.size())
+        if (const auto txn = undoHeadTxn(); txn != 0)
+            lastCurveAdd_ = CurveAdd{d->clip, d->points[d->index].sourceFrame, txn};
+}
+std::int64_t ArrangementCanvas::undoHeadTxn() const {
+    try {
+        const auto step = History(view.root.editStore()).nextUndo();
+        return step ? step->txnId : 0;
+    } catch (const std::exception &) {
+        return 0;
+    }
 }
 
 void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos, float left,

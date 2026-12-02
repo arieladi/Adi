@@ -451,6 +451,15 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<CurveDrag> curveDrag_;
     bool curvePress_ = false;
     bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
+    // The point the last click on the line added, while nothing has been committed since: the second
+    // click of a double-click there takes it back instead of deleting it as a second step.
+    struct CurveAdd {
+        std::int64_t clip = 0;
+        double sourceFrame = 0;
+        std::int64_t txn = 0; // the step that added it, while it is the one Undo would take back
+    };
+    std::optional<CurveAdd> lastCurveAdd_;
+    std::int64_t undoHeadTxn() const;
     // The curve's frames under the clip's columns and its mapping of level to height, as painted.
     struct CurveView {
         float left = 0, right = 0, top = 0, bottom = 0, unity = 0;
