@@ -22792,6 +22792,23 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                           [](const Fades &f) { return f.project.inMilliseconds == 12.; }),
               "a length typed is one step of Undo");
         song->refresh();
+        {
+            // Return, then the focus leaving the field: one commit, and the value as typed.
+            const auto typedHead = head();
+            song->in.setText("5.25", false);
+            song->in.onReturnKey();
+            root.frame();
+            song->in.onFocusLost();
+            root.frame();
+            check(readAutoFades(store).project.inMilliseconds == 5.25 && song->in.getText() == "5.25 ms" &&
+                      head() == typedHead + 1,
+                  "5.25 typed, Return, then leaving the field keeps 5.25 ms in one step of Undo");
+            check(root.command(AppCommands::Undo), "Undo the typed length");
+            root.frame();
+            song->refresh();
+            check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms",
+                  "one Undo takes the typed length back");
+        }
         song->law.setSelectedId(2, juce::sendNotificationSync);
         root.frame();
         fades = readAutoFades(store);

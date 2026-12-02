@@ -2089,6 +2089,18 @@ bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeA
         toggleTakeAudition(selected.track, active->second);
     return true;
 }
+namespace {
+// An Auto Fades length as its field shows it: as typed, to a thousandth of a millisecond, without
+// trailing zeros, so the text read back is the value kept.
+juce::String autoFadeLengthText(double milliseconds) {
+    auto text = juce::String(milliseconds, 3);
+    while (text.endsWithChar('0'))
+        text = text.dropLastCharacters(1);
+    if (text.endsWithChar('.'))
+        text = text.dropLastCharacters(1);
+    return text + " ms";
+}
+} // namespace
 AutoFadesPanel::AutoFadesPanel(AdiRootComponent &root, std::optional<std::int64_t> scope)
     : root_(root), track_(scope) {
     // Each switch writes its own field and leaves the other two as they are.
@@ -2138,12 +2150,11 @@ void AutoFadesPanel::refresh() {
         settings_ = {};
         own_ = false;
     }
-    const auto ms = [](double value) { return juce::String(value, value == std::floor(value) ? 0 : 1) + " ms"; };
     fadeInSwitch.setToggleState(settings_.fadeIn, juce::dontSendNotification);
     fadeOutSwitch.setToggleState(settings_.fadeOut, juce::dontSendNotification);
     crossfadeSwitch.setToggleState(settings_.crossfade, juce::dontSendNotification);
-    in.setText(ms(settings_.inMilliseconds), false);
-    out.setText(ms(settings_.outMilliseconds), false);
+    in.setText(autoFadeLengthText(settings_.inMilliseconds), false);
+    out.setText(autoFadeLengthText(settings_.outMilliseconds), false);
     law.setSelectedId(settings_.law == AutoFadeLaw::EqualGain ? 2 : 1, juce::dontSendNotification);
     useSong.setEnabled(own_);
     repaint();
@@ -2154,6 +2165,9 @@ void AutoFadesPanel::commit(AutoFadeSettings next) {
     refresh();
 }
 void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettings::*length) {
+    // The field still showing the value kept (Return, then the focus leaving it): nothing to commit.
+    if (field.getText() == autoFadeLengthText(settings_.*length))
+        return;
     const auto typed = field.getText().retainCharacters("0123456789.").getDoubleValue();
     auto next = settings_;
     if (typed > 0. && std::isfinite(typed))
