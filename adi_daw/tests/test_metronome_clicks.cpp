@@ -16,6 +16,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -145,7 +146,11 @@ struct Song {
         tick();
         return synced;
     }
+    // The test runs blocks faster than real time, so it waits for the clip's pages before each one,
+    // as an offline driver does; otherwise a slow runner reads silence where the program should be
+    // and a beat's program level is misjudged (main's Windows Debug run of 2 December).
     void block() {
+        if (auto *clips = document->session().clips()) (void)clips->prime(std::chrono::seconds(5));
         left.fill(0.f);
         right.fill(0.f);
         document->process(io);
