@@ -29009,7 +29009,8 @@ void exportAdvanced(const std::filesystem::path &dir) {
     std::vector<ExportTrack> tracks;
     tracks.push_back({7, "Drums", true, true, "group", 0, 0xfff08a5d, false});
     tracks.push_back({8, "Kick", false, true, "audio", 1, 0xffff6f61, false});
-    tracks.push_back({9, "Bass", false, true, "midi", 0, 0xfff2e15a, false});
+    // Drums (a group) and Bass (not one) are selected, so Groups only and Selected tracks tick different lines.
+    tracks.push_back({9, "Bass", true, true, "midi", 0, 0xfff2e15a, false});
     tracks.push_back({10, "Arp", false, false, "midi", 0, 0xff8f8cff, false});
     tracks.push_back({11, "A Reverb", false, true, "return", 0, 0xffb7b7c2, false});
     tracks.push_back({0, "Main", false, true, "master", 0, 0xffe8e8ee, false});
@@ -29062,7 +29063,7 @@ void exportAdvanced(const std::filesystem::path &dir) {
     side.groupsOnly.onClick();
     check(b.sources == std::vector<std::int64_t>{7}, "Groups only ticks the groups");
     side.selectedTracks.onClick();
-    check(b.sources == std::vector<std::int64_t>{7}, "Selected tracks ticks the selected ones");
+    check(b.sources == std::vector<std::int64_t>{7, 9}, "Selected tracks ticks the selected ones, a group or not");
     side.none.onClick();
     check(!page.exportButton.isEnabled() &&
               std::find(page.refusals().begin(), page.refusals().end(), "Tick at least one track, group or return, or Main.") !=
