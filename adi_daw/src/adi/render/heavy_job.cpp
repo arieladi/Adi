@@ -52,7 +52,8 @@ std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label, HeavyJobPlayb
                                                  const LivePlaybackReservation* exportDriver) {
     auto& jobs = registry();
     const std::lock_guard lock(jobs.mutex);
-    if (!jobs.active.expired()) return {};
+    const auto current = jobs.active.lock();
+    if (current && !current->yields_) return {};
     auto admitted = std::shared_ptr<HeavyJobLease>(new HeavyJobLease(std::move(label)));
     if (playback == HeavyJobPlayback::stoppedOnly) {
         std::uint32_t stopped = 0;
@@ -72,6 +73,19 @@ std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label, HeavyJobPlayb
         const auto primary = exportDriver && exportDriver->active() ? 1U : 0U;
         if (reserved > primary && !admitted->readyForRender()) return {};
     }
+    // A yielding job never reserves playback, so it does not take part in
+    // the admission above. Ask it to stop only once this job is admitted.
+    if (current) current->giveWay();
+    jobs.active = admitted;
+    return admitted;
+}
+
+std::shared_ptr<HeavyJobLease> tryStartYieldingHeavyJob(std::string label) {
+    auto& jobs = registry();
+    const std::lock_guard lock(jobs.mutex);
+    if (!jobs.active.expired()) return {};
+    auto admitted = std::shared_ptr<HeavyJobLease>(new HeavyJobLease(std::move(label)));
+    admitted->yields_ = true;
     jobs.active = admitted;
     return admitted;
 }
