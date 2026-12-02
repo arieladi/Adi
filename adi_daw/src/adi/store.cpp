@@ -320,6 +320,8 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
         const auto& objects = currentSchemaObjects();
         db.setBusyTimeout(5000);
         SQLite::Transaction txn(db, SQLite::TransactionBehavior::IMMEDIATE);
+        if (db.execAndGet("PRAGMA application_id").getInt() != kApplicationId)
+            throw std::runtime_error("application ID changed before upgrade");
         const auto version = db.execAndGet("PRAGMA user_version").getInt();
         // Another opener can finish the migration while we acquire the writer lock.
         if (version == kUserVersion) return true;

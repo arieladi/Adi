@@ -30,6 +30,8 @@ public:
   void setPlaybackBlocker(bool (*blocker)() noexcept) noexcept { playbackBlocker_ = blocker; }
   void play(bool enabled = true) noexcept {
       if (enabled && playbackBlocker_ && playbackBlocker_()) return;
+      if (!enabled)
+          playbackEnd_ = -1;
       if (playing_ != enabled || countInLeft_ > 0) {
           countInLeft_ = 0;
           playing_ = enabled;
@@ -53,9 +55,14 @@ public:
     /// revision and elapsed stream history; shortened bounds can cause a real
     /// wrap, exactly as advancing through the loop end would.
     void retimeLoop(std::int64_t begin, std::int64_t end, bool enabled = true) noexcept;
+    // A one-shot selection follows the linear timeline while the authored loop stays in place.
+    void setPlaybackEnd(std::int64_t sample) noexcept { playbackEnd_ = sample > position_ ? sample : -1; }
+    [[nodiscard]] std::int64_t playbackRemaining() const noexcept {
+        return playbackEnd_ < 0 ? 0 : playbackEnd_ - position_;
+    }
     /// A configured brace applies only until its half-open End. Starting at
     /// or past End keeps playing forward until a locate or a brace edit.
-    [[nodiscard]] bool looping() const noexcept { return loopEnabled_ && position_ < end_; }
+    [[nodiscard]] bool looping() const noexcept { return loopEnabled_ && playbackEnd_ < 0 && position_ < end_; }
     [[nodiscard]] std::int64_t loopBegin() const noexcept { return begin_; }
     [[nodiscard]] std::int64_t loopEnd() const noexcept { return end_; }
     [[nodiscard]] bool playing() const noexcept { return playing_; }
@@ -86,5 +93,6 @@ private:
     std::int64_t retimedLeadInWrap_ = -1; ///< first wrap after a newly projected lead-in
     std::int64_t countInTotal_ = 0, countInLeft_ = 0;
     bool (*playbackBlocker_)() noexcept = nullptr;
+    std::int64_t playbackEnd_ = -1;
 };
 }

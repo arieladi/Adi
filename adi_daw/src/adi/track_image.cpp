@@ -5,6 +5,7 @@
 #include "adi/clip_volume.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/track_recording.hpp"
@@ -158,7 +159,7 @@ public:
         for(const auto& value:values)bind(query,++index,value);
         while(query.executeStep())remove(name,record(query));
     }
-    void collect(const std::string& table, std::int64_t root) {
+    void collect(const std::string& table, std::int64_t root, std::optional<std::int64_t> onlyClip = std::nullopt) {
         const auto row=current(db,catalog.get(table),Payload{{"id",root}});
         if(row.is_null())throw std::runtime_error("no matching root row in "+table);
         const auto first = pending.size();
@@ -169,6 +170,9 @@ public:
             const auto references=catalog.references.find(removed.table);
             if(references!=catalog.references.end())for(const auto& foreign:references->second) {
                     if (ignored(foreign.child))
+                        continue;
+                    if (onlyClip && (foreign.child == "tracks" || foreign.child == "lanes" ||
+                                     (foreign.child == "clips" && *onlyClip == 0)))
                         continue;
                     if (!sourceRead && foreign.action != "CASCADE" && foreign.action != "SET NULL" &&
                         foreign.action != "SET DEFAULT")
@@ -190,6 +194,10 @@ public:
                 if(null)continue;
                 if (sourceRead && foreign.child == "clips")
                     where += engine::excludeSlotClips(db, "clips.id");
+                if (onlyClip && (foreign.child == "clips" || foreign.child == "automation_data")) {
+                    where += foreign.child == "clips" ? " AND id=?" : " AND clip_id=?";
+                    values.push_back(*onlyClip);
+                }
                 SQLite::Statement children(db,"SELECT * FROM "+quoted(catalog.get(foreign.child).name)+" WHERE "+where);int index=0;
                 for(const auto& value:values)bind(children,++index,value);
                 while(children.executeStep()) {
@@ -495,6 +503,11 @@ class TrackCopyImage {
         return image.encode(id);
     }
 
+    std::optional<std::int64_t> copiedId(const char *table, std::int64_t before) const {
+        const auto found = keys_.find(identityOf(table, before));
+        return found != keys_.end() ? std::optional(found->second) : std::nullopt;
+    }
+
   private:
     static std::optional<Identity> polymorphicOwner(const Row &row) {
         if (row.table == "automation_lanes")
@@ -553,6 +566,49 @@ Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int
     if (capture.at("assets") != pooledKeys(db, catalog, capture))
         throw std::runtime_error("The track's media or plug-in identities have changed since it was copied.");
     return TrackCopyImage(db, catalog, capture, retainedDeviceId).clone(db, catalog, parent, index);
+}
+ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, std::int64_t clip, bool copy,
+                                  std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId) {
+    const Catalog catalog(db);
+    const auto clipRow = current(db, catalog.get("clips"), {{"id", clip}});
+    if (clipRow.is_null() || signedInteger(clipRow.at("track_id")) != source || !clipRow.at("lane_id").is_null())
+        throw std::runtime_error("The clip is no longer on its Arrangement lane.");
+    Image image(db, catalog);
+    image.collect("tracks", source, copy ? clip : 0);
+    const auto captured = image.encode(source);
+    const TrackCopyImage prepared(db, catalog, captured, retainedDeviceId);
+    ClipDropTrack result;
+    result.contents = prepared.clone(db, catalog, parent, index);
+    result.id = result.contents.at("root").get<std::int64_t>();
+    if (copy) {
+        const auto copied = prepared.copiedId("clips", clip);
+        if (!copied)
+            throw std::runtime_error("The clip could not be copied to the new track.");
+        result.clip = *copied;
+        return result;
+    }
+
+    result.clip = clip;
+    edit::RowEdits edits(db);
+    // Routing lanes can be removed when the new track leaves the source group.
+    SQLite::Statement data(db, "SELECT d.* FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id "
+                               "WHERE d.clip_id=? AND l.owner_kind IN ('track','device') ORDER BY d.id");
+    data.bind(1, clip);
+    while (data.executeStep()) {
+        auto row = record(data);
+        if (const auto lane = prepared.copiedId("automation_lanes", signedInteger(row.at("lane_id")))) {
+            row["lane_id"] = *lane;
+            const auto id = signedInteger(row.at("id"));
+            edits.set("automation_data", id, std::move(row));
+        }
+    }
+    if (auto changes = edits.changes(); !changes.empty()) {
+        OpRequest edit;
+        edit.opType = "arranger.splice";
+        edit.payload = {{"id", clip}, {"changes", std::move(changes)}};
+        result.moveEnvelopes = std::move(edit);
+    }
+    return result;
 }
 Payload captureTrackSource(SQLite::Database &db, std::int64_t root) {
     const Catalog catalog(db);

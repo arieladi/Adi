@@ -260,12 +260,17 @@ class NoteEditor final : public juce::Component {
     std::optional<std::pair<std::int64_t, std::int64_t>> timeSelection() const noexcept;
     void selectTime(std::int64_t from, std::int64_t to);
     bool toggleTimeAndNotes();
+    // SC-233: with time selected and no note, the edited clip's notes that begin in it, which Cut,
+    // Copy, Delete and Duplicate act on (Copy counts them from the selection's start, and Duplicate
+    // copies them to the time after it, which it then selects); empty otherwise.
+    std::vector<std::uint64_t> notesInTime() const;
     // Every note that was not selected, and none that was (Ctrl/Cmd+Shift+A).
     void invertSelection();
     // Cut, Copy and Paste of notes (manual 10.5.4; Ctrl/Cmd+X, C, V): the selected notes of every
     // shown clip are copied with their places in the song; Paste puts them into the edited clip at
     // the insert marker, the earliest on it, selected; one undo step.
     bool copySelected();
+    bool hasNoteCopy() const;
     bool cutSelected();
     bool paste();
     // With several clips shown and Focus off, notes of the other clips can be selected too (a drag
@@ -345,6 +350,7 @@ class NoteEditor final : public juce::Component {
     std::array<std::uint64_t, 2> soundingKeys_{};
     bool pianoPreviewHeld_ = false;
     void audition(std::int64_t track, int key, int velocity = 100, bool held = false);
+    bool copyOrCutSelected(bool cut);
     void auditionSelected();
     friend class ClipViewPanel;
     void releasePianoPreview();
@@ -509,6 +515,9 @@ class ClipViewPanel final : public juce::Component,
     void frame(const SnapshotReader &);
     void paint(juce::Graphics &) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress &) override;
+    void focusGained(FocusChangeType) override { repaint(); }
+    void focusLost(FocusChangeType) override { repaint(); }
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
@@ -815,6 +824,7 @@ class ClipViewPanel final : public juce::Component,
     // (manual 10.8); after another clip is chosen, all go into the edited one.
     std::vector<std::int64_t> noteClipboardClips, noteClipboardShown;
     std::int64_t noteClipboardEdited = 0;
+    std::uint64_t noteClipboardGeneration = 0;
     // The shown clips' ids, the edited one first.
     std::vector<std::int64_t> shownClips() const;
     // Every place this panel and its editor draw text, in the panel's coordinates.
@@ -857,6 +867,7 @@ class ClipViewPanel final : public juce::Component,
     bool resetField(Field);
     juce::String fieldText(Field);
     void openEditor(Field, int part = 0, juce::juce_wchar first = 0);
+    void showTitleMenu(const juce::PopupMenu::Options &);
     void closeEditor();
     bool stepEditedField(const juce::KeyPress &);
     juce::Rectangle<int> scaleRow() const noexcept;

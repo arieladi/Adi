@@ -1217,11 +1217,12 @@ public:
 
 private:
     void writeNodeOutput(NodeId, const AudioIo&) const noexcept;
+    enum class InputState : std::uint8_t { Active, Asleep, Excluded };
     // Private scratch per executing participant; immutable inputs/splits and
     // independently written Slot outputs are the only data shared by jobs.
     struct RenderState {
-        // Per-input idleness, and 64-bit accumulators for each main/side mix.
-        std::vector<std::uint8_t> asleep_;
+        // Per-input state, and 64-bit accumulators for each main/side mix.
+        std::vector<InputState> inputStates_;
         std::vector<float> mixBuf_;         ///< summed main inputs for the node in hand
         std::vector<float*> mixPtrs_;
         std::vector<float> sideBuf_;        ///< summed sidechain inputs
@@ -1358,7 +1359,8 @@ private:
     /// the reads skipped cannot disagree: the message thread moves `busy()`
     /// (an offer, a collection) between any two reads of it.
     [[nodiscard]] static bool idle(const Slot& src, const DelayLine& delay) noexcept;
-    [[nodiscard]] bool excludedTrack(const std::vector<std::int64_t>& trackIds, std::size_t edge) const noexcept;
+    [[nodiscard]] InputState inputState(const Slot&, const DelayLine&, const std::vector<std::int64_t>& trackIds,
+                                        std::size_t edge) const noexcept;
 
     /// Accumulate one input's segment into a mix buffer. `first` copies, the
     /// rest add -- which is the whole of ADR-0044's summing, and why a group
@@ -1369,7 +1371,7 @@ private:
     template <typename Src, typename Acc>
     void accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, DelayLine& delay,
                     std::int32_t begin, std::int32_t frames, bool first,
-                    bool asleep) noexcept;
+                    InputState state) noexcept;
 
     /// `mix` for a graph at 64: every source, delay line and sum is double,
     /// and the sum is left in `wide` for the node (or narrowed by the caller
