@@ -25490,6 +25490,15 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     // window, closed by Esc when the plug-in leaves the key; the Mix View's window is a normal one.
     {
         check(host.owned(key5) && !host.taskbarButton(key5), "a plug-in's window is owned, with no task bar button");
+        if (auto *frame = dynamic_cast<juce::DocumentWindow *>(host.window(key5))) {
+            const auto style = frame->getDesktopWindowStyleFlags();
+            check((style & juce::ComponentPeer::windowHasMinimiseButton) == 0 &&
+                      (style & juce::ComponentPeer::windowHasMaximiseButton) == 0 &&
+                      (style & juce::ComponentPeer::windowHasCloseButton) != 0 && frame->getMinimiseButton() == nullptr,
+                  "a plug-in's window has a close button only, as Live's: no minimise button");
+        } else {
+            check(false, "the plug-in's window is a document window");
+        }
         host.ownerMinimised(true);
         check(host.withOwner(key5) && host.contains(key5) && host.shown(key5), "the main window minimised takes it down, open still");
         host.ownerMinimised(false);

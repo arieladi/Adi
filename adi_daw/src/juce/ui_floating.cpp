@@ -110,8 +110,7 @@ struct FloatingHost::Entry {
     std::function<void(bool opened)> onClose;
     struct Window final : juce::DocumentWindow, juce::KeyListener {
         Window(FloatingHost &host, Entry &entry)
-            : DocumentWindow(entry.title.empty() ? entry.key : entry.title, look::ink,
-                             entry.scaled ? allButtons : (closeButton | minimiseButton), false),
+            : DocumentWindow(entry.title.empty() ? entry.key : entry.title, look::ink, buttonsFor(entry), false),
               h(host),
               e(entry), clock(this, [this](double) {
                   followTooltips(*this, h.commands_, tips, tipDelayMs);
@@ -126,6 +125,14 @@ struct FloatingHost::Entry {
             // Tooltips are on in every native window (ADR-0203 d12), as the main one, and
             // follow the Settings window as it does.
             followTooltips(*this, h.commands_, tips, tipDelayMs);
+        }
+        // A plug-in's window has a close button only, as Live's (the director: "no plugin has a minimize
+        // option"); it still goes down and comes back with the main window (WIN-03). The other windows
+        // keep theirs until a sheet says otherwise.
+        static int buttonsFor(const Entry &entry) noexcept {
+            if (entry.key.starts_with(kPluginWindowPrefix))
+                return closeButton;
+            return entry.scaled ? allButtons : (closeButton | minimiseButton);
         }
         using juce::DocumentWindow::keyPressed;
         using juce::DocumentWindow::keyStateChanged;
