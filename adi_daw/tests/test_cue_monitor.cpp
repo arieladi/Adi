@@ -202,10 +202,9 @@ void metronomeLevel() {
 
     const auto nominal = restart();
     check(peak(nominal) > .75 && peak(nominal) < .8, "the nominal rolling click uses the raised 0.8 envelope");
-    check(saveLevel(kMetronomeMinLevelDb), "the level accepts its -70 dB floor");
+    check(saveLevel(kMetronomeMinLevelDb), "the level accepts its floor");
     const auto floor = restart();
-    check(near(peak(floor), peak(nominal) * std::pow(10., -70. / 20.), 1e-10),
-          "the floor is a -70 dB click");
+    check(peak(floor) < 1e-12, "the floor is silence, -inf (ADR-0278 d12), not a click 70 dB down");
     check(saveLevel(kMetronomeMaxLevelDb), "the level accepts its +12 dB maximum");
     const auto loud = restart();
     f.process(block);
