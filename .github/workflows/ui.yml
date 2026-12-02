@@ -83,16 +83,18 @@ jobs:
       # number of tests it must find is written beside it. A renamed test, or a
       # target that stopped registering its test, makes the list match fewer:
       # the step then fails before it runs anything. --no-tests=error is the
-      # same rule for a list that matches nothing. adi_ui_microphone_usage_tests
-      # exists only on macOS, which is why that leg counts one more.
+      # same rule for a list that matches nothing. adi_ui_microphone_usage_tests,
+      # adi_ui_local_network_usage_tests and adi_ui_audio_input_entitlement_tests exist
+      # only on macOS (they read the built app's Info.plist and entitlements), which is
+      # why that leg counts three more.
       # tools/validate_ci.py check [6] reads this filter: a window test that no
       # filter names fails the validators.
       - name: Peerless software renders and synthesised keyboard events
         run: |
           set -euo pipefail
-          re='^adi_(ui_(shell|window_state|document|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$'
+          re='^adi_(ui_(shell|window_state|document|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage|local_network_usage|audio_input_entitlement)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$'
           case "$RUNNER_OS" in
-            macOS) want=28 ;;
+            macOS) want=30 ;;
             *)     want=27 ;;
           esac
           n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
