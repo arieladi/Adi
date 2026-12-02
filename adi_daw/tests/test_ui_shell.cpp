@@ -22643,6 +22643,12 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     const auto header = root.arrangement.headerMenu(4);
     check(menuHas(header, "Auto Fades...") && menuHas(header, "Auto Fades on This Track..."),
           "a track name's right-click reaches Auto Fades for the song and for the track");
+    {
+        const auto midiMenu = root.arrangement.headerMenu(2), mainMenu = root.arrangement.headerMenu(1);
+        check(menuHas(midiMenu, "Auto Fades...") && !menuHas(midiMenu, "Auto Fades on This Track...") &&
+                  !menuHas(mainMenu, "Auto Fades on This Track..."),
+              "a MIDI track and Main offer the song's Auto Fades, not their own: only an audio track has those");
+    }
     root.arrangement.showAutoFades(std::nullopt);
     auto *song = root.arrangement.autoFadesPanel();
     check(song != nullptr && !song->track() && !song->fadeInSwitch.getToggleState() &&

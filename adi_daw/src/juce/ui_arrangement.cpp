@@ -2577,9 +2577,11 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     menu.addItem("Auto Fades...", [safe = SafePointer<ArrangementView>(this)] {
         if (safe) safe->showAutoFades(std::nullopt);
     });
-    menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
-        if (safe) safe->showAutoFades(track);
-    });
+    // A track's own Auto Fades fade its audio clips, so only an audio track offers them.
+    if (const auto *target = reader().findTrack(track); target != nullptr && target->kind == "audio")
+        menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
+            if (safe) safe->showAutoFades(track);
+        });
     // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
     // one chosen shows on the track's lane in Automation Mode.
     {
