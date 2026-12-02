@@ -3054,9 +3054,9 @@ ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t devic
                                                               const std::filesystem::path &file, std::int64_t nowUtc) const {
     return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
 }
-ProjectDocument::SampleEditJob ProjectDocument::colorCabSizeJob(std::int64_t device, std::size_t size) const {
+ProjectDocument::SampleEditJob ProjectDocument::colorCabDesignJob(std::int64_t device, dsp::ColorCabOptions options) const {
     auto job = sampleEditJob(device, 1, {}, 0);
-    job.colorCabSize = size;
+    job.colorCabOptions = options;
     return job;
 }
 PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob &job) {
@@ -3071,7 +3071,7 @@ PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob 
         refused.error = "The project changed before the sample edit could start.";
         return refused;
     }
-    auto prepared = job.colorCabSize ? prepareColorCabSize(*store, job.device, *job.colorCabSize, job.rate)
+    auto prepared = job.colorCabOptions ? prepareColorCabDesign(*store, job.device, *job.colorCabOptions, job.rate)
                                      : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
                                                                job.importedUtc, &audio::defaultDecodeCache());
     if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {

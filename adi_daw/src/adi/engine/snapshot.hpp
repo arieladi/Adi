@@ -27,6 +27,7 @@
 #include <array>
 
 #include "adi/controller_data.hpp"
+#include "adi/dsp/colorcab.hpp"
 #include "adi/midi_output_route.hpp"
 #include "adi/engine/publisher.hpp"
 #include "adi/engine/automation_snapshot.hpp"
@@ -235,7 +236,7 @@ struct SampleSlotNode {
     bool empty=true,missing=false,hasDerivedState=false,filePresent=false;
     // Display-only, logarithmic 20 Hz to 20 kHz bins of the stored colour target.
     std::vector<float> colorCabResponse;
-    std::size_t colorCabSize=0;
+    dsp::ColorCabOptions colorCabOptions;
 
     friend bool operator==(const SampleSlotNode&,const SampleSlotNode&)=default;
 };

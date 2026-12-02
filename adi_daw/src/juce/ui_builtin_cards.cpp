@@ -428,7 +428,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
             sample->setCardPresentation(data->uid == "org.adidaw.builtin.sampler");
         }
     }
-    placeColorCabControls(place(body, builtin_card::color_cab_card::sizeChooser),
+    placeColorCabControls(place(body, builtin_card::color_cab_card::sizeButtons),
+                          place(body, builtin_card::color_cab_card::designControls),
                           place(body, builtin_card::color_cab_card::buildStatus));
     for (std::size_t selectorIndex = 0; selectorIndex < card.selectors.size(); ++selectorIndex) {
         auto &buttons = card.selectors[selectorIndex];

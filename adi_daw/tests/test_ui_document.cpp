@@ -1780,7 +1780,7 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
         const auto view = document->view().current();
         return std::any_of(view->sampleSlots.begin(), view->sampleSlots.end(), [&](const auto &slot) {
             return slot && slot->deviceId == cabId && slot->slot == 1 && !slot->empty && !slot->missing &&
-                   slot->hasDerivedState && slot->fileName == name && slot->colorCabSize == size;
+                   slot->hasDerivedState && slot->fileName == name && slot->colorCabOptions.size == size;
         });
     };
     const auto kernelSizeIs = [](const auto &bytes, std::size_t size) {
@@ -1797,7 +1797,7 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
     const auto firstSampleHead = head();
     check(!emptySample.empty() && firstSample != emptySample && kernelSizeIs(firstSample, defaultSize),
           "SC-484: the live instance receives the default-sized derived kernel");
-    const auto job = document->colorCabSizeJob(cabId, largerSize);
+    const auto job = document->colorCabDesignJob(cabId, {.size = largerSize});
     auto prepared = ui::ProjectDocument::captureSampleEdit(job);
     check(document->applySampleEdit(std::move(prepared), job) && slotIs("cab-low.wav", largerSize),
           "SC-484: choosing a larger Size rebuilds the same sample's colour");
@@ -1821,6 +1821,23 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
           "SC-484: one Undo restores the earlier sample and its live colour");
     check(navigate(false) && slotIs("cab-high.wav", largerSize) && sampleState() == nextSample,
           "SC-484: Redo restores the replacement sample and its live colour");
+    const auto legacy = device::inspectBuiltinSample(Payload::from_cbor(firstSample));
+    check(legacy.colorCabOptions == dsp::ColorCabOptions{}, "SC-504: an old sample uses the original DSP settings");
+    constexpr dsp::ColorCabOptions design{largerSize, .8, .7, 7.};
+    const auto redesign = document->colorCabDesignJob(cabId, design);
+    check(document->applySampleEdit(ui::ProjectDocument::captureSampleEdit(redesign), redesign),
+          "SC-504: the worker rebuilds Gamma, Smoothing and Pitch in one edit");
+    const auto designSample = sampleState();
+    const auto designState = Payload::from_cbor(designSample);
+    check(device::inspectBuiltinSample(designState).colorCabOptions == design &&
+              designState.at("derived") != Payload::from_cbor(nextSample).at("derived"),
+          "SC-504: the saved settings are read back and produce a new response");
+    check(navigate(true) && sampleState() == nextSample &&
+              navigate(false) && sampleState() == designSample,
+          "SC-504: undo and redo restore both the settings and derived response");
+    check(document->clearSample(cabId, 1) && document->assignSample(cabId, 1, first, 9) &&
+              device::inspectBuiltinSample(Payload::from_cbor(sampleState())).colorCabOptions == design,
+          "SC-504: clearing and replacing the sample keep the chosen design");
     document->release();
 #else
     (void)dir;

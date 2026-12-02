@@ -7096,8 +7096,8 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     std::optional<ProjectDocument::SampleEditJob> pending;
     root.devices.colorCabBuilding = [&](std::int64_t device) { return pending && pending->device == device; };
-    root.devices.resizeColorCab = [&](const DevicePanelData &target, std::size_t taps) {
-        pending = document->colorCabSizeJob(target.id, taps);
+    root.devices.rebuildColorCab = [&](const DevicePanelData &target, dsp::ColorCabOptions options) {
+        pending = document->colorCabDesignJob(target.id, options);
         return true;
     };
     const auto finishBuild = [&] {
@@ -7170,9 +7170,9 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     check(panels[0]->sample->drop(path), "a file dropped on the tile");
     refresh();
-    auto *size = panels[0]->colorCabSizeControl();
+    auto *size = panels[0]->colorCabSizeButton(256);
     const auto *buildStatus = panels[0]->colorCabBuildStatus();
-    check(size && buildStatus, "SC-484: Color Cab has a Size chooser and a build status");
+    check(size && buildStatus, "SC-484: Color Cab has Size buttons and a build status");
     if (!size || !buildStatus) return;
     check(size->isVisible() && !size->getBounds().intersects(panels[0]->sample->getBounds()) &&
               !buildStatus->getBounds().intersects(size->getBounds()) &&
@@ -7181,11 +7181,25 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
                                                   control->getBounds().intersects(buildStatus->getBounds()));
               }),
           "SC-484: Size and its build status sit clear of the tile and the controls");
-    check(size->getSelectedId() == 256 && size->getNumItems() == 5 &&
-              size->getItemText(0).contains(juce::String::fromUTF8("1× work")) &&
-              size->getItemText(4).contains(juce::String::fromUTF8("16× work")) &&
+    auto *smallest = panels[0]->colorCabSizeButton(64);
+    auto *largest = panels[0]->colorCabSizeButton(1024);
+    auto *larger = panels[0]->colorCabSizeButton(512);
+    check(size->getToggleState() && smallest && largest && larger &&
+              smallest->getTooltip().contains(juce::String::fromUTF8("1× work")) &&
+              largest->getTooltip().contains(juce::String::fromUTF8("16× work")) &&
               !panels[0]->title.getTooltip().containsIgnoreCase("latency"),
           "SC-484: Color Cab shows the size and its relative convolution work");
+    if (!larger) return;
+    const auto designControls = [&] {
+        return std::array{panels[0]->colorCabDesignControl(0), panels[0]->colorCabDesignControl(1),
+                          panels[0]->colorCabDesignControl(2)};
+    };
+    const auto controls = designControls();
+    check(std::all_of(controls.begin(), controls.end(), [&](const auto *control) {
+              return control && largest && control->isVisible() && !control->isEnabled() &&
+                     !control->getBounds().intersects(largest->getBounds()) &&
+                     !control->getBounds().intersects(panels[0]->sample->getBounds());
+          }), "SC-504: the three knobs sit clear of the tile and Size buttons and wait during a build");
     check(buildStatus->isVisible() && buildStatus->getText().contains("Building new colour") &&
               !size->isEnabled() && panels[0]->sample->state() == SampleTile::State::Empty,
           "SC-484: a pending sample build is shown before any slot or journal change");
@@ -7193,7 +7207,7 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               root.command(AppCommands::ToggleDeviceView),
           "SC-484: Device View can close and reopen during a build");
     refresh();
-    size = panels[0]->colorCabSizeControl();
+    size = panels[0]->colorCabSizeButton(256);
     buildStatus = panels[0]->colorCabBuildStatus();
     check(size && buildStatus && buildStatus->isVisible() && !size->isEnabled(),
           "SC-484: reopening Device View still shows the pending build");
@@ -7210,18 +7224,33 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-484: sample Undo restores the previous slot");
     refresh();
     const auto oldHead = OpJournal(document->store()).headSeq();
-    size->setSelectedId(512, juce::sendNotificationSync);
+    larger = panels[0]->colorCabSizeButton(512);
+    if (!larger) return;
+    larger->onClick();
     refresh();
-    check(buildStatus->isVisible() && !size->isEnabled() && size->getSelectedId() == 256 &&
+    check(buildStatus->isVisible() && !size->isEnabled() && size->getToggleState() &&
               panels[0]->sample->state() == SampleTile::State::Loaded && OpJournal(document->store()).headSeq() == oldHead,
           "SC-484: the loaded colour and its Size stay current while a new Size is prepared");
     check(finishBuild(), "SC-484: the prepared Size commits");
     refresh();
-    check(!buildStatus->isVisible() && size->isEnabled() && size->getSelectedId() == 512 &&
+    check(!buildStatus->isVisible() && size->isEnabled() && larger->getToggleState() &&
               root.command(AppCommands::Undo),
           "SC-484: completion selects the new Size and Undo is available");
     refresh();
-    check(size->getSelectedId() == 256, "SC-484: Undo sets Size from the restored slot");
+    check(size->getToggleState(), "SC-484: Undo sets Size from the restored slot");
+    const auto editable = designControls();
+    check(editable[0] && editable[1] && editable[2] &&
+              editable[0]->getTitle() == "Gamma" && editable[1]->getTitle() == "Smoothing" &&
+              editable[2]->getTitle() == "Pitch", "SC-504: Gamma, Smoothing and Pitch are labelled on the card");
+    if (!editable[0]) return;
+    editable[0]->setValue(.75, juce::sendNotificationSync);
+    check(pending && pending->colorCabOptions && pending->colorCabOptions->gamma == .75 &&
+              finishBuild(), "SC-504: turning a knob queues and commits a design rebuild");
+    refresh();
+    check(editable[0]->getValue() == .75 && root.command(AppCommands::Undo),
+          "SC-504: the knob displays the published value and can be undone");
+    refresh();
+    check(editable[0]->getValue() == .5, "SC-504: Undo restores the displayed Gamma");
     std::filesystem::rename(wav, dir / "cab-impulse-moved.wav");
     document->view().refresh(document->store());
     root.frame();

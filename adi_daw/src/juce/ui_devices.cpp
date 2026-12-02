@@ -511,8 +511,8 @@ void SampleTile::setCardPresentation(bool compact, std::optional<CardPlayback> p
 int SampleTile::cardSideWidth() const noexcept {
     return slots_.size() > 1 ? 180 : 83;
 }
-std::size_t SampleTile::colorCabSize() const noexcept {
-    return presented_ && presented_->colorCabSize ? presented_->colorCabSize : device::kColorCabDefaultSize;
+dsp::ColorCabOptions SampleTile::colorCabOptions() const noexcept {
+    return presented_ ? presented_->colorCabOptions : dsp::ColorCabOptions{};
 }
 void SampleTile::resized() {
     if (cardCompact_) {
@@ -638,7 +638,8 @@ void SampleTile::paint(juce::Graphics &g) {
     g.setColour(look::textOnBand);
     g.setFont(look::font(11.5f, true));
     if (!slotChooser.isVisible() && !cardPlayback_ && (!cardCompact_ || getHeight() >= 43))
-        g.drawText(slotName, 6, 3, getWidth() - 12, 14, juce::Justification::centredLeft);
+        g.drawText(displayCaption.isEmpty() ? slotName : displayCaption,
+                   6, 3, getWidth() - 12, 14, juce::Justification::centredLeft);
     g.setFont(look::font(11.f));
     if (state_ != State::Loaded) {
         const bool missing = state_ == State::Missing;
@@ -1250,38 +1251,100 @@ void DevicePanelView::finishEqEdit(bool cancel) {
     }
 }
 
+namespace {
+struct ColorCabSetting {
+    const char *name;
+    const char *suffix;
+    double dsp::ColorCabOptions::*value;
+    double minimum, maximum, step;
+};
+constexpr std::array colorCabSettings{
+    ColorCabSetting{"Gamma", "", &dsp::ColorCabOptions::gamma, 0., 1., .01},
+    ColorCabSetting{"Smoothing", " oct", &dsp::ColorCabOptions::smoothingOctaves, 0., 2., 0.},
+    ColorCabSetting{"Pitch", " st", &dsp::ColorCabOptions::pitchSemitones, -24., 24., 1.},
+};
+}
 struct DevicePanelView::ColorCabControls {
-    juce::ComboBox size;
+    std::array<juce::TextButton, device::kColorCabSizes.size()> sizes;
+    std::array<juce::Slider, colorCabSettings.size()> design;
+    std::array<juce::Label, colorCabSettings.size()> captions;
+    std::array<bool, colorCabSettings.size()> dragging{};
+    juce::Label sizeCaption;
     juce::Label status;
 };
 
-juce::ComboBox *DevicePanelView::colorCabSizeControl() noexcept {
-    return colorCab_ ? &colorCab_->size : nullptr;
+juce::TextButton *DevicePanelView::colorCabSizeButton(std::size_t taps) noexcept {
+    const auto at = std::find(device::kColorCabSizes.begin(), device::kColorCabSizes.end(), taps);
+    if (!colorCab_ || at == device::kColorCabSizes.end()) return nullptr;
+    return &colorCab_->sizes[static_cast<std::size_t>(at - device::kColorCabSizes.begin())];
+}
+juce::Slider *DevicePanelView::colorCabDesignControl(std::size_t index) noexcept {
+    return colorCab_ && index < colorCab_->design.size() ? &colorCab_->design[index] : nullptr;
 }
 const juce::Label *DevicePanelView::colorCabBuildStatus() const noexcept {
     return colorCab_ ? &colorCab_->status : nullptr;
 }
+void DevicePanelView::submitColorCabOptions(dsp::ColorCabOptions options) {
+    const auto safe = SafePointer<DevicePanelView>(this);
+    if (sample && options != sample->colorCabOptions() && data && validTarget() &&
+        strip.validExpected(*data) && strip.rebuildColorCab)
+        strip.rebuildColorCab(*data, options);
+    if (safe) safe->refreshColorCabControls();
+}
 void DevicePanelView::makeColorCabControls() {
     colorCab_ = std::make_unique<ColorCabControls>();
-    auto &size = colorCab_->size;
-    size.setTitle("Size");
-    size.setTooltip("A longer filter follows the sample's colour more closely. "
-                    "Each choice shows its convolution work relative to 64 taps.");
-    const auto separator = juce::String::fromUTF8(" · ");
-    const auto work = juce::String::fromUTF8("× work");
-    for (const auto taps : device::kColorCabSizes)
-        size.addItem("Size " + juce::String(static_cast<int>(taps)) + separator +
-                         juce::String(static_cast<int>(taps / device::kColorCabSizes.front())) + work,
-                     static_cast<int>(taps));
-    addAndMakeVisible(size);
-    size.onChange = [this] {
-        const auto safe = SafePointer<DevicePanelView>(this);
-        const auto taps = static_cast<std::size_t>(colorCab_->size.getSelectedId());
-        if (taps != 0 && sample && taps != sample->colorCabSize() &&
-            data && validTarget() && strip.validExpected(*data) && strip.resizeColorCab)
-            strip.resizeColorCab(*data, taps);
-        if (safe) safe->refreshColorCabControls();
+    const auto caption = [this](juce::Label &label, const char *name) {
+        label.setText(name, juce::dontSendNotification);
+        label.setFont(look::font(10.f));
+        label.setColour(juce::Label::textColourId, look::text);
+        label.setJustificationType(juce::Justification::centred);
+        label.setInterceptsMouseClicks(false, false);
+        addAndMakeVisible(label);
     };
+    caption(colorCab_->sizeCaption, "Size");
+    for (std::size_t i = 0; i < colorCab_->sizes.size(); ++i) {
+        auto &button = colorCab_->sizes[i];
+        const auto taps = device::kColorCabSizes[i];
+        const auto label = juce::String(static_cast<int>(taps));
+        button.setButtonText(label);
+        button.setTitle("Size " + label);
+        button.setTooltip("Size " + label + juce::String::fromUTF8(" · ") +
+                          juce::String(static_cast<int>(taps / device::kColorCabSizes.front())) +
+                          juce::String::fromUTF8("× work"));
+        button.onClick = [this, taps] {
+            auto options = sample->colorCabOptions();
+            options.size = taps;
+            submitColorCabOptions(options);
+        };
+        addAndMakeVisible(button);
+    }
+    for (std::size_t i = 0; i < colorCabSettings.size(); ++i) {
+        const auto &setting = colorCabSettings[i];
+        auto &slider = colorCab_->design[i];
+        caption(colorCab_->captions[i], setting.name);
+        slider.setTitle(setting.name);
+        slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        slider.setScrollWheelEnabled(false);
+        slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 47, 16);
+        slider.setRange(setting.minimum, setting.maximum, setting.step);
+        slider.setNumDecimalPlacesToDisplay(i == 2 ? 0 : 2);
+        slider.setTextValueSuffix(setting.suffix);
+        slider.setDoubleClickReturnValue(true, dsp::ColorCabOptions{}.*setting.value);
+        const auto submit = [this, i] {
+            auto options = sample->colorCabOptions();
+            options.*colorCabSettings[i].value = colorCab_->design[i].getValue();
+            submitColorCabOptions(options);
+        };
+        slider.onDragStart = [this, i] { colorCab_->dragging[i] = true; };
+        slider.onDragEnd = [this, i, submit] {
+            colorCab_->dragging[i] = false;
+            submit();
+        };
+        slider.onValueChange = [this, i, submit] {
+            if (!colorCab_->dragging[i]) submit();
+        };
+        addAndMakeVisible(slider);
+    }
     auto &status = colorCab_->status;
     status.setText(juce::String::fromUTF8("Building new colour…"), juce::dontSendNotification);
     status.setTitle("Building new colour");
@@ -1292,26 +1355,44 @@ void DevicePanelView::makeColorCabControls() {
     addChildComponent(status);
     refreshColorCabControls();
 }
-void DevicePanelView::placeColorCabControls(juce::Rectangle<int> size, juce::Rectangle<int> status) {
-    if (!colorCab_)
-        return;
-    colorCab_->size.setBounds(size);
+void DevicePanelView::showColorCabControls(bool visible) {
+    if (!colorCab_) return;
+    for (auto &button : colorCab_->sizes) button.setVisible(visible);
+    for (auto &slider : colorCab_->design) slider.setVisible(visible);
+    for (auto &caption : colorCab_->captions) caption.setVisible(visible);
+    colorCab_->sizeCaption.setVisible(visible);
+}
+void DevicePanelView::placeColorCabControls(juce::Rectangle<int> sizes, juce::Rectangle<int> design,
+                                            juce::Rectangle<int> status) {
+    if (!colorCab_) return;
+    colorCab_->sizeCaption.setBounds(sizes.removeFromTop(std::min(14, sizes.getHeight())));
+    for (std::size_t i = 0; i < colorCab_->sizes.size(); ++i)
+        colorCab_->sizes[i].setBounds(sizes.removeFromLeft(sizes.getWidth() /
+            static_cast<int>(colorCab_->sizes.size() - i)).reduced(1, 0));
+    for (std::size_t i = 0; i < colorCab_->design.size(); ++i) {
+        auto cell = design.removeFromLeft(design.getWidth() / static_cast<int>(colorCab_->design.size() - i));
+        colorCab_->captions[i].setBounds(cell.removeFromTop(std::min(13, cell.getHeight())));
+        colorCab_->design[i].setBounds(cell);
+    }
     colorCab_->status.setBounds(status);
 }
 void DevicePanelView::refreshColorCabControls() {
-    if (!colorCab_ || !sample)
-        return;
+    if (!colorCab_ || !sample) return;
     const bool building = strip.colorCabBuilding && strip.colorCabBuilding(id);
-    auto &size = colorCab_->size;
-    const auto taps = static_cast<int>(sample->colorCabSize());
-    if (size.getSelectedId() != taps)
-        size.setSelectedId(taps, juce::dontSendNotification);
-    const bool editable = data && data->available && static_cast<bool>(strip.resizeColorCab) && !building;
-    if (size.isEnabled() != editable)
-        size.setEnabled(editable);
-    const bool statusVisible = building && !strip.folded(id);
-    if (colorCab_->status.isVisible() != statusVisible)
-        colorCab_->status.setVisible(statusVisible);
+    const auto options = sample->colorCabOptions();
+    const bool editable = data && data->available && static_cast<bool>(strip.rebuildColorCab) && !building;
+    for (std::size_t i = 0; i < colorCab_->sizes.size(); ++i) {
+        auto &button = colorCab_->sizes[i];
+        button.setToggleState(device::kColorCabSizes[i] == options.size, juce::dontSendNotification);
+        button.setEnabled(editable);
+    }
+    for (std::size_t i = 0; i < colorCab_->design.size(); ++i) {
+        auto &slider = colorCab_->design[i];
+        if (!colorCab_->dragging[i])
+            slider.setValue(options.*colorCabSettings[i].value, juce::dontSendNotification);
+        slider.setEnabled(editable);
+    }
+    colorCab_->status.setVisible(building && !strip.folded(id));
 }
 
 DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, bool mixCard)
@@ -1880,7 +1961,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 if (data && sample) requestHotSwap(*data, sample->slot, menuEpoch_);
             };
             addAndMakeVisible(*sample);
-            if (isColorCab(d)) makeColorCabControls();
+            if (isColorCab(d)) {
+                sample->displayCaption = "Its sample";
+                makeColorCabControls();
+            }
             resized();
         }
     }
@@ -2045,9 +2129,7 @@ void DevicePanelView::resized() {
         sample->setBounds(getWidth() - kTileWidth, tileTop, kTileWidth - 6,
                           std::min(84, std::max(0, getHeight() - tileTop - sizeArea - 4)));
         if (colorCab_) {
-            colorCab_->size.setVisible(!isFolded);
-            colorCab_->size.setBounds(6, sample->getBottom() + 4, std::max(0, getWidth() - 12), 17);
-            colorCab_->status.setBounds(6, colorCab_->size.getBottom() + 1, std::max(0, getWidth() - 12), 16);
+            showColorCabControls(!isFolded && data && data->available);
             refreshColorCabControls();
         }
     }

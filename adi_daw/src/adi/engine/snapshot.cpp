@@ -739,7 +739,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 node.uid=info.uid;node.empty=info.empty;node.mediaHash=info.mediaHash;node.hasDerivedState=!info.empty && value.contains("derived");
                 if (node.hasDerivedState && info.uid == "org.adidaw.builtin.color-cab")
                     node.colorCabResponse = colorCabResponse(value);
-                node.colorCabSize=info.colorCabSize;
+                node.colorCabOptions=info.colorCabOptions;
 
             }
             if(node.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "adi/dsp/colorcab.hpp"
 #include "adi/ops.hpp"
 #include "adi/engine/param_ops.hpp"
 #include <filesystem>
@@ -22,7 +23,7 @@ struct PreparedSampleAssignment {
     std::int32_t slot,const std::filesystem::path&,double engineRate,std::int64_t importedUtc,
     audio::DecodeCache* =nullptr,std::string_view expectedHash={});
 [[nodiscard]] PreparedSampleAssignment prepareSampleClear(Store&,std::int64_t device,std::int32_t slot);
-[[nodiscard]] PreparedSampleAssignment prepareColorCabSize(Store&,std::int64_t device,std::size_t size,double engineRate);
+[[nodiscard]] PreparedSampleAssignment prepareColorCabDesign(Store&,std::int64_t device,dsp::ColorCabOptions,double engineRate);
 // Prepare OneShot and its first sample together for a drop on a MIDI track.
 [[nodiscard]] PreparedSampleAssignment prepareSampleInstrument(Store&, std::int64_t track,
     const std::filesystem::path&, double engineRate, std::int64_t importedUtc,
