@@ -184,10 +184,12 @@ if(ADI_WITH_JUCE)
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "ADI uses audio input to record audio tracks."
         # A build signed with the hardened runtime (codesign --options runtime, or Xcode) must carry
-        # audio-input, or macOS refuses the microphone without asking. JUCE writes the entitlements to
-        # adi_app_artefacts/JuceLibraryCode/adi_app.entitlements; sign with --entitlements that file.
+        # audio-input, or macOS refuses the microphone without asking, and disable-library-validation,
+        # or macOS refuses every plug-in signed by another developer (or ad hoc, like ADI's fixtures).
+        # JUCE writes them to adi_app_artefacts/JuceLibraryCode/adi_app.entitlements; sign the app and
+        # its scanner helper with --entitlements that file.
         HARDENED_RUNTIME_ENABLED TRUE
-        HARDENED_RUNTIME_OPTIONS com.apple.security.device.audio-input
+        HARDENED_RUNTIME_OPTIONS com.apple.security.device.audio-input com.apple.security.cs.disable-library-validation
         # macOS 15+ asks before Ableton Link or the plug-in server browse reach the local network.
         PLIST_TO_MERGE "<plist><dict><key>NSLocalNetworkUsageDescription</key><string>ADI uses the local network for Ableton Link and to find plug-in servers.</string></dict></plist>")
     set(_adi_starter_drums "${CMAKE_CURRENT_SOURCE_DIR}/content/starter-drums")
@@ -204,6 +206,16 @@ if(ADI_WITH_JUCE)
             COMMAND /usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input"
                 "${CMAKE_CURRENT_BINARY_DIR}/adi_app_artefacts/JuceLibraryCode/adi_app.entitlements")
         set_tests_properties(adi_ui_audio_input_entitlement_tests PROPERTIES PASS_REGULAR_EXPRESSION "^true")
+        if(TARGET adi_test_vst3)
+            # Signed with the hardened runtime and ADI's entitlements, a host still loads a plug-in.
+            add_executable(adi_hardened_load_probe tests/hardened_load_probe.c)
+            add_dependencies(adi_hardened_load_probe adi_test_vst3 adi_app)
+            add_test(NAME adi_ui_hardened_plugin_load_tests
+                COMMAND /bin/sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/hardened_plugin_load.sh"
+                    "$<TARGET_FILE:adi_hardened_load_probe>"
+                    "${CMAKE_CURRENT_BINARY_DIR}/adi_app_artefacts/JuceLibraryCode/adi_app.entitlements"
+                    "$<TARGET_FILE:adi_test_vst3>")
+        endif()
     endif()
     if(WIN32)
         # SC-388: a sample at a path over 260 characters imports (where Windows allows long paths).
