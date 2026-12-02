@@ -3462,8 +3462,7 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         const auto toggleLanes = automationLaneButtonBox(t->id, row.place.depth, y, false);
         const auto toggleTakes = takeLaneToggleBox(*t, row.place.depth, y);
         if (t->id != renaming_) {
-            const int titleEnd = !toggleTakes.isEmpty() ? toggleTakes.getX()
-                               : !toggleLanes.isEmpty() ? toggleLanes.getX()
+            const int titleEnd = !toggleLanes.isEmpty() ? toggleLanes.getX()
                                : !addLane.isEmpty()    ? addLane.getX() : getWidth();
             const int badgeSpace = t->frozen ? 14 : 0;
             g.setColour(look::ink);
@@ -3474,9 +3473,23 @@ void TrackHeaderList::paint(juce::Graphics &g) {
                 controls::frozenTrackBadge(g, {static_cast<float>(titleEnd - 14), static_cast<float>(y + 3), 11, 11});
         }
         if (!toggleTakes.isEmpty()) {
+            // The take lanes' switch on the header's second line, as the take lanes sheet draws it
+            // (ADR-0247 d1): the shared button with a lanes glyph (the main lane's thick bar, the take
+            // lanes thinner and indented under it), lit while they show, and the lane count beside it.
             const auto state = view.geometry.takeLanesOpen(*t) ? controls::ButtonState::On : controls::ButtonState::Rest;
-            controls::button(g, toggleTakes.toFloat(), state,
-                             juce::String(static_cast<int>(t->takeLanes.size())), look::fontSmall);
+            const auto box = toggleTakes.toFloat();
+            controls::button(g, box, state);
+            g.setColour(controls::labelColour(state));
+            g.fillRoundedRectangle(box.getX() + 5.f, box.getY() + 3.f, 12.f, 2.6f, 1.f);
+            g.fillRoundedRectangle(box.getX() + 8.f, box.getY() + 7.f, 9.f, 1.8f, .9f);
+            g.fillRoundedRectangle(box.getX() + 8.f, box.getY() + 10.f, 9.f, 1.8f, .9f);
+            const auto count = t->takeLanes.size();
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontSmall, true));
+            g.drawText(juce::String(static_cast<int>(count)) + (count == 1 ? " take lane" : " take lanes"),
+                       toggleTakes.getRight() + 6, toggleTakes.getY(),
+                       std::max(0, getWidth() - toggleTakes.getRight() - 10), toggleTakes.getHeight(),
+                       juce::Justification::centredLeft, true);
         }
         if (!addLane.isEmpty())
             controls::button(g, addLane.toFloat(), controls::ButtonState::Rest, "+", look::fontLabel);
@@ -3488,8 +3501,9 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         }
         if (automationSnapshot) {
             const bool midi = isMidiTrack(*t);
-            const auto device = automationChooserBox(row.place.depth, y, h, true, midi);
-            const auto parameter = automationChooserBox(row.place.depth, y, h, false, midi);
+            const int below = takeSwitchRow(*t, row.place.depth);
+            const auto device = automationChooserBox(row.place.depth, y + below, h - below, true, midi);
+            const auto parameter = automationChooserBox(row.place.depth, y + below, h - below, false, midi);
             if (!device.isEmpty()) {
                 const float font = std::min(static_cast<float>(look::fontSmall), static_cast<float>(device.getHeight() - 1));
                 if (view.root.automationOverlayShown(t->id)) {
@@ -3515,7 +3529,9 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         // quantized to ([1/16] or [Free]) and the live quantization (a grid or Off).
         if (isMidiTrack(*t))
             for (const bool record : {true, false})
-                if (const auto box = quantizeBox(row.place.depth, y, h, record); !box.isEmpty()) {
+                if (const auto box = quantizeBox(row.place.depth, y + takeSwitchRow(*t, row.place.depth),
+                                                 h - takeSwitchRow(*t, row.place.depth), record);
+                    !box.isEmpty()) {
                     // Each opens a menu: the shared chooser, which draws the arrow.
                     const auto value = record ? recordQuantizeText(t->recording) : playQuantizeText(t->recording);
                     controls::chooser(g, box.toFloat(), juce::String(record ? "Rec-Q " : "Play-Q ") + juce::String(value),
@@ -3580,6 +3596,8 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             g.setColour(look::panel);
             g.fillRect(x, y, getWidth() - x, height);
             const auto button = takeLaneInsertBox(row.place.depth, y);
+            // Its key stands beside it, in the track controls' column (MixerPanel::paint), as the sheet
+            // draws it.
             if (!button.isEmpty())
                 controls::button(g, button.toFloat(), controls::ButtonState::Rest, "+ Insert Take Lane",
                                  look::fontSmall);
@@ -3690,17 +3708,20 @@ juce::Rectangle<int> TrackHeaderList::takeLaneToggleBox(const engine::TrackNode 
     if (!ArrangementGeometry::supportsTakeLanes(track) ||
         (track.takeLanes.empty() && !view.geometry.shownTakeLanes.contains(track.id)))
         return {};
-    const auto add = automationLaneButtonBox(track.id, depth, top, true);
-    const auto toggle = automationLaneButtonBox(track.id, depth, top, false);
-    const int end = !toggle.isEmpty() ? toggle.getX() : !add.isEmpty() ? add.getX() : getWidth();
-    const int badge = track.frozen ? 14 : 0;
-    const int width = std::min(22, end - nameLeft(depth) - 23 - badge - 10);
-    return width >= 12 ? juce::Rectangle<int>{end - width - 4, top + 3, width, 13} : juce::Rectangle<int>{};
+    // On its own line under the name, where the header is tall enough to have one.
+    const int left = nameLeft(depth) + 4;
+    if (view.geometry.heightFor(track.id) < kTakeSwitchTop + kTakeSwitchHeight + 4 || getWidth() - left < 30)
+        return {};
+    return {left, top + kTakeSwitchTop, 22, kTakeSwitchHeight};
+}
+int TrackHeaderList::takeSwitchRow(const engine::TrackNode &track, std::uint32_t depth) const noexcept {
+    return takeLaneToggleBox(track, depth, 0).isEmpty() ? 0 : kTakeSwitchHeight + 4;
 }
 juce::Rectangle<int> TrackHeaderList::takeLaneInsertBox(std::uint32_t depth, int top) const noexcept {
+    // The take lanes sheet's button, at most as wide as the sheet draws it.
     constexpr int height = ArrangementGeometry::takeLaneFooterHeight;
     const int left = nameLeft(depth) + 4;
-    return {left, top + 3, std::max(0, getWidth() - left - 4), height - 6};
+    return {left, top + 3, std::clamp(getWidth() - left - 4, 0, 116), height - 6};
 }
 juce::Rectangle<int> TrackHeaderList::automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept {
     constexpr int size = 14, padding = 4;
@@ -3933,8 +3954,9 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                 return;
             }
             const bool midi = isMidiTrack(*row.track);
+            const int below = takeSwitchRow(*row.track, depth);
             for (const bool device : {true, false})
-                if (const auto box = automationChooserBox(depth, top, height, device, midi);
+                if (const auto box = automationChooserBox(depth, top + below, height - below, device, midi);
                     box.contains(position)) {
                     if (device || view.root.automationOverlayShown(track))
                         automationChooserMenu(track, device)
@@ -3944,7 +3966,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                 }
             if (midi)
                 for (const bool record : {true, false})
-                    if (quantizeBox(depth, top, height, record).contains(position)) {
+                    if (quantizeBox(depth, top + below, height - below, record).contains(position)) {
                         quantizeMenu(track, record)
                             .showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
                         return;
@@ -4168,8 +4190,11 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
         automationLaneButtonBox(track, depth, top, false).contains(position))
         return;
     const bool midi = isMidiTrack(*row.track);
+    const int below = takeSwitchRow(*row.track, depth);
+    if (takeLaneToggleBox(*row.track, depth, top).contains(position))
+        return;
     for (const bool device : {true, false})
-        if (automationChooserBox(depth, top, height, device, midi).contains(position))
+        if (automationChooserBox(depth, top + below, height - below, device, midi).contains(position))
             return;
     view.root.showDeviceView();
 }

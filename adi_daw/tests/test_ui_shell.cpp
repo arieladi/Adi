@@ -18201,21 +18201,27 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         component.mouseDown(pressAt(component, point, mods));
         component.mouseUp(pressAt(component, point));
     };
-    const int countX = headers.getWidth() - 14;
     const int headerY = geo.rowTop(root.reader(), 1) + 8;
-    click(headers, countX, headerY);
+    const auto countBox = headers.takeLaneToggleBox(*root.reader().findTrack(1), 0, geo.rowTop(root.reader(), 1));
+    const int countX = countBox.getCentreX(), countY = countBox.getCentreY();
+    check(!countBox.isEmpty() && countBox.getY() - geo.rowTop(root.reader(), 1) == TrackHeaderList::kTakeSwitchTop &&
+              countBox.getX() < headers.getWidth() / 2,
+          "the take lanes' switch sits on the header's second line, under the name, as the sheet draws it");
+    click(headers, countX, countY);
     check(geo.rowTop(root.reader(), 2) == rowWithoutTakes,
           "SC-253: the lane count button hides the take rows and Insert button");
-    click(headers, countX, headerY);
+    click(headers, countX, countY);
     check(geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the lane count button reopens the take rows");
 
     click(headers, 11, headerY);
     check(geo.foldedTracks.contains(1) && !geo.takeLanesOpen(*root.reader().findTrack(1)),
           "SC-253: folding the track hides its open take rows");
-    click(headers, countX, headerY);
+    check(headers.takeLaneToggleBox(*root.reader().findTrack(1), 0, geo.rowTop(root.reader(), 1)).isEmpty(),
+          "a folded track's header has no second line, so no take lanes' switch");
+    click(headers, 11, headerY);
     check(!geo.foldedTracks.contains(1) && geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
-          "SC-253: the count button unfolds and restores its take rows in a single press");
+          "SC-253: unfolding the track restores its open take rows");
 
     const int insertY = geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) +
                         2 * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight / 2;
@@ -18226,7 +18232,27 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     click(headers, headers.getWidth() / 2, insertY, juce::ModifierKeys::middleButtonModifier);
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 2, "SC-253: blank footer and middle presses leave the takes alone");
-    click(headers, headers.getWidth() / 2, insertY);
+    const auto insertBox = headers.takeLaneInsertBox(0, insertY - ArrangementGeometry::takeLaneFooterHeight / 2);
+    {
+        // Its key, Shift + Alt + T, stands beside it in the track controls' column, as the sheet has it.
+        auto &mixer = root.mixer;
+        const int keyY = root.arrangement.topHeight() + insertY;
+        check(mixer.isVisible() && mixer.getWidth() > 80 && keyY + 5 < mixer.getHeight(), "the track controls are shown");
+        juce::Image image(juce::Image::RGB, std::max(1, mixer.getWidth()), std::max(1, mixer.getHeight()), true,
+                          juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            mixer.paintEntireComponent(g, true);
+        }
+        bool marked = false;
+        const auto ground = image.getPixelAt(mixer.getWidth() - 3, keyY);
+        for (int y = std::max(0, keyY - 5); y <= std::min(image.getHeight() - 1, keyY + 5); ++y)
+            for (int x = 8; x < std::min(image.getWidth(), 80); ++x)
+                marked = marked || image.getPixelAt(x, y) != ground;
+        check(insertBox.getWidth() <= 116 && insertBox.getRight() <= headers.getWidth() && marked,
+              "the Insert Take Lane button fits the names' column, its key written beside it");
+    }
+    click(headers, insertBox.getCentreX(), insertY);
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 3 &&
               geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
@@ -18334,7 +18360,8 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-339/253: show and author Pan in a separate lane above the takes");
     const auto followingWithoutTakes = geo.rowTop(root.reader(), 2);
     geo.selection.track = 1;
-    click(headers, headers.getWidth() - 49, geo.rowTop(root.reader(), 1) + 8);
+    const auto takeSwitch = headers.takeLaneToggleBox(*root.reader().findTrack(1), 0, geo.rowTop(root.reader(), 1));
+    click(headers, takeSwitch.getCentreX(), takeSwitch.getCentreY());
     const bool takesReopened = geo.takeLanesOpen(*root.reader().findTrack(1));
     root.frame();
     const auto trackTop = geo.rowTop(root.reader(), 1);

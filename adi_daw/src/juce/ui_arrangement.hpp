@@ -231,8 +231,17 @@ class TrackHeaderList final : public juce::Component,
     juce::PopupMenu automationChooserMenu(std::int64_t track, bool device);
     juce::Rectangle<int> automationLaneButtonBox(std::int64_t track, std::uint32_t depth, int top,
                                                  bool add) const noexcept;
+    // The take lanes' switch, on the header's second line (the take lanes sheet, ADR-0247 d1), and
+    // how far it moves the header's choosers down: nothing on a track without one.
+    static constexpr int kTakeSwitchTop = 20, kTakeSwitchHeight = 14;
     juce::Rectangle<int> takeLaneToggleBox(const engine::TrackNode &, std::uint32_t depth, int top) const noexcept;
+    int takeSwitchRow(const engine::TrackNode &, std::uint32_t depth) const noexcept;
     juce::Rectangle<int> takeLaneInsertBox(std::uint32_t depth, int top) const noexcept;
+#if JUCE_MAC
+    static constexpr const char *kInsertTakeLaneKey = "Shift + Option + T";
+#else
+    static constexpr const char *kInsertTakeLaneKey = "Shift + Alt + T";
+#endif
     juce::Rectangle<int> automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept;
     // The bands drawn at most: deeper groups share the last one's place.
     static constexpr std::uint32_t kMaxBands = 16;
