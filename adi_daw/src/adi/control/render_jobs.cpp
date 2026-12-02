@@ -3,6 +3,8 @@
 #include "adi/control/render_jobs.hpp"
 
 #include "adi/audio/io_audit.hpp"
+#include "adi/digest.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/heavy_job.hpp"
@@ -14,7 +16,9 @@
 #include <cstdint>
 #include <exception>
 #include <map>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace adi::control {
@@ -22,6 +26,16 @@ namespace {
 
 std::int64_t dataVersion(Store& store) {
     return store.db().execAndGet("PRAGMA main.data_version").getInt64();
+}
+
+// The song's content, as the replay oracle defines it: without the view
+// state the window writes on every click (selection, scroll, transport,
+// ephemeral journal entries). The journal head is checked on its own.
+std::string contentDigest(const Store& store) {
+    const auto digest = digestProject(store);
+    const auto hash = media::blake3Bytes(std::as_bytes(std::span(digest.text.data(), digest.text.size())));
+    if (!hash) throw std::runtime_error("cannot fingerprint the background render project");
+    return hash.hex;
 }
 
 }  // namespace
@@ -81,8 +95,14 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
         std::exception_ptr failure;
         std::optional<media::FileIdentity> identity;
         // SQLite's data_version values can only be compared on one connection.
+        // It changes on any write, a click's view state included, so a changed
+        // version is settled by comparing the content digest.
         std::unique_ptr<Store> source;
         std::int64_t version = 0;
+        std::string content;
+        [[nodiscard]] bool unchanged() const {
+            return source && (dataVersion(*source) == version || contentDigest(*source) == content);
+        }
     };
     struct MemberCapture {
         const Capture* capture;
@@ -115,11 +135,16 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
                 if (!source || error != StoreError::Ok)
                     throw std::runtime_error(std::string("open background render project: ") + toString(error));
                 capture.version = dataVersion(*source);
+                capture.content = contentDigest(*source);
                 capture.project = render::PinnedProject::capture(*source);
                 if (media::readFileIdentity(sourcePath, pathError) != capture.identity)
                     throw std::runtime_error("the background render project was replaced during capture");
-                if (dataVersion(*source) != capture.version)
-                    throw std::runtime_error("the background render project changed during capture");
+                if (const auto after = dataVersion(*source); after != capture.version) {
+                    // Read the version first: a write after it shows in the digest.
+                    if (contentDigest(*source) != capture.content)
+                        throw std::runtime_error("the background render project changed during capture");
+                    capture.version = after;
+                }
                 capture.source = std::move(source);
             } catch (...) { at->second.failure = std::current_exception(); }
         }
@@ -163,7 +188,9 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
         const auto& [capture, path] = at->second;
         std::error_code identityError;
         if (media::readFileIdentity(path, identityError) != capture->identity) return false;
-        if (!capture->source || dataVersion(*capture->source) != capture->version) return false;
+        // A selection or other view-state write by the window changes SQLite's
+        // data_version but not the song, so it does not make the render stale.
+        if (!capture->unchanged()) return false;
         {
             SQLite::Statement head(capture->source->db(),
                                    "SELECT IFNULL(head_seq,0) FROM op_branches WHERE is_current=1");
@@ -171,8 +198,7 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
         }
         // The SELECT must finish before rechecking, so it cannot hide a
         // concurrent commit behind its read transaction.
-        return media::readFileIdentity(path, identityError) == capture->identity &&
-            dataVersion(*capture->source) == capture->version;
+        return media::readFileIdentity(path, identityError) == capture->identity && capture->unchanged();
     };
     control.progress = [this, progress = std::move(control.progress)](
         render::JobId id, std::uint64_t written, std::uint64_t total) {

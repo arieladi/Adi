@@ -301,6 +301,70 @@ void rawSqlFreshness(bool atNativeSync = false) {
         }
     }
 }
+
+// The window writes view state (the selection, the scroll) on every click.
+// That changes SQLite's data_version but not the song: a render that an
+// agent asked for still publishes.
+void viewStateKeepsRenderFresh() {
+    test::TempDirectory temp("tracked_render", "view_state");
+    const auto path = temp.path() / "project.adi";
+    StoreError error{};
+    auto store = Store::createEmpty(path, error);
+    require(store && error == StoreError::Ok, "open the view-state fixture");
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Song',48000);"
+                     "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                     "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(9,'master','Main',0);");
+    const auto output = temp.path() / "out";
+    std::filesystem::create_directory(output);
+    control::JobBook book;
+    control::TrackedRenderQueue queue(book);
+    for (const bool atNativeSync : {false, true}) {
+        render::Job job;
+        job.project = path;
+        job.directory = output;
+        job.nameTemplate = atNativeSync ? "selected-at-sync" : "selected-while-rendering";
+        job.endSample = 1024;
+        job.session = {2, 48000, 64};
+        const auto destination = output / (job.nameTemplate + ".wav");
+        const auto receipt = queue.enqueue("owner", store->projectUuid(), std::move(job));
+        require(receipt.has_value(), "queue a preview for the view-state check");
+
+        int clicks = 0;
+        const auto click = [&] {
+            // The window's own connection, as a click on a clip writes it.
+            SQLite::Statement write(store->db(), "INSERT INTO session_state(key,value) VALUES('ui.selection',?) "
+                                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+            write.bind(1, "{\"clips\":[" + std::to_string(++clicks) + "]}");
+            write.exec();
+        };
+        render::Control renderControl;
+        std::async(std::launch::async, [&] {
+            require(render::lowerCurrentWorkerPriority(), "lower priority for the view-state fixture");
+            static thread_local decltype(click)* clickAtSync = nullptr;
+            if (atNativeSync) {
+                clickAtSync = &click;
+                renderControl.publicationHooks.syncFile = [](const std::filesystem::path&) {
+                    (*clickAtSync)();
+                    return std::error_code{};
+                };
+            } else {
+                renderControl.progress = [&](render::JobId, std::uint64_t written, std::uint64_t) {
+                    if (written != 0) click();
+                };
+            }
+            queue.run({}, std::move(renderControl));
+            clickAtSync = nullptr;
+        }).get();
+
+        const auto completed = book.get("owner", receipt->id);
+        const auto& result = queue.lastRun().members.at(0).result;
+        require(clicks > 0, "the window wrote its selection while the render ran");
+        require(completed && completed->state == control::JobState::Completed && !completed->conflict && result &&
+                    !result->projectStale && result->publication && std::filesystem::exists(destination),
+                atNativeSync ? "a selection written during the file sync does not refuse the render"
+                             : "a selection written while rendering does not refuse the render");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -309,6 +373,7 @@ int main(int argc, char** argv) {
         if (argument != "--raw-sql-freshness-only" && argument != "--raw-sql-native-sync-only") run();
         if (argument != "--raw-sql-native-sync-only") rawSqlFreshness();
         if (argument != "--raw-sql-freshness-only") rawSqlFreshness(true);
+        if (argument.empty()) viewStateKeepsRenderFresh();
         std::puts("PASS -- tracked render ownership, cancellation, start revision and stale refusal");
         return 0;
     } catch (const std::exception& exception) {
