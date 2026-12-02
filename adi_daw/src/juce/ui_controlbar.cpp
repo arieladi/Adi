@@ -15,18 +15,6 @@ namespace adi::ui {
 namespace {
 using G = BarItem::Glyph;
 enum class VolumeTarget { Metronome, Cue };
-// The level's slider. A double-click types a value in place, as the row's Enter does; it is not a reset here
-// (Delete and Ctrl/Cmd+click are).
-class LevelSlider final : public ValueSlider {
-  public:
-    void mouseDoubleClick(const juce::MouseEvent &event) override {
-        if (event.mods.isPopupMenu() || !isEnabled())
-            return;
-        // Enter's own path: it drops what the first click left pending, then opens typed entry.
-        (void)keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
-    }
-};
-
 // A level row of the Metronome menu: the Metronome level or Cue Volume. Its value is dragged, stepped or typed
 // in the row itself, as Live does; the menu stays open and no other window opens. The menu's window takes no
 // keyboard focus, so it hands the row the keys while the row is highlighted, and the row passes them on to
@@ -89,7 +77,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         height = 30;
     }
     // The row's value keys, as on any value field: Enter and a typed character open typed entry in the row,
-    // Delete resets, and on the Metronome level Up and Down (Shift finer) step it. Other keys stay the menu's.
+    // Delete resets (as a double-click and Ctrl/Cmd+click do, ADR-0278 d11), and on the Metronome level Up and Down (Shift finer) step it. Other keys stay the menu's.
     // Cue Volume's arrows still move through the menu: whether its changes are undo steps waits for a reading
     // in Live. While a value is being typed every key is the field's: Enter keeps it, Escape leaves it (and
     // the menu open).
@@ -147,7 +135,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         shown_ = slider_.getValue();
     }
     juce::Label label_;
-    LevelSlider slider_;
+    ValueSlider slider_;
     juce::TextEditor entry_;
     std::function<bool(double, bool)> write_;
     double floor_ = 0., ceiling_ = 0.;

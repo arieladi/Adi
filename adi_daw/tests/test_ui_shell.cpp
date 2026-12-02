@@ -23920,11 +23920,10 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
         clickLevel->mouseUp(pressAt(*clickLevel, middle));
         check(clickEntry && !clickEntry->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.),
               "a single click on the level opens no entry and changes nothing");
-        // A double-click types in place, the value as it reads, all of it chosen.
-        clickLevel->mouseDoubleClick(pressAt(*clickLevel, middle, juce::ModifierKeys::leftButtonModifier));
-        check(clickEntry && clickEntry->isVisible() && clickEntry->getText() == "0.0 dB" &&
+        // Enter types in place, the value as it reads, all of it chosen.
+        check(clickRow->keyPressed(enter) && clickEntry && clickEntry->isVisible() && clickEntry->getText() == "0.0 dB" &&
                   clickEntry->getHighlightedText() == "0.0 dB" && sameLevel(stored().metronomeOptions.levelDb, 0.),
-              "a double-click opens typed entry in the row, with the value chosen, and resets nothing");
+              "Enter opens typed entry in the row, with the value chosen");
         check(clickRow->keyPressed(escape) && clickEntry && !clickEntry->isVisible(),
               "Escape leaves the typed entry and is not passed to the menu, which stays open");
         check(typeInto(*clickRow, "-5.5 dB") && clickEntry && clickEntry->isVisible() &&
@@ -23936,6 +23935,13 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                   sameLevel(clickLevel->getValue(), -5.5) &&
                   root.undoTitle(false) == "Undo Change Metronome Level",
               "Enter keeps it: the click level alone changes, in one undo step, and the row shows it");
+        // A double-click resets the level to its default, 0 dB (ADR-0278 d11), and opens no entry.
+        clickLevel->mouseDoubleClick(pressAt(*clickLevel, middle, juce::ModifierKeys::leftButtonModifier));
+        check(clickEntry && !clickEntry->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                  sameLevel(clickLevel->getValue(), 0.) && root.undoTitle(false) == "Undo Change Metronome Level",
+              "a double-click resets the click level to 0 dB in one undo step, with no typed entry");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, -5.5),
+              "one Undo takes the reset back");
         check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
               "one Undo restores the metronome level");
         // The floor is silence (ADR-0278 d12): it reads -inf dB, and -inf typed is the floor.
