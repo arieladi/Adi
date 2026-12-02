@@ -275,7 +275,16 @@ void LiveLook::fillTextEditorBackground(juce::Graphics &g, int w, int h, juce::T
     g.fillRect(0, 0, w, h);
 }
 void LiveLook::drawTextEditorOutline(juce::Graphics &g, int w, int h, juce::TextEditor &e) {
-    g.setColour(e.hasKeyboardFocus(true) ? accent : outline);
+    // A field that sets its own outline colours keeps them: the Browser's search field asks for
+    // none, and drew an orange frame while typing (the director, 2 December).
+    const bool focused = e.hasKeyboardFocus(true);
+    const auto id = focused ? juce::TextEditor::focusedOutlineColourId : juce::TextEditor::outlineColourId;
+    if (e.isColourSpecified(id)) {
+        g.setColour(e.findColour(id));
+        g.drawRect(0, 0, w, h, 1);
+        return;
+    }
+    g.setColour(focused ? accent : outline);
     g.drawRect(0, 0, w, h, 1);
 }
 juce::Font LiveLook::getPopupMenuFont() { return font(fontField); }
