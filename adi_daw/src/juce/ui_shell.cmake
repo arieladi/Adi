@@ -260,6 +260,15 @@ if(ADI_WITH_JUCE)
     add_test(NAME adi_ui_export_batch_midi_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
                 -DPROBE_EXPORT_BATCH=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    # ADR-0278 d4: Ctrl+S on a write-protected project opens Save As. The probe drives the real
+    # window with xdotool, so it runs on Linux under an X server (CI: xvfb-run, in ui.yml).
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+        add_test(NAME adi_ui_read_only_save_tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_read_only_save_probe.py"
+                    "$<TARGET_FILE:adi_app>" "$<TARGET_FILE:adi_ui_document_tests>")
+        set_tests_properties(adi_ui_read_only_save_tests PROPERTIES TIMEOUT 60)
+    endif()
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})
     endif()
