@@ -38,6 +38,7 @@
 #include "juce/juce_device_loader.hpp"
 #include "juce/plugin_search_settings.hpp"
 #include "app_audio_page.hpp"
+#include "juce/net_plugin_server.hpp"
 #include "app_control.hpp"
 #include "app_midi_ports.hpp"
 #include "ui_backup_trash.hpp"
@@ -59,6 +60,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -3238,6 +3240,7 @@ class AdiApplication final : public juce::JUCEApplication,
         syncMixView(*floating_, *root_, true);
         if (!noAudio_ && !audioEngineOff_) // SC-385: an engine switched off stays off for the next project
             attachAudio();
+        askLaunchPermissions();
         auto openNotice = document_->warning();
         if (const auto from = document_->store().upgradedFromMinor()) {
             const auto name = media::pathUtf8(document_->store().upgradeBackupPath().filename());
@@ -3327,6 +3330,62 @@ class AdiApplication final : public juce::JUCEApplication,
             return RecordingInput::unavailable;
         }
         return RecordingInput::ready;
+    }
+    // The director's rule (1 December 2026): ADI asks at launch for every permission it needs, so none is
+    // first met as a greyed control. Once per launch, never in a test, probe or smoke run.
+    //   Microphone: asked while undecided. Without it no input opens, Input Config stays grey and no
+    //     armed track reaches the prompt at Record. Granted, the input chosen in Settings opens now.
+    //   Local Network (macOS 15+): Ableton Link and the network plug-in server browse use it. macOS asks
+    //     on the first local packet, so one bounded browse sends it at launch.
+    //   Files: the projects folder in Documents is protected. Reading it once asks now, not at a save.
+    //   MIDI needs no permission on macOS; files chosen in a dialog need none either.
+    void askLaunchPermissions() {
+        if (std::exchange(launchPermissionsAsked_, true) || testLaunch() || headlessProbe() || noAudio_)
+            return;
+        if (askMicrophoneAtLaunch(audioInputPermission(), true) && !audioPermissionPending_) {
+            audioPermissionPending_ = true;
+            requestAudioInputPermission([this](bool granted) {
+                if (juce::JUCEApplicationBase::getInstance() != this)
+                    return;
+                audioPermissionPending_ = false;
+                if (granted)
+                    openInputAfterPermission();
+                else if (root_)
+                    root_->say("Microphone access was not allowed. Settings > Audio shows how to turn it on.");
+                // A Record pressed while the prompt was open goes on with the answer.
+                if (auto continuation = std::exchange(afterAudioPermission_, {}))
+                    continuation(granted);
+            });
+        }
+#if JUCE_MAC
+        localNetworkProbe_ = std::async(std::launch::async, [] {
+            net::PluginServerDiscovery discovery;
+            discovery.setEnabled(true);
+            std::string ignored;
+            (void)discovery.browse({std::chrono::milliseconds(300), std::nullopt}, ignored);
+        });
+        const auto chosen = settings_->get("files.projectsFolder");
+        auto folder = chosen.is_string() && !chosen.get_ref<const std::string &>().empty()
+                          ? juce::File(juce::String::fromUTF8(chosen.get_ref<const std::string &>().c_str()))
+                      : juce::SystemStats::getEnvironmentVariable("ADI_HOME", {}).isEmpty()
+                          ? juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                          : juce::File{};
+        while (folder != juce::File{} && !folder.isDirectory() && folder.getParentDirectory() != folder)
+            folder = folder.getParentDirectory();
+        if (folder != juce::File{} && folder.isDirectory())
+            (void)folder.getNumberOfChildFiles(juce::File::findFilesAndDirectories);
+#endif
+    }
+    // Microphone access arrived: open the input Settings > Audio keeps, as the startup would have.
+    void openInputAfterPermission() {
+        if (!bridge_ || manager_.getCurrentAudioDevice() == nullptr)
+            return;
+        const auto setup = audioStartupSetup(*settings_);
+        if (setup.inputDeviceName == kNoInputDevice)
+            return;
+        if (const auto error = openAudioDevice(manager_, setup, *settings_, true); error.isNotEmpty() && root_)
+            root_->say(error.toStdString());
+        applyInputChannels();
     }
     void attachAudio() {
         const auto setup = audioStartupSetup(*settings_);
@@ -5234,7 +5293,8 @@ class AdiApplication final : public juce::JUCEApplication,
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
     std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
     bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
-    bool systemRecordingInput_ = false, audioPermissionPending_ = false;
+    bool systemRecordingInput_ = false, audioPermissionPending_ = false, launchPermissionsAsked_ = false;
+    std::future<void> localNetworkProbe_;
     std::function<void(bool)> afterAudioPermission_;
     bool audioEngineOff_ = false;                           // SC-385
     std::optional<media::FileIdentity> untitledIdentity_;

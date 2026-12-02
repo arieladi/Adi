@@ -37,9 +37,25 @@ juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSet
 // The settings' requested startup devices and buffer. An unset rate follows the output's own rate.
 juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &);
 enum class AudioInputPermission { granted, notDetermined, denied };
-// Checking permission never prompts. The application asks only when trying to record external audio.
+// Checking permission never prompts. The application asks once at launch while undecided (see
+// askAtLaunch), from the Audio page's Allow Microphone button, and when recording external audio.
 AudioInputPermission audioInputPermission();
 void requestAudioInputPermission(std::function<void(bool)> complete);
+// Opens the system's microphone privacy settings (macOS: Privacy & Security > Microphone). False where
+// the system has no such page to open.
+bool openMicrophoneSettings();
+// An interactive launch asks while the system has not decided: an input that is never opened
+// greys the input's configuration, and no armed track can then reach the prompt at Record.
+inline bool askMicrophoneAtLaunch(AudioInputPermission permission, bool interactive) {
+    return interactive && permission == AudioInputPermission::notDetermined;
+}
+// What the Audio page says about microphone access and what its button does. Granted says nothing.
+struct MicrophoneNotice {
+    enum class Action { none, ask, openSettings };
+    Action action = Action::none;
+    juce::String text, button;
+};
+MicrophoneNotice microphoneNotice(AudioInputPermission);
 // Opens the named devices and the channels their records keep in use. At startup an input is opened
 // only when named and permitted. An empty output name lets JUCE choose the system output.
 juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDeviceManager::AudioDeviceSetup &,
@@ -84,6 +100,25 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     // A setup attempt or a saved Input/Output Config edit, including names alone.
     // The acknowledgement is true only if the device accepted the setup.
     std::function<void(bool applied)> onSetupChanged;
+    // The system's microphone permission as the page reads and asks for it; the system's own by default.
+    struct MicrophoneHooks {
+        std::function<AudioInputPermission()> permission = [] { return audioInputPermission(); };
+        std::function<void(std::function<void(bool)>)> ask = [](std::function<void(bool)> done) {
+            requestAudioInputPermission(std::move(done));
+        };
+        std::function<bool()> openSettings = [] { return openMicrophoneSettings(); };
+    };
+    void setMicrophoneHooks(MicrophoneHooks);
+    // The Microphone Access line, under the input device while access is not granted: what is wrong
+    // in plain words, and Allow Microphone or Open System Settings.
+    struct MicrophoneAccess final : juce::Component {
+        MicrophoneAccess();
+        void resized() override;
+        juce::Label text;
+        juce::TextButton button;
+    } microphone;
+    const MicrophoneNotice &microphoneState() const { return notice_; }
+    const juce::String &error() const { return error_; }
 
   private:
     void changeListenerCallback(juce::ChangeBroadcaster *) override;
@@ -112,6 +147,9 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
                                              SettingsHeading{kSections[2]}};
     juce::ComboBox driver_, input_, output_, sampleRate_, bufferSize_;
     juce::String inputLatency_, outputLatency_, overallLatency_, error_;
+    MicrophoneHooks microphoneHooks_;
+    MicrophoneNotice notice_;
+    void microphoneClicked();
     // The rows held, by section, in the order the panel hands them over.
     std::array<std::vector<juce::Component::SafePointer<SettingRow>>, 3> held_;
     juce::Component::SafePointer<juce::DialogWindow> dialog_;

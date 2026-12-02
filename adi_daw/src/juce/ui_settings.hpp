@@ -85,7 +85,7 @@ class SettingsPageList final : public juce::Component {
 // box above; the hovered setting's help in a line at the foot; every change applied and
 // written at once, with no OK button; Esc closes. The pages are Live's ten tabs in Live's
 // order, then ADI's own (`settingsTabs`, ADR-0203 d11), each reading and writing the registry.
-class SettingsPanel final : public juce::Component {
+class SettingsPanel final : public juce::Component, private juce::ComponentListener {
   public:
     // `audioDevices` makes the Audio page's device chooser, where the application has an
     // audio device to choose.
@@ -155,6 +155,8 @@ class SettingsPanel final : public juce::Component {
     juce::String help_;
     std::function<std::unique_ptr<juce::Component>()> makeAudio_;
     std::unique_ptr<juce::Component> audio_;
+    // The Audio page grows a line while microphone access is not granted: the rows below follow it.
+    void componentMovedOrResized(juce::Component &, bool wasMoved, bool wasResized) override;
     std::unique_ptr<juce::Component> midi_;
     std::unique_ptr<juce::Component> shortcuts_;
     juce::Viewport scroll_;
