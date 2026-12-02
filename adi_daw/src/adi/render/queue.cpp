@@ -41,6 +41,19 @@ namespace adi::render {
 namespace fs = std::filesystem;
 static_assert(std::is_nothrow_move_assignable_v<Result>);
 static_assert(std::is_nothrow_move_assignable_v<std::string>);
+// Match the library's pinned STABLE + COMPOSE + CASEFOLD policy. The key is
+// only for comparison: neither normalization nor fold expansion renames files.
+std::string foldedFileName(std::string_view name) {
+    if(name.size()>static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max()))
+        throw std::runtime_error("export filename is too long to compare");
+    utf8proc_uint8_t* data=nullptr;
+    const auto flags=static_cast<utf8proc_option_t>(UTF8PROC_STABLE|UTF8PROC_COMPOSE|UTF8PROC_CASEFOLD);
+    const auto size=utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(name.data()),
+        static_cast<utf8proc_ssize_t>(name.size()),&data,flags);
+    std::unique_ptr<utf8proc_uint8_t,decltype(&std::free)> owned(data,&std::free);
+    if(size<0)throw std::runtime_error("invalid UTF-8 export directory entry");
+    return {reinterpret_cast<const char*>(data),static_cast<std::size_t>(size)};
+}
 namespace {
 bool automates(const rows::Model& model, std::string_view kind, std::int64_t id, std::string_view parameter) {
     return std::any_of(model.automationLanes.begin(), model.automationLanes.end(), [&](const auto& lane) {
@@ -155,19 +168,9 @@ void unavailableDevices(const engine::Session& session, const Job& job, const Co
     });
 }
 
-// Match the library's pinned STABLE + COMPOSE + CASEFOLD policy. The key is
-// only for comparison: neither normalization nor fold expansion renames files.
+// A path's filename, folded as foldedFileName folds it.
 std::string foldedFilename(const fs::path& path) {
-    const auto name=media::pathUtf8(path.filename());
-    if(name.size()>static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max()))
-        throw std::runtime_error("export filename is too long to compare");
-    utf8proc_uint8_t* data=nullptr;
-    const auto flags=static_cast<utf8proc_option_t>(UTF8PROC_STABLE|UTF8PROC_COMPOSE|UTF8PROC_CASEFOLD);
-    const auto size=utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(name.data()),
-        static_cast<utf8proc_ssize_t>(name.size()),&data,flags);
-    std::unique_ptr<utf8proc_uint8_t,decltype(&std::free)> owned(data,&std::free);
-    if(size<0)throw std::runtime_error("invalid UTF-8 export directory entry");
-    return {reinterpret_cast<const char*>(data),static_cast<std::size_t>(size)};
+    return foldedFileName(media::pathUtf8(path.filename()));
 }
 bool occupiedNative(const fs::path& path) {
     std::error_code error;const auto status=fs::symlink_status(path,error);

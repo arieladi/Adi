@@ -29246,6 +29246,16 @@ void exportAdvanced(const std::filesystem::path &dir) {
         twice = page.choices();
         twice.batch.names = {{7, "Bass"}, {9, "bass"}};
         check(!exportBatchRefusals(twice).empty(), "names that differ only in case are one name to a file system");
+        // Beyond A to Z, as the renderer folds them: É and é, ß and SS, a composed and a decomposed accent.
+        for (const auto &[nameA, nameB] : std::vector<std::pair<std::string, std::string>>{
+                 {"\xc3\x89t\xc3\xa9", "\xc3\xa9t\xc3\xa9"}, {"Stra\xc3\x9f" "e", "STRASSE"}, {"Caf\xc3\xa9", "Cafe\xcc\x81"}}) {
+            twice.batch.names = {{7, nameA}, {9, nameB}};
+            check(!exportBatchRefusals(twice).empty() &&
+                      exportFoldedName(nameA + ".wav") == render::foldedFileName(nameB + ".wav"),
+                  ("\"" + nameA + "\" and \"" + nameB + "\" are one name to the page as to the renderer").c_str());
+        }
+        twice.batch.names = {{7, "\xc3\x89t\xc3\xa9"}, {9, "Ete"}};
+        check(exportBatchRefusals(twice).empty(), "but a letter with an accent and one without stay two names");
         twice = page.choices();
         twice.batch.leftOut = twice.batch.sources;
         check(exportBatchRefusals(twice) == std::vector<std::string>{"Every ticked line is left out (named under Before "

@@ -506,14 +506,20 @@ inline std::vector<std::string> exportBatchFileNames(const ExportBatch &b,
             }
     return files;
 }
-// The first name two files would share (letters' case folded, as a file system may), or empty.
+// A file's name folded as the renderer compares names for a clash (every letter's case, composed accents), so
+// the page refuses exactly the names the renderer would find taken; a name that is not UTF-8 stays as it is.
+inline std::string exportFoldedName(const std::string &file) {
+    try {
+        return render::foldedFileName(file);
+    } catch (const std::exception &) {
+        return file;
+    }
+}
+// The first name two files would share (folded as above, as a file system may), or empty.
 inline std::string exportSharedName(const std::vector<std::string> &files) {
     std::vector<std::string> folded;
     for (const auto &file : files) {
-        std::string key = file;
-        for (char &ch : key)
-            if (ch >= 'A' && ch <= 'Z')
-                ch = static_cast<char>(ch - 'A' + 'a');
+        auto key = exportFoldedName(file);
         if (!file.empty() && std::find(folded.begin(), folded.end(), key) != folded.end())
             return file;
         folded.push_back(std::move(key));
