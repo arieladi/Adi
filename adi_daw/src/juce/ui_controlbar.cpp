@@ -471,6 +471,10 @@ bool BarValue::keyPressed(const juce::KeyPress &key) {
         repaint();
         return true;
     }
+    // No reset here (see the fields' wiring): Delete on a focused field does nothing, and is not passed on
+    // to delete what is selected in the song.
+    if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
+        return true;
     return ValueSlider::keyPressed(key);
 }
 void BarValue::mouseDown(const juce::MouseEvent &e) {
@@ -605,8 +609,10 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     arrangementPage.workspaceSegment = mix.workspaceSegment = true;
     arrangementPage.onClick = [this] { if (root_.state().mixView) root_.command(AppCommands::ToggleMixView); };
     mix.onClick = [this] { if (!root_.state().mixView) root_.command(AppCommands::ToggleMixView); };
+    // The Control Bar's fields have no reset (Live's do not; ADR-0278 d11 lists knobs, faders, sends, the Clip
+    // View and Settings): Delete does nothing, Ctrl/Cmd+click is a click, and a double-click types, as a click
+    // does, so a habitual double-click never moves the tempo, the meter, the song position or the loop.
     tempo.onClick = [this] { beginTempoEdit(); };
-    tempo.onValueReset = [this] { return root_.setTempoAtPlay("120.00"); };
     tempo.adjust = [this](int part, double steps, bool commit) -> juce::String {
         const auto current = root_.current();
         if (!current || !current->tempo)
@@ -622,7 +628,6 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     tap.setTriggeredOnMouseDown(true);
     tap.onClick = [this] { root_.tapTempo(root_.input.ms()); };
     signature.onClick = [this] { beginSignatureEdit(); };
-    signature.onValueReset = [this] { return root_.setMeterAtPlay("4/4"); };
     signature.adjust = [this](int part, double steps, bool commit) -> juce::String {
         const auto current = root_.current();
         if (!current)
@@ -651,9 +656,6 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     loopStart.onClick = [this] { beginLoopStartEdit(); };
     loopLength.onClick = [this] { beginLoopLengthEdit(); };
     position.onClick = [this] { beginPositionEdit(); };
-    position.onValueReset = [this] { return root_.setPositionAt("1.1.1"); };
-    loopStart.onValueReset = [this] { return root_.setLoopStartAt("1.1.1"); };
-    loopLength.onValueReset = [this] { return root_.setLoopLengthAt("4.0.0"); };
     position.adjust = [this](int part, double steps, bool commit) { return adjustTime(TimeField::Position, part, steps, commit); };
     loopStart.adjust = [this](int part, double steps, bool commit) { return adjustTime(TimeField::LoopStart, part, steps, commit); };
     loopLength.adjust = [this](int part, double steps, bool commit) { return adjustTime(TimeField::LoopLength, part, steps, commit); };

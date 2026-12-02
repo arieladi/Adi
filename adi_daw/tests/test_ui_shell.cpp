@@ -3022,9 +3022,19 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(tempoMatches(bpm(), 121.1), "Shift changes the next part of a tempo drag to a tenth of the rate");
     check(bar.tempo.keyPressed({juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier, 0}) &&
               tempoMatches(bpm(), 121.2), "Shift+Up adds one tenth of the focused tempo digit's step");
-    check(bar.tempo.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && tempoMatches(bpm(), 120.),
-          "Delete resets the focused tempo to its default");
-    check(root.command(AppCommands::Undo) && tempoMatches(bpm(), 121.2), "one undo restores the tempo before reset");
+    // The Control Bar's fields have no reset, as Live's have none (ADR-0278 d11 does not list them): Delete,
+    // Ctrl/Cmd+click and a double-click leave the tempo as it is.
+    const auto headBeforeDelete = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
+    check(bar.tempo.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && tempoMatches(bpm(), 121.2) &&
+              (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
+          "Delete on the focused tempo does nothing, and is not passed on");
+    bar.tempo.mouseDown(pressAt(bar.tempo, at(bar.tempo, 0),
+                                juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::commandModifier));
+    bar.tempo.mouseUp(pressAt(bar.tempo, at(bar.tempo, 0), juce::ModifierKeys::commandModifier));
+    bar.tempo.mouseDoubleClick(pressAt(bar.tempo, at(bar.tempo, 0), juce::ModifierKeys::leftButtonModifier));
+    check(tempoMatches(bpm(), 121.2) && (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
+          "Ctrl/Cmd+click and a double-click do not reset the tempo");
+    bar.fieldEditor.setVisible(false);
     root.command(AppCommands::Undo);
     root.command(AppCommands::Undo);
     wheel(bar.tempo, 2, true);
@@ -3042,13 +3052,13 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     wheel(bar.signature, 2, false);
     check(meter().numerator == 5 && meter().denominator == 4, "signature wheel steps the power-of-two denominator");
 
-    // Click selects the digit and leaves the double-click interval for a reset.
+    // A click selects the digit; its typed entry opens after the double-click interval.
     root.frame();
     press(bar.position, 1);
     release(bar.position, 1, 0.f);
     check(bar.editing() == nullptr && bar.position.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) &&
               bar.editing() == &bar.position && bar.fieldEditor.getText() == "1.1.1",
-          "Enter opens the position editor immediately while a click waits for a possible reset");
+          "Enter opens the position editor immediately while a click waits out the double-click interval");
     check(bar.fieldEditor.keyPressed(up) && bar.editing() == nullptr && insert() == q,
           "up from the fresh editor steps the position's beats");
     const auto undoHead = [&] {
@@ -3062,6 +3072,22 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     release(bar.position, 0, 4.f);
     check(insert() == 6 * q + q / 4 && undoHead() == beforePosition,
           "position wheel and drag step sixteenths and bars with no undo entry");
+    {
+        // A habitual double-click to type into Position or Loop Length moves nothing (a158335b5 reset them).
+        const auto loopBefore = loopRange();
+        for (auto *field : {&bar.position, &bar.loopStart, &bar.loopLength, &bar.signature}) {
+            check(field->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "Delete is taken by the field");
+            field->mouseDown(pressAt(*field, at(*field, 0),
+                                     juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::commandModifier));
+            field->mouseUp(pressAt(*field, at(*field, 0), juce::ModifierKeys::commandModifier));
+            field->mouseDoubleClick(pressAt(*field, at(*field, 0), juce::ModifierKeys::leftButtonModifier));
+        }
+        bar.fieldEditor.setVisible(false);
+        check(insert() == 6 * q + q / 4 && loopRange().start == loopBefore.start &&
+                  loopRange().length() == loopBefore.length() && meter().numerator == 5 && meter().denominator == 4 &&
+                  undoHead() == beforePosition,
+              "Delete, Ctrl/Cmd+click and a double-click leave the position, the loop and the meter as they are");
+    }
 
     const auto originalLength = loopRange().length();
     press(bar.loopStart, 0);
