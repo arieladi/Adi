@@ -29199,6 +29199,22 @@ void exportAdvanced(const std::filesystem::path &dir) {
               std::find(page.refusals().begin(), page.refusals().end(), "The name does not tell the tracks apart. Add Track to it.") !=
                   page.refusals().end(),
           "a name without Track for two tracks is refused");
+    {
+        using K = ExportNamePart::Kind;
+        const auto offered = side.name.addable();
+        check(offered.size() == 7 && offered.front() == K::Track &&
+                  std::find(offered.begin(), offered.end(), K::Song) == offered.end() &&
+                  std::find(offered.begin(), offered.end(), K::Part) == offered.end(),
+              "Track taken out of the name is offered again, first in the add row; Song and Part, still in it, are not");
+        side.name.clickAdd(0);
+        check(page.exportButton.isEnabled() && side.name.pattern().back().kind == K::Track &&
+                  side.name.addable().size() == 6,
+              "a click on Track puts it back, as the refusal asked");
+        side.name.setPattern({{K::Format, {}}});
+        const auto missing = side.name.addable();
+        check(missing.size() == 9 && missing[0] == K::Song && missing[1] == K::Part && missing[2] == K::Track,
+              "a name without Song, Part or Track offers all three");
+    }
     side.name.setPattern(defaultExportPattern());
     side.name.onChange();
     side.ifExists.setSelectedId(2, juce::sendNotificationSync);
