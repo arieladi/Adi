@@ -22928,6 +22928,360 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     commands.detach(root);
 }
 
+// Sheet fades-3, 2 (ADR-0273 d9): shaping part of the clip's volume curve. A drag box over points picks them
+// and the handles appear around them; a time selection across the clip is a stretch of time with one handle;
+// Shift while selecting snaps it from one detected hit to the next. Each handle drag is one step of Undo.
+void clipVolumeCurveShaping(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "volume-curve-shaping.adi", true, {}, error);
+    check(document != nullptr, "a project for shaping part of the clip volume curve");
+    if (!document)
+        return;
+    auto &store = document->store();
+    const auto wav = dir / "curve-shaping-source.wav";
+    {
+        std::vector<float> samples(96000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 96000);
+    }
+    AudioImport imported;
+    const bool importedSource = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(importedSource, "read a source for the curve shaping fixture");
+    if (!importedSource)
+        return;
+    auto edit = dropAudio(*document->view().current(), 4, 0, "Shaping source", imported);
+    const bool placed = edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    check(placed, "place the two-second audio clip in the Arrangement");
+    if (!placed)
+        return;
+    const auto *track = document->view().current()->findTrack(4);
+    if (!track || track->clips.size() != 1 || !track->clips.front()->audio) {
+        check(false, "the shaping fixture has one audio clip");
+        return;
+    }
+    const auto clip = track->clips.front()->id;
+    const clip_volume::Envelope authored{{0, 0},      {16000, -3}, {28000, -12}, {40000, -4},
+                                         {52000, -9}, {64000, -2}, {80000, -6},  {95999, 0}};
+    const bool saved = document->ops().submit(clip_volume::set(clip, authored)).ok && document->synchronise();
+    check(saved, "save a curve of eight points");
+    if (!saved)
+        return;
+    // The detected hits the Sample Editor shows, at a half, one and one and a half seconds.
+    WaveformCache hitCache(
+        [](std::optional<std::int64_t>, const std::string &, std::stop_token) -> media::PeakResult {
+            return {media::PeakProblem::invalidSource, {}, {}};
+        },
+        [](std::int64_t, const std::string &, std::stop_token) { return std::vector<std::uint64_t>{24000, 48000, 72000}; });
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "volume curve shaping");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &hitCache;
+    root.setSize(1440, 900);
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 70;
+    lanes.left = 0;
+    lanes.heights[4] = 180;
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    commands.activate(root);
+    const auto current = [&] { return root.reader().findTrack(4)->clips.front(); };
+    const auto curveNow = [&] {
+        const auto stored = current()->volumeCurve;
+        return stored ? *stored : clip_volume::Envelope{};
+    };
+    root.arrangement.selectClip(4, clip);
+    check(canvas.toggleSelectedClipVolumeCurve() && canvas.clipVolumeCurveVisible(clip), "show the clip's line");
+    root.frame();
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    const int row = laneTop(root, 4);
+    const float bodyTop = static_cast<float>(row + 1 + ArrangementCanvas::kClipBarHeight);
+    const float bodyBottom = static_cast<float>(row + lanes.heightFor(4) - 3);
+    const auto dots = canvas.volumeCurvePointsOnScreen(clip);
+    check(dots.size() == authored.size() && !canvas.volumeCurveShapingBox(), "eight dots and no handles before a pick");
+    if (dots.size() != authored.size()) {
+        commands.detach(root);
+        return;
+    }
+
+    // A drag box over the middle four points picks them; nothing is written, and no time stays selected.
+    const auto unpicked = head();
+    {
+        const juce::Point<float> boxFrom{(dots[1].x + dots[2].x) / 2.f, bodyTop + 2.f};
+        const juce::Point<float> boxTo{(dots[5].x + dots[6].x) / 2.f, bodyBottom - 2.f};
+        canvas.mouseDown(pressAt(canvas, boxFrom, left));
+        canvas.mouseDrag(dragAt(canvas, boxFrom, (boxFrom + boxTo) / 2.f, left));
+        canvas.mouseDrag(dragAt(canvas, boxFrom, boxTo, left));
+        canvas.mouseUp(dragAt(canvas, boxFrom, boxTo));
+        root.frame();
+    }
+    const auto box = canvas.volumeCurveShapingBox();
+    const auto &picked = lanes.selection;
+    check(canvas.volumeCurvePickCount() == 4 && box && head() == unpicked && picked.start == picked.end &&
+              box->getX() < dots[2].x && box->getX() > dots[1].x && box->getRight() > dots[5].x && box->getRight() < dots[6].x,
+          "a drag box over points picks them, the box standing around the first to the last, nothing written");
+    using Handle = ArrangementCanvas::VolumeCurveHandle;
+    for (const auto handle : {Handle::TiltLeft, Handle::MoveAll, Handle::Scale, Handle::TiltRight, Handle::ScaleMiddle,
+                              Handle::StretchTime})
+        check(canvas.volumeCurveHandlePoint(handle).has_value(), "each of the sheet's six handles stands on the box");
+    check(!canvas.volumeCurveHandlePoint(Handle::RangeLevel), "points picked have no stretch-of-time handle");
+
+    // The box while the handle is held, at the end of the drag, before the release.
+    std::optional<juce::Rectangle<float>> boxInHand;
+    const auto dragHandle = [&](Handle handle, juce::Point<float> by, juce::ModifierKeys held = {}) {
+        const auto at = canvas.volumeCurveHandlePoint(handle);
+        if (!at)
+            return false;
+        const auto pressMods = left.withFlags(held.getRawFlags());
+        canvas.mouseDown(pressAt(canvas, *at, pressMods));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + by * .5f, pressMods));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + by, pressMods));
+        boxInHand = canvas.volumeCurveShapingBox();
+        canvas.mouseUp(dragAt(canvas, *at, *at + by, held));
+        root.frame();
+        return true;
+    };
+    // Undo's history branches: one step is one Undo taking it back and one Redo bringing it again.
+    const auto oneStep = [&](const clip_volume::Envelope &was, const clip_volume::Envelope &now) {
+        const bool back = root.command(AppCommands::Undo);
+        root.frame();
+        const bool undone = curveNow() == was;
+        const bool again = root.command(AppCommands::Redo);
+        root.frame();
+        return back && undone && again && curveNow() == now;
+    };
+    const auto unchangedOutside = [](const clip_volume::Envelope &a, const clip_volume::Envelope &b) {
+        return a.size() == b.size() && a[0] == b[0] && a[1] == b[1] && a[6] == b[6] && a[7] == b[7];
+    };
+    const auto closeLevel = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+
+    // Move all: every point picked by the same amount.
+    auto was = curveNow();
+    check(dragHandle(Handle::MoveAll, {0.f, -10.f}), "drag Move all up");
+    auto now = curveNow();
+    {
+        const double moved = now[2].db - was[2].db;
+        check(moved > .5 && closeLevel(now[3].db - was[3].db, moved) && closeLevel(now[4].db - was[4].db, moved) &&
+                  closeLevel(now[5].db - was[5].db, moved) && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Move Volume Points" && oneStep(was, now),
+              "Move all raises every point picked by the same amount and no other, one step of Undo");
+    }
+
+    // Scale: louder parts move more than quiet ones, around the quietest point picked.
+    was = curveNow();
+    check(dragHandle(Handle::Scale, {0.f, -15.f}), "drag Scale up");
+    now = curveNow();
+    {
+        // Index 2 is the quietest picked, index 5 the loudest.
+        const double factor = (now[5].db - now[2].db) / (was[5].db - was[2].db);
+        check(now[2].db == was[2].db && factor > 1.05 && closeLevel((now[3].db - now[2].db) / (was[3].db - was[2].db), factor) &&
+                  closeLevel((now[4].db - now[2].db) / (was[4].db - was[2].db), factor) &&
+                  now[5].db - was[5].db > now[3].db - was[3].db && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Scale Volume Points" && oneStep(was, now),
+              "Scale spreads the levels away from the quietest point picked, the loudest moving most, one step of Undo");
+    }
+
+    // Tilt left and tilt right: one side raised, the other held.
+    was = curveNow();
+    check(dragHandle(Handle::TiltLeft, {0.f, -10.f}), "drag Tilt left up");
+    now = curveNow();
+    check(now[2].db > was[2].db + .5 && now[5].db == was[5].db && now[3].db - was[3].db > now[4].db - was[4].db &&
+              now[4].db > was[4].db && unchangedOutside(was, now) && root.undoTitle(false) == "Undo Tilt Volume Points" &&
+              oneStep(was, now),
+          "Tilt left raises the left side, less towards the right, the right end held, one step of Undo");
+    was = curveNow();
+    check(dragHandle(Handle::TiltRight, {0.f, 10.f}), "drag Tilt right down");
+    now = curveNow();
+    check(now[5].db < was[5].db - .5 && now[2].db == was[2].db && was[4].db - now[4].db > was[3].db - now[3].db &&
+              unchangedOutside(was, now) && root.undoTitle(false) == "Undo Tilt Volume Points" && oneStep(was, now),
+          "Tilt right lowers the right side, the left end held, one step of Undo");
+
+    // With Alt on a corner: squeeze or spread one side only.
+    was = curveNow();
+    const double meanWas = (was[2].db + was[3].db + was[4].db + was[5].db) / 4.;
+    check(dragHandle(Handle::TiltLeft, {0.f, -20.f}, juce::ModifierKeys::altModifier), "Alt and drag the left corner up");
+    now = curveNow();
+    check(std::abs(now[2].db - meanWas) > std::abs(was[2].db - meanWas) + .1 && now[5].db == was[5].db &&
+              unchangedOutside(was, now) && root.undoTitle(false) == "Undo Spread Volume Points" && oneStep(was, now),
+          "Alt on a corner spreads that side only, the other end held, one step of Undo");
+
+    // Scale around the middle: towards the average level.
+    was = curveNow();
+    const double meanBefore = (was[2].db + was[3].db + was[4].db + was[5].db) / 4.;
+    check(dragHandle(Handle::ScaleMiddle, {0.f, 20.f}), "drag Scale around the middle down");
+    now = curveNow();
+    {
+        const double meanAfter = (now[2].db + now[3].db + now[4].db + now[5].db) / 4.;
+        const double factor = (now[2].db - meanBefore) / (was[2].db - meanBefore);
+        check(closeLevel(meanAfter, meanBefore) && factor > 0. && factor < .95 &&
+                  closeLevel((now[5].db - meanBefore) / (was[5].db - meanBefore), factor) && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Scale Volume Points Around the Middle" && oneStep(was, now),
+              "Scale around the middle draws every point towards the average, which stays, one step of Undo");
+    }
+
+    // Stretch in time: the same shape over a longer stretch, its first point held.
+    was = curveNow();
+    const auto boxBeforeStretch = canvas.volumeCurveShapingBox();
+    check(dragHandle(Handle::StretchTime, {15.f, 0.f}), "drag Stretch in time to the right");
+    now = curveNow();
+    check(boxBeforeStretch && boxInHand && boxInHand->getX() == boxBeforeStretch->getX() &&
+              boxInHand->getRight() > boxBeforeStretch->getRight() + 10.f,
+          "while Stretch in time is held the box stays drawn, following the points it stretches");
+    {
+        const double scale = (now[5].sourceFrame - now[2].sourceFrame) / (was[5].sourceFrame - was[2].sourceFrame);
+        check(now.size() == was.size() && now[2].sourceFrame == was[2].sourceFrame && scale > 1.1 &&
+                  closeLevel((now[3].sourceFrame - now[2].sourceFrame) / (was[3].sourceFrame - was[2].sourceFrame), scale) &&
+                  now[3].db == was[3].db && now[5].db == was[5].db && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Stretch Volume Points" && oneStep(was, now),
+              "Stretch in time spreads the points picked over a longer stretch, their levels kept, one step of Undo");
+        check(canvas.volumeCurvePickCount() == 4 && canvas.volumeCurveShapingBox(),
+              "the points stay picked where the stretch left them");
+    }
+
+    // Escape cancels a handle drag in hand: nothing is written.
+    was = curveNow();
+    const auto beforeEscape = head();
+    if (const auto at = canvas.volumeCurveHandlePoint(Handle::MoveAll)) {
+        canvas.mouseDown(pressAt(canvas, *at, left));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -20.f}, left));
+        check(canvas.volumeCurveShaping() && curveNow() == was &&
+                  canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Escape takes the handle drag in hand");
+        canvas.mouseUp(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -20.f}));
+        root.frame();
+    }
+    check(head() == beforeEscape && curveNow() == was && !canvas.volumeCurveShaping(), "after Escape nothing is written");
+
+    // A stretch of time: a drag across the clip with no point in its box selects time, with one handle at its top.
+    const auto tickToFrame = [](std::int64_t tick) {
+        return static_cast<double>(tick) / static_cast<double>(textproj::kPPQ) * .5 * 48000.;
+    };
+    {
+        const juce::Point<float> rangeFrom{static_cast<float>(lanes.x(textproj::kPPQ * 5 / 2)) + 3.f, bodyTop + 3.f};
+        const juce::Point<float> rangeTo{static_cast<float>(lanes.x(textproj::kPPQ * 7 / 2)) - 3.f, bodyTop + 5.f};
+        canvas.mouseDown(pressAt(canvas, rangeFrom, left));
+        canvas.mouseDrag(dragAt(canvas, rangeFrom, rangeTo, left));
+        canvas.mouseUp(dragAt(canvas, rangeFrom, rangeTo));
+        root.frame();
+    }
+    const auto [rangeBegin, rangeEnd] = std::minmax(lanes.selection.start, lanes.selection.end);
+    check(canvas.volumeCurvePickCount() == 0 && rangeBegin < rangeEnd && canvas.volumeCurveHandlePoint(Handle::RangeLevel) &&
+              !canvas.volumeCurveHandlePoint(Handle::MoveAll),
+          "a drag over no point selects time across the clip, and its one handle stands at its top");
+    was = curveNow();
+    check(dragHandle(Handle::RangeLevel, {0.f, -15.f}), "drag the stretch's handle up");
+    now = curveNow();
+    {
+        const double low = tickToFrame(rangeBegin), high = tickToFrame(rangeEnd), ramp = 480.;
+        const double raised = clip_volume::decibels(now, (low + high) / 2.) - clip_volume::decibels(was, (low + high) / 2.);
+        check(raised > .5 && closeLevel(clip_volume::decibels(now, low + 10.) - clip_volume::decibels(was, low + 10.), raised) &&
+                  closeLevel(clip_volume::decibels(now, high - 10.) - clip_volume::decibels(was, high - 10.), raised) &&
+                  closeLevel(clip_volume::decibels(now, low - ramp - 200.), clip_volume::decibels(was, low - ramp - 200.)) &&
+                  closeLevel(clip_volume::decibels(now, high + ramp + 200.), clip_volume::decibels(was, high + ramp + 200.)) &&
+                  clip_volume::decibels(now, low - ramp / 2.) > clip_volume::decibels(was, low - ramp / 2.) &&
+                  clip_volume::decibels(now, low - ramp / 2.) < clip_volume::decibels(was, low - ramp / 2.) + raised &&
+                  now.front() == was.front() && now.back() == was.back() &&
+                  root.undoTitle(false) == "Undo Raise Volume Range" && oneStep(was, now),
+              "the stretch goes up, with a short ramp at each side and the rest held, one step of Undo");
+    }
+
+    // Shift held while selecting: from one detected hit to the next.
+    hitCache.transients(*current()->audio);
+    for (int i = 0; i < 2000 && !hitCache.transients(*current()->audio); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(hitCache.transients(*current()->audio) != nullptr, "the clip's detected hits are ready");
+    const auto beat = textproj::kPPQ;
+    const auto tolerance = static_cast<std::int64_t>(2. * static_cast<double>(beat) / lanes.scale);
+    const auto nearTick = [&](std::int64_t tick, std::int64_t want) { return std::abs(tick - want) <= tolerance; };
+    const auto shift = left.withFlags(juce::ModifierKeys::shiftModifier);
+    {
+        const juce::Point<float> hitFrom{static_cast<float>(lanes.x(beat * 3 / 2)), bodyTop + 3.f};
+        const juce::Point<float> shortly{hitFrom.x + 10.f, bodyTop + 4.f};
+        canvas.mouseDown(pressAt(canvas, hitFrom, left));
+        canvas.mouseDrag(dragAt(canvas, hitFrom, shortly, shift));
+        const auto &snapped = lanes.selection;
+        check(nearTick(snapped.start, beat) && nearTick(snapped.end, 2 * beat),
+              "with Shift a short drag selects from the hit before the press to the next one");
+        const juce::Point<float> further{static_cast<float>(lanes.x(beat * 5 / 2)), bodyTop + 4.f};
+        canvas.mouseDrag(dragAt(canvas, hitFrom, further, shift));
+        check(nearTick(snapped.start, beat) && nearTick(snapped.end, 3 * beat), "and on to the hit after the pointer");
+        canvas.mouseUp(dragAt(canvas, hitFrom, further, juce::ModifierKeys::shiftModifier));
+        root.frame();
+        check(canvas.volumeCurvePickCount() == 0 && canvas.volumeCurveHandlePoint(Handle::RangeLevel),
+              "the stretch from hit to hit has its handle");
+        const juce::Point<float> backwards{static_cast<float>(lanes.x(beat)) + 4.f, bodyTop + 4.f};
+        canvas.mouseDown(pressAt(canvas, hitFrom, left));
+        canvas.mouseDrag(dragAt(canvas, hitFrom, backwards, shift));
+        check(nearTick(snapped.start, 2 * beat) && nearTick(snapped.end, beat), "a drag to the left snaps the same way");
+        canvas.mouseUp(dragAt(canvas, hitFrom, backwards, juce::ModifierKeys::shiftModifier));
+        root.frame();
+        // Away from the handle of the stretch just made, which stands over the middle of it.
+        lanes.grid.snap = false;
+        const auto plainWrites = head();
+        const juce::Point<float> plainFrom{static_cast<float>(lanes.x(beat * 5 / 4)), bodyTop + 3.f};
+        const juce::Point<float> plainTo{plainFrom.x + 10.f, bodyTop + 4.f};
+        canvas.mouseDown(pressAt(canvas, plainFrom, left));
+        canvas.mouseDrag(dragAt(canvas, plainFrom, plainTo, left));
+        canvas.mouseUp(dragAt(canvas, plainFrom, plainTo));
+        root.frame();
+        check(head() == plainWrites && !nearTick(std::min(snapped.start, snapped.end), beat) &&
+                  !nearTick(std::max(snapped.start, snapped.end), 2 * beat),
+              "without Shift the selection does not snap to the hits");
+    }
+
+    // A drag that leaves the clip is the ordinary time selection, even where the part of it over the clip
+    // boxes a point: up onto the track above, or on past the clip's end.
+    {
+        // The eight points as authored again: the stretch's ramps above added points.
+        check(document->ops().submit(clip_volume::set(clip, authored)).ok && document->synchronise(),
+              "put the eight authored points back");
+        root.frame();
+        const auto shownDots = canvas.volumeCurvePointsOnScreen(clip);
+        if (shownDots.size() == authored.size()) {
+            const auto picksBefore = head();
+            // Below the point at -2 dB, between it and the one before: dragged up and right onto track 3.
+            const float pressX = (shownDots[4].x + shownDots[5].x) / 2.f;
+            const juce::Point<float> upFrom{pressX, std::max(shownDots[5].y + 4.f, bodyTop + 12.f)};
+            const juce::Point<float> upTo{shownDots[5].x + 10.f, static_cast<float>(laneTop(root, 3) + 10)};
+            canvas.mouseDown(pressAt(canvas, upFrom, left));
+            canvas.mouseDrag(dragAt(canvas, upFrom, {upFrom.x + 4.f, bodyTop + 2.f}, left));
+            canvas.mouseDrag(dragAt(canvas, upFrom, upTo, left));
+            canvas.mouseUp(dragAt(canvas, upFrom, upTo));
+            root.frame();
+            const auto &across = lanes.selection;
+            check(canvas.volumeCurvePickCount() == 0 && across.start != across.end && across.track == 4 &&
+                      across.toTrack == 3 && head() == picksBefore,
+                  "a drag from the clip onto another track keeps its time selection across both, no point picked");
+            // From inside the body on past the clip's end, on its own track.
+            const float clipRight = static_cast<float>(lanes.x(4 * beat));
+            const juce::Point<float> pastFrom{(shownDots[5].x + shownDots[6].x) / 2.f, bodyTop + 3.f};
+            const juce::Point<float> pastTo{clipRight + 40.f, bodyBottom - 3.f};
+            canvas.mouseDown(pressAt(canvas, pastFrom, left));
+            canvas.mouseDrag(dragAt(canvas, pastFrom, {pastFrom.x + 4.f, pastFrom.y + 20.f}, left));
+            canvas.mouseDrag(dragAt(canvas, pastFrom, pastTo, left));
+            canvas.mouseUp(dragAt(canvas, pastFrom, pastTo));
+            root.frame();
+            const auto &past = lanes.selection;
+            check(canvas.volumeCurvePickCount() == 0 && std::max(past.start, past.end) > 4 * beat &&
+                      past.start != past.end && head() == picksBefore,
+                  "a drag on past the clip's end keeps its time selection, no point picked");
+            // The same box kept inside the body picks the point.
+            const juce::Point<float> keptTo{shownDots[6].x + 6.f, bodyBottom - 3.f};
+            canvas.mouseDown(pressAt(canvas, pastFrom, left));
+            canvas.mouseDrag(dragAt(canvas, pastFrom, keptTo, left));
+            canvas.mouseUp(dragAt(canvas, pastFrom, keptTo));
+            root.frame();
+            check(canvas.volumeCurvePickCount() >= 1 && lanes.selection.start == lanes.selection.end,
+                  "the same box kept inside the clip picks its points");
+        } else {
+            check(false, "the eight dots are drawn for the drags that leave the clip");
+        }
+    }
+    commands.detach(root);
+}
+
 // Sheet fades-1, 3: the fade editor across two clips, "Shared across clips", and its Crossfade tab
 // (ADR-0273 d7): never longer than the overlap, never made where clips only touch.
 void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &dir) {
@@ -41481,6 +41835,7 @@ int main(int argc, char **argv) {
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
     trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
+    trace("clipVolumeCurveShaping", [&] { clipVolumeCurveShaping(commands, temp.path()); });
     trace("fadeEditorCrossfades", [&] { fadeEditorCrossfades(commands, temp.path()); });
     trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
     trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });

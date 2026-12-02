@@ -360,6 +360,23 @@ class ArrangementCanvas final : public juce::Component,
     }
     std::vector<juce::Point<float>> volumeCurvePointsOnScreen(std::int64_t clip) const;
     std::optional<float> volumeCurveLineY(std::int64_t clip, float x) const;
+    // Shaping part of the curve (sheet fades-3, 2; Cubase's gestures, as the Arrangement's automation transform):
+    // a drag box over points picks them, or a time selection across one clip is a stretch of time; handles
+    // appear around them. Shift held while selecting time snaps it from one detected hit to the next
+    // (ADR-0273 d9). Each handle drag is one `clip.setVolumeEnvelope`, one step of Undo; Escape cancels it.
+    enum class VolumeCurveHandle : std::uint8_t {
+        TiltLeft,    // Alt: squeeze or spread the left side only
+        MoveAll,
+        Scale,       // around the quietest point picked: more or less contrast
+        TiltRight,   // Alt: squeeze or spread the right side only
+        ScaleMiddle, // towards or away from the average level
+        StretchTime,
+        RangeLevel   // the one handle of a stretch of time
+    };
+    std::size_t volumeCurvePickCount() const noexcept { return curvePick_ ? curvePick_->frames.size() : 0; }
+    std::optional<juce::Rectangle<float>> volumeCurveShapingBox() const;
+    std::optional<juce::Point<float>> volumeCurveHandlePoint(VolumeCurveHandle) const;
+    bool volumeCurveShaping() const noexcept { return curveShapeDrag_.has_value(); }
     void mouseMove(const juce::MouseEvent &) override;
     // Whether the clip's length is being changed from the keyboard: Enter with the insert
     // marker at its end, the arrows, then Enter to keep it or Esc to cancel (§41.4.1.3).
@@ -442,12 +459,64 @@ class ArrangementCanvas final : public juce::Component,
         double db(float y) const;
         std::optional<double> frameAt(float x) const;
         std::vector<float> xsOf(double frame) const;
+        // Which pass of a loop the column under x plays: 0 for a clip that does not loop.
+        int passAt(float x) const;
+        // Where each of these frames (sorted) is drawn, in every pass, sorted.
+        std::vector<float> xsOfSorted(std::span<const std::uint64_t> sortedFrames) const;
     };
     std::optional<CurveView> curveView(const engine::ClipNode &, float left, float right, float top, float bottom) const;
     std::span<const clip_volume::Point> volumeCurveOf(const engine::ClipNode &) const;
     bool beginCurveGesture(const juce::MouseEvent &);
     void dragCurve(const juce::MouseEvent &);
     void endCurveGesture();
+    // Shaping part of the curve (sheet fades-3, 2): the points picked by a drag box, by their frames, in the
+    // pass of a loop where the box began; the box being drawn; the frame the handles stand on; a drag in hand.
+    struct CurvePick {
+        std::int64_t clip = 0, passTick = 0;
+        std::vector<double> frames; // sorted
+    };
+    std::optional<CurvePick> curvePick_;
+    struct CurveBoxDrag {
+        std::int64_t clip = 0;
+        juce::Point<float> from, to;
+        bool extending = false; // Shift at the press: the time selection is extended, no box is made
+        bool strayedOffClip = false; // the pointer left the clip's body: the drag is the ordinary time selection
+    };
+    std::optional<CurveBoxDrag> curveBoxDrag_;
+    struct CurveShapeFrame {
+        std::int64_t clip = 0;
+        bool range = false;               // a stretch of time, not points
+        juce::Rectangle<float> box;       // on screen, the handles on its edges
+        float spanLeft = 0, spanRight = 0; // where the first and last picked points, or the stretch's ends, are drawn
+        double frameLeft = 0, frameRight = 0;
+        std::vector<std::size_t> picked; // indexes into the curve's points
+    };
+    std::optional<CurveShapeFrame> curveShapeFrame() const;
+    std::optional<juce::Point<float>> curveShapeHandlePoint(const CurveShapeFrame &, VolumeCurveHandle) const;
+    std::optional<VolumeCurveHandle> curveShapeHandleAt(const CurveShapeFrame &, juce::Point<float>) const;
+    struct CurveShapeDrag {
+        CurveShapeFrame frame;
+        VolumeCurveHandle handle = VolumeCurveHandle::MoveAll;
+        CurveView shown;
+        clip_volume::Envelope before, points;
+        std::vector<double> pickedAfter;
+        juce::Point<float> lastPosition, distance;
+        double sampleRate = 0;
+        std::uint64_t generation = 0;
+        bool sideOnly = false, cancelled = false;
+    };
+    std::optional<CurveShapeDrag> curveShapeDrag_;
+    std::optional<VolumeCurveHandle> curveShapeHover_;
+    bool curveShapePress_ = false;
+    clip_volume::Envelope shapedVolumeCurve(const CurveShapeDrag &, std::vector<double> &pickedAfter) const;
+    bool beginCurveShaping(const juce::MouseEvent &);
+    void dragCurveShaping(const juce::MouseEvent &);
+    void endCurveShaping();
+    void beginCurveBox(const juce::MouseEvent &);
+    void finishCurveBox(const juce::MouseEvent &);
+    void snapSelectionToHits(const juce::MouseEvent &);
+    void paintCurveShaping(juce::Graphics &, const engine::ClipNode &, float left, float right, float top,
+                           float bottom) const;
     // A clip's body on screen (under its title strip), and the clip and track: every clip drawn.
     struct ClipBody {
         const engine::TrackNode *track = nullptr;

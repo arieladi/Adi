@@ -5324,9 +5324,12 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                 const float markX = std::max(left, right - markWidth - 1.f);
                 paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
             }
-            if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_)
+            if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_) {
                 paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                                      static_cast<float>(clipY + clipHeight - 3));
+                paintCurveShaping(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                                  static_cast<float>(clipY + clipHeight - 3));
+            }
             // Its fades, and their handles (manual 6.8), over the waveform and any selection tint;
             // not while it moves.
             if (c->audio && (home || (c->id != moving_ && !along)) && c->id != resizing_)
@@ -7624,6 +7627,8 @@ std::optional<ArrangementCanvas::FadeHandle> ArrangementCanvas::fadeHandleAt(int
     return nearest;
 }
 void ArrangementCanvas::mouseExit(const juce::MouseEvent &) {
+    if (std::exchange(curveShapeHover_, std::nullopt))
+        repaint();
     if (automationTransformHover_) {
         automationTransformHover_.reset();
         repaint();
@@ -7791,6 +7796,28 @@ std::vector<float> ArrangementCanvas::CurveView::xsOf(double frame) const {
     }
     return out;
 }
+int ArrangementCanvas::CurveView::passAt(float x) const {
+    if (wraps.empty())
+        return 0;
+    const auto column = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(std::floor(x)) - from, 0,
+                                                   static_cast<std::ptrdiff_t>(wraps.size()) - 1);
+    return static_cast<int>(std::count(wraps.begin(), wraps.begin() + column + 1, true));
+}
+std::vector<float> ArrangementCanvas::CurveView::xsOfSorted(std::span<const std::uint64_t> sortedFrames) const {
+    std::vector<float> out;
+    for (std::size_t c = 0; c + 1 < frames.size(); ++c) {
+        const auto &a = frames[c], &b = frames[c + 1];
+        if (!a || !b || *a == *b || wraps[c + 1])
+            continue;
+        const double low = std::min(*a, *b), high = std::max(*a, *b);
+        for (auto hit = std::ranges::lower_bound(sortedFrames, static_cast<std::uint64_t>(std::max(0., std::ceil(low))));
+             hit != sortedFrames.end() && static_cast<double>(*hit) < high; ++hit)
+            out.push_back(static_cast<float>(from) + static_cast<float>(c) + .5f +
+                          static_cast<float>((static_cast<double>(*hit) - *a) / (*b - *a)));
+    }
+    std::ranges::sort(out);
+    return out;
+}
 std::optional<ArrangementCanvas::CurveView> ArrangementCanvas::curveView(const engine::ClipNode &clip, float left,
                                                                          float right, float top, float bottom) const {
     if (!clip.audio || bottom - top < 4.f)
@@ -7820,6 +7847,8 @@ std::optional<ArrangementCanvas::CurveView> ArrangementCanvas::curveView(const e
 std::span<const clip_volume::Point> ArrangementCanvas::volumeCurveOf(const engine::ClipNode &clip) const {
     if (curveDrag_ && !curveDrag_->cancelled && curveDrag_->clip == clip.id)
         return curveDrag_->points;
+    if (curveShapeDrag_ && !curveShapeDrag_->cancelled && curveShapeDrag_->frame.clip == clip.id)
+        return curveShapeDrag_->points;
     return clip.volumeCurve ? std::span<const clip_volume::Point>(*clip.volumeCurve) : std::span<const clip_volume::Point>{};
 }
 std::vector<juce::Point<float>> ArrangementCanvas::volumeCurvePointsOnScreen(std::int64_t clip) const {
@@ -8011,6 +8040,588 @@ void ArrangementCanvas::endCurveGesture() {
                     : d->added              ? "Add Volume Point"
                                             : "Move Volume Point";
     view.root.submitEdits({std::move(request)});
+}
+
+// Shaping part of the curve (sheet fades-3, 2; ADR-0273 d9): Cubase's gestures, set out as the Arrangement's
+// automation transform sets out its own, with the sheet's handles.
+namespace {
+constexpr float kCurveShapeHandleRadius = 6.f;
+constexpr float kCurveShapeHandleHit = 7.f;
+constexpr float kCurveShapeMinWidth = 24.f;
+constexpr float kCurveShapeMargin = 8.f; // the box stands a little outside the first and last points picked
+constexpr float kCurveShapeMinBox = 8.f;
+constexpr float kCurveShapeFineScale = .1f;
+constexpr double kCurveRangeRampSeconds = .01; // the short ramp at each side of a stretch of time
+
+double clampCurveDb(double level) { return std::clamp(level, clip_volume::kMinDb, clip_volume::kMaxDb); }
+
+// After levels change at the same frames: a stretch whose two ends moved by the same amount keeps the cut
+// shape it carries; any other loses it, since the op wants a cut to meet its ends.
+void keepCurveSlices(const clip_volume::Envelope &unshaped, clip_volume::Envelope &shaped) {
+    for (std::size_t i = 0; i + 1 < shaped.size() && i + 1 < unshaped.size(); ++i) {
+        auto &cut = shaped[i].curveSlice;
+        if (!cut)
+            continue;
+        const double moveHere = shaped[i].db - unshaped[i].db, moveNext = shaped[i + 1].db - unshaped[i + 1].db;
+        if (moveHere == 0. && moveNext == 0.)
+            continue;
+        if (std::abs(moveHere - moveNext) < 1e-12) {
+            cut->sourceFirst += moveHere;
+            cut->sourceLast += moveHere;
+            if (cut->sourceFirst >= clip_volume::kMinDb && cut->sourceFirst <= clip_volume::kMaxDb &&
+                cut->sourceLast >= clip_volume::kMinDb && cut->sourceLast <= clip_volume::kMaxDb)
+                continue;
+        }
+        cut.reset();
+    }
+}
+
+void ensureCurveKnot(clip_volume::Envelope &curvePoints, double at) {
+    if (std::ranges::find(curvePoints, at, &clip_volume::Point::sourceFrame) != curvePoints.end() ||
+        clip_volume::subdivide(curvePoints, at))
+        return;
+    // Refused where a cut would not fall inside its stretch: a plain knot at the line's level.
+    const auto level = clip_volume::decibels(curvePoints, at);
+    const auto place = std::ranges::lower_bound(curvePoints, at, {}, &clip_volume::Point::sourceFrame);
+    if (place != curvePoints.begin())
+        std::prev(place)->curveSlice.reset();
+    curvePoints.insert(place, clip_volume::Point{at, level});
+}
+
+// A stretch of time raised or lowered: its points move by the same amount, with a straight ramp at each side.
+clip_volume::Envelope raiseCurveRange(const clip_volume::Envelope &unshaped, double low, double high, double ramp,
+                                      double delta) {
+    auto knotted = unshaped;
+    const double outerLow = std::max(0., low - ramp), outerHigh = high + ramp;
+    if (knotted.empty())
+        knotted.push_back(clip_volume::Point{outerLow, 0.});
+    for (const double at : {outerLow, low, high, outerHigh})
+        ensureCurveKnot(knotted, at);
+    std::erase_if(knotted, [&](const clip_volume::Point &p) {
+        return (p.sourceFrame > outerLow && p.sourceFrame < low) || (p.sourceFrame > high && p.sourceFrame < outerHigh);
+    });
+    for (auto &p : knotted)
+        if ((p.sourceFrame == outerLow && outerLow < low) || p.sourceFrame == high) {
+            p.tension = 0.;
+            p.curveSlice.reset();
+        }
+    auto raised = knotted;
+    for (auto &p : raised)
+        if (p.sourceFrame >= low && p.sourceFrame <= high)
+            p.db = clampCurveDb(p.db + delta);
+    keepCurveSlices(knotted, raised);
+    return raised;
+}
+} // namespace
+
+std::optional<ArrangementCanvas::CurveShapeFrame> ArrangementCanvas::curveShapeFrame() const {
+    if (view.root.automationMode())
+        return std::nullopt;
+    const auto bodies = clipBodies();
+    const auto usable = [&](const ClipBody &b) {
+        return b.clip->audio && clipVolumeCurveVisible(b.clip->id) && !view.root.clipMediaOffline(*b.clip) &&
+               b.bottom - b.top >= 16.f;
+    };
+    const auto boxed = [](const ClipBody &b, float x0, float x1) {
+        const float inset = std::min(6.f, (b.bottom - b.top) / 8.f);
+        return juce::Rectangle<float>::leftTopRightBottom(x0, b.top + inset, x1, b.bottom - inset);
+    };
+    if (curvePick_) {
+        for (const auto &b : bodies) {
+            if (b.clip->id != curvePick_->clip || !usable(b))
+                continue;
+            const auto shown = curveView(*b.clip, b.left, b.right, b.top, b.bottom);
+            if (!shown)
+                return std::nullopt;
+            const auto curvePoints = volumeCurveOf(*b.clip);
+            // While a handle is dragged the points picked are where the drag has put them (Stretch in time
+            // moves them), so the box follows them for the whole drag.
+            std::vector<double> pickedFrames;
+            if (curveShapeDrag_ && curveShapeDrag_->frame.clip == curvePick_->clip && !curveShapeDrag_->frame.range &&
+                !curveShapeDrag_->pickedAfter.empty()) {
+                pickedFrames = curveShapeDrag_->pickedAfter;
+                std::ranges::sort(pickedFrames);
+            } else {
+                pickedFrames = curvePick_->frames;
+            }
+            const int pass = shown->passAt(static_cast<float>(view.geometry.x(curvePick_->passTick)));
+            CurveShapeFrame frame;
+            frame.clip = b.clip->id;
+            float lowX = std::numeric_limits<float>::max(), highX = std::numeric_limits<float>::lowest();
+            for (std::size_t i = 0; i < curvePoints.size(); ++i) {
+                if (!std::ranges::binary_search(pickedFrames, curvePoints[i].sourceFrame))
+                    continue;
+                std::optional<float> drawnAt;
+                for (const float x : shown->xsOf(curvePoints[i].sourceFrame))
+                    if (shown->passAt(x) == pass && x >= b.left - 1.f && x <= b.right + 1.f) {
+                        drawnAt = x;
+                        break;
+                    }
+                if (!drawnAt)
+                    return std::nullopt; // the points picked are not all on screen in that pass
+                frame.picked.push_back(i);
+                if (*drawnAt < lowX) {
+                    lowX = *drawnAt;
+                    frame.frameLeft = curvePoints[i].sourceFrame;
+                }
+                if (*drawnAt > highX) {
+                    highX = *drawnAt;
+                    frame.frameRight = curvePoints[i].sourceFrame;
+                }
+            }
+            if (frame.picked.empty() || frame.picked.size() != pickedFrames.size())
+                return std::nullopt;
+            frame.spanLeft = lowX;
+            frame.spanRight = highX;
+            const float grow = std::max(kCurveShapeMargin, (kCurveShapeMinWidth - (highX - lowX)) / 2.f);
+            frame.box = boxed(b, lowX - grow, highX + grow);
+            return frame;
+        }
+        return std::nullopt;
+    }
+    // A stretch of time: the time selection on one track, across one clip whose curve is shown.
+    const auto &sel = view.geometry.selection;
+    if (!sel.marked || sel.start == sel.end || sel.clip != 0 || !sel.pickedClips.empty() || !sel.picked.empty() ||
+        (sel.toTrack != 0 && sel.toTrack != sel.track))
+        return std::nullopt;
+    const auto [begin, end] = std::minmax(sel.start, sel.end);
+    std::optional<CurveShapeFrame> found;
+    for (const auto &b : bodies) {
+        if (b.track->id != sel.track || !usable(b))
+            continue;
+        const auto &c = *b.clip;
+        const auto low = std::max(begin, c.posTicks), high = std::min(end, c.posTicks + c.lengthTicks);
+        if (low >= high)
+            continue;
+        if (found)
+            return std::nullopt; // across two clips: no one stretch
+        const auto rate = c.audio->mediaInfo ? c.audio->mediaInfo->sampleRate.value_or(0) : 0;
+        if (rate <= 0)
+            return std::nullopt;
+        const ClipSourceMap source(c, view.reader().tempo(), static_cast<double>(rate));
+        const auto across = source.framesAcross(low, high);
+        if (across.repeats || !(across.first.to > across.first.from))
+            return std::nullopt;
+        const auto &geo = view.geometry;
+        const float x0 = std::max(b.left, static_cast<float>(geo.x(low)));
+        const float x1 = std::min(b.right, static_cast<float>(geo.x(high)));
+        if (x1 - x0 < 2.f)
+            return std::nullopt;
+        CurveShapeFrame frame;
+        frame.clip = c.id;
+        frame.range = true;
+        frame.spanLeft = x0;
+        frame.spanRight = x1;
+        frame.frameLeft = across.first.from;
+        frame.frameRight = across.first.to;
+        frame.box = boxed(b, x0, x1);
+        found = std::move(frame);
+    }
+    return found;
+}
+
+std::optional<juce::Point<float>> ArrangementCanvas::curveShapeHandlePoint(const CurveShapeFrame &frame,
+                                                                           VolumeCurveHandle handle) const {
+    using Handle = VolumeCurveHandle;
+    const auto &box = frame.box;
+    if (frame.range)
+        return handle == Handle::RangeLevel ? std::optional{juce::Point<float>{box.getCentreX(), box.getY()}}
+                                            : std::nullopt;
+    switch (handle) {
+    case Handle::TiltLeft:
+        return box.getTopLeft();
+    case Handle::MoveAll:
+        return juce::Point<float>{box.getX() + box.getWidth() * .25f, box.getY()};
+    case Handle::Scale:
+        return juce::Point<float>{box.getCentreX(), box.getY()};
+    case Handle::TiltRight:
+        return box.getTopRight();
+    case Handle::ScaleMiddle:
+        return juce::Point<float>{box.getRight(), box.getCentreY()};
+    case Handle::StretchTime:
+        return juce::Point<float>{box.getCentreX(), box.getBottom()};
+    case Handle::RangeLevel:
+        break;
+    }
+    return std::nullopt;
+}
+
+std::optional<ArrangementCanvas::VolumeCurveHandle> ArrangementCanvas::curveShapeHandleAt(const CurveShapeFrame &frame,
+                                                                                         juce::Point<float> at) const {
+    std::optional<VolumeCurveHandle> nearest;
+    float within = kCurveShapeHandleHit;
+    for (int h = 0; h <= static_cast<int>(VolumeCurveHandle::RangeLevel); ++h) {
+        const auto handle = static_cast<VolumeCurveHandle>(h);
+        if (const auto point = curveShapeHandlePoint(frame, handle))
+            if (const auto distance = point->getDistanceFrom(at); distance <= within) {
+                within = distance;
+                nearest = handle;
+            }
+    }
+    return nearest;
+}
+
+std::optional<juce::Rectangle<float>> ArrangementCanvas::volumeCurveShapingBox() const {
+    const auto frame = curveShapeFrame();
+    return frame ? std::optional{frame->box} : std::nullopt;
+}
+
+std::optional<juce::Point<float>> ArrangementCanvas::volumeCurveHandlePoint(VolumeCurveHandle handle) const {
+    const auto frame = curveShapeFrame();
+    return frame ? curveShapeHandlePoint(*frame, handle) : std::nullopt;
+}
+
+clip_volume::Envelope ArrangementCanvas::shapedVolumeCurve(const CurveShapeDrag &drag,
+                                                           std::vector<double> &pickedAfter) const {
+    using Handle = VolumeCurveHandle;
+    const auto &unshaped = drag.before;
+    const auto &frame = drag.frame;
+    const float rise = drag.distance.y;
+    // The level a point at this level is dragged to: the pointer's travel on the curve's own scale.
+    const auto follow = [&](double level) {
+        return rise == 0.f ? level : drag.shown.db(drag.shown.y(level) + rise);
+    };
+    pickedAfter.clear();
+    if (frame.range) {
+        if (drag.handle != Handle::RangeLevel || !(drag.sampleRate > 0.))
+            return unshaped;
+        const double low = std::min(frame.frameLeft, frame.frameRight), high = std::max(frame.frameLeft, frame.frameRight);
+        const double reference = clip_volume::decibels(unshaped, (low + high) / 2.);
+        const double delta = follow(reference) - reference;
+        return delta == 0. ? unshaped
+                           : raiseCurveRange(unshaped, low, high, kCurveRangeRampSeconds * drag.sampleRate, delta);
+    }
+    if (frame.picked.empty() || frame.picked.back() >= unshaped.size())
+        return unshaped;
+    double quietest = clip_volume::kMaxDb, loudest = clip_volume::kMinDb, sum = 0., leftLevel = 0., rightLevel = 0.;
+    for (const auto i : frame.picked) {
+        const auto &p = unshaped[i];
+        pickedAfter.push_back(p.sourceFrame);
+        quietest = std::min(quietest, p.db);
+        loudest = std::max(loudest, p.db);
+        sum += p.db;
+        if (p.sourceFrame == frame.frameLeft)
+            leftLevel = p.db;
+        if (p.sourceFrame == frame.frameRight)
+            rightLevel = p.db;
+    }
+    const double mean = sum / static_cast<double>(frame.picked.size());
+    const double width = frame.frameRight - frame.frameLeft; // negative where the clip plays its audio reversed
+    const auto along = [&](double at) { return width == 0. ? .5 : std::clamp((at - frame.frameLeft) / width, 0., 1.); };
+    // Up spreads, down squeezes: half the box's height doubles the distances, or takes them all away.
+    const double contrast =
+        std::max(0., 1. - 2. * static_cast<double>(rise) / std::max(1., static_cast<double>(frame.box.getHeight())));
+    auto shaped = unshaped;
+    switch (drag.handle) {
+    case Handle::MoveAll: {
+        const double delta = follow(loudest) - loudest;
+        for (const auto i : frame.picked)
+            shaped[i].db = clampCurveDb(unshaped[i].db + delta);
+        break;
+    }
+    case Handle::Scale:
+        // Around the quietest point picked: the louder a point, the more it moves.
+        if (loudest - quietest > 1e-9) {
+            const double factor = std::max(0., (follow(loudest) - quietest) / (loudest - quietest));
+            for (const auto i : frame.picked)
+                shaped[i].db = clampCurveDb(quietest + (unshaped[i].db - quietest) * factor);
+        }
+        break;
+    case Handle::TiltLeft:
+    case Handle::TiltRight: {
+        const bool leftSide = drag.handle == Handle::TiltLeft;
+        const double reference = leftSide ? leftLevel : rightLevel;
+        const double delta = follow(reference) - reference;
+        for (const auto i : frame.picked) {
+            const double t = along(unshaped[i].sourceFrame);
+            const double weight = width == 0. ? 1. : leftSide ? 1. - t : t;
+            shaped[i].db = clampCurveDb(drag.sideOnly ? mean + (unshaped[i].db - mean) * (1. + (contrast - 1.) * weight)
+                                                      : unshaped[i].db + delta * weight);
+        }
+        break;
+    }
+    case Handle::ScaleMiddle:
+        for (const auto i : frame.picked)
+            shaped[i].db = clampCurveDb(mean + (unshaped[i].db - mean) * contrast);
+        break;
+    case Handle::StretchTime: {
+        // The same shape over a longer or shorter stretch: the first point picked stays, every point up to the
+        // last moves in proportion, and what a longer stretch now covers is overwritten, as automation's is.
+        const float spanWidth = frame.spanRight - frame.spanLeft;
+        if (width == 0. || spanWidth < 1.f)
+            return unshaped;
+        // The handle at the bottom's middle stays under the pointer: the far end moves twice as far.
+        double scale =
+            std::max(.02, static_cast<double>(spanWidth + 2.f * drag.distance.x) / static_cast<double>(spanWidth));
+        if (width < 0.)
+            scale = std::min(scale, frame.frameLeft / -width); // no frame before the file's start
+        const double span = std::abs(width), reach = span * scale;
+        clip_volume::Envelope stretched;
+        bool skipped = false;
+        for (const auto &p : unshaped) {
+            const double offset = p.sourceFrame - frame.frameLeft;
+            const double ahead = width > 0. ? offset : -offset;
+            auto moved = p;
+            if (ahead >= 0. && ahead <= span) {
+                moved.sourceFrame = frame.frameLeft + offset * scale;
+            } else if (ahead > span && ahead <= reach) {
+                skipped = true;
+                continue;
+            }
+            if (std::exchange(skipped, false) && !stretched.empty())
+                stretched.back().curveSlice.reset(); // its stretch now runs to another point
+            stretched.push_back(moved);
+        }
+        if (!stretched.empty())
+            stretched.back().curveSlice.reset();
+        for (std::size_t i = 1; i < stretched.size(); ++i)
+            if (!(stretched[i].sourceFrame > stretched[i - 1].sourceFrame))
+                return unshaped;
+        for (auto &at : pickedAfter)
+            at = frame.frameLeft + (at - frame.frameLeft) * scale;
+        return stretched;
+    }
+    case Handle::RangeLevel:
+        break;
+    }
+    keepCurveSlices(unshaped, shaped);
+    return shaped;
+}
+
+bool ArrangementCanvas::beginCurveShaping(const juce::MouseEvent &e) {
+    if (e.mods.isPopupMenu() || !e.mods.isLeftButtonDown() || view.root.automationMode())
+        return false;
+    const auto frame = curveShapeFrame();
+    const auto handle = frame ? curveShapeHandleAt(*frame, e.position) : std::nullopt;
+    if (!handle)
+        return false;
+    for (const auto &b : clipBodies()) {
+        if (b.clip->id != frame->clip)
+            continue;
+        auto shown = curveView(*b.clip, b.left, b.right, b.top, b.bottom);
+        if (!shown || !b.clip->audio->mediaInfo)
+            return false;
+        CurveShapeDrag drag;
+        drag.frame = *frame;
+        drag.handle = *handle;
+        drag.shown = std::move(*shown);
+        const auto current = volumeCurveOf(*b.clip);
+        drag.before.assign(current.begin(), current.end());
+        drag.points = drag.before;
+        drag.lastPosition = e.position;
+        drag.sampleRate = static_cast<double>(b.clip->audio->mediaInfo->sampleRate.value_or(0));
+        drag.generation = view.root.committedGeneration();
+        curveShapeDrag_ = std::move(drag);
+        view.followPaused = true;
+        repaint();
+        return true;
+    }
+    return false;
+}
+
+void ArrangementCanvas::dragCurveShaping(const juce::MouseEvent &e) {
+    auto &drag = *curveShapeDrag_;
+    if (drag.cancelled || drag.generation != view.root.committedGeneration())
+        return;
+    const auto motion = e.position - drag.lastPosition;
+    drag.lastPosition = e.position;
+    const bool sideways = drag.handle == VolumeCurveHandle::StretchTime;
+    // Shift: finer, as on the automation transform's handles.
+    drag.distance += motion * (!sideways && e.mods.isShiftDown() ? kCurveShapeFineScale : 1.f);
+    drag.sideOnly = e.mods.isAltDown() &&
+                    (drag.handle == VolumeCurveHandle::TiltLeft || drag.handle == VolumeCurveHandle::TiltRight);
+    std::vector<double> after;
+    drag.points = shapedVolumeCurve(drag, after);
+    drag.pickedAfter = std::move(after);
+    repaint();
+}
+
+void ArrangementCanvas::endCurveShaping() {
+    auto drag = std::exchange(curveShapeDrag_, std::nullopt);
+    repaint();
+    if (!drag || drag->cancelled || drag->generation != view.root.committedGeneration() || drag->points == drag->before)
+        return;
+    using Handle = VolumeCurveHandle;
+    const bool up = drag->distance.y < 0.f;
+    const char *label = "Move Volume Points";
+    switch (drag->handle) {
+    case Handle::MoveAll:
+        break;
+    case Handle::Scale:
+        label = "Scale Volume Points";
+        break;
+    case Handle::TiltLeft:
+    case Handle::TiltRight:
+        label = !drag->sideOnly ? "Tilt Volume Points" : up ? "Spread Volume Points" : "Squeeze Volume Points";
+        break;
+    case Handle::ScaleMiddle:
+        label = "Scale Volume Points Around the Middle";
+        break;
+    case Handle::StretchTime:
+        label = "Stretch Volume Points";
+        break;
+    case Handle::RangeLevel:
+        label = up ? "Raise Volume Range" : "Lower Volume Range";
+        break;
+    }
+    auto request = clip_volume::set(drag->frame.clip, drag->points);
+    request.label = label;
+    if (view.root.submitEdits({std::move(request)}) && curvePick_ && !drag->frame.range && !drag->pickedAfter.empty()) {
+        std::ranges::sort(drag->pickedAfter);
+        curvePick_->frames = std::move(drag->pickedAfter); // the points stay picked where the drag left them
+    }
+}
+
+void ArrangementCanvas::beginCurveBox(const juce::MouseEvent &e) {
+    curveBoxDrag_.reset();
+    if (view.root.automationMode() || !e.mods.isLeftButtonDown() || e.mods.isPopupMenu() || e.mods.isCommandDown() ||
+        e.mods.isAltDown() || e.mods.isCtrlDown())
+        return;
+    for (const auto &b : clipBodies())
+        if (b.clip->audio && clipVolumeCurveVisible(b.clip->id) && e.position.x >= b.left && e.position.x < b.right &&
+            e.position.y >= b.top && e.position.y < b.bottom && !view.root.clipMediaOffline(*b.clip)) {
+            curveBoxDrag_ = CurveBoxDrag{b.clip->id, e.position, e.position, e.mods.isShiftDown()};
+            return;
+        }
+}
+
+void ArrangementCanvas::finishCurveBox(const juce::MouseEvent &e) {
+    const auto boxDrag = std::exchange(curveBoxDrag_, std::nullopt);
+    repaint();
+    if (!boxDrag || boxDrag->extending || boxDrag->strayedOffClip || e.mods.isShiftDown() ||
+        !e.mouseWasDraggedSinceMouseDown())
+        return;
+    // A drag that reached other tracks is the ordinary time selection across them, never a box.
+    if (const auto &drawnSelection = view.geometry.selection;
+        drawnSelection.toTrack != 0 && drawnSelection.toTrack != drawnSelection.track)
+        return;
+    for (const auto &b : clipBodies()) {
+        if (b.clip->id != boxDrag->clip)
+            continue;
+        const auto shown = curveView(*b.clip, b.left, b.right, b.top, b.bottom);
+        if (!shown)
+            return;
+        const auto area = juce::Rectangle<float>(boxDrag->from, e.position)
+                              .getIntersection(juce::Rectangle<float>::leftTopRightBottom(b.left, b.top, b.right, b.bottom));
+        if (area.getHeight() < kCurveShapeMinBox || area.getWidth() < 2.f)
+            return;
+        const int pass = shown->passAt(area.getX());
+        std::vector<double> chosen;
+        for (const auto &point : volumeCurveOf(*b.clip))
+            for (const float x : shown->xsOf(point.sourceFrame)) {
+                const float y = shown->y(point.db);
+                if (x >= area.getX() && x <= area.getRight() && y >= area.getY() && y <= area.getBottom() &&
+                    shown->passAt(x) == pass) {
+                    chosen.push_back(point.sourceFrame);
+                    break;
+                }
+            }
+        if (chosen.empty())
+            return; // no point in the box: the drag made a stretch of time
+        curvePick_ = CurvePick{b.clip->id, view.geometry.tick(static_cast<double>(area.getX())), std::move(chosen)};
+        // The box picked points, not time: the time selection the drag made goes back to the press.
+        auto &sel = view.geometry.selection;
+        sel.end = sel.start;
+        sel.toTrack = 0;
+        return;
+    }
+}
+
+void ArrangementCanvas::snapSelectionToHits(const juce::MouseEvent &e) {
+    // ADR-0273 d9: with Shift held the selection runs from one detected hit to the next, the hits the Sample
+    // Editor shows (its onset map, built for the audio on first asking).
+    if (!curveBoxDrag_ || view.waveforms == nullptr)
+        return;
+    const auto &boxDrag = *curveBoxDrag_;
+    for (const auto &b : clipBodies()) {
+        if (b.clip->id != boxDrag.clip)
+            continue;
+        const auto &c = *b.clip;
+        const auto hits = view.waveforms->transients(*c.audio);
+        const auto shown = curveView(c, b.left, b.right, b.top, b.bottom);
+        if (!hits || hits->empty() || !shown)
+            return;
+        auto xs = shown->xsOfSorted(*hits);
+        std::erase_if(xs, [&](float x) { return x < b.left || x > b.right; });
+        auto &geo = view.geometry;
+        auto &sel = geo.selection;
+        const std::int64_t clipStart = c.posTicks, clipEnd = c.posTicks + c.lengthTicks;
+        const auto tickOf = [&](std::optional<float> x, std::int64_t otherwise) {
+            return x ? std::clamp(geo.tick(static_cast<double>(*x)), clipStart, clipEnd) : otherwise;
+        };
+        const float anchor = boxDrag.extending ? static_cast<float>(geo.x(sel.start)) : boxDrag.from.x;
+        const float pointer = e.position.x;
+        std::optional<float> fromHit, toHit;
+        if (pointer >= anchor) {
+            if (const auto it = std::ranges::upper_bound(xs, anchor); it != xs.begin())
+                fromHit = *std::prev(it);
+            const float after = fromHit.value_or(b.left);
+            for (const float x : xs)
+                if (x > after && x >= pointer) {
+                    toHit = x;
+                    break;
+                }
+            if (!boxDrag.extending)
+                sel.start = tickOf(fromHit, clipStart);
+            sel.end = tickOf(toHit, clipEnd);
+        } else {
+            if (const auto it = std::ranges::lower_bound(xs, anchor); it != xs.end())
+                fromHit = *it;
+            const float ahead = fromHit.value_or(b.right);
+            for (auto it = xs.rbegin(); it != xs.rend(); ++it)
+                if (*it < ahead && *it <= pointer) {
+                    toHit = *it;
+                    break;
+                }
+            if (!boxDrag.extending)
+                sel.start = tickOf(fromHit, clipEnd);
+            sel.end = tickOf(toHit, clipStart);
+        }
+        sel.toTrack = 0;
+        return;
+    }
+}
+
+void ArrangementCanvas::paintCurveShaping(juce::Graphics &g, const engine::ClipNode &clip, float left, float right,
+                                          float top, float bottom) const {
+    const auto white = look::textBright;
+    const auto body = juce::Rectangle<float>::leftTopRightBottom(left, top, right, bottom);
+    // The drag box over points, as the sheet draws the box: a faint fill inside a white line.
+    if (curveBoxDrag_ && curveBoxDrag_->clip == clip.id && !curveBoxDrag_->extending &&
+        !curveBoxDrag_->strayedOffClip && curveBoxDrag_->from.getDistanceFrom(curveBoxDrag_->to) >= 4.f) {
+        const auto &boxDrag = *curveBoxDrag_;
+        const auto area = juce::Rectangle<float>(boxDrag.from, boxDrag.to).getIntersection(body);
+        if (area.getHeight() >= kCurveShapeMinBox) {
+            g.setColour(white.withAlpha(.06f));
+            g.fillRect(area);
+            g.setColour(white);
+            g.drawRect(area, 1.f);
+        }
+    }
+    if (curvePick_ ? curvePick_->clip != clip.id : view.geometry.selection.start == view.geometry.selection.end)
+        return;
+    const auto frame = curveShapeFrame();
+    if (!frame || frame->clip != clip.id)
+        return;
+    if (!frame->range) {
+        g.setColour(white.withAlpha(.06f));
+        g.fillRect(frame->box);
+        g.setColour(white);
+        g.drawRect(frame->box, 1.2f);
+    }
+    if (curveShapeDrag_)
+        return; // while a handle is dragged, the line and the sound show what it does
+    for (int h = 0; h <= static_cast<int>(VolumeCurveHandle::RangeLevel); ++h) {
+        const auto handle = static_cast<VolumeCurveHandle>(h);
+        if (const auto point = curveShapeHandlePoint(*frame, handle)) {
+            const auto dot =
+                juce::Rectangle<float>(2.f * kCurveShapeHandleRadius, 2.f * kCurveShapeHandleRadius).withCentre(*point);
+            g.setColour(curveShapeHover_ == handle ? look::handleChosen : white);
+            g.fillEllipse(dot);
+            g.setColour(look::ink);
+            g.drawEllipse(dot, 1.5f);
+        }
+    }
 }
 
 void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos, float left,
@@ -8225,6 +8836,9 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     clipVolumeCurveButtonPressed_ = false;
     curvePress_ = false;
     curveDrag_.reset();
+    curveShapePress_ = false;
+    curveShapeDrag_.reset();
+    curveBoxDrag_.reset();
     if (e.mods == juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier))
         if (const auto *clip = clipVolumeCurveButtonAt(e.getPosition())) {
             clipVolumeCurveButtonPressed_ = true;
@@ -8332,10 +8946,22 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     view.takeSelection.reset();
     // F exposes clip fade handles above the automation controls.
     const auto fade = !panning && !contextMenuPress_ ? fadeHandleAt(e.x, e.y) : std::nullopt;
+    // The handles around points picked on a shown volume curve, or around a stretch of time across it (sheet
+    // fades-3, 2); a fade's handle first. Any other press lets the points picked go.
+    curveShapePress_ = !panning && !fade && !contextMenuPress_ && beginCurveShaping(e);
+    if (curveShapePress_)
+        return;
+    if (!contextMenuPress_ && curvePick_) {
+        curvePick_.reset();
+        repaint();
+    }
     // A shown volume curve takes a press on its line or its points (sheet fades-3, 1); a fade's handle first.
     curvePress_ = !panning && !fade && !contextMenuPress_ && beginCurveGesture(e);
     if (curvePress_)
         return;
+    // Elsewhere on its clip a drag selects time as on any clip, and a box over points picks them on release.
+    if (!panning && !fade && !contextMenuPress_)
+        beginCurveBox(e);
     if (!panning && !fade && beginAutomationTransform(e)) {
         clearAutomationValueReadout();
         return;
@@ -8573,6 +9199,21 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
             setMouseCursor(fade->curve ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::LeftRightResizeCursor);
             return;
         }
+    // A handle around points picked on a volume curve, or a stretch of time across it (sheet fades-3, 2).
+    std::optional<VolumeCurveHandle> overHandle;
+    if (curvePick_ || view.geometry.selection.start != view.geometry.selection.end)
+        if (const auto shaping = curveShapeFrame())
+            overHandle = curveShapeHandleAt(*shaping, e.position);
+    if (overHandle != curveShapeHover_) {
+        curveShapeHover_ = overHandle;
+        repaint();
+    }
+    if (overHandle) {
+        clearAutomationValueReadout();
+        setMouseCursor(*overHandle == VolumeCurveHandle::StretchTime ? juce::MouseCursor::LeftRightResizeCursor
+                                                                     : juce::MouseCursor::UpDownResizeCursor);
+        return;
+    }
     const auto bounds = automationTransformBounds();
     const bool wasHovering = automationTransformHover_.has_value();
     if (bounds && e.position.y <= bounds->visibleBottom + kAutomationTransformHandleHit &&
@@ -8624,6 +9265,27 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         if (curveDrag_)
             dragCurve(e);
         return;
+    }
+    if (curveShapePress_) {
+        if (curveShapeDrag_)
+            dragCurveShaping(e);
+        return;
+    }
+    if (curveBoxDrag_) {
+        curveBoxDrag_->to = e.position;
+        // Once the pointer leaves the clip's body (another track, past the clip's ends) the drag is the
+        // ordinary time selection, and stays so when it comes back.
+        if (!curveBoxDrag_->strayedOffClip) {
+            bool onClip = false;
+            for (const auto &boxBody : clipBodies())
+                if (boxBody.clip->id == curveBoxDrag_->clip && e.position.x >= boxBody.left &&
+                    e.position.x <= boxBody.right && e.position.y >= boxBody.top && e.position.y <= boxBody.bottom) {
+                    onClip = true;
+                    break;
+                }
+            curveBoxDrag_->strayedOffClip = !onClip;
+        }
+        repaint();
     }
     if (emptyTrackPress_ || emptyTrackDoubleClicked_ || contextMenuPress_ || ignoringAutomationClick_ || e.mods.isPopupMenu())
         return;
@@ -8857,6 +9519,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
             }
         } else if (const auto *over = view.geometry.trackAt(view.reader(), e.y))
             sel.toTrack = over->id == sel.track ? 0 : over->id;
+        if (curveBoxDrag_ && e.mods.isShiftDown())
+            snapSelectionToHits(e);
     }
     view.frame(true);
 }
@@ -8867,6 +9531,12 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         endCurveGesture();
         return;
     }
+    if (curveShapePress_) {
+        endCurveShaping();
+        return;
+    }
+    if (curveBoxDrag_)
+        finishCurveBox(e);
     if (std::exchange(emptyTrackPress_, false)) {
         emptyTrackClick_ = emptyTrackClick_ && !e.mouseWasDraggedSinceMouseDown() && inEmptyTrackArea(e.getPosition());
         return;
@@ -9376,8 +10046,8 @@ void ArrangementCanvas::addTrackInEmptyArea(juce::Point<int> where) {
 void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     if (e.mods == juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier) && clipVolumeCurveButtonAt(e.getPosition()))
         return;
-    if (curvePress_)
-        return; // the curve's own double-click removed a point
+    if (curvePress_ || curveShapePress_)
+        return; // the curve's own double-click removed a point, or a handle took the press
     if (emptyTrackDoubleClicked_)
         return;
     if (const auto bounds = automationTransformBounds(); bounds && automationTransformHandleAt(*bounds, e.position))
@@ -9786,6 +10456,11 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     const auto takeMods = pressed.getModifiers();
     if (curveDrag_ && takeKey == juce::KeyPress::escapeKey) {
         curveDrag_->cancelled = true; // the release then changes nothing
+        repaint();
+        return true;
+    }
+    if (curveShapeDrag_ && takeKey == juce::KeyPress::escapeKey) {
+        curveShapeDrag_->cancelled = true; // the release then changes nothing
         repaint();
         return true;
     }
