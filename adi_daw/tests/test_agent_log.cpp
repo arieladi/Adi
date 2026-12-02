@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/agent_log.hpp"
+#include "adi/control/consent_file.hpp"
 #include "adi/scan_process.hpp"
 #include "temp_directory.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <future>
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -107,6 +113,23 @@ int appendAsChild(const fs::path& directory, std::string_view child) {
         }
     }
     return 0;
+}
+
+// A child that creates one stable lock file at an agreed moment, alongside
+// siblings doing the same. Busy is fine: a sibling holds the lock. Anything
+// else means the lock could not even be opened.
+int createLockAsChild(const fs::path& directory, std::string_view startMicros) {
+    using namespace std::chrono;
+    const auto start = system_clock::time_point(microseconds(std::stoll(std::string(startMicros))));
+    while (system_clock::now() < start) {
+    }
+    const auto attempt = adi::control::detail::lockPrivateFile(directory / "contended.sqlite", true);
+    if (attempt.lock || attempt.busy) return 0;
+    const int error = errno;
+    std::printf("the lock could not be opened: errno %d (%s)\n", error,
+                std::generic_category().message(error).c_str());
+    std::fflush(stdout);
+    return 3;
 }
 
 const char* statusName(adi::scan::ProcessStatus status) {
@@ -246,15 +269,59 @@ void testLinkedDirectory() {
           "a symbolic link in place of the log file itself is still refused");
 }
 
+// macOS can fail an open(O_CREAT) of a name that a sibling process is
+// creating at the same instant with ENOENT, although the folder exists. The
+// first append of each concurrent writer used to hit that (agent_log on a Mac
+// failed about one run in six). Many rounds of four children racing to create
+// one lock file reproduce it reliably without the fix.
+void testConcurrentLockCreation(const fs::path& executable) {
+    std::puts("[processes creating one lock file at the same instant]");
+    adi::test::TempDirectory temp("agent_log", "lock-create");
+    constexpr int kRounds = 50;
+    constexpr int kChildren = 4;
+    int failedOpens = 0;
+    std::string firstReason;
+    for (int round = 0; round < kRounds; ++round) {
+        const auto directory = temp.path() / ("round-" + std::to_string(round));
+        fs::create_directories(directory);
+        fs::permissions(directory, fs::perms::owner_all, fs::perm_options::replace);
+        using namespace std::chrono;
+        const auto start = duration_cast<microseconds>((system_clock::now() + 60ms).time_since_epoch()).count();
+        std::vector<std::future<adi::scan::ProcessResult>> children;
+        for (int child = 0; child < kChildren; ++child)
+            children.push_back(std::async(std::launch::async, [&] {
+                return adi::scan::runProcess(executable,
+                                             {"--create-lock", pathUtf8(directory), std::to_string(start)});
+            }));
+        for (auto& child : children) {
+            const auto result = child.get();
+            if (result.succeeded()) continue;
+            ++failedOpens;
+            if (firstReason.empty()) firstReason = std::to_string(result.exitCode) + ": " + result.output;
+        }
+    }
+    check(failedOpens == 0, "every child that races to create the lock either takes it or finds it busy");
+    if (failedOpens != 0)
+        std::printf("    %d of %d children could not open the lock; first: exit %s", failedOpens,
+                    kRounds * kChildren, firstReason.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--append-log")
         return appendAsChild(fs::path(reinterpret_cast<const char8_t*>(argv[2])), argv[3]);
+    if (argc == 4 && std::string_view(argv[1]) == "--create-lock")
+        return createLockAsChild(fs::path(reinterpret_cast<const char8_t*>(argv[2])), argv[3]);
     try {
         const auto executable = fs::absolute(argv[0]);
         testTimeline();
         testConcurrentProcesses(executable);
+#if !defined(_WIN32)
+        // The race is in POSIX open(O_CREAT); Windows takes the agent log's
+        // lock through the queued native wait, which the section above covers.
+        testConcurrentLockCreation(executable);
+#endif
         testPrivateFiles();
         testLinkedDirectory();
     } catch (const std::exception& error) {
