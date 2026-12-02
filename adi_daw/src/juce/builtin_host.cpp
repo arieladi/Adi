@@ -36,6 +36,18 @@ std::unique_ptr<NativePdDevice> nativeFor(const BuiltinInfo& info) {
     }
     return makeNativePdDevice(builtinCanvas(info.uid), info.inputs, 2);
 }
+bool echoNoteTime(const BuiltinInfo& info, const PdParamDecl& declaration) noexcept {
+    return info.uid == "org.adidaw.builtin.echo" && declaration.unit == "qn";
+}
+std::optional<double> echoNoteNumber(std::string_view text) {
+    const auto slash = text.find('/');
+    if (slash == std::string_view::npos) return parameterNumber(text, "qn");
+    const auto numerator = parameterNumber(text.substr(0, slash), {});
+    const auto denominator = parameterNumber(text.substr(slash + 1), {});
+    if (!numerator || !denominator || *numerator <= 0 || *denominator <= 0) return {};
+    const double quarters = *numerator / *denominator * 4;
+    return std::isfinite(quarters) ? std::optional{quarters} : std::nullopt;
+}
 class BuiltinDevice final:public DeviceInstance {
 public:
     BuiltinDevice(const BuiltinInfo& info,const rows::PluginRef& reference)
@@ -122,6 +134,13 @@ public:
     std::string paramText(const std::string& id,double value)const override {
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
+        if (echoNoteTime(info_, declaration)) {
+            // A whole note contains four quarter notes. Only name a unit
+            // fraction when it represents the value, within the float wire precision.
+            const auto denominator = static_cast<int>(std::round(4 / real));
+            if (denominator >= 1 && std::abs(real * denominator - 4) < 1e-5)
+                return "1/" + std::to_string(denominator);
+        }
         if(declaration.curve==PdCurve::Menu) {
             const auto item=static_cast<std::size_t>(real);
             if(item<declaration.items.size())return declaration.items[item];
@@ -133,7 +152,8 @@ public:
         if (index == descriptors_.size())
             return {};
         const auto& declaration = declarations_.params[index];
-        const auto value = parameterNumber(text, declaration.unit);
+        const auto value = echoNoteTime(info_, declaration) ? echoNoteNumber(text)
+                                                           : parameterNumber(text, declaration.unit);
         return {true, value ? std::optional{normalized(declaration, *value)} : std::nullopt};
     }
     ReactivationGate& gateForTesting()noexcept{return gate_;}

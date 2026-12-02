@@ -10,6 +10,7 @@
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
+#include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -4611,6 +4612,97 @@ void mixerSendOverflow(AppCommands &commands, const std::filesystem::path &dir) 
     wheel({12.f, 8.f}, 0.f, -1.f);
     check(leftColumn() != leftmost, "vertical wheel outside Sends still scrolls the Mixer sideways");
 }
+void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "echo-readouts.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.echo", 4, {}), "SC-505: a real Pd Echo");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.echo");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "echo-readouts");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "SC-505: open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "SC-505: the authored Echo card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto *instance = document->session().instanceFor(deviceId);
+    if (!instance) return;
+    const auto note = instance->paramValueFromText("6", "1/60");
+    const bool edited = note.normalized && edit("10", 0.) && edit("4", 1.) && edit("6", *note.normalized);
+    check(edited, "SC-505: set one side of Echo to sync and enter a 1/60 note division");
+    refresh();
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto visible = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isVisible();
+    };
+    auto data = document->parameterFeed().current();
+    const auto *division = builtin_card::record(data->front(), "6");
+    const auto *freeDelay = builtin_card::record(data->front(), "3");
+    check(visible("6") && !visible("2") && visible("3") && !visible("7") && division && division->text == "1/60" &&
+              freeDelay && freeDelay->text.ends_with(" ms"),
+          "SC-505: the card displays note fractions in Sync and milliseconds on the free side");
+    check(edit("31", 1.) && edit("34", 1.) && edit("37", 1.) && edit("40", 1.) &&
+              edit("32", .137) && edit("33", .999) && edit("35", .411) && edit("36", .923) &&
+              edit("38", .657) && edit("39", .432) && edit("41", .145) && edit("42", .789),
+          "SC-505: turn the eight enabled Character knobs");
+    for (const int height : {120, 247}) {
+        root.resizeDevices(height);
+        refresh();
+        data = document->parameterFeed().current();
+        bool independent = true;
+        juce::Rectangle<int> previous;
+        for (const auto *id : {"32", "33", "35", "36", "38", "39", "41", "42"}) {
+            const auto *item = control(id);
+            const auto text = profile->sliderText(id, data->front(), {});
+            independent = independent && item && item->isVisible() &&
+                          item->getBounds().getX() >= previous.getRight() &&
+                          !text.isEmpty() && text.length() <= 7;
+            if (item) previous = item->getBounds();
+        }
+        check(independent, "SC-505: adjacent Character readouts stay in their own compact columns");
+    }
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
 int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
                        const juce::File &output, bool opened) {
     const auto failCapture = [](const std::string &reason) {
@@ -40883,6 +40975,7 @@ int main(int argc, char **argv) {
     trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
+    trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
     trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });

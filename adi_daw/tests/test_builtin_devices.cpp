@@ -96,6 +96,19 @@ void catalogueAndHost() {
 }
 void paramsAndState() {
 #if ADI_WITH_PD
+    {
+        const auto echo = load("org.adidaw.builtin.echo");
+        for (const auto* id : {"6", "7", "25"}) {
+            const auto note = echo->paramValueFromText(id, "1/60");
+            check(note.normalized && echo->setParam(id, ParamValue::fromNormalized(*note.normalized)) &&
+                  echo->paramText(id, echo->getParam(id).normalized) == "1/60",
+                  "Echo's Pd note time accepts and displays a 1/60 division");
+        }
+        check(echo->paramText("2", echo->getParam("2").normalized).ends_with(" ms") &&
+              !echo->paramValueFromText("2", "1/60").normalized &&
+              !echo->paramValueFromText("6", "1/0").normalized,
+              "Echo distinguishes free delay time from note divisions and refuses a zero denominator");
+    }
     auto instance=load("org.adidaw.builtin.utility");
     check(instance->findParam("1")->shape==ParamShape::Switch && instance->findParam("3")->shape==ParamShape::Menu &&
           instance->findParam("11")->shape==ParamShape::Continuous && instance->findParam("11")->hasRealRange,"control shapes and real units follow declarations");
