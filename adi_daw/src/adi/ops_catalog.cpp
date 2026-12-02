@@ -954,6 +954,17 @@ std::optional<Payload> recordedRoutingInverse(const OpContext& c, std::string_vi
 bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const bool midiOutput = p.contains("midiPort") || p.contains("midiChannel");
+        const bool mpe = p.contains("mpeZone") || p.contains("mpeMembers");
+        if (mpe) {
+            if (!midiOutput || !p.contains("mpeZone") || !p.contains("mpeMembers"))
+                throw std::runtime_error("an MPE output needs both its zone and its member channel count");
+            if (!rows::midiMpeRoutingAvailable(c.store))
+                throw std::runtime_error("MPE hardware routing requires project format 1.28");
+            const auto zone = p.at("mpeZone").get<std::string>();
+            const auto members = detail::signedInteger(p.at("mpeMembers"));
+            if ((zone != "lower" && zone != "upper") || members < 1 || members > 15)
+                throw std::runtime_error("an MPE output needs a lower or upper zone and 1 to 15 members");
+        }
         if (midiOutput) {
             if (p.at("kind") != "main" || p.at("srcKind") != "track" || p.at("dstKind") != "hw_out" ||
                 p.at("dst") != 0 || p.contains("row"))
@@ -1034,7 +1045,12 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(6, p.at("kind").get<std::string>());
         st.bind(7,pre?1:0);
         if (midiOutput) {
-            const auto mapping = encodePayload({{"midiPort", p.at("midiPort")}, {"midiChannel", p.at("midiChannel")}});
+            Payload channelMap{{"midiPort", p.at("midiPort")}, {"midiChannel", p.at("midiChannel")}};
+            if (mpe) {
+                channelMap["mpeZone"] = p.at("mpeZone");
+                channelMap["mpeMembers"] = p.at("mpeMembers");
+            }
+            const auto mapping = encodePayload(channelMap);
             st.bind(8, mapping.data(), static_cast<int>(mapping.size()));
         } else {
             st.bind(8);
@@ -1466,7 +1482,9 @@ constexpr Field kFRouting[] = {
     {"sendTapRow", FieldType::Object, false, "a captured individual send tap restored by undo"},
     {"keyTap", FieldType::Text, false, "device key source tap: pre_fx, post_fx or post_mixer"},
     {"midiPort", FieldType::Text, false, "MIDI output identifier from Settings"},
-    {"midiChannel", FieldType::Int, false, "MIDI hardware output channel, 1 through 16"}};
+    {"midiChannel", FieldType::Int, false, "MIDI hardware output channel, 1 through 16"},
+    {"mpeZone", FieldType::Text, false, "Optional lower or upper MPE output zone, from format 1.28"},
+    {"mpeMembers", FieldType::Int, false, "MPE zone member count, 1 through 15, paired with mpeZone"}};
 constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"track", FieldType::Int, false},
                                    {"device", FieldType::Int, false},

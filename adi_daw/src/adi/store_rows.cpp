@@ -63,7 +63,12 @@ bool query(Model& m, const SQLite::Database& db, const char* table, const char* 
 
 }  // namespace
 
-std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data) {
+bool midiMpeRoutingAvailable(const Store& store) {
+    SQLite::Statement version(store.db(), "PRAGMA user_version");
+    return version.executeStep() && version.getColumn(0).getInt() >= kMidiMpeSchemaUserVersion;
+}
+
+std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data, bool allowMpe) {
     std::string error;
     const auto mapping = decodeFromLog(data, error);
     if (!mapping || !mapping->is_object() || !mapping->contains("midiPort") ||
@@ -72,7 +77,18 @@ std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data) {
     auto port = mapping->at("midiPort").get<std::string>();
     const auto channel = mapping->at("midiChannel").get<std::int64_t>();
     if (!port.starts_with("out:") || port.size() <= 4 || channel < 1 || channel > 16) return {};
-    return MidiOutput{std::move(port), static_cast<int>(channel)};
+    MidiOutput result{std::move(port), static_cast<int>(channel)};
+    if (allowMpe && (mapping->contains("mpeZone") || mapping->contains("mpeMembers"))) {
+        const auto zone = mapping->find("mpeZone");
+        const auto count = mapping->find("mpeMembers");
+        if (zone == mapping->end() || count == mapping->end() ||
+            !zone->is_string() || !count->is_number_integer()) return {};
+        const auto& name = zone->get_ref<const std::string&>();
+        const auto members = count->get<std::int64_t>();
+        if ((name != "lower" && name != "upper") || members < 1 || members > 15) return {};
+        result.mpeZone = engine::MpeOutputZone{name == "upper", static_cast<std::uint8_t>(members)};
+    }
+    return result;
 }
 
 // --- notes ------------------------------------------------------------------
@@ -468,6 +484,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     if(db.tableExists("routing_key_taps"))
         query(m,db,"routing_key_taps","SELECT routing_id,tap FROM routing_key_taps",
               [&](const SQLite::Statement& st){keyTaps.emplace(st.getColumn(0).getInt64(),st.getColumn(1).getString());});
+    const bool allowMpe = midiMpeRoutingAvailable(store);
     query(m, db, "routing",
           "SELECT id, src_kind, src_id, dst_kind, dst_id, kind, ord, gain_db, "
           "       pan, pre_fader, enabled, origin, channel_map FROM routing",
@@ -489,7 +506,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   const auto data = st.getColumn(12);
                   if (data.isBlob() && data.getBytes() > 0) {
                       r.midiOutput = decodeMidiOutput({static_cast<const std::byte*>(data.getBlob()),
-                          static_cast<std::size_t>(data.getBytes())});
+                          static_cast<std::size_t>(data.getBytes())}, allowMpe);
                   }
               }
               if (const auto tap = individualTaps.find(r.id); tap != individualTaps.end())

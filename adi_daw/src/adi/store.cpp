@@ -277,6 +277,9 @@ const std::vector<MigrationStep>& migrationSteps() {
                  "clip_slots_validate_insert", "clip_slots_validate_update",
                  "clips_validate_session_insert", "clips_validate_session_update",
                  "scenes_delete_clips"}});
+        // 1.28 adds optional keys to the existing channel_map. No row rewrites.
+        if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
+            released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});

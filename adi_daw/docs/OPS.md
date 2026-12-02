@@ -1900,7 +1900,8 @@ It persists with zero sends and changes the inherited tap in one undo step.
 `routing.connect` accepts optional `midiPort` and `midiChannel` together for
 an external MIDI destination on a MIDI or instrument track. Use `dstKind`
 `hw_out`, `dst` 0 and `kind` `main`. Disconnect and Undo preserve the
-port identifier and its selected channel.
+port identifier and its selected channel. Minor 1.28 also allows paired
+`mpeZone` (`lower` or `upper`) and `mpeMembers` (1–15) on the same hardware route.
 
 `routing.setTrackAudioInput {id, source, tap}` requires staged minor 1.31.
 The input comes from another track at `pre_fx`, `post_fx`, or `post_mixer`.

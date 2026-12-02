@@ -5251,10 +5251,14 @@ bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::M
         }
         if (output) {
             RowIds ids(store.db());
-            prepared.requests.push_back(track_edits_detail::op("routing.connect",
-                {{"id", ids.next("routing")}, {"srcKind", "track"}, {"src", id},
-                 {"dstKind", "hw_out"}, {"dst", 0}, {"kind", "main"},
-                 {"midiPort", output->port}, {"midiChannel", output->channel}}, "MIDI To"));
+            Payload payload{{"id", ids.next("routing")}, {"srcKind", "track"}, {"src", id},
+                            {"dstKind", "hw_out"}, {"dst", 0}, {"kind", "main"},
+                            {"midiPort", output->port}, {"midiChannel", output->channel}};
+            if (output->mpeZone) {
+                payload["mpeZone"] = output->mpeZone->upper ? "upper" : "lower";
+                payload["mpeMembers"] = output->mpeZone->memberCount;
+            }
+            prepared.requests.push_back(track_edits_detail::op("routing.connect", std::move(payload), "MIDI To"));
         }
         read.commit();
     } catch (const std::exception& error) {

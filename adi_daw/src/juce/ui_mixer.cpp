@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
+#include "ui_mpe_menu.hpp"
 #include "ui_mixer.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "ui_controls.hpp"
@@ -1308,6 +1309,8 @@ juce::String MixerStrip::midiOutputLabel() const {
     const auto ports = panel_.root.midiTrackOutputs ? panel_.root.midiTrackOutputs() : std::vector<MidiPortListing>{};
     const auto port = std::ranges::find(ports, trackNode->midiOutput->port, &MidiPortListing::id);
     const auto name = port == ports.end() ? juce::String("Unavailable") : juce::String::fromUTF8(port->name.c_str());
+    if (const auto zone = trackNode->midiOutput->mpeZone)
+        return name + (zone->upper ? " / Upper MPE" : " / Lower MPE");
     return name + " / " + juce::String(trackNode->midiOutput->channel);
 }
 
@@ -1321,15 +1324,29 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         if (safe)
             safe->panel_.root.setTrackMidiOutput(safe->track_, {});
     });
+    const bool allowMpe = rows::midiMpeRoutingAvailable(panel_.root.editStore());
     for (const auto& port : ports) {
         juce::PopupMenu channels;
         const bool selectedPort = current && current->port == port.id;
         for (int channel = 1; channel <= 16; ++channel) {
-            channels.addItem("Channel " + juce::String(channel), true, selectedPort && current->channel == channel,
+            channels.addItem("Channel " + juce::String(channel), true,
+                selectedPort && !current->mpeZone && current->channel == channel,
                 [safe, route = rows::MidiOutput{port.id, channel}] {
                     if (safe)
                         safe->panel_.root.setTrackMidiOutput(safe->track_, route);
                 });
+        }
+        if (allowMpe) {
+            channels.addSeparator();
+            const auto zone = selectedPort ? current->mpeZone : std::nullopt;
+            const auto channel = selectedPort ? current->channel : 1;
+            channels.addSubMenu("MPE", mpeOutputZoneMenu(zone,
+                [safe, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
+                    if (safe) {
+                        route.mpeZone = next;
+                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                    }
+                }));
         }
         menu.addSubMenu(juce::String::fromUTF8(port.name.c_str()), channels, true, nullptr, selectedPort);
     }

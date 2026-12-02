@@ -535,6 +535,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
 
     std::map<std::int64_t, rows::MidiOutput> midiOutputs;
     try {
+        const bool allowMpe = rows::midiMpeRoutingAvailable(store);
         SQLite::Statement routes(db, "SELECT src_id,channel_map FROM routing WHERE src_kind='track' "
                                     "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' "
                                     "AND enabled<>0 AND channel_map IS NOT NULL ORDER BY id");
@@ -542,7 +543,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             const auto data = routes.getColumn(1);
             if (data.getBytes() == 0) continue;
             auto route = rows::decodeMidiOutput({static_cast<const std::byte*>(data.getBlob()),
-                                                 static_cast<std::size_t>(data.getBytes())});
+                                                 static_cast<std::size_t>(data.getBytes())}, allowMpe);
             if (route) midiOutputs.try_emplace(routes.getColumn(0).getInt64(), std::move(*route));
         }
     } catch (const std::exception&) {

@@ -10,6 +10,7 @@
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/mpe_output.hpp"
 #include "adi/store.hpp"
+#include "adi/ui/midi_output_feed.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -313,6 +314,107 @@ void hardwareMidiMuteAutomation() {
     check(received.has(wrapStart + 1, 0x20963f7fu) && received.has(wrapStart + 4, kMidiHardwareRelease) &&
               !received.has(wrapStart + 4, 0x2096407fu) && received.has(wrapStart + 20, 0x2096417fu),
           "hardware mute follows the loop wrap and releases before the muted events");
+}
+
+void hardwareMpeOutput() {
+    Fixture f(48000, 64);
+    f.clip(1, 0, 24024);
+    const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
+    const auto controller = controllers::prepareWrite(*f.store, 1, 3, 1, values);
+    if (!controller.ok || !controllers::commitPrepared(*f.store, controller).ok)
+        throw std::runtime_error("stage the hardware track controller");
+
+    constexpr std::string_view port = "out:hardware-mpe";
+    const auto route = [&](std::int64_t id, std::int64_t track, int channel) {
+        OpRequest request;
+        request.opType = "routing.connect";
+        request.payload = {{"id", id}, {"srcKind", "track"}, {"src", track}, {"dstKind", "hw_out"},
+                           {"dst", 0}, {"kind", "main"}, {"midiPort", port}, {"midiChannel", channel}};
+        return request;
+    };
+    auto zoned = route(1, 1, 7);
+    zoned.payload["mpeZone"] = "upper";
+    zoned.payload["mpeMembers"] = 2;
+    check(!OpJournal(*f.store).commit(zoned).ok, "the production minor refuses new MPE zone writes");
+    f.store->db().exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+    auto incomplete = zoned;
+    incomplete.payload.erase("mpeMembers");
+    check(!OpJournal(*f.store).commit(incomplete).ok, "the reserved minor refuses an incomplete zone");
+    check(OpJournal(*f.store).commit(zoned).ok, "the reserved minor writes MPE on the existing hardware route");
+    const auto staged = encodePayload({{"midiPort", port}, {"midiChannel", 7},
+                                       {"mpeZone", "upper"}, {"mpeMembers", 2}});
+    const auto decoded = rows::decodeMidiOutput(staged);
+    check(decoded && decoded->mpeZone == MpeOutputZone{true, 2} &&
+              !rows::decodeMidiOutput(encodePayload({{"midiPort", port}, {"midiChannel", 7}, {"mpeZone", "upper"}})),
+          "the staged reader recognises complete MPE settings and rejects an incomplete pair");
+
+    f.load();
+    ui::MidiOutputFeed feed;
+    using Packet = ui::MidiOutputFeed::Packet;
+    const auto render = [&](bool exporting = false) {
+        {
+            ui::MidiOutputFeed::Block driver(feed, f.clock, static_cast<double>(f.clock), 1000);
+            f.render(64, {}, &driver.sink, exporting);
+        }
+        std::vector<Packet> packets;
+        for (Packet packet; feed.pop(packet);)
+            if (packet.epoch == feed.revision())
+                packets.push_back(packet);
+        return packets;
+    };
+    const auto hasWord = [](const auto& packets, std::uint32_t word) {
+        return std::ranges::find(packets, word, &Packet::word) != packets.end();
+    };
+    const auto verifyAttack = [&](const auto& packets, std::int64_t at) {
+        const auto note = std::ranges::find(packets, 0x209e3c5du, &Packet::word);
+        const auto bendWord = semitonesToBendWord(0.3125, kMpeOutBendSemitones);
+        const auto initialBend = 0x20ee0000u | ((bendWord & 0x7fu) << 8) | (bendWord >> 7);
+        const auto pitch = std::ranges::find(packets, initialBend, &Packet::word);
+        return !packets.empty() && packets.front().zone == ui::MidiOutputFeed::ZoneConfiguration{true, 2} &&
+               packets.front().dueMs == static_cast<double>(at) &&
+               packets.front().port == midiPortKey(port) && packets.front().track == 1 &&
+               note != packets.end() && pitch != packets.end() && pitch < note && pitch->dueMs == note->dueMs &&
+               hasWord(packets, 0x20bf0140u) && !hasWord(packets, 0x20bf6500u);
+    };
+    check(verifyAttack(render(), 0) && f.instrument && f.instrument->count == 0,
+          "a typed Upper setup precedes the member attack and its same-frame bend; controller goes to the manager");
+    auto packets = render();
+    check(hasWord(packets, 0x208e3c25u) && std::ranges::none_of(packets, [](const Packet& p) { return p.zone.has_value(); }),
+          "a later block releases the member voice without repeating zone setup");
+
+    feed.reset();
+    f.session.transport().locate(0);
+    const auto reopenedAt = f.clock;
+    check(verifyAttack(render(), reopenedAt), "a new feed epoch resets member state and reissues zone setup");
+    const auto setMute = [&](bool muted) {
+        OpRequest request;
+        request.opType = "track.setMute";
+        request.payload = {{"id", 1}, {"muted", muted}};
+        if (!OpJournal(*f.store).commit(request).ok)
+            throw std::runtime_error("toggle the hardware MPE track mute");
+        f.refresh();
+    };
+    const auto beforeMute = feed.revision();
+    setMute(true);
+    packets = render();
+    check((hasWord(packets, kMidiHardwareRelease) || beforeMute != feed.revision()) &&
+              std::ranges::none_of(packets, [](const Packet& p) { return p.zone.has_value(); }),
+          "muting a configured MPE track releases it without sending another setup");
+    setMute(false);
+    f.session.transport().locate(0);
+    const auto resumedAt = f.clock;
+    check(verifyAttack(render(), resumedAt), "the unmuted track configures its zone before fresh attacks");
+    f.session.transport().locate(0);
+    check(render(true).empty(), "export renders emit no MPE hardware packets");
+
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Plain Output',2)");
+    check(OpJournal(*f.store).commit(route(2, 2, 16)).ok, "an ordinary route keeps its own channel");
+    f.refresh();
+    f.session.transport().locate(0);
+    packets = render();
+    check(std::ranges::none_of(packets, [](const Packet& p) { return p.track == 1; }) &&
+              f.instrument->count == 0,
+          "a staged conflicting MPE range is silent without taking the ordinary track's channel or playing locally");
 }
 
 void liveInput() {
@@ -2593,6 +2695,8 @@ int main(int argc,char** argv){
     }
     catch (const std::exception& error) { check(false, error.what()); }
     try { if (only == "all" || only == "hardware-mute") hardwareMidiMuteAutomation(); }
+    catch (const std::exception& error) { check(false, error.what()); }
+    try { if (only == "all" || only == "hardware" || only == "hardware-mpe") hardwareMpeOutput(); }
     catch (const std::exception& error) { check(false, error.what()); }
     try { if (only == "all" || only == "monitor") midiMonitoring(); }
     catch (const std::exception& e) { check(false,e.what()); }

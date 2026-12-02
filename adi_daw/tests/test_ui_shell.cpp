@@ -27009,6 +27009,132 @@ void midiOutputReleaseDebt() {
           "SC-404: release debt never reaches an endpoint with a different ID");
 }
 
+void midiOutputMpeZoneDebt() {
+    constexpr std::int64_t track = 7;
+    constexpr std::uint32_t note = 0x20913c5du, sustain = 0x20b0407fu;
+    constexpr std::uint32_t stale = 0x209e405du, blocked = 0x209e415du, fresh = 0x209e425du;
+    constexpr std::uint32_t otherNote = 0x2096435du;
+    constexpr std::uint32_t lowerNull = 0x20b0657fu, upperNull = 0x20bf647fu;
+    MidiOutputFeed feed;
+    MidiPortHost::Port primary;
+    primary.id = "out:mpe-zone-debt";
+    primary.name = "Hardware Synth";
+    primary.output = true;
+    auto other = primary;
+    other.id = "out:other-mpe-synth";
+    auto ports = withMidiPortSwitch(settings::Value::object(), primary.id, "track", true, primary.name);
+    ports = withMidiPortSwitch(ports, other.id, "track", true, other.name);
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::uint32_t> first, reopened, elsewhere;
+    int primaryOpenings = 0, failedOldNull = 0, failedReopenedNull = 0;
+    bool rejectLowerNull = false, rejectNextUpperNull = false;
+    MidiPortHost host([&] { return ports; }, {primary, other}, {}, {}, [&](const auto &port) {
+        const int opening = port.id == primary.id ? ++primaryOpenings : 0;
+        return MidiPortHost::OutputConnection{
+            [&, opening](std::uint32_t word) {
+                const std::lock_guard lock(mutex);
+                if (opening != 0 && rejectLowerNull && word == lowerNull) {
+                    ++(opening == 1 ? failedOldNull : failedReopenedNull);
+                    return false;
+                }
+                if (opening == 2 && rejectNextUpperNull && word == upperNull) {
+                    rejectNextUpperNull = false;
+                    return false;
+                }
+                (opening == 0 ? elsewhere : opening == 1 ? first : reopened).push_back(word);
+                changed.notify_all();
+                return true;
+            },
+            [] { return true; }};
+    });
+    host.setOutputFeed(&feed);
+    const auto primaryKey = engine::midiPortKey(primary.id);
+    const auto otherKey = engine::midiPortKey(other.id);
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    const auto configure = [&](MidiOutputFeed::Block &block, bool upper, std::uint8_t members) {
+        block.sink.configureZone(block.sink.context, primaryKey, track, 0, upper, members);
+    };
+    const auto send = [&](MidiOutputFeed::Block &block, std::uint64_t port, std::uint32_t word) {
+        block.sink.send(block.sink.context, port, track, 0, word);
+    };
+    const auto has = [](const auto &words, auto word) { return std::ranges::find(words, word) != words.end(); };
+    const auto waitFor = [&](const auto &predicate) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(1), predicate);
+    };
+
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        configure(block, false, 3);
+        send(block, primaryKey, sustain);
+        send(block, primaryKey, note);
+    }
+    check(waitFor([&] { return has(first, note); }), "SC-406: the worker delivers the first note");
+    {
+        const std::lock_guard lock(mutex);
+        check(first == std::vector<std::uint32_t>{0x20b06500u, 0x20b06406u, 0x20b00603u,
+                                                lowerNull, 0x20b0647fu, sustain, note},
+              "SC-406: the complete Lower setup and RPN Null precede the first voice words");
+        rejectLowerNull = true;
+    }
+    {
+        MidiOutputFeed::Block obsolete(feed, 0, now(), 48000);
+        const auto oldEpoch = obsolete.sink.epoch(obsolete.sink.context);
+        configure(obsolete, true, 9);
+        send(obsolete, primaryKey, stale);
+        ports = withMidiPortSwitch(ports, primary.id, "track", false, primary.name);
+        host.refresh();
+        {
+            const std::lock_guard lock(mutex);
+            const std::array releasePrefix{0x20b04000u, 0x20813c00u, 0x20b06500u, 0x20b06406u, 0x20b00600u};
+            check(first.size() == 12 && std::equal(releasePrefix.begin(), releasePrefix.end(), first.end() - 5) &&
+                      failedOldNull == 1,
+                  "SC-406: retirement lifts the pedal and note before the old RPN fails partway through Null");
+        }
+        ports = withMidiPortSwitch(ports, primary.id, "track", true, primary.name);
+        host.refresh();
+        check(primaryOpenings == 2 && oldEpoch != feed.revision(), "SC-406: reopen the same endpoint ID in a new epoch");
+        configure(obsolete, true, 8);
+        send(obsolete, primaryKey, stale);
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        configure(block, true, 2);
+        send(block, primaryKey, blocked);
+        send(block, otherKey, otherNote);
+    }
+    check(waitFor([&] { return has(elsewhere, otherNote); }),
+          "SC-406: an ordinary route on the other endpoint continues while cleanup is blocked");
+    {
+        const std::lock_guard lock(mutex);
+        check(failedReopenedNull > 0 && !has(reopened, upperNull) && !has(reopened, blocked),
+              "SC-406: the reopened endpoint with incomplete old RPN teardown blocks new setup and notes");
+        rejectLowerNull = false;
+        rejectNextUpperNull = true;
+    }
+
+    check(waitFor([&] { return std::ranges::count(reopened, upperNull) == 2; }),
+          "SC-406: the worker clears the partial Upper setup and retries it while idle");
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        send(block, primaryKey, fresh);
+    }
+    check(waitFor([&] { return has(reopened, fresh); }), "SC-406: the reopened endpoint takes fresh voice traffic");
+    const std::lock_guard lock(mutex);
+    const std::array tail{0x20b06500u, 0x20b06406u, 0x20b00600u, lowerNull, 0x20b0647fu,
+                          0x20bf6500u, 0x20bf6406u, 0x20bf0602u, 0x20bf657fu,
+                          0x20bf6500u, 0x20bf6406u, 0x20bf0600u, 0x20bf657fu, upperNull,
+                          0x20bf6500u, 0x20bf6406u, 0x20bf0602u, 0x20bf657fu, upperNull, fresh};
+    check(reopened.size() >= tail.size() && std::equal(tail.rbegin(), tail.rend(), reopened.rbegin()) &&
+              !has(reopened, stale) && !has(reopened, blocked) &&
+              !has(reopened, 0x20bf0609u) && !has(reopened, 0x20bf0608u),
+          "SC-406: the exact endpoint receives the whole old transaction before the new setup and fresh note");
+    check(elsewhere == std::vector<std::uint32_t>{otherNote},
+          "SC-406: retry neither sends debt to an identically named endpoint nor resets its ordinary note");
+}
+
 // SC-257: deferred Arrangement Record is UI intent until playback begins.
 void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     std::string why;
@@ -40900,6 +41026,7 @@ int main(int argc, char **argv) {
     trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
     trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
     trace("midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
+    trace("midiOutputMpeZoneDebt", [&] { midiOutputMpeZoneDebt(); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });

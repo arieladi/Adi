@@ -55,6 +55,7 @@ inline constexpr int kSchemaMajor = 1;
 inline constexpr int kSchemaMinor = 24;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the next minor after the fades (ADR-0278); switched on when its seat lands it
+inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kFadeSchemaUserVersion = 1024; // the first format that stores the fade system (ADR-0272, ADR-0278); its marker triggers leave min_reader at 0
 

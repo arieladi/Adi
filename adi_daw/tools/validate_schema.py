@@ -977,7 +977,15 @@ def main() -> int:
     except (OSError, sqlite3.Error) as exc:
         fail(f"fade schema could not be validated: {exc}")
 
-    print("[9d] reserved track routing 1.31")
+    print("[9d] reserved MIDI output 1.28")
+    channel_map = next((column for column in current.execute("PRAGMA table_info(routing)")
+                        if column[1] == "channel_map"), None)
+    if channel_map is None or channel_map[2] != "BLOB":
+        fail("reserved MIDI MPE settings need the existing routing.channel_map BLOB")
+    elif spec_minor < 28:
+        ok("1.28 reuses the MIDI hardware route with no DDL or rewrite of older rows")
+
+    print("[9e] reserved track routing 1.31")
     if spec_minor < 31:
         before_routing = fail.count  # type: ignore[attr-defined]
         staged_routing = sqlite3.connect(":memory:")
