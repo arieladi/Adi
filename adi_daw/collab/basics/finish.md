@@ -91,3 +91,28 @@ No runtime finding from that WIP required applying the parked commit. The cumula
 ## Resume
 
 The requested Linux and Windows proof and the standalone test follow-up are complete on the published head. The remaining landing check is the macOS build. Read the linked runner log, correct any source regression in its owning commit, and repeat the affected proof on the resulting head. The current Cloud instance returned 403 for the job log on `productionresultssa4.blob.core.windows.net`. The reusable setup draft includes that exact host for review.
+
+## Finish 2, 2 December
+
+The previous chain at `d44ac3de7` is with Win. Win resolved its Arrangement conflicts on `land/basics-1202b` and marked the Menu-key state `[[maybe_unused]]` after macOS Clang reported `-Wunused-private-field`. The new chain starts from `origin/main` at `f42b99471`.
+
+| Row | Source and change | Commit | Current proof |
+| --- | --- | --- | --- |
+| SC-504 | Sheet 8 and main's SC-484 off-thread sample path. Store Gamma, Smoothing and Pitch inside the sample state, preserve the 0.5, 1/3 oct and 0 st defaults for older songs, and retain the settings across clearing or replacing the sample. Size is five buttons and retains the relative work hints. | `fcbdac3f6` | Pd-enabled Linux document suite passed 1,456/1,456 checks. It covers colour rebuild, Undo, Redo and replacement. |
+| SC-505 | Sheet 4, the Pd Echo declarations and the note readout finding from SC-509. Keep the lower readouts inside their cells and reduce their display precision. The Pd host reads and displays exact unit-note divisions such as 1/60 while the free controls retain milliseconds. | `0e0282e6c` | Pd-enabled Linux shell and built-in device checks running. |
+| SC-277 | `384b170aa`, `37110448b`, `4ed4f80e2` plus the input monitor pattern from `b0d16ae16`. Stage the input taps and output modes at 1.31. The earlier main route changes already allow an explicit Audio To destination. Keep main's recording gap behavior and use a tap that was validated against the pinned graph. | `c64a3fd6d` | Schema and op validators passed. The staged fixture covers ownership, constraints, mixed sources and suppression. Native build and test proof pending. |
+| SC-406 | `d2cbdb3d3`, `dd669e9bd` and the MIDI 1 byte encoder from `33c183084`. Stage paired zone and member keys on SC-404's existing route at 1.28. Preserve per-run MIDI mute and release, exact output selection, and reconnect epochs. | `289b89b93` | Schema validator passed with no DDL for 1.28. Native fixture proof pending. |
+
+The first hosted proof for the device pair was dispatched at `0e0282e6c`. [Step 7 run](https://github.com/arieladi/Adi/actions/runs/46873296725)
+
+### Outside review WIP at the new base
+
+The audit of `b33d59e00` above still holds at `f42b99471`. Main includes the recording cleanup and file-identity checks, hardware output policy, Cue and MIDI Auto iteration, startup port and output-feed publication, Browser and history refreshes, take-lane action state, Project Files presentation, Info View recovery, and portable test paths and headers. The inherited tests run with this chain. There was no remaining runtime change from the parked commit to apply.
+
+### For win
+
+The staging checks leave production at 1.24. The two migration rows wait for their reserved order. The log will record a PR request per row once the required proof is available.
+
+### Resume
+
+Continue the Pd-enabled Linux shell checks for the device pair and integrate the staged routing verification. Check the hosted Linux, MSVC and macOS results for the exact final head. Record the macOS compiler log or any access refusal here.
