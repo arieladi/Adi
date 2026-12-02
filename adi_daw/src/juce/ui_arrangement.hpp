@@ -385,6 +385,10 @@ class ArrangementCanvas final : public juce::Component,
         friend bool operator==(const FadeHandle &, const FadeHandle &) = default;
     };
     std::optional<FadeHandle> fadeHandleAt(int x, int y) const;
+    // Which fade of an audio clip's a point is on: within a few pixels of its drawn line or of one of
+    // its handles. A double-click there opens the fade editor; elsewhere on the clip, the Clip View.
+    static constexpr float kFadeLineHitPixels = 4.f;
+    std::optional<bool> fadeLineAt(juce::Point<float>) const; // true: the fade in; false: the fade out
     // Where a handle is drawn, for its clip; nothing when the handle is not shown.
     std::optional<juce::Point<float>> fadeHandlePoint(const FadeHandle &) const;
     // The handle being dragged, and the fade it would set; none when no handle is.

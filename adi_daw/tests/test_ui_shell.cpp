@@ -22791,14 +22791,43 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     root.frame();
     if (canvas.clipVolumeCurveVisible(clip))
         root.keyPressed(visibilityKey);
-    const juce::Point<float> inFade{static_cast<float>(lanes.x(duration / 8)), static_cast<float>(bodyBottom - 6)};
-    {
+    const auto doubleClick = [&](juce::Point<float> at) {
         const auto now = juce::Time::getCurrentTime();
-        const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), inFade, left, 1.f, 0.f, 0.f, 0.f,
-                                     0.f, &canvas, &canvas, now, inFade, now, 2, false};
+        const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), at, left, 1.f, 0.f, 0.f, 0.f,
+                                     0.f, &canvas, &canvas, now, at, now, 2, false};
         canvas.mouseDown(twice);
         canvas.mouseUp(twice);
         canvas.mouseDoubleClick(twice);
+    };
+    {
+        // Within the fade's time span but away from its line, a double-click opens the clip in the Clip
+        // View, as Live's; only on or near the drawn line or a handle does it open the fade editor.
+        const auto fadeX = static_cast<float>(lanes.x(duration / 8));
+        std::optional<float> onLine;
+        for (int y = bodyTop; y < bodyBottom && !onLine; ++y)
+            if (canvas.fadeLineAt({fadeX, static_cast<float>(y)}) == std::optional<bool>(true))
+                onLine = static_cast<float>(y);
+        float away = static_cast<float>(bodyBottom - 2);
+        if (onLine && std::abs(*onLine - away) < 20.f)
+            away = static_cast<float>(bodyTop + 2);
+        const bool automation = root.automationMode();
+        root.setAutomationMode(false);
+        root.setDetailViews(false, root.state().docked);
+        check(onLine.has_value() && !canvas.fadeLineAt({fadeX, away}), "the fade's line is found, and a place off it");
+        doubleClick({fadeX, away});
+        check(root.arrangement.fadeEditorPanel() == nullptr && root.state().clipView,
+              "a double-click inside a fade's span but off its line opens the clip in the Clip View, not the fade editor");
+        // The Clip View closed again, the line looked for where it is drawn now.
+        root.setDetailViews(false, root.state().docked);
+        root.frame();
+        onLine.reset();
+        const int rowNow = laneTop(root, 4);
+        for (int y = rowNow; y < rowNow + lanes.heightFor(4) && !onLine; ++y)
+            if (canvas.fadeLineAt({fadeX, static_cast<float>(y)}) == std::optional<bool>(true))
+                onLine = static_cast<float>(y);
+        if (onLine)
+            doubleClick({fadeX, *onLine + 2.f});
+        root.setAutomationMode(automation);
     }
     auto *editor = root.arrangement.fadeEditorPanel();
     check(editor != nullptr && editor->fadeIn() && editor->clipCount() == 1 && editor->shape() == FadeEditorPanel::preset(0) &&

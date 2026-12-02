@@ -6745,6 +6745,52 @@ std::optional<juce::Point<float>> ArrangementCanvas::fadeHandlePoint(const FadeH
     const auto shape = engine::clipFadeShape(0.5, curve, h.in ? inTension : outTension, fadeShapeOf(c, h.in));
     return juce::Point<float>((start + peak) / 2.f, b.bottom - static_cast<float>(shape) * (b.bottom - b.top));
 }
+std::optional<bool> ArrangementCanvas::fadeLineAt(juce::Point<float> at) const {
+    for (const auto &b : clipBodies()) {
+        const auto &c = *b.clip;
+        if (!c.audio || b.bottom - b.top < 8.f || at.x < b.left - kFadeLineHitPixels ||
+            at.x > b.right + kFadeLineHitPixels || at.y < b.top - kFadeLineHitPixels ||
+            at.y > b.bottom + kFadeLineHitPixels)
+            continue;
+        // Its handles, where they show.
+        if (const auto handle = fadeHandleAt(juce::roundToInt(at.x), juce::roundToInt(at.y));
+            handle && handle->clip == c.id) {
+            const auto point = fadeHandlePoint(*handle, b);
+            if (point && point->getDistanceFrom(at) <= kFadeLineHitPixels + 2.f)
+                return handle->in;
+        }
+        // The line as paintFades draws it, sampled near the point.
+        engine::ClipFadeHandles in, out;
+        std::optional<double> inTension, outTension;
+        fadesOf(c, in, out, inTension, outTension);
+        for (const bool fadeIn : {true, false}) {
+            const auto &h = fadeIn ? in : out;
+            if (h.peakTicks <= h.zeroTicks)
+                continue;
+            const auto x = [&](std::int64_t ticks) {
+                return static_cast<float>(view.geometry.x(fadeIn ? c.posTicks + ticks : c.posTicks + c.lengthTicks - ticks));
+            };
+            const float x0 = fadeIn ? x(h.zeroTicks) : x(h.peakTicks), x1 = fadeIn ? x(h.peakTicks) : x(h.zeroTicks);
+            const float width = x1 - x0;
+            const float from = std::max(x0, at.x - kFadeLineHitPixels), to = std::min(x1, at.x + kFadeLineHitPixels);
+            if (width < 1.f || to < from)
+                continue;
+            const auto points = fadeShapeOf(c, fadeIn);
+            const auto curve = fadeIn ? c.fadeInCurve : c.fadeOutCurve;
+            const auto &tension = fadeIn ? inTension : outTension;
+            for (float px = from;; px = std::min(to, px + .5f)) {
+                const double u = static_cast<double>(px - x0) / static_cast<double>(width);
+                const auto shape = engine::clipFadeShape(fadeIn ? u : 1.0 - u, curve, tension, points);
+                const float py = b.bottom - static_cast<float>(shape) * (b.bottom - b.top);
+                if (juce::Point<float>(px, py).getDistanceFrom(at) <= kFadeLineHitPixels)
+                    return fadeIn;
+                if (px >= to)
+                    break;
+            }
+        }
+    }
+    return std::nullopt;
+}
 std::optional<ArrangementCanvas::FadeHandle> ArrangementCanvas::fadeHandleAt(int x, int y) const {
     const juce::Point<float> at(static_cast<float>(x), static_cast<float>(y));
     std::optional<FadeHandle> nearest;
@@ -8518,26 +8564,22 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     if (e.mods.isPopupMenu() || view.geometry.takeLaneAt(view.reader(), e.y) ||
         view.geometry.takeLaneFooterAt(view.reader(), e.y))
         return;
-    // A double-click on a fade opens the fade editor (sheet fades-1, 3), for the selected clips with it.
+    // A double-click on a fade's line or its handles opens the fade editor (sheet fades-1, 3), for the
+    // selected clips with it; elsewhere on the clip, the clip opens in the Clip View, as in Live.
     for (const auto &b : clipBodies()) {
         const auto &c = *b.clip;
-        if (!c.audio || e.position.x < b.left || e.position.x >= b.right || e.position.y < b.top || e.position.y >= b.bottom)
+        if (!c.audio || e.position.x < b.left - kFadeLineHitPixels || e.position.x >= b.right + kFadeLineHitPixels ||
+            e.position.y < b.top - kFadeLineHitPixels || e.position.y >= b.bottom + kFadeLineHitPixels)
             continue;
-        const auto x = [&](std::int64_t ticks) { return static_cast<float>(view.geometry.x(ticks)); };
-        const auto in = fadeHandles(c, true), out = fadeHandles(c, false);
-        const bool inFade = in.peakTicks > in.zeroTicks && e.position.x >= x(c.posTicks + in.zeroTicks) - 3.f &&
-                            e.position.x <= x(c.posTicks + in.peakTicks) + 3.f;
-        const bool outFade = out.peakTicks > out.zeroTicks &&
-                             e.position.x >= x(c.posTicks + c.lengthTicks - out.peakTicks) - 3.f &&
-                             e.position.x <= x(c.posTicks + c.lengthTicks - out.zeroTicks) + 3.f;
-        if (!inFade && !outFade)
+        const auto fade = fadeLineAt(e.position);
+        if (!fade)
             break;
         auto clips = view.geometry.selectedClips();
         if (std::ranges::find(clips, c.id) == clips.end())
             clips = {c.id};
         std::erase(clips, c.id);
         clips.insert(clips.begin(), c.id); // the clip clicked gives the curve the editor starts from
-        view.showFadeEditor(std::move(clips), inFade);
+        view.showFadeEditor(std::move(clips), *fade);
         return;
     }
     // A breakpoint's hit slop does not cover a clip title.
