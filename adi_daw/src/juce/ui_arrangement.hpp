@@ -359,6 +359,12 @@ class ArrangementCanvas final : public juce::Component,
         return curveDrag_ ? std::optional{curveDrag_->clip} : std::nullopt;
     }
     std::vector<juce::Point<float>> volumeCurvePointsOnScreen(std::int64_t clip) const;
+    // Several clips selected (sheet fades-3, 3): a drag on the line of one of them, not on a point, moves the
+    // line of every selected audio clip by the same number of dB (clip_volume::moveLevel); with Shift, graded
+    // across them in time as a Graded fade is (ADR-0276 d2, ADR-0273 d2), the clip held nearest the full move.
+    // A click with no drag still adds a point to the one clip. One batch, one step of Undo; Escape cancels.
+    // The clips a line move in hand changes; none when no line move is in hand.
+    std::vector<std::int64_t> volumeCurveLineMoveClips() const;
     std::optional<float> volumeCurveLineY(std::int64_t clip, float x) const;
     // Shaping part of the curve (sheet fades-3, 2; Cubase's gestures, as the Arrangement's automation transform):
     // a drag box over points picks them, or a time selection across one clip is a stretch of time; handles
@@ -396,6 +402,20 @@ class ArrangementCanvas final : public juce::Component,
     // The handle being dragged, and the fade it would set; none when no handle is.
     std::optional<FadeHandle> fadeDragging() const noexcept { return fadeDragCancelled_ ? std::nullopt : fadeDrag_; }
     void setShiftFadeRelation(clip_edit::FadeRelation relation) noexcept { shiftFadeRelation_ = relation; }
+    // How a fade drag is shared across the selection (sheet fades-1, 2): beside the pointer while a fade is
+    // dragged, a tag says the fade and counts the clips that will change, and with several audio clips
+    // selected a chooser under it offers the five relations of Set Fades, in the fade editor's order and
+    // names. The button is held, so a relation is picked with its number key (1 to 5); a pick holds for the
+    // rest of the drag, over Shift. Unpicked, a plain drag is the same fade on every clip and Shift is the
+    // setting's relation (ADR-0276 d2), shown in the chooser as the one in use.
+    struct FadeDragChooser {
+        juce::Rectangle<float> tag, list; // the list is empty when no relation is offered
+        juce::String text;
+        std::size_t count = 0;
+        clip_edit::FadeRelation relation = clip_edit::FadeRelation::SameLength;
+        bool picked = false;
+    };
+    std::optional<FadeDragChooser> fadeDragChooser() const;
     // The handle last clicked: Delete deletes its fade (manual 6.8).
     std::optional<FadeHandle> selectedFade() const noexcept { return selectedFade_; }
     // F held: every audio clip's handles show (manual 6.8, §42.25's momentary keys).
@@ -437,7 +457,7 @@ class ArrangementCanvas final : public juce::Component,
     std::set<std::int64_t> visibleClipVolumeCurves_;
     bool clipVolumeCurveButtonPressed_ = false;
     struct CurveDrag {
-        enum class Kind { Point, Bend, Draw };
+        enum class Kind { Point, Bend, Draw, Line };
         std::int64_t clip = 0;
         Kind kind = Kind::Point;
         clip_volume::Envelope before, points;
@@ -446,6 +466,18 @@ class ArrangementCanvas final : public juce::Component,
         float fromY = 0, drawnX = 0;
         bool added = false, changed = false, cancelled = false;
         std::vector<std::pair<double, double>> drawn; // frame and dB, freehand
+        // A line move across the selection: each selected audio clip's line, the level under the press,
+        // and the selection's place in time for the Shift grading.
+        struct LineMate {
+            std::int64_t clip = 0, startsAt = 0;
+            clip_volume::Envelope before, points;
+            double initialFrame = 0;
+        };
+        std::vector<LineMate> lineMates;
+        double lineFromDb = 0;
+        std::int64_t lineFirstStart = 0, lineLastStart = 0;
+        std::size_t lineDistinctStarts = 0;
+        bool lineGradeReversed = false;
     };
     std::optional<CurveDrag> curveDrag_;
     bool curvePress_ = false;
@@ -542,6 +574,15 @@ class ArrangementCanvas final : public juce::Component,
     std::string fadeDragStatus_;
     void showFadeDragCount();
     void clearFadeDragCount();
+    // The fade drag in hand planned again where the pointer last was: after it moves, or a relation is picked.
+    void planHeldFadeDrag();
+    clip_edit::FadeRelation heldFadeRelation() const noexcept;
+    void paintFadeDragChooser(juce::Graphics &) const;
+    std::optional<clip_edit::FadeRelation> fadeDragPicked_;
+    juce::Point<float> fadeDragPointer_;
+    std::int64_t fadeDragAtTick_ = 0;
+    std::size_t fadeDragAudioClips_ = 0;
+    bool fadeDragShift_ = false, fadeDragMoved_ = false;
     // Automation Mode: the breakpoint being dragged, where it is shown now, and the chosen one.
     void paintAutomation(juce::Graphics &) const;
     bool automationDown(const juce::MouseEvent &);
@@ -1113,6 +1154,13 @@ class ArrangementView final : public juce::Component {
     // The curve of the fade new fades start from, where one is chosen and the song can keep a curve.
     std::optional<engine::FadeShape> chosenNewFadeShape() const;
     FadeEditorPanel *fadeEditorPanel() const noexcept { return fadeEditor_.getComponent(); }
+    // Copy a clip's volume curve onto other clips (sheet fades-3, 3; ADR-0273 d9), from the clip's menu under
+    // "Volume Curve": laid from each clip's start, or fitted to each clip; one batch of `clip.setVolumeEnvelope`,
+    // one step of Undo, and the Status Bar says how many points fell off the end. A clip that loops is refused,
+    // since its line is not one stretch of the file in time.
+    bool copyClipVolumeCurve(std::int64_t clip);
+    bool pasteClipVolumeCurve(std::span<const std::int64_t> clips, clip_volume::CopyMode);
+    bool hasCopiedClipVolumeCurve() const noexcept { return copiedVolumeCurve_.has_value(); }
     static bool supportsTakeLanes(const engine::TrackNode *track);
     bool toggleTakeLanes(std::int64_t track);
     bool insertTakeLane(std::int64_t track);
@@ -1243,6 +1291,13 @@ class ArrangementView final : public juce::Component {
     bool setClipFades(clip_edit::FadeRelation, clip_edit::FadeEdge, std::span<const std::int64_t> clips,
                       std::optional<clip_edit::TimePoint> length, std::int64_t pointer);
     clip_edit::FadeClipboard copiedFades_;
+    struct CopiedVolumeCurve {
+        clip_volume::Envelope points;
+        clip_volume::CopyWindow window;
+    };
+    std::optional<CopiedVolumeCurve> copiedVolumeCurve_;
+    std::string curvePasteNote_; // what the last paste said, taken back by the next
+    juce::PopupMenu clipVolumeCurveMenu(const engine::Snapshot &, std::span<const std::int64_t> selected);
     std::optional<clip_edit::FadeChange> lastFade_;
     ValueSlider waveformZoom_;
     std::optional<LiveTake> liveTake_;

@@ -208,6 +208,15 @@ inline FadeEdit deleteFades(const SnapshotTracks &tracks, const std::vector<std:
         edit.refusal = "The selected clips have no fades to delete.";
     return edit;
 }
+// Where a clip starts in the song's time, for grading across a selection by place in time (ADR-0276 d2,
+// ADR-0273 d2): a linear clip's own nanoseconds, a musical clip's ticks through the tempo map.
+inline std::int64_t fadeTimelineStart(const engine::Snapshot &snapshot, const engine::ClipNode &clip) {
+    if (clip.timeBase == 1 && clip.posNs) return *clip.posNs;
+    if (!snapshot.tempo) return clip.posTicks;
+    const auto ns = std::round(static_cast<long double>(snapshot.tempo->ticksToSeconds(clip.posTicks)) * 1e9L);
+    constexpr auto upper = std::numeric_limits<std::int64_t>::max();
+    return ns >= static_cast<long double>(upper) ? upper : static_cast<std::int64_t>(ns);
+}
 struct FadeDragTarget {
     std::int64_t clip;
     engine::ClipFadeHandles handles;
@@ -227,18 +236,11 @@ inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot
     };
     std::vector<Target> targets;
     std::set<std::int64_t> starts;
-    const auto timelineStart = [&](const engine::ClipNode &clip) {
-        if (clip.timeBase == 1 && clip.posNs) return *clip.posNs;
-        if (!snapshot.tempo) return clip.posTicks;
-        const auto ns = std::round(static_cast<long double>(snapshot.tempo->ticksToSeconds(clip.posTicks)) * 1e9L);
-        constexpr auto upper = std::numeric_limits<std::int64_t>::max();
-        return ns >= static_cast<long double>(upper) ? upper : static_cast<std::int64_t>(ns);
-    };
     for (const auto &track : snapshot.tracks) {
         if (!track) continue;
         for (const auto &clip : track->clips) {
             if (clip && clip->audio && clip->lengthTicks > 0 && std::ranges::find(selected, clip->id) != selected.end()) {
-                const auto at = timelineStart(*clip);
+                const auto at = fadeTimelineStart(snapshot, *clip);
                 targets.push_back({*clip, *track, at});
                 starts.insert(at);
             }
