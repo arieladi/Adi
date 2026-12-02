@@ -252,6 +252,8 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Editing and arrangement
 
+- After a clip is selected Play starts as Live's does: the title bar selects the whole clip and Play starts at its start; a click inside starts there. ADR-0280 d6. State: planned (SC-508).
+
 - Clips are drawn as Live 12 draws them. ADR-0245 d7. State: built.
 - A click in a clip's body places the insert marker. ADR-0258 d12. State: built.
 - Moving or pasting a clip over another replaces the covered material, as Live. ADR-0217 d1. State: built.
@@ -314,6 +316,8 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Session View
 
+- Three main views, each a window of its own: LIVE (Session View), ARRANGEMENT and MIX VIEW, with the same three cards at the top of all three, LIVE to the left of ARRANGEMENT; inside LIVE a card switches to the Cubase-style full mixer, and LIVE remembers the last one shown. Replaces ADR-0269 d2 and the main-window centre of the line below; win's reading, his to strike: Tab and F3 keep their jobs. ADR-0280 d1. State: deferred (DF-W76), after the plug-ins and the Mix View (ADR-0280 d2).
+
 - Session View is back, inside ADI: it takes the centre of the main window in place of the Arrangement, switched as Live switches (Tab, and the switch at the top right), and detaches freely into a window of its own; F3 shows it. ADR-0101 d1, ADR-0117 §1, ADR-0203 d6, d10, ADR-0269 d2, ADR-0273 d23 (replace ADR-0037's removal). State: planned (TM-SV-05); in work (session window chain, held).
 - A Cubase-style MixConsole view sits inside the Session View, with its button. ADR-0101 d3, ADR-0117 §1, ADR-0273 d23. State: planned (TM-SV-05; its priority reads P3 in the plan and P2 elsewhere).
 - Its sheet is agreed for now and is redrawn with F3, the detaching and the MixConsole view. ADR-0269 d1, ADR-0273 d23. State: in work.
@@ -348,6 +352,9 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Effects
 
+- Every Live device ADI carries is measured against Live and cloned as his plug-ins were; every generic grid of dials gets a sheet. ADR-0280 d7. State: deferred (DF-E119); planned (SC-509 to SC-512).
+- The EQ's slope from a small button with a menu of slope pictures; Color Cab's impulses from a Browser generator and the library. ADR-0280 d8. State: deferred (DF-W78, DF-E118).
+
 - The EQ on a track is Live's EQ Eight, laid out as Live's; the director's own EQ comes through the Mix View. ADR-0266 d5. State: planned (SC-454, SC-455).
 - The EQ device is named EQ. ADR-0267 d4. State: planned (DEV-36).
 - Live's effects as native devices: twenty-five are gathered to land. ADR-0255 d4, ADR-0272 d9. State: in work (held devices chain, to be landed by the lead).
@@ -378,6 +385,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - Devices spread over the processor's cores; on by default at buffers of 1,024 samples and above, and off below until the 256-sample tail closes, with no further measurement gating it. ADR-0229 d6, ADR-0245 d13, ADR-0248 d6. State: planned (DEV-23).
 
 ## Instruments
+
+- ADI-Vital and ADI-Surge become frozen snapshots owned by ADI, never synced upstream; the AI stays in ADI; a monthly bot checks and reports; after his effects, the Mix View and the rest of P1. ADR-0280 d9. State: deferred (DF-E120).
 
 - OneShot (Live's Simpler under ADI's name), Sampler, Redux, Shifter and Utility, as Live's. ADR-0169 d4, d5. State: built.
 - OneShot and Sampler must be at least as good as Live's Simpler and Sampler. ADR-0272 d9. State: in work (OneShot and Sampler chains).
@@ -432,6 +441,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - Win's readings from an outside panel, his to strike: the patch's author chooses the device's face; one voice is drawn and the host makes the polyphony, with per-voice inputs; each module declares what keeps a voice alive; a cable between types is allowed with a warning and only an impossible one is refused; feedback needs a delay of at least one block, as in Bitwig's Grid, with native kernels for tight loops; every modulation source states its rate; one versioned module description drives the window, the engine, the help and the agent; native kernels only where measured. ADR-0279 d5. State: planned (DEV-15, DEV-14); deferred (DF-E115, the trial of the two voice designs).
 
 ## Mix View
+
+- His plug-ins look in the Mix View exactly as their own VST3 and CLAP builds look, in modular sizes; a sleek simplified panel in the device area; the full built-in window from either; it opens at full size at once and nothing grows, moves or resizes under the pointer (withdraws the lens of ADR-0244 d11; amends ADR-0243 d5). ADR-0280 d3, d4. State: deferred (DF-W77), after his plug-in tests.
 
 - F4 opens and closes the Mix View; Ctrl+R stays Rename; the Reference is [REF] and Shift+R, tap to latch, hold to audition. ADR-0209 d9. State: built.
 - The Mix View is built into ADI from the source of the director's own plug-ins and never hosts their VST3; a dedicated seat builds it. ADR-0236 d1, d3 (replaces ADR-0212 d4). State: in work (Mix View seat); PLAN still says it waits for his list and is to be corrected.
@@ -598,7 +609,7 @@ backlog; ADR-0064's six rules above apply to every item.
 
 - No onboarding of any kind: no welcome screen, tour, first-session tips or tutorial text; learning material is for whoever looks for it. ADR-0273 d11. State: planned (WIN-14); register row SC-163 still asks for the opposite and is to be closed.
 - ADI opens a new song from the user's default template; out of the box that is Live's layout. ADR-0273 d12. State: planned (WIN-14, PD-14).
-- A first launch never waits on setup: an output is chosen at the device's own rate with a safe buffer, the plug-in scan runs behind, the microphone is asked for at the first recording, and a failure is said in plain words with one thing to do. ADR-0273 d12. State: planned (WIN-14).
+- A first launch never waits on setup: an output is chosen at the device's own rate with a safe buffer, the plug-in scan runs behind, and a failure is said in plain words with one thing to do. ADR-0273 d12. ADI asks at launch for every permission it needs (on macOS the microphone, the local network and the Documents folder), replacing d12's microphone at the first recording. ADR-0280 d5. State: built (#862). State: planned (WIN-14).
 - A User Library exists from the first launch. ADR-0258 d6. State: planned (SC-135).
 - Help opens Live 12's manual until ADI has its own. ADR-0255 d8. State: built; ADI's manual deferred (DF-W45).
 - One Settings window with Live's ten tabs in Live's order, Find, scope badges, presets and bundles. ADR-0125 R-01 to R-05, ADR-0203 d11. State: built.
@@ -707,6 +718,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - The director's direct instruction overrides any plan or entry at once. ADR-0109 §3. State: in work (a standing rule).
 - Behaviour matches the reference DAW one to one before additions; a step closes with his signed side-by-side session. ADR-0108 d1 to d5. State: planned (WTS-09).
 - The basics of the sanity check come first. ADR-0257 d1. State: in work.
+- After the pause: his plug-ins built and tested, then the Mix View's work, then the rest of P1 and the testing. ADR-0280 d2. State: in work (the plug-ins).
 - New features of ADI pause: what is cooking is finished and landed, then the director's eight plug-ins are built; rebuilding the repositories is a question only after that; win's reading, his to strike: a fix to a fault of the basics is not a new feature. ADR-0278 d14 (ADR-0276 d3 stands). State: in work (`collab/SEATS.md`).
 - A lock on main: a GitHub ruleset refuses a merge while checks are red, for every account, his own included; it is switched on only once the gate check reports on every pull request, and the director makes the change. ADR-0278 d5. State: deferred (DF-R13).
 - The landing rules of 30 November: a landing pull request carries `full-ci` and both heavy macOS legs are confirmed in its run; main's own run is read leg by leg after every landing; a failure on his Mac is never put down to disk or load before main's run is read; a rerun needs a line in `collab/win/RERUNS.md` first, and a second failure of a test opens a row; the landing tool refuses a red main except for the pull request that repairs it. ADR-0278 d6 (win's rules, his to strike). State: built in part (`collab/win/tools/land_top.sh`, `collab/win/tools/merge_stack.sh`, #858); in work (a standing rule).

@@ -22311,3 +22311,88 @@ of the Grid is built while new features pause (ADR-0278 d14).
 | PLAN DEV-15 | an editor is no longer among what is not taken; the window is DEV-38 (d1) |
 | `collab/README.md` | ADR 0279 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0280 |
+
+## ADR-0280 — The directions of 1 December: three main windows, his plug-ins in the Mix View as they look on their own, every permission asked at launch, Play from a selected clip, devices cloned by measurement, two additions, and the synths as frozen snapshots — `DECIDED` (2026-12-01) — **DIRECTOR'S WORD OF 1 DECEMBER, FROM HIS SECOND MAC TEST AND HIS NOTES; REPLACES ADR-0269 d2 AND THE MICROPHONE CLAUSE OF ADR-0273 d12; AMENDS ADR-0273 d23 AND ADR-0203 d6 ON WHERE SESSION VIEW SITS, ADR-0243 d5 AND ADR-0244 d11; ADDS TO ADR-0278 d14 AND ADR-0267; THE LEAD'S READINGS MARKED, HIS TO STRIKE**
+
+**What this records.** On 1 December the director tested a build of main on his Mac (21e5aaab6) and spoke
+his findings, then gave directions on the views, the Mix View, permissions, the devices and the two
+synths. Two of them were built and landed the next day (permissions at launch, #862; three Auto Fades
+switches, #862, which ADR-0273 d6 already ruled and the window had drawn as one). The rest is recorded
+here. Nothing new is built from it while new features pause (ADR-0278 d14), and d2 sets the order after
+the pause.
+
+### Decisions
+
+1. **Three main views, each a window of its own: LIVE, ARRANGEMENT and MIX VIEW (his word and his
+   picture).** The same three cards sit at the top of all three, LIVE to the left of ARRANGEMENT, where
+   the Arrangement and Mix View switch is today; a card brings its window forward. LIVE is Session View,
+   the clip grid as Live has it. Inside LIVE a card switches to the Cubase-style full mixer (the
+   MixConsole of ADR-0101 d3), and LIVE remembers which of the two was shown last. The name "LIVE" is
+   his. This replaces ADR-0269 d2 (a two-button switch in the main window) and the part of ADR-0273 d23
+   and ADR-0203 d6 that puts Session View in the centre of the main window. *The lead's reading, his to
+   strike:* Tab and F3 keep their jobs from ADR-0203 d6 and move between the LIVE and ARRANGEMENT
+   windows, as Live's Tab moves between its two views.
+2. **The order after the pause (his correction of the same day).** First his eight plug-ins are built,
+   he tests them and a final version is made (ADR-0278 d14). Then the Mix View gets its work. Then the
+   rest of P1 and the testing. The LIVE window (d1) is drawn and built in that order, not before.
+3. **His plug-ins in the Mix View look exactly as their own VST3 and CLAP builds look (his word, after
+   seeing the Mix View's EQ drawn as a grid of generic controls: "obviously unacceptable").** In the Mix
+   View each comes in modular sizes: smaller with fewer controls, larger with more; what does not fit at
+   a size goes behind another card. In a track's device area it gets a sleek, simplified panel with the
+   controls used most. From either place the full built-in plug-in window opens with every ability.
+   Built from their source code inside ADI, never by hosting the VST3 (ADR-0236 d1). This
+   amends ADR-0243 d5: the tool panels look like his own plug-ins, not like another maker's. Their code goes in after he has tested the finished plug-ins.
+4. **No jumping and no automatic zoom (his word).** A plug-in window opens at full size at once. Nothing
+   grows, moves or resizes itself while the pointer moves or clicks in a panel, and nothing moves off
+   the screen. This withdraws the lens of ADR-0244 d11, rows that grow under the pointer (DF-M50).
+5. **ADI asks at launch for every permission it needs (his word).** On macOS: the microphone, the local
+   network (Link and the plug-in server search) and the Documents folder; while the microphone is not
+   granted, Settings > Audio says so and offers to allow it. This replaces the clause of ADR-0273 d12
+   that asks for the microphone at the first recording. Built (#862).
+6. **Play after selecting a clip ("A", as Live).** A click on a clip's title bar selects the whole clip
+   and Play starts at the clip's start; a click inside the clip places the start where it was clicked.
+   Live is read once to confirm; ADI is changed only where it differs.
+7. **Devices are cloned by measurement (his word: "stay with the cloning").** Every Live device ADI
+   carries is tested against Live and cloned with the measured method his plug-ins went through: sound
+   and behaviour first, a written list of differences where one stays. Every device that still draws a
+   generic grid of dials gets a sheet and is drawn to it. This widens the device parity lists of 28
+   November (SC-481 to SC-483) to every device. Codex does the measuring; when it starts is his word.
+8. **Two additions (his word).** The EQ's slope is changed from a small button that opens a menu of
+   slope pictures, as his reference EQ does. Color Cab gets impulses: a place in the Browser that
+   generates impulses and waveforms, and a set of them in the sample library. Each gets a sheet first.
+9. **The two synths, ADI-Vital and ADI-Surge, become frozen snapshots (his word, after an outside panel
+   of three).** The source of each is taken once and owned as ADI's own; upstream code is never taken
+   again. When a build works it stays the final build; a new operating system that breaks it is fixed
+   then. The AI lives in ADI, not in the synth: ADI's agent proposes parameter changes as one step of
+   Undo and lets the user hear them first. A monthly bot checks that each snapshot still builds and
+   renders and reports what it found; a person approves any fix. Instruments come after his effects,
+   the Mix View and the rest of P1 (d2); which synth goes first is chosen then.
+10. **A meter on a plug-in is his choice, plug-in by plug-in.** Recorded in ADR-0278 d10; repeated here
+    because the sheets of 30 November were redrawn to it.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | DF-W76 |
+| d2 | ADR-0278 d14; `docs/PLAN.md` order unchanged until the pause ends |
+| d3, d4 | DF-W77 (the Mix View sheets redrawn to it) |
+| d5 | built: #862 |
+| d6 | SC-508 |
+| d7 | DF-E119; SC-509 to SC-512 for the devices named in his test |
+| d8 | DF-W78, DF-E118 |
+| d9 | DF-E120 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0269 d2 | replaced: three cards in three windows (d1) |
+| ADR-0273 d23, ADR-0203 d6 | Session View is the LIVE window, no longer the centre of the main window; the keys stay (d1) |
+| ADR-0273 d12 | the microphone is asked for at launch, with every other permission (d5) |
+| ADR-0278 d14 | the order after the pause: plug-ins, then the Mix View, then the rest of P1 and testing (d2) |
+| ADR-0243 d5 | the Mix View's panels look like his own plug-ins' builds (d3) |
+| ADR-0244 d11, DF-M50 | the lens that grows rows under the pointer is withdrawn; STACK stays (d4) |
+| ADR-0267 | every device, not only the seven of its sheets, is measured and drawn to a sheet (d7) |
+| `collab/README.md` | ADR 0280 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0281 |

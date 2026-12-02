@@ -26,10 +26,11 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.25 | the session seat (engine, lent) | Session View's data: `scenes`, `clip_slots`, `clip_launch` and the essential extension `org.adidaw.session` (TM-SV-02, ADR-0101 d2, d4); slot clips stay out of the Arrangement's accessor and its SQL readers | none yet: `seats/session-chain`, which numbered it 1.24 and renumbers when it comes up to main | reserved 27 November; 1.24 until 30 November (ADR-0278) |
 | 1.26 | engine | the modulation route side tables (source, target device and parameter, depth, curve points, mode, bipolar, enable), persisted and undoable; outputs never persist (DEV-07, ADR-0230 d4, XC-16) | none yet: engine queue item 12 | reserved; lands after DEV-06 (ADR-0249 d3) |
 | 1.27 | the pitch seat (engine, lent) | the Pitch Editor's clip-owned edit rows: stable note identities against the source's hash and the analysis version, authored edits in the project because ADIA is evictable (`docs/CLIP-VIEW-ADDITIONS.md` C1; plan row TM-PE-01, owed under DF-R3); with them, in the same minor, the marker `clip_pitch_extractions` owned by an extraction's output clip, which outlives the audio source | none yet: `seats/pitch-chain` | reserved 27 November |
-| 1.28 | the basics routing session (engine, lent) | SC-404, a MIDI track's own output: one optional row per track holding the endpoint's identifier, its saved name and a MIDI channel 1 to 16; it goes with the track on delete, Undo and duplicate | none yet: the routing chain | reserved 27 November |
+| 1.28 | the basics routing session (engine, lent) | SC-404, a MIDI track's own output: one optional row per track holding the endpoint's identifier, its saved name and a MIDI channel 1 to 16; it goes with the track on delete, Undo and duplicate; with it SC-406, the MPE zone and channel range sent to an output (reserved 2 December) | none yet: the routing chain | reserved 27 November |
 | 1.29 | engine | the rack macro side tables: the saved chain selector and its settings, macro settings, enabled mappings, mapping breakpoint curves and authored target caps, keyed by (device, parameter id) (DEV-06, ADR-0060 d3-d5, ADR-0203 d15) | none yet: `engine/dev06-rack-macros` plays the macros without it | reserved; 1.25 until 30 November (ADR-0278); lands after DEV-03 and 3 December (ADR-0249 d3); the saved selector waits for DEV-02 |
 | 1.30 | the clips queue (engine, lent), or the stretcher seat if it reaches the row first | TM-WT-02's minor: each clip's own Warp mode settings (SC-211; the modes of ADR-0273 d14 need them) and a clip origin for Set 1.1.1 Here (SC-210), as a field of its own so that pickups stay addressable and the existing marker stream stays readable (the queue's recommendation, taken). Asked in `basics/clips-log` on 28 November | none yet | reserved 29 November |
-| 1.31 | — | the next minor, by reservation here | — | free |
+| 1.31 | the routing session (engine, lent) | SC-277, a track's input from and output to another track, with the tap it takes (pre or post its effects), so a submix, a resampled track and an instrument recorded as audio work (MX-24, MX-25) | none yet | reserved 2 December |
+| 1.32 | — | the next minor, by reservation here | — | free |
 
 **Changed on 29 November (ADR-0272 d8).** By the director's word Session View takes the next step and does not wait for racks: its minor became 1.24, the rack macro tables moved to 1.25 and the modulation routes to 1.26. Nothing was on main under any of the three numbers, so nothing is burned. The next note moved two of the three again.
 
@@ -45,7 +46,7 @@ The reservation table stays in `collab/README.md` ("Reserved ADR numbers"), wher
 `tools/validate_schema.py` reads it. #210, win's earlier fix that makes check 8 catch stray and missing
 rows, is kept open and folded into this work.
 
-Next free: **ADR-0280** (ADR-0278 and ADR-0279 used on 30 November).
+Next free: **ADR-0281** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December).
 
 ## Register ids (`docs/DEFERRED.md`)
 
@@ -53,8 +54,8 @@ Next free: **ADR-0280** (ADR-0278 and ADR-0279 used on 30 November).
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C11 | DF-C12 |
 | DF-M | Mix View | the Mix View seat, through win | DF-M82 | DF-M83 |
-| DF-W | Window | the window lane and win | DF-W75 | DF-W76 |
-| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E117 | DF-E118 |
+| DF-W | Window | the window lane and win | DF-W78 | DF-W79 |
+| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E120 | DF-E121 |
 | DF-R | Repository | win | DF-R13 | DF-R14 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
