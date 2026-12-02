@@ -20106,6 +20106,65 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(located().size() == 1 && located()[0].pos == 2 * bar, "undo brings it back");
     {
+        // A selected locator is lit in the selection's colour whether or not it has a colour of its
+        // own; its menu's No Colour takes a colour away in one Undo step.
+        auto &scrub = arrangement.scrub;
+        const auto id = located()[0].id;
+        const int x = static_cast<int>(lanes.x(2 * bar)) + 16;
+        const auto column = [&] {
+            root.frame();
+            juce::Image image(juce::Image::RGB, scrub.getWidth(), scrub.getHeight(), true, juce::SoftwareImageType{});
+            {
+                juce::Graphics g(image);
+                scrub.paintEntireComponent(g, true);
+            }
+            std::vector<juce::uint32> out;
+            for (int y = 0; y < image.getHeight(); ++y)
+                out.push_back(image.getPixelAt(x, y).getARGB());
+            return out;
+        };
+        const auto chooseNoColour = [&](bool &enabled) {
+            const auto menu = scrub.menu();
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (const auto &item = it.getItem(); item.text == "No Colour") {
+                    enabled = item.isEnabled;
+                    if (item.isEnabled && item.action)
+                        item.action();
+                    root.frame();
+                    return true;
+                }
+            return false;
+        };
+        check(scrub.locatorAt(static_cast<float>(x)) == id, "the locator is under the column looked at");
+        arrangement.selectedLocator = id;
+        const auto selectedPlain = column();
+        bool enabled = true;
+        check(chooseNoColour(enabled) && !enabled, "No Colour is offered but off on a locator with no colour");
+        OpRequest colour;
+        colour.opType = "marker.setColor";
+        colour.payload = {{"id", id}, {"color", 5}};
+        colour.label = "Change Locator Color";
+        check(document->ops().submit(std::move(colour)).ok && document->synchronise(), "the locator gets a colour");
+        const auto selectedColoured = column();
+        arrangement.selectedLocator = 0;
+        const auto unselectedColoured = column();
+        check(selectedColoured == selectedPlain && unselectedColoured != selectedColoured,
+              "a selected coloured locator is drawn in the selection's colour, as one with no colour");
+        arrangement.selectedLocator = id;
+        const auto beforeClear = step();
+        check(chooseNoColour(enabled) && enabled && !located()[0].colour && step() != beforeClear &&
+                  document->ops().nextUndo()->label == "Change Locator Color" &&
+                  document->ops().nextUndo()->opCount == 1,
+              "No Colour takes the locator's colour away in one Undo step");
+        check(root.command(AppCommands::Undo), "undo No Colour");
+        root.frame();
+        check(located()[0].colour == 5, "Undo gives the locator its colour back");
+        check(root.command(AppCommands::Undo), "undo the colour");
+        root.frame();
+        check(!located()[0].colour, "and no colour before it");
+        arrangement.selectedLocator = 0;
+    }
+    {
         const auto savedStep = step();
         const auto existing = located();
         const auto existingId = existing.empty() ? 0 : existing.front().id;

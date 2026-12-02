@@ -519,13 +519,9 @@ void ScrubArea::paint(juce::Graphics &g) {
             const auto box = locatorBox(l);
             if (box.getRight() < 0 || box.getX() > static_cast<float>(getWidth()))
                 continue;
+            // The selected one is lit in the selection's colour, whatever colour it has of its own.
             const bool lit = l.id == view.selectedLocator;
-            if (l.colour) {
-                const auto colour = look::paletteColour(*l.colour);
-                g.setColour(lit ? colour.brighter(.25f) : colour);
-            } else {
-                g.setColour(lit ? look::selection : look::marker);
-            }
+            g.setColour(lit ? look::selection : l.colour ? look::paletteColour(*l.colour) : look::marker);
             g.fillRect(box);
             g.setColour(look::separator);
             g.drawRect(box, 1.5f);
@@ -772,6 +768,10 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
                     if (safe != nullptr)
                         safe->recolourLocator(id, colour);
                 }, locator->colour.value_or(-1)), nullptr, "Colour");
+                out.addItem("No Colour", locator->colour.has_value(), false, [safe, id = locator->id] {
+                    if (safe != nullptr)
+                        safe->recolourLocator(id, -1);
+                });
             }
         }
     }
@@ -799,9 +799,15 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
 void ScrubArea::recolourLocator(std::int64_t id, std::int64_t colour) {
     if (const auto current = view.root.current()) {
         const auto locators = locatorsOf(*current);
-        if (const auto *locator = locatorById(locators, id); locator != nullptr && locator->colour != colour)
-            if (view.root.submitEdit("marker.setColor", {{"id", id}, {"color", colour}}, "Change Locator Color"))
-                repaint();
+        // A colour below zero takes the locator's colour away: the op without one clears it.
+        const auto *locator = locatorById(locators, id);
+        if (locator == nullptr || (colour < 0 ? !locator->colour.has_value() : locator->colour == colour))
+            return;
+        Payload payload{{"id", id}};
+        if (colour >= 0)
+            payload["color"] = colour;
+        if (view.root.submitEdit("marker.setColor", std::move(payload), "Change Locator Color"))
+            repaint();
     }
 }
 void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
