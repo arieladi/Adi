@@ -15426,9 +15426,32 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
     arrangement.canvas.grabKeyboardFocus();
     const auto insert = selection.insert;
     const juce::KeyPress esc(juce::KeyPress::escapeKey);
+    const auto start = selection.start, end = selection.end;
     check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false) && selection.track == 2 &&
-              selection.clip == 0 && !selection.marked && selection.start == insert && selection.end == insert,
-          "Escape focuses the highlighted title and selects its track at the existing insert marker");
+              selection.clip == 11 && selection.start == start && selection.end == end && selection.insert == insert,
+          "Escape moves the keyboard to the selected track's title and keeps the clip selection");
+    {
+        // A time selection and a selected locator stay too; Left/Right on the title still fold.
+        arrangement.canvas.grabKeyboardFocus();
+        selection.start = 2 * beat;
+        selection.end = 3 * beat;
+        selection.marked = true;
+        check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false) && selection.marked &&
+                  selection.start == 2 * beat && selection.end == 3 * beat && selection.clip == 11,
+              "Escape keeps a time selection");
+        const bool folded = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                            arrangement.geometry.foldedTracks.contains(2);
+        const bool unfolded = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::rightKey)) &&
+                              !arrangement.geometry.foldedTracks.contains(2);
+        check(folded && unfolded && selection.start == 2 * beat && selection.end == 3 * beat,
+              "Left/Right fold the track from its title with the selection kept");
+        selection.start = selection.end = insert;
+        selection.marked = false;
+        selection.clip = 0;
+        selection.pickedClips.clear();
+        arrangement.canvas.grabKeyboardFocus();
+        check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false), "Escape again with nothing else selected");
+    }
     check(peer->handleKeyPress(menu) && headerMenus == std::vector<bool>{true},
           "Shift+F10 on the title opens the track menu");
     check(peer->handleKeyPress(juce::KeyPress('2', alt, 0)) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) &&

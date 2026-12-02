@@ -3789,13 +3789,8 @@ bool TrackHeaderList::focusSelected() {
     auto &selection = view.geometry.selection;
     if (selection.track == 0 || !view.geometry.shown(selection.track) || !view.reader().findTrack(selection.track))
         return false;
-    selection.start = selection.end = selection.insert;
-    selection.marked = false;
-    selection.clip = 0;
-    selection.pickedClips.clear();
-    view.loopSelected = false;
-    view.selectedLocator = 0;
-    view.selectedMeter = -1;
+    // Esc only moves the keyboard to the selected track's title: the selection (time, clips, loop,
+    // locator, meter) stays as it was (the director, 2 December).
     view.geometry.reveal(view.reader(), selection.track);
     view.changed();
     keyboardFocus_ = true;
@@ -4225,11 +4220,14 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
     const auto &selection = view.geometry.selection;
-    // The track titles own Left/Right for folding. In the lanes the same keys edit time or clips.
+    // The track titles own Left/Right for folding. In the lanes the same keys edit time or clips. When the
+    // keyboard brought the focus here (Esc), the keys fold whatever else stays selected.
+    const bool nothingElse = !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0 &&
+                             selection.clip == 0 && selection.pickedClips.empty() &&
+                             selection.start == selection.end && !view.takeSelection;
     if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
-        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && !view.loopSelected &&
-        view.selectedLocator == 0 && view.selectedMeter < 0 && selection.track != 0 && selection.clip == 0 &&
-        selection.pickedClips.empty() && selection.start == selection.end && !view.takeSelection) {
+        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && selection.track != 0 &&
+        (keyboardFocus_ || nothingElse)) {
         const bool fold = code == juce::KeyPress::leftKey;
         const auto &groups = view.root.state().foldedGroups;
         const auto &tracks = view.geometry.foldedTracks;
