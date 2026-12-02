@@ -169,6 +169,9 @@ class TrackHeaderList final : public juce::Component,
     bool focusSelected();
     bool keyStateChanged(bool) override;
     void focusGained(FocusChangeType) override { repaint(); }
+    // The focus frame on a track's title or a take lane's header shows only when the keyboard
+    // brought the focus there (Esc); a click never draws it (the director, 2 December).
+    bool keyboardFocus_ = false;
     // Rename (Ctrl/Cmd+R, the Edit menu): edit this track's name in its title bar.
     bool beginRename(std::int64_t track, bool selectTrack = true);
     std::int64_t renaming() const noexcept { return renaming_; }

@@ -3507,7 +3507,7 @@ void TrackHeaderList::paint(juce::Graphics &g) {
                 }
             }
         }
-        if (t->id == view.geometry.selection.track && hasKeyboardFocus(false)) {
+        if (t->id == view.geometry.selection.track && keyboardFocus_ && hasKeyboardFocus(false)) {
             g.setColour(look::focus);
             g.drawRect(x, y, getWidth() - x, std::min(h - 2, 18), 2);
         }
@@ -3566,7 +3566,8 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             auto box = juce::Rectangle<int>{x + 7, y, std::max(0, getWidth() - x - 12), laneHeight - 2};
             g.drawText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)), juce::Justification::centredRight);
             g.drawFittedText(name, box, juce::Justification::centredLeft, 1);
-            if (view.takeHeaderTarget && view.takeHeaderTarget->track == t->id && view.takeHeaderTarget->lane == take.id) {
+            if (keyboardFocus_ && view.takeHeaderTarget && view.takeHeaderTarget->track == t->id &&
+                view.takeHeaderTarget->lane == take.id) {
                 g.setColour(look::focus);
                 g.drawRect(x, y, getWidth() - x, laneHeight - 2);
             }
@@ -3797,11 +3798,17 @@ bool TrackHeaderList::focusSelected() {
     view.selectedMeter = -1;
     view.geometry.reveal(view.reader(), selection.track);
     view.changed();
+    keyboardFocus_ = true;
     focusIfShowing(*this);
+    repaint();
     return true;
 }
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
+    if (keyboardFocus_) {
+        keyboardFocus_ = false;
+        repaint();
+    }
     // A lane action can change the row under a double-click before the second press arrives.
     const bool repeated = e.getNumberOfClicks() > 1;
     if (repeated && laneButtonPressed_)
@@ -4207,6 +4214,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     }
 }
 void TrackHeaderList::focusLost(FocusChangeType) {
+    keyboardFocus_ = false;
     view.takeHeaderTarget.reset();
     repaint();
 }
