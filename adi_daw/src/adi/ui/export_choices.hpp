@@ -452,8 +452,9 @@ inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c,
     return out;
 }
 // The file name's template for one file: every token written as the text the page shows (the song's name,
-// the line's name, the part's, the format's, the tempo at the part's start, the preset's), so the files take the
-// names the list shows; Number is the renderer's {counter}, the file's place in the run from 1.
+// the line's name, the part's, the format's, the tempo at the part's start, the preset's, or nothing while no
+// preset is chosen), so the files take the names the list shows; Number is the renderer's {counter}, the
+// file's place in the run from 1.
 inline std::string exportTrackName(const ExportBatch &b, std::int64_t id) {
     for (const auto &[line, name] : b.names)
         if (line == id)
@@ -473,7 +474,7 @@ inline std::string exportNameTemplate(const ExportBatch &b, std::int64_t source,
         case K::Number: name += "{counter}"; break;
         case K::Part: name += literalTemplate(part.name); break;
         case K::Format: name += literalTemplate(format.name.empty() ? format.container : format.name); break;
-        case K::Preset: name += literalTemplate(b.preset.empty() ? std::string("No preset") : b.preset); break;
+        case K::Preset: name += literalTemplate(b.preset); break; // nothing while no preset is chosen
         case K::Date:
         case K::Key: break; // refused before a job is made
         }

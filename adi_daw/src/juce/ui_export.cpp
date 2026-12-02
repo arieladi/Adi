@@ -447,6 +447,8 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     };
     savePreset.onClick = [this] {
         if (presets_ && !choices_.batch.preset.empty()) {
+            if (refusePresetSave())
+                return;
             presets_->put(choices_.batch.preset, ExportPresets::toJson(choices_.batch, choices_, tracks_));
             if (onPresetsChanged)
                 onPresetsChanged();
@@ -455,6 +457,8 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     saveAsNew.onClick = [this] {
         // The name is asked in the strip itself; Keep saves it.
         presetName.setText({}, false);
+        replacing_.clear();
+        keepPreset.setButtonText("Keep");
         presetName.setVisible(true);
         keepPreset.setVisible(true);
         if (presetName.isShowing())
@@ -463,8 +467,23 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     };
     const auto keep = [this] {
         const auto name = presetName.getText().trim().toStdString();
+        if (presets_ && !name.empty() && refusePresetSave())
+            return;
+        // A name already kept is asked about first: Keep turns to Replace, and a second press replaces it.
+        if (presets_ && !name.empty() && presets_->find(name) != nullptr && replacing_ != name) {
+            replacing_ = name;
+            keepPreset.setButtonText("Replace");
+            problems_.clear();
+            problems_.push_back("A preset named \"" + name + "\" is already kept. Replace replaces it; or type another name.");
+            judge();
+            repaint();
+            return;
+        }
         presetName.setVisible(false);
         keepPreset.setVisible(false);
+        keepPreset.setButtonText("Keep");
+        replacing_.clear();
+        problems_.clear();
         if (presets_ && !name.empty()) {
             choices_.batch.preset = name;
             presets_->put(name, ExportPresets::toJson(choices_.batch, choices_, tracks_));
@@ -472,10 +491,22 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
             if (onPresetsChanged)
                 onPresetsChanged();
         }
+        judge();
         resized();
+        repaint();
     };
     keepPreset.onClick = keep;
     presetName.onReturnKey = keep;
+    presetName.onTextChange = [this] {
+        // Another name: the question about the old one is withdrawn.
+        if (replacing_.empty())
+            return;
+        replacing_.clear();
+        keepPreset.setButtonText("Keep");
+        problems_.clear();
+        judge();
+        repaint();
+    };
     presetName.setTextToShowWhenEmpty("The preset's name", look::textFaint);
     presetName.setTitle("Preset name");
     for (auto *c : std::initializer_list<juce::Component *>{&preset, &savePreset, &saveAsNew, &presetName, &keepPreset})
@@ -626,6 +657,20 @@ void ExportPage::setFolder(std::filesystem::path folder) {
     judge();
     repaint();
     advanced_->repaint();
+}
+bool ExportPage::refusePresetSave() {
+    if (!presets_ || !presets_->unreadable())
+        return false;
+    presetName.setVisible(false);
+    keepPreset.setVisible(false);
+    keepPreset.setButtonText("Keep");
+    replacing_.clear();
+    problems_.clear();
+    problems_.push_back(ExportPresets::kUnreadableRefusal);
+    judge();
+    resized();
+    repaint();
+    return true;
 }
 void ExportPage::setPresets(ExportPresets *presets) {
     presets_ = presets;

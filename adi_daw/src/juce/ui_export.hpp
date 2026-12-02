@@ -202,6 +202,8 @@ class ExportPage final : public juce::Component {
     void paintVeil(juce::Graphics &);
     void seedBatch();
     void fillPresets();
+    bool refusePresetSave(); // the presets file could not be read: said, and true
+    std::string replacing_;  // the kept preset's name Save as new... asks to replace
     void showSide();
     std::unique_ptr<ExportAdvanced> advanced_;
     ExportPresets *presets_ = nullptr;

@@ -29314,6 +29314,60 @@ void exportAdvanced(const std::filesystem::path &dir) {
     check(page.choices().batch.sources == std::vector<std::int64_t>{7, 9} && exportPartsOn(page.choices().batch).size() == 2 &&
               page.choices().batch.formats.size() == 2 && !page.choices().batch.addNumber,
           "choosing a preset puts back what it holds");
+    // Save as new... with a name already kept asks before it replaces that preset.
+    {
+        const auto asked = [&] {
+            return std::any_of(page.notes().begin(), page.notes().end(), [](const std::string &note) {
+                return note.find("is already kept") != std::string::npos;
+            });
+        };
+        page.saveAsNew.onClick();
+        page.presetName.setText("Stems for mastering", false);
+        page.keepPreset.onClick();
+        check(saved == 1 && page.presetName.isVisible() && page.keepPreset.getButtonText() == "Replace" && asked(),
+              "Save as new... with a taken name asks first: Keep turns to Replace and the page says why");
+        page.presetName.setText("Stems, louder", false);
+        page.presetName.onTextChange();
+        check(page.keepPreset.getButtonText() == "Keep" && !asked(), "another name withdraws the question");
+        page.presetName.setText("Stems for mastering", false);
+        page.keepPreset.onClick();
+        page.keepPreset.onClick();
+        check(saved == 2 && !page.presetName.isVisible() && page.keepPreset.getButtonText() == "Keep" && !asked() &&
+                  presets.names() == std::vector<std::string>{"Stems for mastering"},
+              "Replace, pressed, replaces it");
+    }
+    // A presets file that could not be read is not written over, and the page says so.
+    {
+        ExportPresets broken;
+        broken.load("{ \"presets\": { \"Half a file\"");
+        check(broken.unreadable() && broken.names().empty(), "a presets file cut short is unreadable");
+        page.setPresets(&broken);
+        const auto said = [&] {
+            return std::find(page.notes().begin(), page.notes().end(), ExportPresets::kUnreadableRefusal) !=
+                   page.notes().end();
+        };
+        page.saveAsNew.onClick();
+        page.presetName.setText("Into the broken file", false);
+        page.keepPreset.onClick();
+        check(saved == 2 && broken.names().empty() && !page.presetName.isVisible() && said(),
+              "Save as new... into an unreadable presets file saves nothing and says why");
+        page.setPresets(&presets);
+        ExportPresets none;
+        none.load("");
+        check(!none.unreadable(), "no presets file yet is no reason to refuse a save");
+    }
+    // The Preset token writes the preset's name, and nothing while none is chosen.
+    {
+        ExportBatch named = page.choices().batch;
+        named.pattern = {{ExportNamePart::Kind::Song, {}}, {ExportNamePart::Kind::Text, "_"}, {ExportNamePart::Kind::Preset, {}}};
+        named.preset = "Mix";
+        const auto withPreset = exportBatchFileNames(named, {}, nullptr);
+        named.preset.clear();
+        const auto withoutPreset = exportBatchFileNames(named, {}, nullptr);
+        check(!withPreset.empty() && withPreset[0] == "Norway_Mix.wav" && !withoutPreset.empty() &&
+                  withoutPreset[0] == "Norway_.wav",
+              "the Preset token: the preset's name, or nothing (never \"No preset\")");
+    }
     ExportPresets reread;
     reread.load(presets.dump());
     ExportBatch other = page.choices().batch;

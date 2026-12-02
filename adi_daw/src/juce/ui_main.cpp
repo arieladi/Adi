@@ -1043,10 +1043,23 @@ class AdiApplication final : public juce::JUCEApplication,
         return appdata::pathsFor(appdata::App::Daw).data / "export-presets.json";
     }
     void loadExportPresets() {
-        std::ifstream in(exportPresetsFile(), std::ios::binary);
-        exportPresets_.load(std::string(std::istreambuf_iterator<char>(in), {}));
+        const auto file = exportPresetsFile();
+        std::error_code missing;
+        const bool there = std::filesystem::exists(file, missing);
+        std::ifstream in(file, std::ios::binary);
+        exportPresets_.load(in ? std::string(std::istreambuf_iterator<char>(in), {}) : std::string());
+        // A file that is there but cannot be opened is as unreadable as one that cannot be parsed.
+        if (there && (!in || in.bad()))
+            exportPresets_.markUnreadable();
     }
     void saveExportPresets() {
+        // A presets file that could not be read is never written over: it may hold presets this build cannot
+        // read. The page has said so already; say it here too for any other way in.
+        if (exportPresets_.unreadable()) {
+            if (root_)
+                root_->say(ExportPresets::kUnreadableRefusal);
+            return;
+        }
         // Written beside, then put in place, so a failed write leaves the presets as they were.
         const auto file = exportPresetsFile();
         std::error_code error;
