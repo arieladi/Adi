@@ -640,54 +640,89 @@ bool NoteEditor::fitToRange() {
         return fitNotesToRange(of, within, from, to);
     }));
 }
-bool NoteEditor::copySelected() {
+std::vector<std::uint64_t> NoteEditor::notesInTime() const {
+    std::vector<std::uint64_t> ids;
     const auto *clip = panel.details();
-    if (clip == nullptr || !anySelected())
+    const auto span = timeSelection();
+    if (clip == nullptr || !span || anySelected())
+        return ids;
+    const auto window = ClipWindow::of(*clip);
+    for (const auto &n : clip->notes)
+        if (const auto at = window.toArrangement(n.startTicks); at >= span->first && at < span->second)
+            ids.push_back(n.id);
+    return ids;
+}
+bool NoteEditor::copySelected() {
+    return copyOrCutSelected(false);
+}
+bool NoteEditor::cutSelected() {
+    return copyOrCutSelected(true);
+}
+bool NoteEditor::copyOrCutSelected(bool cut) {
+    const auto *clip = panel.details();
+    if (clip == nullptr)
         return false;
-    // Each note with its place in the song, so notes of several clips keep their places to each
-    // other; then counted from the earliest.
+    // Count a time selection from its start. Explicitly selected notes are
+    // counted from the earliest onset, in song time across the edited clips.
+    const auto timed = notesInTime();
+    const auto span = timed.empty() ? std::nullopt : timeSelection();
     std::vector<engine::ClipNote> copied;
     std::vector<std::int64_t> from;
-    const auto take = [&](const engine::ClipDetails &of) {
-        const auto *selection = selectionFor(of.id);
-        if (!selection || selection->empty())
-            return;
+    const auto take = [&](const engine::ClipDetails &of, auto includes) {
         const auto window = ClipWindow::of(of);
-        for (const auto &n : of.notes)
-            if (selection->contains(n.id)) {
-                copied.push_back(n);
-                copied.back().startTicks = window.toArrangement(n.startTicks);
+        for (const auto &note : of.notes)
+            if (includes(note.id)) {
+                copied.push_back(note);
+                copied.back().startTicks = window.toArrangement(note.startTicks);
                 from.push_back(of.id);
             }
     };
-    take(*clip);
-    if (!panel.focus())
-        for (const auto &layer : panel.others())
-            take(layer.details);
+    if (span) {
+        take(*clip, [&](auto id) { return std::find(timed.begin(), timed.end(), id) != timed.end(); });
+    } else {
+        const auto takeSelected = [&](const engine::ClipDetails &of) {
+            if (const auto *selection = selectionFor(of.id); selection && !selection->empty())
+                take(of, [&](auto id) { return selection->contains(id); });
+        };
+        takeSelected(*clip);
+        if (!panel.focus())
+            for (const auto &layer : panel.others())
+                takeSelected(layer.details);
+    }
     if (copied.empty())
         return false;
-    auto first = copied.front().startTicks;
-    for (const auto &n : copied)
-        first = std::min(first, n.startTicks);
-    for (auto &n : copied)
-        n.startTicks -= first;
+    auto first = span ? span->first : copied.front().startTicks;
+    for (const auto &note : copied)
+        first = std::min(first, note.startTicks);
+    for (auto &note : copied)
+        note.startTicks -= first;
+    auto shown = panel.shownClips();
+    const auto edited = clip->id;
+    if (cut) {
+        auto edit = span
+            ? deleteNotes(*clip, timed)
+            : across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                  return deleteNotes(of, ids);
+              });
+        for (auto &op : edit.ops)
+            op.label = edit.ops.size() == 1 ? "Cut Note" : "Cut Notes";
+        if (!commit(std::move(edit)))
+            return false;
+    }
     panel.noteClipboard = std::move(copied);
     panel.noteClipboardClips = std::move(from);
-    panel.noteClipboardShown = panel.shownClips();
-    panel.noteClipboardEdited = clip->id;
+    panel.noteClipboardShown = std::move(shown);
+    panel.noteClipboardEdited = edited;
+    auto &commands = panel.root.commands();
+    panel.noteClipboardGeneration = commands.clipboardWritten(AppCommands::ClipboardSource::Notes);
     return true;
 }
-bool NoteEditor::cutSelected() {
-    if (!copySelected())
-        return false;
-    auto cut = across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return deleteNotes(of, ids); });
-    for (auto &o : cut.ops)
-        o.label = cut.ops.size() == 1 ? "Cut Note" : "Cut Notes";
-    return commit(std::move(cut));
+bool NoteEditor::hasNoteCopy() const {
+    return !panel.noteClipboard.empty() && panel.noteClipboardGeneration == panel.root.commands().clipboardGeneration();
 }
 bool NoteEditor::paste() {
     const auto *clip = panel.details();
-    if (clip == nullptr || panel.noteClipboard.empty())
+    if (clip == nullptr || !hasNoteCopy())
         return false;
     // At the insert marker or the time selection's start, else at the clip's start; into the clip being edited.
     const auto window = ClipWindow::of(*clip);
@@ -736,8 +771,24 @@ bool NoteEditor::paste() {
 }
 bool NoteEditor::duplicate() {
     const auto *clip = panel.details();
-    if (clip == nullptr || selected_.empty())
+    if (clip == nullptr)
         return false;
+    if (selected_.empty()) {
+        // SC-233: time selected and no note: the notes that begin in it are copied to the time after
+        // it, which becomes the time selected, as Live's Duplicate does.
+        const auto span = timeSelection();
+        if (!span || anySelected())
+            return false;
+        const auto window = ClipWindow::of(*clip);
+        const auto ids = notesInTime();
+        const auto length = window.toSource(span->second) - window.toSource(span->first);
+        if (!ids.empty() && !commit(copyNotes(*clip, ids, length, 0, ids.size() == 1 ? "Duplicate Note" : "Duplicate Notes")))
+            return false;
+        // The copies are not selected: the time after the selection is.
+        selected_.clear();
+        selectTime(span->second, span->second + (span->second - span->first));
+        return true;
+    }
     return commit(copyNotes(*clip, selected(), spanOf(*clip, selected()), 0,
                             selected_.size() == 1 ? "Duplicate Note" : "Duplicate Notes"));
 }
@@ -1713,17 +1764,20 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
     if (clip == nullptr)
         return {{}, false, false};
     const bool notes = anySelected(), timed = timeSelection().has_value();
+    // SC-233: with time selected and no note, Cut, Copy and Delete act on the notes that begin in it,
+    // and Duplicate on the time.
+    const bool timedNotes = !notes && timed && !notesInTime().empty();
     switch (item) {
     case kCut:
-        return {"Cut", notes};
+        return {"Cut", notes || timedNotes};
     case kCopy:
-        return {"Copy", notes};
+        return {"Copy", notes || timedNotes};
     case kPaste:
-        return {"Paste", !panel.noteClipboard.empty()};
+        return {"Paste", hasNoteCopy()};
     case kDuplicate:
-        return {"Duplicate", !selected_.empty()};
+        return {"Duplicate", !selected_.empty() || (!notes && timed)};
     case kDelete:
-        return {"Delete", notes};
+        return {"Delete", notes || timedNotes};
     case kDeactivate: {
         bool allOff = notes;
         for (const auto &n : clip->notes)
@@ -1802,7 +1856,7 @@ bool NoteEditor::chooseContextItem(int item) {
     case kDuplicate:
         return duplicate();
     case kDelete:
-        return anySelected() && key(juce::KeyPress::deleteKey);
+        return (anySelected() || !notesInTime().empty()) && key(juce::KeyPress::deleteKey);
     case kDeactivate:
         return anySelected() && key('0');
     case kSelectAll:
@@ -2693,6 +2747,8 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) {
         if (anySelected())
             commit(across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return deleteNotes(of, ids); }));
+        else if (const auto timed = notesInTime(); !timed.empty())
+            commit(deleteNotes(*clip, timed)); // SC-233: the notes that begin in the time selected
         return true;
     }
     // Quantize, Split or Chop, and Join are the editor's while it has the keyboard.
@@ -2899,14 +2955,18 @@ void NoteEditor::resized() {
             }
             const auto length = std::max<std::int64_t>(textproj::kPPQ, to - from);
             time.fit(from, from + length + length / 24, area.getWidth(), false);
-            // Live opens on the notes; an empty clip opens around middle C.
-            folded_ = false;
+            // Live opens on the notes; an empty clip opens around middle C. Fold stays as the user
+            // left it and folds to the shown clip's notes (SC-237).
             insert_.reset();
             head_.reset();
-            keys.unfold(area.getHeight());
             keys.keyHeight = KeyTracks::kDefaultHeight;
-            const auto range = keyRange(every);
-            keys.show(range ? range->low : 60, range ? range->high : 71, area.getHeight());
+            if (folded_ && !every.empty()) {
+                setFold(true);
+            } else {
+                keys.unfold(area.getHeight());
+                const auto range = keyRange(every);
+                keys.show(range ? range->low : 60, range ? range->high : 71, area.getHeight());
+            }
         }
     }
     keys.clampScroll(area.getHeight());
@@ -4145,6 +4205,8 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
 
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
     setTitle("Clip View");
+    setWantsKeyboardFocus(true);
+    setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
     labels_.reserve(24); // Holds the audio panel's labels through its first paint.
     addChildComponent(notes);
@@ -5575,8 +5637,13 @@ bool ClipViewPanel::runTool(Tool tool) {
         return notes.apply(stretchNotes(d, ids, 2, 1));
     case Tool::Halve:
         return notes.apply(stretchNotes(d, ids, 1, 2));
-    case Tool::Legato:
-        return notes.apply(legatoNotes(d, ids));
+    case Tool::Legato: {
+        // The last notes reach the end of the time selection, else the loop end (SC-236).
+        std::optional<std::int64_t> end;
+        if (const auto range = notes.timeSelection())
+            end = ClipWindow::of(d).toSource(range->second);
+        return notes.apply(legatoNotes(d, ids, end));
+    }
     case Tool::FixedLength: {
         // Set Length (manual 10.5.9.6): the Duration chooser's length for the selected notes, or all;
         // with Time Range chosen, Fit to Time Range (10.5.5).
@@ -6235,13 +6302,25 @@ bool ClipViewPanel::stepEditedField(const juce::KeyPress &key) {
     }
     return true;
 }
+void ClipViewPanel::showTitleMenu(const juce::PopupMenu::Options &options) {
+    juce::Component::SafePointer<ClipViewPanel> safe(this);
+    titleMenu().showMenuAsync(options.withTargetComponent(this), [safe](int item) {
+        if (safe != nullptr && item > 0)
+            safe->chooseTitleItem(item);
+    });
+}
+bool ClipViewPanel::keyPressed(const juce::KeyPress &key) {
+    if (!details_ || !hasKeyboardFocus(false))
+        return false;
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) {
+        showTitleMenu(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(titleArea())));
+        return true;
+    }
+    return false;
+}
 void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
     if (details_ && e.mods.isPopupMenu() && titleArea().contains(e.getPosition())) {
-        juce::Component::SafePointer<ClipViewPanel> safe(this);
-        titleMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(), [safe](int item) {
-            if (safe != nullptr && item > 0)
-                safe->chooseTitleItem(item);
-        });
+        showTitleMenu(juce::PopupMenu::Options{}.withMousePosition());
         return;
     }
     if (!details_ || e.mods.isPopupMenu())
@@ -6678,6 +6757,10 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     if (!panelsFolded_)
         text(r.title, title.withTrimmedLeft(20).withTrimmedRight(4), juce::Justification::centredLeft,
              audioGroup ? look::text : look::ink, look::fontField, true);
+    if (hasKeyboardFocus(false)) {
+        g.setColour(look::focus);
+        g.drawRect(title, 2);
+    }
     // A scrolled column is cut at the title, which stays over it.
     const bool scrolled = columnScroll() > 0;
     if (scrolled) {

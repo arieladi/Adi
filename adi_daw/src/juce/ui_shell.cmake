@@ -182,7 +182,14 @@ if(ADI_WITH_JUCE)
     juce_add_gui_app(adi_app PRODUCT_NAME "ADI" COMPANY_NAME "ADI" BUNDLE_ID "org.adi.daw"
         ICON_BIG "${adi_program_icon}"
         MICROPHONE_PERMISSION_ENABLED TRUE
-        MICROPHONE_PERMISSION_TEXT "ADI uses audio input to record audio tracks.")
+        MICROPHONE_PERMISSION_TEXT "ADI uses audio input to record audio tracks."
+        # A build signed with the hardened runtime (codesign --options runtime, or Xcode) must carry
+        # audio-input, or macOS refuses the microphone without asking. JUCE writes the entitlements to
+        # adi_app_artefacts/JuceLibraryCode/adi_app.entitlements; sign with --entitlements that file.
+        HARDENED_RUNTIME_ENABLED TRUE
+        HARDENED_RUNTIME_OPTIONS com.apple.security.device.audio-input
+        # macOS 15+ asks before Ableton Link or the plug-in server browse reach the local network.
+        PLIST_TO_MERGE "<plist><dict><key>NSLocalNetworkUsageDescription</key><string>ADI uses the local network for Ableton Link and to find plug-in servers.</string></dict></plist>")
     set(_adi_starter_drums "${CMAKE_CURRENT_SOURCE_DIR}/content/starter-drums")
     if(APPLE)
         juce_add_bundle_resources_directory(adi_app "${_adi_starter_drums}")
@@ -190,6 +197,13 @@ if(ADI_WITH_JUCE)
         add_test(NAME adi_ui_microphone_usage_tests
             COMMAND /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription"
                 "$<TARGET_BUNDLE_CONTENT_DIR:adi_app>/Info.plist")
+        add_test(NAME adi_ui_local_network_usage_tests
+            COMMAND /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription"
+                "$<TARGET_BUNDLE_CONTENT_DIR:adi_app>/Info.plist")
+        add_test(NAME adi_ui_audio_input_entitlement_tests
+            COMMAND /usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input"
+                "${CMAKE_CURRENT_BINARY_DIR}/adi_app_artefacts/JuceLibraryCode/adi_app.entitlements")
+        set_tests_properties(adi_ui_audio_input_entitlement_tests PROPERTIES PASS_REGULAR_EXPRESSION "^true")
     endif()
     if(WIN32)
         # SC-388: a sample at a path over 260 characters imports (where Windows allows long paths).

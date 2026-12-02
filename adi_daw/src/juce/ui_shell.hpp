@@ -221,7 +221,12 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ToggleClipVolumeCurve,
         PreviousLocator,
         NextLocator,
-        LastId = NextLocator
+        ChaseMidiNotes, // Live's Options > Chase MIDI Notes (SC-232)
+        FocusClipPanels,
+        PlaySelection,
+        ShowTakeLanes,
+        InsertTakeLane,
+        LastId = InsertTakeLane
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -267,6 +272,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool envelopesLocked() const noexcept { return envelopesLocked_; }
     bool setEnvelopesLocked(bool locked, std::string &why);
     std::function<void()> onEnvelopeLockChanged;
+    // Live's Options > Chase MIDI Notes (SC-232; `midi.chaseNotes`, on by default): a note already
+    // sounding where playback starts, a Locate lands or the loop wraps to is played from there.
+    bool chaseMidiNotes() const noexcept { return chaseMidiNotes_; }
+    bool setChaseMidiNotes(bool on, std::string &why);
     // Live's Wrap Tab Navigation (§41.1.1), on by default: Tab from an area's last control
     // returns to its first; off, it stops there.
     bool wrapTabNavigation() const noexcept { return wrapTab_; }
@@ -341,10 +350,11 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         }
     };
     ClipClipboard &clipClipboard() noexcept { return clipClipboard_; }
-    // A track title can accept either clipboard. Keep the copies for their own views and remember which was written last.
-    enum class ClipboardSource { Arrangement, Device };
+    // Only the most recent successful copy or cut can publish clipboard data.
+    enum class ClipboardSource { Arrangement, Device, Notes };
     ClipboardSource latestClipboardSource() const noexcept { return latestClipboardSource_; }
-    void clipboardWritten(ClipboardSource source) noexcept { latestClipboardSource_ = source; }
+    std::uint64_t clipboardWritten(ClipboardSource source);
+    std::uint64_t clipboardGeneration() const noexcept { return clipboardGeneration_; }
     void setArrangementClipboard(ClipClipboard::Material material) {
         clipClipboard_.held = std::move(material);
         clipboardWritten(ClipboardSource::Arrangement);
@@ -372,6 +382,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool tabMovesFocus_ = false;
     bool delayCompensation_ = true;
     bool envelopesLocked_ = false;
+    bool chaseMidiNotes_ = true;
     bool multiplePluginWindows_ = false, autoHidePluginWindows_ = true, pluginWindowsOnTop_ = true;
     bool autoOpenPluginWindows_ = true;
     bool wrapTab_ = true, arrowKeysMoveClips_ = true;
@@ -385,6 +396,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool splitAll_ = false;
     ClipClipboard clipClipboard_;
     ClipboardSource latestClipboardSource_ = ClipboardSource::Arrangement;
+    std::uint64_t clipboardGeneration_ = 0;
 };
 // WIN-04: the Settings window's Shortcuts page, in place of the shortcuts.overrides row: JUCE's key
 // mapping editor on the application's commands, under Live's menus, in the theme's colours. Each change
@@ -595,7 +607,8 @@ class AdiRootComponent final : public juce::Component,
     }
     // What Live's Edit menu shows: "Undo" and the step's own label, or "Nothing to Undo" with no
     // step (Live 12's menu, the director's LK-02 capture; Readings M1-16a); the same for Redo.
-    std::string undoTitle(bool redo) const;
+    std::pair<std::string, bool> historyCommandInfo(bool redo) const;
+    std::string undoTitle(bool redo) const { return historyCommandInfo(redo).first; }
     // The application's commands (New, Open, Take Snapshot, Save As, Settings) and
     // the engine refresh after an edit belong to whoever owns the document.
     std::function<bool(int)> applicationCommand;
@@ -686,6 +699,7 @@ class AdiRootComponent final : public juce::Component,
     // the command toggles the setting. Unset, the setting changes and the session hears it at the next
     // project open.
     std::function<bool(bool)> applyDelayCompensation; // false: refused, and the reason said
+    std::function<void(bool)> applyChaseMidiNotes;    // SC-232: the session follows Options > Chase MIDI Notes
     // The current audio device's granted physical output channels, read on the message thread.
     // Empty when no device is running, and Cue Out offers the default 1/2.
     std::function<std::optional<engine::OutputChannelMap>()> physicalOutputChannels;
@@ -848,6 +862,8 @@ class AdiRootComponent final : public juce::Component,
     // message of their own, right after it; `frame()` called directly follows them at once.
     void vblankFrame() noexcept;
     void settlePluginWindows() { windowFollower_.handleUpdateNowIfNeeded(); }
+    // The document owner's timer follows commits and gesture/recording holds outside drawing.
+    void refreshHistoryControls();
     // WIN-03, Live's Auto-Open Plug-In Windows: a plug-in just added opens its window once the device
     // feed shows it (within a second of frames), when the setting is on. The app calls it after an
     // insert lands.
@@ -975,6 +991,7 @@ class AdiRootComponent final : public juce::Component,
     // says whether there is something to act on.
     bool timeCommand(int commandId);
     bool canTimeCommand(int commandId) const;
+    std::optional<std::pair<std::int64_t, std::int64_t>> playbackSelection() const;
     bool insertSilence(std::int64_t at, std::int64_t length);
     // The rate an edit's seconds and ticks convert at: the device's, else the project's.
     double editRate() const noexcept;
@@ -1017,6 +1034,7 @@ class AdiRootComponent final : public juce::Component,
     // stay, each copy clears what it lands on (`clip_edit::prepareDuplicates`), one undo step named
     // `label`. The copies' ids, in the order given; none when refused, which is said.
     std::vector<std::int64_t> copyClips(const std::vector<ClipPlace> &, const char *label);
+    bool dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy);
     // Live's Automation Mode (AU-01; manual 25.2): each track's Volume envelope drawn on its lane, and its
     // breakpoints edited there, each edit one undo step. Off in a new window, as Live's.
     bool automationMode() const noexcept { return automationMode_; }
@@ -1150,6 +1168,7 @@ class AdiRootComponent final : public juce::Component,
     // insert marker. Add, delete, move, rename and Edit Info Text (the marker's note) act on one
     // locator; Loop to Next Locator loops from a locator to the next, or to the arrangement's end.
     bool setLocator();
+    bool toggleSongStart(std::int64_t tick);
     bool setLocatorDeletes() const noexcept;
     bool jumpLocator(bool forward, bool selectTarget = false);
     bool jumpTo(std::int64_t tick);
@@ -1207,6 +1226,7 @@ class AdiRootComponent final : public juce::Component,
     std::int64_t stoppedSetLocatorTick() const noexcept;
     bool restoreHistoryHead(std::optional<std::int64_t> head);
     bool quantizeArrangement();
+    std::vector<const rows::Track *> audioOutputSources(const rows::Model &, std::int64_t clicked) const;
     bool restoreHistory(const std::function<History::Result()> &, const std::function<bool()> &reload);
     clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
@@ -1289,6 +1309,13 @@ class AdiRootComponent final : public juce::Component,
     std::optional<std::string> zoomDisplay_; // the display the zoom was last followed on
     juce::Component *hovered_ = nullptr;
     juce::String infoText_;
+    void refreshHoveredInfo();
+    struct HistoryControlState {
+        std::uint64_t committedGeneration;
+        bool recording, held, pluginEditorHeld;
+        bool operator==(const HistoryControlState &) const = default;
+    };
+    std::optional<HistoryControlState> historyControlState_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
         mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
@@ -1314,6 +1341,7 @@ class AdiRootComponent final : public juce::Component,
     const MixViewProvider *mixProvider_ = &defaultMixProvider_;
     MomentaryLatch latch_;
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
+    bool automationBeforeLatch_ = false;
     TapTempo tap_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
     double tapBpm_ = 0;

@@ -4,6 +4,7 @@
 #if JUCE_MAC
 #import <AVFoundation/AVCaptureDevice.h>
 #import <AVFoundation/AVMediaFormat.h>
+#import <AppKit/AppKit.h>
 
 namespace adi::ui {
 AudioInputPermission audioInputPermission() {
@@ -29,6 +30,12 @@ void requestAudioInputPermission(std::function<void(bool)> complete) {
         return;
     }
     complete(true);
+}
+
+bool openMicrophoneSettings() {
+    // Privacy & Security > Microphone, in System Settings (macOS 13+) and System Preferences alike.
+    NSURL *pane = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"];
+    return pane != nil && [[NSWorkspace sharedWorkspace] openURL:pane];
 }
 } // namespace adi::ui
 #endif

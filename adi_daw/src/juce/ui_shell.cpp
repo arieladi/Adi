@@ -136,6 +136,7 @@ void AppCommands::reload() {
     tabMovesFocus_ = flag(settings_, "lookfeel.tabMovesFocus", false);
     delayCompensation_ = flag(settings_, "audio.delayCompensation", true);
     envelopesLocked_ = !flag(settings_, "editing.automationFollowsClips", true);
+    chaseMidiNotes_ = flag(settings_, "midi.chaseNotes", true);
     wrapTab_ = flag(settings_, "lookfeel.wrapTabNavigation", true);
     arrowKeysMoveClips_ = flag(settings_, "editing.arrowKeysMoveClips", true);
     followByPage_ = settings_.get("lookfeel.followMode") != "scroll";
@@ -425,6 +426,11 @@ const StableEntry *stableEntry(int id) noexcept {
         {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
         {"arrangement.previous-locator", "Arrangement"}, // PreviousLocator
         {"arrangement.next-locator", "Arrangement"}, // NextLocator
+        {"options.chase-midi-notes", "Options"}, // ChaseMidiNotes
+        {"navigate.focus-clip-panels", "Navigate"}, // FocusClipPanels
+        {"transport.play-selection", "Transport"}, // PlaySelection
+        {"arrangement.show-take-lanes", "Arrangement"}, // ShowTakeLanes
+        {"create.insert-take-lane", "Create"}, // InsertTakeLane
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -558,6 +564,14 @@ bool AppCommands::setEnvelopesLocked(bool locked, std::string &why) {
         onEnvelopeLockChanged();
     return saved;
 }
+bool AppCommands::setChaseMidiNotes(bool on, std::string &why) {
+    if (!settings_.set("midi.chaseNotes", on, {}, why))
+        return false;
+    chaseMidiNotes_ = on; // in force from here, as every Settings change is
+    const bool saved = settings_.save(why);
+    manager.commandStatusChanged();
+    return saved;
+}
 bool AppCommands::setWrapTabNavigation(bool on, std::string &why) {
     if (!settings_.set("lookfeel.wrapTabNavigation", on, {}, why) || !settings_.save(why))
         return false;
@@ -676,7 +690,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
                                   "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
                                   "Browser Back", "Browser Forward",
-                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator"};
+                                  "Show or Hide Clip Volume Curve", "Previous Locator", "Next Locator", "Chase MIDI Notes", "Clip Panels", "Play Selection", "Show Take Lanes", "Insert Take Lane"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -688,11 +702,13 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     if (id == TakeSnapshot && active_ && active_->needsFirstSave)
         info.setInfo("Save Project...", "Name this project", category(id), 0);
     if (id == Undo || id == Redo) {
-        const bool redo = id == Redo;
-        info.setInfo(active_ ? juce::String(active_->undoTitle(redo))
-                             : juce::String(names[id - PlayStop]),
-                     names[id - PlayStop], category(id), 0);
-        info.setActive(active_ != nullptr && active_->canUndo(redo));
+        if (active_) {
+            const auto [title, enabled] = active_->historyCommandInfo(id == Redo);
+            info.setInfo(juce::String(title), names[id - PlayStop], category(id), 0);
+            info.setActive(enabled);
+        } else {
+            info.setActive(false);
+        }
     }
     const auto cmd = juce::ModifierKeys::commandModifier;
     const auto alt = juce::ModifierKeys::altModifier;
@@ -721,6 +737,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case BrowserForward:
         info.addDefaultKeypress(']', cmd);
         info.setActive(active_ != nullptr && active_->browser.canGoForward());
+        break;
+    case PlaySelection: // Live 12 manual 42.20: stop playback at the end of the selection.
+#if JUCE_MAC
+        info.addDefaultKeypress(juce::KeyPress::spaceKey, alt);
+#else
+        info.addDefaultKeypress(juce::KeyPress::spaceKey, cmd);
+#endif
+        info.setActive(active_ != nullptr && active_->playbackSelection().has_value());
         break;
     case Undo:
         info.addDefaultKeypress('z', cmd);
@@ -835,6 +859,23 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case InsertMidiTrack:
         info.addDefaultKeypress('t', cmd | shift);
         break;
+    case ShowTakeLanes:
+    case InsertTakeLane: {
+        const bool show = id == ShowTakeLanes;
+        if (show)
+            info.addDefaultKeypress('u', cmd | alt);
+        else
+            info.addDefaultKeypress('t', shift | alt);
+        const auto track = active_ ? active_->arrangement.geometry.selection.track : 0;
+        const auto *target = active_ ? active_->reader().findTrack(track) : nullptr;
+        const bool lanesShown = active_ && active_->arrangement.geometry.shownTakeLanes.contains(track) &&
+                                !active_->arrangement.geometry.foldedTracks.contains(track);
+        info.setActive(ArrangementView::supportsTakeLanes(target) &&
+                       (show ? lanesShown || !target->takeLanes.empty() : !target->frozen));
+        if (show)
+            info.setTicked(lanesShown);
+        break;
+    }
     case InsertMidiClip:
         // Live 12's Create menu: Insert Empty MIDI Clip(s), on a time selection (§41.1).
         info.addDefaultKeypress('m', cmd | shift);
@@ -848,6 +889,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         if (active_ != nullptr && active_->devices.focusedDevice()) {
             info.shortName = "Delete";
             info.setActive(true);
+            break;
+        }
+        if (active_ != nullptr && active_->arrangement.takeHeaderTarget) {
+            info.shortName = "Delete Take Lane";
+            info.setActive(active_->arrangement.canDeleteTakeHeader());
             break;
         }
         if (active_ != nullptr && active_->arrangement.canvas.hasAutomationSelection()) {
@@ -1103,6 +1149,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case FocusClipView: // §41.2: the Clip View's editor
         info.addDefaultKeypress('3', alt);
         break;
+    case FocusClipPanels: // §42.2: both panel shortcuts reach ADI's shared clip properties
+        info.addDefaultKeypress('8', alt);
+        info.addDefaultKeypress('p', alt | shift);
+        break;
     case FocusDeviceView:
         info.addDefaultKeypress('4', alt);
         break;
@@ -1247,6 +1297,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case DelayCompensation: // manual 18.7: the Options menu's switch, ticked from the setting (MX-04)
         info.setTicked(delayCompensation_);
         break;
+    case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
+        info.setTicked(chaseMidiNotes_);
+        break;
     case SoloSwitches: // manual 18.6: the Options menu's pair, one ticked, from the project's field
     case CueSwitches:
         info.setTicked(active_ != nullptr && active_->current() &&
@@ -1368,6 +1421,8 @@ bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, boo
         root.command(id);
         return true;
     }
+    if (id == ShowTakeLanes)
+        return root.command(id); // The mapped key can explain why an empty track has nothing to show.
     if (id == SwitchDetailView && tabMovesFocus_ &&
         key == juce::KeyPress(juce::KeyPress::tabKey, juce::ModifierKeys::shiftModifier, 0))
         return false;
@@ -1864,6 +1919,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     clipView.applyState(state_);
     reader_.emplace(view_.current());
     setSize(1200, 720);
+    refreshHistoryControls();
     frame();
     juce::Desktop::getInstance().addFocusChangeListener(this);
 }
@@ -2231,11 +2287,37 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
     if (target == hovered_)
         return;
     hovered_ = target;
-    auto *client = dynamic_cast<juce::TooltipClient *>(target);
+    refreshHoveredInfo();
+}
+void AdiRootComponent::refreshHoveredInfo() {
+    auto *client = dynamic_cast<juce::TooltipClient *>(hovered_);
     const auto description = client ? client->getTooltip() : juce::String{};
-    infoText_ = description.isNotEmpty() ? target->getTitle() + "\n" + description : juce::String{};
+    infoText_ = description.isNotEmpty() ? hovered_->getTitle() + "\n" + description : juce::String{};
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
     dirty_.mark(DirtySet::Content);
+}
+void AdiRootComponent::refreshHistoryControls() {
+    const bool recordingHeld = recordingHoldsHistory();
+    const HistoryControlState state{view_.committedGeneration(), recordingHeld,
+                                    !recordingHeld && editsHeld && editsHeld(),
+                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
+    if (historyControlState_ == state)
+        return;
+    historyControlState_ = state;
+    const auto present = [&](BarItem &button, bool redo) {
+        const auto [title, enabled] = historyCommandInfo(redo);
+        button.setEnabled(enabled);
+        const auto tip = recordingHeld ? juce::String(kRecordingHistoryMessage)
+                         : !redo && state.held ? juce::String("Undo the pending device edit.")
+                         : juce::String(title);
+        if (tip != button.getTooltip()) {
+            button.setTooltip(tip);
+            if (hovered_ == &button)
+                refreshHoveredInfo();
+        }
+    };
+    present(transport.undo, false);
+    present(transport.redo, true);
 }
 std::int64_t AdiRootComponent::timelineTick() const noexcept {
     const auto *tempo = reader_->tempo();
@@ -2823,7 +2905,8 @@ bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
     return handled || juce::Component::keyStateChanged(isKeyDown);
 }
 bool AdiRootComponent::latches(int command) noexcept {
-    return command == AppCommands::SoloSelected || command == AppCommands::ZoomToSelection || command == AppCommands::DrawMode ||
+    return command == AppCommands::SoloSelected || command == AppCommands::ZoomToSelection ||
+           command == AppCommands::AutomationMode || command == AppCommands::DrawMode ||
            (command >= AppCommands::ActivateTrack1 && command <= AppCommands::ActivateTrack8);
 }
 bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t nowMs) {
@@ -2831,6 +2914,10 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
         // The first press acts; a repeat while the key is held does nothing.
         if (!latch_.press(keyCode, id, nowMs))
             return true;
+        if (id == AppCommands::AutomationMode) {
+            automationBeforeLatch_ = automationMode_;
+            return command(id);
+        }
         if (id == AppCommands::DrawMode) {
             drawBeforeLatch_ = drawMode();
             trimBeforeDrawLatch_ = clipView.notes.trimMode();
@@ -2847,6 +2934,10 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
         return false;
     if (back->command == AppCommands::ZoomToSelection)
         return command(AppCommands::ZoomBack);
+    if (back->command == AppCommands::AutomationMode) {
+        setAutomationMode(automationBeforeLatch_);
+        return true;
+    }
     if (back->command == AppCommands::DrawMode) {
         clipView.notes.setDrawMode(drawBeforeLatch_);
         if (trimBeforeDrawLatch_)
@@ -3067,6 +3158,52 @@ std::vector<std::int64_t> AdiRootComponent::copyClips(const std::vector<ClipPlac
         return {};
     return ids;
 }
+bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy) {
+    const auto current = view_.current();
+    const auto *track = current != nullptr ? current->findTrack(source) : nullptr;
+    if (track == nullptr || (track->kind != "audio" && !isMidiTrack(*track)))
+        return fail("A new clip track needs a source audio or MIDI track.");
+    if (!copy && (track->frozen || track->frozenByGroup != 0))
+        return fail("Unfreeze the source track before moving its clip.");
+    std::string error;
+    if (beforeDeleteTrack && !beforeDeleteTrack(error))
+        return fail(std::move(error));
+
+    using namespace track_edits_detail;
+    try {
+        const auto order = children(current->tracks, 0);
+        const auto beforeFoot = std::find_if(order.begin(), order.end(), [](const auto *t) { return rank(*t) != 0; });
+        const auto index = static_cast<std::int64_t>(beforeFoot - order.begin());
+        auto drop = detail::copyTrackForClipDrop(submitter_.store().db(), source, clip, copy, track->parent, index,
+                                                retainedDeviceId ? retainedDeviceId() : 0);
+        const char *label = copy ? "Copy Clip to New Track" : "Move Clip to New Track";
+        std::vector<OpRequest> ops;
+        ops.push_back(op("track.create", {{"id", drop.id}, {"kind", track->kind}, {"name", track->name},
+                                           {"contents", std::move(drop.contents)}}, label));
+        // Match Track Paste: moving out of a group gives the new track top-level routing and sends.
+        if (track->parent != 0)
+            ops.push_back(op("track.setParent", {{"id", drop.id}, {"parent", nullptr}}, label));
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto oldIndex = static_cast<std::int64_t>(i);
+            const auto next = oldIndex + (oldIndex >= index ? 1 : 0);
+            if (order[i]->indexInParent != next)
+                ops.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", next}}, label));
+        }
+        // The destination has no other material, so ordinary placement preserves the clip's time base.
+        ops.push_back(op("clip.move", {{"id", drop.clip}, {"track", drop.id}, {"to", position}}, label));
+        if (drop.moveEnvelopes) {
+            drop.moveEnvelopes->label = label;
+            ops.push_back(std::move(*drop.moveEnvelopes));
+        }
+        if (!submitEdits(std::move(ops)))
+            return false;
+        arrangement.revealTrack = drop.id;
+        selectClip(drop.clip);
+        return true;
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+}
 bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optional<OpRequest> appended) {
     if (!prepared.ok)
         return fail(prepared.error.empty() ? "The edit could not be prepared." : prepared.error);
@@ -3137,6 +3274,14 @@ std::string imageKind(const Payload &image) {
 }
 std::string kindWord(std::string_view kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+std::uint64_t AppCommands::clipboardWritten(ClipboardSource source) {
+    latestClipboardSource_ = source;
+    if (source != ClipboardSource::Arrangement)
+        clipClipboard_.held = std::monostate{};
+    ++clipboardGeneration_;
+    manager.commandStatusChanged();
+    return clipboardGeneration_;
+}
 bool AdiRootComponent::deviceClipboardFirst(DeviceChainStrip::Clip clip) const {
     // The device chain's when a device has the keyboard focus (Live's focus is where the command
     // goes); Paste also at the chain's chosen end while the Arrangement holds no copy.
@@ -3150,7 +3295,7 @@ std::int64_t AdiRootComponent::titleDevicePasteTrack() const {
     if (!kPasteDeviceFromTrackTitle || !trackClipboardContext() || arrangement.canvas.hasAutomationSelection() ||
         !devices.paste || !devices.holdsCopy || !devices.holdsCopy())
         return 0;
-    if (!commands_.clipClipboard().empty() && commands_.latestClipboardSource() != AppCommands::ClipboardSource::Device)
+    if (commands_.latestClipboardSource() != AppCommands::ClipboardSource::Device)
         return 0;
     const auto track = arrangement.geometry.selection.track;
     const auto current = view_.current();
@@ -3789,6 +3934,26 @@ bool AdiRootComponent::canTimeCommand(int id) const {
         return true;
     return sel.start != sel.end;
 }
+std::optional<std::pair<std::int64_t, std::int64_t>> AdiRootComponent::playbackSelection() const {
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    auto from = std::min(sel.start, sel.end);
+    auto to = std::max(sel.start, sel.end);
+    if (!sel.pickedClips.empty()) {
+        for (const auto &track : reader().tracks())
+            if (track)
+                for (const auto &clip : track->clips)
+                    if (clip && geo.clipSelected(clip->id)) {
+                        from = std::min(from, clip->posTicks);
+                        to = std::max(to, clip->posTicks + clip->lengthTicks);
+                    }
+    } else if (sel.clip != 0 && sel.marked && sel.insert >= from && sel.insert < to) {
+        from = sel.insert;
+    }
+    if (from < 0 || to <= from)
+        return std::nullopt;
+    return std::pair{from, to};
+}
 bool AdiRootComponent::insertSilence(std::int64_t at, std::int64_t length) {
     if (at < 0 || length <= 0 || at > std::numeric_limits<std::int64_t>::max() - length)
         return fail("Enter a positive time in bars, beats and sixteenths.");
@@ -4030,6 +4195,7 @@ bool AdiRootComponent::edited(const SubmitResult &result) {
     arrangement.followPaused = true; // an edit pauses Follow (§6.2)
     if (afterEdit)
         afterEdit();
+    refreshHistoryControls();
     commands_.manager.commandStatusChanged();
     error_.clear();
     dirty_.mark(DirtySet::All);
@@ -4179,17 +4345,17 @@ juce::String AdiRootComponent::selectionText() const {
 bool AdiRootComponent::recordingHoldsHistory() const {
     return kHoldHistoryUntilArrangementTakeLands && (isRecording() || (landingRecording && landingRecording()));
 }
-std::string AdiRootComponent::undoTitle(bool redo) const {
+std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) const {
     const std::string verb = redo ? "Redo" : "Undo";
     if (recordingHoldsHistory())
-        return verb;
+        return {verb, false};
+    // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
+    if (editsHeld && editsHeld())
+        return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
-        return "Nothing to " + verb;
-    // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (!redo && editsHeld && editsHeld())
-        return verb;
-    return verb + (step && !step->label.empty() ? " " + step->label : "");
+        return {"Nothing to " + verb, false};
+    return {step && !step->label.empty() ? verb + " " + step->label : verb, true};
 }
 bool AdiRootComponent::fail(std::string message) {
     say(std::move(message));
@@ -4987,37 +5153,71 @@ bool AdiRootComponent::setMonitor(std::int64_t id, std::optional<Monitor> mode) 
         return fail(std::move(edit.refusal));
     return edit.ops.empty() || submitEdits(std::move(edit.ops));
 }
+std::vector<const rows::Track *> AdiRootComponent::audioOutputSources(const rows::Model &model,
+                                                                    std::int64_t clicked) const {
+    const auto current = view_.current();
+    if (!current)
+        return {};
+    const auto published = devices.publication ? devices.publication() : nullptr;
+    const auto hasOutput = [&](const rows::Track &track) {
+        const auto *node = current->findTrack(track.id);
+        return node && track.kind != "master" && track.kind != "vca" && hasAudioMixer(*node, published.get());
+    };
+    const auto source = std::ranges::find(model.tracks, clicked, &rows::Track::id);
+    if (source == model.tracks.end() || !hasOutput(*source))
+        return {};
+    std::vector<const rows::Track *> sources{&*source};
+    const SnapshotReader snapshot(current);
+    const auto selected = arrangement.geometry.selectedTracks(snapshot);
+    if (std::ranges::find(selected, clicked) == selected.end())
+        return sources;
+    for (const auto &track : model.tracks)
+        if (track.id != clicked && std::ranges::find(selected, track.id) != selected.end() && hasOutput(track))
+            sources.push_back(&track);
+    return sources;
+}
+
 std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) const {
     const auto model = rows::readModel(submitter_.store());
-    const auto source = std::ranges::find(model.tracks, id, &rows::Track::id);
-    if (source == model.tracks.end())
+    const auto sources = audioOutputSources(model, id);
+    if (sources.empty())
         return {};
     const auto plan = engine::planGraph(model);
-    const auto start = plan.indexOf(id);
-    if (!start)
+    if (!plan.indexOf(id))
         return {};
-    // A destination already feeding this source would close a loop. A return
-    // may have a feedback send to itself, which is outside the graph order.
+    // A destination feeding an eligible source would close a loop. Self
+    // sends on returns are outside the graph order.
     std::vector<std::vector<std::size_t>> upstream(plan.nodes.size());
     for (const auto &edge : plan.edges)
         if (!edge.feedback && edge.keyDevice == 0)
             upstream[edge.to].push_back(edge.from);
-    std::vector<bool> feedsSource(plan.nodes.size(), false);
-    std::vector<std::size_t> visit{*start};
-    feedsSource[*start] = true;
-    while (!visit.empty()) {
-        const auto node = visit.back();
-        visit.pop_back();
-        for (const auto upstreamNode : upstream[node])
-            if (!feedsSource[upstreamNode]) {
-                feedsSource[upstreamNode] = true;
-                visit.push_back(upstreamNode);
-            }
+    std::vector<const rows::Track *> plannedTracks(plan.nodes.size());
+    for (const auto &track : model.tracks)
+        if (const auto node = plan.indexOf(track.id))
+            plannedTracks[*node] = &track;
+    std::vector<bool> wouldCycle(plan.nodes.size(), false);
+    for (const auto *source : sources) {
+        const auto start = plan.indexOf(source->id);
+        if (!start)
+            continue;
+        std::vector<bool> visited(plan.nodes.size(), false);
+        std::vector<std::size_t> visit{*start};
+        visited[*start] = true;
+        for (std::size_t at = 0; at < visit.size(); ++at) {
+            const auto node = visit[at];
+            if (const auto *target = plannedTracks[node]; target && audioDestination(*source, *target))
+                wouldCycle[node] = true;
+            for (const auto preceding : upstream[node])
+                if (!visited[preceding]) {
+                    visited[preceding] = true;
+                    visit.push_back(preceding);
+                }
+        }
     }
     std::vector<std::int64_t> choices;
     for (const auto &target : model.tracks) {
         const auto index = plan.indexOf(target.id);
-        if (index && !feedsSource[*index] && audioDestination(*source, target))
+        if (index && !wouldCycle[*index] && audioDestination(*sources.front(), target))
             choices.push_back(target.id);
     }
     std::ranges::sort(choices);
@@ -5076,28 +5276,30 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
             SQLite::Transaction read(store.db(), SQLite::TransactionBehavior::DEFERRED);
             prepared.options.expectHead.emplace(OpJournal(store).headSeq());
             const auto model = rows::readModel(store);
-            const auto source = std::ranges::find(model.tracks, id, &rows::Track::id);
+            const auto sources = audioOutputSources(model, id);
             const auto target = std::ranges::find(model.tracks, destination, &rows::Track::id);
-            if (source == model.tracks.end() || target == model.tracks.end() || !audioDestination(*source, *target))
+            if (sources.empty() || target == model.tracks.end() || !audioDestination(*sources.front(), *target))
                 throw std::runtime_error("That Audio To destination is unavailable.");
-            const auto defaultDestination = defaultAudioDestination(model, *source);
-            std::vector<const rows::Routing *> previous;
-            for (const auto &route : model.routing)
-                if (route.enabled && route.kind == "main" && route.srcKind == "track" &&
-                    route.srcId == id && route.dstKind == "track")
-                    previous.push_back(&route);
-
-            const bool unchanged = previous.empty() ? destination == defaultDestination
-                : previous.size() == 1 && previous.front()->dstId == destination;
-            if (unchanged)
-                return engine::planGraph(model);
-            for (const auto *route : previous)
-                prepared.requests.push_back(track_edits_detail::op("routing.disconnect", {{"id", route->id}}, "Audio To"));
-            if (destination != defaultDestination) {
-                RowIds ids(store.db());
-                prepared.requests.push_back(track_edits_detail::op("routing.connect",
-                    {{"id", ids.next("routing")}, {"srcKind", "track"}, {"src", id}, {"dstKind", "track"},
-                     {"dst", destination}, {"kind", "main"}}, "Audio To"));
+            RowIds ids(store.db());
+            for (const auto *source : sources) {
+                if (!audioDestination(*source, *target))
+                    continue;
+                const auto defaultDestination = defaultAudioDestination(model, *source);
+                std::vector<const rows::Routing *> previous;
+                for (const auto &route : model.routing)
+                    if (route.enabled && route.kind == "main" && route.srcKind == "track" &&
+                        route.srcId == source->id && route.dstKind == "track")
+                        previous.push_back(&route);
+                const bool unchanged = previous.empty() ? destination == defaultDestination
+                    : previous.size() == 1 && previous.front()->dstId == destination;
+                if (unchanged)
+                    continue;
+                for (const auto *route : previous)
+                    prepared.requests.push_back(track_edits_detail::op("routing.disconnect", {{"id", route->id}}, "Audio To"));
+                if (destination != defaultDestination)
+                    prepared.requests.push_back(track_edits_detail::op("routing.connect",
+                        {{"id", ids.next("routing")}, {"srcKind", "track"}, {"src", source->id}, {"dstKind", "track"},
+                         {"dst", destination}, {"kind", "main"}}, "Audio To"));
             }
             return engine::planGraph(model);
         }();
@@ -6197,6 +6399,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();
+    refreshHistoryControls();
     commands_.manager.commandStatusChanged();
     error_.clear();
     dirty_.mark(DirtySet::All);
@@ -6403,6 +6606,17 @@ bool AdiRootComponent::setLocator() {
     // The running button marks the playhead and keeps the current selection. Global launch
     // quantization arrives with the Session View's launch settings (ADR-0203 d10).
     return playing_ ? addLocatorAt(timelineTick(), false) : addLocatorAt(stoppedSetLocatorTick());
+}
+bool AdiRootComponent::toggleSongStart(std::int64_t tick) {
+    const auto current = view_.current();
+    if (!current)
+        return fail("Song start needs an open project.");
+    OpRequest request;
+    request.opType = "transport.setSongStart";
+    request.payload = {{"on", current->transport.songStartTicks != tick}, {"start", tick}};
+    LoopEdit edit;
+    edit.ops.push_back(std::move(request));
+    return submitTransport(std::move(edit));
 }
 bool AdiRootComponent::jumpLocator(bool forward, bool selectTarget) {
     const auto current = view_.current();
@@ -6774,6 +6988,12 @@ bool AdiRootComponent::focusView(int id) {
         else
             focusIfShowing(clipView.sample);
         return true;
+    case AppCommands::FocusClipPanels:
+        if (!showClipView())
+            return false;
+        clipView.foldPanels(false);
+        focusIfShowing(clipView);
+        return true;
     case AppCommands::FocusDeviceView:
         if (!state_.docked && !command(AppCommands::ToggleDeviceView))
             return false;
@@ -6936,6 +7156,26 @@ bool AdiRootComponent::command(int id) {
     // current store/history state on arrival, even when this window is a frame behind.
     bool recordStartRefused = false;
     switch (id) {
+    case AppCommands::PlaySelection: {
+        const auto range = playbackSelection();
+        if (!range)
+            return fail("Select a clip or a range of time first.");
+        if (isRecording())
+            return fail("Stop recording before playing the selection.");
+        if (mailbox_.playbackBlocked())
+            return fail("Wait for the background render before starting playback.");
+        if (!mailbox_.hasRoom())
+            return fail("Transport command queue is full");
+        OpRequest request;
+        request.opType = "transport.play";
+        request.payload = Payload::object();
+        const auto result = submitter_.submit(std::move(request));
+        if (!result)
+            return fail(result.error);
+        if (!mailbox_.post(TransportMailbox::Command::PlaySelection, range->first, range->second))
+            return fail("The transport could not start selection playback.");
+        break;
+    }
     case AppCommands::PlayStop:
     case AppCommands::Stop:
     case AppCommands::ContinuePlay: {
@@ -6985,7 +7225,10 @@ bool AdiRootComponent::command(int id) {
         if (fromMarker) {
             const auto &sel = arrangement.geometry.selection;
             const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
-            locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
+            auto tick = timeSelection ? std::min(sel.start, sel.end) : sel.insert;
+            if (const auto current = view_.current())
+                tick = current->transport.songStartTicks.value_or(tick);
+            locate(tick);
         }
         using Command = TransportMailbox::Command;
         if (!mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue))
@@ -7251,12 +7494,26 @@ bool AdiRootComponent::command(int id) {
             return fail(why.empty() ? "Delay Compensation could not be changed." : why);
         break;
     }
+    case AppCommands::ChaseMidiNotes: {
+        // SC-232: Live's switch: the setting, then the session; no undo step.
+        std::string why;
+        const bool saved = commands_.setChaseMidiNotes(!commands_.chaseMidiNotes(), why);
+        if (applyChaseMidiNotes)
+            applyChaseMidiNotes(commands_.chaseMidiNotes());
+        if (!saved)
+            return fail(why.empty() ? "Chase MIDI Notes could not be saved." : why);
+        break;
+    }
     case AppCommands::WrapTabNavigation: {
         std::string why;
         if (!commands_.setWrapTabNavigation(!commands_.wrapTabNavigation(), why))
             return fail(why);
         break;
     }
+    case AppCommands::ShowTakeLanes:
+        return arrangement.toggleTakeLanes(arrangement.geometry.selection.track);
+    case AppCommands::InsertTakeLane:
+        return arrangement.insertTakeLane(arrangement.geometry.selection.track);
     case AppCommands::InsertMidiClip: {
         const auto &sel = arrangement.geometry.selection;
         if (!insertMidiClips(arrangement.geometry.selectedTracks(reader()), std::min(sel.start, sel.end),
@@ -7290,6 +7547,8 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::DeleteTrack:
         if (devices.focusedDevice())
             return devices.deleteDevices();
+        if (arrangement.takeHeaderTarget)
+            return arrangement.deleteTakeHeader();
         if (arrangement.canvas.hasAutomationSelection())
             return deleteAutomationRange();
         if (arrangement.selectedLocator != 0)
@@ -7460,6 +7719,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::FocusControlBar:
     case AppCommands::FocusArrangement:
     case AppCommands::FocusClipView:
+    case AppCommands::FocusClipPanels:
     case AppCommands::FocusDeviceView:
     case AppCommands::FocusBrowser:
     case AppCommands::SearchBrowser:
@@ -7491,6 +7751,8 @@ bool AdiRootComponent::command(int id) {
     }
     if (afterEdit)
         afterEdit();
+    if (id == AppCommands::Undo || id == AppCommands::Redo)
+        refreshHistoryControls();
     if (!recordStartRefused)
         error_.clear();
     resized();
@@ -7535,8 +7797,8 @@ const std::vector<MenuEntries> &menuBar() {
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create
         // menu is to be read on Live.
-        {"Create", {C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack, 0, C::InsertMidiClip, C::ImportMidiFile,
-                    C::ImportAudioFile, 0,
+        {"Create", {C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack, C::InsertTakeLane, 0,
+                    C::InsertMidiClip, C::ImportMidiFile, C::ImportAudioFile, 0,
                     C::InsertTimeSignatureChange, 0,
                     C::AddLocator, C::DeleteLocator, 0, C::CreateFade, C::DeleteFades}},
         // The show and hide toggles in §42.1's order, ADI's Channel EQ after the Mixer. Automation Mode
@@ -7555,22 +7817,23 @@ const std::vector<MenuEntries> &menuBar() {
         // 5 November: Solo Switches, Cue Switches, Solo in Place, before Settings), and Settings on
         // Windows (§2.3). Solo Switches and Cue Switches are the cue path's (B6, MX-08). Delay
         // Compensation (manual 18.7) stands in its own group before them; its place among Live's
-        // other Options entries is to be read on Live 12 (PROVISIONAL).
+        // other Options entries is to be read on Live 12 (PROVISIONAL). Chase MIDI Notes (SC-232) joins
+        // its group, its place among Live's entries to be read too (PROVISIONAL).
 #if JUCE_MAC
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
+          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace}},
 #else
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
-          C::DelayCompensation, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
+          C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, C::Settings}},
 #endif
         // The views ADI has, in Live's order (§41.4.1): Session View, the Groove Pool and the
         // Learn View come with those views; the Mixer with its keyboard.
         {"Navigate",
-         {C::FocusControlBar, C::FocusArrangement, C::FocusClipView, C::FocusDeviceView, C::FocusBrowser, 0,
+         {C::FocusControlBar, C::FocusArrangement, C::FocusClipView, C::FocusDeviceView, C::FocusBrowser, C::FocusClipPanels, 0,
           C::NextNeighbor, C::PreviousNeighbor, 0, C::TabMovesFocus,
           C::WrapTabNavigation}},
         // WIN-09: the manual and the keyboard reference, so the Mac's Cmd+? search finds ADI's menus;

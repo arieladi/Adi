@@ -52,28 +52,59 @@ struct MidiPortHost::Output {
     std::uint64_t key;
     OutputConnection connection;
     std::map<std::pair<std::int64_t, std::uint32_t>, Channel> channels;
+    // One failed release per endpoint, wire channel and controller or note.
+    // Kept even when the connection is retired. The original bytes survive retry.
+    std::map<std::uint32_t, std::uint32_t> releaseDebt;
+    static constexpr std::array<std::uint32_t, 3> pedals{64, 66, 69};
+
+    void oweRelease(std::uint32_t word) {
+        const bool controller = ((word >> 20) & 0x0fu) == 11;
+        const auto address = (word >> 8) & 0x0f7fu; // channel and note or controller number
+        releaseDebt.try_emplace(address | (controller ? 0u : 0x1000u), word);
+    }
+
+    void retryReleases() {
+        while (!releaseDebt.empty()) {
+            const auto next = releaseDebt.begin();
+            if (!connection.send || !connection.send(next->second))
+                return;
+            releaseDebt.erase(next);
+        }
+    }
 
     bool send(std::int64_t track, std::uint32_t word) {
         if (word == engine::kMidiHardwareRelease) {
             release(track);
             return false;
         }
-        if (!connection.send(word)) return false;
+        const bool sent = releaseDebt.empty() && connection.send(word);
         const auto status = (word >> 20) & 0x0fu;
         const auto channel = (word >> 16) & 0x0fu;
         const auto data = (word >> 8) & 0x7fu;
         const auto value = word & 0x7fu;
         if (status == 9 && value != 0) {
-            channels[{track, channel}].notes.set(data);
+            if (sent)
+                channels[{track, channel}].notes.set(data);
         } else if (status == 8 || (status == 9 && value == 0)) {
-            if (const auto found = channels.find({track, channel}); found != channels.end())
+            if (const auto found = channels.find({track, channel}); found != channels.end()) {
+                if (!sent && found->second.notes.test(data))
+                    oweRelease(word);
                 found->second.notes.reset(data);
+            }
         } else if (status == 11) {
-            static constexpr std::array<std::uint32_t, 3> pedals{64, 66, 69};
-            if (const auto pedal = std::find(pedals.begin(), pedals.end(), data); pedal != pedals.end())
-                channels[{track, channel}].pedals.set(static_cast<std::size_t>(pedal - pedals.begin()), value >= 64);
+            if (const auto pedal = std::find(pedals.begin(), pedals.end(), data); pedal != pedals.end()) {
+                const auto index = static_cast<std::size_t>(pedal - pedals.begin());
+                if (value >= 64) {
+                    if (sent)
+                        channels[{track, channel}].pedals.set(index);
+                } else if (const auto found = channels.find({track, channel}); found != channels.end()) {
+                    if (!sent && found->second.pedals.test(index))
+                        oweRelease(word);
+                    found->second.pedals.reset(index);
+                }
+            }
         }
-        return true;
+        return sent;
     }
 
     void release(std::optional<std::int64_t> track = {}) {
@@ -83,17 +114,15 @@ struct MidiPortHost::Output {
                 continue;
             }
             const auto channel = it->first.second << 16;
-            if (connection.send) {
-                static constexpr std::array<std::uint32_t, 3> pedals{64, 66, 69};
-                for (std::size_t i = 0; i < pedals.size(); ++i)
-                    if (it->second.pedals.test(i))
-                        connection.send(0x20b00000u | channel | (pedals[i] << 8));
-                for (std::uint32_t note = 0; note < 128; ++note)
-                    if (it->second.notes.test(note))
-                        connection.send(0x20800000u | channel | (note << 8));
-            }
+            for (std::size_t i = 0; i < pedals.size(); ++i)
+                if (it->second.pedals.test(i))
+                    oweRelease(0x20b00000u | channel | (pedals[i] << 8));
+            for (std::uint32_t note = 0; note < 128; ++note)
+                if (it->second.notes.test(note))
+                    oweRelease(0x20800000u | channel | (note << 8));
             it = channels.erase(it);
         }
+        retryReleases();
     }
 };
 MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, Writer write, NewInputTrack newInputTrack)
@@ -179,28 +208,35 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
         }) == 1;
     };
     std::erase_if(outputs_, [&](const auto& output) {
+        if (!output->connection.send)
+            return output->releaseDebt.empty();
         const auto found = std::find_if(listed.begin(), listed.end(),
             [&](const Port& port) { return port.output && port.id == output->id; });
         if (found != listed.end() && found->switches.track && onePortWithKey(output->key) &&
             (!output->connection.alive || output->connection.alive())) return false;
         output->release();
+        output->connection = {};
         changed = true;
-        return true;
+        return output->releaseDebt.empty();
     });
     for (auto& port : listed) {
         if (!port.output || !port.switches.track || !open) continue;
         const auto key = engine::midiPortKey(port.id);
+        if (!onePortWithKey(key)) continue;
         const auto existing = std::find_if(outputs_.begin(), outputs_.end(),
-            [key](const auto& output) { return output->key == key; });
-        if (existing != outputs_.end()) {
-            port.open = (*existing)->id == port.id;
+            [&](const auto& output) { return output->id == port.id; });
+        if (existing != outputs_.end() && (*existing)->connection.send) {
+            port.open = true;
             continue;
         }
-        if (!onePortWithKey(key)) continue;
         auto connection = open(port);
         if (!connection.send || (connection.alive && !connection.alive())) continue;
-        auto output = std::make_unique<Output>(Output{port.id, key, std::move(connection), {}});
-        outputs_.push_back(std::move(output));
+        if (existing == outputs_.end()) {
+            outputs_.push_back(std::make_unique<Output>(Output{port.id, key, std::move(connection), {}, {}}));
+        } else {
+            (*existing)->connection = std::move(connection);
+            (*existing)->retryReleases();
+        }
         port.open = true;
         changed = true;
     }
@@ -213,6 +249,7 @@ void MidiPortHost::runOutput(std::stop_token stop) {
     std::vector<MidiOutputFeed::Packet> pending;
     pending.reserve(4096);
     auto revision = outputFeed_->revision();
+    bool retry = true; // a previous worker may have left releases on still-open outputs
     while (!stop.stop_requested()) {
         for (MidiOutputFeed::Packet packet; outputFeed_->pop(packet);) {
             if (pending.size() == 4096) {
@@ -222,31 +259,36 @@ void MidiPortHost::runOutput(std::stop_token stop) {
             pending.push_back(packet);
         }
         const auto current = outputFeed_->revision();
-        if (current != revision) {
-            revision = current;
-            std::lock_guard guard(outputMutex_);
-            for (auto& output : outputs_) output->release();
-        }
+        const bool reset = current != revision;
+        revision = current;
         std::erase_if(pending, [revision](const auto& packet) { return packet.epoch != revision; });
-        if (!pending.empty()) {
+        if (!pending.empty())
             std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
                 return a.dueMs < b.dueMs;
             });
-            const auto now = juce::Time::getMillisecondCounterHiRes();
-            const auto due = std::upper_bound(pending.begin(), pending.end(), now,
+        const auto due = pending.empty() ? pending.end() :
+            std::upper_bound(pending.begin(), pending.end(), juce::Time::getMillisecondCounterHiRes(),
                 [](double time, const auto& packet) { return time < packet.dueMs; });
-            if (due != pending.begin()) {
-                std::lock_guard guard(outputMutex_);
-                for (auto packet = pending.begin(); packet != due; ++packet) {
-                    if (revision != outputFeed_->revision()) break;
-                    const auto port = std::find_if(outputs_.begin(), outputs_.end(),
-                        [key = packet->port](const auto& output) { return output->key == key; });
-                    if (port != outputs_.end() && (*port)->send(packet->track, packet->word))
-                        outputActivity_.fetch_add(1, std::memory_order_relaxed);
-                }
-                pending.erase(pending.begin(), due);
+        if (reset || retry || due != pending.begin()) {
+            std::lock_guard guard(outputMutex_);
+            for (auto& output : outputs_) {
+                if (!output->connection.send) continue;
+                if (reset) output->release();
+                else if (retry) output->retryReleases();
             }
+            for (auto packet = pending.begin(); packet != due; ++packet) {
+                if (revision != outputFeed_->revision()) break;
+                const auto port = std::find_if(outputs_.begin(), outputs_.end(), [key = packet->port](const auto& output) {
+                    return output->connection.send && output->key == key;
+                });
+                if (port != outputs_.end() && (*port)->send(packet->track, packet->word))
+                    outputActivity_.fetch_add(1, std::memory_order_relaxed);
+            }
+            retry = std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+                return output->connection.send && !output->releaseDebt.empty();
+            });
         }
+        pending.erase(pending.begin(), due);
         std::this_thread::sleep_for(1ms);
     }
     std::lock_guard guard(outputMutex_);

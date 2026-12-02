@@ -108,13 +108,14 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     bool beginMeterEdit(std::int64_t pos, bool inserting);
     std::int64_t meterEditing() const noexcept { return editing_; }
     // The scrub area's menu at `at` (a tick): Live's two commands on a fragmentary bar join it there.
-    juce::PopupMenu menu(std::int64_t at = -1);
+    juce::PopupMenu menu(std::int64_t at = -1, bool loopBrace = false);
     RenameEditor editor;
 
   private:
     juce::Rectangle<float> markerBox(const textproj::Meter &) const;
     juce::Rectangle<float> locatorBox(const Locator &) const;
     void repairFragmentaryBar(std::int64_t at, bool complete);
+    void recolourLocator(std::int64_t id, std::int64_t colour);
     void endMeterEdit();
     // The locator being renamed or given info text, and which; the locator pressed, the ticks from
     // it to the press, where a drag would put it, and whether the mouse moved.
@@ -165,6 +166,9 @@ class TrackHeaderList final : public juce::Component,
     explicit TrackHeaderList(ArrangementView &);
     void paint(juce::Graphics &) override;
     void resized() override;
+    bool focusSelected();
+    bool keyStateChanged(bool) override;
+    void focusGained(FocusChangeType) override { repaint(); }
     // Rename (Ctrl/Cmd+R, the Edit menu): edit this track's name in its title bar.
     bool beginRename(std::int64_t track, bool selectTrack = true);
     std::int64_t renaming() const noexcept { return renaming_; }
@@ -187,6 +191,7 @@ class TrackHeaderList final : public juce::Component,
     void filesDropped(const juce::StringArray &, int, int) override;
 
     bool keyPressed(const juce::KeyPress &) override;
+    void focusLost(FocusChangeType) override;
     // Main and the Returns at the foot grow upwards. Other rows resize at their bottom edge.
     static constexpr int kSplitLine = 5;
     static constexpr bool onResizeEdge(int y, int height, bool anchored) noexcept {
@@ -223,6 +228,8 @@ class TrackHeaderList final : public juce::Component,
     juce::PopupMenu automationChooserMenu(std::int64_t track, bool device);
     juce::Rectangle<int> automationLaneButtonBox(std::int64_t track, std::uint32_t depth, int top,
                                                  bool add) const noexcept;
+    juce::Rectangle<int> takeLaneToggleBox(const engine::TrackNode &, std::uint32_t depth, int top) const noexcept;
+    juce::Rectangle<int> takeLaneInsertBox(std::uint32_t depth, int top) const noexcept;
     juce::Rectangle<int> automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept;
     // The bands drawn at most: deeper groups share the last one's place.
     static constexpr std::uint32_t kMaxBands = 16;
@@ -243,7 +250,7 @@ class TrackHeaderList final : public juce::Component,
     // Whether the press was on a fold switch, which does all it does on the press: its release keeps
     // what the Status Bar says.
     bool foldPressed_ = false;
-    bool automationLaneButtonPressed_ = false;
+    bool laneButtonPressed_ = false;
     Drop drop_;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
@@ -685,6 +692,7 @@ class ArrangementCanvas final : public juce::Component,
     bool emptyTrackDoubleClicked_ = false;
     bool inEmptyTrackArea(juce::Point<int>) const;
     void addTrackInEmptyArea(juce::Point<int>);
+    bool movingToNewTrack_ = false;
     // The offset the drag gives every selected clip: the dragged clip's, stopped where the earliest
     // of them reaches the arrangement's start.
     std::int64_t movingDelta() const noexcept { return movingTo_ - movingFrom_; }
@@ -763,28 +771,34 @@ class ArrangementPlayhead final : public juce::Component {
     void paint(juce::Graphics &g) override { g.fillAll(look::dropTarget); }
 };
 // Auto Fades (sheet fades-1, 1; ADR-0273 d6), as Cubase's: off by default, a short fade at every clip edge
-// applied only while playing and never stored on a clip; for the song, or for one track (which otherwise
-// follows the song). Its switch turns the three on or off together (fade in, fade out, crossfade); In and
-// Out are their lengths; the law is the crossfade's. Each change is one `arranger.setAutoFades`, one step
-// of Undo. Shown in a call-out from a track name's right-click.
+// applied only while playing and never stored on a clip; for the song, or for one track (which follows the
+// song until it has its own). Three switches, each its own field (the director's answer of 1 December): fade
+// in at clip starts, fade out at clip ends, crossfade where clips touch; In and Out are the lengths, the law
+// is the crossfade's. A track's box can give the track back to the song's setting. Each change is one
+// `arranger.setAutoFades`, one step of Undo. Shown in a call-out from a track name's right-click.
 class AutoFadesPanel final : public juce::Component {
   public:
     AutoFadesPanel(AdiRootComponent &, std::optional<std::int64_t> scope);
-    static constexpr int kWidth = 830, kHeight = 62;
+    static constexpr int kWidth = 830, kHeight = 90;
     void paint(juce::Graphics &) override;
     void resized() override;
     // What the store holds for this scope now, into the controls.
     void refresh();
     const AutoFadeSettings &settings() const noexcept { return settings_; }
     std::optional<std::int64_t> track() const noexcept { return track_; }
-    juce::ToggleButton on;
+    // A track's box: whether the track has Auto Fades of its own, or follows the song's.
+    bool trackHasOwn() const noexcept { return own_; }
+    juce::ToggleButton fadeInSwitch{"Fade in at clip starts"}, fadeOutSwitch{"Fade out at clip ends"},
+        crossfadeSwitch{"Crossfade where clips touch"};
     juce::TextEditor in, out;
     juce::ComboBox law;
+    juce::TextButton useSong{"Use the song's Auto Fades"}; // a track's box only
 
   private:
     AdiRootComponent &root_;
     std::optional<std::int64_t> track_;
     AutoFadeSettings settings_;
+    bool own_ = false;
     void commit(AutoFadeSettings next);
     void commitLength(juce::TextEditor &, double AutoFadeSettings::*field);
 };
@@ -905,6 +919,13 @@ class ArrangementView final : public juce::Component {
                                     std::optional<std::int64_t> pointerTick = std::nullopt);
     // Headless tests receive the menu and its hit context without opening a native popup.
     std::function<void(juce::Point<int>,bool,const engine::AutomationLaneNode *,const juce::PopupMenu &)> onContextMenu;
+    bool selectionMenu(bool header);
+    bool menuKeyChanged(bool isKeyDown, bool header);
+#if JUCE_WINDOWS
+    static constexpr int kMenuKey = 0x1005d; // JUCE's extended key bit and VK_APPS
+#elif JUCE_LINUX || JUCE_BSD
+    static constexpr int kMenuKey = 0xff67; // X11's XK_Menu
+#endif
     // In Automation Mode, the Volume lane of the track at `y` that the engine plays, else null; a pointer into
     // the root's current snapshot, for use at once.
     const engine::AutomationLaneNode *automationLaneAt(int y) const;
@@ -917,6 +938,7 @@ class ArrangementView final : public juce::Component {
     // The fade editor for a side of the given clips' fades; the one open, for a test.
     void showFadeEditor(std::vector<std::int64_t> clips, bool in);
     FadeEditorPanel *fadeEditorPanel() const noexcept { return fadeEditor_.getComponent(); }
+    static bool supportsTakeLanes(const engine::TrackNode *track);
     bool toggleTakeLanes(std::int64_t track);
     bool insertTakeLane(std::int64_t track);
     bool toggleTakeAudition(std::int64_t track, std::int64_t lane);
@@ -926,6 +948,12 @@ class ArrangementView final : public juce::Component {
     };
     std::optional<TakeSelection> takeSelection;
     bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
+    struct TakeHeaderTarget {
+        std::int64_t track, lane; // lane 0 remembers a focused header whose lane disappeared
+    };
+    std::optional<TakeHeaderTarget> takeHeaderTarget;
+    bool canDeleteTakeHeader() const;
+    bool deleteTakeHeader();
 
     // The colour chooser's pick: the colour at `index` of Live's palette on every selected track, one
     // undo step ("Recolour Track").
@@ -1052,6 +1080,7 @@ class ArrangementView final : public juce::Component {
     // The menu's own look, Bitwig's; a menu keeps only a weak reference to it.
     std::unique_ptr<juce::LookAndFeel_V4> menuLook_;
     bool namesFirst_ = false;
+    [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
     std::optional<float> elapsedTimeRulerDragX_;
 };

@@ -202,7 +202,30 @@ AudioInputPermission audioInputPermission() {
 void requestAudioInputPermission(std::function<void(bool)> complete) {
     juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio, std::move(complete));
 }
+bool openMicrophoneSettings() {
+#if JUCE_WINDOWS
+    return juce::URL("ms-settings:privacy-microphone").launchInDefaultBrowser();
+#else
+    return false;
 #endif
+}
+#endif
+MicrophoneNotice microphoneNotice(AudioInputPermission permission) {
+    using Action = MicrophoneNotice::Action;
+    switch (permission) {
+    case AudioInputPermission::notDetermined:
+        return {Action::ask, "ADI has not been allowed to use the microphone yet, so no audio input can open.",
+                "Allow Microphone"};
+    case AudioInputPermission::denied:
+        return {Action::openSettings,
+                "Microphone access is off for ADI, so no audio input can open or record. Turn ADI on in "
+                "Privacy & Security > Microphone, then reopen ADI.",
+                "Open System Settings"};
+    case AudioInputPermission::granted:
+        break;
+    }
+    return {};
+}
 
 juce::String openAudioDevice(juce::AudioDeviceManager &manager, const juce::AudioDeviceManager::AudioDeviceSetup &setup,
                              const settings::AppSettings &store, bool inputPermitted) {
@@ -359,6 +382,49 @@ void AudioDevicePage::ChannelButtons::resized() {
     input.setBounds(0, 0, half, getHeight());
     output.setBounds(getWidth() - half, 0, half, getHeight());
 }
+AudioDevicePage::MicrophoneAccess::MicrophoneAccess() {
+    setTitle("Microphone Access");
+    text.setMinimumHorizontalScale(1.f);
+    text.setJustificationType(juce::Justification::centredLeft);
+    addAndMakeVisible(text);
+    addAndMakeVisible(button);
+}
+void AudioDevicePage::MicrophoneAccess::resized() {
+    const int width = std::min(getWidth() / 2, 150);
+    button.setBounds(getWidth() - width, 0, width, getHeight());
+    text.setBounds(0, 0, std::max(0, getWidth() - width - 6), getHeight());
+}
+void AudioDevicePage::setMicrophoneHooks(MicrophoneHooks hooks) {
+    microphoneHooks_ = std::move(hooks);
+    refresh();
+}
+void AudioDevicePage::microphoneClicked() {
+    switch (notice_.action) {
+    case MicrophoneNotice::Action::ask:
+        microphoneHooks_.ask([page = juce::Component::SafePointer<AudioDevicePage>(this)](bool granted) {
+            if (page == nullptr)
+                return;
+            if (!granted) {
+                page->error_ = "Microphone access was not allowed.";
+                page->refresh();
+                return;
+            }
+            // Now the input chosen (or the system's) can open: as choosing it again would.
+            const auto kept = page->settings_.get("audio.inputDevice").get<std::string>();
+            page->apply([&kept](auto &setup) {
+                setup.inputDeviceName = kept == kNoInputDevice ? juce::String() : juce::String::fromUTF8(kept.c_str());
+            });
+        });
+        break;
+    case MicrophoneNotice::Action::openSettings:
+        if (!microphoneHooks_.openSettings())
+            error_ = "System Settings could not be opened. Open Privacy & Security > Microphone yourself.";
+        refresh();
+        break;
+    case MicrophoneNotice::Action::none:
+        break;
+    }
+}
 AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::AppSettings &store)
     : manager_(manager), settings_(store) {
     setTitle("Audio Device");
@@ -372,6 +438,8 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
     for (auto *c : {&driver_, &input_, &output_, &sampleRate_, &bufferSize_})
         addAndMakeVisible(c);
     addAndMakeVisible(channels);
+    addChildComponent(microphone);
+    microphone.button.onClick = [this] { microphoneClicked(); };
     channels.input.onClick = [this] { openConfig(true); };
     addAndMakeVisible(hardware);
     hardware.onClick = [this] {
@@ -398,7 +466,7 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
         // SC-383: No Device is kept as itself, apart from the empty name of the system's input.
         std::string why;
         const bool none = input_.getSelectedId() == 1;
-        const auto permission = audioInputPermission();
+        const auto permission = microphoneHooks_.permission();
         if (!none && permission != AudioInputPermission::granted) {
             // Save the choice without opening the device or invoking an OS prompt from Settings.
             if (!settings_.set("audio.inputDevice", input_.getText().toStdString(), {settings::Actor::User, {}, 0}, why) ||
@@ -406,8 +474,8 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
                 error_ = juce::String::fromUTF8(why.c_str());
             } else {
                 error_ = permission == AudioInputPermission::notDetermined
-                             ? "The input is saved. ADI will ask for microphone access when you record."
-                             : "The input is saved. Allow ADI to use the microphone in System Settings before recording.";
+                             ? "The input is saved. Use Allow Microphone to open it."
+                             : "The input is saved. It opens once microphone access is on for ADI.";
             }
             refresh();
             return;
@@ -477,6 +545,8 @@ std::vector<AudioDevicePage::Line> AudioDevicePage::lines(std::array<int, 3> &he
         case 0:
             chooser("Driver Type", driver_, SettingRow::kWide);
             chooser("Audio Input Device", input_, SettingRow::kWide);
+            if (notice_.action != MicrophoneNotice::Action::none)
+                chooser("Microphone Access", microphone, SettingRow::kWide);
             chooser("Audio Output Device", output_, SettingRow::kWide);
             chooser("Channel Configuration", channels, SettingRow::kWide);
             chooser("Hardware Setup", hardware, SettingRow::kNarrow);
@@ -572,7 +642,7 @@ void AudioDevicePage::closeConfig() {
 void AudioDevicePage::apply(const std::function<void(juce::AudioDeviceManager::AudioDeviceSetup &)> &change) {
     auto setup = manager_.getAudioDeviceSetup();
     change(setup);
-    if (audioInputPermission() != AudioInputPermission::granted)
+    if (microphoneHooks_.permission() != AudioInputPermission::granted)
         setup.inputDeviceName.clear();
     error_ = manager_.setAudioDeviceSetup(setup, true);
     // Another device opens with the channels its own record keeps in use (N20).
@@ -587,6 +657,16 @@ void AudioDevicePage::finishSetupChange() {
 }
 void AudioDevicePage::changeListenerCallback(juce::ChangeBroadcaster *) { refresh(); }
 void AudioDevicePage::refresh() {
+    // Never a silent dead end: while the input cannot open, the page says why and offers the way on.
+    notice_ = microphoneNotice(microphoneHooks_.permission());
+    microphone.text.setText(notice_.text, juce::dontSendNotification);
+    microphone.text.setTooltip(notice_.text);
+    microphone.button.setButtonText(notice_.button);
+    microphone.setVisible(notice_.action != MicrophoneNotice::Action::none);
+    if (const int height = contentHeight(); getHeight() != 0 && height != getHeight())
+        setSize(getWidth(), height);
+    else
+        resized();
     driver_.clear(juce::dontSendNotification);
     int id = 1;
     for (auto *type : manager_.getAvailableDeviceTypes())

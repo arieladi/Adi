@@ -158,3 +158,8 @@
 29085 Show or Hide Clip Volume Curve: Alt+Shift+V
 29086 Previous Locator: 
 29087 Next Locator: 
+29088 Chase MIDI Notes: 
+29089 Clip Panels: Alt+8, Alt+Shift+P
+29090 Play Selection: Cmd+Space
+29091 Show Take Lanes: Cmd+Alt+U
+29092 Insert Take Lane: Alt+Shift+T

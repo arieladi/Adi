@@ -175,7 +175,7 @@ class TransportMailbox {
   public:
     // Record (MX-09) starts playback as a recording start: the saved song start or the insert marker
     // (`sample` holds the insert marker's tick), after the saved Count-In.
-    enum class Command { Play, Continue, Stop, Locate, LocateMarker, Record };
+    enum class Command { Play, Continue, Stop, Locate, LocateMarker, Record, PlaySelection };
     // Only the UI producer reads or changes this gate. An already queued Stop
     // remains visible to the driver and its acknowledgement can be awaited.
     void holdForExport(bool hold) noexcept { exportHold_ = hold; }
@@ -185,13 +185,13 @@ class TransportMailbox {
                write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_acquire) <=
                    queue_.size() - count;
     }
-    bool post(Command c, std::int64_t sample = 0) noexcept {
+    bool post(Command c, std::int64_t sample = 0, std::int64_t endTick = 0) noexcept {
         auto w = write_.load(std::memory_order_relaxed);
-        const bool starts = c == Command::Play || c == Command::Continue || c == Command::Record;
+        const bool starts = c == Command::Play || c == Command::Continue || c == Command::Record || c == Command::PlaySelection;
         if (exportHold_ || (starts && playbackBlocked()) ||
             w - read_.load(std::memory_order_acquire) >= queue_.size())
             return false;
-        queue_[w % queue_.size()] = {c, sample};
+        queue_[w % queue_.size()] = {c, sample, endTick};
         write_.store(w + 1, std::memory_order_release);
         return true;
     }
@@ -208,6 +208,11 @@ class TransportMailbox {
     }
     template <class Record, class Ready, class Admit>
     void drain(engine::Transport &transport, Record &&record, Ready &&ready, Admit &&admit) noexcept {
+        drain(transport, record, ready, admit, [](std::int64_t tick) noexcept { return tick; });
+    }
+    template <class Record, class Ready, class Admit, class SampleAtTick>
+    void drain(engine::Transport &transport, Record &&record, Ready &&ready, Admit &&admit,
+               SampleAtTick &&sampleAtTick) noexcept {
         auto r = read_.load(std::memory_order_relaxed);
         const auto w = write_.load(std::memory_order_acquire);
         bool pending = playPending_.load(std::memory_order_relaxed);
@@ -224,8 +229,20 @@ class TransportMailbox {
                     locate(item.sample);
             } else if (item.command == Command::Record) {
                 pending = false;
-                if (admit())
+                if (admit()) {
+                    transport.setPlaybackEnd(-1);
                     record(item.sample);
+                }
+            } else if (item.command == Command::PlaySelection) {
+                // Both ticks are projected by the driver's current tempo map.
+                const auto from = sampleAtTick(item.sample);
+                const auto to = sampleAtTick(item.endTick);
+                if (from >= 0 && to > from) {
+                    transport.play(false);
+                    locate(from);
+                    transport.setPlaybackEnd(to);
+                    pending = true;
+                }
             } else if (item.command == Command::Stop) {
                 if (transport.playing())
                     stoppedAt_ = transport.position();
@@ -263,7 +280,9 @@ class TransportMailbox {
         position_.store(t.position(), std::memory_order_relaxed);
     }
     // Once after rendering, when the cursor has crossed all boundaries of this callback.
-    void publish(const engine::Transport &t, engine::CountInPosition countIn) noexcept {
+    void publish(const engine::Transport &t, engine::CountInPosition countIn, bool selectionEnded = false) noexcept {
+        if (selectionEnded)
+            stoppedAt_ = t.position();
         publish(t);
         // The settings allow four bars, and the format allows 255 beats per bar.
         const auto packed = (static_cast<std::uint32_t>(-countIn.bar) << 16) |
@@ -288,7 +307,8 @@ class TransportMailbox {
         for (auto i = w; i != r;) {
             const auto c = queue_[--i % queue_.size()].command;
             if (c != Command::Locate && c != Command::LocateMarker)
-                return c == Command::Play || c == Command::Continue || c == Command::Record;
+                return c == Command::Play || c == Command::Continue || c == Command::Record ||
+                       c == Command::PlaySelection;
         }
         return playPending_.load(std::memory_order_acquire) || playing();
     }
@@ -309,6 +329,7 @@ class TransportMailbox {
     struct Item {
         Command command = Command::Stop;
         std::int64_t sample = 0;
+        std::int64_t endTick = 0;
     };
     std::array<Item, 16> queue_{};
     bool exportHold_ = false;

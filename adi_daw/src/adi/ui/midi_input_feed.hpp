@@ -161,7 +161,6 @@ class MidiInputFeed {
                 buffer_[pending_++] = {e, nullptr, s.portKey};
             }
         }
-        reading_.store(-1, std::memory_order_release);
         start_ = n > 0 ? (start_ + 1) % n : 0;
         // Time order across the ports; a port's own order where the times are equal. In place and stable:
         // `std::stable_sort` may allocate, which the audio thread must not, and a block holds a few events.
@@ -223,6 +222,8 @@ class MidiInputFeed {
                 }
             }
         }
+        // Publish can retire and reset these sources once their pending events reach the Session.
+        reading_.store(-1, std::memory_order_release);
         return taken;
     }
 

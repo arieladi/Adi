@@ -1329,13 +1329,27 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
         const auto grant = physicalChannels ? physicalChannels() : std::nullopt;
         const int first = selectedStereoOutput(chooser);
         const auto addPair = [&](int pair, const juce::String &name) {
-            menu.addItem(name, true, pair == first, [safe, pair, chooser, track = track_] {
-                if (safe && safe->track_ == track && safe->kind_ == "master") {
-                    if (chooser == RoutingChooser::MainOut)
-                        safe->panel_.root.setMainOutput(pair);
-                    else
-                        safe->panel_.root.setCueOutput(pair);
+            menu.addItem(name, true, pair == first, [safe, pair, chooser, track = track_, hadGrant = grant.has_value()] {
+                if (!safe || safe->track_ != track || safe->kind_ != "master")
+                    return;
+                auto &root = safe->panel_.root;
+                const auto &readGrant = root.physicalOutputChannels;
+                const bool main = chooser == RoutingChooser::MainOut;
+                if (readGrant || hadGrant) {
+                    const auto currentGrant = readGrant ? readGrant() : std::nullopt;
+                    const bool defaultCue = !hadGrant && !main && pair == 0;
+                    if (currentGrant ? currentGrant->packedPair(pair) < 0 : !defaultCue)
+                        return;
                 }
+                if (main || !readGrant) {
+                    const auto pairs = safe->stereoOutputs();
+                    if (std::ranges::find(pairs, pair, &std::pair<int, std::string>::first) == pairs.end())
+                        return;
+                }
+                if (main)
+                    root.setMainOutput(pair);
+                else
+                    root.setCueOutput(pair);
             });
         };
         if (chooser == RoutingChooser::CueOut && physicalChannels) {
@@ -1352,7 +1366,7 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
             }
         } else {
             for (const auto &output : outputs)
-                if (!grant || grant->packedPair(output.first) >= 0)
+                if (!physicalChannels || (grant && grant->packedPair(output.first) >= 0))
                     addPair(output.first, juce::String::fromUTF8(output.second.c_str()));
         }
         if (menu.getNumItems() == 0)
@@ -1369,7 +1383,7 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
                 const auto current = track && track->audioOutput ? *track->audioOutput : track ? track->parent : 0;
                 const bool selected = current == id || (current == 0 && destination->kind == "master");
                 menu.addItem(label, true, selected, [safe, source = track_, id] {
-                    if (safe)
+                    if (safe && safe->track_ == source)
                         safe->panel_.root.setTrackAudioOutput(source, id);
                 });
                 hasChoice = true;

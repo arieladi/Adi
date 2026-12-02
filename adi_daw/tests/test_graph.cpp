@@ -130,6 +130,63 @@ AudioIo makeIo(Out& o, std::int32_t frames, std::int64_t t = 0) {
 
 // ===========================================================================
 
+void testResamplingGatesOnlyOutgoingAudio() {
+    section("SC-269 -- excluded resampling routes keep their compensation warm");
+    class Output final : public Node {
+    public:
+        void process(const NodeIo& io) noexcept override {
+            sum.process(io);
+            for (const auto& event : io.events)
+                if (event.type == EventType::NoteOn && event.frame == 4) ++notes;
+            for (int i = 0; i < io.frames; ++i) {
+                const auto frame = static_cast<std::size_t>(io.blockOffset + i);
+                key[frame] = io.wide() ? (io.sidechain64 ? io.sidechain64[0][frame] : 0.0)
+                                      : (io.sidechain ? static_cast<double>(io.sidechain[0][frame]) : 0.0);
+            }
+        }
+        EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        bool processesDouble() const noexcept override { return true; }
+        SumNode sum;
+        std::array<double, 8> key{};
+        int notes = 0;
+    };
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        Output output;
+        ConstNode program(0.25f), destination(0.5f);
+        Graph graph;
+        graph.setPrecision(precision);
+        const auto fromProgram = graph.addNode(program, 4);
+        const auto fromDestination = graph.addNode(destination, 0);
+        const auto main = graph.addNode(output);
+        graph.connect(fromProgram, main);
+        graph.connectTrackRoute(fromDestination, main, Bus::Main, 21);
+        graph.connectTrackRoute(fromDestination, main, Bus::Sidechain, 21);
+        graph.setOutput(main);
+        graph.prepare(48000, 8);
+        Out audio(8);
+        auto io = makeIo(audio, 8);
+        graph.process(io);
+        check(audio.l.back() == 0.75f && output.key.back() == 0.5,
+              "the destination and its key are audible with compensation before the punch");
+
+        destination.set(0.75f);
+        const std::array<std::int64_t, 1> tracks{21};
+        graph.pushInputEvent(fromDestination, {0, EventType::NoteOn, 0, 60, 1, 0, 1.0});
+        graph.processWithExcludedTracks(io, tracks);
+        check(std::all_of(audio.l.begin(), audio.l.end(), [](float sample) { return sample == 0.25f; }) &&
+                  std::all_of(output.key.begin(), output.key.end(), [](double sample) { return sample == 0.0; }),
+              "excluded Main and key routes contribute no audio from their delay history");
+        eqi(output.notes, 1, "the excluded track's note still reaches its consumer at the compensated frame");
+
+        destination.set(0.125f);
+        graph.process(io);
+        const std::array<float, 8> expectedAudio{1.f, 1.f, 1.f, 1.f, .375f, .375f, .375f, .375f};
+        const std::array<double, 8> expectedKey{.75, .75, .75, .75, .125, .125, .125, .125};
+        check(std::equal(audio.l.begin(), audio.l.end(), expectedAudio.begin()) && output.key == expectedKey,
+              "the first output after the punch contains the destination at its original delay with no cold fill");
+    }
+}
+
 void testTopologicalOrder() {
     section("a diamond runs in dependency order, deterministically");
 
@@ -2767,6 +2824,7 @@ int main(int argc, char** argv) {
             return g_failures != 0;
         }
         testTopologicalOrder();
+        testResamplingGatesOnlyOutgoingAudio();
         testSinkNodeRunsWithoutFeedingTheOutput();
         testCycleIsRefused();
         testRampIsNotAStaircase();

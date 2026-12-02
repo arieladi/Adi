@@ -22,7 +22,8 @@ public:
     class Block {
     public:
         Block(MidiOutputFeed& feed, std::int64_t first, double nowMs, double rate) noexcept
-            : feed_(feed), first_(first), nowMs_(nowMs), msPerSample_(rate > 0.0 ? 1000.0 / rate : 0.0) {}
+            : feed_(feed), first_(first), nowMs_(nowMs), msPerSample_(rate > 0.0 ? 1000.0 / rate : 0.0),
+              epoch_(feed.revision()) {}
         ~Block() { feed_.written_.store(feed_.pending_, std::memory_order_release); }
         Block(const Block&) = delete;
         Block& operator=(const Block&) = delete;
@@ -32,15 +33,25 @@ public:
                std::int64_t sample, std::uint32_t word) noexcept {
                 auto& block = *static_cast<Block*>(context);
                 const auto time = block.nowMs_ + static_cast<double>(sample - block.first_) * block.msPerSample_;
-                block.feed_.push(port, track, time, word);
+                block.feed_.push(port, track, time, word, block.epoch_);
             },
-            [](void* context) noexcept { static_cast<Block*>(context)->feed_.reset(); }};
+            [](void* context) noexcept { static_cast<Block*>(context)->resetRouting(); }};
 
     private:
+        void resetRouting() noexcept {
+            // A routing reset performed by this callback can open a new epoch.
+            // An external reset retires the callback, including its remaining events.
+            auto previous = epoch_;
+            const auto next = previous + std::uint32_t{1};
+            if (feed_.revision_.compare_exchange_strong(previous, next, std::memory_order_acq_rel))
+                epoch_ = next;
+        }
+
         MidiOutputFeed& feed_;
         std::int64_t first_;
         double nowMs_;
         double msPerSample_;
+        std::uint32_t epoch_;
     };
 
     // A driver restart, lost queue data, or change of output routing releases
@@ -57,13 +68,14 @@ public:
     }
 
 private:
-    void push(std::uint64_t port, std::int64_t track, double dueMs, std::uint32_t word) noexcept {
+    void push(std::uint64_t port, std::int64_t track, double dueMs, std::uint32_t word, std::uint32_t epoch) noexcept {
+        if (epoch != revision()) return;
         const auto head = read_.load(std::memory_order_acquire);
         if (pending_ - head >= packets_.size()) {
             reset();
             return;
         }
-        packets_[pending_ % packets_.size()] = {port, track, dueMs, word, revision()};
+        packets_[pending_ % packets_.size()] = {port, track, dueMs, word, epoch};
         ++pending_;
     }
 
