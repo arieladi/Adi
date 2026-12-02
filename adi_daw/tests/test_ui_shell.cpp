@@ -22631,6 +22631,41 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(root.command(AppCommands::Undo), "Undo the removal");
         root.frame();
         check(curveNow().size() == 3, "the next Undo brings the removed point back");
+
+        {
+            // A Ctrl/Cmd+click that does not move writes no point: it does what the same click does on
+            // the clip with its line hidden.
+            auto &sel = root.arrangement.geometry.selection;
+            const auto selectionBefore = sel;
+            const auto clickAt = [&] {
+                canvas.mouseDown(pressAt(canvas, start, ctrl));
+                canvas.mouseUp(pressAt(canvas, start, juce::ModifierKeys::commandModifier));
+                root.frame();
+                return std::tuple{sel.track, sel.clip, sel.pickedClips, sel.start, sel.end};
+            };
+            const auto unmoved = head();
+            const auto curveBefore = curveNow();
+            const auto withLine = clickAt();
+            check(head() == unmoved && curveNow() == curveBefore,
+                  "a Ctrl/Cmd+click on a clip with its line shown, without moving, writes nothing");
+            sel = selectionBefore;
+            root.keyPressed(visibilityKey);
+            const bool hiddenNow = !canvas.clipVolumeCurveVisible(clip);
+            const auto withoutLine = clickAt();
+            check(hiddenNow && withLine == withoutLine && head() == unmoved,
+                  "it changes the selection as a Ctrl/Cmd+click on the clip does everywhere else");
+            sel = selectionBefore;
+            root.keyPressed(visibilityKey);
+            root.frame();
+            const juce::Point<float> slip{start.x + 2.f, start.y + 1.f};
+            canvas.mouseDown(pressAt(canvas, start, ctrl));
+            canvas.mouseDrag(dragAt(canvas, start, slip, ctrl));
+            canvas.mouseUp(dragAt(canvas, start, slip, juce::ModifierKeys::commandModifier));
+            root.frame();
+            check(canvas.clipVolumeCurveVisible(clip) && head() == unmoved && curveNow() == curveBefore,
+                  "a slip of a pixel or two under the drag threshold draws nothing either");
+            sel = selectionBefore;
+        }
     }
 
     // Auto Fades (sheet fades-1, 1; ADR-0273 d6): off by default, set for the song or for one track.

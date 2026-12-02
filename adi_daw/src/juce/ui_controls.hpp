@@ -16,6 +16,15 @@ namespace adi::settings { class AppSettings; }
 namespace adi::ui {
 class ValueEntry;
 
+// The one movement threshold for a press that may become a drag (the Arrangement's clips and time, the
+// Note Editor, the value sliders): the pointer must have moved this far from where it was pressed. JUCE's
+// own mouseWasDraggedSinceMouseDown() also turns true after a held press, so a click with a 1 px slip
+// would count as a drag.
+inline constexpr float kDragSlop = 4.f;
+inline bool movedPastSlop(const juce::MouseEvent &e) noexcept {
+    return e.position.getDistanceFrom(e.mouseDownPosition) >= kDragSlop;
+}
+
 // Numeric controls share input mechanics. Their range, presentation, units and
 // commit callbacks still belong to the control's existing owner.
 class ValueSlider : public juce::Slider, private juce::Timer {

@@ -444,10 +444,13 @@ class ArrangementCanvas final : public juce::Component,
         double tensionFrom = 0, bendSign = 1;
         float fromY = 0, drawnX = 0;
         bool added = false, changed = false, cancelled = false;
+        bool drawing = false; // a freehand stroke begun: the pointer has moved past the drag threshold
+        juce::ModifierKeys pressMods; // the press's keys and button, for a Ctrl/Cmd+click let go unmoved
         std::vector<std::pair<double, double>> drawn; // frame and dB, freehand
     };
     std::optional<CurveDrag> curveDrag_;
     bool curvePress_ = false;
+    bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
     // The curve's frames under the clip's columns and its mapping of level to height, as painted.
     struct CurveView {
         float left = 0, right = 0, top = 0, bottom = 0, unity = 0;

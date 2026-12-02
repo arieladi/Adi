@@ -7070,9 +7070,11 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
         }
         const auto frame = shown->frameAt(e.position.x);
         if (e.mods.isCommandDown()) {
+            // Ctrl/Cmd and a drag draws freehand, once the pointer has really moved; let go without
+            // moving, the press was a Ctrl/Cmd+click on the clip (mouseUp).
             drag.kind = CurveDrag::Kind::Draw;
+            drag.pressMods = e.mods;
             curveDrag_ = std::move(drag);
-            dragCurve(e);
             return true;
         }
         if (!frame || std::abs(e.position.y - shown->y(clip_volume::decibels(drag.points, *frame))) > 4.f)
@@ -7155,6 +7157,18 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
         break;
     }
     case CurveDrag::Kind::Draw: {
+        if (!d.drawing) {
+            if (!movedPastSlop(e))
+                return;
+            d.drawing = true;
+            // The stroke starts where the press was.
+            const float pressX = std::clamp(e.mouseDownPosition.x, std::max(body->left, 0.f),
+                                            std::max(body->left, body->right - 1.f));
+            if (const auto pressed = shown->frameAt(pressX)) {
+                d.drawn.emplace_back(*pressed, shown->db(std::clamp(e.mouseDownPosition.y, body->top, body->bottom)));
+                d.drawnX = pressX;
+            }
+        }
         const auto frame = shown->frameAt(x);
         if (!frame)
             return;
@@ -7519,7 +7533,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     // F exposes clip fade handles above the automation controls.
     const auto fade = !panning && !contextMenuPress_ ? fadeHandleAt(e.x, e.y) : std::nullopt;
     // A shown volume curve takes a press on its line or its points (sheet fades-3, 1); a fade's handle first.
-    curvePress_ = !panning && !fade && !contextMenuPress_ && beginCurveGesture(e);
+    curvePress_ = !skipCurvePress_ && !panning && !fade && !contextMenuPress_ && beginCurveGesture(e);
     if (curvePress_)
         return;
     if (!panning && !fade && beginAutomationTransform(e)) {
@@ -8036,6 +8050,22 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(clipVolumeCurveButtonPressed_, false))
         return;
     if (curvePress_) {
+        if (curveDrag_ && curveDrag_->kind == CurveDrag::Kind::Draw && !curveDrag_->drawing && !curveDrag_->cancelled) {
+            // A Ctrl/Cmd+click that never moved draws nothing: it toggles the clip in the selection, as a
+            // Ctrl/Cmd+click does on any clip.
+            const auto pressMods = curveDrag_->pressMods;
+            curveDrag_.reset();
+            curvePress_ = false;
+            const juce::MouseEvent press(e.source, e.mouseDownPosition, pressMods, e.pressure, e.orientation, e.rotation,
+                                         e.tiltX, e.tiltY, e.eventComponent, e.originalComponent, e.eventTime,
+                                         e.mouseDownPosition, e.mouseDownTime, e.getNumberOfClicks(), false);
+            skipCurvePress_ = true;
+            mouseDown(press);
+            skipCurvePress_ = false;
+            mouseUp(press);
+            repaint();
+            return;
+        }
         endCurveGesture();
         return;
     }
