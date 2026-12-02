@@ -792,7 +792,7 @@ class ArrangementPlayhead final : public juce::Component {
 class AutoFadesPanel final : public juce::Component {
   public:
     AutoFadesPanel(AdiRootComponent &, std::optional<std::int64_t> scope);
-    static constexpr int kWidth = 830, kHeight = 90;
+    static constexpr int kWidth = 788, kHeight = 90;
     void paint(juce::Graphics &) override;
     void resized() override;
     // What the store holds for this scope now, into the controls.
@@ -823,7 +823,7 @@ class AutoFadesPanel final : public juce::Component {
 class FadeEditorPanel final : public juce::Component {
   public:
     FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in);
-    static constexpr int kWidth = 1096, kHeight = 520;
+    static constexpr int kWidth = 1096, kHeight = 464, kTabsTop = 12;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
@@ -836,7 +836,7 @@ class FadeEditorPanel final : public juce::Component {
     // Where a point of the shape is drawn, and the curve's height at a place along it.
     juce::Point<float> pointOnScreen(const engine::FadeShapePoint &) const;
     float lineY(float x) const;
-    juce::Rectangle<float> curveArea() const noexcept { return {16.f, 80.f, 700.f, 330.f}; }
+    juce::Rectangle<float> curveArea() const noexcept { return {16.f, 48.f, 700.f, 330.f}; }
     bool done(); // write the shape; false when nothing could be
     std::size_t clipCount() const noexcept { return clips_.size(); }
     juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, cancel{"Cancel"}, doneButton{"Done"};

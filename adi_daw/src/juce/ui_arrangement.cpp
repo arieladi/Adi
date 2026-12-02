@@ -2160,33 +2160,20 @@ void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettin
     commit(next);
 }
 void AutoFadesPanel::paint(juce::Graphics &g) {
-    // The sheet's box: its title with the dot of an addition, what it is, the three switches, then the
-    // lengths and the law.
+    // The box: its title, the three switches, then the lengths and the law. The sheet's own marks (the
+    // dot of an addition, its grey notes) are the sheet's, not the product's.
     const auto r = getLocalBounds().toFloat();
     g.setColour(look::panel);
     g.fillRoundedRectangle(r, 6.f);
     g.setColour(look::outline);
     g.drawRoundedRectangle(r.reduced(.5f), 6.f, 1.f);
-    g.setColour(look::accent);
-    g.fillEllipse(11.f, 13.f, 6.f, 6.f);
     g.setColour(look::text);
     g.setFont(look::font(look::fontBody, true));
-    g.drawText("Auto Fades", 24, 8, 80, 16, juce::Justification::centredLeft);
-    g.setColour(look::textFaint);
-    g.setFont(look::font(look::fontSmall));
-    const juce::String scope = !track_ ? "for the song or for one track"
-                               : own_  ? "for this track alone"
-                                       : "for this track, which follows the song's until one is changed";
-    g.drawText("three switches: fade in, fade out, crossfade; " + scope, 104, 8, 600, 16,
-               juce::Justification::centredLeft);
+    g.drawText("Auto Fades", 12, 8, 80, 16, juce::Justification::centredLeft);
     g.setColour(look::textDim);
     g.setFont(look::font(look::fontBody));
     g.drawText("In", 12, 61, 16, 18, juce::Justification::centredLeft);
     g.drawText("Out", 96, 61, 26, 18, juce::Justification::centredLeft);
-    g.setColour(look::textFaint);
-    g.setFont(look::font(look::fontSmall));
-    g.drawText("A tiny fade at every clip edge, only while playing; never stored on the clip.", 312, 61,
-               getWidth() - 320, 18, juce::Justification::centredLeft);
 }
 void AutoFadesPanel::resized() {
     fadeInSwitch.setBounds(12, 33, 168, 18);
@@ -2294,8 +2281,8 @@ float FadeEditorPanel::lineY(float x) const {
 juce::Rectangle<float> FadeEditorPanel::tileArea(int index) const {
     const float columnX = 16.f + 718.f, columnWidth = static_cast<float>(kWidth) - columnX - 16.f;
     const float tileWidth = (columnWidth - 16.f) / 3.f;
-    return {columnX + static_cast<float>(index % 3) * (tileWidth + 8.f), 102.f + static_cast<float>(index / 3) * 74.f,
-            tileWidth, 64.f};
+    return {columnX + static_cast<float>(index % 3) * (tileWidth + 8.f),
+            curveArea().getY() + 22.f + static_cast<float>(index / 3) * 74.f, tileWidth, 64.f};
 }
 void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     dragging_.reset();
@@ -2386,27 +2373,22 @@ bool FadeEditorPanel::done() {
     return root_.submitEdits(std::move(ops));
 }
 void FadeEditorPanel::resized() {
-    fadeInTab.setBounds(16, 44, 96, 24);
-    fadeOutTab.setBounds(118, 44, 96, 24);
+    fadeInTab.setBounds(16, kTabsTop, 96, 24);
+    fadeOutTab.setBounds(118, kTabsTop, 96, 24);
     cancel.setBounds(kWidth - 232, kHeight - 40, 100, 28);
     doneButton.setBounds(kWidth - 126, kHeight - 40, 110, 28);
 }
 void FadeEditorPanel::paint(juce::Graphics &g) {
+    // The sheet's panel title and its notes (what the editor is, how it opens, how to use the curve)
+    // are the sheet's, not the product's: the editor starts at its tabs.
     const auto r = getLocalBounds().toFloat();
     g.setColour(look::panel);
     g.fillRoundedRectangle(r, 8.f);
-    g.setColour(look::field);
-    g.fillRoundedRectangle(r.withHeight(32.f).reduced(1.f), 7.f);
-    g.setColour(look::text);
-    g.setFont(look::font(look::fontHeading, true));
-    g.drawText("The fade editor", 14, 0, 300, 32, juce::Justification::centredLeft);
-    g.setColour(look::textDim);
     g.setFont(look::font(look::fontBody));
-    g.drawText("opens on a double-click on any fade", getWidth() - 414, 0, 400, 32, juce::Justification::centredRight);
     if (clips_.size() > 1) {
         g.setColour(look::textBright);
         g.drawText(juce::String(static_cast<int>(clips_.size())) + " clips selected: what you change here changes all of them",
-                   getWidth() - 616, 44, 600, 24, juce::Justification::centredRight);
+                   getWidth() - 616, kTabsTop, 600, 24, juce::Justification::centredRight);
     }
     const auto area = curveArea();
     g.setColour(look::display);
@@ -2445,14 +2427,10 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
                juce::Justification::centredLeft);
     g.drawText("silence", juce::roundToInt(area.getX()) + 8, juce::roundToInt(area.getBottom()) - 20, 80, 14,
                juce::Justification::centredLeft);
-    g.setColour(look::textDim);
-    g.setFont(look::font(look::fontBody));
-    g.drawText("As many points as you want: click the line to add one, double-click a point to remove it, drag to move. "
-               "Alt (Option) on a stretch between two points bends it.",
-               16, juce::roundToInt(area.getBottom()) + 8, 1060, 16, juce::Justification::centredLeft);
     g.setColour(look::text);
     g.setFont(look::font(look::fontBody, true));
-    g.drawText("Shape", juce::roundToInt(tileArea(0).getX()), 80, 200, 16, juce::Justification::centredLeft);
+    g.drawText("Shape", juce::roundToInt(tileArea(0).getX()), juce::roundToInt(area.getY()), 200, 16,
+               juce::Justification::centredLeft);
     for (int i = 0; i < 6; ++i) {
         const auto tile = tileArea(i);
         g.setColour(look::chooser);

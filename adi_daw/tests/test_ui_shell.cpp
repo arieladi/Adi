@@ -22653,6 +22653,23 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
               song->in.getText() == "5 ms" && song->out.getText() == "5 ms" && song->law.getText() == "Equal power" &&
               song->getWidth() == AutoFadesPanel::kWidth && song->getHeight() == AutoFadesPanel::kHeight,
           "the song's Auto Fades start off: three switches, 5 ms in and out, equal power");
+    // Nothing painted where a region should hold no text or mark: every pixel in it the same.
+    const auto blank = [](juce::Component &component, juce::Rectangle<int> region) {
+        juce::Image image(juce::Image::RGB, component.getWidth(), component.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            component.paintEntireComponent(g, true);
+        }
+        const auto first = image.getPixelAt(region.getX(), region.getY());
+        for (int y = region.getY(); y < region.getBottom(); ++y)
+            for (int x = region.getX(); x < region.getRight(); ++x)
+                if (image.getPixelAt(x, y) != first)
+                    return false;
+        return true;
+    };
+    if (song)
+        check(blank(*song, {104, 6, 470, 20}) && blank(*song, {312, 59, 260, 22}),
+              "the Auto Fades box draws none of the sheet's grey notes");
     if (song) {
         // Undo's history branches, so one step is proved by one Undo taking it back and one Redo again.
         using Fades = AutoFadeConfiguration;
@@ -22781,6 +22798,13 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     check(editor != nullptr && editor->fadeIn() && editor->clipCount() == 1 && editor->shape() == FadeEditorPanel::preset(0) &&
               editor->getWidth() == FadeEditorPanel::kWidth,
           "a double-click on a fade opens its editor, from the straight line it plays");
+    if (editor) {
+        const auto area = editor->curveArea().toNearestInt();
+        check(editor->getHeight() == FadeEditorPanel::kHeight && editor->fadeInTab.getY() == FadeEditorPanel::kTabsTop &&
+                  blank(*editor, {230, 2, 480, 40}) && blank(*editor, {16, area.getBottom() + 4, 1000, 22}) &&
+                  editor->cancel.getY() < area.getBottom() + 60,
+              "the fade editor starts at its tabs, with no sheet title or instructions, and no room left for them");
+    }
     if (editor) {
         const auto start = head();
         const auto area = editor->curveArea();
