@@ -22938,6 +22938,10 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(head() == start, "nothing is written while the editor is open");
         click(at(.3f), left);
         const auto chosen = editor->shape();
+        editor->setSide(false);
+        editor->setSide(true);
+        check(editor->shape() == chosen && head() == start,
+              "switching to Fade Out and back keeps the Fade In edits, and writes nothing");
         check(editor->done(), "Done writes the shape");
         root.frame();
         const auto shapes = current()->manualFadeShapes;
@@ -22956,7 +22960,37 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(editor && editor->shape() == chosen, "the editor opens again on the clip's own points");
         if (editor) {
             editor->setSide(false);
-            check(!editor->done() && head() == redone, "a side without a fade is refused, nothing written");
+            check(editor->done() && head() == redone, "Done with nothing changed writes nothing at all");
+            root.arrangement.showFadeEditor({clip}, true);
+            editor = root.arrangement.fadeEditorPanel();
+        }
+        if (editor) {
+            editor->setSide(false);
+            editor->setShape(FadeEditorPanel::preset(3));
+            check(!editor->done() && head() == redone, "a changed side without a fade is refused, nothing written");
+        }
+        // Both sides changed: Done writes both, one step of Undo.
+        check(document->ops().submit(fade_edits_detail::setFades(clip, std::nullopt, duration / 4, "Fade")).ok &&
+                  document->synchronise(),
+              "give the clip a fade out too");
+        root.frame();
+        const auto withOut = head();
+        root.arrangement.showFadeEditor({clip}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            editor->setShape(FadeEditorPanel::preset(4));
+            editor->setSide(false);
+            editor->setShape(FadeEditorPanel::preset(5));
+            check(editor->done(), "Done writes both sides");
+            root.frame();
+            const auto both = current()->manualFadeShapes;
+            check(head() == withOut + 1 && both && (*both)[0] == FadeEditorPanel::preset(4) &&
+                      (*both)[1] == FadeEditorPanel::preset(5) && root.undoTitle(false) == "Undo Change Fade Shape",
+                  "the fade in and the fade out edited in one opening are written together, one step of Undo");
+            check(root.command(AppCommands::Undo), "Undo both shapes");
+            root.frame();
+            const auto back = current()->manualFadeShapes;
+            check(back && (*back)[0] == chosen && (*back)[1].empty(), "one Undo takes both sides back");
         }
     }
     commands.detach(root);

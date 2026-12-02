@@ -853,7 +853,9 @@ class FadeEditorPanel final : public juce::Component {
     juce::Point<float> pointOnScreen(const engine::FadeShapePoint &) const;
     float lineY(float x) const;
     juce::Rectangle<float> curveArea() const noexcept { return {16.f, 48.f, 700.f, 330.f}; }
-    bool done(); // write the shape; false when nothing could be
+    // Write what changed on either side, in one step of Undo; nothing when nothing changed. False when
+    // a changed side has no fade on any of the clips.
+    bool done();
     std::size_t clipCount() const noexcept { return clips_.size(); }
     juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, cancel{"Cancel"}, doneButton{"Done"};
     // The six shape tiles (Linear, Equal power, Slow start, Fast start, S-curve, Steep S): a click starts
@@ -866,7 +868,10 @@ class FadeEditorPanel final : public juce::Component {
     AdiRootComponent &root_;
     std::vector<std::int64_t> clips_;
     bool in_ = true;
-    engine::FadeShape shape_;
+    engine::FadeShape shape_; // the side shown, as edited
+    // Each side as the editor opened on it, and as edited so far (the side shown is in shape_).
+    std::array<engine::FadeShape, 2> starts_, sides_;
+    bool opened_ = false;
     std::optional<std::size_t> dragging_;
     bool bending_ = false;
     double tensionFrom_ = 0, bendSign_ = 1;

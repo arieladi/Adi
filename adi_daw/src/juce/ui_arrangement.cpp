@@ -2227,10 +2227,19 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     setSide(in);
 }
 void FadeEditorPanel::setSide(bool in) {
+    // Each side keeps its own edits while the editor is open: the side left is kept, the side shown is
+    // what it was left as, or the curve it starts from.
+    if (opened_) {
+        sides_[in_ ? 0 : 1] = shape_;
+    } else {
+        starts_ = {startingShape(true), startingShape(false)};
+        sides_ = starts_;
+        opened_ = true;
+    }
     in_ = in;
     fadeInTab.setToggleState(in, juce::dontSendNotification);
     fadeOutTab.setToggleState(!in, juce::dontSendNotification);
-    shape_ = startingShape(in);
+    shape_ = sides_[in ? 0 : 1];
     dragging_.reset();
     repaint();
 }
@@ -2355,20 +2364,37 @@ void FadeEditorPanel::mouseUp(const juce::MouseEvent &) {
     bending_ = false;
 }
 bool FadeEditorPanel::done() {
+    // Both sides as they stand; only a side changed from where it started is written, both in one step
+    // of Undo, and nothing at all when neither changed.
+    sides_[in_ ? 0 : 1] = shape_;
+    const std::array<bool, 2> changed{sides_[0] != starts_[0], sides_[1] != starts_[1]};
+    if (!changed[0] && !changed[1])
+        return true;
     const auto now = root_.current();
     if (!now)
         return false;
     std::vector<OpRequest> ops;
     for (const auto &t : now->tracks)
-        for (const auto &c : t->clips)
-            if (c && c->audio && std::ranges::find(clips_, c->id) != clips_.end() &&
-                fadeHandles(*c, in_).peakTicks > fadeHandles(*c, in_).zeroTicks) {
-                auto request = fade_edits_detail::setFades(c->id, std::nullopt, std::nullopt, "Change Fade Shape");
-                request.payload[in_ ? "in" : "out"] = {{"shape", clip_fade_shapes::payload(shape_)}};
-                ops.push_back(std::move(request));
+        for (const auto &c : t->clips) {
+            if (!c || !c->audio || std::ranges::find(clips_, c->id) == clips_.end())
+                continue;
+            std::optional<OpRequest> request;
+            for (const bool fadeIn : {true, false}) {
+                const auto side = fadeIn ? 0u : 1u;
+                const auto handles = fadeHandles(*c, fadeIn);
+                if (!changed[side] || handles.peakTicks <= handles.zeroTicks)
+                    continue;
+                if (!request)
+                    request = fade_edits_detail::setFades(c->id, std::nullopt, std::nullopt, "Change Fade Shape");
+                request->payload[fadeIn ? "in" : "out"] = {{"shape", clip_fade_shapes::payload(sides_[side])}};
             }
+            if (request)
+                ops.push_back(std::move(*request));
+        }
     if (ops.empty()) {
-        root_.say(in_ ? "The selected clips have no fade in to shape." : "The selected clips have no fade out to shape.");
+        root_.say(changed[0] && changed[1] ? "The selected clips have no fades to shape."
+                  : changed[0]             ? "The selected clips have no fade in to shape."
+                                           : "The selected clips have no fade out to shape.");
         return false;
     }
     return root_.submitEdits(std::move(ops));
