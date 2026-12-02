@@ -116,8 +116,10 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
             box->applyInputSettings(panel.store);
             box->setTypedEntryOnClick(true);
             box->setScrollWheelEnabled(false);
-            // With the focus, the arrows step it: by one, or a hundredth of its range.
+            // With the focus, the arrows step it: by one, or a hundredth of its range. A click takes the
+            // focus as a click (no focus ring, focusOfChildComponentChanged); the keyboard's shows it.
             box->setWantsKeyboardFocus(true);
+            box->setMouseClickGrabsKeyboardFocus(true);
             box->setNumDecimalPlacesToDisplay(s.type == Type::Int ? 0 : 2);
             box->setColour(juce::Slider::textBoxTextColourId, look::text);
             auto *raw = box.get();
@@ -239,8 +241,14 @@ void SettingRow::resized() {
     control->setBounds(field);
 }
 void SettingRow::focusOfChildComponentChanged(FocusChangeType cause) {
-    // Marked where the keyboard put the focus, as Live 12's focus ring; a click marks nothing.
-    const bool now = control->hasKeyboardFocus(true) && cause != focusChangedByMouseClick;
+    // Marked where the keyboard put the focus, as Live 12's focus ring; a click marks nothing, nor
+    // does the focus moving inside the control a click focused (its typed entry opening and closing).
+    const bool inside = control->hasKeyboardFocus(true);
+    if (!inside)
+        clickFocus_ = false;
+    else if (cause == focusChangedByMouseClick)
+        clickFocus_ = true;
+    const bool now = inside && !clickFocus_;
     if (now != keyFocus_) {
         keyFocus_ = now;
         repaint();

@@ -70,13 +70,9 @@ const settings::AppSettings *ValueSlider::inputSettings() const {
     return settingsSource_ ? &settingsSource_() : settings_;
 }
 bool ValueSlider::isResetClick(const juce::ModifierKeys &mods) const {
-    // Live, Cubase and Bitwig share the explicit ADI value-control chords.
-    // Never rewrite their command key to the Mac's physical Control key.
-    if (const auto *settings = inputSettings()) {
-        const auto preset = settings->get("editing.modifierPreset");
-        jassert(preset == "live" || preset == "cubase" || preset == "bitwig");
-        juce::ignoreUnused(preset);
-    }
+    // Every modifier preset (Live, Cubase, Bitwig, and any later one) shares the explicit ADI
+    // value-control chords: a click asks nothing of the preset. Never rewrite their command key to the
+    // Mac's physical Control key.
     return !mods.isPopupMenu() && mods.withoutMouseButtons().getRawFlags() == juce::ModifierKeys::commandModifier;
 }
 bool ValueSlider::opensOnClick() const {

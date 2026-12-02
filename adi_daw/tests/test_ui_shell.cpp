@@ -41035,14 +41035,29 @@ int main(int argc, char **argv) {
             if (box)
                 box->grabKeyboardFocus();
             const bool marked = row->keyFocused();
-            row->focusOfChildComponentChanged(juce::Component::focusChangedByMouseClick);
-            const bool clicked = !row->keyFocused();
-            if (box)
-                box->grabKeyboardFocus();
             if (box)
                 box->giveAwayKeyboardFocus();
-            check(marked && clicked && !row->keyFocused(),
-                  "the focus the keyboard gives is marked; a click's focus and none are not");
+            const bool none = !row->keyFocused();
+            // A real click on the box, through the window's peer: press and release where it is.
+            bool clicked = false;
+            if (auto *peer = settingsHost.getPeer(); peer != nullptr && box != nullptr) {
+                const auto spot = settingsHost.getLocalPoint(box, box->getLocalBounds().getCentre()).toFloat();
+                auto time = juce::Time::currentTimeMillis();
+                const auto mouse = [&](juce::ModifierKeys mods) {
+                    juce::ModifierKeys::currentModifiers = mods;
+                    peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, spot, mods, 1.f, 0.f,
+                                           time += 1000);
+                };
+                mouse({});
+                mouse(juce::ModifierKeys::leftButtonModifier);
+                mouse({});
+                juce::ModifierKeys::currentModifiers = {};
+                clicked = box->hasKeyboardFocus(true) && !row->keyFocused();
+            }
+            if (box)
+                box->giveAwayKeyboardFocus();
+            check(marked && none && clicked && !row->keyFocused(),
+                  "the focus the keyboard gives is marked; a real click on the box takes the focus unmarked");
             settingsHost.removeChildComponent(&panel);
             settingsHost.removeFromDesktop();
         }
