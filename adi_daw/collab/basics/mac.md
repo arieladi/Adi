@@ -347,3 +347,65 @@ Not shown on this Mac:
 - The installed `~/Applications/ADI Director Test/ADI.app` is still the build from `21e5aaab6`, without this fix.
 
 PR requested · `6f54d1c502e8726e96e8002e1710f5e0e2a70124`
+
+## Director test build, 2 December 2026
+
+- **Waited for the fix to reach main.** `git merge-base --is-ancestor origin/basics/mac-permissions origin/main` returned 1 at 07:09 and in the 20-minute checks at 07:29, 07:49 and 08:09, all against main `ceab69be2`. It returned 0 at 08:29, when main reached `d8ddab5947ea80102c59e5e2dc713c75bbac1a78` (Merge pull request #862, land/basics-1202b).
+- **Commit tested:** `d8ddab5947ea80102c59e5e2dc713c75bbac1a78`, built Release, arm64, `ADI_WITH_JUCE=ON`, `ADI_WITH_PD=ON`, `ADI_ACCEPTANCE=ON`, with JUCE 9.0.5 `d60b7a780` and libpd 0.16.1 `ba0dc6326`. The build passed.
+- **Space:** deleted the 1 December test build `Build 2026-12-01` (5.8 GiB). Its CTest logs, XML and `proofs/` are in `Previous Test Reports 2026-12-01`. The settings folders and the director's songs were not touched.
+
+### Signing: the hardened runtime needs a second entitlement
+
+Signed as asked, with the hardened runtime and only `com.apple.security.device.audio-input`, ADI would load no plug-ins. A small host that only `dlopen`s, signed ad hoc three ways, shows it:
+
+| Signature | Surge XT (VST3) | Vital (CLAP) | ADI's test VST3 |
+|---|---|---|---|
+| ad hoc, no hardened runtime | loaded | loaded | loaded |
+| hardened runtime, audio-input only | **refused**: code signature not valid for use in process | **refused** | **refused** |
+| hardened runtime, audio-input + `com.apple.security.cs.disable-library-validation` | loaded | loaded | loaded |
+
+- **Fix, with its test:** branch `basics/mac-plugin-signing`, commit `3357e9dd36fc1395795393b7c56fd4851496e394`, based on `basics/mac-permissions` `6f54d1c5` and pushed.
+  - It adds `com.apple.security.cs.disable-library-validation` to `HARDENED_RUNTIME_OPTIONS`.
+  - New test `adi_ui_hardened_plugin_load_tests`: a loader signed with `--options runtime` and the generated `adi_app.entitlements` must load the fixture VST3. It passes. With the audio-input entitlement alone it prints `REFUSED` and exits 1.
+  - `adi_ui_shell_tests` and the three bundle checks pass on that branch.
+  - It is not on main yet. **PR requested · `3357e9dd36fc1395795393b7c56fd4851496e394`**
+- **The director's app is signed with both keys.** The entitlements were main's `adi_app.entitlements` plus `disable-library-validation`, kept at `~/Applications/ADI Director Test/ADI.entitlements`. `adi_plugin_scanner` was signed first, then the app, each `codesign --force --sign - --options runtime --entitlements ADI.entitlements`.
+  - Both show `flags=0x10002(adhoc,runtime)` and both entitlements, and `codesign --verify --deep --strict` passes.
+  - The installed, hardened `adi_plugin_scanner --scan` read Surge XT (VST3) and Vital (CLAP) normally, with exit 0.
+
+### App
+
+- **Installed:** `~/Applications/ADI Director Test/ADI.app` replaced the 1 December app. arm64, 67,414,180 bytes (64.3 MiB). Not launched.
+- **Settings folder:** `Info.plist` `LSEnvironment` sets `ADI_HOME` to `~/Applications/ADI Director Test/Director Data 2026-12-02`, created empty. `Director Data 2026-11-30`, `Director Data 2026-12-01` and `Permission Test Data 2026-12-01` were left as they were.
+- **For the director:** open that `ADI.app` from Finder (or `open ~/Applications/"ADI Director Test/ADI.app"` in a new Terminal window), and quit any other ADI first. It opens with `Director Data 2026-12-02` by itself.
+  - On first launch, macOS can ask three times. Allow each:
+    1. **Microphone**, needed to record.
+    2. **Local Network**, for Ableton Link and network plug-in servers.
+    3. **Documents**: ADI checks this only when it runs without its own settings folder, so this copy, which runs with one, should not ask.
+  - Songs saved by builds before format 1.24 are upgraded on first open, after a copy `Before upgrade from 1.<n>-<time>.adi` is written beside them.
+
+### Headless suite
+
+`ctest -LE performance --parallel 8` ran 403 suites, the 2 `performance` suites excluded. Before the run I deleted the build's object files and static libraries. I also deleted the build-tree `ADI.app`, then put back a copy of the installed one (the same binary, re-signed) for the bundle checks and the Export probes.
+
+**398 passed, 5 failed** (294 s):
+
+| Suite | Its message |
+|---|---|
+| `adi_audiogridder_transport_tests` | `subprocess.TimeoutExpired: … adi_audiogridder_transport_tests 1 duplicate-binding timed out after 2 seconds` |
+| `adi_remote_session_tests` | `Catalogue runtime could not be loaded for the render. server #7: Fixture: Catalogue runtime [clap] uid org.adi.catalogue.runtime: server plug-in VST3-12ab: TCP operation timed out` · `render` exit status 1 |
+| `adi_remote_tcp_playback_tests` | `actual = messages.get(timeout=8)` → `_queue.Empty` |
+| `adi_native_plugin_transport_tests` | `subprocess.TimeoutExpired: … adi_native_plugin_transport_tests 1 loopback timed out after 2 seconds` |
+| `adi_native_plugin_host_tests` | `Native host test [clap] uid org.adi.test.native-host: server plug-in org.adi.test.native-host: TCP operation timed out` · `client` exit status 1 |
+
+Rerun one at a time, **all 5 passed** (0.06–0.66 s).
+
+These five loopback-TCP suites failed the same way in the first parallel run of 1 December's fresh build, and passed alone then too. Only the first parallel run of newly built programs has failed them, on both days. A first-contact network check of each new binary would fit, but I have not proved it.
+
+All acceptance suites passed. So did the microphone-permission checks now on main (`adi_ui_shell_tests`, `adi_ui_microphone_usage_tests`, `adi_ui_local_network_usage_tests`, `adi_ui_audio_input_entitlement_tests`).
+
+### After
+
+I deleted the test programs. The logs are in `~/Applications/ADI Director Test/Test Reports 2026-12-02`: `ctest-full.log`/`.xml`, `ctest-rerun.log`/`.xml`, the build, configure and fetch logs.
+
+**Free disk after: 16.5 GiB.**
