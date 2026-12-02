@@ -482,9 +482,18 @@ void testUpgradeRequiresSafetyCopy() {
     const auto before = readFile(p);
     fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::remove);
     StoreError error{};
-    const auto result = Store::open(p, error);
+    {
+        // No safety copy can be made here, so no upgrade runs: the project
+        // opens read-only (ADR-0278 d4) and Save As keeps changes.
+        const auto result = Store::open(p, error);
+        check(result && result->readOnly() && !result->upgradedFromMinor() && error == StoreError::Ok,
+              "open shows the older project read-only instead of upgrading it");
+    }
+    StoreError writerError{};
+    const auto writer = Store::openForHeadlessApply(p, writerError);
     fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::add);
-    check(!result && error == StoreError::MigrationBackupFailed, "open explains why it cannot make a safety copy");
+    check(!writer && writerError == StoreError::MigrationBackupFailed,
+          "a headless writer explains why it cannot make a safety copy");
     check(readFile(p) == before, "the original project stays byte-for-byte unchanged");
 }
 #endif

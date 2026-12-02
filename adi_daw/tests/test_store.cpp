@@ -337,9 +337,22 @@ void testWalWithoutSharedIndexOnProtectedStorage() {
               protectedMessage.find("journal") != std::string::npos,
           "a protected WAL without its shared index reports the folder's journal restriction");
     check(fs::exists(wal) && !fs::exists(shm), "the protected project and its WAL are left alone");
-    auto closedRefused = Store::open(closed, error);
-    check(!closedRefused && std::string(toString(error)).find("folder") != std::string::npos,
-          "a writable project in a folder that refuses new files explains why it cannot open for writing");
+    const auto closedBytes = fs::file_size(closed);
+    {
+        // ADR-0278 d4: such a project opens read-only (the window says it is
+        // write-protected and offers Save As) instead of not opening at all.
+        auto closedReadOnly = Store::open(closed, error);
+        check(closedReadOnly && closedReadOnly->readOnly() && error == StoreError::Ok &&
+                  closedReadOnly->db().execAndGet("SELECT count(*) FROM project").getInt() >= 0,
+              "a writable project in a folder that refuses new files opens read-only");
+        check(closedReadOnly && closedReadOnly->close() && fs::file_size(closed) == closedBytes &&
+                  !fs::exists(folder / "Closed.adi-wal") && !fs::exists(folder / "Closed.adi-shm"),
+              "the read-only project leaves its file and folder unchanged");
+        closedReadOnly.reset();
+        auto headless = Store::openForHeadlessApply(closed, error);
+        check(!headless && std::string(toString(error)).find("folder") != std::string::npos,
+              "a headless writer still explains why that folder refuses writing");
+    }
 
     fs::permissions(folder, fs::perms::owner_write, fs::perm_options::add);
     auto readable = Store::open(project, error);
