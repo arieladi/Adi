@@ -123,8 +123,15 @@ int createLockAsChild(const fs::path& directory, std::string_view startMicros) {
     const auto start = system_clock::time_point(microseconds(std::stoll(std::string(startMicros))));
     while (system_clock::now() < start) {
     }
+#if defined(_WIN32)
+    // Windows takes this lock the way the agent log does: a queued wait on the
+    // native file lock, which a sibling holding it delays but never fails.
+    if (adi::control::detail::waitForPrivateFileLock(directory / "contended.sqlite", true, std::chrono::seconds(5)))
+        return 0;
+#else
     const auto attempt = adi::control::detail::lockPrivateFile(directory / "contended.sqlite", true);
     if (attempt.lock || attempt.busy) return 0;
+#endif
     const int error = errno;
     std::printf("the lock could not be opened: errno %d (%s)\n", error,
                 std::generic_category().message(error).c_str());
