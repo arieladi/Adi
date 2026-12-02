@@ -1588,9 +1588,12 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
                                !control.pinnedProject && !observer.pinnedProject;
     const auto captures = pinBackground ? captureBackgroundProjects(jobs_, control.stop)
                                         : std::map<fs::path, BackgroundProjectCapture>{};
-    // A run-wide stop cancels every staged member until the first native
-    // delivery succeeds. Without a run stop, members still settle one at a time.
-    const bool defer = control.stop.stop_possible() && pending.size() > 1;
+    // Every run has a run-wide stop: the admission above makes it the heavy
+    // job's, which the registry's Cancel fires even when the caller supplied
+    // no token. So a batch always stages its members, and that stop cancels
+    // every staged member until the first native delivery succeeds. A single
+    // member settles as it finishes.
+    const bool defer = pending.size() > 1;
     detail::DeferredDelivery::Reservations reservations;
     std::vector<detail::DeferredDelivery> deferred(defer ? pending.size() : 0);
     const auto settle = [&](Entry& entry, std::size_t index) {
