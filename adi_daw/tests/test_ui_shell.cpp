@@ -28890,6 +28890,8 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
                                                       root.reader().meters());
         auto &progressPage = *modalPage;
         AudioExportWindow progressWindow(std::move(modalPage), &root, false);
+        check(progressWindow.tooltips().getParentComponent() == &progressPage,
+              "the export window has tooltips of its own, so a line that cannot be ticked says why");
         int closeRequests = 0;
         progressWindow.onClose = [&] { ++closeRequests; progressPage.showCancelling(); };
         progressWindow.setVisible(true);

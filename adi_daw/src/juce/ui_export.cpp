@@ -1142,6 +1142,9 @@ AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Com
     setResizable(false, false);
     auto *content = page.release();
     setContentOwned(content, true);
+    // A child of the page, as a window takes no children but its content; it shows tips only for what is in
+    // this window (JUCE matches the pointer's window), so the project window's own tips are unchanged.
+    tooltips_ = std::make_unique<juce::TooltipWindow>(content);
     if (native) {
         centreAroundComponent(owner, getWidth(), getHeight());
         // The advanced side is 1872 wide: the window centres again on ADI's and stays on that screen.
