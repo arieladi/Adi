@@ -15,12 +15,21 @@ struct ConfirmedExportDestination {
 };
 [[nodiscard]] ConfirmedExportDestination confirmExportDestination(const std::filesystem::path&);
 
+// Test support: a null hook uses the real OS. Forcing the hard link to fail
+// takes the path a volume without hard links takes (exFAT, FAT32, many SMB).
+struct ExportDestinationHooks {
+    std::error_code (*createRecoveryLink)(const std::filesystem::path& existing,
+                                          const std::filesystem::path& link) = nullptr;
+};
+
 // One app export, possibly several files. Render into private folders first.
 // The OS Trash callback is supplied by the window. Cancel or failure restores
 // the old output without overwriting anything another writer put at its path.
+// The old output is kept as a hard link (same file), or as a private copy with
+// its modification time on a volume that has no hard links.
 class ExportDestinationTransaction {
 public:
-    explicit ExportDestinationTransaction(std::filesystem::path directory);
+    explicit ExportDestinationTransaction(std::filesystem::path directory, ExportDestinationHooks = {});
     ~ExportDestinationTransaction();
     ExportDestinationTransaction(const ExportDestinationTransaction&) = delete;
     ExportDestinationTransaction& operator=(const ExportDestinationTransaction&) = delete;
@@ -43,6 +52,9 @@ private:
         std::error_code rollbackError{};
     };
     std::filesystem::path directory_, stage_, recovery_;
+    ExportDestinationHooks hooks_;
+    // Set when the former output was copied because the link was refused.
+    std::optional<media::FileRevision> recoveryCopy_;
     std::shared_ptr<media::ProjectFileLease> stageOwner_;
     std::optional<ConfirmedExportDestination> replacement_;
     std::vector<std::filesystem::path> jobDirectories_;
