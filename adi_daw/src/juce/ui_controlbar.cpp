@@ -15,27 +15,39 @@ namespace adi::ui {
 namespace {
 using G = BarItem::Glyph;
 enum class VolumeTarget { Metronome, Cue };
-using OpenVolumeEditor = std::function<void(std::unique_ptr<juce::TextEditor>)>;
+// The level's slider. A double-click types a value in place, as the row's Enter does; it is not a reset here
+// (Delete and Ctrl/Cmd+click are).
+class LevelSlider final : public ValueSlider {
+  public:
+    void mouseDoubleClick(const juce::MouseEvent &event) override {
+        if (event.mods.isPopupMenu() || !isEnabled())
+            return;
+        // Enter's own path: it drops what the first click left pending, then opens typed entry.
+        (void)keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+    }
+};
 
+// A level row of the Metronome menu: the Metronome level or Cue Volume. Its value is dragged, stepped or typed
+// in the row itself, as Live does; the menu stays open and no other window opens. The menu's window takes no
+// keyboard focus, so it hands the row the keys while the row is highlighted, and the row passes them on to
+// its own field while a value is being typed.
 class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
   public:
-    MetronomeVolumeRow(AdiRootComponent &root, VolumeTarget target, double level, OpenVolumeEditor openEditor)
+    MetronomeVolumeRow(AdiRootComponent &root, VolumeTarget target, double level)
         : CustomComponent(false), shown_(level), steps_(target == VolumeTarget::Metronome) {
         const bool cue = target == VolumeTarget::Cue;
         const char *title = cue ? "Cue Volume" : "Metronome";
-        const double floor = cue ? kCueFloorDb : kMetronomeMinLevelDb;
-        const double ceiling = cue ? kCueTopDb : kMetronomeMaxLevelDb;
+        floor_ = cue ? kCueFloorDb : kMetronomeMinLevelDb;
+        ceiling_ = cue ? kCueTopDb : kMetronomeMaxLevelDb;
         label_.setText(title, juce::dontSendNotification);
         label_.setColour(juce::Label::textColourId, look::text);
         slider_.setTitle(title);
         slider_.setSliderStyle(juce::Slider::LinearHorizontal);
         slider_.setTextBoxStyle(juce::Slider::TextBoxRight, true, 60, 22);
-        slider_.setRange(floor, ceiling, .01);
+        slider_.setRange(floor_, ceiling_, .01);
         slider_.setSkewFactor(2.27);
         slider_.setSliderSnapsToMousePosition(false);
         slider_.enableValueEdits(0., 1.);
-        slider_.setTypedEntryOnClick(true);
-        slider_.setAllowsFocuslessClickEntry(true);
         slider_.applyInputSettings(root.commandSettings());
         // The click's floor is silence (ADR-0278 d12), so it reads -inf as Cue Volume's does.
         slider_.textFromValueFunction = [cue](double db) {
@@ -43,17 +55,17 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
                 return db <= kCueFloorDb ? juce::String("-inf") : juce::String(db, 1) + " dB";
             return db <= kMetronomeMinLevelDb ? juce::String("-inf dB") : juce::String(db, 1) + " dB";
         };
-        slider_.setValue(std::max(floor, level), juce::dontSendNotification);
+        slider_.setValue(std::max(floor_, level), juce::dontSendNotification);
         shown_ = slider_.getValue();
         const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root);
-        const auto write = [safe, cue](double db, bool undoable) {
+        write_ = [safe, cue](double db, bool undoable) {
             return safe && (cue ? safe->setCueVolume(db, undoable) : safe->setMetronomeLevel(db));
         };
-        const auto commit = [this, write] {
+        const auto commit = [this] {
             const double db = slider_.getValue();
             if (std::abs(shown_ - db) < 1e-9)
                 return;
-            if (write(db, slider_.isDiscreteEdit()))
+            if (write_(db, slider_.isDiscreteEdit()))
                 shown_ = db;
             else
                 slider_.setValue(shown_, juce::dontSendNotification);
@@ -63,48 +75,35 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
             if (!slider_.isValueDragging() && !slider_.isDiscreteEdit())
                 commit();
         };
-        slider_.onValueEntry = [this, title, floor, ceiling, write, openEditor = std::move(openEditor)](juce::juce_wchar first) {
-            auto editor = std::make_unique<juce::TextEditor>();
-            auto *field = editor.get();
-            field->setTitle(title);
-            field->setSize(180, 32);
-            field->setIndents(6, 4);
-            field->setJustification(juce::Justification::centred);
-            field->setText(first == 0 ? slider_.getTextFromValue(shown_) : juce::String::charToString(first), false);
-            field->setSelectAllWhenFocused(first == 0);
-            field->moveCaretToEnd();
-            const auto dismiss = [field] {
-                if (auto *window = field->findParentComponentOfClass<juce::DialogWindow>())
-                    window->exitModalState(0);
-                else
-                    field->setVisible(false);
-            };
-            field->onEscapeKey = dismiss;
-            field->onReturnKey = [field, dismiss, floor, ceiling, write] {
-                auto input = field->getText().trim();
-                if (input.endsWithIgnoreCase("dB"))
-                    input = input.dropLastCharacters(2).trim();
-                const auto db = input.equalsIgnoreCase("-inf") ? std::optional{floor} : valueNumber(input);
-                if (db && write(std::clamp(*db, floor, ceiling), true))
-                    dismiss();
-                else
-                    field->selectAll();
-            };
-            openEditor(std::move(editor));
-        };
+        slider_.onValueEntry = [this](juce::juce_wchar first) { beginEntry(first); };
+        entry_.setTitle(title);
+        entry_.setJustification(juce::Justification::centred);
+        entry_.setIndents(4, 2);
+        entry_.setFont(look::font(look::fontBody));
         addAndMakeVisible(label_);
         addAndMakeVisible(slider_);
+        addChildComponent(entry_);
     }
     void getIdealSize(int &width, int &height) override {
         width = 284;
         height = 30;
     }
-    // The row's value keys, as on any value field: Enter and a typed character open entry, Delete
-    // resets, and on the Metronome level Up and Down (Shift finer) step it. Other keys stay the
-    // menu's. Cue Volume's arrows still move through the menu: whether its changes are undo steps
-    // waits for a reading in Live.
+    // The row's value keys, as on any value field: Enter and a typed character open typed entry in the row,
+    // Delete resets, and on the Metronome level Up and Down (Shift finer) step it. Other keys stay the menu's.
+    // Cue Volume's arrows still move through the menu: whether its changes are undo steps waits for a reading
+    // in Live. While a value is being typed every key is the field's: Enter keeps it, Escape leaves it (and
+    // the menu open).
     bool keyPressed(const juce::KeyPress &key) override {
         const auto code = key.getKeyCode();
+        if (entry_.isVisible()) {
+            if (code == juce::KeyPress::returnKey)
+                finishEntry();
+            else if (code == juce::KeyPress::escapeKey)
+                entry_.setVisible(false);
+            else
+                (void)entry_.keyPressed(key);
+            return true;
+        }
         const auto mods = key.getModifiers();
         const bool step = steps_ && (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) &&
                           !mods.isAltDown() && !mods.isCtrlDown() && !mods.isCommandDown();
@@ -115,10 +114,43 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         auto bounds = getLocalBounds().reduced(8, 2);
         label_.setBounds(bounds.removeFromLeft(112));
         slider_.setBounds(bounds);
+        entry_.setBounds(bounds.reduced(0, 2));
     }
+
   private:
+    // Typed entry, in the row: the value as it reads (all of it selected, so typing replaces it), or the
+    // character that started it.
+    void beginEntry(juce::juce_wchar first) {
+        entry_.setText(first == 0 ? slider_.getTextFromValue(shown_) : juce::String::charToString(first), false);
+        entry_.setVisible(true);
+        if (first == 0)
+            entry_.selectAll();
+        else
+            entry_.moveCaretToEnd();
+    }
+    void finishEntry() {
+        auto input = entry_.getText().trim();
+        if (input.endsWithIgnoreCase("dB"))
+            input = input.dropLastCharacters(2).trim();
+        const auto db = input.equalsIgnoreCase("-inf") ? std::optional{floor_} : valueNumber(input);
+        if (!db) {
+            entry_.selectAll();
+            return;
+        }
+        const double value = std::clamp(*db, floor_, ceiling_);
+        if (!write_(value, true)) {
+            entry_.selectAll();
+            return;
+        }
+        entry_.setVisible(false);
+        slider_.setValue(value, juce::dontSendNotification);
+        shown_ = slider_.getValue();
+    }
     juce::Label label_;
-    ValueSlider slider_;
+    LevelSlider slider_;
+    juce::TextEditor entry_;
+    std::function<bool(double, bool)> write_;
+    double floor_ = 0., ceiling_ = 0.;
     double shown_;
     bool steps_;
 };
@@ -851,30 +883,9 @@ juce::PopupMenu TransportBar::metronomeMenu() const {
     }
     if (current) {
         menu.addSeparator();
-        const auto openEditor = [safe, show = onMetronomeValueEntry](std::unique_ptr<juce::TextEditor> field) {
-            if (show) {
-                show(std::move(field));
-            } else if (safe) {
-                // PopupMenu does not transfer keyboard focus to its custom rows.
-                juce::PopupMenu::dismissAllActiveMenus();
-                juce::DialogWindow::LaunchOptions dialog;
-                dialog.dialogTitle = field->getTitle();
-                auto *editor = field.get();
-                dialog.content.setOwned(field.release());
-                dialog.componentToCentreAround = safe->getTopLevelComponent();
-                dialog.associatedComponent = safe->getTopLevelComponent();
-                dialog.escapeKeyTriggersCloseButton = true;
-                dialog.useNativeTitleBar = true;
-                dialog.resizable = false;
-                if (auto *window = dialog.launchAsync()) {
-                    window->setLookAndFeel(&look::liveLook());
-                    focusIfShowing(*editor);
-                }
-            }
-        };
-        menu.addCustomItem(100, std::make_unique<MetronomeVolumeRow>(root_, VolumeTarget::Metronome, options.levelDb, openEditor),
+        menu.addCustomItem(100, std::make_unique<MetronomeVolumeRow>(root_, VolumeTarget::Metronome, options.levelDb),
                            nullptr, "Metronome");
-        menu.addCustomItem(101, std::make_unique<MetronomeVolumeRow>(root_, VolumeTarget::Cue, current->cue.volumeDb, openEditor),
+        menu.addCustomItem(101, std::make_unique<MetronomeVolumeRow>(root_, VolumeTarget::Cue, current->cue.volumeDb),
                            nullptr, "Cue Volume");
     }
     return menu;

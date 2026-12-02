@@ -101,7 +101,6 @@ class TransportBar final : public juce::Component {
     // Refreshes the live fields: the tempo, the position, the transport's state.
     void refresh();
     juce::PopupMenu metronomeMenu() const;
-    std::function<void(std::unique_ptr<juce::TextEditor>)> onMetronomeValueEntry;
     struct CpuLoad {
         float current, average;
         bool missedDeadline = false, deviceReset = false;

@@ -23871,8 +23871,23 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     // JUCE snaps to a hundredth of a dB. Fused arithmetic can round the same
     // step slightly differently, so compare well below the slider interval.
     const auto sameLevel = [](double actual, double expected) { return std::abs(actual - expected) < 1e-9; };
-    std::unique_ptr<juce::TextEditor> levelEntry;
-    bar.onMetronomeValueEntry = [&](std::unique_ptr<juce::TextEditor> editor) { levelEntry = std::move(editor); };
+    // The level rows type in place, in the row (Live types in place; no sheet shows another window): the menu's
+    // window hands the highlighted row its keys, as these calls do. The row's own field, never a dialog.
+    const auto entryOf = [](juce::Component *row) -> juce::TextEditor * {
+        if (row)
+            for (auto *child : row->getChildren())
+                if (auto *field = dynamic_cast<juce::TextEditor *>(child))
+                    return field;
+        return nullptr;
+    };
+    const auto typeInto = [](juce::Component &row, const char *text) {
+        bool taken = true;
+        for (const char *c = text; *c; ++c)
+            taken = row.keyPressed(juce::KeyPress(*c, {}, static_cast<juce::juce_wchar>(*c))) && taken;
+        return taken;
+    };
+    const auto enter = juce::KeyPress(juce::KeyPress::returnKey);
+    const auto escape = juce::KeyPress(juce::KeyPress::escapeKey);
     const auto volumeMenu = bar.metronomeMenu();
     auto *slider = volumeSlider(volumeMenu, "Cue Volume");
     auto *clickLevel = volumeSlider(volumeMenu, "Metronome");
@@ -23897,44 +23912,54 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     if (clickLevel && slider) {
         const auto clickRow = menuItem(volumeMenu, "Metronome").customComponent;
         const auto cueRow = menuItem(volumeMenu, "Cue Volume").customComponent;
-        check(clickRow && clickRow->keyPressed(juce::KeyPress('-', {}, '-')) && levelEntry && levelEntry->getText() == "-",
-              "typing a metronome value opens the keyboard entry panel outside the menu");
-        if (levelEntry) {
-            levelEntry->setText("-5.5 dB", false);
-            levelEntry->onReturnKey();
-            check(sameLevel(stored().metronomeOptions.levelDb, -5.5) &&
-                      sameLevel(readCueSettings(document->store()).volumeDb, -12.) &&
-                      root.undoTitle(false) == "Undo Change Metronome Level",
-                  "typing changes the click level independently in one undo step");
-            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
-                  "one Undo restores the metronome level");
-        }
+        auto *clickEntry = entryOf(clickRow.get());
+        check(clickRow && clickEntry && !clickEntry->isVisible(), "the click level's row holds its own entry field, hidden");
+        // A single click is no typed entry: it opens nothing.
+        const auto middle = clickLevel->getLocalBounds().getCentre().toFloat();
+        clickLevel->mouseDown(pressAt(*clickLevel, middle, juce::ModifierKeys::leftButtonModifier));
+        clickLevel->mouseUp(pressAt(*clickLevel, middle));
+        check(clickEntry && !clickEntry->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "a single click on the level opens no entry and changes nothing");
+        // A double-click types in place, the value as it reads, all of it chosen.
+        clickLevel->mouseDoubleClick(pressAt(*clickLevel, middle, juce::ModifierKeys::leftButtonModifier));
+        check(clickEntry && clickEntry->isVisible() && clickEntry->getText() == "0.0 dB" &&
+                  clickEntry->getHighlightedText() == "0.0 dB" && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "a double-click opens typed entry in the row, with the value chosen, and resets nothing");
+        check(clickRow->keyPressed(escape) && clickEntry && !clickEntry->isVisible(),
+              "Escape leaves the typed entry and is not passed to the menu, which stays open");
+        check(typeInto(*clickRow, "-5.5 dB") && clickEntry && clickEntry->isVisible() &&
+                  clickEntry->getText() == "-5.5 dB",
+              "typing a metronome value types into the row's own field");
+        check(clickRow->keyPressed(enter) && clickEntry && !clickEntry->isVisible() &&
+                  sameLevel(stored().metronomeOptions.levelDb, -5.5) &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -12.) &&
+                  sameLevel(clickLevel->getValue(), -5.5) &&
+                  root.undoTitle(false) == "Undo Change Metronome Level",
+              "Enter keeps it: the click level alone changes, in one undo step, and the row shows it");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "one Undo restores the metronome level");
         // The floor is silence (ADR-0278 d12): it reads -inf dB, and -inf typed is the floor.
         check(clickLevel->getTextFromValue(kMetronomeMinLevelDb) == "-inf dB" &&
                   clickLevel->getTextFromValue(-5.5) == "-5.5 dB",
               "the click level reads -inf dB at its floor");
-        levelEntry.reset();
-        check(clickRow && clickRow->keyPressed(juce::KeyPress('-', {}, '-')) && levelEntry,
-              "typing opens the click level's entry again");
-        if (levelEntry) {
-            levelEntry->setText("-inf", false);
-            levelEntry->onReturnKey();
-            check(sameLevel(stored().metronomeOptions.levelDb, kMetronomeMinLevelDb) &&
-                      root.undoTitle(false) == "Undo Change Metronome Level",
-                  "typed -inf sets the click level to its floor, silence, in one undo step");
-            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
-                  "one Undo restores the level after -inf");
-        }
-        levelEntry.reset();
-        // Up and Down step the level as on any value field, a dB a press, each one undo step;
-        // they do not move the menu's highlight.
-        if (clickRow) {
-            check(clickRow->keyPressed(juce::KeyPress(juce::KeyPress::upKey)) &&
-                      sameLevel(stored().metronomeOptions.levelDb, 1.) && !levelEntry &&
+        check(typeInto(*clickRow, "-inf") && clickRow->keyPressed(enter) &&
+                  sameLevel(stored().metronomeOptions.levelDb, kMetronomeMinLevelDb) &&
+                  clickLevel->getTextFromValue(clickLevel->getValue()) == "-inf dB" &&
+                  root.undoTitle(false) == "Undo Change Metronome Level",
+              "typed -inf sets the click level to its floor, silence, in one undo step, and the row reads -inf dB");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "one Undo restores the level after -inf");
+        // Up and Down step the level as on any value field, a dB a press, each one undo step; they do not
+        // move the menu's highlight. A menu opened again reads the level as it is now.
+        root.frame();
+        const auto reopened = bar.metronomeMenu();
+        if (const auto row = menuItem(reopened, "Metronome").customComponent) {
+            check(row->keyPressed(juce::KeyPress(juce::KeyPress::upKey)) &&
+                      sameLevel(stored().metronomeOptions.levelDb, 1.) && !entryOf(row.get())->isVisible() &&
                       root.undoTitle(false) == "Undo Change Metronome Level",
                   "Up raises the click level by a dB in one undo step");
-            check(clickRow->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
-                      clickRow->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+            check(row->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                      row->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
                       sameLevel(stored().metronomeOptions.levelDb, -1.),
                   "Down lowers it a dB a press");
             check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
@@ -23942,13 +23967,15 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                       root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
                   "each step is one Undo");
         }
-        levelEntry.reset();
-        check(cueRow && cueRow->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && levelEntry,
-              "Enter opens typed Cue Volume in the keyboard panel");
-        if (levelEntry) {
-            levelEntry->setText("-8", false);
-            levelEntry->onEscapeKey();
-            check(sameLevel(readCueSettings(document->store()).volumeDb, -12.), "Escape cancels Cue Volume entry");
+        auto *cueEntry = entryOf(cueRow.get());
+        check(cueRow && cueRow->keyPressed(enter) && cueEntry && cueEntry->isVisible() &&
+                  cueEntry->getText() == "-12.0 dB",
+              "Enter opens typed Cue Volume in its row");
+        if (cueEntry) {
+            cueEntry->setText("-8", false);
+            check(cueRow->keyPressed(escape) && !cueEntry->isVisible() &&
+                      sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+                  "Escape cancels Cue Volume entry");
         }
         check(slider->keyPressed(juce::KeyPress(juce::KeyPress::backspaceKey)) &&
                   sameLevel(readCueSettings(document->store()).volumeDb, 0.) &&
@@ -23956,7 +23983,6 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                   sameLevel(readCueSettings(document->store()).volumeDb, -12.),
               "the Cue Volume reset is undoable through the shared value control");
     }
-    bar.onMetronomeValueEntry = {};
 
     // Loop Selection (Ctrl/Cmd+L, manual 6.6) over a time selection from bar 3 to bar 5.
     sel.track = 2;
