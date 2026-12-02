@@ -379,6 +379,8 @@ add_library(adi_core STATIC
     src/adi/row_capture.cpp
     src/juce/builtin_host.cpp
     src/juce/builtin_values.cpp
+    src/adi/track_audio_input.cpp
+    src/adi/track_audio_output.cpp
     src/adi/track_recording.cpp
     src/adi/row_capture.cpp
     src/adi/row_capture.cpp
@@ -803,6 +805,8 @@ add_test(NAME adi_ops_tests COMMAND adi_ops_tests)
 
 add_executable(adi_track_delete_tests tests/test_track_delete.cpp)
 target_link_libraries(adi_track_delete_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_track_delete_tests PRIVATE
+    ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 add_test(NAME adi_track_delete_tests COMMAND adi_track_delete_tests)
 
 add_executable(adi_history_move_tests tests/test_history_move.cpp)
@@ -1394,6 +1398,7 @@ add_test(NAME adi_metronome_clicks_tests COMMAND adi_metronome_clicks_tests)
 
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_session_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 add_test(NAME adi_session_tests COMMAND adi_session_tests)
 add_executable(adi_external_tempo_tests tests/test_external_tempo.cpp)
 target_link_libraries(adi_external_tempo_tests PRIVATE adi_core adi_warnings)

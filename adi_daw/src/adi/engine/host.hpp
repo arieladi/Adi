@@ -181,6 +181,7 @@ public:
     /// head or tail -- a clip reader pushing into `inputFor`, or a device
     /// chain being registered. Same lifetime warning as `currentGraph`.
     [[nodiscard]] RealizedGraph* current() const noexcept { return live_; }
+    [[nodiscard]] std::uint64_t currentGeneration() const noexcept { return pub_.publishedSeq(); }
 
     /// Applied to each graph as it is built. Kept on the host because it
     /// outlives any one graph (ADR-0088).
@@ -276,9 +277,15 @@ public:
         /// publication. A successful slice applies its clock exactly once.
         bool process(const AudioIo&, std::span<const std::int64_t> excludedTracks = {}) noexcept;
         bool copyMainOutput(const AudioIo&) const noexcept;
+        [[nodiscard]] bool hasTrackRecordingTap(const rows::TrackAudioInput&,
+                                                std::span<const std::int64_t> receivers) const noexcept;
+        bool copyTrackRecordingTap(const rows::TrackAudioInput&, std::span<const std::int64_t> receivers,
+                                  const AudioIo&) const noexcept;
     private:
         friend class GraphHost;
         explicit RenderBlock(GraphHost&) noexcept;
+        [[nodiscard]] NodeId trackRecordingTapNode(const rows::TrackAudioInput&,
+                                                   std::span<const std::int64_t> receivers) const noexcept;
         GraphHost& host_;
         const PublishedGraph* snapshot_ = nullptr;
         std::uint64_t serial_ = 0;

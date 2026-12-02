@@ -84,6 +84,27 @@ bool Graph::connectTrackRoute(NodeId from, NodeId to, Bus bus, std::int64_t sour
     return true;
 }
 
+bool Graph::wouldCycle(NodeId from, NodeId to) const {
+    const auto n = static_cast<NodeId>(slots_.size());
+    if (from < 0 || from >= n || to < 0 || to >= n) return true;
+    std::vector<bool> visited(slots_.size());
+    std::vector<NodeId> upstream{from};
+    visited[static_cast<std::size_t>(from)] = true;
+    for (std::size_t i = 0; i < upstream.size(); ++i) {
+        if (upstream[i] == to) return true;
+        const auto& slot = slots_[static_cast<std::size_t>(upstream[i])];
+        for (const auto* bus : {&slot.inputs, &slot.sidechains})
+            for (const auto node : *bus) {
+                const auto index = static_cast<std::size_t>(node);
+                if (!visited[index]) {
+                    visited[index] = true;
+                    upstream.push_back(node);
+                }
+            }
+    }
+    return false;
+}
+
 bool Graph::pushInputEvent(NodeId to, const Event& e) {
     if (to < 0 || to >= static_cast<NodeId>(slots_.size())) return false;
     return slots_[static_cast<std::size_t>(to)].events.push(e);

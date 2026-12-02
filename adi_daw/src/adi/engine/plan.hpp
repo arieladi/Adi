@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace adi::engine {
@@ -106,6 +107,9 @@ struct GraphPlan {
     std::vector<std::string> problems;
 
     [[nodiscard]] std::optional<std::size_t> indexOf(std::int64_t trackId) const;
+
+    /// Recorder-only endpoints. They do not contribute an edge to the graph.
+    std::vector<std::pair<std::int64_t, rows::TrackAudioInput>> trackInputs{};
 };
 
 /// Derive the topology. Total: no input produces a failure to return, including

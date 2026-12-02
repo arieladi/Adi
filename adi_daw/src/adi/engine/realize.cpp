@@ -104,6 +104,11 @@ NodeId RealizedGraph::outputFor(std::int64_t trackId) const noexcept {
     return (it == chains_.end()) ? kInvalidNode : it->second.tail;
 }
 
+NodeId RealizedGraph::recordingTapFor(std::int64_t receiver, const rows::TrackAudioInput& input) const noexcept {
+    const auto found = recordingTaps_.find(receiver);
+    return found != recordingTaps_.end() && found->second.input == input ? found->second.node : kInvalidNode;
+}
+
 bool RealizedGraph::has(std::int64_t trackId) const noexcept {
     return chains_.find(trackId) != chains_.end();
 }
@@ -226,6 +231,17 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
 
     // --- the plan's edges, between chains ----------------------------------
     //
+    for (const auto& [receiver, input] : plan.trackInputs) {
+        if (!opts.keyTapFor || !r->has(receiver) || !r->has(input.sourceTrack))
+            continue;
+        const auto endpoint = opts.keyTapFor(input.sourceTrack, input.tap);
+        if (!endpoint)
+            continue;
+        const auto node = *endpoint ? r->graph_.find(**endpoint) : r->inputFor(input.sourceTrack);
+        if (node != kInvalidNode)
+            r->recordingTaps_.emplace(receiver, RealizedGraph::RecordingTap{input, node});
+    }
+
     // An edge in the plan joins two TRACKS. Here it joins the TAIL of one chain
     // to the HEAD of another, so a plugin on the source is upstream of the
     // destination and a plugin on the destination is downstream of the sum.
@@ -393,6 +409,36 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         rec.to = to;
         rec.bus = e.bus;
         r->planEdges_.push_back(rec);
+    }
+    // An Audio From tap feeds the receiver's monitor without moving the source's output.
+    if (opts.trackInputMonitorFor) {
+        for (const auto& [receiver, input] : plan.trackInputs) {
+            auto* monitor = opts.trackInputMonitorFor(receiver);
+            if (!monitor) continue;
+            const auto name = trackRef(receiver) + " input from " + trackRef(input.sourceTrack);
+            const auto from = r->recordingTapFor(receiver, input);
+            const auto to = r->inputFor(receiver);
+            if (from == kInvalidNode || to == kInvalidNode) {
+                r->problems_.push_back(name + ": the tap or receiver is unavailable");
+                continue;
+            }
+            if (r->graph_.wouldCycle(from, to)) {
+                r->problems_.push_back(name + ": would close a feedback loop");
+                continue;
+            }
+            if (!placeOnce(monitor, name, "a track input monitor")) continue;
+            const auto gate = add(*monitor, 0);
+            r->graph_.connect(from, gate, Bus::Sidechain);
+            r->graph_.connect(gate, to);
+            const auto source = opts.keyTapFor(input.sourceTrack, input.tap);
+            const auto wire = source && *source ? (*source)->wireKind() : 0;
+            const auto tap = static_cast<std::uint8_t>(input.tap);
+            RealizedGraph::EdgeKey key{input.sourceTrack, receiver, static_cast<std::uint8_t>(Bus::Sidechain),
+                                       wire, 0, 0, tap};
+            r->planEdges_.push_back({key, from, gate, Bus::Sidechain});
+            key.bus = static_cast<std::uint8_t>(Bus::Main);
+            r->planEdges_.push_back({key, gate, to, Bus::Main});
+        }
     }
     // Monitoring is a downstream sink: a sidechain from Main aligns its
     // clock without copying Main audio or running any source/device again.

@@ -16,6 +16,7 @@
 #include "adi/recording_commands.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/settings/store.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/ui/playback_problems.hpp"
 #include "adi/ui/plugin_hold_off.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
@@ -3454,6 +3455,104 @@ void resamplingRecording(const std::filesystem::path &dir) {
         if (mixed)
             check(verify(10, 1, 0.375f, false), "SC-269: a mixed take keeps the original aliased physical input");
     }
+}
+
+void trackAudioInputRecording(const std::filesystem::path &dir) {
+    class Half final : public device::DeviceInstance {
+      public:
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        void process(const engine::NodeIo &io) noexcept override {
+            for (int ch = 0; ch < io.channels; ++ch)
+                for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i)
+                    io.out[ch][i] = io.in[ch][i] * 0.5f;
+        }
+      private:
+        device::DeviceIdentity identity_{"clap", "test.sc277.half", "Half", "", ""};
+    };
+    WorkerTone source;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "track-audio-input.adi", true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref && request.ref->uid == "test.sc277.half")
+                return std::make_unique<Half>();
+            return {};
+        }, error);
+    check(doc != nullptr, "SC-277: open a document for Track Audio From");
+    if (!doc)
+        return;
+    check(!hasTrackAudioInputStorage(doc->store()), "SC-277: default projects leave the new format inactive");
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Track Audio From schema");
+    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    auto &db = doc->store().db();
+    db.exec(sql);
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr std::int64_t song = 30, pre = 31, post = 32, mixer = 33;
+    const std::array routes{std::pair{pre, engine::Tap::PreFx}, std::pair{post, engine::Tap::PostFx},
+                            std::pair{mixer, engine::Tap::PostMixer}};
+    if (!edit("track.create", {{"id", song}, {"kind", "audio"}, {"name", "Program"}})) {
+        check(false, "SC-277: create the source track");
+        return;
+    }
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(30,'clap','test.sc277.half','Half')");
+    bool setup = edit("chain.create", {{"id", 30}, {"track", song}, {"ord", 0}, {"name", "Devices"}}) &&
+                 edit("device.insert", {{"id", 30}, {"chain", 30}, {"ord", 0}, {"ref", 30}, {"name", "Half"}}) &&
+                 edit("mixer.setVolume", {{"id", song}, {"db", -6.020599913279624}});
+    for (const auto &[receiver, tap] : routes)
+        setup = setup && edit("track.create", {{"id", receiver}, {"kind", "audio"}, {"name", "Receiver"}}) &&
+                (receiver != mixer || edit("track.setInput", {{"id", receiver}, {"input", "resampling"}})) &&
+                edit("track.setArm", {{"id", receiver}, {"armed", true}}) &&
+                edit("track.setMonitorMode", {{"id", receiver}, {"mode", 0}}) &&
+                doc->ops().submit(setTrackAudioInput(receiver, rows::TrackAudioInput{song, tap})).ok;
+    setup = setup && doc->synchronise();
+    check(setup, "SC-277: save three distinct tap sources on armed Monitor Off tracks");
+    if (!setup)
+        return;
+    doc->session().setSourcesFor([&](std::int64_t track) {
+        return track == song ? std::vector<engine::Node *>{&source} : std::vector<engine::Node *>{};
+    });
+    constexpr int frames = 64, blocks = 12;
+    constexpr std::uint32_t takeFrames = frames * blocks;
+    constexpr auto start = textproj::kPPQ;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(start, 0, false, 100);
+    check(started, "SC-277: start the three Track Audio From takes without hardware inputs");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> left{}, right{};
+    float *out[]{left.data(), right.data()};
+    for (int block = 0; block < blocks; ++block)
+        doc->process({out, nullptr, 2, 0, frames, block * frames});
+    check(std::abs(left.back() - 0.03125f) < 0.0001f && std::abs(right.back() - 0.03125f) < 0.0001f,
+          "SC-277: Monitor Off leaves Main with just the source's processed and mixed signal");
+    doc->release();
+    check(doc->settleRecording(), "SC-277: finalise all three tap takes together");
+    const auto result = doc->takeLanded();
+    check(result && result->ok && result->clips.size() == 3, "SC-277: each tap lands an Arrangement clip");
+    const auto verify = [&](std::int64_t track, float value) {
+        SQLite::Statement clip(db,
+                               "SELECT c.pos_ticks, m.rel_path FROM clips c JOIN audio_clips a ON c.id=a.clip_id "
+                               "JOIN media_files m ON a.media_id=m.id WHERE c.track_id=?");
+        clip.bind(1, track);
+        if (!clip.executeStep() || clip.getColumn(0).getInt64() != start)
+            return false;
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(clip.getColumn(1).getString()));
+        std::array<float, 2 * takeFrames> samples{};
+        return wav.channels() == 2 && wav.frames() == takeFrames && wav.read(samples.data(), takeFrames) == takeFrames &&
+               std::all_of(samples.begin() + takeFrames, samples.end(),
+                           [value](float sample) { return std::abs(sample - value) < 0.0001f; });
+    };
+    check(verify(pre, 0.125f) && verify(post, 0.0625f) && verify(mixer, 0.03125f),
+          "SC-277: Pre FX, Post FX, and Post Mixer WAVs isolate the stages without a hardware offset");
 }
 
 void recordingBitDepth(const std::filesystem::path &dir) {
@@ -8633,6 +8732,8 @@ int main(int argc, char **argv) {
         externalInputRecording(externalInputDir.path());
         test::TempDirectory resamplingDir("ui_document", "resampling");
         resamplingRecording(resamplingDir.path());
+        test::TempDirectory trackInputDir("ui_document", "track-input");
+        trackAudioInputRecording(trackInputDir.path());
         arrangementRecord(recordDir.path());
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);

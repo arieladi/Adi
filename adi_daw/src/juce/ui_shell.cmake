@@ -41,6 +41,7 @@ target_link_libraries(adi_ui_shared_analysis_tests PRIVATE adi_core adi_warnings
 add_test(NAME adi_ui_shared_analysis_tests COMMAND adi_ui_shared_analysis_tests)
 add_executable(adi_ui_document_tests tests/test_ui_document.cpp)
 target_link_libraries(adi_ui_document_tests PRIVATE adi_settings adi_warnings)
+target_compile_definitions(adi_ui_document_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 add_test(NAME adi_ui_document_tests COMMAND adi_ui_document_tests)
 add_executable(adi_ui_window_state_tests tests/test_ui_window_state.cpp)
 target_link_libraries(adi_ui_window_state_tests PRIVATE adi_core adi_settings adi_warnings)

@@ -13,10 +13,14 @@
 
 #include "temp_directory.hpp"
 
+#include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/track_audio_output.hpp"
+#include "adi/track_audio_input.hpp"
 
 #include <array>
 #include <cmath>
@@ -25,6 +29,8 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -872,6 +878,115 @@ void testADeviceKnowsADIRecords() {
     check(warm->sawPlaying && !warm->sawRecording, "the take ended: playing only");
 }
 
+void testTrackAudioOutputModes() {
+    section("SC-277 -- Sends Only and No Output keep the saved routes");
+    const test::TempDirectory scratch{"session", "track-output-modes"};
+    StoreError status{};
+    auto store = Store::createEmpty(scratch.path() / "song.adi", status);
+    check(store != nullptr, "create staged output-mode fixture");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
+        "(1,'audio','Source',0),(3,'audio','Receiver',0),(4,'return','Return',0),"
+        "(5,'midi','External Synth',1),(9,'master','Main',0);"
+        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) VALUES"
+        "(10,'track',1,'track',3,'main',0),(11,'track',1,'track',4,'send',0);");
+    OpRequest hardware;
+    hardware.opType = "routing.connect";
+    hardware.payload = {{"id", 12}, {"srcKind", "track"}, {"src", 5}, {"dstKind", "hw_out"}, {"dst", 0},
+                        {"kind", "main"}, {"midiPort", "out:fixture"}, {"midiChannel", 7}};
+    OpJournal journal(*store);
+    if (!journal.commit(hardware).ok) {
+        check(false, "save the independent hardware MIDI route");
+        return;
+    }
+
+    using rows::TrackAudioOutputMode;
+    const std::array<std::int64_t, 2> noOutputSources{1, 5};
+    const std::array<std::int64_t, 1> audioSource{1};
+    check(!hasTrackAudioOutputStorage(*store) &&
+              !prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::NoOutput).ok &&
+              prepareTrackAudioOutputMode(*store, audioSource, TrackAudioOutputMode::Normal).ok,
+          "projects without the staged table keep Normal audio routing");
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
+    check(static_cast<bool>(schema), "open staged output mode schema");
+    if (!schema) return;
+    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    const auto noOutput = prepareTrackAudioOutputMode(*store, noOutputSources, TrackAudioOutputMode::NoOutput);
+    const bool suppressed = noOutput.ok && journal.commit(noOutput.requests).ok;
+    check(suppressed, "save No Output before loading the Session");
+    if (!suppressed) return;
+    eqi(store->db().execAndGet("SELECT count(*) FROM routing").getInt(), 3,
+        "No Output preserves all three stored audio and MIDI routes");
+
+    ToneNode tone(0.25f);
+    Loader loader;
+    Session session;
+    session.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    if (!session.load(*store, loader.fn(), SessionSpec{2, 48000, 128})) {
+        check(false, session.error());
+        return;
+    }
+    session.transport().play();
+    Out output(128);
+    auto io = makeIo(output, 128);
+    std::uint32_t note = 0;
+    MidiHardwareSink sink{&note, [](void* context, std::uint64_t port, std::int64_t track, std::int64_t,
+                                  std::uint32_t word) noexcept {
+        if (port == midiPortKey("out:fixture") && track == 5 && (word & 0xfff00000u) == 0x20900000u)
+            *static_cast<std::uint32_t*>(context) = word;
+    }};
+    io.midiHardware = &sink;
+    const auto render = [&](float expected, const char* message) {
+        for (int block = 0; block < 3; ++block) {
+            session.process(io);
+            io.streamTimeSamples += io.frames;
+        }
+        check(output.last() == expected, message);
+    };
+    check(session.enqueueMidiInput(2, {0, EventType::NoteOn, 0, 60, 1, 0, 1.0}), "queue a routed live MIDI note");
+    render(0, "No Output silences main and return paths");
+    check(note == 0x20963c7fu, "No Output does not change the selected MIDI hardware endpoint or channel");
+
+    std::string reason;
+    const auto apply = [&](TrackAudioOutputMode mode) {
+        const auto edit = prepareTrackAudioOutputMode(*store, audioSource, mode);
+        return edit.ok && session.validateRouting(edit.candidate, reason) &&
+               journal.commit(edit.requests).ok && session.refresh(*store);
+    };
+    check(apply(TrackAudioOutputMode::SendsOnly), "restore and preflight the send absent in the original graph");
+    render(0.25f, "Sends Only plays the return");
+    check(apply(TrackAudioOutputMode::Normal), "restore the previous main route");
+    eqi(store->db().execAndGet("SELECT count(*) FROM routing WHERE id=10 AND dst_id=3").getInt(), 1,
+        "Normal preserves the main route's identity");
+    render(0.5f, "Normal plays the main path and the return");
+    History history(*store);
+    check(history.undo().ok && session.refresh(*store), "undo restoring the main path");
+    render(0.25f, "Undo restores Sends Only");
+    check(history.undo().ok && session.refresh(*store), "undo restoring the send path");
+    render(0, "the next Undo restores No Output");
+    check(history.redo().ok && session.refresh(*store), "redo restoring the send path");
+    render(0.25f, "Redo restores Sends Only");
+
+    const auto monitor = [&](bool on) {
+        store->db().exec(on ? "UPDATE tracks SET monitor_mode=1 WHERE id=3"
+                            : "UPDATE tracks SET monitor_mode=0 WHERE id=3");
+        return session.refresh(*store);
+    };
+    check(journal.commit(setTrackAudioInput(3, rows::TrackAudioInput{1, Tap::PostFx})).ok && monitor(true),
+          "SC-277: Monitor In taps a source track without hardware inputs");
+    render(0.5f, "Monitor In hears both the source return and the receiver's independent tap");
+    check(monitor(false), "switch the receiver to Monitor Off");
+    render(0.25f, "Monitor Off does not copy the source into playback");
+    auto loop = rows::readModel(*store);
+    const auto source = std::ranges::find(loop.tracks, 1, &rows::Track::id);
+    if (source != loop.tracks.end()) source->audioInput = rows::TrackAudioInput{3, Tap::PostMixer};
+    check(source != loop.tracks.end() && !session.validateRouting(loop, reason),
+          "staged Audio From preflight refuses a feedback loop");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_session_tests -- a project, live (ADR-0122)\n\n");
@@ -887,6 +1002,7 @@ int main() {
     testAPlaceholderWakesOnceInstalled();
     testADeviceKnowsADIRecords();
     testTempoRampTransport();
+    testTrackAudioOutputModes();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

@@ -29,6 +29,8 @@
 #include "adi/render/heavy_job.hpp"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <numbers>
 #include <limits>
 #include <cmath>
@@ -231,7 +233,7 @@ struct Session::InputMonitors {
     public:
         Source(const InputMonitors& owner, const Transport& transport,
                const std::span<const std::int64_t>& recordingTracks, std::int64_t track,
-               std::array<std::int32_t, 2> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
+               std::optional<std::array<std::int32_t, 2>> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
             : owner_(owner), transport_(transport), recordingTracks_(recordingTracks), track_(track),
               channels_(sourceChannels), ranges_(std::move(ranges)) {
             std::sort(ranges_.begin(), ranges_.end());
@@ -244,31 +246,39 @@ struct Session::InputMonitors {
             }
             ranges_.resize(count);
         }
+        bool hardware() const noexcept { return channels_.has_value(); }
         bool processesDouble() const noexcept override { return true; }
-        const char* name() const noexcept override { return "hardware input monitor"; }
+        const char* name() const noexcept override { return hardware() ? "hardware input monitor" : "track input monitor"; }
         void process(const NodeIo& io) noexcept override {
-            if (io.wide()) copy(io, io.out64);
-            else copy(io, io.out);
+            if (io.wide()) copy(io, io.sidechain64, io.out64);
+            else copy(io, io.sidechain, io.out);
         }
     private:
         const InputMonitors& owner_;
         const Transport& transport_;
         const std::span<const std::int64_t>& recordingTracks_;
         std::int64_t track_;
-        std::array<std::int32_t, 2> channels_;
+        std::optional<std::array<std::int32_t, 2>> channels_;
         std::vector<ClipPlayback::SampleRange> ranges_;
 
         template <class Sample>
-        void copy(const NodeIo& io, Sample* const* out) noexcept {
+        void copy(const NodeIo& io, const Sample* const* tapped, Sample* const* out) noexcept {
             if (!out) return;
-            const bool mono = channels_[0] == channels_[1];
             for (std::int32_t c = 0; c < io.channels; ++c) {
                 if (!out[c]) continue;
-                const auto channel = mono ? channels_[0] : c < 2 ? channels_[static_cast<std::size_t>(c)] : -1;
-                const float* source = owner_.input && channel >= 0 && channel < owner_.channels
-                    ? owner_.input[channel] : nullptr;
-                if (source) std::copy_n(source + io.blockOffset, io.frames, out[c] + io.blockOffset);
-                else std::fill_n(out[c] + io.blockOffset, io.frames, Sample{});
+                auto* output = out[c] + io.blockOffset;
+                if (channels_) {
+                    const bool mono = (*channels_)[0] == (*channels_)[1];
+                    const auto channel = mono ? (*channels_)[0] : c < 2 ? (*channels_)[static_cast<std::size_t>(c)] : -1;
+                    const float* source = owner_.input && channel >= 0 && channel < owner_.channels
+                        ? owner_.input[channel] : nullptr;
+                    if (source) std::copy_n(source + io.blockOffset, io.frames, output);
+                    else std::fill_n(output, io.frames, Sample{});
+                } else if (tapped && tapped[c]) {
+                    std::copy_n(tapped[c] + io.blockOffset, io.frames, output);
+                } else {
+                    std::fill_n(output, io.frames, Sample{});
+                }
             }
             if (ranges_.empty() || !transport_.playing())
                 return;
@@ -510,6 +520,7 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
     if(options.sampleRate!=spec_.sampleRate || options.maxFrames!=static_cast<std::uint32_t>(spec_.maxFrames)) {
         error="Recording format must match the active audio device";return false;
     }
+    bool hasTrackTap = false;
     for(const auto& target:options.targets) {
         const auto track=std::find_if(model_.tracks.begin(),model_.tracks.end(),[&](const auto& row){return row.id==target.trackId;});
         if(track==model_.tracks.end() || !recordArmed(*track) || (track->kind!="audio" && track->kind!="midi")) {
@@ -519,12 +530,25 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
             error = "Resampling needs Main stereo and an armed audio track";
             return false;
         }
+        if (target.source == RecordingSource::TrackTap || track->audioInput) {
+            const auto* graph = graph_.current();
+            if (target.source != RecordingSource::TrackTap || track->kind != "audio" ||
+                track->frozen || frozenGroupChildren_.contains(track->id) ||
+                !spec_.performanceState || spec_.offline || spec_.exporting || spec_.channels < 2 ||
+                !target.trackTap || !graph ||
+                graph->recordingTapFor(track->id, *target.trackTap) == kInvalidNode) {
+                error = "The track's selected audio source and stereo tap must be available to record";
+                return false;
+            }
+            hasTrackTap = true;
+        }
     }
     if(!options.recoveryProjectUuid.empty() && options.sourceProject!=recordingProject_) {
         error="Recording recovery was configured for a different project";
         return false;
     }
     auto captured=options;captured.sourceProject=recordingProject_;
+    captured.firstGraphGeneration = hasTrackTap ? graph_.currentGeneration() : 0;
     return recording_->start(captured,error);
 }
 
@@ -1103,6 +1127,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
         FeedbackLoop* loop = strips_.loopFor(routingId);
         return loop == nullptr ? FeedbackNodes{} : FeedbackNodes{&loop->writer(), &loop->reader()};
     };
+    rs.trackInputMonitorFor = [timing](std::int64_t track) { return timing->inputMonitorSource(track, false); };
     rs.sourcesFor = playbackSources(clips(), midi_.get(), std::move(timing));
     rs.monitors=cueMonitor_.points([this](std::int64_t id,Tap tap){return tapFor(id,tap);});
     devices_.attachHost(graph_, std::move(rs));
@@ -1112,7 +1137,7 @@ SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSourc
                                   std::shared_ptr<const TimingView> timing) {
     return [this, clipSource, midiSource, timing=std::move(timing)](std::int64_t id) {
         auto nodes = sources_ && !frozenSources_.contains(id) ? sources_(id) : std::vector<Node *>{};
-        if (auto* monitor = timing->inputMonitorSource(id)) nodes.push_back(monitor);
+        if (auto* monitor = timing->inputMonitorSource(id, true)) nodes.push_back(monitor);
         if (clipSource) {
             const auto frozen = frozenSources_.find(id);
             auto audio = clipSource->sourcesFor(frozen == frozenSources_.end() ? id : frozen->second.first);
@@ -1138,9 +1163,21 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
         return e && !e->retired && !e->parked && !e->placeholder && i && i->loaded() && i->sidechainInputChannels()>0?nodeFor(device):nullptr;
     };
     options.tapFor=[this](std::int64_t track,Tap tap){return tapFor(track,tap==Tap::PostFader?Tap::PostFx:tap);};
-    options.sendFor=[this](std::int64_t id)->Node*{return strips_.sendFor(id);};
+    // No Output can suppress a send before it ever gets a live node. Use
+    // temporary nodes to validate a candidate restoring the saved routes.
+    std::map<std::int64_t, MixNode> sendProbes, inputProbes;
+    options.trackInputMonitorFor = [&](std::int64_t id) -> Node* { return &inputProbes.try_emplace(id).first->second; };
+    std::map<std::int64_t, std::array<MixNode, 2>> loopProbes;
+    options.sendFor = [&](std::int64_t id) -> Node* {
+        if (auto* send = strips_.sendFor(id)) return send;
+        return &sendProbes.try_emplace(id).first->second;
+    };
     options.sendTailFor=[this](std::int64_t id){return summing_.sendTailFor(id);};
-    options.feedbackFor=[this](std::int64_t id){auto* loop=strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
+    options.feedbackFor = [&](std::int64_t id) {
+        if (auto* loop = strips_.loopFor(id)) return FeedbackNodes{&loop->writer(), &loop->reader()};
+        auto& nodes = loopProbes.try_emplace(id).first->second;
+        return FeedbackNodes{&nodes[0], &nodes[1]};
+    };
     auto draft=realize(planGraph(candidate),options);
     if(!draft->ok()){error=draft->error();return false;}
     if(!draft->problems().empty()) {
@@ -1154,10 +1191,10 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
     return true;
 }
 
-Node* Session::TimingView::inputMonitorSource(std::int64_t track) const noexcept {
+Node* Session::TimingView::inputMonitorSource(std::int64_t track, bool hardware) const noexcept {
     if (!inputMonitors) return nullptr;
     const auto found = inputMonitors->tracks.find(track);
-    return found == inputMonitors->tracks.end() ? nullptr : found->second.get();
+    return found == inputMonitors->tracks.end() || found->second->hardware() != hardware ? nullptr : found->second.get();
 }
 
 bool Session::sceneTempoBanksFit(const TempoMap& clock) const noexcept {
@@ -1460,11 +1497,13 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
         const auto binding = monitorInputs_.find(track.id);
-        if (binding == monitorInputs_.end()) continue;
+        if (!track.audioInput && binding == monitorInputs_.end()) continue;
+        const auto channels = track.audioInput ? std::nullopt
+            : std::optional<std::array<std::int32_t, 2>>{binding->second};
         if (!timing.inputMonitors) timing.inputMonitors = std::make_shared<InputMonitors>();
         auto ranges = armedAuto ? clips.arrangementRanges(track.id) : std::vector<ClipPlayback::SampleRange>{};
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
-            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, binding->second, std::move(ranges)));
+            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges)));
         if (inputOnly) clips.useMonitoredInput(track.id);
     }
 }
@@ -4399,10 +4438,20 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         }
         return rendered && (!mainOutput || call.driver.graph_.copyMainOutput(*mainOutput));
     };
+    const auto copyTrackTap = [](void* raw, const rows::TrackAudioInput& input,
+                                 std::span<const std::int64_t> receivers, const AudioIo& output) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        return call.driver.graph_.copyTrackRecordingTap(input, receivers, output);
+    };
+    const auto hasTrackTap = [](void* raw, const rows::TrackAudioInput& input,
+                                std::span<const std::int64_t> receivers) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        return call.driver.graph_.hasTrackRecordingTap(input, receivers);
+    };
     const auto slice = captureRecording
         ? session_.recording_->captureAndRender(io, transport, punch, punchWindow,
                                                timing ? &timing->tempo : nullptr, graph_.generation(),
-                                               {&renderContext, render})
+                                               {&renderContext, render, copyTrackTap, hasTrackTap})
         : AudioInputRecorder::SliceResult{render(&renderContext, {}, {}, nullptr), false};
     // MIDI can still report Recording after a locate outside the punch. Only
     // a playing slice inside the punch can contribute to the capture gate.

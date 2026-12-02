@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/track_audio_input.hpp"
+#include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
@@ -5290,6 +5292,9 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
                     if (route.enabled && route.kind == "main" && route.srcKind == "track" &&
                         route.srcId == source->id && route.dstKind == "track")
                         previous.push_back(&route);
+                if (source->audioOutputMode != rows::TrackAudioOutputMode::Normal)
+                    prepared.requests.push_back(track_edits_detail::op("routing.setTrackAudioOutputMode",
+                        {{"id", source->id}, {"mode", "normal"}}, "Audio To"));
                 const bool unchanged = previous.empty() ? destination == defaultDestination
                     : previous.size() == 1 && previous.front()->dstId == destination;
                 if (unchanged)
@@ -5328,6 +5333,58 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
     }
 }
 
+bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudioOutputMode mode) {
+    auto &store = editStore();
+    try {
+        const auto head = OpJournal(store).headSeq();
+        const auto model = rows::readModel(store);
+        const auto sources = audioOutputSources(model, id);
+        std::vector<std::int64_t> ids;
+        for (const auto *source : sources) ids.push_back(source->id);
+        auto edit = prepareTrackAudioOutputMode(store, ids, mode);
+        if (!edit.ok) return fail(edit.error);
+        if (edit.requests.empty()) return true;
+        std::string error;
+        if (validateAudioRouting && !validateAudioRouting(edit.candidate, error))
+            return fail(error);
+        struct Prepared {
+            std::vector<OpRequest> requests;
+            CommitOptions options;
+        } prepared{std::move(edit.requests), {}};
+        prepared.requests.front().selBefore = session_.advisory();
+        prepared.options.expectHead = head;
+        return edited(submitter_.commitPrepared(std::move(prepared), [](Store &target, Prepared &request, Actor) {
+            return OpJournal(target).commit(request.requests, request.options);
+        }));
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
+}
+
+bool AdiRootComponent::setTrackAudioInput(std::int64_t id, rows::TrackAudioInput route) {
+    const auto current = view_.current();
+    const auto *track = current ? current->findTrack(id) : nullptr;
+    if (!track || track->kind != "audio")
+        return fail("Audio inputs are available on audio tracks.");
+    if (track->audioInput == route) return true;
+    try {
+        struct Prepared {
+            std::vector<OpRequest> requests;
+            CommitOptions options;
+        } prepared{{adi::setTrackAudioInput(id, route)}, {}};
+        prepared.requests.front().selBefore = session_.advisory();
+        prepared.options.expectHead = OpJournal(editStore()).headSeq();
+        prepared.options.beforeCommit = [&](SQLite::Database &, std::int64_t, std::string &error) {
+            return !validateAudioRouting || validateAudioRouting(rows::readModel(editStore()), error);
+        };
+        return edited(submitter_.commitPrepared(std::move(prepared), [](Store &target, Prepared &request, Actor) {
+            return OpJournal(target).commit(request.requests, request.options);
+        }));
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
+}
+
 bool AdiRootComponent::setAudioInput(std::int64_t id, std::string_view ref) {
     const auto current = view_.current();
     const auto *track = current ? current->findTrack(id) : nullptr;
@@ -5337,6 +5394,10 @@ bool AdiRootComponent::setAudioInput(std::int64_t id, std::string_view ref) {
     if (ref != kResamplingInput &&
         std::none_of(choices.begin(), choices.end(), [&](const auto &choice) { return choice.ref == ref; }))
         return fail("That external input is unavailable. Open Audio Settings to configure inputs.");
+    if (track->audioInput) {
+        return submitEdits({adi::setTrackAudioInput(id, std::nullopt),
+                            track_edits_detail::op("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From")});
+    }
     if (track->inputRef && *track->inputRef == ref)
         return true;
     return submitEdit("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From");

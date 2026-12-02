@@ -30,7 +30,7 @@ using gesture::Error;
 using Tables=std::map<std::string,std::vector<Payload>>;
 using TempoFor=std::function<std::vector<rows::TempoEvent>(const rows::Model&)>;
 const std::set<std::string> materialTables{
-    "project","tracks","track_recording_options","mixer_strip","mixer_pan_settings","group_summing",
+    "project","tracks","track_inputs","track_outputs","track_recording_options","mixer_strip","mixer_pan_settings","group_summing",
     "tempo_map","time_signature_map","tuning_systems","tuning_degrees","key_map","key_map_tunings","key_map_degrees",
     "lanes","clips","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_fade_shapes","clip_volume_envelopes","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
@@ -137,7 +137,7 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
         {"group_summing",{"track_id","enabled","flavor"}},
         {"routing",{"id","src_kind","src_id","dst_kind","dst_id","kind","ord","pre_fader","enabled","origin","channel_map"}}};
     const std::set<std::string> whole{"plugin_refs","device_chains","devices","plugin_params","plugin_state",
-        "device_expression_routes","track_recording_options","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
+        "device_expression_routes","track_inputs","track_outputs","track_recording_options","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
     for(auto it=value.begin();it!=value.end();) {
         const auto fields=retained.find(it->first);
         if(fields==retained.end()) {if(whole.contains(it->first)){++it;continue;}it=value.erase(it);continue;}
@@ -623,11 +623,12 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         options.sendFor=[owner](std::int64_t id)->Node*{return owner->strips_.sendFor(id);};
         options.sendTailFor=[owner](std::int64_t id){return owner->summing_.sendTailFor(id);};
         options.feedbackFor=[owner](std::int64_t id){auto* loop=owner->strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
+        options.trackInputMonitorFor=[timing](std::int64_t id){return timing->inputMonitorSource(id, false);};
         options.sourcesFor=[owner,clips=out->clips,midi=out->midi,timing](std::int64_t id) {
             const auto frozen = owner->frozenSources_.find(id);
             const bool isFrozen = frozen != owner->frozenSources_.end();
             auto nodes = owner->sources_ && !isFrozen ? owner->sources_(id) : std::vector<Node*>{};
-            if(auto* monitor=timing->inputMonitorSource(id))nodes.push_back(monitor);
+            if(auto* monitor=timing->inputMonitorSource(id, true))nodes.push_back(monitor);
             const auto audio=clips->sourcesFor(isFrozen ? frozen->second.first : id);
             nodes.insert(nodes.end(),audio.begin(),audio.end());
             const auto notes=midi->sourcesFor(id);nodes.insert(nodes.end(),notes.begin(),notes.end());return nodes;
@@ -652,6 +653,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         out->rebuild.model=[image]{return &image->model;};
         out->rebuild.channels=owner->spec_.channels;out->rebuild.sampleRate=owner->spec_.sampleRate;out->rebuild.maxFrames=owner->spec_.maxFrames;
         out->rebuild.devicesFor=options.devicesFor;out->rebuild.sourcesFor=options.sourcesFor;
+        out->rebuild.trackInputMonitorFor=options.trackInputMonitorFor;
         out->rebuild.keyTapFor=options.keyTapFor;out->rebuild.keyDeviceFor=options.keyDeviceFor;
         out->rebuild.tapFor=options.tapFor;out->rebuild.sendFor=options.sendFor;out->rebuild.sendTailFor=options.sendTailFor;
         out->rebuild.feedbackFor=options.feedbackFor;out->rebuild.eventSourceFor=options.eventSourceFor;

@@ -1412,7 +1412,7 @@ std::span<const std::uint32_t> ProjectDocument::channelsForInput(const std::opti
 void ProjectDocument::syncMonitorInputs() {
     std::vector<std::pair<std::int64_t, std::vector<std::uint32_t>>> wanted;
     for (const auto &t : session_.model().tracks) {
-        if (t.kind != "audio")
+        if (t.kind != "audio" || t.audioInput)
             continue;
         const auto channels = channelsForInput(t.inputRef, inputChannels_);
         if (!channels.empty())
@@ -4191,10 +4191,16 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return true;
     }
     const auto availableInputs = static_cast<std::uint32_t>(std::max(0, inputs));
+    const auto stagedAudioInput = [&](std::int64_t id) -> const rows::TrackAudioInput* {
+        for (const auto& track : session_.model().tracks)
+            if (track.id == id && track.audioInput)
+                return &*track.audioInput;
+        return nullptr;
+    };
     if (availableInputs == 0 && !externalAudioInputs_ &&
         std::any_of(armed.audio.begin(), armed.audio.end(), [&](std::int64_t id) {
             const auto *track = current->findTrack(id);
-            return !track || track->inputRef != kResamplingInput;
+            return !stagedAudioInput(id) && (!track || track->inputRef != kResamplingInput);
         })) {
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";
         return false;
@@ -4257,6 +4263,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     // Two seconds of input between the callback and the writer, at least eight blocks.
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
+        if (const auto* input = stagedAudioInput(id)) {
+            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::TrackTap, *input});
+            continue;
+        }
         const auto *track = current->findTrack(id);
         if (track && track->inputRef == kResamplingInput) {
             // Main is already on the project's callback clock. The hardware

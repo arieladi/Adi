@@ -9,6 +9,7 @@
 #include "adi/blob.hpp"
 #include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
+#include "adi/track_audio_input.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -233,6 +234,35 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
 
     std::map<std::int64_t,Track*> trackById;
     for(auto& track:m.tracks)trackById.emplace(track.id,&track);
+    if (hasTrackAudioInputStorage(store))
+        query(m, db, "track_inputs", "SELECT track_id,source_track_id,tap FROM track_inputs ORDER BY track_id",
+              [&](const SQLite::Statement& st) {
+                  const auto destination = st.getColumn(0).getInt64();
+                  const auto source = st.getColumn(1).getInt64();
+                  const auto receiver = trackById.find(destination);
+                  const auto sender = trackById.find(source);
+                  const auto tap = trackAudioTapFromKey(st.getColumn(2).getString());
+                  if (receiver == trackById.end() || receiver->second->kind != "audio" ||
+                      sender == trackById.end() || !supportsTrackAudioInputSource(sender->second->kind) ||
+                      source <= 0 || destination <= 0 || source == destination || !tap) {
+                      m.problems.push_back("track_inputs#" + std::to_string(destination) + ": invalid audio input");
+                      return;
+                  }
+                  receiver->second->audioInput = TrackAudioInput{source, *tap};
+              });
+    if (db.tableExists("track_outputs"))
+        query(m, db, "track_outputs", "SELECT track_id,mode FROM track_outputs ORDER BY track_id",
+              [&](const SQLite::Statement& st) {
+                  const auto id = st.getColumn(0).getInt64();
+                  const auto track = trackById.find(id);
+                  const auto mode = st.getColumn(1).getString();
+                  if (track == trackById.end() || (mode != kTrackAudioOutputModeKeys[1] && mode != kTrackAudioOutputModeKeys[2])) {
+                      m.problems.push_back("track_outputs#" + std::to_string(id) + ": invalid track or output mode");
+                      return;
+                  }
+                  track->second->audioOutputMode = mode == kTrackAudioOutputModeKeys[1]
+                      ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::NoOutput;
+              });
     query(m,db,"track_recording_options",
         "SELECT track_id,record_enabled,record_grid,play_enabled,play_grid,play_forgiveness_ms,keep_monitoring_latency FROM track_recording_options",
         [&](const SQLite::Statement& statement) {
