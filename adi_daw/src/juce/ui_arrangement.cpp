@@ -4297,6 +4297,101 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
     auto lanes = [&](int top, int height, bool selected) {
         paintLanes(g, geo, getWidth(), top, height, selected);
     };
+    // One clip as the lanes draw it, on a track drawn in `trackColour`.
+    auto drawClipOn = [&](const engine::TrackNode &track, juce::Colour trackColour, const engine::ClipNode &clip,
+                          int clipY, int clipHeight, bool selectedRange, bool home = false) {
+        const auto *c = &clip;
+        // A clip being moved by its bar is drawn where it would land; `home`, where it is.
+        const bool along = !home && moving_ != 0 && !geo.selection.pickedClips.empty() && geo.clipSelected(c->id);
+        const auto contentPos = home ? c->posTicks : c->id == moving_ ? movingTo_
+                                                                    : along ? c->posTicks + movingDelta() : c->posTicks;
+        const auto length = c->id == resizing_ ? resizedLength() : c->lengthTicks;
+        const auto pos = c->id == resizing_ && resizeEdge_ == ResizeEdge::Left
+                             ? resizeStart_ + resizeFrom_ - length
+                             : contentPos;
+        const double x = geo.x(pos), end = geo.x(pos + length);
+        if (end < 0 || x > getWidth())
+            return;
+        const float left = static_cast<float>(std::max(-1., x)),
+                    right = static_cast<float>(std::min(end, static_cast<double>(getWidth() + 1)));
+        const bool picked = geo.clipSelected(c->id);
+        // A clip as Live 12 draws it (the director's reference pictures, 18 November): the whole
+        // clip in its colour, solid, title strip and body alike, and what it holds drawn dark on
+        // it. A deactivated clip or a clip on a deactivated track is grey.
+        const auto ownColour = c->color ? look::paletteColour(*c->color) : trackColour;
+        const auto clipColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        g.setColour(clipColour);
+        g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
+        g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
+        // Selection is the background of the body, with the title retaining its clip colour.
+        if (picked || (selectedRange && geo.selection.start != geo.selection.end)) {
+            const float s0 = picked ? left : std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
+            const float s1 = picked ? right : std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
+            if (s1 > s0) {
+                g.setColour(look::selection);
+                g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
+                           static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
+            }
+        }
+        const bool offline = view.root.clipMediaOffline(*c);
+        const bool unavailable = offline ||
+            (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
+        if (!offline)
+            paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                          static_cast<float>(clipY + clipHeight - 3));
+        if (!c->audio)
+            paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                       static_cast<float>(clipY + clipHeight - 3));
+        // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
+        // arrangement).
+        const bool problem = unavailable || hasPlaybackProblem(c->id);
+        const bool curveShown = clipVolumeCurveVisible(c->id);
+        const auto curveButton = c->audio ? clipVolumeCurveButtonBounds(left, right, static_cast<float>(clipY + 1), problem)
+                                          : juce::Rectangle<float>{};
+        float nameEnd = problem ? right - kPlaybackProblemMarkSize - 1.f : right;
+        if (!curveButton.isEmpty()) {
+            nameEnd = curveButton.getX();
+            paintClipVolumeCurveButton(g, curveButton, curveShown, c->volumeCurve != nullptr);
+        } else if (c->volumeCurve && nameEnd - left >= 5.f) {
+            nameEnd -= 4.f;
+            g.setColour(look::ink);
+            g.fillEllipse(nameEnd, static_cast<float>(clipY + 4), 2.f, 2.f);
+        }
+        if (!c->name.empty() && nameEnd - left > 6.f) {
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontSmall));
+            g.drawText(juce::String::fromUTF8(c->name.c_str()),
+                       juce::Rectangle<float>(left + 3.f, static_cast<float>(clipY + 1), nameEnd - left - 5.f,
+                                              static_cast<float>(kClipBarHeight)),
+                       juce::Justification::centredLeft, false);
+        }
+        g.setColour(clipColour.darker(0.5f));
+        g.drawRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left),
+                   static_cast<float>(clipHeight - 4), 1.f);
+        if (problem) {
+            const float markWidth = std::clamp(right - left - 2.f, 1.f, kPlaybackProblemMarkSize);
+            const float markX = std::max(left, right - markWidth - 1.f);
+            paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
+        }
+        if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_)
+            paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                                 static_cast<float>(clipY + clipHeight - 3));
+        // Its fades, and their handles (manual 6.8), over the waveform and any selection tint;
+        // not while it moves.
+        if (c->audio && (home || (c->id != moving_ && !along)) && c->id != resizing_)
+            paintFades(g, *c, static_cast<float>(x), static_cast<float>(end), static_cast<float>(clipY + 1 + kClipBarHeight),
+                       static_cast<float>(clipY + clipHeight - 3));
+        if (unavailable) {
+            const auto banner = juce::Rectangle<float>(left + 1.f, static_cast<float>(clipY + 1 + kClipBarHeight),
+                std::max(0.f, right - left - 2.f), static_cast<float>(std::min(13, std::max(0, clipHeight - kClipBarHeight - 4))));
+            g.setColour(look::error);
+            g.fillRect(banner);
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontSmall));
+            g.drawText(offline ? "Sample Offline" : "Playback unavailable", banner.reduced(3.f, 0.f),
+                       juce::Justification::centredLeft, true);
+        }
+    };
     // Under the last track, Live's drop area, down to the foot or the bottom.
     auto dropArea = [&](int top, int bottom) {
         if (top >= bottom)
@@ -4304,11 +4399,28 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         lanes(top, bottom - top, false);
         // Its words, faint as the Arrangement sheet draws them, only where the area holds them.
         const auto font = look::font(look::fontField);
-        if (static_cast<float>(bottom - top) < font.getHeight() + 6.f)
+        if (static_cast<float>(bottom - top) >= font.getHeight() + 6.f) {
+            g.setColour(look::textFaint);
+            g.setFont(font);
+            g.drawText("Drop Files and Devices Here", 0, top, getWidth(), bottom - top, juce::Justification::centred);
+        }
+        // A clip dragged below the last track is drawn there itself, at a new track's height, as
+        // Live draws it: where the track it makes will hold it.
+        if (moving_ == 0 || !movingToNewTrack_)
             return;
-        g.setColour(look::textFaint);
-        g.setFont(font);
-        g.drawText("Drop Files and Devices Here", 0, top, getWidth(), bottom - top, juce::Justification::centred);
+        for (const auto source : rows) {
+            if (source.track->id != movingSource_)
+                continue;
+            for (const auto &c : source.track->clips)
+                if (c->id == moving_) {
+                    juce::Graphics::ScopedSaveState keep(g);
+                    g.reduceClipRegion(0, top, getWidth(), bottom - top);
+                    const int newHeight = geo.largeTracks ? geo.height
+                                                          : std::max(ArrangementGeometry::kMinTrackHeight, geo.height / 2);
+                    drawClipOn(*source.track, view.colourFor(source.position), *c, top, newHeight, false);
+                }
+            break;
+        }
     };
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto row = rows[i];
@@ -4359,97 +4471,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         if (row.place.group)
             paintGroupLane(g, i, y, h, colour);
         auto drawClip = [&](const engine::ClipNode &clip, int clipY, int clipHeight, bool selectedRange, bool home = false) {
-            const auto *c = &clip;
-            // A clip being moved by its bar is drawn where it would land; `home`, where it is.
-            const bool along = !home && moving_ != 0 && !geo.selection.pickedClips.empty() && geo.clipSelected(c->id);
-            const auto contentPos = home ? c->posTicks : c->id == moving_ ? movingTo_
-                                                                        : along ? c->posTicks + movingDelta() : c->posTicks;
-            const auto length = c->id == resizing_ ? resizedLength() : c->lengthTicks;
-            const auto pos = c->id == resizing_ && resizeEdge_ == ResizeEdge::Left
-                                 ? resizeStart_ + resizeFrom_ - length
-                                 : contentPos;
-            const double x = geo.x(pos), end = geo.x(pos + length);
-            if (end < 0 || x > getWidth())
-                return;
-            const float left = static_cast<float>(std::max(-1., x)),
-                        right = static_cast<float>(std::min(end, static_cast<double>(getWidth() + 1)));
-            const bool picked = geo.clipSelected(c->id);
-            // A clip as Live 12 draws it (the director's reference pictures, 18 November): the whole
-            // clip in its colour, solid, title strip and body alike, and what it holds drawn dark on
-            // it. A deactivated clip or a clip on a deactivated track is grey.
-            const auto ownColour = c->color ? look::paletteColour(*c->color) : colour;
-            const auto clipColour = c->muted || t->muted ? look::mutedClip : ownColour;
-            g.setColour(clipColour);
-            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
-            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
-            // Selection is the background of the body, with the title retaining its clip colour.
-            if (picked || (selectedRange && geo.selection.start != geo.selection.end)) {
-                const float s0 = picked ? left : std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
-                const float s1 = picked ? right : std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
-                if (s1 > s0) {
-                    g.setColour(look::selection);
-                    g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
-                               static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
-                }
-            }
-            const bool offline = view.root.clipMediaOffline(*c);
-            const bool unavailable = offline ||
-                (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
-            if (!offline)
-                paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                              static_cast<float>(clipY + clipHeight - 3));
-            if (!c->audio)
-                paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                           static_cast<float>(clipY + clipHeight - 3));
-            // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
-            // arrangement).
-            const bool problem = unavailable || hasPlaybackProblem(c->id);
-            const bool curveShown = clipVolumeCurveVisible(c->id);
-            const auto curveButton = c->audio ? clipVolumeCurveButtonBounds(left, right, static_cast<float>(clipY + 1), problem)
-                                              : juce::Rectangle<float>{};
-            float nameEnd = problem ? right - kPlaybackProblemMarkSize - 1.f : right;
-            if (!curveButton.isEmpty()) {
-                nameEnd = curveButton.getX();
-                paintClipVolumeCurveButton(g, curveButton, curveShown, c->volumeCurve != nullptr);
-            } else if (c->volumeCurve && nameEnd - left >= 5.f) {
-                nameEnd -= 4.f;
-                g.setColour(look::ink);
-                g.fillEllipse(nameEnd, static_cast<float>(clipY + 4), 2.f, 2.f);
-            }
-            if (!c->name.empty() && nameEnd - left > 6.f) {
-                g.setColour(look::ink);
-                g.setFont(look::font(look::fontSmall));
-                g.drawText(juce::String::fromUTF8(c->name.c_str()),
-                           juce::Rectangle<float>(left + 3.f, static_cast<float>(clipY + 1), nameEnd - left - 5.f,
-                                                  static_cast<float>(kClipBarHeight)),
-                           juce::Justification::centredLeft, false);
-            }
-            g.setColour(clipColour.darker(0.5f));
-            g.drawRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left),
-                       static_cast<float>(clipHeight - 4), 1.f);
-            if (problem) {
-                const float markWidth = std::clamp(right - left - 2.f, 1.f, kPlaybackProblemMarkSize);
-                const float markX = std::max(left, right - markWidth - 1.f);
-                paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
-            }
-            if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_)
-                paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                                     static_cast<float>(clipY + clipHeight - 3));
-            // Its fades, and their handles (manual 6.8), over the waveform and any selection tint;
-            // not while it moves.
-            if (c->audio && (home || (c->id != moving_ && !along)) && c->id != resizing_)
-                paintFades(g, *c, static_cast<float>(x), static_cast<float>(end), static_cast<float>(clipY + 1 + kClipBarHeight),
-                           static_cast<float>(clipY + clipHeight - 3));
-            if (unavailable) {
-                const auto banner = juce::Rectangle<float>(left + 1.f, static_cast<float>(clipY + 1 + kClipBarHeight),
-                    std::max(0.f, right - left - 2.f), static_cast<float>(std::min(13, std::max(0, clipHeight - kClipBarHeight - 4))));
-                g.setColour(look::error);
-                g.fillRect(banner);
-                g.setColour(look::ink);
-                g.setFont(look::font(look::fontSmall));
-                g.drawText(offline ? "Sample Offline" : "Playback unavailable", banner.reduced(3.f, 0.f),
-                           juce::Justification::centredLeft, true);
-            }
+            drawClipOn(*t, colour, clip, clipY, clipHeight, selectedRange, home);
         };
         // A clip dragged across tracks is drawn on the destination lane, using that track's
         // colour if the clip has no colour of its own.
@@ -7363,8 +7385,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     rangeDrag_.reset();
     copying_ = false;
     draggingTimeRange_ = false;
-    if (std::exchange(movingToNewTrack_, false))
-        clearDropPreview();
+    movingToNewTrack_ = false;
     keyResize_ = false; // a click ends a resize begun from the keyboard, as Esc does
     clipTimeBounds_.reset();
     selectedFade_.reset(); // a click chooses a fade handle again, or nothing
@@ -7879,7 +7900,6 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // when every one lands on a track that can take it; else they stay on the last rows that
         // could.
         const bool several = !view.geometry.selection.pickedClips.empty();
-        const bool wasNewTrack = movingToNewTrack_;
         movingToNewTrack_ = !several && e.mouseWasDraggedSinceMouseDown() && inEmptyTrackArea(e.getPosition());
         if (const auto *over = view.geometry.trackAt(view.reader(), e.y); over != nullptr && !several) {
             if (const auto *source = view.reader().findTrack(movingSource_);
@@ -7914,19 +7934,6 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
                     if (view.geometry.clipSelected(c->id))
                         earliest = std::min(earliest, c->posTicks);
             movingTo_ = std::max(movingTo_, movingFrom_ - earliest);
-        }
-        if (movingToNewTrack_) {
-            const auto lane = dropLane(e.y).second;
-            const auto &geo = view.geometry;
-            const auto x = geo.x(movingTo_);
-            const auto span = geo.x(geo.selection.end) - geo.x(geo.selection.start);
-            const auto visible = [&](double at) {
-                return static_cast<int>(std::clamp(at, -2., static_cast<double>(getWidth())));
-            };
-            const int left = visible(x), right = visible(x + span);
-            setDropPreview({lane.withX(left).withWidth(std::max(2, right - left)).getIntersection(getLocalBounds()), true});
-        } else if (wasNewTrack) {
-            clearDropPreview();
         }
         if (scrolled)
             view.frame(true);
@@ -8169,8 +8176,6 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         const bool copy = std::exchange(copying_, false);
         const bool newTrack = std::exchange(movingToNewTrack_, false);
         moving_ = 0;
-        if (newTrack)
-            clearDropPreview();
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
         if (newTrack && inEmptyTrackArea(e.getPosition())) {
@@ -9030,8 +9035,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         moving_ = resizing_ = 0;
         pointDrag_.reset();
         panning = false;
-        if (std::exchange(movingToNewTrack_, false))
-            clearDropPreview();
+        movingToNewTrack_ = false;
         contextMenuPress_ = true; // consume the cancelled drag through mouse-up
         repaint();
         return true;

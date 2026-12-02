@@ -398,6 +398,7 @@ class ArrangementCanvas final : public juce::Component,
     const juce::String &automationValueReadout() const noexcept { return automationValueReadout_; }
     void resetAutomationValueInput();
     void cancelAutomationAddDrag();
+    bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
 
   private:
     void clearReleasedFadeHandles();

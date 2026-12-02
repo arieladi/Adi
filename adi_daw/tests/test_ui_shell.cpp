@@ -17166,11 +17166,17 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
 #else
         const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::ctrlModifier : 0);
 #endif
+        const juce::Point<int> probe{static_cast<int>((geo.x(2 * bar) + geo.x(3 * bar)) / 2.),
+                                    geo.tracksHeight(root.reader()) - geo.scrollY + 2};
+        const auto emptyThere = renderedPixel(canvas, probe);
         canvas.mouseDown(pressAt(canvas, from, modifier));
         canvas.mouseDrag(dragAt(canvas, from, to, modifier));
         const auto previewHead = submitter.nextUndo();
         check(root.current()->tracks.size() == 4 && before && previewHead && previewHead->txnId == before->txnId,
               "SC-189: a drag preview leaves the project and its undo head alone");
+        // The clip itself is drawn in the empty area where it will land, and no outline box.
+        check(!canvas.dropPreviewShown() && renderedPixel(canvas, probe) != emptyThere,
+              "SC-189: the dragged clip is drawn below the last track, with no drop outline");
         canvas.mouseUp(dragAt(canvas, from, to, modifier));
         root.frame();
         const auto destination = geo.selection.track;
