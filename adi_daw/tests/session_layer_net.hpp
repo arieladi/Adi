@@ -31,12 +31,18 @@ public:
     SessionLayerNet& operator=(const SessionLayerNet&) = delete;
 
     /// Names what runs from now on; every touch is recorded under that name.
-    void arm(std::string what, Access access = Access::readsAndWrites) {
+    /// `excusedLeadingReads` session-layer reads are not recorded when they come
+    /// first, before any other session-layer access; everything after them is.
+    void arm(std::string what, Access access = Access::readsAndWrites, int excusedLeadingReads = 0) {
         current_ = std::move(what);
         access_ = access;
+        reads_ = 0;
+        excused_ = excusedLeadingReads;
         armed_ = true;
     }
     void disarm() { armed_ = false; }
+    /// Session-layer reads seen since the last arm, recorded or not.
+    [[nodiscard]] int reads() const noexcept { return reads_; }
     /// "<what> -> <table>" for every touch while armed.
     [[nodiscard]] const std::set<std::string>& touched() const {
         if (failed_) throw std::runtime_error("the session-layer authorizer could not record a touch");
@@ -48,12 +54,21 @@ private:
                         const char*) noexcept {
         auto& net = *static_cast<SessionLayerNet*>(self);
         if (!net.armed_ || !first) return SQLITE_OK;
-        if (action == SQLITE_READ && net.access_ == Access::writesOnly) return SQLITE_OK;
         if (action != SQLITE_READ && action != SQLITE_INSERT && action != SQLITE_UPDATE &&
             action != SQLITE_DELETE)
             return SQLITE_OK;
         const std::string_view table(first);
         if (table == "session_state" || table == "ui_view" || table == "window_state") {
+            if (action == SQLITE_READ) {
+                ++net.reads_;
+                if (net.access_ == Access::writesOnly) return SQLITE_OK;
+                if (net.excused_ > 0) {
+                    --net.excused_;
+                    return SQLITE_OK;
+                }
+            } else {
+                net.excused_ = 0; // excused reads only lead
+            }
             try {
                 net.touched_.insert(net.current_ + " -> " + first);
             } catch (...) {
@@ -67,6 +82,7 @@ private:
     sqlite3* db_;
     std::string current_;
     Access access_ = Access::readsAndWrites;
+    int reads_ = 0, excused_ = 0;
     bool armed_ = false;
     bool failed_ = false;
     std::set<std::string> touched_;
