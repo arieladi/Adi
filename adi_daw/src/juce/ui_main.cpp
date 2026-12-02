@@ -1046,6 +1046,34 @@ class AdiApplication final : public juce::JUCEApplication,
         std::ifstream in(exportPresetsFile(), std::ios::binary);
         exportPresets_.load(std::string(std::istreambuf_iterator<char>(in), {}));
     }
+    // The fade editor's saved fades (sheet fades-1, 3): one file in the app's data, as the export presets,
+    // read when a song's window opens and written whenever the editor changes them.
+    std::filesystem::path fadePresetsFile() const {
+        return appdata::pathsFor(appdata::App::Daw).data / "fade-presets.json";
+    }
+    void loadFadePresets() {
+        std::ifstream in(fadePresetsFile(), std::ios::binary);
+        fadePresets_.load(std::string(std::istreambuf_iterator<char>(in), {}));
+    }
+    void saveFadePresets() {
+        const auto file = fadePresetsFile();
+        std::error_code error;
+        std::filesystem::create_directories(file.parent_path(), error);
+        auto temporary = file;
+        temporary += ".new";
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            out << fadePresets_.dump();
+            if (!out) {
+                if (root_)
+                    root_->say("The fade presets could not be saved.");
+                return;
+            }
+        }
+        std::filesystem::rename(temporary, file, error);
+        if (error && root_)
+            root_->say("The fade presets could not be saved: " + error.message());
+    }
     void saveExportPresets() {
         // Written beside, then put in place, so a failed write leaves the presets as they were.
         const auto file = exportPresetsFile();
@@ -2436,6 +2464,9 @@ class AdiApplication final : public juce::JUCEApplication,
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
         root->needsFirstSave = create;
+        loadFadePresets();
+        root->fadePresets = &fadePresets_;
+        root->onFadePresetsChanged = [this] { saveFadePresets(); };
         if (diagnosticLog_)
             root->onStatusMessage = [this](const std::string &message) { diagnosticLog_->write("Status Bar", message); };
         root->attachTrackRendering(*document_);
@@ -5406,6 +5437,7 @@ class AdiApplication final : public juce::JUCEApplication,
     ExportPage *exportPage_ = nullptr;
     std::filesystem::path exportChosen_, exportChosenFor_; // the file Choose... picked, and for which song
     ExportPresets exportPresets_;
+    FadePresets fadePresets_;
     ExportPreferences exportPreferences_;
     std::optional<AudioExport> audioExport_;
     std::weak_ptr<render::HeavyJobLease> backgroundRender_;

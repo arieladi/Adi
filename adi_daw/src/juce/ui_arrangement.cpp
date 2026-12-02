@@ -3,6 +3,7 @@
 #include "adi/automation_shapes.hpp"
 #include "adi/automation_splice_store.hpp"
 #include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_image.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/automation_override.hpp"
@@ -2205,22 +2206,81 @@ double fadePresetValue(int index, double u) {
     default: return u;
     }
 }
+const engine::ClipNode *fadeEditorClip(const engine::Snapshot &snapshot, std::int64_t id) {
+    for (const auto &t : snapshot.tracks)
+        if (t)
+            for (const auto &c : t->clips)
+                if (c && c->audio && c->id == id)
+                    return c.get();
+    return nullptr;
+}
+// "Shared across clips": the relations of the Arrangement's Set Fades, in its order.
+constexpr std::array<std::pair<clip_edit::FadeRelation, const char *>, 5> kFadeSharing{{
+    {clip_edit::FadeRelation::SameLength, "Same length"},
+    {clip_edit::FadeRelation::Graded, "Graded by time"},
+    {clip_edit::FadeRelation::SameShare, "Same share of each clip"},
+    {clip_edit::FadeRelation::ToPointer, "To the pointer"},
+    {clip_edit::FadeRelation::ToNextClip, "To the next clip"},
+}};
+juce::String fadeLengthText(double units, bool inBeats) {
+    if (!inBeats)
+        return juce::String(units, units >= 100. || units == std::floor(units) ? 0 : 1) + " ms";
+    auto text = juce::String(units, 3);
+    while (text.containsChar('.') && (text.endsWithChar('0') || text.endsWithChar('.'))) {
+        const bool point = text.endsWithChar('.');
+        text = text.dropLastCharacters(1);
+        if (point)
+            break;
+    }
+    return text + (units == 1. ? " beat" : " beats");
+}
 } // namespace
+FadeBendSlider::FadeBendSlider() : juce::Slider(juce::Slider::LinearHorizontal, juce::Slider::NoTextBox) {
+    setRange(-100., 100., 1.);
+    setValue(0., juce::dontSendNotification);
+    setDoubleClickReturnValue(true, 0.);
+    setTitle("Curve");
+}
+void FadeBendSlider::paint(juce::Graphics &g) {
+    // The sheet's slider: a dark track, lit in the accent from its start to a round thumb.
+    const float from = static_cast<float>(getPositionOfValue(getMinimum()));
+    const float to = static_cast<float>(getPositionOfValue(getMaximum()));
+    const float at = static_cast<float>(getPositionOfValue(getValue()));
+    const float middle = static_cast<float>(getHeight()) / 2.f;
+    g.setColour(look::frame);
+    g.fillRoundedRectangle(from, middle - 3.f, to - from, 6.f, 3.f);
+    g.setColour(isEnabled() ? look::accent : look::textFaint);
+    g.fillRoundedRectangle(from, middle - 3.f, std::max(0.f, at - from), 6.f, 3.f);
+    g.setColour(look::textBright);
+    g.fillEllipse(at - 6.f, middle - 6.f, 12.f, 12.f);
+}
 engine::FadeShape FadeEditorPanel::preset(int index) {
-    engine::FadeShape shape{{0., 0., 0.}};
+    engine::FadeShape points{{0., 0., 0.}};
     if (index != 0)
         for (const double u : {.125, .25, .375, .5, .625, .75, .875})
-            shape.push_back({u, std::clamp(fadePresetValue(index, u), 0., 1.), 0.});
-    shape.push_back({1., 1., 0.});
-    return shape;
+            points.push_back({u, std::clamp(fadePresetValue(index, u), 0., 1.), 0.});
+    points.push_back({1., 1., 0.});
+    return points;
 }
-FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_t> clips, bool in)
-    : root_(root), clips_(std::move(clips)) {
-    for (auto *button : {&fadeInTab, &fadeOutTab, &cancel, &doneButton})
+engine::FadeShape FadeEditorPanel::crossfadeLaw(bool equalPower) {
+    // Equal gain: two straight lines that always add up to full level. Equal power: the engine's equal
+    // power curve (the square root, whose squares add up to one), as points.
+    if (!equalPower)
+        return preset(0);
+    engine::FadeShape points{{0., 0., 0.}};
+    for (const double u : {1. / 64., 1. / 32., 1. / 16., .125, .1875, .25, .375, .5, .625, .75, .875})
+        points.push_back({u, std::sqrt(u), 0.});
+    points.push_back({1., 1., 0.});
+    return points;
+}
+FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_t> clips, bool in,
+                                 std::optional<std::int64_t> pointer)
+    : root_(root), clips_(std::move(clips)), pointer_(pointer.value_or(root.arrangement.geometry.selection.insert)) {
+    for (auto *button : {&fadeInTab, &fadeOutTab, &crossfadeTab, &cancel, &doneButton, &savePreset, &deletePreset, &makeStart})
         addAndMakeVisible(*button);
-    fadeInTab.setClickingTogglesState(false);
     fadeInTab.onClick = [this] { setSide(true); };
     fadeOutTab.onClick = [this] { setSide(false); };
+    crossfadeTab.onClick = [this] { showCrossfade(); };
     cancel.onClick = [this] {
         if (onClose)
             onClose();
@@ -2229,61 +2289,373 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
         if (done() && onClose)
             onClose();
     };
+    // Length, typed in its unit; the unit chooser says the same length again in the other unit.
+    lengthBox.setTitle("Length");
+    lengthBox.setJustification(juce::Justification::centred);
+    lengthBox.setSelectAllWhenFocused(true);
+    lengthBox.onReturnKey = lengthBox.onFocusLost = [this] { commitLength(); }; // only a changed text
+    addAndMakeVisible(lengthBox);
+    lengthUnit.setTitle("Length unit");
+    lengthUnit.addItem("ms", 1);
+    lengthUnit.addItem("beats", 2);
+    lengthUnit.setSelectedId(1, juce::dontSendNotification);
+    lengthUnit.onChange = [this] {
+        const bool toBeats = lengthUnit.getSelectedId() == 2;
+        if (toBeats == beats_)
+            return;
+        bool forward = true;
+        const auto anchor = anchorTick(forward);
+        if (lengthTyped_ && !crossfade_) {
+            const auto ticks = ticksOf(typedLength_, anchor, forward);
+            beats_ = toBeats;
+            typedLength_ = unitsOf(ticks, anchor, forward);
+        }
+        beats_ = toBeats;
+        showLength();
+    };
+    addAndMakeVisible(lengthUnit);
+    sharingChooser.setTitle("Shared across clips");
+    for (std::size_t i = 0; i < kFadeSharing.size(); ++i)
+        sharingChooser.addItem(kFadeSharing[i].second, static_cast<int>(i) + 1);
+    sharingChooser.setSelectedId(1, juce::dontSendNotification);
+    addAndMakeVisible(sharingChooser);
+    // The Curve slider bends the whole curve in hand, right louder: a curve of two points by its one
+    // stretch's bend, any other by raising or lowering every point between its fixed ends alike.
+    bendSlider.onValueChange = [this] {
+        auto &curve = held();
+        const double wanted = bendSlider.getValue();
+        if (curve.size() == 2) {
+            curve.front().tension = std::clamp(-wanted / 100., -1., 1.);
+        } else {
+            const double power = std::pow(2., -(wanted - bend_) / 40.);
+            for (std::size_t i = 1; i + 1 < curve.size(); ++i)
+                curve[i].gain = std::clamp(std::pow(curve[i].gain, power), 0., 1.);
+        }
+        bend_ = wanted;
+        shapeChanged();
+    };
+    addAndMakeVisible(bendSlider);
+    presetChooser.setTitle("Presets");
+    presetChooser.setEditableText(true);
+    presetChooser.setTextWhenNothingSelected("Saved fades");
+    presetChooser.onChange = [this] {
+        if (root_.fadePresets == nullptr || presetChooser.getSelectedId() <= 0)
+            return;
+        if (const auto *saved = root_.fadePresets->find(presetChooser.getText().toStdString()))
+            applyPreset(*saved);
+    };
+    addAndMakeVisible(presetChooser);
+    savePreset.onClick = [this] {
+        if (root_.fadePresets == nullptr)
+            return;
+        const auto name = presetChooser.getText().trim();
+        if (name.isEmpty()) {
+            root_.say("Type a name for this fade in the presets' chooser, then Save.");
+            return;
+        }
+        root_.fadePresets->put(name.toStdString(), currentFade());
+        if (root_.onFadePresetsChanged)
+            root_.onFadePresetsChanged();
+        fillPresets();
+        presetChooser.setText(name, juce::dontSendNotification);
+    };
+    deletePreset.onClick = [this] {
+        if (root_.fadePresets == nullptr || !root_.fadePresets->erase(presetChooser.getText().trim().toStdString()))
+            return;
+        if (root_.onFadePresetsChanged)
+            root_.onFadePresetsChanged();
+        fillPresets();
+    };
+    makeStart.onClick = [this] {
+        if (root_.fadePresets == nullptr)
+            return;
+        root_.fadePresets->setStart(currentFade());
+        if (root_.onFadePresetsChanged)
+            root_.onFadePresetsChanged();
+        root_.say("New fades start from this fade.");
+    };
+    // Heard while it changes: drawn as the sheet draws it, on.
+    hearSwitch.setToggleState(true, juce::dontSendNotification);
+    addAndMakeVisible(hearSwitch);
+    // The Crossfade tab's switches, as the sheet sets them: equal power, lengths not linked, mirrored, the cut
+    // slid by a drag across the picture.
+    equalPowerSwitch.setToggleState(true, juce::dontSendNotification);
+    mirrorSwitch.setToggleState(true, juce::dontSendNotification);
+    slideSwitch.setToggleState(true, juce::dontSendNotification);
+    equalPowerSwitch.onClick = [this] {
+        crossIn_ = crossOut_ = crossfadeLaw(equalPowerSwitch.getToggleState());
+        bend_ = 0;
+        shapeChanged();
+    };
+    linkSwitch.onClick = [this] {
+        if (linkSwitch.getToggleState()) {
+            if (outInHand_)
+                inTicks_ = outTicks_;
+            else
+                outTicks_ = inTicks_;
+            crossTouched_ = true;
+            clampCut();
+            showLength();
+        }
+        repaint();
+    };
+    mirrorSwitch.onClick = [this] {
+        if (mirrorSwitch.getToggleState())
+            shapeChanged();
+    };
+    for (auto *crossSwitch : {&equalPowerSwitch, &linkSwitch, &mirrorSwitch, &slideSwitch})
+        addAndMakeVisible(*crossSwitch);
+    setWantsKeyboardFocus(true);
     setSize(kWidth, kHeight);
+    findPairs();
     setSide(in);
+    fillPresets();
+}
+void FadeEditorPanel::findPairs() {
+    // Two selected audio clips on one lane, the later starting inside the earlier: the overlap left to
+    // crossfade, past the earlier's fade in and before the later's fade out. Clips that only touch are
+    // counted, never paired (ADR-0273 d7).
+    pairs_.clear();
+    touching_ = false;
+    const auto now = root_.current();
+    if (!now)
+        return;
+    // Where each clip's audio ends, as prepareCrossfade reads it: a crossfade never reaches past it.
+    std::optional<edit::TimeMap> songTime;
+    try {
+        songTime.emplace(root_.editStore().db());
+    } catch (const std::exception &) {
+    }
+    const auto audibleEndOf = [this, &songTime](const engine::ClipNode &c) {
+        auto end = c.posTicks + c.lengthTicks;
+        if (!songTime || c.loopEnabled)
+            return end;
+        try {
+            if (const auto limit = clip_edit::audioResizeLimit(root_.editStore(), c.id, *songTime, false))
+                end = std::min(end, limit->base == 0 ? limit->value : songTime->ticks(limit->value));
+        } catch (const std::exception &) {
+            // The edit itself judges the source when Done writes.
+        }
+        return end;
+    };
+    for (const auto &t : now->tracks) {
+        if (!t)
+            continue;
+        std::vector<const engine::ClipNode *> chosen;
+        for (const auto &c : t->clips)
+            if (c && c->audio && c->lengthTicks > 0 && std::ranges::find(clips_, c->id) != clips_.end())
+                chosen.push_back(c.get());
+        std::ranges::sort(chosen, {}, [](const engine::ClipNode *c) {
+            return std::tuple{c->laneId.value_or(-1), c->posTicks, c->posTicks + c->lengthTicks, c->id};
+        });
+        for (std::size_t i = 1; i < chosen.size(); ++i) {
+            const auto &earlier = *chosen[i - 1];
+            const auto &later = *chosen[i];
+            if (earlier.laneId != later.laneId)
+                continue;
+            const auto earlierEnd = earlier.posTicks + earlier.lengthTicks, laterEnd = later.posTicks + later.lengthTicks;
+            if (later.posTicks > earlierEnd)
+                continue;
+            if (later.posTicks == earlierEnd) {
+                touching_ = true;
+                continue;
+            }
+            // The room prepareCrossfade leaves: past the earlier's fade in and its last loop restart, before
+            // the later's fade out and its first loop restart, and where both clips still have audio.
+            const Ramp window{std::max(later.posTicks, earlierEnd - fadePeakLimit(earlier, false)),
+                              std::min({earlierEnd, laterEnd, later.posTicks + fadePeakLimit(later, true),
+                                        audibleEndOf(earlier), audibleEndOf(later)})};
+            if (window.end > window.begin)
+                pairs_.push_back({earlier.id, later.id, window});
+        }
+    }
+    if (pairs_.empty())
+        return;
+    // The first pair's crossfade as it is, where both ramps already lie in the overlap; else the whole
+    // overlap at equal power, meeting in its middle.
+    const auto &first = pairs_.front();
+    const auto *earlier = fadeEditorClip(*now, first.earlier);
+    const auto *later = fadeEditorClip(*now, first.later);
+    if (earlier == nullptr || later == nullptr)
+        return;
+    const auto outHandles = fadeHandles(*earlier, false), inHandles = fadeHandles(*later, true);
+    const auto earlierEnd = earlier->posTicks + earlier->lengthTicks;
+    const Ramp outRamp{earlierEnd - outHandles.peakTicks, earlierEnd - outHandles.zeroTicks};
+    const Ramp inRamp{later->posTicks + inHandles.zeroTicks, later->posTicks + inHandles.peakTicks};
+    const auto inside = [&first](Ramp ramp) {
+        return ramp.end > ramp.begin && ramp.begin >= first.window.begin && ramp.end <= first.window.end;
+    };
+    const auto own = [](const engine::ClipNode &c, std::size_t side) {
+        return c.manualFadeShapes && (*c.manualFadeShapes)[side].size() >= 2 ? std::optional((*c.manualFadeShapes)[side])
+                                                                               : std::nullopt;
+    };
+    crossExisted_ = inside(outRamp) && inside(inRamp);
+    const bool power = !crossExisted_ || later->fadeInCurve != 1;
+    equalPowerSwitch.setToggleState(power, juce::dontSendNotification);
+    if (crossExisted_) {
+        outTicks_ = outRamp.end - outRamp.begin;
+        inTicks_ = inRamp.end - inRamp.begin;
+        cut_ = inRamp.begin + inTicks_ / 2;
+        // Each ramp where it is: the fade out may be centred elsewhere than the fade in.
+        outShift_ = outRamp.begin + outTicks_ / 2 - cut_;
+        crossIn_ = own(*later, 0).value_or(crossfadeLaw(power));
+        crossOut_ = own(*earlier, 1).value_or(crossfadeLaw(power));
+        mirrorSwitch.setToggleState(crossIn_ == crossOut_, juce::dontSendNotification);
+    } else {
+        inTicks_ = outTicks_ = first.window.end - first.window.begin;
+        cut_ = first.window.begin + inTicks_ / 2;
+        outShift_ = 0;
+        crossIn_ = crossOut_ = crossfadeLaw(true);
+    }
+    clampCut();
+}
+FadeEditorPanel::Ramp FadeEditorPanel::crossfadeWindow() const noexcept {
+    return pairs_.empty() ? Ramp{} : pairs_.front().window;
+}
+FadeEditorPanel::Ramp FadeEditorPanel::crossfadeRamp(bool in) const noexcept {
+    const auto ticks = in ? inTicks_ : outTicks_;
+    const auto centre = in ? cut_ : cut_ + outShift_;
+    return {centre - ticks / 2, centre - ticks / 2 + ticks};
+}
+void FadeEditorPanel::clampCut() {
+    // Never longer than the overlap (ADR-0273 d7), and the cut where both ramps fit in it.
+    const auto window = crossfadeWindow();
+    const auto span = window.end - window.begin;
+    if (span <= 0)
+        return;
+    inTicks_ = std::clamp(inTicks_, std::int64_t{1}, span);
+    outTicks_ = std::clamp(outTicks_, std::int64_t{1}, span);
+    // Each ramp keeps its own centre where it fits.
+    const auto inCentre = std::clamp(cut_, window.begin + inTicks_ / 2, window.end - (inTicks_ - inTicks_ / 2));
+    const auto outCentre =
+        std::clamp(cut_ + outShift_, window.begin + outTicks_ / 2, window.end - (outTicks_ - outTicks_ / 2));
+    cut_ = inCentre;
+    outShift_ = outCentre - inCentre;
 }
 void FadeEditorPanel::setSide(bool in) {
+    crossfade_ = false;
     in_ = in;
-    fadeInTab.setToggleState(in, juce::dontSendNotification);
-    fadeOutTab.setToggleState(!in, juce::dontSendNotification);
-    shape_ = startingShape(in);
-    dragging_.reset();
-    repaint();
+    shape_ = startShape_ = startingShape(in);
+    lengthTyped_ = false;
+    typedLength_ = 0;
+    showTab();
 }
-void FadeEditorPanel::setShape(engine::FadeShape shape) {
-    shape_ = std::move(shape);
+bool FadeEditorPanel::showCrossfade() {
+    if (pairs_.empty() && !touching_) {
+        root_.say("Select two overlapping audio clips on one track to crossfade.");
+        return false;
+    }
+    crossfade_ = true;
+    showTab();
+    return true;
+}
+void FadeEditorPanel::showTab() {
+    fadeInTab.setToggleState(!crossfade_ && in_, juce::dontSendNotification);
+    fadeOutTab.setToggleState(!crossfade_ && !in_, juce::dontSendNotification);
+    crossfadeTab.setToggleState(crossfade_, juce::dontSendNotification);
+    crossfadeTab.setEnabled(!pairs_.empty() || touching_);
+    for (auto *crossSwitch : {&equalPowerSwitch, &linkSwitch, &mirrorSwitch, &slideSwitch})
+        crossSwitch->setEnabled(!pairs_.empty());
+    sharingChooser.setEnabled(!crossfade_);
+    dragging_.reset();
+    slidingFrom_.reset();
+    bending_ = false;
+    bend_ = 0;
+    syncBend();
+    showLength();
+}
+const engine::FadeShape &FadeEditorPanel::shape() const noexcept {
+    return crossfade_ ? (outInHand_ ? crossOut_ : crossIn_) : shape_;
+}
+engine::FadeShape &FadeEditorPanel::held() noexcept {
+    return crossfade_ ? (outInHand_ ? crossOut_ : crossIn_) : shape_;
+}
+void FadeEditorPanel::setShape(engine::FadeShape points) {
+    held() = std::move(points);
+    bend_ = 0;
+    shapeChanged();
+}
+void FadeEditorPanel::shapeChanged() {
+    // Mirror: the other curve of a crossfade follows the one drawn.
+    if (crossfade_) {
+        crossTouched_ = true;
+        if (mirrorSwitch.getToggleState())
+            (outInHand_ ? crossIn_ : crossOut_) = held();
+    }
+    syncBend();
+}
+void FadeEditorPanel::syncBend() {
+    // The slider shows the bend: a two-point curve's own, else what the slider last gave it.
+    const auto &curve = shape();
+    if (curve.size() == 2)
+        bend_ = std::round(-curve.front().tension * 100.);
+    bendSlider.setValue(bend_, juce::dontSendNotification);
     repaint();
 }
 engine::FadeShape FadeEditorPanel::startingShape(bool in) const {
     const auto now = root_.current();
-    const engine::ClipNode *clip = nullptr;
-    if (now)
-        for (const auto &t : now->tracks)
-            for (const auto &c : t->clips)
-                if (c && c->audio && !clips_.empty() && c->id == clips_.front())
-                    clip = c.get();
+    const engine::ClipNode *clip = now && !clips_.empty() ? fadeEditorClip(*now, clips_.front()) : nullptr;
     if (clip == nullptr)
         return preset(0);
     if (clip->manualFadeShapes && (*clip->manualFadeShapes)[in ? 0 : 1].size() >= 2)
         return (*clip->manualFadeShapes)[in ? 0 : 1];
+    // No fade on this side yet: the one Done would make starts from the fade new fades start from.
+    if (fadeHandles(*clip, in).peakTicks == 0)
+        if (auto chosenShape = root_.arrangement.chosenNewFadeShape())
+            return std::move(*chosenShape);
     const auto curve = in ? clip->fadeInCurve : clip->fadeOutCurve;
     const auto tension = in ? clip->fadeInTension : clip->fadeOutTension;
     if (curve == 1 && !tension)
         return preset(0);
     // The curve it plays, as points that can be moved.
-    engine::FadeShape shape{{0., 0., 0.}};
+    engine::FadeShape points{{0., 0., 0.}};
     for (const double u : {.125, .25, .375, .5, .625, .75, .875})
-        shape.push_back({u, std::clamp(engine::clipFadeShape(u, curve, tension), 0., 1.), 0.});
-    shape.push_back({1., 1., 0.});
-    return shape;
+        points.push_back({u, std::clamp(engine::clipFadeShape(u, curve, tension), 0., 1.), 0.});
+    points.push_back({1., 1., 0.});
+    return points;
 }
-double FadeEditorPanel::valueAt(double position) const {
-    return engine::clipFadeShape(position, std::int64_t{1}, std::nullopt, std::span<const engine::FadeShapePoint>(shape_));
+double FadeEditorPanel::valueFor(bool out, double position) const {
+    const auto &curve = crossfade_ ? (out ? crossOut_ : crossIn_) : shape_;
+    return engine::clipFadeShape(position, std::int64_t{1}, std::nullopt, std::span<const engine::FadeShapePoint>(curve));
 }
-double FadeEditorPanel::positionAt(float x) const {
+double FadeEditorPanel::positionFor(bool out, float x) const {
     const auto area = curveArea();
     const double u = std::clamp(static_cast<double>((x - area.getX()) / area.getWidth()), 0., 1.);
-    return in_ ? u : 1. - u;
+    if (!crossfade_)
+        return in_ ? u : 1. - u;
+    const auto window = crossfadeWindow();
+    const auto ramp = crossfadeRamp(!out);
+    if (window.end <= window.begin || ramp.end <= ramp.begin)
+        return 0.;
+    const double tick = static_cast<double>(window.begin) + u * static_cast<double>(window.end - window.begin);
+    const double length = static_cast<double>(ramp.end - ramp.begin);
+    return std::clamp(out ? (static_cast<double>(ramp.end) - tick) / length : (tick - static_cast<double>(ramp.begin)) / length,
+                      0., 1.);
+}
+float FadeEditorPanel::fractionFor(bool out, double position) const {
+    if (!crossfade_)
+        return static_cast<float>(in_ ? position : 1. - position);
+    const auto window = crossfadeWindow();
+    const auto ramp = crossfadeRamp(!out);
+    if (window.end <= window.begin)
+        return 0.f;
+    const double length = static_cast<double>(ramp.end - ramp.begin);
+    const double tick = out ? static_cast<double>(ramp.end) - position * length : static_cast<double>(ramp.begin) + position * length;
+    return static_cast<float>((tick - static_cast<double>(window.begin)) / static_cast<double>(window.end - window.begin));
+}
+float FadeEditorPanel::gainY(double gain) const {
+    const auto area = curveArea();
+    return area.getY() + 8.f + (area.getHeight() - 16.f) * static_cast<float>(1. - gain);
 }
 juce::Point<float> FadeEditorPanel::pointOnScreen(const engine::FadeShapePoint &point) const {
     const auto area = curveArea();
-    const double u = in_ ? point.position : 1. - point.position;
-    return {area.getX() + area.getWidth() * static_cast<float>(u),
-            area.getY() + 8.f + (area.getHeight() - 16.f) * static_cast<float>(1. - point.gain)};
+    return {area.getX() + area.getWidth() * fractionFor(outHeld(), point.position), gainY(point.gain)};
 }
-float FadeEditorPanel::lineY(float x) const {
+float FadeEditorPanel::lineY(float x) const { return gainY(valueFor(outHeld(), positionFor(outHeld(), x))); }
+float FadeEditorPanel::crossfadeLineY(bool in, float x) const { return gainY(valueFor(!in, positionFor(!in, x))); }
+juce::Point<float> FadeEditorPanel::crossfadePoint(bool in, const engine::FadeShapePoint &point) const {
     const auto area = curveArea();
-    return area.getY() + 8.f + (area.getHeight() - 16.f) * static_cast<float>(1. - valueAt(positionAt(x)));
+    return {area.getX() + area.getWidth() * fractionFor(!in, point.position), gainY(point.gain)};
 }
 juce::Rectangle<float> FadeEditorPanel::tileArea(int index) const {
     const float columnX = 16.f + 718.f, columnWidth = static_cast<float>(kWidth) - columnX - 16.f;
@@ -2291,9 +2663,129 @@ juce::Rectangle<float> FadeEditorPanel::tileArea(int index) const {
     return {columnX + static_cast<float>(index % 3) * (tileWidth + 8.f), 102.f + static_cast<float>(index / 3) * 74.f,
             tileWidth, 64.f};
 }
+clip_edit::FadeRelation FadeEditorPanel::sharing() const noexcept {
+    const auto chosen = sharingChooser.getSelectedId();
+    return chosen >= 1 && chosen <= static_cast<int>(kFadeSharing.size())
+               ? kFadeSharing[static_cast<std::size_t>(chosen - 1)].first
+               : clip_edit::FadeRelation::SameLength;
+}
+std::int64_t FadeEditorPanel::anchorTick(bool &forward) const {
+    forward = true;
+    if (crossfade_)
+        return crossfadeWindow().begin;
+    const auto now = root_.current();
+    const auto *clip = now && !clips_.empty() ? fadeEditorClip(*now, clips_.front()) : nullptr;
+    if (clip == nullptr)
+        return 0;
+    forward = in_;
+    return in_ ? clip->posTicks : clip->posTicks + clip->lengthTicks;
+}
+double FadeEditorPanel::unitsOf(std::int64_t ticks, std::int64_t anchor, bool forward) const {
+    constexpr double perBeat = static_cast<double>(textproj::kPPQ);
+    if (beats_)
+        return static_cast<double>(ticks) / perBeat;
+    const auto now = root_.current();
+    if (!now || !now->tempo)
+        return static_cast<double>(ticks) / perBeat * 500.;
+    const auto &tempo = *now->tempo;
+    const double seconds = forward ? tempo.ticksToSeconds(anchor + ticks) - tempo.ticksToSeconds(anchor)
+                                   : tempo.ticksToSeconds(anchor) - tempo.ticksToSeconds(std::max<std::int64_t>(0, anchor - ticks));
+    return seconds * 1000.;
+}
+std::int64_t FadeEditorPanel::ticksOf(double units, std::int64_t anchor, bool forward) const {
+    constexpr double perBeat = static_cast<double>(textproj::kPPQ);
+    if (beats_)
+        return static_cast<std::int64_t>(std::llround(units * perBeat));
+    const auto now = root_.current();
+    if (!now || !now->tempo)
+        return static_cast<std::int64_t>(std::llround(units / 500. * perBeat));
+    const auto &tempo = *now->tempo;
+    const double from = tempo.ticksToSeconds(anchor);
+    return forward ? tempo.secondsToTicks(from + units / 1000.) - anchor
+                   : anchor - tempo.secondsToTicks(std::max(0., from - units / 1000.));
+}
+std::int64_t FadeEditorPanel::lengthTicks() const {
+    if (crossfade_)
+        return outHeld() ? outTicks_ : inTicks_;
+    bool forward = true;
+    const auto anchor = anchorTick(forward);
+    if (lengthTyped_)
+        return ticksOf(typedLength_, anchor, forward);
+    const auto now = root_.current();
+    const auto *clip = now && !clips_.empty() ? fadeEditorClip(*now, clips_.front()) : nullptr;
+    return clip ? fadeHandles(*clip, in_).peakTicks : 0;
+}
+void FadeEditorPanel::showLength() {
+    bool forward = true;
+    const auto anchor = anchorTick(forward);
+    const double units = !crossfade_ && lengthTyped_ ? typedLength_ : unitsOf(lengthTicks(), anchor, forward);
+    lengthShown_ = fadeLengthText(units, beats_);
+    lengthBox.setText(lengthShown_, false);
+    lengthUnit.setSelectedId(beats_ ? 2 : 1, juce::dontSendNotification);
+}
+void FadeEditorPanel::commitLength(bool evenUnchanged) {
+    // Focus leaving the box calls this too: the length shown, untouched, is no length typed.
+    if (!evenUnchanged && lengthBox.getText().trim() == lengthShown_.trim())
+        return;
+    const auto typed = lengthBox.getText().retainCharacters("0123456789.").getDoubleValue();
+    if (!(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
+        showLength(); // not a length: the box says the one there is
+        return;
+    }
+    if (!crossfade_) {
+        typedLength_ = typed;
+        lengthTyped_ = true;
+    } else if (!pairs_.empty()) {
+        bool forward = true;
+        const auto anchor = anchorTick(forward);
+        const auto window = crossfadeWindow();
+        const auto wanted = ticksOf(typed, anchor, forward);
+        const auto ticks = std::clamp(wanted, std::int64_t{1}, window.end - window.begin);
+        if (wanted > ticks)
+            root_.say("A crossfade is never longer than the overlap: it fills the overlap.");
+        if (linkSwitch.getToggleState())
+            inTicks_ = outTicks_ = ticks;
+        else
+            (outInHand_ ? outTicks_ : inTicks_) = ticks;
+        crossTouched_ = true;
+        clampCut();
+    }
+    showLength();
+    repaint();
+}
+FadePreset FadeEditorPanel::currentFade() const {
+    bool forward = true;
+    const auto anchor = anchorTick(forward);
+    const double units = !crossfade_ && lengthTyped_ ? typedLength_ : unitsOf(lengthTicks(), anchor, forward);
+    return {shape(), units, beats_ ? "beats" : "ms"};
+}
+void FadeEditorPanel::applyPreset(const FadePreset &saved) {
+    setShape(saved.shape);
+    if (saved.length > 0.) {
+        beats_ = saved.unit == "beats";
+        lengthBox.setText(fadeLengthText(saved.length, beats_), false);
+        commitLength(true); // a saved fade's length is chosen, even where it reads as the one shown
+    }
+}
+void FadeEditorPanel::fillPresets() {
+    presetChooser.clear(juce::dontSendNotification);
+    const bool kept = root_.fadePresets != nullptr;
+    for (auto *control : std::initializer_list<juce::Component *>{&presetChooser, &savePreset, &deletePreset, &makeStart})
+        control->setEnabled(kept);
+    if (!kept)
+        return;
+    const auto names = root_.fadePresets->names();
+    for (std::size_t i = 0; i < names.size(); ++i)
+        presetChooser.addItem(juce::String::fromUTF8(names[i].c_str()), static_cast<int>(i) + 1);
+}
 void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     dragging_.reset();
+    slidingFrom_.reset();
     bending_ = false;
+    dragCancelled_ = false;
+    touchedAtPress_ = crossTouched_;
+    if (isShowing())
+        grabKeyboardFocus();
     for (int i = 0; i < 6; ++i)
         if (tileArea(i).contains(e.position)) {
             setShape(preset(i));
@@ -2301,18 +2793,46 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
         }
     if (!curveArea().expanded(6.f).contains(e.position))
         return;
+    if (crossfade_) {
+        if (pairs_.empty())
+            return;
+        // The curve nearer the press is taken in hand; away from both, a drag slides the cut.
+        const auto distanceTo = [this, &e](bool curveIn) {
+            float best = std::abs(e.position.y - crossfadeLineY(curveIn, e.position.x));
+            for (const auto &point : crossfadeShape(curveIn))
+                best = std::min(best, e.position.getDistanceFrom(crossfadePoint(curveIn, point)));
+            return best;
+        };
+        const float toIn = distanceTo(true), toOut = distanceTo(false);
+        if (std::min(toIn, toOut) > 8.f) {
+            if (slideSwitch.getToggleState() && slideSwitch.isEnabled()) {
+                slidingFrom_ = cut_;
+                slideX_ = e.position.x;
+            }
+            return;
+        }
+        if (outInHand_ != (toOut < toIn)) {
+            outInHand_ = toOut < toIn;
+            bend_ = 0;
+            showLength();
+            syncBend();
+        }
+    }
+    auto &curve = held();
+    shapeAtPress_ = curve;
+    otherAtPress_ = crossfade_ ? (outInHand_ ? crossIn_ : crossOut_) : engine::FadeShape{};
     std::optional<std::size_t> hit;
     float nearest = 8.f;
-    for (std::size_t i = 0; i < shape_.size(); ++i)
-        if (const auto d = e.position.getDistanceFrom(pointOnScreen(shape_[i])); d < nearest) {
+    for (std::size_t i = 0; i < curve.size(); ++i)
+        if (const auto d = e.position.getDistanceFrom(pointOnScreen(curve[i])); d < nearest) {
             nearest = d;
             hit = i;
         }
-    const bool interior = hit && *hit > 0 && *hit + 1 < shape_.size();
+    const bool interior = hit && *hit > 0 && *hit + 1 < curve.size();
     if (interior) {
         if (e.getNumberOfClicks() >= 2) {
-            shape_.erase(shape_.begin() + static_cast<std::ptrdiff_t>(*hit));
-            repaint();
+            curve.erase(curve.begin() + static_cast<std::ptrdiff_t>(*hit));
+            shapeChanged();
             return;
         }
         dragging_ = hit;
@@ -2321,67 +2841,295 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     if (hit || std::abs(e.position.y - lineY(e.position.x)) > 5.f)
         return; // an end point is fixed: silence and full level
     const double at = positionAt(e.position.x);
-    const auto after = std::ranges::upper_bound(shape_, at, {}, &engine::FadeShapePoint::position);
-    if (after == shape_.begin() || after == shape_.end())
+    const auto after = std::ranges::upper_bound(curve, at, {}, &engine::FadeShapePoint::position);
+    if (after == curve.begin() || after == curve.end())
         return;
+    if (!(at > std::prev(after)->position && at < after->position)) {
+        // Past the ramp, where the line lies flat at silence or full level: no point goes there. On the
+        // Crossfade tab a drag from there slides the cut, as one away from both curves.
+        if (crossfade_ && slideSwitch.getToggleState() && slideSwitch.isEnabled()) {
+            slidingFrom_ = cut_;
+            slideX_ = e.position.x;
+        }
+        return;
+    }
     if (e.mods.isAltDown()) {
         // The stretch between two points bends; up is louder.
         bending_ = true;
-        dragging_ = static_cast<std::size_t>(after - shape_.begin()) - 1;
-        tensionFrom_ = shape_[*dragging_].tension;
+        dragging_ = static_cast<std::size_t>(after - curve.begin()) - 1;
+        tensionFrom_ = curve[*dragging_].tension;
         fromY_ = e.position.y;
         const double step = tensionFrom_ > 0. ? -.25 : .25, plain = valueAt(at);
-        shape_[*dragging_].tension = tensionFrom_ + step;
+        curve[*dragging_].tension = tensionFrom_ + step;
         bendSign_ = (valueAt(at) - plain) * step >= 0. ? 1. : -1.;
-        shape_[*dragging_].tension = tensionFrom_;
+        curve[*dragging_].tension = tensionFrom_;
         return;
     }
-    const auto index = after - shape_.begin();
-    shape_.insert(after, {at, std::clamp(valueAt(at), 0., 1.), shape_[static_cast<std::size_t>(index) - 1].tension});
+    const auto index = after - curve.begin();
+    curve.insert(after, {at, std::clamp(valueAt(at), 0., 1.), curve[static_cast<std::size_t>(index) - 1].tension});
     dragging_ = static_cast<std::size_t>(index);
-    repaint();
+    shapeChanged();
 }
 void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
-    if (!dragging_ || *dragging_ >= shape_.size())
+    if (dragCancelled_)
         return;
-    auto &point = shape_[*dragging_];
+    if (slidingFrom_) {
+        // Slide the cut: both ramps move along the overlap together, never past it.
+        const auto window = crossfadeWindow();
+        const double moved = static_cast<double>(e.position.x - slideX_) / static_cast<double>(curveArea().getWidth()) *
+                             static_cast<double>(window.end - window.begin);
+        // Both ramps move together, stopping where either reaches an end of the overlap.
+        const auto lowest = std::max(window.begin + inTicks_ / 2, window.begin + outTicks_ / 2 - outShift_);
+        const auto highest = std::min(window.end - (inTicks_ - inTicks_ / 2),
+                                      window.end - (outTicks_ - outTicks_ / 2) - outShift_);
+        const auto wantedCut = *slidingFrom_ + static_cast<std::int64_t>(std::llround(moved));
+        cut_ = lowest <= highest ? std::clamp(wantedCut, lowest, highest) : *slidingFrom_;
+        crossTouched_ = true;
+        repaint();
+        return;
+    }
+    auto &curve = held();
+    if (!dragging_ || *dragging_ >= curve.size())
+        return;
+    auto &point = curve[*dragging_];
     if (bending_) {
         point.tension = std::clamp(tensionFrom_ + bendSign_ * (fromY_ - e.position.y) / 60., -1., 1.);
     } else if (e.mouseWasDraggedSinceMouseDown()) {
         const auto area = curveArea();
-        const double low = std::nextafter(shape_[*dragging_ - 1].position, 2.);
-        const double high = std::nextafter(shape_[*dragging_ + 1].position, -1.);
+        const double low = std::nextafter(curve[*dragging_ - 1].position, 2.);
+        const double high = std::nextafter(curve[*dragging_ + 1].position, -1.);
         point.position = std::clamp(positionAt(e.position.x), low, high);
         point.gain = std::clamp(1. - static_cast<double>((e.position.y - area.getY() - 8.f) / (area.getHeight() - 16.f)), 0., 1.);
     }
-    repaint();
+    shapeChanged();
 }
 void FadeEditorPanel::mouseUp(const juce::MouseEvent &) {
     dragging_.reset();
+    slidingFrom_.reset();
     bending_ = false;
+    dragCancelled_ = false;
 }
-bool FadeEditorPanel::done() {
+bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
+    // Escape puts back what a drag in hand changed; the drag goes on doing nothing until the button is up.
+    if (key != juce::KeyPress(juce::KeyPress::escapeKey) || (!dragging_ && !slidingFrom_))
+        return false;
+    if (slidingFrom_) {
+        cut_ = *slidingFrom_;
+    } else {
+        held() = shapeAtPress_;
+        if (crossfade_)
+            (outInHand_ ? crossIn_ : crossOut_) = otherAtPress_;
+    }
+    // As it was before the press: a drag put back leaves nothing for Done to write.
+    crossTouched_ = touchedAtPress_;
+    dragging_.reset();
+    slidingFrom_.reset();
+    bending_ = false;
+    dragCancelled_ = true;
+    syncBend();
+    return true;
+}
+bool FadeEditorPanel::done() { return crossfade_ ? doneCrossfade() : doneFade(); }
+bool FadeEditorPanel::doneFade() {
     const auto now = root_.current();
     if (!now)
         return false;
-    std::vector<OpRequest> ops;
-    for (const auto &t : now->tracks)
-        for (const auto &c : t->clips)
-            if (c && c->audio && std::ranges::find(clips_, c->id) != clips_.end() &&
-                fadeHandles(*c, in_).peakTicks > fadeHandles(*c, in_).zeroTicks) {
-                auto request = fade_edits_detail::setFades(c->id, std::nullopt, std::nullopt, "Change Fade Shape");
-                request.payload[in_ ? "in" : "out"] = {{"shape", clip_fade_shapes::payload(shape_)}};
-                ops.push_back(std::move(request));
-            }
-    if (ops.empty()) {
+    std::vector<std::int64_t> audio, faded;
+    for (const auto id : clips_)
+        if (const auto *clip = fadeEditorClip(*now, id)) {
+            audio.push_back(id);
+            if (fadeHandles(*clip, in_).peakTicks > fadeHandles(*clip, in_).zeroTicks)
+                faded.push_back(id);
+        }
+    const auto relation = sharing();
+    const bool sendLength = lengthTyped_ || relation != clip_edit::FadeRelation::SameLength;
+    const bool sendShape = shape_ != startShape_;
+    if (!sendLength && faded.empty()) {
         root_.say(in_ ? "The selected clips have no fade in to shape." : "The selected clips have no fade out to shape.");
         return false;
     }
+    if (!sendLength && !sendShape)
+        return true; // nothing changed: nothing written
+    clip_edit::FadeSideEdit side;
+    const bool toPoint = relation == clip_edit::FadeRelation::ToPointer || relation == clip_edit::FadeRelation::ToNextClip;
+    if (sendLength && !toPoint) {
+        if (!lengthTyped_)
+            side.length = clip_edit::TimePoint{0, lengthTicks()};
+        else if (beats_)
+            side.length = clip_edit::TimePoint{0, static_cast<std::int64_t>(std::llround(typedLength_ * static_cast<double>(textproj::kPPQ)))};
+        else
+            side.length = clip_edit::TimePoint{1, static_cast<std::int64_t>(std::llround(typedLength_ * 1e6))};
+    }
+    if (sendShape)
+        side.shape = shape_;
+    clip_edit::FadeChange change;
+    change.relation = relation;
+    change.pointer = clip_edit::TimePoint{0, pointer_};
+    (in_ ? change.in : change.out) = side;
+    const auto &targets = sendLength ? audio : faded;
+    if (targets.empty()) {
+        root_.say("Select an audio clip to fade.");
+        return false;
+    }
+    auto prepared = clip_edit::prepareSetFades(root_.editStore(), targets, change, targets.front());
+    if (!sendShape)
+        root_.arrangement.startNewFadesFromChosen(prepared.requests); // a fade made where there was none
+    for (auto &request : prepared.requests)
+        request.label = sendLength ? "Change Fade" : "Change Fade Shape";
+    return root_.commitEdit(std::move(prepared));
+}
+bool FadeEditorPanel::doneCrossfade() {
+    if (pairs_.empty()) {
+        root_.say(touching_ ? "The selected clips only touch. A crossfade needs overlapping audio."
+                            : "Select two overlapping audio clips on one track to crossfade.");
+        return false;
+    }
+    if (crossExisted_ && !crossTouched_)
+        return true; // the crossfade as it is: nothing written
+    const auto now = root_.current();
+    if (!now)
+        return false;
+    const bool power = equalPowerSwitch.getToggleState();
+    std::vector<std::int64_t> paired;
+    for (const auto &pair : pairs_)
+        for (const auto id : {pair.earlier, pair.later})
+            if (std::ranges::find(paired, id) == paired.end())
+                paired.push_back(id);
+    // The engine's own judgement of the overlaps first: audio in them, room left by other fades and loops.
+    const auto judged = clip_edit::prepareCrossfade(root_.editStore(), paired, std::nullopt, power ? 3 : 1);
+    if (!judged.ok) {
+        root_.say(judged.error);
+        return false;
+    }
+    const auto law = crossfadeLaw(power);
+    const auto sideOf = [&law, power](const engine::ClipNode &c, bool sideIn, const engine::FadeShape &curve,
+                                      std::int64_t peak, std::int64_t zero) {
+        Payload side{{"ticks", peak}, {"startTicks", zero}, {"curve", power ? 3 : 1}, {"tension", nullptr}};
+        const bool ownShape = c.manualFadeShapes && !(*c.manualFadeShapes)[sideIn ? 0 : 1].empty();
+        if (curve != law || ownShape)
+            side["shape"] = clip_fade_shapes::payload(curve == law ? engine::FadeShape{} : curve);
+        return side;
+    };
+    const auto first = crossfadeWindow();
+    const double share = first.end > first.begin ? static_cast<double>(cut_ - first.begin) /
+                                                       static_cast<double>(first.end - first.begin)
+                                                 : .5;
+    std::vector<OpRequest> ops;
+    for (std::size_t pairIndex = 0; pairIndex < pairs_.size(); ++pairIndex) {
+        const auto &pair = pairs_[pairIndex];
+        const auto *earlier = fadeEditorClip(*now, pair.earlier);
+        const auto *later = fadeEditorClip(*now, pair.later);
+        if (earlier == nullptr || later == nullptr)
+            continue;
+        // The first pair as drawn. Each other as the first: the same lengths, never past its own overlap,
+        // meeting at the same share of it, the fade out as far from the fade in.
+        const auto span = pair.window.end - pair.window.begin;
+        const auto inLength = std::clamp(inTicks_, std::int64_t{1}, span);
+        const auto outLength = std::clamp(outTicks_, std::int64_t{1}, span);
+        const auto centred = [&pair](std::int64_t centre, std::int64_t length) {
+            const auto c = std::clamp(centre, pair.window.begin + length / 2, pair.window.end - (length - length / 2));
+            return Ramp{c - length / 2, c - length / 2 + length};
+        };
+        const auto meet = pair.window.begin + static_cast<std::int64_t>(std::llround(share * static_cast<double>(span)));
+        const Ramp inRamp = pairIndex == 0 ? crossfadeRamp(true) : centred(meet, inLength);
+        const Ramp outRamp = pairIndex == 0 ? crossfadeRamp(false) : centred(meet + outShift_, outLength);
+        const auto earlierEnd = earlier->posTicks + earlier->lengthTicks;
+        auto fadeOut = fade_edits_detail::setFades(earlier->id, std::nullopt, std::nullopt, "Change Crossfade");
+        fadeOut.payload["out"] = sideOf(*earlier, false, crossOut_, earlierEnd - outRamp.begin, earlierEnd - outRamp.end);
+        auto fadeIn = fade_edits_detail::setFades(later->id, std::nullopt, std::nullopt, "Change Crossfade");
+        fadeIn.payload["in"] = sideOf(*later, true, crossIn_, inRamp.end - later->posTicks, inRamp.begin - later->posTicks);
+        ops.push_back(std::move(fadeOut));
+        ops.push_back(std::move(fadeIn));
+    }
+    if (ops.empty())
+        return false;
     return root_.submitEdits(std::move(ops));
+}
+std::vector<float> FadeEditorPanel::soundLevels(bool later) const {
+    // The clip's own sound as it will be heard: its peaks over the fade, times its gain, its volume curve
+    // and the fade's level there.
+    const auto now = root_.current();
+    auto *cache = root_.arrangement.waveforms;
+    if (!now || cache == nullptr)
+        return {};
+    const engine::ClipNode *clip = nullptr;
+    Ramp span;
+    if (crossfade_) {
+        if (pairs_.empty())
+            return {};
+        clip = fadeEditorClip(*now, later ? pairs_.front().later : pairs_.front().earlier);
+        span = crossfadeWindow();
+    } else if (!clips_.empty()) {
+        clip = fadeEditorClip(*now, clips_.front());
+        if (clip != nullptr) {
+            const auto ticks = std::max<std::int64_t>(0, lengthTicks());
+            const auto zero = std::min(fadeHandles(*clip, in_).zeroTicks, std::max<std::int64_t>(0, ticks - 1));
+            const auto clipEnd = clip->posTicks + clip->lengthTicks;
+            span = in_ ? Ramp{clip->posTicks + zero, clip->posTicks + ticks} : Ramp{clipEnd - ticks, clipEnd - zero};
+        }
+    }
+    if (clip == nullptr || span.end <= span.begin)
+        return {};
+    const auto peaks = cache->peaks(*clip->audio);
+    if (!peaks)
+        return {};
+    const auto &finest = peaks->finest();
+    if (finest.channels == 0 || finest.sampleRate == 0)
+        return {};
+    const ClipSourceMap source(*clip, now->tempo.get(), static_cast<double>(finest.sampleRate));
+    const float clipGain = std::abs(clip->gainDb) <= 120.f ? std::pow(10.f, clip->gainDb / 20.f) : 0.f;
+    const auto curve = clip->volumeCurve ? std::span<const clip_volume::Point>(*clip->volumeCurve)
+                                         : std::span<const clip_volume::Point>{};
+    const auto area = curveArea();
+    const auto columns = static_cast<std::size_t>(juce::roundToInt(area.getWidth()));
+    std::vector<float> levels(columns, 0.f);
+    const auto ticksAt = [&span, columns](std::size_t column) {
+        return span.begin + static_cast<std::int64_t>(std::llround(static_cast<double>(column) / static_cast<double>(columns) *
+                                                                    static_cast<double>(span.end - span.begin)));
+    };
+    for (std::size_t column = 0; column < columns; ++column) {
+        const auto from = ticksAt(column), to = std::max(from + 1, ticksAt(column + 1));
+        const auto frames = source.framesAcross(from, to).first;
+        if (!(frames.to > frames.from))
+            continue;
+        float level = 0.f;
+        for (std::uint32_t channel = 0; channel < finest.channels; ++channel)
+            if (const auto bin = peakSpan(*peaks, frames.from, frames.to, channel))
+                level = std::max({level, std::abs(bin->minimum), std::abs(bin->maximum)});
+        const float x = area.getX() + area.getWidth() * (static_cast<float>(column) + .5f) / static_cast<float>(columns);
+        const bool out = crossfade_ ? !later : false;
+        const auto heard = static_cast<float>(valueFor(out, positionFor(out, x)));
+        levels[column] = std::clamp(level * clipGain * clipVolumeGainRange(curve, frames).maximum * heard, 0.f, 1.f);
+    }
+    return levels;
+}
+std::optional<float> FadeEditorPanel::soundAt(float x, bool later) const {
+    const auto levels = soundLevels(later);
+    const auto area = curveArea();
+    if (levels.empty() || x < area.getX() || x >= area.getRight())
+        return std::nullopt;
+    const auto column = static_cast<std::size_t>((x - area.getX()) / area.getWidth() * static_cast<float>(levels.size()));
+    return levels[std::min(column, levels.size() - 1)];
 }
 void FadeEditorPanel::resized() {
     fadeInTab.setBounds(16, 44, 96, 24);
     fadeOutTab.setBounds(118, 44, 96, 24);
+    crossfadeTab.setBounds(220, 44, 96, 24);
+    // The right column, under the shape tiles: Length, Shared across clips, Curve, Presets, Hear it.
+    lengthBox.setBounds(844, 262, 110, 20);
+    lengthUnit.setBounds(962, 262, kWidth - 16 - 962, 20);
+    sharingChooser.setBounds(874, 290, kWidth - 16 - 874, 20);
+    bendSlider.setBounds(838, 318, 188, 20);
+    presetChooser.setBounds(734, 360, 196, 22);
+    savePreset.setBounds(kWidth - 16 - 144, 360, 68, 22);
+    deletePreset.setBounds(kWidth - 16 - 70, 360, 70, 22);
+    makeStart.setBounds(734, 390, kWidth - 16 - 734, 22);
+    hearSwitch.setBounds(733, 430, kWidth - 16 - 733, 18);
+    // The Crossfade strip's four switches, two by two.
+    equalPowerSwitch.setBounds(289, 530, 128, 18);
+    linkSwitch.setBounds(681, 530, 128, 18);
+    mirrorSwitch.setBounds(289, 564, 128, 18);
+    slideSwitch.setBounds(681, 564, 128, 18);
     cancel.setBounds(kWidth - 232, kHeight - 40, 100, 28);
     doneButton.setBounds(kWidth - 126, kHeight - 40, 110, 28);
 }
@@ -2414,24 +3162,68 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
         g.drawVerticalLine(juce::roundToInt(fx), area.getY(), area.getBottom());
         g.drawHorizontalLine(juce::roundToInt(fy), area.getX(), area.getRight());
     }
-    juce::Path line;
-    for (int k = 0; k <= 200; ++k) {
-        const float x = area.getX() + area.getWidth() * static_cast<float>(k) / 200.f;
-        if (k == 0)
-            line.startNewSubPath(x, lineY(x));
-        else
-            line.lineTo(x, lineY(x));
-    }
-    g.setColour(look::accent);
-    g.strokePath(line, juce::PathStrokeType(2.4f));
-    for (std::size_t i = 0; i < shape_.size(); ++i) {
-        const bool end = i == 0 || i + 1 == shape_.size();
-        const float radius = end ? 5.f : 6.5f;
-        const auto dot = juce::Rectangle<float>(radius * 2.f, radius * 2.f).withCentre(pointOnScreen(shape_[i]));
-        g.setColour(end ? look::textBright : look::accent);
-        g.fillEllipse(dot);
-        g.setColour(look::ink);
-        g.drawEllipse(dot, 1.5f);
+    // The sound behind the curve, as it will be heard: on the Crossfade tab, both clips'.
+    const auto paintSound = [&g, &area](const std::vector<float> &levels, juce::Colour colour) {
+        if (levels.empty())
+            return;
+        g.setColour(colour);
+        const float middle = area.getCentreY(), half = area.getHeight() * .42f;
+        const float step = area.getWidth() / static_cast<float>(levels.size());
+        for (std::size_t column = 0; column < levels.size(); ++column)
+            if (levels[column] > 0.f)
+                g.fillRect(area.getX() + step * static_cast<float>(column), middle - levels[column] * half, step,
+                           std::max(1.f, 2.f * levels[column] * half));
+    };
+    const auto strokeCurve = [&g, &area](const std::function<float(float)> &heightAt, juce::Colour colour, float thickness) {
+        juce::Path line;
+        for (int k = 0; k <= 200; ++k) {
+            const float lineX = area.getX() + area.getWidth() * static_cast<float>(k) / 200.f;
+            if (k == 0)
+                line.startNewSubPath(lineX, heightAt(lineX));
+            else
+                line.lineTo(lineX, heightAt(lineX));
+        }
+        g.setColour(colour);
+        g.strokePath(line, juce::PathStrokeType(thickness));
+    };
+    const auto paintPoints = [&g](const engine::FadeShape &curve, const std::function<juce::Point<float>(const engine::FadeShapePoint &)> &at,
+                                  juce::Colour colour) {
+        for (std::size_t i = 0; i < curve.size(); ++i) {
+            const bool end = i == 0 || i + 1 == curve.size();
+            const float radius = end ? 5.f : 6.5f;
+            const auto dot = juce::Rectangle<float>(radius * 2.f, radius * 2.f).withCentre(at(curve[i]));
+            g.setColour(end ? look::textBright : colour);
+            g.fillEllipse(dot);
+            g.setColour(look::ink);
+            g.drawEllipse(dot, 1.5f);
+        }
+    };
+    if (crossfade_ && pairs_.empty()) {
+        g.setColour(look::textDim);
+        g.setFont(look::font(look::fontBody));
+        g.drawFittedText("These clips only touch. A crossfade needs them to overlap: none is made where clips only touch.",
+                         area.reduced(40.f).toNearestInt(), juce::Justification::centred, 2);
+    } else if (crossfade_) {
+        paintSound(soundLevels(false), look::value.withAlpha(.24f));
+        paintSound(soundLevels(true), look::accent.withAlpha(.2f));
+        const auto window = crossfadeWindow();
+        const float cutX = area.getX() + area.getWidth() * static_cast<float>(cut_ - window.begin) /
+                                             static_cast<float>(std::max<std::int64_t>(1, window.end - window.begin));
+        g.setColour(look::text.withAlpha(.25f));
+        g.drawVerticalLine(juce::roundToInt(cutX), area.getY() + 1.f, area.getBottom() - 1.f);
+        for (const bool curveIn : {outInHand_, !outInHand_}) { // the curve in hand over the other
+            const bool inHand = curveIn != outInHand_;
+            strokeCurve([this, curveIn](float lineX) { return crossfadeLineY(curveIn, lineX); },
+                        curveIn ? look::accent : look::value, inHand ? 2.4f : 1.8f);
+            if (inHand)
+                paintPoints(crossfadeShape(curveIn),
+                            [this, curveIn](const engine::FadeShapePoint &point) { return crossfadePoint(curveIn, point); },
+                            curveIn ? look::accent : look::value);
+        }
+    } else {
+        paintSound(soundLevels(true), look::value.withAlpha(.28f));
+        strokeCurve([this](float lineX) { return lineY(lineX); }, look::accent, 2.4f);
+        paintPoints(shape_, [this](const engine::FadeShapePoint &point) { return pointOnScreen(point); }, look::accent);
     }
     g.setColour(look::textFaint);
     g.setFont(look::font(look::fontSmall));
@@ -2439,11 +3231,25 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
                juce::Justification::centredLeft);
     g.drawText("silence", juce::roundToInt(area.getX()) + 8, juce::roundToInt(area.getBottom()) - 20, 80, 14,
                juce::Justification::centredLeft);
+    g.drawText(lengthBox.getText(), juce::roundToInt(area.getRight()) - 128, juce::roundToInt(area.getBottom()) - 20, 120, 14,
+               juce::Justification::centredRight);
     g.setColour(look::textDim);
     g.setFont(look::font(look::fontBody));
     g.drawText("As many points as you want: click the line to add one, double-click a point to remove it, drag to move. "
                "Alt (Option) on a stretch between two points bends it.",
                16, juce::roundToInt(area.getBottom()) + 8, 1060, 16, juce::Justification::centredLeft);
+    g.setColour(look::textFaint);
+    g.drawText("The clip's own sound is drawn behind the curve as it will be heard.", 16,
+               juce::roundToInt(area.getBottom()) + 26, 700, 16, juce::Justification::centredLeft);
+    g.setColour(look::text);
+    g.drawText("A fade is always applied while playing: nothing is changed in the file and it stays editable.", 16, 465,
+               700, 16, juce::Justification::centredLeft);
+    g.setColour(look::textFaint);
+    g.setFont(look::font(look::fontSmall));
+    g.drawText("Writing fades into a new audio file is its own command, \"Write Fades into Audio\", in the Edit menu: "
+               "never a switch on a fade.",
+               16, 483, 700, 14, juce::Justification::centredLeft);
+    // The right column.
     g.setColour(look::text);
     g.setFont(look::font(look::fontBody, true));
     g.drawText("Shape", juce::roundToInt(tileArea(0).getX()), 80, 200, 16, juce::Justification::centredLeft);
@@ -2456,12 +3262,12 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
         juce::Path curve;
         for (int k = 0; k <= 20; ++k) {
             const double u = k / 20.;
-            const float x = tile.getX() + 8.f + (tile.getWidth() - 16.f) * static_cast<float>(u);
-            const float y = tile.getY() + 40.f - 32.f * static_cast<float>(fadePresetValue(i, u));
+            const float tx = tile.getX() + 8.f + (tile.getWidth() - 16.f) * static_cast<float>(u);
+            const float ty = tile.getY() + 40.f - 32.f * static_cast<float>(fadePresetValue(i, u));
             if (k == 0)
-                curve.startNewSubPath(x, y);
+                curve.startNewSubPath(tx, ty);
             else
-                curve.lineTo(x, y);
+                curve.lineTo(tx, ty);
         }
         g.setColour(look::text);
         g.strokePath(curve, juce::PathStrokeType(1.8f));
@@ -2469,11 +3275,63 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
         g.setFont(look::font(look::fontSmall));
         g.drawText(kFadeShapeNames[static_cast<std::size_t>(i)], tile.withTrimmedTop(48.f), juce::Justification::centredTop);
     }
+    const int column = juce::roundToInt(tileArea(0).getX()), columnRight = kWidth - 16;
+    g.setColour(look::text);
+    g.setFont(look::font(look::fontBody));
+    g.drawText("Length", column, 262, 100, 20, juce::Justification::centredLeft);
+    g.drawText("Shared across clips", column, 290, 140, 20, juce::Justification::centredLeft);
+    g.drawText("Curve", column, 318, 100, 20, juce::Justification::centredLeft);
+    const auto bend = juce::roundToInt(bendSlider.getValue());
+    g.drawText((bend > 0 ? "+" : "") + juce::String(bend), columnRight - 50, 318, 50, 20, juce::Justification::centredRight);
+    g.setFont(look::font(look::fontBody, true));
+    g.drawText("Presets", column, 340, 200, 16, juce::Justification::centredLeft);
+    // The Crossfade strip: what the Crossfade tab shows, a small picture of its two curves, its switches.
+    g.setColour(look::outline);
+    g.drawHorizontalLine(496, 16.f, static_cast<float>(kWidth - 16));
+    g.setColour(look::text);
+    g.drawText("On the Crossfade tab", 16, 507, 150, 16, juce::Justification::centredLeft);
+    g.setColour(look::textDim);
+    g.setFont(look::font(look::fontBody));
+    g.drawText("both curves on one picture, the two clips' sound behind them, and:", 170, 507, 600, 16,
+               juce::Justification::centredLeft);
+    const juce::Rectangle<float> miniPicture{16.f, 530.f, 250.f, 70.f};
+    g.setColour(look::display);
+    g.fillRoundedRectangle(miniPicture, 5.f);
+    g.setColour(look::outline);
+    g.drawRoundedRectangle(miniPicture, 5.f, 1.f);
+    for (const bool curveIn : {false, true}) {
+        juce::Path line;
+        for (int k = 0; k <= 30; ++k) {
+            const double u = k / 30.;
+            const auto &curve = curveIn ? crossIn_ : crossOut_;
+            const double level = engine::clipFadeShape(curveIn ? u : 1. - u, std::int64_t{1}, std::nullopt,
+                                                       std::span<const engine::FadeShapePoint>(curve));
+            const float px = miniPicture.getX() + miniPicture.getWidth() * static_cast<float>(u);
+            const float py = miniPicture.getBottom() - 6.f - (miniPicture.getHeight() - 12.f) * static_cast<float>(level);
+            if (k == 0)
+                line.startNewSubPath(px, py);
+            else
+                line.lineTo(px, py);
+        }
+        g.setColour(curveIn ? look::accent : look::value);
+        g.strokePath(line, juce::PathStrokeType(2.f));
+    }
+    g.setColour(look::textFaint);
+    g.setFont(look::font(look::fontSmall));
+    const std::array<std::pair<const juce::ToggleButton *, const char *>, 4> told{{
+        {&equalPowerSwitch, "or equal gain: one choice of the two"},
+        {&linkSwitch, "fade in and fade out kept the same length"},
+        {&mirrorSwitch, "one curve drawn, the other follows"},
+        {&slideSwitch, "move where the two meet inside the fade"},
+    }};
+    for (const auto &[crossSwitch, words] : told)
+        g.drawText(words, crossSwitch->getX() + 131, crossSwitch->getY(), 260, crossSwitch->getHeight(),
+                   juce::Justification::centredLeft);
 }
-void ArrangementView::showFadeEditor(std::vector<std::int64_t> clips, bool in) {
+void ArrangementView::showFadeEditor(std::vector<std::int64_t> clips, bool in, std::optional<std::int64_t> pointer) {
     if (clips.empty())
         return;
-    auto panel = std::make_unique<FadeEditorPanel>(root, std::move(clips), in);
+    auto panel = std::make_unique<FadeEditorPanel>(root, std::move(clips), in, pointer);
     fadeEditor_ = panel.get();
     if (isShowing()) {
         panel->onClose = [safe = juce::Component::SafePointer<FadeEditorPanel>(panel.get())] {
@@ -2485,6 +3343,43 @@ void ArrangementView::showFadeEditor(std::vector<std::int64_t> clips, bool in) {
                                                nullptr);
     } else {
         heldFadeEditor_ = std::move(panel); // no window to call out from (a test): kept here until the next
+    }
+}
+std::optional<engine::FadeShape> ArrangementView::chosenNewFadeShape() const {
+    if (root.fadePresets == nullptr || !root.fadePresets->start() || root.fadePresets->start()->shape.size() < 2)
+        return std::nullopt;
+    try {
+        if (!clip_edit::tablePresent(root.editStore().db(), clip_fade_shapes::kTable))
+            return std::nullopt;
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
+    return root.fadePresets->start()->shape;
+}
+void ArrangementView::startNewFadesFromChosen(std::vector<OpRequest> &ops) const {
+    const auto chosenShape = chosenNewFadeShape();
+    const auto now = root.current();
+    if (!chosenShape || !now)
+        return;
+    const auto chosen = clip_fade_shapes::payload(*chosenShape);
+    for (auto &request : ops) {
+        if (request.opType != "clip.setFades" || !request.payload.contains("id"))
+            continue;
+        const auto *clip = fadeEditorClip(*now, request.payload.at("id").get<std::int64_t>());
+        if (clip == nullptr)
+            continue;
+        for (const bool sideIn : {true, false}) {
+            const char *key = sideIn ? "in" : "out";
+            if (!request.payload.contains(key))
+                continue;
+            auto &side = request.payload[key];
+            // Only a fade made where there was none, with no curve of its own asked for.
+            if (!side.is_object() || side.contains("shape") || side.contains("tension") || !side.contains("ticks") ||
+                !side.at("ticks").is_number_integer() || side.at("ticks").get<std::int64_t>() <= 0 ||
+                fadeHandles(*clip, sideIn).peakTicks > 0)
+                continue;
+            side["shape"] = chosen;
+        }
     }
 }
 void ArrangementView::showAutoFades(std::optional<std::int64_t> track) {
@@ -2780,6 +3675,7 @@ bool ArrangementView::setClipFades(clip_edit::FadeRelation relation, clip_edit::
     if (edge != clip_edit::FadeEdge::In) change.out = side;
     if (edge == clip_edit::FadeEdge::Both && length) change.linkLengthsFrom = clip_edit::FadeEdge::In;
     auto edit = clip_edit::prepareSetFades(root.editStore(), clips, change, clips.front());
+    startNewFadesFromChosen(edit.requests); // a fade made where there was none: the chosen curve
     const bool hasChanges = !edit.requests.empty();
     if (!root.commitEdit(std::move(edit))) return false;
     if (hasChanges) lastFade_ = std::move(change);
@@ -2887,7 +3783,9 @@ juce::PopupMenu ArrangementView::clipFadeMenu(const engine::Snapshot &snapshot, 
         if (!active() || !safe->lastFade_) return;
         auto change = *safe->lastFade_;
         change.pointer = clip_edit::TimePoint{0, pointer};
-        safe->root.commitEdit(clip_edit::prepareRepeatFade(safe->root.editStore(), clips, change, clips.front()));
+        auto repeated = clip_edit::prepareRepeatFade(safe->root.editStore(), clips, change, clips.front());
+        safe->startNewFadesFromChosen(repeated.requests);
+        safe->root.commitEdit(std::move(repeated));
     });
     for (const auto &[edge, name] : std::array{std::pair{FadeEdge::In, "Remove Fade In"},
                                              std::pair{FadeEdge::Out, "Remove Fade Out"}}) {
@@ -8076,6 +8974,8 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         clearFadeDragCount();
         if (!std::exchange(fadeDragCancelled_, false) && !fadeDragTargets_.empty()) {
             auto edit = commitFadeDrag(fadeDragTargets_, h.in, h.start, h.curve ? std::optional{fadeTension_} : std::nullopt);
+            if (!h.curve)
+                view.startNewFadesFromChosen(edit.ops); // a fade made where there was none: the chosen curve
             if (view.root.submitEdits(std::move(edit.ops)) && !h.curve) view.lastFade_ = std::move(fadeDragRecipe_);
         }
         fadeDragTargets_.clear();
@@ -8515,7 +9415,7 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
             clips = {c.id};
         std::erase(clips, c.id);
         clips.insert(clips.begin(), c.id); // the clip clicked gives the curve the editor starts from
-        view.showFadeEditor(std::move(clips), inFade);
+        view.showFadeEditor(std::move(clips), inFade, view.geometry.tick(e.position.x));
         return;
     }
     // A breakpoint's hit slop does not cover a clip title.

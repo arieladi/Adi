@@ -22722,7 +22722,586 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             editor->setSide(false);
             check(!editor->done() && head() == redone, "a side without a fade is refused, nothing written");
         }
+
+        // Sheet fades-1, 3, finished: the sheet's panel, Length in its unit, the Curve slider, Escape, the
+        // sound behind the curve, the presets and the fade new fades start from, Cancel.
+        const auto undoesInOne = [&](auto &&undoneCheck, auto &&redoneCheck) {
+            const bool wentBack = root.command(AppCommands::Undo);
+            root.frame();
+            const bool wasUndone = undoneCheck();
+            const bool cameAgain = root.command(AppCommands::Redo);
+            root.frame();
+            return wentBack && wasUndone && cameAgain && redoneCheck();
+        };
+        const auto reopen = [&] {
+            root.arrangement.showFadeEditor({clip}, true);
+            return root.arrangement.fadeEditorPanel();
+        };
+        const auto inPeak = [&] { return fadeHandles(*current(), true).peakTicks; };
+        editor = reopen();
+        check(editor && editor->getWidth() == 1096 && editor->getHeight() == 646 && FadeEditorPanel::kHeight == 646,
+              "the fade editor is the sheet's panel, 1096 by 646");
+        if (editor) {
+            check(editor->lengthBox.getText().endsWith(" ms") && editor->lengthTicks() == inPeak() &&
+                      editor->lengthUnit.getText() == "ms" && editor->sharingChooser.getText() == "Same length" &&
+                      editor->hearSwitch.getToggleState() && !editor->crossfadeAvailable() &&
+                      !editor->crossfadeTab.isEnabled() && !editor->showCrossfade(),
+                  "Length shows the fade in ms, shared at the same length; one clip has no crossfade");
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            check(editor->lengthBox.getText() == "0.5 beats", "the unit chooser says the same length in beats");
+            const auto beforeLength = head();
+            editor->lengthBox.setText("1", false);
+            editor->lengthBox.onReturnKey();
+            check(editor->lengthBox.getText() == "1 beat" && editor->lengthTicks() == textproj::kPPQ && head() == beforeLength,
+                  "a length typed waits for Done");
+            check(editor->done(), "Done writes the length");
+            root.frame();
+            const auto shaped = current()->manualFadeShapes;
+            check(inPeak() == textproj::kPPQ && shaped && (*shaped)[0] == chosen &&
+                      root.undoTitle(false) == "Undo Change Fade" &&
+                      undoesInOne([&] { return inPeak() == duration / 4; }, [&] { return inPeak() == textproj::kPPQ; }),
+                  "the fade takes the length and keeps its points, one step of Undo");
+        }
+        editor = reopen();
+        if (editor) {
+            const auto panelArea = editor->curveArea();
+            const float middleX = panelArea.getX() + panelArea.getWidth() * .5f;
+            const float flatY = editor->lineY(middleX);
+            const auto curvePoints = editor->shape();
+            editor->bendSlider.setValue(60., juce::sendNotificationSync);
+            bool raised = editor->shape().size() == curvePoints.size();
+            for (std::size_t i = 1; raised && i + 1 < curvePoints.size(); ++i)
+                raised = editor->shape()[i].gain > curvePoints[i].gain && editor->shape()[i].position == curvePoints[i].position;
+            check(editor->lineY(middleX) < flatY - 20.f && raised && editor->shape().front() == curvePoints.front() &&
+                      editor->shape().back() == curvePoints.back() && juce::roundToInt(editor->bendSlider.getValue()) == 60,
+                  "the Curve slider bends the whole curve, louder to the right, its ends fixed");
+            const auto bent = editor->shape();
+            const auto grip = editor->pointOnScreen(bent[1]);
+            const juce::Point<float> away{grip.x + 30.f, grip.y + 40.f};
+            editor->mouseDown(pressAt(*editor, grip, left));
+            editor->mouseDrag(dragAt(*editor, grip, away, left));
+            const bool movedPoint = editor->shape() != bent;
+            check(movedPoint && editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && editor->shape() == bent,
+                  "Escape puts back the point in hand");
+            editor->mouseDrag(dragAt(*editor, grip, {away.x + 20.f, away.y}, left));
+            editor->mouseUp(dragAt(*editor, grip, away));
+            check(editor->shape() == bent && !editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                  "the rest of that drag moves nothing, and Escape with nothing in hand is left to the call-out");
+            // The clip's sound behind the curve, as it will be heard: quiet where the fade in begins.
+            const auto early = editor->soundAt(panelArea.getX() + panelArea.getWidth() * .05f);
+            const auto late = editor->soundAt(panelArea.getX() + panelArea.getWidth() * .95f);
+            check(early && late && *late > .02f && *late > *early * 3.f,
+                  "the clip's own sound is drawn behind the curve as it will be heard");
+            const auto paintEditor = [&] {
+                juce::Image image(juce::Image::RGB, editor->getWidth(), editor->getHeight(), true, juce::SoftwareImageType{});
+                juce::Graphics g(image);
+                editor->paintEntireComponent(g, true);
+                return image;
+            };
+            const auto withSound = paintEditor();
+            root.arrangement.waveforms = nullptr;
+            const auto silent = paintEditor();
+            const bool noPeaks = !editor->soundAt(panelArea.getX() + panelArea.getWidth() * .95f);
+            root.arrangement.waveforms = &document->waveforms();
+            int soundPixels = 0;
+            for (int y = juce::roundToInt(panelArea.getY()) + 4; y < juce::roundToInt(panelArea.getBottom()) - 4; ++y)
+                for (int x = juce::roundToInt(panelArea.getX()) + 4; x < juce::roundToInt(panelArea.getRight()) - 4; ++x)
+                    if (withSound.getPixelAt(x, y) != silent.getPixelAt(x, y))
+                        ++soundPixels;
+            check(noPeaks && soundPixels > 2000, "the sound is painted behind the curve where the clip's peaks are known");
+            check(editor->done(), "Done writes the bent curve");
+            root.frame();
+            const auto bentShapes = current()->manualFadeShapes;
+            check(bentShapes && (*bentShapes)[0] == bent && root.undoTitle(false) == "Undo Change Fade Shape" &&
+                      undoesInOne([&] { return current()->manualFadeShapes && (*current()->manualFadeShapes)[0] == chosen; },
+                                  [&] { return current()->manualFadeShapes && (*current()->manualFadeShapes)[0] == bent; }),
+                  "the bend is written to the clip, one step of Undo");
+        }
+        // Presets: kept as the Export page's are, a JSON text of the app's data, never in the song.
+        FadePresets presets;
+        int saves = 0;
+        root.fadePresets = &presets;
+        root.onFadePresetsChanged = [&] { ++saves; };
+        editor = reopen();
+        if (editor) {
+            const auto unchanged = head();
+            check(editor->presetChooser.isEnabled() && editor->presetChooser.getNumItems() == 0 && editor->savePreset.isEnabled(),
+                  "the presets' chooser starts empty");
+            editor->setShape(FadeEditorPanel::preset(4));
+            editor->presetChooser.setText("Vocal breath out", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            const auto *savedFade = presets.find("Vocal breath out");
+            check(saves == 1 && savedFade && savedFade->shape == FadeEditorPanel::preset(4) && savedFade->unit == "ms" &&
+                      savedFade->length > 0. &&
+                      editor->presetChooser.getNumItems() == 1,
+                  "Save keeps the fade, its curve and length, under the name typed in the chooser");
+            editor->setShape(FadeEditorPanel::preset(0));
+            editor->presetChooser.setSelectedId(0, juce::dontSendNotification);
+            editor->presetChooser.setSelectedId(1, juce::sendNotificationSync);
+            check(editor->shape() == FadeEditorPanel::preset(4), "choosing a saved fade puts its curve back");
+            FadePresets reread;
+            reread.load(presets.dump());
+            check(reread.names() == presets.names() && reread.find("Vocal breath out") &&
+                      *reread.find("Vocal breath out") == *presets.find("Vocal breath out"),
+                  "the presets come back from their file's text as they were saved");
+            editor->makeStart.onClick();
+            check(saves == 2 && presets.start() && presets.start()->shape == FadeEditorPanel::preset(4),
+                  "Make this the fade new fades start from keeps it");
+            editor->presetChooser.setText("Vocal breath out", juce::dontSendNotification);
+            editor->deletePreset.onClick();
+            check(saves == 3 && !presets.find("Vocal breath out") && editor->presetChooser.getNumItems() == 0 &&
+                      head() == unchanged,
+                  "Delete removes the saved fade; presets write nothing to the song");
+            int closed = 0;
+            editor->onClose = [&] { ++closed; };
+            editor->cancel.onClick();
+            check(closed == 1 && head() == unchanged && current()->manualFadeShapes &&
+                      (*current()->manualFadeShapes)[0] != FadeEditorPanel::preset(4),
+                  "Cancel closes the editor and writes nothing");
+        }
+        // A fade made where the clip had none starts from the chosen fade, in the drag's own step of Undo.
+        root.arrangement.selectClip(4, clip);
+        root.frame();
+        const auto outHandle = canvas.fadeHandlePoint(ArrangementCanvas::FadeHandle{clip, 4, false, false});
+        check(outHandle.has_value() && fadeHandles(*current(), false).peakTicks == 0, "the clip has no fade out yet");
+        if (outHandle) {
+            const juce::Point<float> inward{outHandle->x - 60.f, outHandle->y};
+            canvas.mouseDown(pressAt(canvas, *outHandle, left));
+            canvas.mouseDrag(dragAt(canvas, *outHandle, inward, left));
+            canvas.mouseUp(dragAt(canvas, *outHandle, inward));
+            root.frame();
+            const auto made = current()->manualFadeShapes;
+            check(fadeHandles(*current(), false).peakTicks > 0 && made && (*made)[1] == FadeEditorPanel::preset(4) &&
+                      root.undoTitle(false) == "Undo Change Fade" &&
+                      undoesInOne([&] { return fadeHandles(*current(), false).peakTicks == 0; },
+                                  [&] {
+                                      const auto again = current()->manualFadeShapes;
+                                      return again && (*again)[1] == FadeEditorPanel::preset(4);
+                                  }),
+                  "a new fade out takes the curve new fades start from, one step of Undo");
+        }
+        // Every other way of making a fade where there was none takes it too: the clip menu's Fade In (5 ms)
+        // and the fade editor's own Done.
+        check(root.commitEdit(clip_edit::prepareRemoveFades(root.editStore(), std::vector<std::int64_t>{clip},
+                                                            clip_edit::FadeEdge::In)),
+              "remove the clip's fade in");
+        root.arrangement.selectClip(4, clip);
+        root.frame();
+        check(inPeak() == 0, "the clip has no fade in now");
+        const auto clipMenu = root.arrangement.contextMenuItems(false);
+        std::function<void()> shortFadeIn;
+        for (juce::PopupMenu::MenuItemIterator it(clipMenu, true); it.next();)
+            if (it.getItem().text == "Fade In (5 ms)")
+                shortFadeIn = it.getItem().action;
+        check(static_cast<bool>(shortFadeIn), "the clip menu offers Fade In (5 ms)");
+        if (shortFadeIn) {
+            shortFadeIn();
+            root.frame();
+            const auto menuMade = current()->manualFadeShapes;
+            check(inPeak() > 0 && menuMade && (*menuMade)[0] == FadeEditorPanel::preset(4) &&
+                      undoesInOne([&] { return inPeak() == 0; },
+                                  [&] {
+                                      const auto again = current()->manualFadeShapes;
+                                      return inPeak() > 0 && again && (*again)[0] == FadeEditorPanel::preset(4);
+                                  }),
+                  "the clip menu's new fade in takes the curve new fades start from, one step of Undo");
+            check(root.command(AppCommands::Undo), "Undo the menu's fade in");
+            root.frame();
+        }
+        editor = reopen();
+        if (editor) {
+            check(inPeak() == 0 && editor->shape() == FadeEditorPanel::preset(4),
+                  "on a side with no fade the editor starts from the fade new fades start from");
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1", false);
+            editor->lengthBox.onReturnKey();
+            check(editor->done(), "Done makes the fade in");
+            root.frame();
+            const auto editorMade = current()->manualFadeShapes;
+            check(inPeak() == textproj::kPPQ && editorMade && (*editorMade)[0] == FadeEditorPanel::preset(4) &&
+                      undoesInOne([&] { return inPeak() == 0; }, [&] { return inPeak() == textproj::kPPQ; }),
+                  "the editor's new fade in takes the curve new fades start from, one step of Undo");
+        }
+        root.fadePresets = nullptr;
+        root.onFadePresetsChanged = {};
     }
+    commands.detach(root);
+}
+
+// Sheet fades-1, 3: the fade editor across two clips, "Shared across clips", and its Crossfade tab
+// (ADR-0273 d7): never longer than the overlap, never made where clips only touch.
+void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "crossfade-editor.adi", true, {}, error);
+    check(document != nullptr, "a project for the fade editor's crossfades");
+    if (!document)
+        return;
+    auto &store = document->store();
+    const auto wav = dir / "crossfade-source.wav";
+    {
+        std::vector<float> samples(48000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 48000);
+    }
+    AudioImport imported;
+    const bool sourceRead = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(sourceRead, "read a source for the crossfade fixture");
+    if (!sourceRead)
+        return;
+    // Three clips of one second (two beats at 120 BPM) on track 4: the second starts a beat into the first,
+    // the third where the second ends.
+    constexpr auto q = textproj::kPPQ;
+    const auto place = [&](std::int64_t at, const char *name, bool withMedia) {
+        auto copy = imported;
+        if (!withMedia)
+            copy.media = OpRequest{};
+        auto edit = dropAudio(*document->view().current(), 4, at, name, std::move(copy));
+        return edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    };
+    const bool placed = place(0, "Earlier", true) && place(q, "Later", false);
+    check(placed, "place two overlapping audio clips");
+    if (!placed)
+        return;
+    const auto clipsNow = [&] {
+        std::vector<const engine::ClipNode *> out;
+        if (const auto *t = document->view().current()->findTrack(4))
+            for (const auto &c : t->clips)
+                out.push_back(c.get());
+        std::ranges::sort(out, {}, &engine::ClipNode::posTicks);
+        return out;
+    };
+    const bool touchingPlaced = clipsNow().size() == 2 &&
+                                place(clipsNow()[1]->posTicks + clipsNow()[1]->lengthTicks, "Touching", false);
+    check(touchingPlaced && clipsNow().size() == 3 && clipsNow()[0]->lengthTicks == 2 * q && clipsNow()[1]->posTicks == q,
+          "the fixture: two clips overlapping by a beat, a third touching the second");
+    if (!touchingPlaced || clipsNow().size() != 3)
+        return;
+    const auto earlier = clipsNow()[0]->id, later = clipsNow()[1]->id, touching = clipsNow()[2]->id;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "crossfade editor");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &document->waveforms();
+    root.setSize(1440, 900);
+    root.arrangement.geometry.scale = 70;
+    root.arrangement.geometry.left = 0;
+    root.frame();
+    commands.activate(root);
+    auto &waveforms = document->waveforms();
+    (void)waveforms.peaks(*clipsNow()[0]->audio);
+    for (int i = 0; i < 2000 && !(waveforms.idle() && waveforms.builds() > 0); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    root.frame();
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    const auto node = [&](std::int64_t id) -> const engine::ClipNode & {
+        for (const auto *c : clipsNow())
+            if (c->id == id)
+                return *c;
+        return *clipsNow().front();
+    };
+    const auto undoesInOne = [&](auto &&undoneCheck, auto &&redoneCheck) {
+        const bool wentBack = root.command(AppCommands::Undo);
+        root.frame();
+        const bool wasUndone = undoneCheck();
+        const bool cameAgain = root.command(AppCommands::Redo);
+        root.frame();
+        return wentBack && wasUndone && cameAgain && redoneCheck();
+    };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+
+    // Shared across clips: graded by time, then to the pointer; each Done one step of Undo for both clips.
+    root.arrangement.showFadeEditor({earlier, later}, true, 3 * q / 2);
+    auto *editor = root.arrangement.fadeEditorPanel();
+    check(editor && editor->clipCount() == 2 && editor->sharingChooser.getNumItems() == 5 &&
+              editor->sharingChooser.getItemText(1) == "Graded by time" &&
+              editor->sharingChooser.getItemText(2) == "Same share of each clip" &&
+              editor->sharingChooser.getItemText(3) == "To the pointer" && editor->sharingChooser.getItemText(4) == "To the next clip",
+          "Shared across clips offers the five relations of Set Fades");
+    if (editor) {
+        editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+        editor->lengthBox.setText("1", false);
+        editor->lengthBox.onReturnKey();
+        editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync);
+        check(editor->sharing() == clip_edit::FadeRelation::Graded && editor->done(), "Done with the fades graded by time");
+        root.frame();
+        const auto inOf = [&](std::int64_t id) { return fadeHandles(node(id), true).peakTicks; };
+        check(inOf(earlier) == q / 2 && inOf(later) == q && root.undoTitle(false) == "Undo Change Fade" &&
+                  undoesInOne([&] { return inOf(earlier) == 0 && inOf(later) == 0; },
+                              [&] { return inOf(earlier) == q / 2 && inOf(later) == q; }),
+              "graded by time: the earlier clip the smaller fade, both in one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the graded fades");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({earlier, later}, false, 3 * q / 2);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        editor->sharingChooser.setSelectedId(4, juce::sendNotificationSync);
+        check(editor->done(), "Done with the fades out to the pointer");
+        root.frame();
+        const auto outOf = [&](std::int64_t id) { return fadeHandles(node(id), false).peakTicks; };
+        check(outOf(earlier) == q / 2 && outOf(later) == 3 * q / 2 &&
+                  undoesInOne([&] { return outOf(earlier) == 0 && outOf(later) == 0; },
+                              [&] { return outOf(earlier) == q / 2 && outOf(later) == 3 * q / 2; }),
+              "to the pointer: every fade out starts where the pointer is, one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the fades to the pointer");
+        root.frame();
+    }
+
+    // The Crossfade tab: both curves on one picture over the overlap, both clips' sound behind them.
+    root.arrangement.showFadeEditor({earlier, later}, false);
+    editor = root.arrangement.fadeEditorPanel();
+    check(editor && editor->crossfadeAvailable() && editor->crossfadeTab.isEnabled() && editor->showCrossfade() &&
+              editor->onCrossfade() && !editor->sharingChooser.isEnabled(),
+          "two overlapping clips open the Crossfade tab");
+    if (editor) {
+        const auto window = editor->crossfadeWindow();
+        check(window.begin == q && window.end == 2 * q && editor->crossfadeRamp(true).begin == q &&
+                  editor->crossfadeRamp(true).end == 2 * q && editor->crossfadeRamp(false).begin == q &&
+                  editor->crossfadeRamp(false).end == 2 * q && editor->crossfadeCut() == 3 * q / 2 &&
+                  editor->lengthBox.getText() == "500 ms",
+              "the crossfade fills the overlap and the two meet in its middle");
+        check(editor->equalPowerSwitch.getToggleState() && !editor->linkSwitch.getToggleState() &&
+                  editor->mirrorSwitch.getToggleState() && editor->slideSwitch.getToggleState() &&
+                  editor->crossfadeShape(true) == FadeEditorPanel::crossfadeLaw(true) &&
+                  editor->crossfadeShape(false) == editor->crossfadeShape(true),
+              "equal power, lengths unlinked, mirrored, the cut slid: the sheet's switches");
+        const auto area = editor->curveArea();
+        const auto at = [&](float u) { return area.getX() + area.getWidth() * u; };
+        const auto inEarly = editor->soundAt(at(.05f), true), inLate = editor->soundAt(at(.95f), true);
+        const auto outEarly = editor->soundAt(at(.05f), false), outLate = editor->soundAt(at(.95f), false);
+        check(inEarly && inLate && outEarly && outLate && *inLate > *inEarly + .1f && *outEarly > *outLate + .1f,
+              "the two clips' sound behind the curves: the later rising, the earlier falling");
+        check(editor->crossfadeLineY(true, at(.1f)) > editor->crossfadeLineY(false, at(.1f)) + 50.f &&
+                  editor->crossfadeLineY(true, at(.9f)) < editor->crossfadeLineY(false, at(.9f)) - 50.f,
+              "the fade in rises across the picture as the fade out falls");
+        check(editor->done(), "Done makes the crossfade");
+        root.frame();
+        const auto outHandles = fadeHandles(node(earlier), false), inHandles = fadeHandles(node(later), true);
+        check(outHandles.peakTicks == q && outHandles.zeroTicks == 0 && inHandles.peakTicks == q && inHandles.zeroTicks == 0 &&
+                  node(earlier).fadeOutCurve == 3 && node(later).fadeInCurve == 3 &&
+                  root.undoTitle(false) == "Undo Change Crossfade" &&
+                  undoesInOne([&] { return fadeHandles(node(earlier), false).peakTicks == 0 &&
+                                           fadeHandles(node(later), true).peakTicks == 0; },
+                              [&] { return fadeHandles(node(earlier), false).peakTicks == q &&
+                                           fadeHandles(node(later), true).peakTicks == q; }),
+              "the earlier fades out as the later fades in over the overlap, equal power, one step of Undo");
+    }
+    // Shorter, linked, and slid: the cut moves inside the overlap; Escape puts a slide back.
+    const auto made = head();
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        check(editor->done() && head() == made, "Done on the crossfade as it is writes nothing");
+        editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+        editor->linkSwitch.onClick();
+        editor->lengthBox.setText("250", false);
+        editor->lengthBox.onReturnKey();
+        check(editor->crossfadeRamp(true).end - editor->crossfadeRamp(true).begin == q / 2 &&
+                  editor->crossfadeRamp(false).end - editor->crossfadeRamp(false).begin == q / 2 &&
+                  editor->lengthBox.getText() == "250 ms",
+              "linked, a length typed sets both curves");
+        const auto area = editor->curveArea();
+        const juce::Point<float> grab{area.getX() + area.getWidth() * .05f, area.getCentreY()};
+        const juce::Point<float> slid{grab.x + area.getWidth() * .1f, grab.y};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, slid, left));
+        check(std::abs(editor->crossfadeCut() - (3 * q / 2 + q / 10)) <= q / 100 &&
+                  editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && editor->crossfadeCut() == 3 * q / 2,
+              "a drag across the picture slides the cut; Escape puts it back");
+        editor->mouseUp(dragAt(*editor, grab, slid));
+        const juce::Point<float> farther{grab.x + area.getWidth() * .9f, grab.y};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, farther, left));
+        editor->mouseUp(dragAt(*editor, grab, farther));
+        check(editor->crossfadeCut() == 2 * q - q / 4 && editor->crossfadeRamp(true).end == 2 * q,
+              "the cut stops where the crossfade reaches the end of the overlap");
+        editor->mouseDown(pressAt(*editor, farther, left));
+        editor->mouseDrag(dragAt(*editor, farther, slid, left));
+        editor->mouseUp(dragAt(*editor, farther, slid));
+        const auto cut = editor->crossfadeCut();
+        check(editor->done(), "Done writes the shorter crossfade, slid");
+        root.frame();
+        const auto outHandles = fadeHandles(node(earlier), false), inHandles = fadeHandles(node(later), true);
+        const auto closeTo = [](std::int64_t one, std::int64_t other) { return std::abs(one - other) <= 2; };
+        check(closeTo(2 * q - outHandles.peakTicks, cut - q / 4) && closeTo(2 * q - outHandles.zeroTicks, cut + q / 4) &&
+                  closeTo(q + inHandles.zeroTicks, cut - q / 4) && closeTo(q + inHandles.peakTicks, cut + q / 4) &&
+                  cut < 3 * q / 2 &&
+                  undoesInOne([&] { return fadeHandles(node(later), true).peakTicks == q; },
+                              [&] { return fadeHandles(node(later), true).peakTicks == q / 2; }),
+              "both ramps sit around the cut where it was slid, one step of Undo");
+    }
+    // Equal gain, mirrored: one curve drawn, the other follows; then each alone.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+        editor->equalPowerSwitch.onClick();
+        check(editor->crossfadeShape(true) == FadeEditorPanel::crossfadeLaw(false) &&
+                  editor->crossfadeShape(false) == FadeEditorPanel::crossfadeLaw(false),
+              "equal gain: both curves straight");
+        const auto inRamp = editor->crossfadeRamp(true);
+        const auto window = editor->crossfadeWindow();
+        const auto area = editor->curveArea();
+        const float x = area.getX() + area.getWidth() * static_cast<float>(inRamp.begin + (inRamp.end - inRamp.begin) / 4 - window.begin) /
+                                          static_cast<float>(window.end - window.begin);
+        const juce::Point<float> onIn{x, editor->crossfadeLineY(true, x)};
+        editor->mouseDown(pressAt(*editor, onIn, left));
+        editor->mouseDrag(dragAt(*editor, onIn, {onIn.x, onIn.y + 30.f}, left));
+        editor->mouseUp(dragAt(*editor, onIn, {onIn.x, onIn.y + 30.f}));
+        check(editor->crossfadeShape(true).size() == 3 && editor->crossfadeShape(false) == editor->crossfadeShape(true),
+              "mirrored: a point added to the fade in is the fade out's too");
+        const auto mirrored = editor->crossfadeShape(true);
+        editor->mirrorSwitch.setToggleState(false, juce::dontSendNotification);
+        editor->mirrorSwitch.onClick();
+        const auto outRamp = editor->crossfadeRamp(false);
+        const float outX = area.getX() + area.getWidth() * static_cast<float>(outRamp.begin + (outRamp.end - outRamp.begin) / 4 - window.begin) /
+                                             static_cast<float>(window.end - window.begin);
+        const juce::Point<float> onOut{outX, editor->crossfadeLineY(false, outX)};
+        editor->mouseDown(pressAt(*editor, onOut, left));
+        editor->mouseUp(pressAt(*editor, onOut, left));
+        check(editor->shape() == editor->crossfadeShape(false) && editor->crossfadeShape(false).size() == 4 &&
+                  editor->crossfadeShape(true) == mirrored,
+              "not mirrored: a point added to the fade out leaves the fade in as it is");
+        check(editor->done(), "Done writes both curves");
+        root.frame();
+        const auto inShape = node(later).manualFadeShapes, outShape = node(earlier).manualFadeShapes;
+        check(inShape && outShape && (*inShape)[0] == mirrored && (*outShape)[1] == editor->crossfadeShape(false) &&
+                  node(later).fadeInCurve == 1 && node(earlier).fadeOutCurve == 1 &&
+                  undoesInOne([&] { return node(later).fadeInCurve == 3 && node(earlier).fadeOutCurve == 3; },
+                              [&] { return node(later).fadeInCurve == 1 && node(earlier).fadeOutCurve == 1; }),
+              "equal gain and both curves written to the two clips, one step of Undo");
+    }
+    // Never longer than the overlap.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        editor->lengthBox.setText("5000", false);
+        editor->lengthBox.onReturnKey();
+        const auto window = editor->crossfadeWindow();
+        check(editor->crossfadeRamp(true).begin == window.begin && editor->crossfadeRamp(true).end == window.end &&
+                  editor->lengthBox.getText() == "500 ms",
+              "a crossfade typed longer than the overlap fills the overlap and no more");
+    }
+    // Leaving the Length box as it was types no length: two fade ins of different lengths stay as they are.
+    check(root.submitEdits({fade_edits_detail::setFades(earlier, q / 4, std::nullopt, "Fade")}), "a short fade in on the earlier clip");
+    root.frame();
+    const auto laterIn = fadeHandles(node(later), true);
+    const auto beforeFocus = head();
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto shown = editor->lengthBox.getText();
+        editor->lengthBox.onFocusLost();
+        check(editor->lengthBox.getText() == shown && editor->done() && head() == beforeFocus &&
+                  fadeHandles(node(earlier), true).peakTicks == q / 4 && fadeHandles(node(later), true) == laterIn,
+              "entering and leaving the Length box types nothing: Done writes nothing");
+        check(editor->showCrossfade(), "the Crossfade tab");
+        editor->lengthBox.onFocusLost();
+        check(editor->done() && head() == beforeFocus, "nor on the Crossfade tab: Done on the crossfade as it is writes nothing");
+    }
+    // A crossfade whose fade out is centred elsewhere than its fade in: each ramp is drawn and kept where it is.
+    check(root.submitEdits({fade_edits_detail::setFades(earlier, std::nullopt, 3 * q / 4, "Fade", std::nullopt, std::nullopt,
+                                                        std::nullopt, std::int64_t{0}),
+                            fade_edits_detail::setFades(later, q, std::nullopt, "Fade", std::nullopt, std::nullopt,
+                                                        std::int64_t{0})}),
+          "the earlier clip's fade out over the last three quarters of the overlap, the later's fade in over all of it");
+    root.frame();
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        check(editor->crossfadeRamp(true).begin == q && editor->crossfadeRamp(true).end == 2 * q &&
+                  editor->crossfadeRamp(false).begin == 5 * q / 4 && editor->crossfadeRamp(false).end == 2 * q,
+              "each ramp of the crossfade is drawn where the clips have it");
+        const auto beforeSlide = head();
+        const auto area = editor->curveArea();
+        const juce::Point<float> grab{area.getCentreX(), area.getBottom() - 10.f};
+        const juce::Point<float> slid{grab.x + area.getWidth() * .1f, grab.y};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, slid, left));
+        check(editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "Escape puts back the slide");
+        editor->mouseUp(dragAt(*editor, grab, slid));
+        check(editor->done() && head() == beforeSlide, "a slide put back with Escape leaves nothing for Done to write");
+        const bool wasPower = editor->equalPowerSwitch.getToggleState();
+        const auto oldCurve = node(later).fadeInCurve;
+        editor->equalPowerSwitch.setToggleState(!wasPower, juce::dontSendNotification);
+        editor->equalPowerSwitch.onClick();
+        check(editor->done(), "Done with the other law");
+        root.frame();
+        const auto newCurve = wasPower ? 1 : 3;
+        const auto placedAsBefore = [&] {
+            const auto outSide = fadeHandles(node(earlier), false), inSide = fadeHandles(node(later), true);
+            return outSide.peakTicks == 3 * q / 4 && outSide.zeroTicks == 0 && inSide.peakTicks == q && inSide.zeroTicks == 0;
+        };
+        check(placedAsBefore() && node(later).fadeInCurve == newCurve && node(earlier).fadeOutCurve == newCurve &&
+                  undoesInOne([&] { return placedAsBefore() && node(later).fadeInCurve == oldCurve; },
+                              [&] { return placedAsBefore() && node(later).fadeInCurve == newCurve; }),
+              "a new law leaves both ramps where they were, one step of Undo");
+    }
+    // A click on a curve's flat stretch, outside its ramp, adds no point there.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+        editor->linkSwitch.onClick();
+        editor->lengthBox.setText("250", false);
+        editor->lengthBox.onReturnKey();
+        const auto window = editor->crossfadeWindow();
+        const auto inRamp = editor->crossfadeRamp(true);
+        const auto area = editor->curveArea();
+        const float flatX = area.getX() + area.getWidth() * static_cast<float>(inRamp.begin - window.begin) /
+                                               static_cast<float>(2 * (window.end - window.begin));
+        const auto before = editor->crossfadeShape(true);
+        const juce::Point<float> onFlat{flatX, editor->crossfadeLineY(true, flatX)};
+        editor->mouseDown(pressAt(*editor, onFlat, left));
+        editor->mouseUp(pressAt(*editor, onFlat, left));
+        const auto &after = editor->crossfadeShape(true);
+        bool increasing = true;
+        for (std::size_t i = 1; i < after.size(); ++i)
+            increasing = increasing && after[i].position > after[i - 1].position;
+        check(inRamp.begin - window.begin >= q / 8 && editor->crossfadeLineY(true, flatX) > area.getBottom() - 12.f &&
+                  after == before && increasing,
+              "a click on the flat stretch before the fade in's ramp adds no point");
+        check(editor->done(), "Done takes the curves as they are");
+        root.frame();
+    }
+    // The room is the engine's: a crossfade never reaches past where a clip's audio ends.
+    const auto placeLong = [&](std::int64_t at, std::int64_t length, const char *name) {
+        auto copy = imported;
+        copy.media = OpRequest{};
+        auto edit = dropAudio(*document->view().current(), 4, at, name, std::move(copy));
+        for (auto &op : edit.ops)
+            if (op.opType == "clip.create")
+                op.payload["length"] = length;
+        return edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    };
+    const bool longPlaced = placeLong(8 * q, 4 * q, "Long") && placeLong(9 * q, 2 * q, "After");
+    check(longPlaced && clipsNow().size() == 5 && clipsNow()[3]->lengthTicks == 4 * q,
+          "a clip placed twice as long as its audio, and one starting a beat into it");
+    if (longPlaced && clipsNow().size() == 5) {
+        root.frame();
+        const auto longer = clipsNow()[3]->id, after = clipsNow()[4]->id;
+        root.arrangement.showFadeEditor({longer, after}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            const auto window = editor->crossfadeWindow();
+            check(window.begin == 9 * q && std::abs(window.end - 10 * q) <= 2,
+                  "the overlap left to crossfade ends where the long clip's audio ends");
+            check(editor->done(), "Done makes the crossfade");
+            root.frame();
+            const auto outSide = fadeHandles(node(longer), false), inSide = fadeHandles(node(after), true);
+            check(12 * q - outSide.zeroTicks <= 10 * q + 2 && 12 * q - outSide.peakTicks == 9 * q && inSide.zeroTicks == 0 &&
+                      std::abs(inSide.peakTicks - q) <= 2,
+                  "the crossfade ends where the audio does, not past it");
+        }
+    }
+    // Clips that only touch: the tab says so, and Done makes nothing.
+    const auto beforeTouching = head();
+    root.arrangement.showFadeEditor({later, touching}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    check(editor && !editor->crossfadeAvailable() && editor->crossfadeOnlyTouches() && editor->showCrossfade() &&
+              !editor->done() && head() == beforeTouching,
+          "clips that only touch are never crossfaded");
     commands.detach(root);
 }
 
@@ -40902,6 +41481,7 @@ int main(int argc, char **argv) {
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
     trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
+    trace("fadeEditorCrossfades", [&] { fadeEditorCrossfades(commands, temp.path()); });
     trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
     trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });

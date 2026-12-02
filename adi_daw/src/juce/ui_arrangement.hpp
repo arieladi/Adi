@@ -5,6 +5,7 @@
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/fade_edits.hpp"
+#include "adi/ui/fade_presets.hpp"
 #include "adi/ui/locator_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
 #include "adi/ui/track_edits.hpp"
@@ -802,49 +803,149 @@ class AutoFadesPanel final : public juce::Component {
     void commit(AutoFadeSettings next);
     void commitLength(juce::TextEditor &, double AutoFadeSettings::*field);
 };
-// The fade editor (sheet fades-1, 3; ADR-0273 d3), opened by a double-click on a fade: its curve takes
+// The Curve slider of the fade editor (sheet fades-1, 3): the bend of the whole curve, -100 to +100, drawn
+// as the sheet draws it: a dark track, lit in the accent up to a round thumb. Its number is the panel's.
+class FadeBendSlider final : public juce::Slider {
+  public:
+    FadeBendSlider();
+    void paint(juce::Graphics &) override;
+};
+// The fade editor (sheet fades-1, 3; ADR-0273 d3, d7), opened by a double-click on a fade: its curve takes
 // as many points as wanted. A click on the line adds one, a drag moves one, a double-click removes one,
-// Alt and a drag on a stretch between two points bends it; the shape tiles start it again. Done writes the
-// shape to every selected clip with that fade, one `clip.setFades` batch, one step of Undo; Cancel writes
-// nothing. A fade without points of its own starts from the curve it plays.
+// Alt and a drag on a stretch between two points bends it; the shape tiles, the Curve slider and the
+// presets change it; Escape puts back a drag in hand. Length, in its unit, and "Shared across clips" (the
+// relations of the Arrangement's Set Fades) set the selected clips' lengths. Done writes every selected
+// clip with that fade, one batch, one step of Undo; Cancel writes nothing. A fade without points of its
+// own starts from the curve it plays. The clip's own sound is drawn behind the curve as it will be heard.
+// The Crossfade tab shows the fade out of the earlier of two overlapping selected clips and the fade in
+// of the later on one picture, both clips' sound behind them: never longer than the overlap, and never
+// made where the clips only touch.
 class FadeEditorPanel final : public juce::Component {
   public:
-    FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in);
-    static constexpr int kWidth = 1096, kHeight = 520;
+    FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in,
+                    std::optional<std::int64_t> pointer = std::nullopt);
+    static constexpr int kWidth = 1096, kHeight = 646;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    bool keyPressed(const juce::KeyPress &) override; // Escape puts back the drag in hand
     bool fadeIn() const noexcept { return in_; }
     void setSide(bool in);
-    const engine::FadeShape &shape() const noexcept { return shape_; }
+    // The Crossfade tab; false, saying why, when no two selected clips on one lane meet.
+    bool showCrossfade();
+    bool onCrossfade() const noexcept { return crossfade_; }
+    // The curve in hand: the side's, or on the Crossfade tab the one last touched.
+    const engine::FadeShape &shape() const noexcept;
     void setShape(engine::FadeShape);
-    // Where a point of the shape is drawn, and the curve's height at a place along it.
+    // Where a point of the curve in hand is drawn, and the curve's height at a place along it.
     juce::Point<float> pointOnScreen(const engine::FadeShapePoint &) const;
     float lineY(float x) const;
     juce::Rectangle<float> curveArea() const noexcept { return {16.f, 80.f, 700.f, 330.f}; }
-    bool done(); // write the shape; false when nothing could be
+    bool done(); // write the fade; false when nothing could be
     std::size_t clipCount() const noexcept { return clips_.size(); }
-    juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, cancel{"Cancel"}, doneButton{"Done"};
+    juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, crossfadeTab{"Crossfade"}, cancel{"Cancel"},
+        doneButton{"Done"};
     // The six shape tiles (Linear, Equal power, Slow start, Fast start, S-curve, Steep S): a click starts
     // the curve again from one.
     juce::Rectangle<float> tileArea(int index) const;
     static engine::FadeShape preset(int index);
+    // Length, typed in its unit (ms or beats), and how it is shared across the selected clips.
+    juce::TextEditor lengthBox;
+    juce::ComboBox lengthUnit, sharingChooser;
+    clip_edit::FadeRelation sharing() const noexcept;
+    // The length now, in ticks: the first clip's fade, or on the Crossfade tab the ramp in hand.
+    std::int64_t lengthTicks() const;
+    FadeBendSlider bendSlider;
+    // Presets: a chooser of saved fades (a name typed in it names the next Save), Save, Delete, and the
+    // fade new fades start from. Kept in the root's FadePresets, which the application keeps in a file.
+    juce::ComboBox presetChooser;
+    juce::TextButton savePreset{"Save"}, deletePreset{"Delete"}, makeStart{"Make this the fade new fades start from"};
+    FadePreset currentFade() const;
+    void applyPreset(const FadePreset &);
+    juce::ToggleButton hearSwitch{"Hear it while you change it (loops around the fade)"};
+    // The Crossfade tab's switches: equal power or equal gain, Link lengths, Mirror, Slide the cut.
+    juce::ToggleButton equalPowerSwitch{"Equal power"}, linkSwitch{"Link lengths"}, mirrorSwitch{"Mirror"},
+        slideSwitch{"Slide the cut"};
+    bool crossfadeAvailable() const noexcept { return !pairs_.empty(); }
+    bool crossfadeOnlyTouches() const noexcept { return pairs_.empty() && touching_; }
+    const engine::FadeShape &crossfadeShape(bool in) const noexcept { return in ? crossIn_ : crossOut_; }
+    struct Ramp {
+        std::int64_t begin = 0, end = 0;
+    };
+    // The first pair's overlap left to crossfade, the fade in's (`in`) or the fade out's ramp in it, and
+    // where the two meet.
+    Ramp crossfadeWindow() const noexcept;
+    Ramp crossfadeRamp(bool in) const noexcept;
+    std::int64_t crossfadeCut() const noexcept { return cut_; }
+    // A curve of the Crossfade tab: its height at x, and where one of its points is drawn.
+    float crossfadeLineY(bool in, float x) const;
+    juce::Point<float> crossfadePoint(bool in, const engine::FadeShapePoint &) const;
+    // The equal power or the equal gain law as points.
+    static engine::FadeShape crossfadeLaw(bool equalPower);
+    // The sound drawn behind the curve at x, as it will be heard: the clip's peak there times its fade, 0
+    // to 1; none without the clip's peaks. On the Crossfade tab, `later` picks the clip that fades in.
+    std::optional<float> soundAt(float x, bool later = true) const;
     std::function<void()> onClose;
 
   private:
+    struct Pair {
+        std::int64_t earlier = 0, later = 0;
+        Ramp window;
+    };
     AdiRootComponent &root_;
     std::vector<std::int64_t> clips_;
-    bool in_ = true;
-    engine::FadeShape shape_;
+    std::int64_t pointer_ = 0;
+    bool in_ = true, crossfade_ = false;
+    engine::FadeShape shape_, startShape_;
+    // The length typed, in its unit (beats or ms); 0 until one is.
+    double typedLength_ = 0;
+    bool lengthTyped_ = false, beats_ = false;
+    // The text the Length box was last given: leaving the box with it unchanged types nothing.
+    juce::String lengthShown_;
+    // The Crossfade tab: the pairs that overlap (the first is drawn), whether some only touch, the two
+    // curves, their lengths in ticks and the tick where they meet; which curve is in hand.
+    std::vector<Pair> pairs_;
+    bool touching_ = false, crossTouched_ = false, crossExisted_ = false, outInHand_ = false;
+    engine::FadeShape crossIn_, crossOut_;
+    std::int64_t inTicks_ = 0, outTicks_ = 0, cut_ = 0;
+    // The fade out's ramp centre less the fade in's: 0 for a crossfade made here, else as the clips have it.
+    std::int64_t outShift_ = 0;
+    // A drag in hand: a point, or a bend, or the cut slid; what Escape puts back.
     std::optional<std::size_t> dragging_;
-    bool bending_ = false;
+    bool bending_ = false, dragCancelled_ = false;
+    std::optional<std::int64_t> slidingFrom_;
+    float slideX_ = 0;
+    engine::FadeShape shapeAtPress_, otherAtPress_;
+    bool touchedAtPress_ = false;
     double tensionFrom_ = 0, bendSign_ = 1;
     float fromY_ = 0;
+    double bend_ = 0; // the Curve slider's value
     engine::FadeShape startingShape(bool in) const;
-    double valueAt(double position) const;
-    double positionAt(float x) const;
+    engine::FadeShape &held() noexcept;
+    bool outHeld() const noexcept { return crossfade_ && outInHand_; }
+    double valueFor(bool out, double position) const;
+    double positionFor(bool out, float x) const;
+    float fractionFor(bool out, double position) const;
+    float gainY(double gain) const;
+    double valueAt(double position) const { return valueFor(outHeld(), position); }
+    double positionAt(float x) const { return positionFor(outHeld(), x); }
+    void shapeChanged();
+    void syncBend();
+    void showTab();
+    void findPairs();
+    void clampCut();
+    // A length in its unit and in ticks, from a tick inward (`forward`) or back from it.
+    double unitsOf(std::int64_t ticks, std::int64_t anchor, bool forward) const;
+    std::int64_t ticksOf(double units, std::int64_t anchor, bool forward) const;
+    std::int64_t anchorTick(bool &forward) const;
+    void showLength();
+    void commitLength(bool evenUnchanged = false);
+    void fillPresets();
+    std::vector<float> soundLevels(bool later) const;
+    bool doneFade();
+    bool doneCrossfade();
 };
 // The Overview is the root's child, not the view's: Live draws it across the track
 // headers as well, up to the H and W buttons.
@@ -936,7 +1037,12 @@ class ArrangementView final : public juce::Component {
     void showAutoFades(std::optional<std::int64_t> track);
     AutoFadesPanel *autoFadesPanel() const noexcept { return autoFades_.getComponent(); }
     // The fade editor for a side of the given clips' fades; the one open, for a test.
-    void showFadeEditor(std::vector<std::int64_t> clips, bool in);
+    void showFadeEditor(std::vector<std::int64_t> clips, bool in, std::optional<std::int64_t> pointer = std::nullopt);
+    // A fade made where a clip had none takes the curve of the fade new fades start from (the fade editor's
+    // presets), in the same ops: one step of Undo still.
+    void startNewFadesFromChosen(std::vector<OpRequest> &ops) const;
+    // The curve of the fade new fades start from, where one is chosen and the song can keep a curve.
+    std::optional<engine::FadeShape> chosenNewFadeShape() const;
     FadeEditorPanel *fadeEditorPanel() const noexcept { return fadeEditor_.getComponent(); }
     static bool supportsTakeLanes(const engine::TrackNode *track);
     bool toggleTakeLanes(std::int64_t track);

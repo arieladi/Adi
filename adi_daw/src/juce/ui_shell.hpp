@@ -591,6 +591,11 @@ class AdiRootComponent final : public juce::Component,
     // A message for the Status Bar from outside the root (the application's commands).
     void say(std::string message);
     std::function<void(const std::string &)> onStatusMessage;
+    // The fade editor's saved fades and the fade new fades start from (sheet fades-1, 3): the user's, kept
+    // by the application in a file of the app's data as the Export page's presets are; none in a test
+    // that gives none. `onFadePresetsChanged` saves them.
+    FadePresets *fadePresets = nullptr;
+    std::function<void()> onFadePresetsChanged;
     void sayStaleAddMenu();
     // What the Status Bar says when there is no message: Live's line for the insert
     // marker or the time selection.

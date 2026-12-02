@@ -3882,6 +3882,8 @@ bool AdiRootComponent::createFades() {
     auto edit = createFadesFor(*current, sel, arrangement.geometry.selectedTracks(reader()));
     if (!edit.refusal.empty())
         return fail(edit.refusal);
+    if (!edit.crossfade)
+        arrangement.startNewFadesFromChosen(edit.ops); // the fade new fades start from (sheet fades-1, 3)
     const bool committed = edit.crossfade
         ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips))
         : submitEdits(std::move(edit.ops));
