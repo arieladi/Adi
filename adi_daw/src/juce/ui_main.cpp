@@ -2449,8 +2449,18 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
-        // The driver's under- and overruns and the callbacks that overran their time (SC-447).
-        document_->deviceDropoutCount = [this] { return manager_.getXRunCount(); };
+        // SC-447. AudioDeviceManager::getXRunCount adds two causes: the driver's own under- and overruns
+        // (the device's count, -1 where the driver cannot count) and the callbacks that overran their time
+        // (the computer fell behind). Each is reported as what it is.
+        document_->deviceDropoutCount = [this] {
+            const auto *device = manager_.getCurrentAudioDevice();
+            return device ? device->getXRunCount() : -1;
+        };
+        document_->processingOverrunCount = [this] {
+            const auto *device = manager_.getCurrentAudioDevice();
+            const int driver = device ? std::max(0, device->getXRunCount()) : 0;
+            return std::max(0, manager_.getXRunCount() - driver);
+        };
         document_->pluginRouteDefault = [](const std::string &format, const std::string &uid)
             -> std::optional<engine::RouteChoice> {
             std::string why;

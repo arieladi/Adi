@@ -4817,7 +4817,8 @@ void refusedDeviceBlockKeepsTakeTime(const std::filesystem::path &dir, bool stop
 // device counts its dropouts; a take during which the count rose says so when it lands, never silently
 // (ADR-0271 d13/d14). A device that cannot count (-1) and a take with none add nothing.
 void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
-    const auto take = [&](const char *file, int before, int after) -> std::optional<ui::ProjectDocument::TakeLanded> {
+    const auto take = [&](const char *file, int before, int after, int overrunsBefore = -1,
+                          int overrunsAfter = -1) -> std::optional<ui::ProjectDocument::TakeLanded> {
         std::string error;
         auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
         check(doc != nullptr, "dropouts: a project to record into");
@@ -4827,8 +4828,9 @@ void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
         arm.opType = "track.setArm";
         arm.payload = {{"id", 4}, {"armed", true}};
         check(doc->ops().submit(arm).ok && doc->synchronise(), "dropouts: arm the audio track");
-        int dropouts = before;
+        int dropouts = before, overruns = overrunsBefore;
         doc->deviceDropoutCount = [&dropouts] { return dropouts; };
+        doc->processingOverrunCount = [&overruns] { return overruns; };
         constexpr int granted = 256;
         device::DeviceCore driver;
         check(driver.open(*doc, 48000, granted, granted).opened, "dropouts: the device opens");
@@ -4843,6 +4845,7 @@ void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
         for (int block = 0; block < 4; ++block)
             driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
         dropouts = after;
+        overruns = overrunsAfter;
         for (int block = 0; block < 4; ++block)
             driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
         doc->stopRecording();
@@ -4853,6 +4856,7 @@ void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
         if (landed)
             std::printf("dropouts: %s\n", landed->message.c_str());
         doc->deviceDropoutCount = nullptr;
+        doc->processingOverrunCount = nullptr;
         return landed;
     };
     const auto two = take("two-dropouts.adi", 5, 7);
@@ -4871,6 +4875,17 @@ void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
     const auto uncounted = take("uncounted.adi", -1, -1);
     check(uncounted && uncounted->ok && uncounted->message.find("dropout") == std::string::npos,
           "dropouts: a device that cannot count its dropouts adds nothing");
+    // A callback that overran its time is the computer falling behind, not the device dropping input:
+    // the take says which (JUCE's AudioDeviceManager::getXRunCount adds the two together).
+    const auto behind = take("fell-behind.adi", 4, 4, 1, 3);
+    check(behind && behind->ok && behind->message.find("dropout") == std::string::npos &&
+              behind->message.find("The computer fell behind processing audio 2 times while recording, so parts of "
+                                   "the take may be missing.") != std::string::npos,
+          "dropouts: processing overruns are said as the computer falling behind, not as device dropouts");
+    const auto both = take("both-causes.adi", 0, 1, 0, 1);
+    check(both && both->ok && both->message.find("reported a dropout while recording") != std::string::npos &&
+              both->message.find("fell behind processing audio once") != std::string::npos,
+          "dropouts: a device dropout and an overrun are each said once");
 }
 // ADR-0271 d13/d14: a take recovered after a crash lands saying where the disk could not keep up, in the
 // words a live take uses. The take is made by the engine's recorder on the project (its free-space check
