@@ -290,7 +290,6 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
 
 std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& entries, std::stop_token stop,
                                                   media::PublicationReceiptHooks hooks) {
-    constexpr auto collision = "The export destination already exists.";
     if (settled_ || entries.empty() || entries.size() != jobDirectories_.size() || !published_.empty())
         throw std::logic_error("The export must be prepared before delivery.");
     for (std::size_t i = 0; i < entries.size(); ++i) {
@@ -311,11 +310,14 @@ std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& en
         const auto source = entry.result.output;
         render::Result delivery;
         delivery.output = directory_ / source.filename();
-        render::detail::prepareOutput(delivery, entry.job.collision, render::pcmSuffix(entry.job.container), collision);
+        // The refusal names the file that is in the way.
+        const auto collision = "The export destination already exists: " + media::pathUtf8(source.filename()) + ".";
+        render::detail::prepareOutput(delivery, entry.job.collision, render::pcmSuffix(entry.job.container),
+                                      collision.c_str());
         const auto displaced = recoveryDirectory / (".delivery-" + std::to_string(published_.size()));
         auto& publication = published_.emplace_back(Publication{
             delivery.output, displaced, media::PublicationReceipt(displaced)});
-        render::detail::publishOutput(source, delivery, publication.receipt, hooks, collision);
+        render::detail::publishOutput(source, delivery, publication.receipt, hooks, collision.c_str());
         if (publication.receipt.inspect())
             throw std::runtime_error("An export file changed during delivery.");
         appendWarning(warnings, delivery.publication->warning);

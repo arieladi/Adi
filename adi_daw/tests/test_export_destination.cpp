@@ -395,7 +395,14 @@ void occupiedDuringRender() {
     });
     write(target, "external replacement");
     auto files = std::vector{staged(jobs.front(), "Song.wav", "rendered bytes")};
-    check(refused([&] { (void)delivery.publish(files); }), "delivery refuses a path occupied during the render");
+    std::string why;
+    try {
+        (void)delivery.publish(files);
+    } catch (const std::exception& error) {
+        why = error.what();
+    }
+    check(why == "The export destination already exists: Song.wav.",
+          "delivery refuses a path occupied during the render, and names the file in the way");
     const auto warning = delivery.rollback();
     check(contents(target) == "external replacement" && warning.find("recovery copy") != warning.npos,
           "rollback keeps an external replacement and names the recoverable former file");

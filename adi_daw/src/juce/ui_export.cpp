@@ -781,7 +781,15 @@ void ExportPage::judge() {
                     choices_.batch.leftOut.push_back(*notice.leavesOut);
                 (notice.blocks && !notice.leavesOut ? blocking : notes_).push_back(std::move(notice.text));
             }
-        refusals_ = exportBatchRefusals(choices_, exportTempoText(around_));
+        const auto tempoText = exportTempoText(around_);
+        refusals_ = exportBatchRefusals(choices_, tempoText);
+        // "If a file exists: Stop" is judged here, before anything renders, not at delivery after all of it.
+        if (std::string why; !choices_.batch.addNumber) {
+            const auto files = exportBatchFileNames(choices_.batch, tempoText, &why);
+            if (why.empty())
+                if (auto there = exportFilesThereRefusal(exportFilesAlreadyThere(choices_.batch, files)); !there.empty())
+                    refusals_.push_back(std::move(there));
+        }
         refusals_.insert(refusals_.end(), blocking.begin(), blocking.end());
         notes_.insert(notes_.end(), problems_.begin(), problems_.end());
         const auto files = exportFileCount(choices_.batch);

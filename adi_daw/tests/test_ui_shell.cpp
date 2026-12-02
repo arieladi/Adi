@@ -29229,6 +29229,31 @@ void exportAdvanced(const std::filesystem::path &dir) {
               jobs[0].session.sampleRate == 48000 && jobs[1].beginSample == exportSample(tempo, 8 * bar, 48000),
           "sheet 2: one job for each source, part and format, into the folder, named as the list shows; Stop when "
           "a file exists");
+    // "If a file exists: Stop" is judged before anything renders, with the file in the way by name (found as the
+    // renderer finds it, whatever its letters' case).
+    {
+        const auto folder = page.choices().batch.folder;
+        std::filesystem::create_directories(folder);
+        const auto inTheWay = folder / "norway_intro_drums.WAV";
+        std::ofstream(inTheWay) << "an earlier export";
+        const std::string said = "Already in the folder: Norway_Intro_Drums.wav. If a file exists is Stop: choose "
+                                 "Add a number, another folder or another name.";
+        const auto refused = [&] {
+            return std::find(page.refusals().begin(), page.refusals().end(), said) != page.refusals().end();
+        };
+        side.onChange();
+        check(refused() && !page.exportButton.isEnabled(), "a file already in the folder is named under Before it starts");
+        side.ifExists.setSelectedId(1, juce::sendNotificationSync);
+        check(!refused(), "with Add a number it is no reason to stop");
+        side.ifExists.setSelectedId(2, juce::sendNotificationSync);
+        std::filesystem::remove(inTheWay);
+        side.onChange();
+        check(!refused(), "and once it is gone, nothing stands in the way");
+        check(exportFilesThereRefusal({"a.wav", "b.wav", "c.wav", "d.wav", "e.wav"}) ==
+                  "Already in the folder: a.wav, b.wav, c.wav and 2 more. If a file exists is Stop: choose Add a "
+                  "number, another folder or another name.",
+              "many files in the way: the first three by name, and how many more");
+    }
     // Two files that would take one name are refused by that name: two locators named alike, two tracks.
     {
         ExportChoices twice = page.choices();
