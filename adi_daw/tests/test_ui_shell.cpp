@@ -21894,12 +21894,17 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
           "a track name's right-click reaches Auto Fades for the song and for the track");
     root.arrangement.showAutoFades(std::nullopt);
     auto *song = root.arrangement.autoFadesPanel();
-    check(song != nullptr && !song->track() && !song->on.getToggleState() && song->on.getButtonText() == "Off" &&
+    check(song != nullptr && !song->track() && !song->fadeInSwitch.getToggleState() &&
+              !song->fadeOutSwitch.getToggleState() && !song->crossfadeSwitch.getToggleState() &&
+              song->fadeInSwitch.getButtonText() == "Fade in at clip starts" &&
+              song->fadeOutSwitch.getButtonText() == "Fade out at clip ends" &&
+              song->crossfadeSwitch.getButtonText() == "Crossfade where clips touch" && !song->useSong.isVisible() &&
               song->in.getText() == "5 ms" && song->out.getText() == "5 ms" && song->law.getText() == "Equal power" &&
               song->getWidth() == AutoFadesPanel::kWidth && song->getHeight() == AutoFadesPanel::kHeight,
-          "the song's Auto Fades start off, 5 ms in and out, equal power, the sheet's box");
+          "the song's Auto Fades start off: three switches, 5 ms in and out, equal power");
     if (song) {
         // Undo's history branches, so one step is proved by one Undo taking it back and one Redo again.
+        using Fades = AutoFadeConfiguration;
         const auto oneStep = [&](auto &&undone, auto &&redone) {
             const bool back = root.command(AppCommands::Undo);
             root.frame();
@@ -21908,29 +21913,55 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             root.frame();
             return back && before && again && redone(readAutoFades(store));
         };
-        song->on.setToggleState(true, juce::dontSendNotification);
-        song->on.onClick();
-        root.frame();
+        const auto flip = [&](AutoFadesPanel &panel, juce::ToggleButton &toggle, bool to) {
+            toggle.setToggleState(to, juce::dontSendNotification);
+            toggle.onClick();
+            root.frame();
+            panel.refresh();
+        };
+        // Each switch writes its own field alone, one step of Undo.
+        flip(*song, song->fadeInSwitch, true);
         auto fades = readAutoFades(store);
-        const auto allOn = [](const AutoFadeConfiguration &f) { return f.project.fadeIn && f.project.fadeOut && f.project.crossfade; };
-        check(allOn(fades) && song->on.getButtonText() == "On" && root.undoTitle(false) == "Undo Set Auto Fades" &&
-                  oneStep([](const AutoFadeConfiguration &f) { return !f.project.enabled(); }, allOn),
-              "the switch turns the three on together, one step of Undo");
+        check(fades.project.fadeIn && !fades.project.fadeOut && !fades.project.crossfade &&
+                  root.undoTitle(false) == "Undo Set Auto Fades" &&
+                  oneStep([](const Fades &f) { return !f.project.fadeIn; }, [](const Fades &f) { return f.project.fadeIn; }),
+              "Fade in at clip starts turns on the fade in alone, one step of Undo");
+        song->refresh();
+        flip(*song, song->fadeOutSwitch, true);
+        fades = readAutoFades(store);
+        check(fades.project.fadeIn && fades.project.fadeOut && !fades.project.crossfade &&
+                  oneStep([](const Fades &f) { return f.project.fadeIn && !f.project.fadeOut; },
+                          [](const Fades &f) { return f.project.fadeOut; }),
+              "Fade out at clip ends turns on the fade out alone, one step of Undo");
+        song->refresh();
+        flip(*song, song->crossfadeSwitch, true);
+        fades = readAutoFades(store);
+        check(fades.project.fadeIn && fades.project.fadeOut && fades.project.crossfade &&
+                  oneStep([](const Fades &f) { return f.project.fadeOut && !f.project.crossfade; },
+                          [](const Fades &f) { return f.project.crossfade; }),
+              "Crossfade where clips touch turns on the crossfade alone, one step of Undo");
+        song->refresh();
+        flip(*song, song->fadeInSwitch, false);
+        fades = readAutoFades(store);
+        check(!fades.project.fadeIn && fades.project.fadeOut && fades.project.crossfade &&
+                  !song->fadeInSwitch.getToggleState() && song->fadeOutSwitch.getToggleState() &&
+                  song->crossfadeSwitch.getToggleState(),
+              "a switch turned off leaves the other two on");
         song->refresh();
         song->in.setText("12", false);
         song->in.onReturnKey();
         root.frame();
         check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms" &&
-                  oneStep([](const AutoFadeConfiguration &f) { return f.project.inMilliseconds == 5.; },
-                          [](const AutoFadeConfiguration &f) { return f.project.inMilliseconds == 12.; }),
+                  oneStep([](const Fades &f) { return f.project.inMilliseconds == 5.; },
+                          [](const Fades &f) { return f.project.inMilliseconds == 12.; }),
               "a length typed is one step of Undo");
         song->refresh();
         song->law.setSelectedId(2, juce::sendNotificationSync);
         root.frame();
         fades = readAutoFades(store);
         check(fades.project.law == AutoFadeLaw::EqualGain && fades.project.outMilliseconds == 5. &&
-                  oneStep([](const AutoFadeConfiguration &f) { return f.project.law == AutoFadeLaw::EqualPower; },
-                          [](const AutoFadeConfiguration &f) { return f.project.law == AutoFadeLaw::EqualGain; }),
+                  oneStep([](const Fades &f) { return f.project.law == AutoFadeLaw::EqualPower; },
+                          [](const Fades &f) { return f.project.law == AutoFadeLaw::EqualGain; }),
               "a law chosen is one step of Undo");
         song->refresh();
         const auto unchanged = head();
@@ -21938,20 +21969,44 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         song->out.onReturnKey();
         check(head() == unchanged && song->out.getText() == "5 ms", "a length that is not a time changes nothing");
 
+        // One track: its own switches, then back to the song's.
         root.arrangement.showAutoFades(4);
         auto *own = root.arrangement.autoFadesPanel();
-        check(own != nullptr && own->track() == 4 && own->on.getToggleState() && own->in.getText() == "12 ms",
-              "a track without its own Auto Fades shows the song's");
+        check(own != nullptr && own->track() == 4 && !own->trackHasOwn() && own->useSong.isVisible() &&
+                  !own->useSong.isEnabled() && !own->fadeInSwitch.getToggleState() &&
+                  own->fadeOutSwitch.getToggleState() && own->crossfadeSwitch.getToggleState() &&
+                  own->in.getText() == "12 ms",
+              "a track without its own Auto Fades shows the song's, with nothing to return to");
         if (own) {
-            own->on.setToggleState(false, juce::dontSendNotification);
-            own->on.onClick();
-            root.frame();
+            flip(*own, own->fadeInSwitch, true);
             fades = readAutoFades(store);
-            check(!fades.forTrack(4).enabled() && fades.project.enabled(),
-                  "switching them off on the track leaves the song's on");
-            check(root.command(AppCommands::Undo), "Undo the track's Auto Fades");
+            check(fades.tracks.contains(4) && fades.forTrack(4).fadeIn && fades.forTrack(4).fadeOut &&
+                      fades.forTrack(4).crossfade && fades.forTrack(4).inMilliseconds == 12. && !fades.project.fadeIn &&
+                      own->trackHasOwn() && own->useSong.isEnabled() &&
+                      oneStep([](const Fades &f) { return !f.tracks.contains(4); },
+                              [](const Fades &f) { return f.tracks.contains(4) && f.forTrack(4).fadeIn; }),
+                  "a switch on the track gives it its own, the song's unchanged, one step of Undo");
+            own->refresh();
+            flip(*own, own->crossfadeSwitch, false);
+            fades = readAutoFades(store);
+            check(fades.forTrack(4).fadeIn && fades.forTrack(4).fadeOut && !fades.forTrack(4).crossfade &&
+                      fades.project.crossfade,
+                  "the track's crossfade switch changes the track's crossfade alone");
+            own->refresh();
+            own->useSong.onClick();
             root.frame();
-            check(readAutoFades(store).forTrack(4).enabled(), "Undo gives the track the song's again");
+            own->refresh();
+            fades = readAutoFades(store);
+            check(!fades.tracks.contains(4) && fades.forTrack(4) == fades.project && !own->trackHasOwn() &&
+                      !own->useSong.isEnabled() && !own->fadeInSwitch.getToggleState() &&
+                      own->crossfadeSwitch.getToggleState() && root.undoTitle(false) == "Undo Set Auto Fades" &&
+                      oneStep([](const Fades &f) { return f.tracks.contains(4) && !f.forTrack(4).crossfade; },
+                              [](const Fades &f) { return !f.tracks.contains(4); }),
+                  "Use the song's Auto Fades returns the track to the song's, one step of Undo");
+            own->refresh();
+            const auto followed = head();
+            own->useSong.onClick();
+            check(head() == followed, "a track that already follows the song writes nothing");
         }
     }
 
