@@ -20,7 +20,7 @@ using OpenVolumeEditor = std::function<void(std::unique_ptr<juce::TextEditor>)>;
 class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
   public:
     MetronomeVolumeRow(AdiRootComponent &root, VolumeTarget target, double level, OpenVolumeEditor openEditor)
-        : CustomComponent(false), shown_(level) {
+        : CustomComponent(false), shown_(level), steps_(target == VolumeTarget::Metronome) {
         const bool cue = target == VolumeTarget::Cue;
         const char *title = cue ? "Cue Volume" : "Metronome";
         const double floor = cue ? kCueFloorDb : kMetronomeMinLevelDb;
@@ -37,8 +37,11 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         slider_.setTypedEntryOnClick(true);
         slider_.setAllowsFocuslessClickEntry(true);
         slider_.applyInputSettings(root.commandSettings());
+        // The click's floor is silence (ADR-0278 d12), so it reads -inf as Cue Volume's does.
         slider_.textFromValueFunction = [cue](double db) {
-            return cue && db <= kCueFloorDb ? juce::String("-inf") : juce::String(db, 1) + " dB";
+            if (cue)
+                return db <= kCueFloorDb ? juce::String("-inf") : juce::String(db, 1) + " dB";
+            return db <= kMetronomeMinLevelDb ? juce::String("-inf dB") : juce::String(db, 1) + " dB";
         };
         slider_.setValue(std::max(floor, level), juce::dontSendNotification);
         shown_ = slider_.getValue();
@@ -60,7 +63,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
             if (!slider_.isValueDragging() && !slider_.isDiscreteEdit())
                 commit();
         };
-        slider_.onValueEntry = [this, title, cue, floor, ceiling, write, openEditor = std::move(openEditor)](juce::juce_wchar first) {
+        slider_.onValueEntry = [this, title, floor, ceiling, write, openEditor = std::move(openEditor)](juce::juce_wchar first) {
             auto editor = std::make_unique<juce::TextEditor>();
             auto *field = editor.get();
             field->setTitle(title);
@@ -77,11 +80,11 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
                     field->setVisible(false);
             };
             field->onEscapeKey = dismiss;
-            field->onReturnKey = [field, dismiss, cue, floor, ceiling, write] {
+            field->onReturnKey = [field, dismiss, floor, ceiling, write] {
                 auto input = field->getText().trim();
                 if (input.endsWithIgnoreCase("dB"))
                     input = input.dropLastCharacters(2).trim();
-                const auto db = cue && input.equalsIgnoreCase("-inf") ? std::optional{floor} : valueNumber(input);
+                const auto db = input.equalsIgnoreCase("-inf") ? std::optional{floor} : valueNumber(input);
                 if (db && write(std::clamp(*db, floor, ceiling), true))
                     dismiss();
                 else
@@ -96,9 +99,16 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         width = 284;
         height = 30;
     }
+    // The row's value keys, as on any value field: Enter and a typed character open entry, Delete
+    // resets, and on the Metronome level Up and Down (Shift finer) step it. Other keys stay the
+    // menu's. Cue Volume's arrows still move through the menu: whether its changes are undo steps
+    // waits for a reading in Live.
     bool keyPressed(const juce::KeyPress &key) override {
         const auto code = key.getKeyCode();
-        return (code == juce::KeyPress::returnKey || code == juce::KeyPress::deleteKey ||
+        const auto mods = key.getModifiers();
+        const bool step = steps_ && (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) &&
+                          !mods.isAltDown() && !mods.isCtrlDown() && !mods.isCommandDown();
+        return (step || code == juce::KeyPress::returnKey || code == juce::KeyPress::deleteKey ||
                 code == juce::KeyPress::backspaceKey || valueEntryStart(key) != 0) && slider_.keyPressed(key);
     }
     void resized() override {
@@ -110,6 +120,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
     juce::Label label_;
     ValueSlider slider_;
     double shown_;
+    bool steps_;
 };
 
 void paintGlyph(juce::Graphics &g, G kind, juce::Rectangle<float> r, juce::Colour c) {

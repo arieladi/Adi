@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/launch_quantization.hpp"
 #include "adi/textproj.hpp"
+#include <cmath>
 #include <cstdint>
 #include <optional>
 namespace adi {
@@ -12,6 +13,10 @@ inline constexpr double kMetronomeMinLevelDb = -70.0;
 inline constexpr double kMetronomeMaxLevelDb = 12.0;
 [[nodiscard]] constexpr bool validMetronomeLevelDb(double levelDb) noexcept {
     return levelDb >= kMetronomeMinLevelDb && levelDb <= kMetronomeMaxLevelDb;
+}
+/// The click's gain at a level. The floor is silence, -inf (ADR-0278 d12), not 70 dB down.
+[[nodiscard]] inline double metronomeLevelGain(double levelDb) noexcept {
+    return levelDb <= kMetronomeMinLevelDb ? 0. : std::pow(10., levelDb / 20.);
 }
 [[nodiscard]] constexpr bool metronomeEighthNotesFit(std::int64_t barTicks) noexcept {
     return barTicks > 0 && barTicks % kMetronomeEighthNoteTicks == 0;

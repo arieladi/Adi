@@ -212,6 +212,20 @@ void expectClicks(const std::vector<float> &audio, double amplitude, const std::
               std::to_string(amplitude) + " (peaks" + peaks + ")");
 }
 
+// No beat of `audio` clicks at all: nothing departs from the program level by more than float
+// rounding (a click at -70 dB would peak near 2.5e-4).
+void expectSilence(const std::vector<float> &audio, const std::string &label) {
+    const auto beats = static_cast<std::int64_t>(audio.size()) / kBeat;
+    double loudest = 0;
+    for (std::int64_t beat = 0; beat < beats; ++beat) {
+        const auto start = static_cast<std::size_t>(beat * kBeat);
+        const double program = audio[start + static_cast<std::size_t>(kBeat / 2)];
+        for (std::size_t i = start; i < start + 480; ++i)
+            loudest = std::max(loudest, std::abs(static_cast<double>(audio[i]) - program));
+    }
+    check(beats > 0 && loudest < 1e-6, label + ": silent, the loudest departure is " + std::to_string(loudest));
+}
+
 void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
     auto name = std::string(withClip ? "song with a clip" : "empty song");
     if (latency > 0) name += " and " + std::to_string(latency) + " frames of plug-in latency";
@@ -263,6 +277,9 @@ void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
     if (hasLevel) {
         require(song.op("transport.setMetronomeLevel", {{"levelDb", -12.0}}), "change the click level");
         expectClicks(song.play(from, length), nominal * std::pow(10., -12. / 20.), name + ", (d) level -12 dB");
+        // The floor is silence, -inf (ADR-0278 d12), not a click 70 dB down.
+        require(song.op("transport.setMetronomeLevel", {{"levelDb", kMetronomeMinLevelDb}}), "click level at its floor");
+        expectSilence(song.play(from, length), name + ", (d) level at the floor");
         require(song.op("transport.setMetronomeLevel", {{"levelDb", 0.0}}), "click level back to 0 dB");
     }
 

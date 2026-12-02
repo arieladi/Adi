@@ -23883,6 +23883,39 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
             check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
                   "one Undo restores the metronome level");
         }
+        // The floor is silence (ADR-0278 d12): it reads -inf dB, and -inf typed is the floor.
+        check(clickLevel->getTextFromValue(kMetronomeMinLevelDb) == "-inf dB" &&
+                  clickLevel->getTextFromValue(-5.5) == "-5.5 dB",
+              "the click level reads -inf dB at its floor");
+        levelEntry.reset();
+        check(clickRow && clickRow->keyPressed(juce::KeyPress('-', {}, '-')) && levelEntry,
+              "typing opens the click level's entry again");
+        if (levelEntry) {
+            levelEntry->setText("-inf", false);
+            levelEntry->onReturnKey();
+            check(sameLevel(stored().metronomeOptions.levelDb, kMetronomeMinLevelDb) &&
+                      root.undoTitle(false) == "Undo Change Metronome Level",
+                  "typed -inf sets the click level to its floor, silence, in one undo step");
+            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                  "one Undo restores the level after -inf");
+        }
+        levelEntry.reset();
+        // Up and Down step the level as on any value field, a dB a press, each one undo step;
+        // they do not move the menu's highlight.
+        if (clickRow) {
+            check(clickRow->keyPressed(juce::KeyPress(juce::KeyPress::upKey)) &&
+                      sameLevel(stored().metronomeOptions.levelDb, 1.) && !levelEntry &&
+                      root.undoTitle(false) == "Undo Change Metronome Level",
+                  "Up raises the click level by a dB in one undo step");
+            check(clickRow->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                      clickRow->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                      sameLevel(stored().metronomeOptions.levelDb, -1.),
+                  "Down lowers it a dB a press");
+            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                      root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 1.) &&
+                      root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                  "each step is one Undo");
+        }
         levelEntry.reset();
         check(cueRow && cueRow->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && levelEntry,
               "Enter opens typed Cue Volume in the keyboard panel");
