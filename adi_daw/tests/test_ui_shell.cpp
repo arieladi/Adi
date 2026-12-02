@@ -813,6 +813,12 @@ void sharedValueSlider(const std::filesystem::path &dir) {
     resetThenCheck([&] { slider.mouseDoubleClick(pressAt(slider, press, primary)); },
                    "double-click uses the same reset boundary");
     resetThenCheck([&] {
+        slider.mouseDown(pressAt(slider, press, primary));
+        slider.mouseDrag(dragAt(slider, press, press.translated(1.f, 0.f), primary));
+        slider.mouseUp(pressAt(slider, press, primary));
+        slider.mouseDoubleClick(pressAt(slider, press, primary));
+    }, "a 1 px slip on a double-click's first click starts no drag: the double-click is one reset");
+    resetThenCheck([&] {
         slider.mouseDown(pressAt(slider, press, primaryCmd));
         slider.mouseUp(pressAt(slider, press, primaryCmd));
     }, "Ctrl on Windows and Cmd on macOS reset inside one drag boundary");
@@ -14488,6 +14494,15 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDown(pressAt(ed, empty));
     ed.mouseUp(pressAt(ed, empty));
     check(ed.insertMarker() == 6 * beat && !ed.timeSelection(), "a click on empty space places the insert marker; no time is selected");
+    {
+        // The same click with a slip of a pixel or two, under the drag threshold: still no time selected.
+        const juce::Point<float> slip(empty.x + 2.f, empty.y + 1.f);
+        ed.mouseDown(pressAt(ed, empty));
+        ed.mouseDrag(dragAt(ed, empty, slip));
+        ed.mouseUp(dragAt(ed, empty, slip));
+        check(ed.insertMarker() == 6 * beat && !ed.timeSelection(),
+              "a click on empty space with a 2 px slip selects no time either");
+    }
     check(ed.keyPressed(key(right)) && ed.insertMarker() == 6 * beat + g, "Right moves the insert marker a grid step on");
     check(ed.keyPressed(key(left)) && ed.keyPressed(key(left)) && ed.insertMarker() == 6 * beat - g, "and Left, back");
     const auto beforeKeys = submitter.nextUndo()->txnId;
@@ -16926,7 +16941,7 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.mouseDown(pressAt(canvas, {x(bar) + 6, barOf(1)}));
     canvas.mouseUp(pressAt(canvas, {x(bar) + 6, barOf(1)}));
     canvas.mouseDown(pressAt(canvas, {x(bar) + 6, barOf(1)}));
-    canvas.mouseDrag(pressAt(canvas, {x(bar) + 6, lane(2)}));
+    canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(2)}));
     check(canvas.movingClip() == 11 && canvas.movingTrack() == 2, "dragged over 2 MIDI, the clip would land there");
     if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
         juce::Image picture(juce::Image::ARGB, 2 * root.getWidth(), 2 * root.getHeight(), true, juce::SoftwareImageType{});
@@ -16941,9 +16956,9 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
     // Over the audio track it stays on 2 MIDI: Live keeps MIDI clips on MIDI tracks.
-    canvas.mouseDrag(pressAt(canvas, {x(bar) + 6, lane(3)}));
+    canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
     check(canvas.movingTrack() == 2, "over the audio track it stays on the last MIDI track");
-    canvas.mouseUp(pressAt(canvas, {x(bar) + 6, lane(3)}));
+    canvas.mouseUp(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar &&
               submitter.nextUndo()->label == "Move Clip" && submitter.nextUndo()->opCount == 1 &&
@@ -16951,8 +16966,8 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
           "released, the clip is on 2 MIDI at bar 2, one undo step, and the selection follows it");
     // Back up to 1 MIDI and a bar later: track and time in one step.
     canvas.mouseDown(pressAt(canvas, {x(bar) + 6, barOf(2)}));
-    canvas.mouseDrag(pressAt(canvas, {x(2 * bar) + 6, barOf(1)}));
-    canvas.mouseUp(pressAt(canvas, {x(2 * bar) + 6, barOf(1)}));
+    canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(2)}, {x(2 * bar) + 6, barOf(1)}));
+    canvas.mouseUp(dragAt(canvas, {x(bar) + 6, barOf(2)}, {x(2 * bar) + 6, barOf(1)}));
     root.frame();
     check(trackOf(11) == 1 && root.reader().findTrack(1)->clips.front()->posTicks == 2 * bar,
           "dragged up and a bar on, it moves track and time in one step");
@@ -17210,6 +17225,35 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
                   scalar("SELECT lane_id FROM automation_data WHERE id=?", 71) == 61 &&
                   before && afterUndo && afterUndo->txnId == before->txnId,
               "SC-189: Undo restores the original tracks, clip and device envelope");
+    }
+
+    {
+        // A click on an off-grid clip's bar with a slip of a pixel leaves it where it is: nothing moves
+        // until the pointer has moved past the drag threshold.
+        OpRequest offGrid;
+        offGrid.opType = "clip.create";
+        offGrid.payload = {{"id", 13}, {"track", 1}, {"kind", "midi"}, {"pos", 5 * bar + bar / 8}, {"length", bar}};
+        offGrid.label = "Create clip";
+        check(submitter.submit(std::move(offGrid)).ok, "an off-grid clip for the drag threshold");
+        root.frame();
+        const auto posOf = [&] { return scalar("SELECT pos_ticks FROM clips WHERE id=?", 13); };
+        const auto stepBefore = submitter.nextUndo();
+        const juce::Point<float> press{static_cast<float>(geo.x(5 * bar + bar / 8)) + 6.f,
+                                       static_cast<float>(laneTop(root, 1) + 4)};
+        const juce::Point<float> slip{press.x + 1.f, press.y};
+        canvas.mouseDown(pressAt(canvas, press));
+        canvas.mouseDrag(dragAt(canvas, press, slip));
+        canvas.mouseUp(dragAt(canvas, press, slip));
+        root.frame();
+        const auto stepAfter = submitter.nextUndo();
+        check(posOf() == 5 * bar + bar / 8 && stepBefore && stepAfter && stepBefore->txnId == stepAfter->txnId,
+              "a click with a 1 px slip on an off-grid clip's bar does not snap it to the grid");
+        const juce::Point<float> barLater{press.x + static_cast<float>(geo.x(bar) - geo.x(0)), press.y};
+        canvas.mouseDown(pressAt(canvas, press));
+        canvas.mouseDrag(dragAt(canvas, press, barLater));
+        canvas.mouseUp(dragAt(canvas, press, barLater));
+        root.frame();
+        check(posOf() != 5 * bar + bar / 8, "a real drag still moves it");
     }
 }
 // Live's copy by dragging (walk-A A8): a clip dragged by its bar with Ctrl held (Option on the Mac) lands

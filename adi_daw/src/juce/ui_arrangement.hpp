@@ -451,6 +451,7 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<CurveDrag> curveDrag_;
     bool curvePress_ = false;
     bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
+    bool clipMoveStarted_ = false; // a clip press has moved past the drag threshold: the clips follow
     // The point the last click on the line added, while nothing has been committed since: the second
     // click of a double-click there takes it back instead of deleting it as a second step.
     struct CurveAdd {

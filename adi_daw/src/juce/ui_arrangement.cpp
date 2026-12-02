@@ -7515,6 +7515,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     }
     last = e.position;
     moving_ = resizing_ = 0;
+    clipMoveStarted_ = false;
     rangeDrag_.reset();
     copying_ = false;
     draggingTimeRange_ = false;
@@ -7974,7 +7975,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     }
     // JUCE also reports a drag for a held press. Require pointer movement before
     // changing a time selection, even when a tiny slip crosses a grid line.
-    if ((e.position - e.mouseDownPosition).getDistanceSquaredFromOrigin() >= 16.f)
+    if (movedPastSlop(e))
         draggingTimeRange_ = true;
     if (clipTimeBounds_) {
         if (!draggingTimeRange_)
@@ -8017,11 +8018,14 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // The clip's start follows the mouse, to the nearest grid line while snapping, and its
         // track follows the lane under it when that track can take it (Live 12 manual 6.7);
         // over one that cannot, it stays on the last that could. At the lanes' edge they scroll.
-        const bool scrolled = e.mouseWasDraggedSinceMouseDown() && view.edgeScroll(e.x, e.y, true);
-        if (e.mouseWasDraggedSinceMouseDown()) {
-            selectOnUp_ = false;
-            toggleOnUp_ = 0;
-        }
+        // Nothing moves until the pointer has really moved: a click with a slip of a pixel leaves an
+        // off-grid clip where it is.
+        clipMoveStarted_ = clipMoveStarted_ || movedPastSlop(e);
+        if (!clipMoveStarted_)
+            return;
+        const bool scrolled = view.edgeScroll(e.x, e.y, true);
+        selectOnUp_ = false;
+        toggleOnUp_ = 0;
         // Ctrl held (Option on the Mac) makes the drag a copy, the originals staying, as Live's and
         // the Note Editor's; it can be pressed or let go during the drag.
 #if JUCE_MAC
@@ -8033,7 +8037,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // when every one lands on a track that can take it; else they stay on the last rows that
         // could.
         const bool several = !view.geometry.selection.pickedClips.empty();
-        movingToNewTrack_ = !several && e.mouseWasDraggedSinceMouseDown() && inEmptyTrackArea(e.getPosition());
+        movingToNewTrack_ = !several && inEmptyTrackArea(e.getPosition());
         if (const auto *over = view.geometry.trackAt(view.reader(), e.y); over != nullptr && !several) {
             if (const auto *source = view.reader().findTrack(movingSource_);
                 source != nullptr && over->id != movingTrack_ && canTakeClip(*over, *source))

@@ -321,6 +321,10 @@ void ValueSlider::applyDragProportion(double next) {
 void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
     if (!pressed_ || !isEnabled() || !touchAccepted_ || event.position == last_)
         return;
+    // A press becomes a drag once the pointer has really moved (the shared threshold): a slip of a
+    // pixel on the first click of a double-click stays a click, so the double-click is one reset.
+    if (!moved_ && !movedPastSlop(event))
+        return;
     moved_ = true;
     const double fine = fineScale(event.mods);
     if (rampTo_) {
