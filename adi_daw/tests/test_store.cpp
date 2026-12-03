@@ -29,6 +29,13 @@
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#undef small // rpcndr.h; a test below names a variable small
 #endif
 
 namespace {
@@ -360,6 +367,126 @@ void testWalWithoutSharedIndexOnProtectedStorage() {
               readable->db().execAndGet("SELECT name FROM project").getString() == "Most recent edit in WAL",
           "with room for its shared index, the protected project opens read-only and sees the WAL edit");
 #endif
+}
+
+// A folder that refuses new files: POSIX permissions, or on Windows a deny
+// entry for adding files and folders, for the current user. Undone on exit.
+class RefuseNewFiles {
+public:
+    explicit RefuseNewFiles(fs::path folder) : folder_(std::move(folder)) {
+#if defined(_WIN32)
+        if (GetNamedSecurityInfoW(folder_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                  &previous_, nullptr, &descriptor_) != ERROR_SUCCESS)
+            return;
+        EXPLICIT_ACCESSW deny{};
+        wchar_t user[] = L"CURRENT_USER";
+        BuildExplicitAccessWithNameW(&deny, user, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY, DENY_ACCESS, NO_INHERITANCE);
+        PACL updated = nullptr;
+        if (SetEntriesInAclW(1, &deny, previous_, &updated) != ERROR_SUCCESS)
+            return;
+        applied_ = SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                         DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr) == ERROR_SUCCESS;
+        LocalFree(updated);
+#else
+        std::error_code error;
+        fs::permissions(folder_, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                        fs::perm_options::remove, error);
+        applied_ = !error;
+#endif
+    }
+    ~RefuseNewFiles() {
+#if defined(_WIN32)
+        if (applied_)
+            (void)SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                        DACL_SECURITY_INFORMATION, nullptr, nullptr, previous_, nullptr);
+        if (descriptor_)
+            LocalFree(descriptor_);
+#else
+        std::error_code ignored;
+        if (applied_)
+            fs::permissions(folder_, fs::perms::owner_write, fs::perm_options::add, ignored);
+#endif
+    }
+    RefuseNewFiles(const RefuseNewFiles&) = delete;
+    RefuseNewFiles& operator=(const RefuseNewFiles&) = delete;
+    // True only when creating a file there really fails now.
+    bool refuses() const {
+        if (!applied_)
+            return false;
+        const auto probe = folder_ / "probe.txt";
+        { std::ofstream file(probe); if (file) file << "x"; }
+        std::error_code error;
+        return !fs::exists(probe, error);
+    }
+
+private:
+    fs::path folder_;
+    bool applied_ = false;
+#if defined(_WIN32)
+    PACL previous_ = nullptr;
+    PSECURITY_DESCRIPTOR descriptor_ = nullptr;
+#endif
+};
+
+void testWalProjectInFolderThatRefusesNewFiles() {
+    // A project still in WAL mode on disk (copied while open, or after a crash
+    // that followed its last checkpoint) with no -wal frames, in a folder that
+    // cannot hold the -shm SQLite needs even to read: it opens read-only with
+    // every saved change (ADR-0278 d4), and leaves the folder untouched.
+    section("WAL-mode project in a folder that refuses new files");
+#if !defined(_WIN32)
+    if (::geteuid() == 0) {
+        std::printf("  SKIP POSIX permission checks require an unprivileged user\n");
+        return;
+    }
+#endif
+    Scratch s("wal-protected-folder");
+    const auto input = s / "Source.adi";
+    StoreError error{};
+    auto original = Store::create(input, error);
+    const bool created = original && original->close();
+    check(created, "create and close the project to copy");
+    original.reset();
+    if (!created)
+        return;
+    const auto folder = s / "Shared";
+    fs::create_directory(folder);
+    const auto project = folder / "Song.adi";
+    {
+        const auto utf8 = input.generic_u8string();
+        SQLite::Database writer(std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()),
+                                SQLite::OPEN_READWRITE);
+        writer.exec("PRAGMA journal_mode=WAL");
+        writer.exec("UPDATE project SET name='Saved before the copy'");
+    } // the last close checkpoints and removes the sidecars; the file stays marked WAL
+    fs::copy_file(input, project);
+    char header[20] = {};
+    {
+        std::ifstream file(project, std::ios::binary);
+        file.read(header, sizeof header);
+    }
+    const auto bytes = fs::file_size(project);
+    check(header[18] == 2 && header[19] == 2 && siblings(project).size() == 1,
+          "the fixture is a WAL-mode project with no sidecars");
+    RefuseNewFiles refusing(folder);
+    if (!refusing.refuses()) {
+        std::printf("  SKIP this file system or account does not refuse new files in the folder\n");
+        return;
+    }
+    {
+        auto opened = Store::open(project, error);
+        check(opened && opened->readOnly() && error == StoreError::Ok,
+              std::string("a WAL-mode project in a folder that refuses new files opens read-only (") +
+                  toString(error) + ")");
+        check(opened && opened->db().execAndGet("SELECT name FROM project").getString() == "Saved before the copy",
+              "the read-only project shows its last saved change");
+        check(opened && opened->close(), "the read-only project closes");
+    }
+    check(siblings(project).size() == 1 && fs::file_size(project) == bytes,
+          "reading leaves no sidecar and does not change the file");
+    auto headless = Store::openForHeadlessApply(project, error);
+    check(!headless && std::string(toString(error)).find("folder") != std::string::npos,
+          std::string("a headless writer is still refused with the folder's reason (") + toString(error) + ")");
 }
 
 // Override an actual provider root so the same path check runs on every platform.
@@ -776,6 +903,7 @@ int main() {
     testHeadlessApplyLease();
     testWalSidecarRule();
     testWalWithoutSharedIndexOnProtectedStorage();
+    testWalProjectInFolderThatRefusesNewFiles();
     testSyncedProjectCopies();
     testSynchronizedProject();
     testIdentityAndVersionGates();
