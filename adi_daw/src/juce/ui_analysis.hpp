@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace adi::engine { class MainLoudness; }
@@ -106,6 +107,10 @@ class SharedSpectrumView final : public juce::Component,
     std::int64_t track() const noexcept { return track_; }
   private:
     friend struct SharedSpectrumViewTestAccess;
+    // The Info readout's pitch: the sine (or one of two side by side) nearest `hz` in one column of
+    // calibrated dBFS bins from a Hann analysis, its frequency and level; nothing where the bins show none.
+    static std::optional<std::pair<double, float>> compactPeak(std::span<const float> binsDbfs, double sampleRate,
+                                                               std::int32_t fftSize, double hz) noexcept;
     bool eligible() const noexcept;
     void updateDemand() noexcept;
     void armFreshBoundary() noexcept;
