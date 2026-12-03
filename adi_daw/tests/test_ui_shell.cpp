@@ -24127,6 +24127,53 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                       root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 1.) &&
                       root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
                   "each step is one Undo");
+            // A click into the open field gives it the keys itself, as a real click does: Return there keeps
+            // the value, Escape there leaves it, and leaving the field keeps the old value, as a value
+            // slider's typed entry does.
+            auto *field = entryOf(row.get());
+            const auto clickInto = [&] {
+                const auto inside = field->getLocalBounds().getCentre().toFloat();
+                field->mouseDown(pressAt(*field, inside, juce::ModifierKeys::leftButtonModifier));
+                field->mouseUp(pressAt(*field, inside));
+            };
+            check(field && row->keyPressed(enter) && field->isVisible() && typeInto(*row, "-3"),
+                  "Enter opens the click level's field again and -3 is typed");
+            if (field && field->isVisible()) {
+                clickInto();
+                check(field->keyPressed(enter) && !field->isVisible() && sameLevel(stored().metronomeOptions.levelDb, -3.) &&
+                          root.undoTitle(false) == "Undo Change Metronome Level",
+                      "Return in the field clicked into keeps the typed level, one undo step, and closes it");
+                check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                      "one Undo takes the typed level back");
+            }
+            const auto unchanged = [&](const char *what) {
+                // Nothing written: the -3 step undone above is still there to redo.
+                check(field && !field->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                          root.undoTitle(true) == "Redo Change Metronome Level",
+                      what);
+            };
+            if (field && row->keyPressed(enter) && typeInto(*row, "-7")) {
+                clickInto();
+                check(field->keyPressed(escape), "Escape in the field clicked into is the field's");
+                unchanged("Escape in the field clicked into closes it and keeps the old level");
+            }
+            if (field && row->keyPressed(enter) && typeInto(*row, "-9")) {
+                clickInto();
+                field->focusLost(juce::Component::focusChangedDirectly);
+                unchanged("the field losing the keyboard closes it and keeps the old level");
+            }
+            // The menu moves its highlight to another row as the pointer goes there: the field closes too,
+            // keeping the old level, rather than staying open on a row that no longer takes the keys.
+            row->setHighlighted(true);
+            if (field && row->keyPressed(enter) && typeInto(*row, "-11")) {
+                row->setHighlighted(false);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                while (field->isVisible() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    juce::Timer::callPendingTimersSynchronously();
+                }
+                unchanged("the highlight moving to another row closes the field and keeps the old level");
+            }
         }
         auto *cueEntry = entryOf(cueRow.get());
         check(cueRow && cueRow->keyPressed(enter) && cueEntry && cueEntry->isVisible() &&
