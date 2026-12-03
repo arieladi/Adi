@@ -610,12 +610,17 @@ class ArrangementCanvas final : public juce::Component,
     juce::String automationValueReadout_;
     juce::GlyphArrangement automationValueGlyphs_;
     juce::Rectangle<float> automationValueReadoutBounds_;
+    struct AutomationSegmentPick {
+        AutomationPick left, right;
+    };
+    std::optional<AutomationSegmentPick> chosenSegment_;
     struct AutomationAddDrag {
         AutomationTarget target;
         std::int64_t track, tick;
         double value;
         std::uint64_t generation;
         bool cancelled = false;
+        std::optional<AutomationSegmentPick> segment;
     };
     struct AutomationDragPoint {
         std::uint64_t id;

@@ -33211,9 +33211,11 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     canvas.mouseDown(pressAt(canvas, curved));
     canvas.mouseUp(pressAt(canvas, curved));
     root.frame();
-    const auto inserted = points();
-    check(inserted.size() == 3 && inserted[1].time == middle && std::abs(inserted[1].value - value) < 1.e-9,
-          "clicking the curved line inserts the evaluated value at that time");
+    const auto selectionPixel = (curved * 2.f).roundToInt();
+    const auto selectionImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    check(points() == stored && undoStep() == beforeInsert &&
+              selectionImage.getPixelAt(selectionPixel.x, selectionPixel.y) == look::handleChosen,
+          "clicking a curved segment colours it blue without adding a point or an Undo step");
     if (!resetTo(beforeInsert))
         return;
 
