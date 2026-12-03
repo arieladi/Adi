@@ -125,6 +125,12 @@ double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double te
         // retain their dB interpolation. Otherwise shape the segment in fader space.
         if (from != to)
             return meterLevel(curveValue(from, to, at, curve, tension));
+        // The quiet range under the meter's last mark shares the bottom
+        // height. A segment from silence into that range still lifts to the floor.
+        if ((first > laneFloor) != (last > laneFloor)) {
+            first = first > laneFloor ? first : laneFloor;
+            last = last > laneFloor ? last : laneFloor;
+        }
     }
     return curveValue(first,last,at,curve,tension);
 }

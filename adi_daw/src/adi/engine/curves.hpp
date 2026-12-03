@@ -69,8 +69,9 @@ inline double faderLevel(double depth) noexcept {
 ///
 /// On a fader lane (automationFloor), interpolate in mixer-scale depth and
 /// convert back to dB. A point at or below the floor is at depth 1. Holds and
-/// segments whose endpoints share a depth keep their dB interpolation. A
-/// trimmed segment applies the same rule to its source values.
+/// segments whose endpoints share a depth keep their dB interpolation and
+/// a quiet rise from silence still starts at the floor. A trimmed segment
+/// applies the same rule to its source values.
 [[nodiscard]] double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double tension,
                                       const CurveSlice* slice=nullptr,double laneFloor=kNoFloor) noexcept;
 

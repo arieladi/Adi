@@ -625,7 +625,10 @@ the foot therefore leaves the bottom immediately. The interior approaches
 −60 dB at that end, the scale's lowest mark. This shares the bottom height
 with the −70 dB stop and stored silence. Both endpoints still play
 their exact stored values. Holds, segments whose points share the same
-depth, and other lanes use §6.3.2 directly. A trimmed segment (§9.2's
+depth, and other lanes use §6.3.2 directly, with one exception at the foot.
+Between a point at or below −70 dB and a point in the quiet range above
+−70 dB that shares its depth, a non-hold segment still interpolates from
+−70 dB in place of the lower point. A trimmed segment (§9.2's
 `automation_segment_ranges`) applies the rule to its `source_first` and
 `source_last`.
 

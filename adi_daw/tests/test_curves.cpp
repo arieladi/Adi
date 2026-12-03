@@ -247,6 +247,8 @@ void fadersFloor() {
               curveSliceValue(foot, -100.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -125.0 &&
               curveSliceValue(-68.0, -62.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -65.0,
           "floor: holds and segments where both points sit at the foot keep their dB interpolation");
+    check(curveSliceValue(foot, -65.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -67.5,
+          "floor: a rise into the quiet range sharing the foot still interpolates from -70 dB");
     check(std::abs(curveSliceValue(-48.0, -12.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) + 198.0 / 7.0) < 1e-12,
           "fader scale: two points above the floor interpolate by depth, not dB");
     // A trimmed piece of the segment keeps its source, from the floor.

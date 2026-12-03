@@ -205,7 +205,8 @@ std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double 
             // The steepest inverse scale interval is 6 dB in .06 depth.
             // A depth error within this smaller budget stays within the dB tolerance.
             tolerance *= .01;
-        } else if (high->point.value > floorMark && low->point.value < ceiling) {
+        } else if ((low->point.value <= laneFloor && high->point.value > laneFloor) ||
+                   (high->point.value > floorMark && low->point.value < ceiling)) {
             // Preserve a crossing of either clamped end without refitting it.
             return {};
         }
