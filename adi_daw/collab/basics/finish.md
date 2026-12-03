@@ -137,9 +137,9 @@ The Linux GCC focused run passed time edits (413 checks), core splice (1,320), a
 
 The first offscreen shell diagnostic ran 6,851 checks. All new automation checks passed. Its three failures were inherited linear-dB assertions for a send midpoint and two actions on the same Volume breakpoint in an added lane. The final commit updates those positions. The relinked offscreen diagnostic then passed 6,852/6,852 checks. It used the local headless core archive while the standard window build was rebuilding its own archive. Clang 19 syntax checks passed for all 17 changed C++ translation units, including the corrected shell fixture.
 
-The exact-head Linux GCC/Pd window build passed 27/27 Step 7 suites in 142.37 seconds with warnings as errors. The separately registered native Save As probe passed 1/1 under Xvfb in 0.95 seconds.
+The exact-head Linux GCC/Pd window build passed 27/27 Step 7 suites in 142.37 seconds with warnings as errors. The standard shell rerun passed all 6,852 checks. Five focused suites built normally at this head passed 2,103 checks. The separately registered native Save As probe passed 1/1 under Xvfb in 0.95 seconds.
 
-The current hosted builds are scheduled at the exact head. Windows and Linux are building. [DAW CI](https://github.com/arieladi/Adi/actions/runs/47204540875) · [Step 7 UI, MSVC and macOS](https://github.com/arieladi/Adi/actions/runs/47204540306)
+Windows built the app and UI test targets with MSVC /W4 /WX on the exact head. Its window tests are running. [Windows Step 7 job](https://github.com/arieladi/Adi/actions/runs/47204540306/job/144605151755) [DAW CI](https://github.com/arieladi/Adi/actions/runs/47204540875) · [Step 7 UI, MSVC and macOS](https://github.com/arieladi/Adi/actions/runs/47204540306)
 
 Follow-ups after the seven row commits retain the fader scale during simplification, keep explicit point insertion on double-click, preserve a trimmed Hold and keep the existing floor rule for quiet points sharing the fader's bottom height. On a rise from silence to a point above the lowest mark, the open segment approaches −60 dB at the bottom. This is where the mixer scale ends. The point itself still plays its stored value.
 
