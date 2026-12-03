@@ -148,6 +148,9 @@ class SharedSpectrumView final : public juce::Component,
         double frequency;
         float level;
         std::optional<Time> time;
+        // The Info readout found no clear spectral peak near the pointer: frequency is the
+        // pointer's own, level its cell's, and no note is named.
+        bool noPeak;
         juce::String text(bool showTime = true) const;
     };
     std::optional<SpectrumCursorReading> spectrumCursorReading(juce::Point<float>) const noexcept;
