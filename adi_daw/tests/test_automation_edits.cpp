@@ -8,6 +8,7 @@
 #include "adi/store.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -230,8 +231,66 @@ void run() {
     const auto rejected = automation::setCurve(4,2,nullptr,Payload::array({7}),2,0);
     check(!journal.commit(std::span<const OpRequest>(&rejected,1),options).ok && bytes(*s)==future,"caller hook rolls back data");
 }
+// SPEC §6.3.3 (the director's report of 3 December): a Volume breakpoint dragged to the foot writes
+// silence; the window's value on the line, the engine's played value and the lane's straight line agree
+// across the segment from it; and the drag's Undo restores the old line.
+void faderFloor() {
+    test::TempDirectory temp("automation", "fader-floor");
+    auto s = project(temp.path()/"floor.adi");
+    s->db().exec("UPDATE automation_lanes SET value_domain='real',unit='dB',min_value=-150,max_value=6 WHERE id=2");
+    OpJournal journal(*s);
+    History history(*s);
+    const auto volume = ui::volumeTarget(1);
+    const auto send = ui::sendTarget(5, "Send A");
+    check(ui::automationFloor(volume) == engine::kFaderFloorDb && volume.minimum == engine::kFaderFloorDb &&
+              ui::automationFloor(send) == engine::kFaderFloorDb && send.minimum == engine::kFaderFloorDb &&
+              ui::automationFloor(ui::panTarget(1)) == engine::kNoFloor &&
+              ui::automationFloor(ui::activatorTarget(1)) == engine::kNoFloor,
+          "floor: the window's Volume and send lanes stand on the floor the engine plays from; Pan has none");
+    const double foot = ui::writtenAutomationValue(volume, volume.minimum - 30);
+    check(foot == ui::kAutomationSilenceDb, "floor: a breakpoint dragged under the foot writes silence");
+
+    constexpr std::int64_t quarter = 5765760;   // 24000 samples at 120 BPM and 48 kHz
+    check(journal.commit(automation::writePoints(4,2,nullptr,
+              Payload::array({point(1,0,-12.0),point(2,quarter,0.0)}))).ok, "floor: two Volume breakpoints");
+    const auto before = bytes(*s);
+    const auto playedAt = [&](std::int64_t sample) {
+        const engine::AutomationProgram program(rows::readModel(*s), 48000);
+        return program.lane(2) ? engine::valueAt(*program.lane(2), sample) : std::numeric_limits<double>::quiet_NaN();
+    };
+    check(playedAt(12000) == -6.0, "floor: the line from -12 dB to 0 dB plays -6 dB halfway");
+    check(journal.commit(automation::movePoints(4,2,nullptr,Payload::array({point(1,0,foot)}))).ok,
+          "floor: the first breakpoint goes to the foot, one edit");
+    const engine::AutomationProgram program(rows::readModel(*s), 48000);
+    const auto* lane = program.lane(2);
+    check(lane != nullptr && program.problems().empty(), "floor: the lane compiles");
+    if (lane == nullptr) return;
+    engine::AutomationEnvelopeNode drawn;
+    drawn.points = {{1, 0, foot, 0.f, 1, 0, {}}, {2, quarter, 0.0, 0.f, 1, 0, {}}};
+    bool agree = true, straight = true;
+    const auto level = [&](double value) {
+        return (std::clamp(value, volume.minimum, volume.maximum) - volume.minimum) / (volume.maximum - volume.minimum);
+    };
+    for (std::int64_t k = 1; k < 24000; k += 7) {
+        const double x = static_cast<double>(k) / 24000.0;
+        const double played = engine::valueAt(*lane, k);
+        const double shown = ui::automationSegmentValue(foot, 0.0, x, 1, 0.f, nullptr, ui::automationFloor(volume));
+        agree = agree && played == shown;
+        straight = straight && std::abs(level(played) - x * level(0.0)) < 1e-12;
+    }
+    check(agree, "floor: the window's value on the segment is the engine's, sample by sample");
+    check(straight, "floor: on the lane's scale the segment from the foot is one straight line");
+    check(ui::envelopeValue(drawn, quarter / 4, false, nullptr, 0.0, ui::automationFloor(volume)) == -52.5 &&
+              engine::valueAt(*lane, 6000) == -52.5 && engine::valueAt(*lane, 0) == foot,
+          "floor: a click on the line a quarter along reads -52.5 dB, what plays there; the foot is silence");
+    const auto moved = bytes(*s);
+    check(history.undo().ok && bytes(*s) == before && playedAt(12000) == -6.0,
+          "floor: Undo puts the breakpoint back at -12 dB and the old line plays");
+    check(history.redo().ok && bytes(*s) == moved && playedAt(12000) == -35.0,
+          "floor: Redo returns it to the foot, -35 dB halfway along");
+}
 } // namespace
 int main() {
-    try { run(); moveJournalSize(); laneBounds(); } catch(const std::exception& e) { ++failures; std::printf("EXCEPTION: %s\n",e.what()); }
+    try { run(); moveJournalSize(); laneBounds(); faderFloor(); } catch(const std::exception& e) { ++failures; std::printf("EXCEPTION: %s\n",e.what()); }
     std::printf("%d checks, %d failures\n",checks,failures); return failures ? 1 : 0;
 }

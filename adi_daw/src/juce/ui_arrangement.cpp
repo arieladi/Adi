@@ -4818,6 +4818,7 @@ struct AutomationCurveProjection {
     float top, bottom;
     const engine::TempoMap *tempo;
     double rate;
+    double laneFloor; // the lane's, as the engine plays it (SPEC §6.3.3)
 
     AutomationMark mark(std::int64_t time, double value, std::uint8_t curve = kAutomationLinear,
                         float tension = 0.f, const engine::AutomationCurveSlice *slice = nullptr,
@@ -4839,8 +4840,10 @@ struct AutomationCurveProjection {
             // and remain neighbors, even when their times change.
             const auto *slice = from.sliceEnd && (from.sliceEnd->id != to.id || from.sliceEnd->value != to.value)
                                     ? nullptr : from.slice;
-            const bool clamped = std::min(from.value, to.value) < range.minimum ||
-                                 std::max(from.value, to.value) > range.maximum;
+            // On a fader's lane a point at the foot starts the segment at the floor, as the engine plays it.
+            const bool lifted = (from.value > laneFloor) != (to.value > laneFloor);
+            const double low = std::min(from.value, to.value), high = std::max(from.value, to.value);
+            const bool clamped = (lifted ? std::max(low, laneFloor) : low) < range.minimum || high > range.maximum;
             const bool straight = !slice && !clamped && (from.curve == kAutomationLinear || from.tension == 0.f) &&
                                   (!tempo || tempo->events.size() < 2);
             if (!straight && visibleFrom < visibleTo) {
@@ -4858,7 +4861,7 @@ struct AutomationCurveProjection {
                     const auto phase = last > first ? (automationCurveTime(tick, tempo, rate) - first) / (last - first)
                                                    : (x - from.at.x) / (to.at.x - from.at.x);
                     const auto value = automationSegmentValue(from.value, to.value, phase, from.curve,
-                                                              from.tension, slice);
+                                                              from.tension, slice, laneFloor);
                     line.lineTo(x, automationY(value, range, top, bottom));
                 }
             }
@@ -4961,7 +4964,8 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{geo, range, body.top, body.scaleBottom,
-            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate()};
+            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate(),
+            automationFloor(target)};
         const auto curvePreview = automationCurvePreview(body, env);
         const bool selectedLane = hasSpan && automationLaneSelected(body);
         const auto *keyboard = keyboardAutomationDraft_ &&
@@ -5212,7 +5216,8 @@ std::optional<ArrangementCanvas::AutomationValueAddress> ArrangementCanvas::auto
         result.tick=snapToGrid?view.geometry.snap(raw,false):raw;
         result.value=view.root.automationCurrent(result.target);
         if(envelope.data)result.value=envelopeValue(*envelope.data,result.tick,result.target.stepped,
-                                                     current->tempo.get(),view.root.editRate()).value_or(result.value);
+                                                     current->tempo.get(),view.root.editRate(),
+                                                     automationFloor(result.target)).value_or(result.value);
     }
     return result;
 }
@@ -5343,7 +5348,8 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
     const auto base = envelope.lane ? envelope.lane->defaultValue : view.root.automationCurrent(target);
     const auto valueAt = [&](std::int64_t tick) {
         return envelope.data ? envelopeValue(*envelope.data, tick, target.stepped,
-                                             current->tempo.get(), rate).value_or(base) : base;
+                                             current->tempo.get(), rate, automationFloor(target)).value_or(base)
+                             : base;
     };
     double before = valueAt(begin);
     if (envelope.data) {
@@ -6029,7 +6035,8 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
                     ? (automationCurveTime(tick, tempo, rate) - first) / (lastSample - first)
                     : static_cast<double>(tick - previous.time) / static_cast<double>(next->time - previous.time);
                 value = automationSegmentValue(previous.value, next->value, fraction, previous.curve,
-                                               previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr);
+                                               previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr,
+                                               automationFloor(body.target));
             }
             const auto curve = next == points.end() || range.stepped ? std::uint8_t{0} : previous.curve;
             return AutomationDragPoint{0, tick, value, curve, previous.tension};
@@ -6382,7 +6389,7 @@ bool ArrangementCanvas::automationDown(const juce::MouseEvent &e) {
     auto value = view.root.automationCurrent(target);
     if (env.data)
         value = envelopeValue(*env.data, tick, target.stepped, current->tempo.get(),
-                              view.root.editRate()).value_or(value);
+                              view.root.editRate(), automationFloor(target)).value_or(value);
     // The draft is painted with the envelope, and only the final point becomes an edit.
     automationAddDrag_ = AutomationAddDrag{target, track, tick, value, view.root.committedGeneration(),
                                           !editableEnvelope(env)};
@@ -6439,7 +6446,7 @@ std::optional<ArrangementCanvas::AutomationSegmentHit> ArrangementCanvas::automa
         const auto &leftPoint = *(right - 1), &rightPoint = *right;
         const auto range = automationRange(body.target);
         const AutomationCurveProjection projection{geometry, range, body.top, body.scaleBottom,
-            current->tempo.get(), view.root.editRate()};
+            current->tempo.get(), view.root.editRate(), automationFloor(body.target)};
         const auto from = projection.mark(leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension,
                                           leftPoint.curveSlice ? &*leftPoint.curveSlice : nullptr);
         const auto to = projection.mark(rightPoint.time, rightPoint.value);
@@ -6474,7 +6481,8 @@ std::optional<ArrangementCanvas::LaneBody> ArrangementCanvas::automationLineAt(j
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{view.geometry, range, body.top, body.scaleBottom,
-            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate()};
+            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate(),
+            automationFloor(target)};
         std::vector<AutomationMark> points;
         if (env.data != nullptr)
             for (const auto &p : env.data->points)
@@ -8780,7 +8788,7 @@ void ArrangementCanvas::focusAutomationKeyboardLane(const AutomationLaneKey &lan
     double value = view.root.automationCurrent(lane.second);
     if (envelope.data)
         value = envelopeValue(*envelope.data, tick, lane.second.stepped,
-                              current->tempo.get(), view.root.editRate()).value_or(value);
+                              current->tempo.get(), view.root.editRate(), automationFloor(lane.second)).value_or(value);
     for (const auto &line : laneBodies())
         if (line.track->id == lane.first && line.target == lane.second) {
             showAutomationValue(lane.second, value,
@@ -8903,8 +8911,8 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
         } else {
             address.value = view.root.automationCurrent(target);
             if (envelope.data)
-                address.value = envelopeValue(*envelope.data, tick, target.stepped,
-                                              current->tempo.get(), view.root.editRate()).value_or(address.value);
+                address.value = envelopeValue(*envelope.data, tick, target.stepped, current->tempo.get(),
+                                              view.root.editRate(), automationFloor(target)).value_or(address.value);
         }
         const auto x = static_cast<float>(view.geometry.x(tick));
         auto y = static_cast<float>(getHeight()) / 2;

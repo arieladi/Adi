@@ -16,6 +16,8 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
+#include <string_view>
 
 namespace adi::engine {
 
@@ -44,9 +46,27 @@ inline constexpr double kExpRange = 6.907755278982137;
 struct CurveSlice {
     double begin=0,end=1,sourceFirst=0,sourceLast=0;
 };
+
+/// A lane with no floor: its segments run between their stored values.
+inline constexpr double kNoFloor = -std::numeric_limits<double>::infinity();
+/// The floor of a fader's lane, in dB (SPEC §6.3.3): the foot of the lane, the
+/// lowest level the track fader and a send's knob show above silence.
+inline constexpr double kFaderFloorDb = -70.0;
+/// A lane's floor: kFaderFloorDb for a fader's lane (a track's `volume`, a
+/// send's `gain_db`, in `real` dB), kNoFloor for every other lane.
+[[nodiscard]] double automationFloor(std::string_view ownerKind, std::string_view paramRef,
+                                     std::string_view valueDomain) noexcept;
+
 /// A trimmed segment retains the source curve instead of fitting a different
 /// curve to its new endpoints. Endpoints remain the stored point values.
+///
+/// `laneFloor` is the lane's (automationFloor). Between a point at or below it and
+/// a point above it, the segment runs from the floor itself, as the lane draws
+/// it: v = laneFloor + (v1 - laneFloor) * u rising, and its mirror falling. The points
+/// keep their stored values; a hold, and a segment with neither point above
+/// the floor, are unchanged. A trimmed segment applies this to its source
+/// values. kNoFloor changes nothing.
 [[nodiscard]] double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double tension,
-                                      const CurveSlice* slice=nullptr) noexcept;
+                                      const CurveSlice* slice=nullptr,double laneFloor=kNoFloor) noexcept;
 
 }  // namespace adi::engine

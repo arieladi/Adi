@@ -70,12 +70,32 @@ double curveValue(double v0, double v1, double x, std::uint8_t curve, double ten
     return v0 * (1.0 - u) + v1 * u;
 }
 
-double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double tension,const CurveSlice* slice) noexcept {
-    if(!slice)return curveValue(v0,v1,x,curve,tension);
-    if(!(x>0))return v0;
-    if(x>=1)return v1;
-    const double source=slice->begin+(slice->end-slice->begin)*x;
-    return curveValue(slice->sourceFirst,slice->sourceLast,source,curve,tension);
+double automationFloor(std::string_view ownerKind, std::string_view paramRef,
+                       std::string_view valueDomain) noexcept {
+    if (valueDomain != "real") return kNoFloor;
+    const bool fader = (ownerKind == "track" && paramRef == "volume") ||
+                       (ownerKind == "routing" && paramRef == "gain_db");
+    return fader ? kFaderFloorDb : kNoFloor;
+}
+
+double curveSliceValue(double v0,double v1,double x,std::uint8_t curve,double tension,const CurveSlice* slice,
+                       double laneFloor) noexcept {
+    double first=v0,last=v1,at=x;
+    if(slice) {
+        if(!(x>0))return v0;
+        if(x>=1)return v1;
+        first=slice->sourceFirst;
+        last=slice->sourceLast;
+        at=slice->begin+(slice->end-slice->begin)*x;
+    }
+    // A point on a fader's floor (SPEC §6.3.3) stands on the foot of its lane:
+    // the segment between it and a point above the floor starts or ends there.
+    // Only the open segment changes, so both endpoints stay bit for bit.
+    if(curve!=static_cast<std::uint8_t>(CurveShape::Hold) && x>0.0 && x<1.0 && (first>laneFloor)!=(last>laneFloor)) {
+        first=first>laneFloor?first:laneFloor;
+        last=last>laneFloor?last:laneFloor;
+    }
+    return curveValue(first,last,at,curve,tension);
 }
 
 }  // namespace adi::engine
