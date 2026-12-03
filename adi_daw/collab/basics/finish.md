@@ -116,3 +116,27 @@ The device-only macOS job succeeded. The Cloud download of its raw compiler log 
 ### Resume
 
 The focused routing checks passed on the published head. The full headless and Pd-enabled window builds are running in `/workspace/Adi`. The first complete build exposed an omitted gesture-preview call site, which is fixed at this head. The earlier device-only Pd-enabled shell and document checks have passed. Finish the full Linux suites and check the hosted Linux and macOS jobs. Verify the current MSVC rerun. If the build still fails, retrieve the first compiler diagnostic before making another source change. Record the macOS compiler log or any access refusal here.
+
+## Automation as Live 12, 3 December
+
+### For win
+
+Source is ADR-0281 d4, the SC-513 to SC-519 rows and Win's measurements from Live 12. The new chain starts at `daecd3f2b` on main, with #866. It is published as `basics/automation-live-chain` at `93b012d1b`. Proof runs on the cumulative head.
+
+| Row | Commit | Change and proof to collect | Handoff |
+| --- | --- | --- | --- |
+| SC-513 | `d3df7de10` | Volume and send use the shared mixer meter scale. The send spans its own 0 dB ceiling to the foot. Existing songs retain their stored points, time, curves and format. At different fader heights the curve now interpolates in fader space, so from silence to 0 dB the midpoint plays about −25.71 dB, previously −35 dB. SPEC §6.3.3 is in the same commit. Tests cover engine samples, splice guards, exact marks and window pixels. | PR requested at `93b012d1b`, proof running |
+| SC-514 | `6265323af` | Active envelope full colour, other envelope lines and point rings pale pink. Window pixels cover both states. | PR requested at `93b012d1b`, proof running |
+| SC-515 | `2e1382713` | Drag readout has the light fill, dark text and border, offset shadow and two-decimal dB formatting. Window checks include 0.00 dB, −inf dB and box pixels. | PR requested at `93b012d1b`, proof running |
+| SC-516 | `a3ac3dad1` | Light square handles with dark outlines, dark fill under drag, diagonal preview during skew. Window pixels and the existing stretch/skew Undo fixtures cover the gesture. | PR requested at `93b012d1b`, proof running |
+| SC-517 | `1f633ed00` | Four-pixel ticks in the active envelope colour in the beat ruler, for its stored breakpoints. Window pixels check their height and active-lane ownership. | PR requested at `93b012d1b`, proof running |
+| SC-518 | `85d0c23c1` | Plain click between existing breakpoints selects the segment in blue without writing history. The curved-segment fixture checks its midpoint pixel, stored points and Undo history. | PR requested at `93b012d1b`, proof running |
+| SC-519 | `93b012d1b` | Light blue time selection, musical curve progression in beats, and the existing nanosecond lane clock. Curve guards in splice, clipboard and time edits follow the musical clock. Engine samples cover the tempo change and retained elapsed-time behavior. Window pixels cover the straight line and selection fill. | PR requested at `93b012d1b`, proof running |
+
+The Linux GCC builds have warnings as errors and Pd enabled. Clang 19 is checking changed units locally. The hosted exact-head matrix is running. [DAW CI](https://github.com/arieladi/Adi/actions/runs/47201316835) · [Step 7 UI, MSVC and macOS](https://github.com/arieladi/Adi/actions/runs/47201315906)
+
+Live's ruler behavior during transient breakpoint drags has no measurement in the supplied reference. Ticks follow stored points and refresh at commit. If Win measures moving ticks, the point draft positions already used to paint the envelope can supply the ruler as well.
+
+### Resume
+
+The seven implementations are on the published chain. Complete the strict Linux builds, run the full headless and Step 7 suites, and collect the MSVC /W4 /WX and macOS results on the exact final head. Check the macOS log and record any Cloud access denial here. Repair any failed checks before landing.
