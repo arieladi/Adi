@@ -6,7 +6,9 @@ export the file in ADI's own Browser (ADR-0275 d3). The order is the director's:
 four columns and presets without the command line. Sheet 3 and the command line wait for the engine.
 
 Chains: `basics/export-page-chain`; since 1 December, stacked on it, `basics/fade-controls-chain` (the fade
-system's window controls, item 2 of that day's list). This log: `basics/export-page-log`.
+system's window controls, item 2 of that day's list); since 2 December, from main, `basics/fades-finish-chain`
+(the fade system's window finished: the fade editor, the curve's range handles, gestures on many clips). This
+log: `basics/export-page-log`.
 
 | SC | Branch and head | What changed | How it was proved | State |
 |---|---|---|---|---|
@@ -18,9 +20,25 @@ system's window controls, item 2 of that day's list). This log: `basics/export-p
 | — | `basics/export-page-chain` @ `cd300a515` (merge `a699f8d1b`, fix `cd300a515`) | **Left out of the last landing: MSVC `/W4 /WX` stopped on C4456** in `tests/test_ui_shell.cpp` (`exportPage`): the Show in Browser check (`f02378f2f`) named its file `exported`, hiding the function's `std::optional<ExportChoices> exported`. The file is now `inPlace`. **Merge of main at `21e5aaab6`** (#859: the export-safety, saving, navigation and recording chains), two conflicts, both sides kept: in `src/adi/render/queue.cpp` main's `unavailableDevices` (its `Control`, the bypass only for a foreground export with a warning handler) over this chain's `forEachUnavailable`, which `unavailableForExport` still shares; in `src/juce/ui_main.cpp` `beginAudioExport`, main's lease taken by the document's `beginExport` and this chain's `rendering` flag. | Linux, the whole tree, the full headless suite and the window suites (below). Windows: the repository's Step 7 UI workflow, dispatched on `cd300a515` (run 46677258054): MSVC 19.4 with `/W4 /WX` built the shell and every window suite, the 27 window tests passed, the four Export checks in the real program passed, the native window smoke passed. | PR requested |
 | — (ADR-0273 d3, d6, d9; ADR-0275 d4; ADR-0278 d9) | `basics/fade-controls-chain` @ `a4092f49a` (the controls `a6f15d4ef`, an MSVC fix `a4092f49a`; on `basics/export-page-chain` @ `cd300a515`) | **The fade system's window controls,** from the agreed sheets fades-1 and fades-3, with the engine's existing ops. **The clip's volume curve on the clip** (fades-3, 1), where its line is shown (the clip's button, Alt+Shift+V): a click on the line adds a point where the level already is, and the drag goes on with it; a drag on a point moves it in time and level, between its neighbours; a double-click removes it; Alt and a drag on a stretch between two points bends it, up louder; Ctrl (Cmd) and a drag draws freehand, replacing the points under the stroke; a dot on each point; the waveform follows while dragging; Escape cancels. **Auto Fades** (fades-1, 1): the sheet's box (switch, In, Out, equal power or equal gain) in a call-out from a track name's right-click: "Auto Fades..." for the song, "Auto Fades on This Track..." for the track, which otherwise shows the song's. **The fade editor's curve** (fades-1, 3): a double-click on a fade opens it for the selected clips with that fade; points added, moved, removed and bent as on the clip; the six shape tiles; a fade with no shape of its own starts from the curve it plays, so any fade can now take points; Done writes all clips. Each gesture is one step of Undo (`clip.setVolumeEnvelope`, `arranger.setAutoFades`, one `clip.setFades` batch on Done). | `clipVolumeCurveVisibility` in `adi_ui_shell_tests`: each curve gesture is one step and its Undo; Escape writes nothing; the bend raises the line and moves no point; the dots at a clip's first and last frames; the Auto Fades box at its sheet size, each change one step by Undo and Redo, a typed non-time refused, the track's own beside the song's; the fade editor opened by a double-click, its points, tiles, Done in one step, Cancel and a side without a fade writing nothing. The full headless suite and the window suites (below); MSVC by the Windows workflow: at `a6f15d4ef` (run 46687542215) it stopped on C4458 (a local `last` hiding the canvas's member), fixed at `a4092f49a`: run 46690603357, MSVC with `/W4 /WX`, green on the build, the 27 window tests, the four Export checks and the native smoke. | PR requested |
 | — (the director's answer of 1 December, through win) | `basics/fade-controls-chain` @ `51b5a3e6e` | **Auto Fades: three switches, and a track back to the song's.** The box's one switch is now three separate toggles, "Fade in at clip starts", "Fade out at clip ends" and "Crossfade where clips touch", each writing only its own field (`fadeIn`, `fadeOut`, `crossfade`) through `arranger.setAutoFades`, for the song and for one track; the In and Out lengths and the law are as built. A track's box has "Use the song's Auto Fades", enabled while the track has its own: it clears the track's row (`settings` omitted), so the track follows the song again. Each change is one step of Undo. The box is 90 tall, the lengths and the law on a second row. | `clipVolumeCurveVisibility` in `adi_ui_shell_tests`: each switch on the song's box turns its own field alone, one step by one Undo and one Redo; a switch turned off leaves the other two; on a track, a switch gives the track its own with the song's unchanged, one step; the track's crossfade switch changes the track's alone; "Use the song's Auto Fades" clears the row, the track then equal to the song's, one step; a track that already follows the song writes nothing. An independent review of the diff (three lenses, each finding put to a refuter) left one name to change in the test, done. Linux: the whole tree, `ctest -LE performance` 374 of 375 (the same check 6b), all 21 window suites; at `51b5a3e6e` the 21 window suites again. Windows: run 46755257914, MSVC `/W4 /WX`, green on the build, the 27 window tests, the four Export checks and the native smoke. | PR requested |
+| — (win's list of 2 December, 1; ADR-0273 d2, d7; ADR-0276 d2; fades-1 part 3) | `basics/fades-finish-chain` @ `82a00eadc` (from main `f42b99471`) | **The fade editor finished, at the sheet's 1096 by 646.** **The Crossfade tab:** the fade out of the earlier of two overlapping selected clips and the fade in of the later on one picture over their overlap, both clips' sound behind them, the sheet's four switches: equal power or equal gain (the engine's curve 3 or 1), Link lengths, Mirror (the other curve follows the one drawn), Slide the cut (a drag across the picture moves where the ramps meet along the overlap). The window is the overlap less the limits `prepareCrossfade` applies (each clip's fades, loop seams, the audible end); a longer length is clamped and the Status Bar says so; clips that only touch get none, the tab says so and Done refuses; a stored crossfade is drawn where it is, and Done on an untouched one writes nothing. **Length** in ms or beats, **Shared across clips** (the five relations of Set Fades, through `prepareSetFades`), the **Curve** slider, **Presets** (Save, Delete, "Make this the fade new fades start from") kept in `fade-presets.json` in the app's data as the Export page keeps its presets (`src/adi/ui/fade_presets.hpp`), nothing in the song. The chosen fade is taken by every new fade made where a clip had none: a handle drag, Create Fades, the clip menu's fades, Set Fades, Repeat Last Fade, the editor's Done. **The clip's own sound** behind the curve, as it will be heard (gain, volume curve, the fade). Escape puts back a drag in hand. Done is one `clip.setFades` batch, one step of Undo; Cancel writes nothing. **"Hear it while you change it"** is drawn and toggles; its sound is not built (below). | `adi_ui_shell_tests`: `clipVolumeCurveVisibility` (the panel's size, Length and its unit, the Curve slider, Escape, the sound painted, presets saved, chosen, deleted, read back and writing nothing to the song, new fades taking the chosen fade by a handle drag and by the clip menu, Shared across clips Graded and To the pointer) and a new `fadeEditorCrossfades` (the overlap filled and the cut in its middle, both sounds, Done in curve 3, an untouched Done writing nothing, Link, the slide and its Escape, equal gain, Mirror on and off, a length clamped, a stored fade out kept off-centre, the audible end, a click on a flat stretch adding no point, a focus change writing nothing, touching clips refused). Every write one step: one Undo takes it back, one Redo brings it again. Review in two lenses, each finding put to a refuter: five confirmed, all fixed in the commit with a test each. Linux: the whole tree, 375 of 376 (check 6b), the 21 window suites; Windows: run 46935440673, MSVC `/W4 /WX` green (below). | PR requested |
+| — (win's list of 2 December, 2; fades-3 part 2) | `basics/fades-finish-chain` @ `a70c53d1c` | **Part of the clip's volume curve shaped.** A drag in the body of a clip whose line is shown, boxing points, picks them, and the sheet's handles stand on a box around them: Tilt left, Move all, Scale and Tilt right along its top, Scale around the middle on its right, Stretch in time at its bottom. Move all moves the picked points by the same dB; Scale spreads them from the quietest, louder parts moving more; a tilt raises or lowers one side, the other end held, and with Alt squeezes or spreads that side around the average; Scale around the middle draws them to the average or away; Stretch in time lays the same shape over a longer or shorter stretch from the first point, overwriting points it now covers. A drag over no point, or one that leaves the clip, is the ordinary time selection; on one clip with its line shown it is a stretch of time with one handle at its top, raising or lowering it with a 10 ms ramp each side. Shift while selecting snaps from one detected hit to the next (the Sample Editor's onsets). Shift is finer on a handle, Escape cancels, each drag is one `clip.setVolumeEnvelope`, one step of Undo. | `clipVolumeCurveShaping` in `adi_ui_shell_tests` (new): the box's pick and its six handles; Move all, Scale, Tilt left and right, Alt on a corner, Scale around the middle, Stretch in time each by its numbers, its Undo name, one Undo and one Redo; the box held through a stretch; Escape; a drag onto another track or past the clip keeping its time selection; a stretch of time lifted with its ramps; snapping from hit to hit both ways, and none without Shift. Review: four confirmed, all fixed: a time selection lost when the drag left the clip, the box lost while stretching, the commit's first line, and a test lambda named `near`, which is a macro under `windows.h`. Linux and Windows as the row above (`08fe58407` carries it). | PR requested |
+| — (win's list of 2 December, 3; fades-3 part 3, fades-1 part 2; ADR-0276 d2) | `basics/fades-finish-chain` @ `08fe58407` | **Gestures on many clips.** With several audio clips selected, a drag from one clip's line (not a point) moves every selected clip's line by the same dB (`clip_volume::moveLevel`; a clip with none gains a flat level); with Shift the move is graded by the clips' place in time, with the fades' own grading. A click without a drag still adds a point to that clip alone; points, bends and freehand stay on the clip under the pointer. The clip's menu has **Volume Curve**: Copy, Paste (laid from each clip's start, the Status Bar counting points that fall off) and Paste, Fit to Clip, one batch, one step. **While a fade is dragged** with several clips selected, the sheet's tag beside the pointer ("Fade out 240 ms ×7") and under it **the chooser** of how the drag is shared: Same fade, Graded by time, Same share of each clip, To the pointer, To the next clip, in the fade editor's names and order, the one in use in the accent and Shift's beside the relation the setting gives (ADR-0276 d2, Graded by default). The button is held, so a relation is picked with keys 1 to 5. Every clip that will change shows its fade as planned; Escape cancels; the release is one `clip.setFades` batch, one step. | `clipVolumeCurveManyClips` in `adi_ui_shell_tests` (new): the line moved on three clips by one dB and its Undo name; Shift graded (1, 2/3, 1/3); Escape; a click adding one point; the menu and Paste disabled until a copy; Paste from the start and Fit to Clip with the Status Bar's count; fade drags plain, with Shift, keys 2, 3, 4, 1 over Shift, Shift set to To the pointer and key 5 To the next clip, each its relation, the tag's count and ×N and the lengths; the other clips' handles where the plan puts them; no chooser on one clip; the tag alone on a curve drag; the editor's five names the same. Each one step by Undo and Redo. Review: one confirmed (the Status Bar blamed looping for every refused copy), fixed. Linux and Windows as the row above (`08fe58407` carries it). | PR requested |
+
 Files of other seats touched: `src/adi/render/queue.cpp` and `queue.hpp` (engine: `unavailableForExport`, the
 render's own filter for unavailable plug-ins), `src/adi/ui/export_choices.hpp` and `export_preferences.hpp`
 (export), `src/juce/ui_browser.cpp` and `.hpp` (the Browser: `revealExported`).
+
+## Proof of the fade system finished (2 December)
+
+Linux, Debug with `-Werror`, at `08fe58407`: the whole tree built with no warning; `ctest -LE performance` with
+`DISPLAY` unset passed **375 of 376** in 464 s, the one failure the same check 6b of `adi_acceptance_wts01` (no Pd);
+all **21 window suites** passed (`ctest -R '^adi_ui_'`). Each item was built and tested alone before the next
+began, then reviewed in two lenses (behaviour against its sheet; MSVC and GCC compile safety), each finding put to
+a refuter; the confirmed ones were fixed in that item's commit with a test that fails without the fix. Windows:
+the repository's Step 7 UI workflow, run 46935440673 at `08fe58407`: MSVC with `/W4 /WX` built the shell and every
+window suite, the **27 window tests** passed, the **four Export checks** in the real program passed, the native window
+smoke passed; the same run's Ubuntu and macOS jobs green. The chain stands on main alone; the three items land in
+order, each head carrying the ones before it.
 
 ## Proof of the fade controls (1 December)
 
@@ -97,7 +115,8 @@ Win shows the director the built page beside the sheets. Nothing further departs
 
 ## The fade controls: where they depart from the sheets, and what is not built
 
-Built from fades-1 (parts 1 and 3) and fades-3 (part 1). Nothing else of the sheets' look was changed.
+Built from fades-1 (parts 1, 2 and 3) and fades-3 (parts 1, 2 and 3): items 1 to 4 below on 1 December, the rest
+on 2 December. Nothing else of the sheets' look was changed.
 
 1. **Auto Fades is reached from a track name's right-click,** in a call-out holding the sheet's box. The sheet
    draws the box inside its picture of the Arrangement, with no entry to it; sheet 2 names the track's entry
@@ -105,17 +124,59 @@ Built from fades-1 (parts 1 and 3) and fades-3 (part 1). Nothing else of the she
    is not built. The two entries are "Auto Fades..." (the song) and "Auto Fades on This Track...".
 2. **Auto Fades has three switches,** not the sheet's one (the director's answer of 1 December), and a second
    row for the lengths and the law; the box is 90 tall where the sheet's is 62.
-3. **The fade editor is 520 tall, not 646,** holding only what is built: the Fade In and Fade Out tabs, the
-   clip-count note, the curve with its points, the six shape tiles, Cancel and Done. **Not built:** the
-   Crossfade tab and its strip (both curves, equal power or gain, Link lengths, Mirror, Slide the cut), Length
-   and its unit, "Shared across clips", the Curve slider, Presets (Save, Delete), "Make this the fade new fades
-   start from", "Hear it while you change it", the clip's sound behind the curve, and the length's label.
+3. **The fade editor is the sheet's 1096 by 646 again** (2 December). Where it departs:
+   - The switches are the shared switch look (`LiveLook::drawToggleButton`, as in the Auto Fades box), a few pixels
+     off the sheet's 24-pixel pill with its label at +32.
+   - Presets: the chooser is editable, and a preset's name for Save is typed into it; the sheet has no name field.
+     Picking the preset already shown does not apply it again (a JUCE chooser reports only a change).
+   - Equal power is drawn as the engine plays it, the square root (curve 3, what `prepareCrossfade` writes); the
+     sheet's small picture draws sine and cosine. The "Equal power" shape tile is unchanged.
+   - Slide the cut moves where the ramps meet along the overlap, both ramps centred on it; when the ramps fill the
+     overlap, as `prepareCrossfade` makes them, the cut moves only once the length is shortened. See "For win".
+   - With Link lengths off, Length sets the ramp in hand (the curve last clicked); the sheet does not say.
+   - The Curve slider on a curve of more than two points raises or lowers every point between the fixed ends alike;
+     on two points it sets the stretch's bend.
+   - Not drawn by the sheet: the Crossfade tab disabled without two audio clips on one lane that touch or overlap,
+     the four crossfade switches disabled without an overlap, a line of text for clips that only touch, a length
+     label at the picture's bottom right and a faint line at the cut.
+   - **Not built: the sound of "Hear it while you change it".** The switch is drawn and toggles. Nothing loops a
+     range without the song's loop (`TransportMailbox` plays a range once; the loop brace is set by
+     `arranger.setLoopRange` and `transport.setLoopEnabled`, steps of Undo, which Cancel must not leave), and the
+     engine plays only stored fades: the editor's curve is unsaved until Done. It needs the engine's work, a looped
+     preview of a range and a fade heard without being stored. See "For win".
 4. **Undo's names** are the window's: "Add Volume Point", "Move Volume Point", "Delete Volume Point", "Bend
-   Volume Curve", "Draw Volume Curve", "Change Fade Shape", and the engine's "Set Auto Fades".
-5. **Not built from fades-3:** part 2 (selected points with Move all, Scale, Tilt, Scale around the middle,
-   Stretch in time; a stretch of time lifted with ramps; snapping from hit to hit) and part 3's gestures on many
-   clips (moving the line on one moves all, Shift graded; Copy a curve, Fit to Clip). The curve's points are
-   set on the Arrangement's clips; Session View's clips (ADR-0275 d4) are not reached from here.
+   Volume Curve", "Draw Volume Curve", "Change Fade Shape", "Move Volume Curve", "Paste Volume Curve",
+   the range handles' ("Move", "Scale", "Tilt", "Spread", "Squeeze", "Stretch Volume Points", "Scale Volume Points
+   Around the Middle", "Raise" or "Lower Volume Range"), the editor's "Change Fade" and "Change Crossfade", and the
+   engine's "Set Auto Fades".
+5. **fades-3 part 2, the range handles** (2 December):
+   - The sheet's names beside the handles are read as its notes and are not drawn, as the automation transform
+     draws none; the handles show whenever points are picked (the automation transform's only on hover), as the
+     sheet's white circles.
+   - The box is 8 px wider than the points each side, at least 24 px, the clip body's height less 6 px.
+   - The sheet gives no numbers: Move all, Scale and the tilts follow the pointer on the curve's scale; Alt on a
+     corner and Scale around the middle double the distances from the average at half the box's height up and
+     remove them at half down; Stretch in time keeps its handle under the pointer.
+   - The ramps of a stretch of time are 10 ms each side, outside the stretch.
+   - **Snapping from hit to hit is Shift** held while selecting (fades-3 says only "the key for it"): Alt turns
+     the grid off, Ctrl draws freehand, Ctrl+Alt pans. See "For win".
+   - In a looping clip a box picks within the one pass it started in; a stretch of time across a loop's wrap, or a
+     time selection over two clips or tracks, gets no handle.
+6. **fades-3 part 3 and fades-1 part 2, many clips** (2 December):
+   - With several clips selected, a drag from the line moves every clip's line; the new point comes only on a click
+     without a drag (see "For win"). With Shift the full move goes to the end of the selection nearer the held clip.
+   - Copy, Paste and Paste, Fit to Clip sit in a new **Volume Curve** submenu of the clip's menu; the sheet does not
+     place them. A looping clip is refused, with the reason in the Status Bar (it is not one stretch of its file).
+   - The sheet names the chooser beside the pointer but draws only the tag: it is drawn in the tag's style, a row
+     for each relation with a ring, the one in use filled in the accent, its number key on the right and "Shift" on
+     the row Shift gives. The button is held, so a relation is picked with 1 to 5.
+   - fades-1 part 2's note says Shift is always Graded; ADR-0276 d2 (newer, replacing ADR-0275 d2) makes it a
+     setting, Graded by default, and the chooser shows which. **The setting has no entry in Settings:** the window's
+     seam is `ArrangementCanvas::setShiftFadeRelation`, used so far only by the tests; its key belongs under
+     `src/adi/settings/**`, the engine's. See "For win".
+   - The tag and chooser show only with two or more audio clips selected; a curve drag shows the tag alone.
+7. **Not reached:** Session View's clips (ADR-0275 d4); the fade new fades start from is not taken by Paste Fades,
+   which copies another clip's fades with their shape.
 
 ## Item 3 of 1 December, parked: Color Cab's three controls and Echo's readouts (SC-504, SC-505)
 
@@ -146,4 +207,16 @@ Not built; what was found, for the next session or the seat that owns it.
   the repository's own Windows workflow (above), so the head to land is `cd300a515`.
 - **Answered on 1 December:** Auto Fades' three switches and a track's way back to the song's are built
   (`51b5a3e6e`).
-- **Who owns `src/juce/builtin_samples.cpp`** for Color Cab's three new keys (item 3): not in the paths table.
+- **Answered on 2 December:** Color Cab's three controls and `src/juce/builtin_samples.cpp` are the Codex work
+  seat's; not touched here.
+- **"Hear it while you change it" needs the engine** (the fade editor, above): a looped preview of a range that is
+  not the song's loop, and a fade heard in playback before it is stored. Whose, and when?
+- **Slide the cut:** is moving where the ramps meet along the overlap, both centred on it, what the sheet means, or
+  should the two curves be warped to cross elsewhere inside the same fade?
+- **The setting for Shift on fade drags (ADR-0276 d2)** has no key in Settings; the window's seam is ready
+  (`setShiftFadeRelation`). The key is the engine's (`src/adi/settings/**`).
+- **Shift for snapping from hit to hit** (fades-3 part 2 names no key): is Shift the one wanted?
+- **A drag from the line with several clips selected** moves every clip's line (fades-3 part 3) instead of adding a
+  point and dragging it; a click still adds one. Is that the reading wanted?
+- **Should the fade editor's "Shared across clips" start from the relation last picked at the pointer?** It starts
+  at Same length; the two lists share their order and names.
