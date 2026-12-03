@@ -39,12 +39,12 @@ std::size_t after(const std::vector<PlacedPoint>& p, std::int64_t sample) noexce
     return lo;
 }
 
-double segmentValue(const std::vector<PlacedPoint>& p, std::size_t i, std::int64_t sample) noexcept {
+double segmentValue(const std::vector<PlacedPoint>& p, std::size_t i, std::int64_t sample, double laneFloor) noexcept {
     // p[i-1].sample <= sample < p[i].sample, so the span is positive.
     const PlacedPoint& a = p[i - 1];
     const PlacedPoint& b = p[i];
     const double x = static_cast<double>(sample - a.sample) / static_cast<double>(b.sample - a.sample);
-    return curveSliceValue(a.value, b.value, x, a.curve, a.tension,a.slice);
+    return curveSliceValue(a.value, b.value, x, a.curve, a.tension, a.slice, laneFloor);
 }
 
 }  // namespace
@@ -56,7 +56,7 @@ double valueAt(const AutomationLaneProgram& lane, std::int64_t sample) noexcept 
     const std::size_t i = after(p, sample);
     if (i == 0) return p.front().value;          // before the first point: its value
     if (i == p.size()) return p.back().value;    // at or after the last: its value
-    return segmentValue(p, i, sample);
+    return segmentValue(p, i, sample, lane.laneFloor);
 }
 
 double heldValueAt(const AutomationLaneProgram& lane, std::int64_t sample, double fallback) noexcept {
@@ -91,7 +91,7 @@ void fill(const AutomationLaneProgram& lane, std::int64_t first, std::int64_t st
     std::int64_t sample = first;
     for (std::size_t k = 0; k < count; ++k, sample += stride) {
         while (i < p.size() && p[i].sample <= sample) ++i;
-        out[k] = i == 0 ? p.front().value : (i == p.size() ? p.back().value : segmentValue(p, i, sample));
+        out[k] = i == 0 ? p.front().value : (i == p.size() ? p.back().value : segmentValue(p, i, sample, lane.laneFloor));
     }
 }
 
@@ -128,6 +128,7 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
         lane.valueDomain = row.valueDomain;
         lane.enabled = row.enabled;
         lane.defaultValue = row.defaultValue;
+        lane.laneFloor = automationFloor(row.ownerKind, row.paramRef, row.valueDomain);
 
         const auto data = std::find_if(model.automationData.begin(), model.automationData.end(),
                                        [&](const rows::AutomationData& d) { return d.laneId == row.id && !d.clipId; });

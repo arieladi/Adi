@@ -203,6 +203,67 @@ void golden() {
     check(std::fabs(curveShape(kExp, 0.5, 1.0) - 1.0 / (1.0 + std::sqrt(1000.0))) < 1e-15,
           "golden: exp at +1 and x = 1/2 is 1 / (1 + sqrt 1000): the 1000:1 range");
 }
+// SPEC §6.3.3's floor (the director's report of 3 December): a breakpoint dragged to the foot of a
+// Volume lane is silence, -150 dB, while the lane draws its foot at -70 dB. A segment from it to a
+// higher point runs from -70 dB, straight on the lane, instead of linear in dB from -150, which kept
+// it on the floor for 53 % of a rise to 0 dB.
+void fadersFloor() {
+    check(automationFloor("track", "volume", "real") == kFaderFloorDb &&
+              automationFloor("routing", "gain_db", "real") == kFaderFloorDb && kFaderFloorDb == -70.0,
+          "floor: a track's Volume lane and a send's level lane have the fader's -70 dB floor");
+    check(automationFloor("track", "pan", "real") == kNoFloor && automationFloor("track", "mute", "enum") == kNoFloor &&
+              automationFloor("device", "1234", "normalized") == kNoFloor &&
+              automationFloor("track", "volume", "normalized") == kNoFloor &&
+              automationFloor("device", "volume", "real") == kNoFloor &&
+              automationFloor("routing", "pan", "real") == kNoFloor,
+          "floor: pan, the activators, device parameters and a non-dB volume lane have none");
+
+    // The director's lane: the foot (-150 dB), then 0 dB; and its mirror.
+    const double foot = -150.0, top = 0.0;
+    check(curveSliceValue(foot, top, 0.0, kLinear, 0.0, nullptr, kFaderFloorDb) == foot &&
+              curveSliceValue(foot, top, 1.0, kLinear, 0.0, nullptr, kFaderFloorDb) == top &&
+              curveSliceValue(top, foot, 1.0, kLinear, 0.0, nullptr, kFaderFloorDb) == foot,
+          "floor: the points keep their stored values, the foot's silence included");
+    check(curveSliceValue(foot, top, 0.25, kLinear, 0.0, nullptr, kFaderFloorDb) == -52.5 &&
+              curveSliceValue(foot, top, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -35.0 &&
+              curveSliceValue(top, foot, 0.25, kLinear, 0.0, nullptr, kFaderFloorDb) == -17.5,
+          "floor: from the foot to 0 dB is -52.5, -35 dB at a quarter and a half; falling, -17.5 dB");
+    // The line on the lane: its height is (dB + 70) / 76, a straight line from the foot.
+    bool straight = true, above = true;
+    for (double x : xs()) {
+        if (x <= 0.0 || x >= 1.0) continue;
+        const double rising = curveSliceValue(foot, -12.0, x, kLinear, 0.0, nullptr, kFaderFloorDb);
+        straight = straight && std::fabs((rising + 70.0) / 76.0 - x * 58.0 / 76.0) < 1e-12;
+        above = above && rising >= kFaderFloorDb;
+    }
+    check(straight && above, "floor: inside the segment every value is on the straight line from the foot");
+    // A bend keeps its shape, from the floor: u is drawn between the floor and the upper point.
+    bool shaped = true;
+    for (std::uint8_t c : {kExp, kLog, kS, kBezier})
+        for (double x : {0.25, 0.5, 0.75})
+            shaped = shaped && std::fabs(curveSliceValue(foot, top, x, c, 0.5, nullptr, kFaderFloorDb) -
+                                         (-70.0 + 70.0 * curveShape(c, x, 0.5))) < 1e-12;
+    check(shaped, "floor: a bent segment from the foot bends between the floor and its upper point");
+    check(curveSliceValue(foot, top, 0.5, kHold, 0.0, nullptr, kFaderFloorDb) == foot &&
+              curveSliceValue(foot, -100.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -125.0 &&
+              curveSliceValue(-70.0, -10.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -40.0 &&
+              curveSliceValue(-40.0, -10.0, 0.5, kLinear, 0.0, nullptr, kFaderFloorDb) == -25.0,
+          "floor: a hold, a segment wholly under the floor and one wholly above it are unchanged");
+    // A trimmed piece of the segment keeps its source, from the floor.
+    const CurveSlice tail{0.25, 1.0, foot, top};
+    check(curveSliceValue(-52.5, top, 0.5, kLinear, 0.0, &tail, kFaderFloorDb) == -26.25 &&
+              curveSliceValue(-52.5, top, 0.0, kLinear, 0.0, &tail, kFaderFloorDb) == -52.5,
+          "floor: a trimmed segment applies the floor to its source values");
+    // No floor is today's evaluator, bit for bit.
+    bool same = true;
+    for (std::uint8_t c = 0; c <= 5; ++c)
+        for (double t : {-1.0, -0.3, 0.0, 0.6, 1.0})
+            for (double x : xs())
+                for (const auto& e : std::array<std::array<double, 2>, 3>{{{foot, top}, {top, foot}, {-1.0, 1.0}}})
+                    same = same && curveSliceValue(e[0], e[1], x, c, t, nullptr, kNoFloor) == curveValue(e[0], e[1], x, c, t) &&
+                           curveSliceValue(e[0], e[1], x, c, t) == curveValue(e[0], e[1], x, c, t);
+    check(same, "floor: a lane without one evaluates exactly as SPEC 6.3.2's formulas");
+}
 }  // namespace
 
 int main() {
@@ -215,6 +276,7 @@ int main() {
     hold();
     finite();
     golden();
+    fadersFloor();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

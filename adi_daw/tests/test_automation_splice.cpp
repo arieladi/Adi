@@ -355,6 +355,45 @@ void seededSplices() {
         rendered(plan, original, 0.25, bounds, replacement, 0, at + 140);
     }
 }
+// SPEC §6.3.3: on a fader's lane a segment from the foot plays from the -70 dB floor. A cut in it (a
+// paste, a drawn stroke, a copied range's edge) takes the value played there, so the rest of the line
+// plays as before; and Simplify never merges points across the floor into a line that plays otherwise.
+void faderFloor() {
+    const auto faderFloorDb = engine::kFaderFloorDb;
+    const std::vector<SpliceKnot> old{point(0, -150.0), point(1000, 0.0)};
+    const std::vector<SpliceKnot> incoming{point(250, -20.0), point(500, -20.0)};
+    const SpliceBounds bounds{{250, 250}, {500, 500}};
+    const auto plan = planEnvelopeSplice(old, -150.0, bounds, incoming, kSplicePointBudget, faderFloorDb);
+    const auto plain = planEnvelopeSplice(old, -150.0, bounds, incoming);
+    const auto guardValue = [](const SplicePlan &splice, std::size_t which) {
+        const auto found = std::find_if(splice.knots.begin(), splice.knots.end(), [&](const auto &knot) {
+            return knot.pointOrigin == SpliceOrigin{SplicePart::Guard, which};
+        });
+        return found == splice.knots.end() ? std::numeric_limits<double>::quiet_NaN() : found->knot.point.value;
+    };
+    check(plan.ok && guardValue(plan, 0) == -52.5 && guardValue(plan, 1) == -35.0 && plain.ok &&
+              guardValue(plain, 0) == -112.5,
+          "floor: the cuts take -52.5 and -35 dB, the values played there (-112.5 dB with no floor)");
+    bool outside = plan.ok;
+    if (plan.ok) {
+        auto before = program(old, -150.0), after = program(plan, -150.0);
+        before.laneFloor = after.laneFloor = faderFloorDb;
+        for (std::int64_t sample = 0; sample < 1100; ++sample)
+            if (sample < 250 || sample >= 500)
+                outside = outside && near(engine::valueAt(after, sample), engine::valueAt(before, sample));
+    }
+    check(outside, "floor: outside the replacement the spliced lane plays the old line, sample by sample");
+
+    const std::vector<SpliceKnot> recorded{point(0, -150.0), point(500, -75.0), point(1000, 0.0)};
+    const SpliceBounds all{{0, 0}, {1000, 1000}};
+    const auto merged = planEnvelopeSimplification(recorded, all, 0.01);
+    const auto kept = planEnvelopeSimplification(recorded, all, 0.01, kSplicePointBudget, faderFloorDb);
+    check(merged.ok && merged.knots.size() == 2 && kept.ok && kept.knots.empty(),
+          "floor: Simplify keeps a point under the floor that, removed, would play -35 dB where -75 dB plays");
+    const std::vector<SpliceKnot> rise{point(0, -60.0), point(500, -30.0), point(1000, 0.0)};
+    const auto above = planEnvelopeSimplification(rise, all, 0.01, kSplicePointBudget, faderFloorDb);
+    check(above.ok && above.knots.size() == 2, "floor: a run wholly above the floor still simplifies");
+}
 } // namespace
 int main() {
     try {
@@ -363,6 +402,7 @@ int main() {
         defaultsAndOwnership();
         limitsAndRefusals();
         seededSplices();
+        faderFloor();
     } catch (const std::exception &error) {
         check(false, error.what());
     }

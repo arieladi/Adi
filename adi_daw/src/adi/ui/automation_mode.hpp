@@ -167,6 +167,11 @@ inline double writtenAutomationValue(const AutomationTarget &t, double v) {
         return kAutomationSilenceDb;
     return steppedAutomationValue(automationRange(t), v);
 }
+// The floor the engine plays a target's lane from (SPEC §6.3.3): a fader's foot, the travel's minimum,
+// so a segment from silence is drawn and played as one straight line.
+inline double automationFloor(const AutomationTarget &t) noexcept {
+    return engine::automationFloor(t.ownerKind, t.paramRef, t.valueDomain);
+}
 // Live's lane chooser for a track (manual 25.2): the mixer's Volume, Pan where the track has a mixer,
 // and each send that has its row (a send without one has no lane to own yet); then each device on the
 // track, in its chain's order, with its automatable parameters. `devices` is the feed's publication.
@@ -351,16 +356,18 @@ inline std::vector<OpRequest> deleteAutomationPoint(const TrackEnvelope &env, st
 inline double automationCurveTime(std::int64_t tick, const engine::TempoMap *tempo, double rate) noexcept {
     return tempo && rate > 0.0 ? std::round(tempo->ticksToSeconds(tick) * rate) : static_cast<double>(tick);
 }
+// `laneFloor` is the lane's (automationFloor), as the engine plays it.
 inline double automationSegmentValue(double from, double to, double fraction, std::uint8_t curve,
-                                     float tension, const engine::AutomationCurveSlice *source) noexcept {
+                                     float tension, const engine::AutomationCurveSlice *source,
+                                     double laneFloor = engine::kNoFloor) noexcept {
     const auto slice = source ? engine::CurveSlice{source->begin, source->end, source->sourceFirst, source->sourceLast}
                               : engine::CurveSlice{};
-    return engine::curveSliceValue(from, to, fraction, curve, tension, source ? &slice : nullptr);
+    return engine::curveSliceValue(from, to, fraction, curve, tension, source ? &slice : nullptr, laneFloor);
 }
 // After coincident breakpoints the last point at their time is the effective one.
 inline std::optional<double> envelopeValue(const engine::AutomationEnvelopeNode &data, std::int64_t tick,
                                            bool held = false, const engine::TempoMap *tempo = nullptr,
-                                           double rate = 0.0) {
+                                           double rate = 0.0, double laneFloor = engine::kNoFloor) {
     const auto &p = data.points;
     if (p.empty())
         return std::nullopt;
@@ -376,7 +383,7 @@ inline std::optional<double> envelopeValue(const engine::AutomationEnvelopeNode 
     const auto position = end > begin ? (automationCurveTime(tick, tempo, rate) - begin) / (end - begin)
                                       : static_cast<double>(tick - left.time) / static_cast<double>(right->time - left.time);
     return automationSegmentValue(left.value, right->value, position, left.curve, left.tension,
-                                  left.curveSlice ? &*left.curveSlice : nullptr);
+                                  left.curveSlice ? &*left.curveSlice : nullptr, laneFloor);
 }
 // What a mixer control shows of its lane (Live 12 manual 25.4; ADR-0162): whether a lane the engine plays
 // automates it, whether a manual change has overridden that lane, and while it is followed the value its
@@ -397,7 +404,8 @@ inline FollowedLane followedLane(const engine::Snapshot &snapshot, std::string_v
     if (!out.overridden && lane->timeBase == 0)
         for (const auto &data : lane->envelopes)
             if (data && !data->clipId)
-                out.value = envelopeValue(*data, tick, false, snapshot.tempo.get(), snapshot.sampleRate);
+                out.value = envelopeValue(*data, tick, false, snapshot.tempo.get(), snapshot.sampleRate,
+                                          engine::automationFloor(lane->ownerKind, lane->paramRef, lane->valueDomain));
     return out;
 }
 } // namespace adi::ui

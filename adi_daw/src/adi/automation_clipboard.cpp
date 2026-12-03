@@ -104,7 +104,8 @@ Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
         if(found==points.begin())return points.front().value;
         if(found==points.end())return points.back().value;
         const auto index=static_cast<std::size_t>(found-points.begin()-1);const auto slice=sliceAt(original,index);
-        return engine::curveSliceValue(points[index].value,points[index+1].value,fraction(index,position),points[index].curve,points[index].tension,&slice);
+        return engine::curveSliceValue(points[index].value,points[index+1].value,fraction(index,position),points[index].curve,
+                                       points[index].tension,&slice,automation::laneFloor(lane));
     };
     // Build each retained outgoing segment from its original domain.
     auto append=[&](AutomationPoint point,std::optional<std::size_t> source,std::int64_t originalStart,std::int64_t originalEnd) {

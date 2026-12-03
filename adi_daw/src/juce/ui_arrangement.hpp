@@ -322,6 +322,7 @@ class ArrangementCanvas final : public juce::Component,
     // The lane whose envelope line, as drawn, passes within a few pixels of a point (A14).
     std::optional<LaneBody> automationLineAt(juce::Point<float>) const;
     const std::optional<AutomationPick> &chosenAutomationPoint() const noexcept { return chosenPoint_; }
+    const std::optional<AutomationPick> &hoveredAutomationPoint() const noexcept { return hoveredPoint_; }
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragMove(const juce::StringArray &, int, int) override;
@@ -358,6 +359,8 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    // The width of the outline round a clip selected as a clip (the fades sheet's 1.4).
+    static constexpr float kPickedOutline = 1.4f;
     bool canToggleSelectedClipVolumeCurve() const;
     bool toggleSelectedClipVolumeCurve();
     bool clipVolumeCurveVisible(std::int64_t clip) const { return visibleClipVolumeCurves_.contains(clip); }
@@ -668,6 +671,9 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationCurveDrag> automationCurveDrag_;
     void commitAutomationCurve(const AutomationPick &left, std::uint64_t right, std::uint8_t shape, float tension);
     std::optional<AutomationPick> pointDrag_, chosenPoint_;
+    // The breakpoint under the pointer, drawn in Live's hover look (a lighter blue dot).
+    std::optional<AutomationPick> hoveredPoint_;
+    void hoverAutomationPoint(std::optional<AutomationPick>);
     enum class AutomationPointClick { None, Delete, Select };
     AutomationPointClick automationPointClick_ = AutomationPointClick::None;
     bool suppressAutomationDoubleClick_ = false, ignoringAutomationClick_ = false;

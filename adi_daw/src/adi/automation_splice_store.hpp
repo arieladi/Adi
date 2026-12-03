@@ -16,6 +16,9 @@ struct NativeSpliceKnot {
     AutomationPoint point{};
     std::optional<engine::CurveSlice> slice;
 };
+/// The floor an `automation_lanes` row is played from (engine::automationFloor,
+/// SPEC §6.3.3): what an edit evaluates at a cut, so the cut plays as before.
+[[nodiscard]] double laneFloor(const Payload &lane);
 /// Add a replacement to the caller's row plan using its read snapshot and
 /// shared ID allocator. Earlier staged replacements and new lanes are visible.
 /// Optional guards describe the stored snapshot. Discard the plan on failure.

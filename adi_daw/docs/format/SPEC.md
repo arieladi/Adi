@@ -600,6 +600,20 @@ off  size  type  field
 A point's `curve` and `tension` shape the segment to the next point with
 §6.3.2's formulas, the same for automation as for note expression.
 
+**A fader's lane has a floor (since 3 December 2026).** A track's `volume` lane
+and a send's `gain_db` lane (§6.9), in `real` dB, draw their foot at −70 dB,
+the lowest level the fader and the send knob show above silence (at or below
+−150 dB, §6.9). Between a point at or below −70 dB and a point above it, a
+reader **MUST** evaluate the segment with −70 dB in place of the lower value:
+rising, v(x) = −70 + (v1 + 70)·u(x, t) for 0 < x < 1, and the mirror falling.
+Both points keep their stored values at x = 0 and x = 1, and a hold, a segment
+with neither point above −70 dB, and every other lane are evaluated as §6.3.2
+says. A trimmed segment (§9.2's `automation_segment_ranges`) applies the rule
+to its `source_first` and `source_last`. So the line drawn on the lane, whose
+foot is −70 dB, is the line played: a point dragged to the foot is silence,
+and the segment from it rises from −70 dB at once, as Live 12's does from
+−inf, rather than staying under the floor for part of its length.
+
 `automation_lanes.value_domain` declares whether `value` is `normalized`
 (0.0–1.0, what a plugin API speaks), `real` (dB, Hz, ms — what a human reads), or
 `enum`. Storing normalized values *only* is the common mistake: if the plugin is
@@ -819,7 +833,9 @@ track's devices, and whatever the track feeds takes the strip's output
   - `mute`, where 0.5 or more is muted.
 
   Volume and pan lanes MUST be `real`, and a reader SHOULD report any
-  other domain rather than guess a curve. While a lane is not overridden
+  other domain rather than guess a curve. A volume lane, and a send's
+  `gain_db` lane, play a segment that leaves or reaches silence from the
+  lane's −70 dB floor (§6.3.3). While a lane is not overridden
   (ADR-0162), it replaces the stored value; a mute lane joins `muted`
   and solo.
 - **`group_summing`** (since 1.7, ADR-0173, ADR-0174): native analog summing
@@ -1438,7 +1454,8 @@ and its zero-based storage record ordinal, with the same nullable clip owner.
 The unique (data_id,record_index) key carries progress_begin, progress_end in
 [0,1], begin < end, and finite source_first, source_last. Interior evaluation
 uses the outgoing record's original curve/tension at begin + x*(end-begin),
-between the original source values. The stored endpoints remain authoritative
+between the original source values (on a fader's lane, with §6.3.3's floor
+applied to them). The stored endpoints remain authoritative
 at x=0 and x=1. It does not refit a nonlinear curve after trimming it. Ordinals
 also work for unassigned/zero point IDs. Copy remaps data/clip IDs; row edits
 remap ordinals and capture inverses. Invalid ranges refuse the entire lane.
