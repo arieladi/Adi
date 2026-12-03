@@ -4924,16 +4924,18 @@ constexpr float kAutomationDragSlop = 4.f;
 constexpr float kAutomationNeighborSnap = 4.f;
 constexpr float kCurveTensionDragPixels = 60.f;
 constexpr float kAutomationCurveHitPixels = 5.f;
-juce::String automationValueText(const AutomationTarget &target,double value,bool forEditing=false) {
+juce::String automationValueText(const AutomationTarget &target,double value, bool forEditing = false, bool dragging = false) {
     juce::String number;
-    if(target.footIsSilence && value==kAutomationSilenceDb)number="-inf";
+    if (target.footIsSilence && (dragging ? value <= kAutomationSilenceDb : value == kAutomationSilenceDb))
+        number = "-inf";
     else if(forEditing) {
         // Enter on the initial text must round-trip the stored breakpoint.
         const auto formatted = decimal::format(value);
         number = juce::String::fromUTF8(formatted.c_str());
     } else {
         const auto display = steppedAutomationValue(automationRange(target), value);
-        number=juce::String(display,6).trimCharactersAtEnd("0").trimCharactersAtEnd(".");
+        number = dragging && target.unit == "dB" ? juce::String(display, 2)
+            : juce::String(display, 6).trimCharactersAtEnd("0").trimCharactersAtEnd(".");
     }
     if(!target.unit.empty())number+=" "+juce::String::fromUTF8(target.unit.c_str());
     return number;
@@ -5549,8 +5551,10 @@ void ArrangementCanvas::resetAutomationValueInput() {
     clearAutomationValueReadout();
 }
 
-void ArrangementCanvas::showAutomationValue(const AutomationTarget &target,double value,juce::Point<float> at) {
-    automationValueReadout_=automationValueText(target,value);
+void ArrangementCanvas::showAutomationValue(const AutomationTarget &target, double value, juce::Point<float> at,
+                                               bool dragging) {
+    draggingAutomationValue_ = dragging;
+    automationValueReadout_ = automationValueText(target, value, false, dragging);
     const auto font=look::font(look::fontBody,true);
     automationValueGlyphs_.clear();
     automationValueGlyphs_.addLineOfText(font,automationValueReadout_,0.f,0.f);
@@ -5564,6 +5568,7 @@ void ArrangementCanvas::showAutomationValue(const AutomationTarget &target,doubl
 
 void ArrangementCanvas::clearAutomationValueReadout() {
     if(automationValueReadout_.isEmpty())return;
+    draggingAutomationValue_ = false;
     automationValueReadout_.clear();
     automationValueGlyphs_.clear();
     repaint();
@@ -5571,9 +5576,18 @@ void ArrangementCanvas::clearAutomationValueReadout() {
 
 void ArrangementCanvas::paintAutomationValueReadout(juce::Graphics &g) const {
     if(automationValueReadout_.isEmpty() || automationValueAddress_)return;
-    g.setColour(look::band);
-    g.fillRoundedRectangle(automationValueReadoutBounds_,3.f);
-    g.setColour(look::rulerLabel);
+    if (draggingAutomationValue_) {
+        g.setColour(look::ink.withAlpha(.35f));
+        g.fillRect(automationValueReadoutBounds_.translated(2.f, 2.f));
+        g.setColour(look::automationControlFill);
+        g.fillRect(automationValueReadoutBounds_);
+        g.setColour(look::ink);
+        g.drawRect(automationValueReadoutBounds_, 1.f);
+    } else {
+        g.setColour(look::band);
+        g.fillRoundedRectangle(automationValueReadoutBounds_, 3.f);
+        g.setColour(look::rulerLabel);
+    }
     automationValueGlyphs_.draw(g,juce::AffineTransform::translation(
         automationValueReadoutBounds_.getX()+6.f,automationValueReadoutBounds_.getY()+14.f));
 }
@@ -6226,7 +6240,7 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
         if (envelope.lane)
             showAutomationValue(lane.target,
                 automationDragValue(*envelope.lane, lane.target, lane.points.front().value, drag.valueDelta),
-                e.position);
+                e.position, true);
     }
     repaint();
 }
@@ -6452,7 +6466,7 @@ void ArrangementCanvas::updateAutomationAddDrag(const juce::MouseEvent &e) {
             const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.position.x));
             drag.tick = view.snaps(e.mods) ? view.geometry.snap(raw, false) : raw;
             drag.value = automationValue(e.position.y, automationRange(drag.target), body.top, body.scaleBottom);
-            showAutomationValue(drag.target, writtenAutomationValue(drag.target, drag.value), e.position);
+            showAutomationValue(drag.target, writtenAutomationValue(drag.target, drag.value), e.position, true);
             break;
         }
 }

@@ -584,7 +584,7 @@ class ArrangementCanvas final : public juce::Component,
     void commitAutomationValue();
     void endAutomationValueEdit(bool refocus=true);
     bool resolveAutomationValue(const AutomationValueAddress &,const TrackEnvelope &) const;
-    void showAutomationValue(const AutomationTarget &,double,juce::Point<float>);
+    void showAutomationValue(const AutomationTarget &, double, juce::Point<float>, bool dragging = false);
     void clearAutomationValueReadout();
     void paintAutomationValueReadout(juce::Graphics &) const;
     RenameEditor automationValueEditor_;
@@ -604,6 +604,7 @@ class ArrangementCanvas final : public juce::Component,
                                      std::optional<AutomationPick> focused = {});
     bool navigateAutomationWithAlt(const juce::KeyPress &, const AutomationLaneKey &);
     bool automationKeyPressed(const juce::KeyPress &);
+    bool draggingAutomationValue_ = false;
     juce::String automationValueReadout_;
     juce::GlyphArrangement automationValueGlyphs_;
     juce::Rectangle<float> automationValueReadoutBounds_;

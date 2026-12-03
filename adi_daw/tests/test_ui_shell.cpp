@@ -33292,11 +33292,26 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     check(original.size() == 2 && canvas.automationPointAt(first) && canvas.automationPointAt(second),
           "both Volume breakpoints are hittable where the lane's scale puts them");
 
-    // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
     const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const auto atZero = second.translated(17.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, second, left));
+    canvas.mouseDrag(dragAt(canvas, second, atZero, left));
+    const auto readout = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    const auto readoutX = static_cast<int>(std::ceil((atZero.x + 9.f) * 2.f));
+    const auto readoutY = static_cast<int>(std::ceil(std::max(0.f, atZero.y - 24.f) * 2.f));
+    check(canvas.automationValueReadout() == "0.00 dB" &&
+              readout.getPixelAt(readoutX + 4, readoutY + 4) == look::automationControlFill &&
+              readout.getPixelAt(readoutX + 4, readoutY + 1) == look::ink,
+          "a dragged 0 dB breakpoint shows two decimals in a light box with a dark border");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, second, atZero, left));
+    check(undoStep() == baseline, "cancelling the readout drag leaves the same Undo history");
+
+    // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
     const juce::Point<float> below{first.x, body->bottom + 40.f};
     canvas.mouseDown(pressAt(canvas, first, left));
     canvas.mouseDrag(dragAt(canvas, first, below, left));
+    check(canvas.automationValueReadout() == "-inf dB", "dragging to silence reads -inf dB");
     canvas.mouseUp(dragAt(canvas, first, below, left));
     root.frame();
     const auto dragged = readPoints();
