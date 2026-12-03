@@ -31,11 +31,18 @@ std::int64_t dataVersion(Store& store) {
 // The song's content, as the replay oracle defines it: without the view
 // state the window writes on every click (selection, scroll, transport,
 // ephemeral journal entries). The journal head is checked on its own.
-std::string contentDigest(const Store& store) {
-    const auto digest = digestProject(store);
-    const auto hash = media::blake3Bytes(std::as_bytes(std::span(digest.text.data(), digest.text.size())));
+// One read transaction gives the digest and the data_version it belongs to;
+// a table that cannot be read throws.
+struct ContentSnapshot {
+    std::int64_t version = 0;
+    std::string content;
+};
+ContentSnapshot contentSnapshot(const Store& store) {
+    const auto snapshot = digestProjectSnapshot(store);
+    const auto& text = snapshot.digest.text;
+    const auto hash = media::blake3Bytes(std::as_bytes(std::span(text.data(), text.size())));
     if (!hash) throw std::runtime_error("cannot fingerprint the background render project");
-    return hash.hex;
+    return {snapshot.dataVersion, hash.hex};
 }
 
 }  // namespace
@@ -98,10 +105,22 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
         // It changes on any write, a click's view state included, so a changed
         // version is settled by comparing the content digest.
         std::unique_ptr<Store> source;
-        std::int64_t version = 0;
+        // Refreshed when a digest proves a newer version holds the same song,
+        // so later checks after one click compare the version alone again.
+        mutable std::int64_t version = 0;
         std::string content;
-        [[nodiscard]] bool unchanged() const {
-            return source && (dataVersion(*source) == version || contentDigest(*source) == content);
+        // Any failure to read counts as a change: the render is refused.
+        [[nodiscard]] bool unchanged() const noexcept {
+            try {
+                if (!source) return false;
+                if (dataVersion(*source) == version) return true;
+                const auto now = contentSnapshot(*source);
+                if (now.content != content) return false;
+                version = now.version;
+                return true;
+            } catch (...) {
+                return false;
+            }
         }
     };
     struct MemberCapture {
@@ -134,16 +153,18 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
                 auto source = Store::open(sourcePath, error, true);
                 if (!source || error != StoreError::Ok)
                     throw std::runtime_error(std::string("open background render project: ") + toString(error));
-                capture.version = dataVersion(*source);
-                capture.content = contentDigest(*source);
+                auto captured = contentSnapshot(*source);
+                capture.version = captured.version;
+                capture.content = std::move(captured.content);
                 capture.project = render::PinnedProject::capture(*source);
                 if (media::readFileIdentity(sourcePath, pathError) != capture.identity)
                     throw std::runtime_error("the background render project was replaced during capture");
-                if (const auto after = dataVersion(*source); after != capture.version) {
-                    // Read the version first: a write after it shows in the digest.
-                    if (contentDigest(*source) != capture.content)
+                if (dataVersion(*source) != capture.version) {
+                    // The version and digest of one snapshot settle it.
+                    const auto after = contentSnapshot(*source);
+                    if (after.content != capture.content)
                         throw std::runtime_error("the background render project changed during capture");
-                    capture.version = after;
+                    capture.version = after.version;
                 }
                 capture.source = std::move(source);
             } catch (...) { at->second.failure = std::current_exception(); }

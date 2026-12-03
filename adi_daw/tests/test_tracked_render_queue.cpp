@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/render_jobs.hpp"
+#include "adi/digest.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/render/background_budget.hpp"
@@ -365,6 +366,82 @@ void viewStateKeepsRenderFresh() {
                              : "a selection written while rendering does not refuse the render");
     }
 }
+
+// After one click the first check digests the song, finds it unchanged and
+// takes the new data_version as current: later checks compare the version
+// alone instead of digesting the whole song again.
+void oneClickDigestsOnce() {
+    test::TempDirectory temp("tracked_render", "one_click");
+    const auto path = temp.path() / "project.adi";
+    StoreError error{};
+    auto store = Store::createEmpty(path, error);
+    require(store && error == StoreError::Ok, "open the one-click fixture");
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Song',48000);"
+                     "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                     "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(9,'master','Main',0);");
+    const auto output = temp.path() / "out";
+    std::filesystem::create_directory(output);
+    control::JobBook book;
+    control::TrackedRenderQueue queue(book);
+    render::Job job;
+    job.project = path;
+    job.directory = output;
+    job.nameTemplate = "one-click";
+    job.endSample = 1024;
+    job.session = {2, 48000, 64};
+    const auto receipt = queue.enqueue("owner", store->projectUuid(), std::move(job));
+    require(receipt.has_value(), "queue a preview for the one-click check");
+    bool clicked = false;
+    const auto before = projectSnapshotDigestsTaken();
+    render::Control renderControl;
+    renderControl.progress = [&](render::JobId, std::uint64_t written, std::uint64_t) {
+        if (written == 0 || clicked) return;
+        clicked = true;
+        store->db().exec("INSERT INTO session_state(key,value) VALUES('ui.selection','{\"clips\":[1]}') "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+    };
+    std::async(std::launch::async, [&] {
+        require(render::lowerCurrentWorkerPriority(), "lower priority for the one-click fixture");
+        queue.run({}, std::move(renderControl));
+    }).get();
+    const auto digests = projectSnapshotDigestsTaken() - before;
+    const auto completed = book.get("owner", receipt->id);
+    require(clicked && completed && completed->state == control::JobState::Completed,
+            "a render with one click in the window completes");
+    require(digests == 2, "one click costs one digest after the capture's: the checks after it compare the version");
+}
+
+// A digest that cannot read the song throws rather than leaving tables out,
+// so the freshness check counts it as a change.
+void unreadableSnapshotThrows() {
+    test::TempDirectory temp("tracked_render", "unreadable");
+    const auto path = temp.path() / "project.adi";
+    StoreError error{};
+    auto writer = Store::createEmpty(path, error);
+    require(writer && error == StoreError::Ok, "open the unreadable-digest fixture");
+    writer->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Song',48000)");
+    // A rollback journal, so a writer's exclusive lock keeps every reader out.
+    require(writer->db().execAndGet("PRAGMA journal_mode=DELETE").getString() == "delete",
+            "the unreadable-digest fixture leaves WAL mode");
+    auto reader = Store::open(path, error, true);
+    require(reader && error == StoreError::Ok, "open a reader on the fixture");
+    const auto readable = digestProjectSnapshot(*reader);
+    require(readable.digest.tableCount > 0 && readable.digest.text == digestProject(*reader).text,
+            "the snapshot digest matches the oracle's digest");
+    reader->db().setBusyTimeout(0);
+    writer->db().exec("BEGIN EXCLUSIVE");
+    bool threw = false;
+    try {
+        (void)digestProjectSnapshot(*reader);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    writer->db().exec("COMMIT");
+    require(threw, "a snapshot digest that cannot read the song throws instead of returning a partial digest");
+    reader->db().setBusyTimeout(5000);
+    require(digestProjectSnapshot(*reader).digest.text == readable.digest.text,
+            "the snapshot digest reads again once the song is readable");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -374,6 +451,8 @@ int main(int argc, char** argv) {
         if (argument != "--raw-sql-native-sync-only") rawSqlFreshness();
         if (argument != "--raw-sql-freshness-only") rawSqlFreshness(true);
         if (argument.empty()) viewStateKeepsRenderFresh();
+        if (argument.empty()) oneClickDigestsOnce();
+        if (argument.empty()) unreadableSnapshotThrows();
         std::puts("PASS -- tracked render ownership, cancellation, start revision and stale refusal");
         return 0;
     } catch (const std::exception& exception) {
