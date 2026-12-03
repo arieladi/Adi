@@ -132,6 +132,10 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     BracePart brace_ = BracePart::None;
     std::int64_t braceGrab_ = 0;
     LoopRange braceFrom_, braceTo_;
+    // The press has moved past the shared drag threshold (movedPastSlop): a locator, the brace or a
+    // marker moves only then, and a press that never did is a click, however long it was held.
+    bool pressMoved_ = false;
+    bool pressMoved(const juce::MouseEvent &e) noexcept { return pressMoved_ = pressMoved_ || movedPastSlop(e); }
 };
 // The beat-time ruler (Live 12 manual 6.1): bars-beats-sixteenths; drag sideways
 // scrolls, vertically zooms; a double-click zooms to the selection, or out to the
@@ -455,6 +459,10 @@ class ArrangementCanvas final : public juce::Component,
     bool curvePress_ = false;
     bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
     bool clipMoveStarted_ = false; // a clip press has moved past the drag threshold: the clips follow
+    // The press has moved past the shared drag threshold (movedPastSlop) at some point: from then on it is
+    // a drag, and a press that never did is a click, however long it was held.
+    bool pressMoved_ = false;
+    bool pressMoved(const juce::MouseEvent &e) noexcept { return pressMoved_ = pressMoved_ || movedPastSlop(e); }
     // The point the last click on the line added, while nothing has been committed since: the second
     // click of a double-click there takes it back instead of deleting it as a second step.
     struct CurveAdd {
@@ -878,12 +886,18 @@ class FadeEditorPanel final : public juce::Component {
     engine::FadeShape shape_; // the side shown, as edited
     // Each side as the editor opened on it, and as edited so far (the side shown is in shape_).
     std::array<engine::FadeShape, 2> starts_, sides_;
+    // A side given a shape from a tile: written to every clip whose shape differs, even when the first
+    // clip, where the editor started, already had it.
+    std::array<bool, 2> chosen_{};
     bool opened_ = false;
     std::optional<std::size_t> dragging_;
     bool bending_ = false;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     double tensionFrom_ = 0, bendSign_ = 1;
     float fromY_ = 0;
     engine::FadeShape startingShape(bool in) const;
+    // The shape a clip's fade plays, as the editor shows it.
+    static engine::FadeShape shapeOf(const engine::ClipNode &, bool in);
     double valueAt(double position) const;
     double positionAt(float x) const;
 };

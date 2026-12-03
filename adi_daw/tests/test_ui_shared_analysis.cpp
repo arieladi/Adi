@@ -8,6 +8,7 @@
 #include "../src/juce/ui_mix_analysers.hpp"
 #include "ui_fake_peer.hpp"
 #include "ui_picture_compare.hpp"
+#include "adi/dsp/spectrum.hpp"
 #include "adi/engine/main_loudness.hpp"
 #include "adi/ui/snapshot_reader.hpp"
 #include <algorithm>
@@ -17,6 +18,8 @@
 #include <memory>
 #include <limits>
 #include <numbers>
+#include <random>
+#include <span>
 #include <vector>
 
 using adi::engine::ScopePoint;
@@ -50,6 +53,9 @@ struct SharedSpectrumViewTestAccess {
     static auto pollCompactCursor(SharedSpectrumView &view, juce::Point<float> at) {
         view.updateSpectrumCursorPosition(at);
         return view.spectrumCursorPosition_ ? view.spectrumCursorReading(*view.spectrumCursorPosition_) : std::nullopt;
+    }
+    static auto compactPeak(std::span<const float> bins, double sampleRate, std::int32_t fftSize, double hz) {
+        return SharedSpectrumView::compactPeak(bins, sampleRate, fftSize, hz);
     }
 };
 }
@@ -2435,6 +2441,138 @@ void compactSpectrogramPeakReadout() {
     check(readings > 0 && worstCents <= centsBound,
           "sines at 55 Hz to 5 kHz read within 0.05 cents at 44.1 and 48 kHz from anywhere on their band");
     check(worstLevel <= levelBound, "the locked readout gives the sine's own level, corrected for scalloping");
+
+    // The review of 4 December: the readout must never claim a pitch that is not there. One column of the
+    // analyser's own 1,024-point Hann spectrum at 48 kHz, read where the Info box reads it.
+    constexpr double rate = 48000.;
+    adi::dsp::Spectrum spectrum(fft, adi::dsp::Window::Hann);
+    std::vector<float> magnitudes(static_cast<std::size_t>(spectrum.bins())), column(magnitudes.size());
+    std::vector<float> frame(static_cast<std::size_t>(fft));
+    const auto readAt = [&](double hz) {
+        spectrum.analyse(frame, magnitudes);
+        std::transform(magnitudes.begin(), magnitudes.end(), column.begin(), adi::dsp::toDbfs);
+        return Access::compactPeak(column, rate, fft, hz);
+    };
+    const auto fill = [&](auto &&sample) {
+        for (std::size_t i = 0; i < frame.size(); ++i) frame[i] = static_cast<float>(sample(static_cast<double>(i)));
+    };
+    const auto sineAt = [=](double hz, double level, double phase) {
+        return [=](double i) { return level * std::sin(2. * std::numbers::pi * hz * i / rate + phase); };
+    };
+    const auto centsFrom = [](double hz, double to) { return std::abs(1200. * std::log2(hz / to)); };
+    // A slope is no sine: 3.1's ramp from 0 to 0.5 read 2.34 Hz at +4.08 dBFS.
+    bool slopes = true;
+    for (const auto &ends : std::array<std::pair<double, double>, 4>{{{0., .5}, {.5, 0.}, {-.3, .3}, {0., .05}}}) {
+        const auto from = ends.first, to = ends.second;
+        fill([&](double i) { return from + (to - from) * i / static_cast<double>(fft); });
+        for (const double hz : {20., 50., 100.}) slopes = slopes && !readAt(hz);
+    }
+    fill([](double) { return .3; });
+    check(slopes && !readAt(50.), "a ramp, either way, and a DC offset alone read no peak");
+    // A DC offset beside a low sine (3.2: 55 Hz at -6 dBFS with an offset of 0.1 read 58.74 Hz): the offset's
+    // bins are left out, so the sine reads as it is.
+    double worstOffsetCents = 0., worstOffsetLevel = 0.;
+    bool offsetLocked = true;
+    for (const auto &withOffset : std::array<std::pair<double, double>, 4>{{{55., .1}, {55., -.03}, {110., .1}, {82.4, -.1}}})
+        for (int i = 0; i < 8; ++i) {
+            const auto hz = withOffset.first, offset = withOffset.second;
+            const auto tone = sineAt(hz, .5, .3 + .8 * i);
+            fill([&](double n) { return tone(n) + offset; });
+            const auto reading = readAt(hz);
+            offsetLocked = offsetLocked && reading.has_value();
+            if (reading) {
+                worstOffsetCents = std::max(worstOffsetCents, centsFrom(reading->first, hz));
+                worstOffsetLevel = std::max(worstOffsetLevel, std::abs(static_cast<double>(reading->second) - 20. * std::log10(.5)));
+            }
+        }
+    std::printf("sines beside a DC offset: worst %.4f cents, %.4f dB\n", worstOffsetCents, worstOffsetLevel);
+    check(offsetLocked && worstOffsetCents <= centsBound && worstOffsetLevel <= levelBound,
+          "a low sine beside a DC offset reads its own frequency and level, within 0.05 cents and 0.05 dB");
+    // Noise. Gaussian from the raw Mersenne Twister (Box-Muller), the same on every standard library.
+    std::mt19937 noise(11);
+    const auto uniform = [&] { return (static_cast<double>(noise()) + .5) / 4294967296.; };
+    const auto gaussian = [&] {
+        const auto radius = std::sqrt(-2. * std::log(uniform()));
+        return radius * std::cos(2. * std::numbers::pi * uniform());
+    };
+    // 3.1: noise low-passed at 45 Hz (a 4th-order Butterworth, two RBJ sections). For one 21 ms window such
+    // narrow noise can be one sine to within its own fit; the readout may claim that, rarely.
+    struct Section {
+        double b0, b1, b2, a1, a2, x1, x2, y1, y2;
+        double operator()(double x) {
+            const auto y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = x; y2 = y1; y1 = y;
+            return y;
+        }
+    };
+    const auto lowPass = [&](double q) {
+        const auto w0 = 2. * std::numbers::pi * 45. / rate, alpha = std::sin(w0) / (2. * q), c = std::cos(w0), a0 = 1. + alpha;
+        return Section{(1. - c) / 2. / a0, (1. - c) / a0, (1. - c) / 2. / a0, -2. * c / a0, (1. - alpha) / a0, 0., 0., 0., 0.};
+    };
+    auto first = lowPass(.54119610), second = lowPass(1.3065630);
+    for (int i = 0; i < 8192; ++i) (void)second(first(.3 * gaussian()));
+    int rumbleClaims = 0;
+    for (int f = 0; f < 100; ++f) {
+        fill([&](double) { return second(first(.3 * gaussian())); });
+        if (readAt(45.)) ++rumbleClaims;
+    }
+    std::printf("45 Hz low-passed noise: %d of 100 windows read a pitch\n", rumbleClaims);
+    check(rumbleClaims <= 6, "noise low-passed at 45 Hz reads a pitch in at most 6 windows of 100");
+    // 3.3: white noise, read at 700 places between 20 Hz and 20 kHz.
+    int whiteClaims = 0;
+    for (int f = 0; f < 100; ++f) {
+        fill([&](double) { return .1 * gaussian(); });
+        for (int j = 0; j < 7; ++j)
+            if (readAt(20. * std::pow(1000., uniform()))) ++whiteClaims;
+    }
+    check(whiteClaims == 0, "white noise reads no pitch anywhere");
+    // 3.4: two equal tones at -12 dBFS, each at twelve phases against the other.
+    struct Pair {
+        const char *name;
+        double low, high;
+    };
+    const auto twoTones = [&](const Pair &pair, auto &&judge) {
+        for (int i = 0; i < 12; ++i) {
+            const auto one = sineAt(pair.low, .25, .3), two = sineAt(pair.high, .25, .3 + .52 * i);
+            fill([&](double n) { return one(n) + two(n); });
+            for (const double pointer : {pair.low, pair.high, std::sqrt(pair.low * pair.high)})
+                judge(readAt(pointer), pointer);
+        }
+    };
+    const auto semitones = [](double hz, int steps) { return hz * std::exp2(steps / 12.); };
+    // Two tones a lobe or more apart: each read at its own pointer, its own frequency and level.
+    for (const Pair pair : {Pair{"a fifth from 220 Hz", 220., semitones(220., 7)}, Pair{"a fifth from 440 Hz", 440., semitones(440., 7)},
+                            Pair{"a major third from 440 Hz", 440., semitones(440., 4)},
+                            Pair{"a minor third from 1 kHz", 1000., semitones(1000., 3)}}) {
+        bool locked = true;
+        double worstCents2 = 0., worstLevel2 = 0.;
+        twoTones(pair, [&](const auto &reading, double pointer) {
+            if (pointer != pair.low && pointer != pair.high) return; // the middle may read either
+            locked = locked && reading.has_value();
+            if (!reading) return;
+            worstCents2 = std::max(worstCents2, centsFrom(reading->first, pointer));
+            worstLevel2 = std::max(worstLevel2, std::abs(static_cast<double>(reading->second) - 20. * std::log10(.25)));
+        });
+        std::printf("  %s: worst %.3f cents, %.3f dB\n", pair.name, worstCents2, worstLevel2);
+        if (!locked || worstCents2 > 1. || worstLevel2 > .1) std::printf("  two tones not locked: %s\n", pair.name);
+        check(locked && worstCents2 <= 1. && worstLevel2 <= .1,
+              "two separable tones each read at their own pointer, within a cent and 0.1 dB");
+    }
+    // A minor third from 440 Hz is under two bins apart: each pointer reads its own tone or no peak.
+    bool ownOrNone = true;
+    const Pair third{"a minor third from 440 Hz", 440., semitones(440., 3)};
+    twoTones(third, [&](const auto &reading, double pointer) {
+        if (reading && (pointer == third.low || pointer == third.high))
+            ownOrNone = ownOrNone && centsFrom(reading->first, pointer) <= 3.;
+    });
+    check(ownOrNone, "a minor third from 440 Hz reads each tone at its pointer, or no peak, never the other or a middle");
+    // Two tones within the window's resolution: no middle pitch is made up.
+    for (const Pair pair : {Pair{"a semitone from 440 Hz", 440., semitones(440., 1)}, Pair{"440 and 460 Hz", 440., 460.}}) {
+        bool none = true;
+        twoTones(pair, [&](const auto &reading, double) { none = none && !reading; });
+        if (!none) std::printf("  a middle pitch read: %s\n", pair.name);
+        check(none, "a semitone, or a unison 20 Hz apart, reads no peak rather than a pitch between them");
+    }
 }
 
 void classicScopeSurface() {
