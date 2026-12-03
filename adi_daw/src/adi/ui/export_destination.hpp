@@ -20,6 +20,11 @@ struct ConfirmedExportDestination {
 struct ExportDestinationHooks {
     std::error_code (*createRecoveryLink)(const std::filesystem::path& existing,
                                           const std::filesystem::path& link) = nullptr;
+    // Replaces the exclusive rename that restores a private copy. Refusing it
+    // as unsupported takes the path of a volume without RENAME_NOREPLACE /
+    // RENAME_EXCL: check the name is free, then a plain rename (reported).
+    std::error_code (*restoreRename)(const std::filesystem::path& copy,
+                                     const std::filesystem::path& destination) = nullptr;
 };
 
 // One app export, possibly several files. Render into private folders first.

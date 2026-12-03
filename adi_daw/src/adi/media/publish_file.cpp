@@ -515,6 +515,20 @@ std::error_code classicReplace(const fs::path& source, const fs::path& target) n
     return error;
 #endif
 }
+// After the caller saw the target absent. Windows' plain rename still refuses
+// an existing name; a POSIX rename would replace one arriving in the window.
+std::error_code renameChecked(const fs::path& source, const fs::path& target) noexcept {
+#if defined(_WIN32)
+    if (MoveFileExW(source.c_str(), target.c_str(), 0)) return {};
+    const auto error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return std::make_error_code(std::errc::file_exists);
+    return {static_cast<int>(error), std::system_category()};
+#else
+    std::error_code error;
+    fs::rename(source, target, error);
+    return error;
+#endif
+}
 PublishResult publishedResult(const fs::path& target,const FileIdentity& identity,
                               std::error_code (*sync)(const fs::path&)=nullptr) {
     PublishResult result{PublishStatus::published,false,{}};result.identity=identity;
@@ -954,6 +968,10 @@ std::error_code syncPublishedDirectory(const fs::path& path) noexcept {
     if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
     return syncFolder(path);
 }
+std::error_code syncPublishedFile(const fs::path& path) noexcept {
+    if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
+    return syncStaged(path);
+}
 std::error_code removePublishedFile(const fs::path& path,const FileIdentity& expected) noexcept {
     if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
 #if defined(_WIN32)
@@ -1209,6 +1227,26 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         if (!error) return publishedResult(target,*identity,hooks.syncDirectory);
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if (error == std::errc::file_exists) return {PublishStatus::exists, false, error.message()};
+        if(policy==PublishPolicy::CheckedRenameFallback) {
+            if(!unsupportedRename(error))return {PublishStatus::failed,false,"exclusive rename: "+error.message()};
+            // exFAT, FAT32 and some SMB or FUSE volumes have no exclusive
+            // rename. Check the name is still free right before a plain one.
+            if(!sameStage())return {PublishStatus::failed,false,"staging file changed before checked rename"};
+            std::error_code occupiedError;
+            const auto occupied=fs::symlink_status(target,occupiedError);
+            if(occupied.type()!=fs::file_type::not_found) {
+                if(occupied.type()==fs::file_type::none)
+                    return {PublishStatus::failed,true,"inspect destination: "+occupiedError.message()};
+                return {PublishStatus::exists,true,"destination exists"};
+            }
+            if(hooks.stop.stop_requested())return {PublishStatus::cancelled,true,{}};
+            const auto plain=renameChecked(source,target);
+            if(plain==std::errc::file_exists)return {PublishStatus::exists,true,plain.message()};
+            if(plain)return {PublishStatus::failed,true,"checked rename: "+plain.message()};
+            auto result=publishedResult(target,*identity,hooks.syncDirectory);
+            result.usedFallback=true;
+            return result;
+        }
         if(policy==PublishPolicy::AtomicOnly)return {PublishStatus::failed,false,"atomic publication: "+error.message()};
         if(!sameStage())return {PublishStatus::failed,false,"staging file changed before copy fallback"};
         copying = true;

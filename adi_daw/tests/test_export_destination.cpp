@@ -297,9 +297,64 @@ std::error_code refuseHardLink(const fs::path&, const fs::path&) {
     return std::make_error_code(std::errc::operation_not_supported);
 }
 
+std::error_code refuseExclusiveRename(const fs::path&, const fs::path&) {
+    return std::make_error_code(std::errc::operation_not_supported);
+}
+
+std::error_code arriveThenRefuseExclusiveRename(const fs::path&, const fs::path& destination) {
+    write(destination, "someone else's file");
+    return std::make_error_code(std::errc::invalid_argument);
+}
+
+void restoreWithoutExclusiveRename(bool arrival) {
+    // The same volumes often refuse RENAME_NOREPLACE / RENAME_EXCL as well
+    // (EOPNOTSUPP or EINVAL). Cancel still restores the former export, never
+    // over a file someone else saved at that name, and says how it restored.
+    adi::ui::ExportDestinationHooks hooks;
+    hooks.createRecoveryLink = refuseHardLink;
+    hooks.restoreRename = arrival ? arriveThenRefuseExclusiveRename : refuseExclusiveRename;
+    adi::test::TempDirectory tmp("export_destination", arrival ? "no-rename-arrival" : "no-rename-cancel");
+    const auto target = tmp.path() / "Song.wav";
+    const auto trash = tmp.path() / "trash.wav";
+    write(target, "former export");
+    fs::last_write_time(target, fs::file_time_type::clock::now() - std::chrono::hours(3));
+    const auto mtime = fs::last_write_time(target);
+    const auto approved = confirmExportDestination(target);
+    std::vector jobs{exactJob(target)};
+    ExportDestinationTransaction delivery(tmp.path(), hooks);
+    const bool prepared = !refused([&] {
+        delivery.prepare(jobs, approved, [&](const fs::path& path, const adi::media::FileRevision&) {
+            fs::rename(path, trash);
+            return true;
+        });
+    });
+    check(prepared && !fs::exists(target), "without hard links or exclusive rename the former export goes to Trash");
+    if (!prepared)
+        return;
+    auto files = std::vector{staged(jobs.front(), "Song.wav", "new export")};
+    std::stop_source stop;
+    stop.request_stop();
+    check(refused([&] { (void)delivery.publish(files, stop.get_token()); }),
+          "without exclusive rename a cancelled export publishes nothing");
+    const auto warning = delivery.rollback();
+    if (arrival) {
+        check(contents(target) == "someone else's file" && warning.find("could not be restored") != warning.npos &&
+                  hasStage(tmp.path()),
+              "the checked restore never overwrites a file saved at the name, and keeps the recovery copy");
+    } else {
+        check(contents(target) == "former export" && fs::last_write_time(target) == mtime &&
+                  warning.find("could not be restored") == warning.npos && !hasStage(tmp.path()),
+              "without exclusive rename Cancel restores the former export from its private copy");
+        check(warning.find("plain rename") != warning.npos,
+              "the restore reports that it used the non-atomic rename");
+    }
+}
+
 void replacementWithoutHardLinks() {
     // exFAT, FAT32 and many SMB shares refuse hard links. Replacing an export
     // there still works, and a cancelled export still brings the old one back.
+    restoreWithoutExclusiveRename(false);
+    restoreWithoutExclusiveRename(true);
     adi::ui::ExportDestinationHooks noLinks;
     noLinks.createRecoveryLink = refuseHardLink;
     for (const bool cancel : {true, false}) {
