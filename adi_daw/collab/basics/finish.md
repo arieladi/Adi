@@ -137,12 +137,16 @@ The Linux GCC focused run passed time edits (413 checks), core splice (1,320), a
 
 The first offscreen shell diagnostic ran 6,851 checks. All new automation checks passed. Its three failures were inherited linear-dB assertions for a send midpoint and two actions on the same Volume breakpoint in an added lane. The final commit updates those positions. The relinked offscreen diagnostic then passed 6,852/6,852 checks. It used the local headless core archive while the standard window build was rebuilding its own archive. Clang 19 syntax checks passed for all 17 changed C++ translation units, including the corrected shell fixture.
 
-The current hosted builds are scheduled at the exact head. Windows and Linux are building. GitHub has queued the macOS runner and has not produced a log for that job yet. [DAW CI](https://github.com/arieladi/Adi/actions/runs/47204540875) · [Step 7 UI, MSVC and macOS](https://github.com/arieladi/Adi/actions/runs/47204540306)
+The exact-head Linux GCC/Pd window build passed 27/27 Step 7 suites in 142.37 seconds with warnings as errors. The separately registered native Save As probe passed 1/1 under Xvfb in 0.95 seconds.
+
+The current hosted builds are scheduled at the exact head. Windows and Linux are building. [DAW CI](https://github.com/arieladi/Adi/actions/runs/47204540875) · [Step 7 UI, MSVC and macOS](https://github.com/arieladi/Adi/actions/runs/47204540306)
 
 Follow-ups after the seven row commits retain the fader scale during simplification, keep explicit point insertion on double-click, preserve a trimmed Hold and keep the existing floor rule for quiet points sharing the fader's bottom height. On a rise from silence to a point above the lowest mark, the open segment approaches −60 dB at the bottom. This is where the mixer scale ends. The point itself still plays its stored value.
+
+GitHub cancelled macOS Step 7 before any steps ran. The raw-log download returned Forbidden from the redirected host `productionresultssa12.blob.core.windows.net`, and GitHub refused the job-only retry. The repository's mac-probe is queued with JUCE, hardened libc++ and warnings as errors, for the shell and both affected engine suites. [Cancelled macOS Step 7 job](https://github.com/arieladi/Adi/actions/runs/47204540306/job/144605152028) · [macOS probe](https://github.com/arieladi/Adi/actions/runs/47207533762)
 
 Live's ruler behavior during transient breakpoint drags has no measurement in the supplied reference. Ticks follow stored points and refresh at commit. If Win measures moving ticks, the point draft positions already used to paint the envelope can supply the ruler as well. The transform handles keep their existing hover behavior. The supplied figures do not establish whether Live shows them with the pointer away from the range.
 
 ### Resume
 
-The seven implementations and the focused repairs are on the published chain. The full Linux builds log to `/tmp/adi-automation-headless-full-build.log` and `/tmp/adi-automation-ui-full-build.log`. Each build runs its suite when compilation completes. Collect the MSVC /W4 /WX and macOS results on the exact final head. Check the macOS log and record any Cloud access denial here. Repair any failed checks before landing.
+The seven implementations and the focused repairs are on the published chain. The full Linux headless build continues with four jobs in `/tmp/adi-automation-headless-full-build-resume.log`. It runs all 388 registered tests after compilation. The Linux window proof is complete. Collect the MSVC /W4 /WX and macOS results on the exact final head. Check the macOS log and record any Cloud access denial here. Repair any failed checks before landing.
