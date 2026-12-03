@@ -32228,8 +32228,22 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     select();
     const juce::Point<float> corner{x(5 * bar / 2), body->top};
     const auto skewedCorner = corner.translated(0.f, 20.f);
+    canvas.mouseMove(pressAt(canvas, corner.translated(0.f, 1.f)));
+    const auto cornerPixel = corner.roundToInt();
+    check(renderedPixel(canvas, cornerPixel + juce::Point<int>{0, 1}) == look::automationControlFill &&
+              renderedPixel(canvas, cornerPixel + juce::Point<int>{3, 0}) != look::automationControlFill,
+          "the selection corner is a light square edged in dark ink");
     press(corner);
     drag(corner, skewedCorner);
+    const juce::Point<float> opposite{x(bar / 2), body->scaleBottom};
+    const auto preview = (opposite + skewedCorner) / 2.f;
+    const auto image = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    const auto previewPixel = (preview * 2.f).roundToInt();
+    bool diagonal = false;
+    for (int offset = -1; offset <= 1; ++offset)
+        diagonal = diagonal || image.getPixelAt(previewPixel.x, previewPixel.y + offset) == look::ink;
+    check(renderedPixel(canvas, skewedCorner.roundToInt()) == look::ink && diagonal,
+          "the dragged corner fills dark and a thin diagonal reaches the opposite corner");
     release(corner, skewedCorner);
     const auto skewed = readPoints();
     check(undoStep() != baseline && geometry.selection.end == 5 * bar / 2 &&

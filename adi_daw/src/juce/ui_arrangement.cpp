@@ -34,6 +34,7 @@
 #include <cmath>
 #include <iterator>
 #include <algorithm>
+#include <numeric>
 #include <limits>
 #include <map>
 #include <span>
@@ -5794,6 +5795,14 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
     if (!bounds)
         return;
     g.setColour(look::handleChosen);
+    const auto paintHandle = [&](juce::Point<float> at, bool pressed) {
+        const auto marker = juce::Rectangle<float>(kAutomationTransformHandleSize, kAutomationTransformHandleSize)
+                                .withCentre(at);
+        g.setColour(pressed ? look::ink : look::automationControlFill);
+        g.fillRect(marker);
+        g.setColour(look::ink);
+        g.drawRect(marker, 1.f);
+    };
     if (automationTransformDrag_) {
         const auto &drag = *automationTransformDrag_;
         if (drag.cancelled || drag.generation != view.root.committedGeneration() ||
@@ -5812,6 +5821,17 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
         outline.lineTo(x0, y(0));
         outline.closeSubPath();
         g.strokePath(outline, juce::PathStrokeType(1.f));
+        const auto midpoint = [](float first, float last) { return std::midpoint(first, last); };
+        const std::array<juce::Point<float>, 8> handles{{
+            {x0, y(1)}, {midpoint(x0, x1), midpoint(y(1), y(3))}, {x1, y(3)}, {x1, midpoint(y(2), y(3))},
+            {x1, y(2)}, {midpoint(x0, x1), midpoint(y(0), y(2))}, {x0, y(0)}, {x0, midpoint(y(0), y(1))},
+        }};
+        const auto active = static_cast<std::size_t>(drag.handle);
+        if (active % 2 == 0 && (drag.values[0] != drag.values[2] || drag.values[1] != drag.values[3])) {
+            g.setColour(look::ink);
+            g.drawLine({handles[active], handles[(active + 4) % handles.size()]}, 1.f);
+        }
+        paintHandle(handles[active], true);
         return;
     }
     const auto box = automationTransformBox(*bounds);
@@ -5822,7 +5842,6 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
     g.reduceClipRegion(0, 0, getWidth(), juce::roundToInt(bounds->visibleBottom + kAutomationTransformHandleSize));
     g.drawRect(box, 1.f);
     const auto handles = automationTransformHandles(*bounds);
-    const auto hovered = automationTransformHandleAt(*bounds, *automationTransformHover_);
     for (std::size_t i = 0; i < handles.size(); ++i) {
         const auto handle = static_cast<AutomationTransformHandle>(i);
         if (bounds->target.second.stepped && handle != AutomationTransformHandle::Left &&
@@ -5830,12 +5849,7 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
             continue;
         if (handles[i].y > bounds->visibleBottom)
             continue;
-        const auto marker = juce::Rectangle<float>(kAutomationTransformHandleSize, kAutomationTransformHandleSize)
-                                .withCentre(handles[i]);
-        g.setColour(hovered == handle ? look::handleChosen : look::panel);
-        g.fillRect(marker);
-        g.setColour(look::handleChosen);
-        g.drawRect(marker, 1.f);
+        paintHandle(handles[i], false);
     }
 }
 
