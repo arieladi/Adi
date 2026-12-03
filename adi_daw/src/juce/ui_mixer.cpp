@@ -44,7 +44,7 @@ const juce::var kAccentButtonLit{juce::String("accent")}, kValueButtonLit{juce::
 // Live's fader runs from -inf to +6 dB; ADI's bottom stop is -inf. What the bottom stop writes is
 // silence as the format defines it, at or below -150 dB (SPEC §6.9), never the -70 dB it stands
 // on: -70 dB is quiet, not silent.
-constexpr double kFloorDb = -70, kTopDb = 6, kSilenceDb = -150;
+constexpr double kFloorDb = engine::kFaderFloorDb, kTopDb = 6, kSilenceDb = -150;
 double writtenVolume(double db) noexcept { return db <= kFloorDb ? kSilenceDb : db; }
 std::optional<double> levelValue(juce::String text, double floor) {
     text = text.trim().toLowerCase();
@@ -65,10 +65,6 @@ std::optional<double> panValue(juce::String text) {
         return std::nullopt;
     return (left ? -std::abs(*parsed) : right ? std::abs(*parsed) : *parsed) / 50;
 }
-// Live 11's meter, measured: +6 dB at the top, then 0, -12, -24, -36, -48 and -60 dB
-// at these depths; the scale is wider near 0 dB, as Live's.
-constexpr std::array<std::pair<double, double>, 7> kScale{
-    {{6, 0}, {0, .06}, {-12, .28}, {-24, .5}, {-36, .71}, {-48, .87}, {-60, 1}}};
 // One of Live's In/Out choosers: the shared chooser (language.png part D), its label and its arrow.
 // A dimmed one keeps its label dim; an empty one has no arrow: the button's box alone.
 void drawChooser(juce::Graphics &g, juce::Rectangle<float> r, const juce::String &label, bool enabled) {
@@ -176,28 +172,6 @@ std::optional<Monitor> monitorCellAt(juce::Rectangle<float> box, juce::Point<int
     return std::nullopt;
 }
 } // namespace
-double meterDepth(double db) noexcept {
-    if (db >= kScale.front().first)
-        return 0;
-    for (std::size_t i = 1; i < kScale.size(); ++i)
-        if (db >= kScale[i].first) {
-            const auto [db0, d0] = kScale[i - 1];
-            const auto [db1, d1] = kScale[i];
-            return d0 + (db - db0) / (db1 - db0) * (d1 - d0);
-        }
-    return 1;
-}
-double meterLevel(double depth) noexcept {
-    if (depth <= 0)
-        return kScale.front().first;
-    for (std::size_t i = 1; i < kScale.size(); ++i)
-        if (depth <= kScale[i].second) {
-            const auto [db0, d0] = kScale[i - 1];
-            const auto [db1, d1] = kScale[i];
-            return db0 + (depth - d0) / (d1 - d0) * (db1 - db0);
-        }
-    return kFloorDb;
-}
 PeakHold::PeakHold() : juce::Button("Peak Level") {
     setTitle("Peak Level");
     setTooltip("The highest peak since you last clicked here. Click to reset it.");
@@ -253,7 +227,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         volume.setNormalisableRange(juce::NormalisableRange<double>(
             kFloorDb, kTopDb,
             // The foot is the floor itself, so the fader reaches silence and -70 maps back to the foot.
-            [](double, double, double proportion) { return proportion <= 0 ? kFloorDb : meterLevel(1 - proportion); },
+            [](double, double, double proportion) { return engine::faderLevel(1 - proportion); },
             [](double, double, double db) { return 1 - meterDepth(db); }));
     else {
         volume.setRange(kFloorDb, kTopDb, .01);

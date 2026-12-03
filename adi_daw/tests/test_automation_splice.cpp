@@ -371,9 +371,9 @@ void faderFloor() {
         });
         return found == splice.knots.end() ? std::numeric_limits<double>::quiet_NaN() : found->knot.point.value;
     };
-    check(plan.ok && guardValue(plan, 0) == -52.5 && guardValue(plan, 1) == -35.0 && plain.ok &&
+    check(plan.ok && near(guardValue(plan, 0), -40.125) && near(guardValue(plan, 1), -180.0 / 7.0) && plain.ok &&
               guardValue(plain, 0) == -112.5,
-          "floor: the cuts take -52.5 and -35 dB, the values played there (-112.5 dB with no floor)");
+          "floor: the cuts take -40.125 and about -25.71 dB, the values played there (-112.5 dB with no floor)");
     bool outside = plan.ok;
     if (plan.ok) {
         auto before = program(old, -150.0), after = program(plan, -150.0);

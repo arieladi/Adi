@@ -600,19 +600,32 @@ off  size  type  field
 A point's `curve` and `tension` shape the segment to the next point with
 §6.3.2's formulas, the same for automation as for note expression.
 
-**A fader's lane has a floor (since 3 December 2026).** A track's `volume` lane
-and a send's `gain_db` lane (§6.9), in `real` dB, draw their foot at −70 dB,
-the lowest level the fader and the send knob show above silence (at or below
-−150 dB, §6.9). Between a point at or below −70 dB and a point above it, a
-reader **MUST** evaluate the segment with −70 dB in place of the lower value:
-rising, v(x) = −70 + (v1 + 70)·u(x, t) for 0 < x < 1, and the mirror falling.
-Both points keep their stored values at x = 0 and x = 1, and a hold, a segment
-with neither point above −70 dB, and every other lane are evaluated as §6.3.2
-says. A trimmed segment (§9.2's `automation_segment_ranges`) applies the rule
-to its `source_first` and `source_last`. So the line drawn on the lane, whose
-foot is −70 dB, is the line played: a point dragged to the foot is silence,
-and the segment from it rises from −70 dB at once, as Live 12's does from
-−inf, rather than staying under the floor for part of its length.
+**A fader's lane uses the mixer scale and has a floor (since 3 December
+2026).** A track's `volume` lane and a send's `gain_db` lane (§6.9), in
+`real` dB, use the mixer's piecewise-linear meter scale:
+
+| dB | +6 | 0 | −12 | −24 | −36 | −48 | −60 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Depth from the mixer scale's top | 0 | .06 | .28 | .50 | .71 | .87 | 1 |
+
+Values above and below the scale map to its nearest end. The send lane shows
+the part from 0 dB to the foot across its full height. The fader's bottom
+stop is −70 dB. A point written at the stop stores silence (−150 dB, §6.9).
+
+For the open part of a non-hold segment between different depths, a reader
+**MUST** calculate the depth d(x) = d0 + (d1 − d0)·u(x, t) with §6.3.2's
+curve, then convert that depth back to dB with the scale above. A rise from
+the foot therefore leaves the bottom immediately. Both endpoints still play
+their exact stored values. Holds, segments whose points share the same
+depth, and other lanes use §6.3.2 directly. A trimmed segment (§9.2's
+`automation_segment_ranges`) applies the rule to its `source_first` and
+`source_last`.
+
+Existing songs keep their points, curves, timing, and format version. Volume
+and send points appear at the mixer's heights. Between points on different
+depths, playback now follows the drawn curve on this scale. For example, a
+linear segment from silence to 0 dB now plays about −25.71 dB halfway
+through, where the earlier floor rule played −35 dB.
 
 `automation_lanes.value_domain` declares whether `value` is `normalized`
 (0.0–1.0, what a plugin API speaks), `real` (dB, Hz, ms — what a human reads), or

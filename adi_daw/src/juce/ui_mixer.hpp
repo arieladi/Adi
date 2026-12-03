@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+
+#include "adi/engine/curves.hpp"
 #include "adi/gesture_producers.hpp"
 #include "adi/ops.hpp"
 #include "adi/return_send_tap.hpp"
@@ -48,8 +50,8 @@ class PeakHold final : public juce::Button {
 };
 // Live's meter scale, measured on Live 11's mixer: how far down the meter a level in dB
 // sits, from +6 dB at the top (0) to -60 dB and below at the foot (1); and back.
-double meterDepth(double db) noexcept;
-double meterLevel(double depth) noexcept;
+using engine::meterDepth;
+using engine::meterLevel;
 // One track's mixer controls in the track's own row, as Live's Arrangement Track
 // Controls (manual 18.1), laid out as Live 11 draws them (measured 2026-10-27): the
 // In/Out column, then the Track Activator, Solo and Arm; volume and pan; one send per

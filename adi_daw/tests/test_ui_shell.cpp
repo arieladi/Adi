@@ -30751,7 +30751,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     const float barX = static_cast<float>(root.arrangement.geometry.x(textproj::kWhole));
     // With no breakpoint the line is the fader's level across the lane.
     const double level = root.automationCurrent(volumeTarget(4));
-    const float lineY = audio->scaleBottom - static_cast<float>((level + 70) / 76) * (audio->scaleBottom - audio->top);
+    const float lineY = audio->scaleBottom - static_cast<float>(automationLevel(automationRange(volumeTarget(4)), level)) * (audio->scaleBottom - audio->top);
     // A14: a click in the lane away from the line adds nothing; it selects there, as without the mode
     // (Live 12 manual 25.5.2).
     const auto titleBefore = root.undoTitle(false);
@@ -30904,7 +30904,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Redo), "and Redo moves it again");
     root.frame();
     const juce::Point<float> movedAt{twoBars, audio->bottom -
-        static_cast<float>((laneOf().data->points[0].value + 70) / 76) * (audio->bottom - audio->top)};
+        static_cast<float>(automationLevel(automationRange(volumeTarget(4)), laneOf().data->points[0].value)) * (audio->scaleBottom - audio->top)};
     if (const auto moved = canvas.automationPointAt(movedAt)) {
         const auto beforeDelete = OpJournal(document->store()).headSeq();
         const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
@@ -31815,7 +31815,7 @@ void groupAutomation(AppCommands &commands, const std::filesystem::path &dir) {
         if (body == bodies.end())
             return false;
         const auto value = root.automationCurrent(target);
-        const auto fraction = static_cast<float>((value - target.minimum) / (target.maximum - target.minimum));
+        const auto fraction = static_cast<float>(automationLevel(automationRange(target), value));
         const juce::Point<float> click{static_cast<float>(geometry.x(tick)),
             body->scaleBottom - (body->scaleBottom - body->top) * fraction};
         const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
@@ -32766,7 +32766,7 @@ void automationKeyboardEdits(AppCommands &commands, const std::filesystem::path 
     };
     const auto mark = [&](std::int64_t tick) { click(tick, body->bottom - 6.f); };
     const auto pick = [&](const engine::AutomationPointNode &point) {
-        const auto travel = static_cast<float>((point.value - volume.minimum) / (volume.maximum - volume.minimum));
+        const auto travel = static_cast<float>(automationLevel(automationRange(volume), point.value));
         click(point.time, body->scaleBottom - travel * (body->scaleBottom - body->top),
               juce::ModifierKeys::altModifier | juce::ModifierKeys::leftButtonModifier);
     };
@@ -33284,13 +33284,10 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     };
     const auto baseline = undoStep();
     const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
-    // The lane's scale: -70 dB (its foot, shown as -inf) at the bottom, +6 dB at the top, linear in dB.
-    const auto y = [&](double db) {
-        const auto level = (std::clamp(db, volume.minimum, volume.maximum) - volume.minimum) /
-                           (volume.maximum - volume.minimum);
-        return body->scaleBottom - static_cast<float>(level) * (body->scaleBottom - body->top);
+    const auto yAtDepth = [&](double depth) {
+        return body->top + static_cast<float>(depth) * (body->scaleBottom - body->top);
     };
-    const juce::Point<float> first{x(bar), y(-12.)}, second{x(2 * bar), y(0.)};
+    const juce::Point<float> first{x(bar), yAtDepth(.28)}, second{x(2 * bar), yAtDepth(.06)};
     check(original.size() == 2 && canvas.automationPointAt(first) && canvas.automationPointAt(second),
           "both Volume breakpoints are hittable where the lane's scale puts them");
 
@@ -33325,8 +33322,9 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
                              : std::nullopt;
     };
     const auto quarter = value(bar + bar / 4);
-    check(quarter && std::abs(*quarter - -52.5) < .01 && std::abs(y(*quarter) - (foot + (second - foot) * .25f).y) < .5f,
-          "a quarter along the value is -52.5 dB, at the drawn line's height");
+    check(quarter && std::abs(*quarter + 40.125) < .01 &&
+              std::abs(yAtDepth(meterDepth(*quarter)) - (foot + (second - foot) * .25f).y) < .5f,
+          "a quarter along the value is -40.125 dB, at the drawn line's height");
 
     // Live's breakpoint: a round dot, a ring in the line's colour round a grey centre; a lighter blue under
     // the pointer. Drawn at twice the size, so each part covers whole pixels.

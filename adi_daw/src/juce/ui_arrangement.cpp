@@ -4784,13 +4784,11 @@ std::vector<ArrangementCanvas::LaneBody> ArrangementCanvas::laneBodies() const {
 namespace {
 // A value's height in a lane body, and back: the range's top at the body's top.
 float automationY(double value, const AutomationRange &r, float top, float bottom) {
-    const auto display = steppedAutomationValue(r, std::clamp(value, r.minimum, r.maximum));
-    const auto level = (display - r.minimum) / (r.maximum - r.minimum);
-    return bottom - static_cast<float>(r.flipped ? 1.0 - level : level) * (bottom - top);
+    return bottom - static_cast<float>(automationLevel(r, value)) * (bottom - top);
 }
 double automationValue(float y, const AutomationRange &r, float top, float bottom) {
-    const auto level = std::clamp(static_cast<double>((bottom - y) / std::max(1.f, bottom - top)), 0.0, 1.0);
-    return steppedAutomationValue(r, std::lerp(r.minimum, r.maximum, r.flipped ? 1.0 - level : level));
+    const auto level = static_cast<double>((bottom - y) / std::max(1.f, bottom - top));
+    return automationLevelValue(r, level);
 }
 double automationDragValue(const engine::AutomationLaneNode &lane, const AutomationTarget &target,
                            double original, double delta) {
@@ -4798,9 +4796,7 @@ double automationDragValue(const engine::AutomationLaneNode &lane, const Automat
     if (delta == 0)
         return original;
     const auto range = automationRange(target);
-    const auto before = steppedAutomationValue(range, std::clamp(original, range.minimum, range.maximum));
-    auto value = writtenAutomationValue(target, before + (range.flipped ? -delta : delta) *
-                                                      (range.maximum - range.minimum));
+    auto value = writtenAutomationValue(target, automationLevelValue(range, automationLevel(range, original) + delta));
     if (lane.minValue)
         value = std::max(value, *lane.minValue);
     if (lane.maxValue)
@@ -6171,10 +6167,7 @@ void ArrangementCanvas::updateAutomationDrag(const juce::MouseEvent &e) {
         for (const auto &point : lane.points) {
             minimumTime = std::max(minimumTime, -point.time);
             maximumTime = std::min(maximumTime, limit - point.time);
-            const auto displayed = steppedAutomationValue(range, std::clamp(point.value, range.minimum, range.maximum));
-            auto normalized = (displayed - range.minimum) / (range.maximum - range.minimum);
-            if (range.flipped)
-                normalized = 1 - normalized;
+            const auto normalized = automationLevel(range, point.value);
             minimumValue = std::max(minimumValue, -normalized);
             maximumValue = std::min(maximumValue, 1 - normalized);
         }
@@ -9077,8 +9070,7 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
         if (envelope.lane)
             draft.value = automationDragValue(*envelope.lane, target, draft.value, delta);
         else
-            draft.value = writtenAutomationValue(target, draft.value +
-                (range.flipped ? -delta : delta) * (range.maximum - range.minimum));
+            draft.value = writtenAutomationValue(target, automationLevelValue(range, automationLevel(range, draft.value) + delta));
         showAutomationValue(target, draft.value, makeAddress(draft.tick, nullptr).anchor.toFloat());
         return true;
     }

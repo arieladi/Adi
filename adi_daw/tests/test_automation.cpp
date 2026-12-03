@@ -149,7 +149,9 @@ void evaluation() {
     for (std::uint8_t c = 0; c <= 5; ++c)
         for (float t : {-1.0f, -0.4f, 0.0f, 0.6f, 1.0f}) {
             rows::Model s;
-            add(s, laneRow(9, 1), {pt(0, -1.0, c, t), pt(1000000000, 3.0)});
+            auto generic = laneRow(9, 1);
+            generic.paramRef = "pan";
+            add(s, generic, {pt(0, -1.0, c, t), pt(1000000000, 3.0)});
             AutomationProgram ps(s, 48000.0);
             for (std::int64_t k = 0; k <= 48000; k += 1500)
                 shapes = shapes && valueAt(*ps.lane(9), k) ==
@@ -220,15 +222,17 @@ void faderFloor() {
     bool rising = true, falling = true;
     for (std::int64_t k = 1; k < 48000; ++k) {
         const double x = static_cast<double>(k) / 48000.0;
-        rising = rising && std::fabs(valueAt(*volume, k) - (-70.0 + 70.0 * x)) < 1e-9;
-        falling = falling && std::fabs(valueAt(*volume, 48000 + k) - (-70.0 * x)) < 1e-9;
+        rising = rising && std::fabs(meterDepth(valueAt(*volume, k)) - (1.0 - .94 * x)) < 1e-9;
+        falling = falling && std::fabs(meterDepth(valueAt(*volume, 48000 + k)) - (.06 + .94 * x)) < 1e-9;
     }
     check(valueAt(*volume, 0) == -150.0 && valueAt(*volume, 48000) == 0.0 && valueAt(*volume, 96000) == -150.0,
           "floor: at the points the lane plays their stored values, silence at the foot");
     check(rising && falling, "floor: from the foot the segment plays the straight line from -70 dB, both ways");
-    check(valueAt(*volume, 12000) == -52.5 && valueAt(*volume, 24000) == -35.0 && valueAt(*volume, 36000) == -17.5,
-          "floor: -52.5, -35 and -17.5 dB at a quarter, half and three quarters (were -112.5, -75, -37.5)");
-    check(valueAt(*level, 24000) == -41.0, "floor: a send's level rises from the floor too");
+    check(std::abs(valueAt(*volume, 12000) + 40.125) < 1e-9 &&
+              std::abs(valueAt(*volume, 24000) + 180.0 / 7.0) < 1e-9 &&
+              std::abs(valueAt(*volume, 36000) + 141.0 / 11.0) < 1e-9,
+          "floor: Volume follows the measured scale at a quarter, half and three quarters");
+    check(std::abs(valueAt(*level, 24000) + 32.0) < 1e-9, "floor: a send's level rises on the same scale");
     check(valueAt(*prog.lane(3), 12000) == -0.5 && valueAt(*prog.lane(4), 12000) == 0.25 &&
               valueAt(*prog.lane(5), 24000) == -120.0,
           "floor: pan, a device parameter and a segment wholly under the floor are unchanged");

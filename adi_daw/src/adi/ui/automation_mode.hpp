@@ -31,10 +31,11 @@ struct AutomationRange {
     bool flipped = false;
     bool stepped = false;
     std::int32_t stepCount = 0;
+    bool fader = false;
 };
 // A track parameter's travel, as the mixer's controls have it: the fader's -70..+6 dB, the pan's -1..1.
 inline AutomationRange automationRange(const std::string &param) {
-    return param == "pan" ? AutomationRange{-1, 1} : AutomationRange{-70, 6};
+    return param == "pan" ? AutomationRange{-1, 1} : AutomationRange{engine::kFaderFloorDb, 6, false, false, 0, true};
 }
 // The fader's convention: its foot is silence, stored as -150 dB.
 inline constexpr double kAutomationSilenceDb = -150;
@@ -51,7 +52,7 @@ struct AutomationTarget {
     std::string ownerKind = "track";
     std::int64_t ownerId = 0;
     std::string paramRef = "volume", paramName = "Volume", valueDomain = "real", unit = "dB";
-    double minimum = -70, maximum = 6;
+    double minimum = engine::kFaderFloorDb, maximum = 6;
     bool footIsSilence = true; // the foot written as silence (-150 dB), as the fader's and a send's
     std::string device = "Mixer";
     bool stepped = false;
@@ -152,7 +153,7 @@ inline std::optional<AutomationTarget> deviceTarget(const DevicePanelData &d, co
 }
 // A target's travel, and a value as written: inside it, the foot as silence where it is one.
 inline AutomationRange automationRange(const AutomationTarget &t) {
-    return {t.minimum, t.maximum, t.inverted, t.stepped, t.stepCount};
+    return {t.minimum, t.maximum, t.inverted, t.stepped, t.stepCount, t.footIsSilence};
 }
 inline double steppedAutomationValue(const AutomationRange &range, double value) noexcept {
     if (!range.stepped || range.stepCount < 2 || range.minimum >= range.maximum)
@@ -160,6 +161,19 @@ inline double steppedAutomationValue(const AutomationRange &range, double value)
     const double intervals = range.stepCount - 1;
     const auto level = std::clamp((value - range.minimum) / (range.maximum - range.minimum), 0., 1.);
     return std::lerp(range.minimum, range.maximum, std::round(level * intervals) / intervals);
+}
+// Fractions run up the visible lane, including for controls drawn inverted.
+inline double automationLevel(const AutomationRange &range, double value) {
+    const double shown = steppedAutomationValue(range, std::clamp(value, range.minimum, range.maximum));
+    const double level = range.fader ? (1.0 - engine::meterDepth(shown)) / (1.0 - engine::meterDepth(range.maximum))
+                                     : (shown - range.minimum) / (range.maximum - range.minimum);
+    return range.flipped ? 1.0 - level : level;
+}
+inline double automationLevelValue(const AutomationRange &range, double level) {
+    level = std::clamp(range.flipped ? 1.0 - level : level, 0.0, 1.0);
+    if (range.fader)
+        return engine::faderLevel(std::lerp(1.0, engine::meterDepth(range.maximum), level));
+    return steppedAutomationValue(range, std::lerp(range.minimum, range.maximum, level));
 }
 inline double writtenAutomationValue(const AutomationTarget &t, double v) {
     v = std::clamp(std::isfinite(v) ? v : t.minimum, t.minimum, t.maximum);
