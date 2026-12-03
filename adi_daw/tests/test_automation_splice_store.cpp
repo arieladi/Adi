@@ -812,6 +812,89 @@ void rangeTransforms(const std::filesystem::path &directory) {
           "compression fills vacated time from the transformed endpoint and preserves the curve after the old span");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old compression rows");
 }
+// SPEC §6.3.3: a Volume lane plays a segment from a knot at silence (-150 dB)
+// up from its -70 dB floor. Stretch and Skew must fit their curve slices to
+// the values the lane plays, or the curve jumps at the transformed knot.
+void faderFloorTransforms(const std::filesystem::path &directory) {
+    constexpr std::int64_t quarter=5765760;
+    constexpr double rate=48000;
+    constexpr double foot=engine::kFaderFloorDb;
+    auto store=project(directory/"fader-floor-transform.adi");
+    auto &db=store->db();
+    db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+            "UPDATE automation_lanes SET value_domain='real',min_value=-150,max_value=6,default_value=0");
+    auto silence=point(0,-150,2,1);
+    silence.point.tension=0.5f;
+    const auto old=std::vector{silence,point(2*quarter,0,1,2)};
+    stream(*store,old,0,4,false,false);
+    const auto before=rows(*store);
+    const auto original=decoded(*store,0);
+    const auto played=[&](std::span<const SpliceKnot> knots) {
+        auto compiled=program(knots);
+        compiled.laneFloor=foot;
+        return compiled;
+    };
+    const auto originalProgram=played(original);
+    const edit::TimeMap time(db);
+    const auto at=[&](std::int64_t tick) {
+        return static_cast<std::int64_t>(std::llround(time.seconds(tick)*rate));
+    };
+    const auto u=[](double x){return engine::curveShape(2,x,0.5);};
+    const auto close=[](double a,double b,double epsilon){return std::abs(a-b)<epsilon;};
+    check(close(engine::valueAt(originalProgram,at(quarter)),foot-foot*u(0.5),1e-9),
+          "floor fixture: the Exp segment plays up from the -70 dB floor");
+
+    const auto transformed=[&](const edit::AutomationTransform &transform,const char *label,auto &&verify) {
+        const auto prepared=edit::prepareAutomationTransform(*store,2,transform,rate,label);
+        check(prepared.ok && !prepared.requests.empty(),"a transform on a Volume lane prepares");
+        if(!prepared.ok || prepared.requests.empty())return;
+        const auto committed=OpJournal(*store).commit(prepared.requests);
+        check(committed.ok,"a transform on a Volume lane commits");
+        if(!committed.ok)return;
+        const auto knots=decoded(*store,0);
+        verify(knots,played(knots));
+        check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the Volume lane");
+    };
+    const auto knotAt=[&](std::span<const SpliceKnot> knots,std::int64_t tick) {
+        for(const auto &knot:knots)if(knot.point.time==tick)return knot.point.value;
+        throw std::runtime_error("transformed knot missing");
+    };
+
+    // The reviewer's case: values transformed over the first half only. The
+    // slice used to be fitted from -150 dB to +449.87 dB and played from the
+    // floor, reaching +8.33 dB just before a knot at about -59 dB.
+    transformed({0,quarter,0,quarter,edit::AutomationValueTransform{-70.,6.,-70.,0.,-70.,6.}},"Skew Automation",
+        [&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &compiled) {
+            const auto knot=knotAt(knots,quarter);
+            bool bounded=true;
+            for(const auto &k:knots)
+                if(k.slice)bounded=bounded && k.slice->sourceFirst<=6 && k.slice->sourceLast<=6;
+            check(bounded,"a value transform on a Volume lane never fits a slice above the lane");
+            check(close(engine::valueAt(compiled,at(quarter)-1),knot,0.01) &&
+                      engine::valueAt(compiled,at(quarter))==knot,
+                  "the transformed curve reaches its knot without a jump");
+            check(close(engine::valueAt(compiled,at(quarter/2)),engine::valueAt(originalProgram,at(quarter/2)),1e-9),
+                  "a transform that leaves both knots alone plays the floor-aware bend unchanged");
+        });
+    // Skew both corners: the bend from the floor is kept between new knot values.
+    transformed({0,quarter,0,quarter,edit::AutomationValueTransform{-70.,6.,-70.,6.,-70.,-3.}},"Skew Automation",
+        [&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &compiled) {
+            const auto knot=knotAt(knots,quarter);
+            check(knot<engine::valueAt(originalProgram,at(quarter)) && knotAt(knots,0)==-150,
+                  "skew lowers the right knot and leaves silence at the foot");
+            check(close(engine::valueAt(compiled,at(quarter)-1),knot,0.01),
+                  "the skewed curve reaches its knot without a jump");
+            check(close(engine::valueAt(compiled,at(quarter/2)),foot+(knot-foot)*u(0.25)/u(0.5),1e-9),
+                  "skew keeps the Exp bend, rising from the floor to the new knot");
+        });
+    // Stretch only: the slices keep their source values and play from the floor.
+    transformed({0,quarter,0,2*quarter,{}},"Stretch Automation",
+        [&](std::span<const SpliceKnot>,const engine::AutomationLaneProgram &compiled) {
+            check(close(engine::valueAt(compiled,at(quarter)),engine::valueAt(originalProgram,at(quarter/2)),1e-9) &&
+                      close(engine::valueAt(compiled,at(quarter/2)),engine::valueAt(originalProgram,at(quarter/4)),1e-9),
+                  "stretch on a Volume lane plays the floor-aware curve at the same phase");
+        });
+}
 } // namespace
 int main() {
     try {
@@ -819,6 +902,7 @@ int main() {
         curves(temp.path());
         exactBoundaries(temp.path());
         rangeTransforms(temp.path());
+        faderFloorTransforms(temp.path());
         stagedSplices(temp.path());
         guards(temp.path());
         failuresAndAbsence(temp.path());
