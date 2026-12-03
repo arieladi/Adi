@@ -7,6 +7,7 @@
 #include "adi/digest.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/automation.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/history.hpp"
 #include "adi/op_transaction_resources_detail.hpp"
 #include "adi/row_capture.hpp"
@@ -119,12 +120,16 @@ std::vector<SpliceKnot> decoded(Store &store, int base) {
     }
     return result;
 }
-engine::AutomationLaneProgram program(std::span<const SpliceKnot> knots) {
+engine::AutomationLaneProgram program(std::span<const SpliceKnot> knots,
+                                      std::shared_ptr<const engine::WarpArrangementClock> beatClock = {}) {
     engine::AutomationLaneProgram result;
     result.defaultValue = 0.25;
-    for (const auto &knot : knots)
+    result.beatClock = std::move(beatClock);
+    for (const auto &knot : knots) {
+        const auto beat = result.beatClock ? result.beatClock->tickAtFrame(static_cast<double>(knot.sample)) : 0.0;
         result.points.push_back({knot.sample, knot.point.value, knot.point.tension,
-                                 knot.point.curve, knot.slice ? &*knot.slice : nullptr});
+                                 knot.point.curve, knot.slice ? &*knot.slice : nullptr, beat});
+    }
     return result;
 }
 void curves(const std::filesystem::path &directory) {
@@ -187,7 +192,10 @@ void curves(const std::filesystem::path &directory) {
                                                  : clock.seconds(knot.point.time)) *
                                            48000)),
                                        knot.slice});
-            const auto a = program(original), b = program(output), c = program(replacement);
+            const auto beats = base == 0
+                ? std::make_shared<const engine::WarpArrangementClock>(rows::readModel(*store).tempo, 48000.0)
+                : nullptr;
+            const auto a = program(original, beats), b = program(output, beats), c = program(replacement, beats);
             bool rendered = true;
             if (replacement.size() == 2 && !original.empty()) {
                 const auto begin = replacement.front().sample, end = replacement.back().sample;
@@ -742,7 +750,8 @@ void rangeTransforms(const std::filesystem::path &directory) {
     stream(*store,old,0,4,false,true);
     const auto before=rows(*store);
     const auto original=decoded(*store,0);
-    const auto originalProgram=program(original);
+    const auto beats = std::make_shared<const engine::WarpArrangementClock>(rows::readModel(*store).tempo, rate);
+    const auto originalProgram=program(original, beats);
     const edit::TimeMap time(db);
     const auto at=[&](std::int64_t tick) {
         return static_cast<std::int64_t>(std::llround(time.seconds(tick)*rate));
@@ -761,12 +770,12 @@ void rangeTransforms(const std::filesystem::path &directory) {
     check(committed.ok,"sample-aware horizontal stretch commits");
     if(!committed.ok)return;
     const auto expanded=decoded(*store,0);
-    const auto expandedProgram=program(expanded);
+    const auto expandedProgram=program(expanded, beats);
     const auto sourceHalf=(at(quarter)+at(2*quarter))/2;
     const auto destinationHalf=(at(quarter)+at(5*quarter/2))/2;
     check(close(engine::valueAt(expandedProgram,destinationHalf),
                 engine::valueAt(originalProgram,sourceHalf)),
-          "stretch preserves the clipped non-linear bend at the same sample phase");
+          "stretch preserves the clipped non-linear bend at the same beat phase");
     check(close(value(expandedProgram,quarter),value(originalProgram,quarter)) &&
           close(value(expandedProgram,5*quarter/2),0.55),
           "stretch uses the actual tempo-cut boundary and remaps the interior knot proportionally");
@@ -786,7 +795,7 @@ void rangeTransforms(const std::filesystem::path &directory) {
     check(angled.ok,"corner skew commits");
     if(!angled.ok)return;
     const auto transformed=decoded(*store,0);
-    const auto skewedProgram=program(transformed);
+    const auto skewedProgram=program(transformed, beats);
     const auto originalStart=value(originalProgram,quarter);
     const auto phase=(engine::valueAt(originalProgram,sourceHalf)-originalStart)/(0.55-originalStart);
     const auto expectedHalf=std::lerp(0.1+0.8*originalStart,0.2+0.7*0.55,phase);
@@ -806,7 +815,7 @@ void rangeTransforms(const std::filesystem::path &directory) {
     check(compact.ok,"horizontal compression commits");
     if(!compact.ok)return;
     const auto contracted=decoded(*store,0);
-    const auto contractedProgram=program(contracted);
+    const auto contractedProgram=program(contracted, beats);
     check(close(value(contractedProgram,5*quarter/2),value(originalProgram,3*quarter)) &&
           close(engine::valueAt(contractedProgram,at(3*quarter)+1),engine::valueAt(originalProgram,at(3*quarter)+1)),
           "compression fills vacated time from the transformed endpoint and preserves the curve after the old span");

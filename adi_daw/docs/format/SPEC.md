@@ -621,7 +621,9 @@ stop is −70 dB. A point written at the stop stores silence (−150 dB, §6.9).
 For the open part of a non-hold segment between different depths, a reader
 **MUST** calculate the depth d(x) = d0 + (d1 − d0)·u(x, t) with §6.3.2's
 curve, then convert that depth back to dB with the scale above. A rise from
-the foot therefore leaves the bottom immediately. Both endpoints still play
+the foot therefore leaves the bottom immediately. The interior approaches
+−60 dB at that end, the scale's lowest mark. This shares the bottom height
+with the −70 dB stop and stored silence. Both endpoints still play
 their exact stored values. Holds, segments whose points share the same
 depth, and other lanes use §6.3.2 directly. A trimmed segment (§9.2's
 `automation_segment_ranges`) applies the rule to its `source_first` and
@@ -1473,8 +1475,8 @@ and its zero-based storage record ordinal, with the same nullable clip owner.
 The unique (data_id,record_index) key carries progress_begin, progress_end in
 [0,1], begin < end, and finite source_first, source_last. Interior evaluation
 uses the outgoing record's original curve/tension at begin + x*(end-begin),
-between the original source values (on a fader's lane, with §6.3.3's floor
-applied to them). The stored endpoints remain authoritative
+between the original source values (on a fader's lane, in §6.3.3's meter
+depth). The stored endpoints remain authoritative
 at x=0 and x=1. It does not refit a nonlinear curve after trimming it. Ordinals
 also work for unassigned/zero point IDs. Copy remaps data/clip IDs; row edits
 remap ordinals and capture inverses. Invalid ranges refuse the entire lane.

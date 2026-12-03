@@ -75,7 +75,8 @@ void curvesAndTempo() {
     for(std::uint8_t shape=0;shape<=5;++shape)for(float tension:{-1.0f,0.0f,0.6f,1.0f}) {
         auto m=model();m.tempo={{0,120,0,0},{Q,60,0,0}};m.clips.push_back(clip(10,0,3*Q));data(m,10,{pt(0,-1,shape,tension),pt(2*Q,3)});
         AutomationProgram p(m,48000);const auto& l=lane(p);
-        good=good && near(valueAt(l,24000),curveValue(-1,3,0.5,shape,tension)) && near(valueAt(l,48000),curveValue(-1,3,0.75,shape,tension));
+        good = good && near(valueAt(l, 24000), curveSliceValue(-1, 3, 0.5, shape, tension, nullptr, kFaderFloorDb)) &&
+              near(valueAt(l, 48000), curveSliceValue(-1, 3, 0.75, shape, tension, nullptr, kFaderFloorDb));
     }
     check(good,"all six native curves preserve beat phase across step tempos");
     auto ramp = model();
