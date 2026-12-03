@@ -4879,6 +4879,37 @@ struct AutomationCurveProjection {
         return line;
     }
 };
+// Live 12's envelope (manual 25.5.2's figures, measured at their 2x): a 2 px line, and each breakpoint a
+// 6 px round dot, a ring in the line's colour round a 2 px grey centre. A chosen breakpoint is filled in
+// the selection's blue, the one under the pointer in a lighter blue; ADI's keyboard focus fills it in
+// the accent. Round joins, so a sharp corner is not a spike past its dot.
+constexpr float kAutomationLineWidth = 2.f;
+constexpr float kBreakpointDiameter = 6.f, kBreakpointCentre = 2.f;
+enum class BreakpointLook { Plain, Hovered, Chosen, Focused };
+juce::PathStrokeType automationLineStroke() {
+    return {kAutomationLineWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded};
+}
+void paintBreakpoint(juce::Graphics &g, juce::Point<float> at, BreakpointLook state) {
+    const auto dot = juce::Rectangle<float>(kBreakpointDiameter, kBreakpointDiameter).withCentre(at);
+    switch (state) {
+    case BreakpointLook::Plain:
+        g.setColour(look::record);
+        g.fillEllipse(dot);
+        g.setColour(look::neutral);
+        g.fillEllipse(juce::Rectangle<float>(kBreakpointCentre, kBreakpointCentre).withCentre(at));
+        return;
+    case BreakpointLook::Hovered:
+        g.setColour(look::handleChosen.brighter(.4f));
+        break;
+    case BreakpointLook::Chosen:
+        g.setColour(look::handleChosen);
+        break;
+    case BreakpointLook::Focused:
+        g.setColour(look::accent);
+        break;
+    }
+    g.fillEllipse(dot);
+}
 constexpr float kPointHit = 5.f;
 constexpr float kAutomationDragSlop = 4.f;
 constexpr float kAutomationNeighborSnap = 4.f;
@@ -4947,7 +4978,7 @@ bool ArrangementCanvas::automationPickIsCurrent(const AutomationPick &pick) cons
                        [&](const auto &point) { return point.id == pick.point; });
 }
 void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
-    // Each track's Volume envelope across its lane: the line, and a square on each breakpoint; with no
+    // Each track's Volume envelope across its lane: the line, and a round dot on each breakpoint; with no
     // breakpoint, the fader's level as a line. The dragged point where the mouse has it.
     const auto current = view.root.current();
     if (!current)
@@ -5029,22 +5060,19 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             g.setColour(look::record.withAlpha(.9f));
             if (points.empty()) {
                 const float y = automationY(view.root.automationCurrent(target), range, body.top, body.scaleBottom);
-                g.drawLine(0, y, right, y, 1.f);
+                g.drawLine(0, y, right, y, kAutomationLineWidth);
                 return;
             }
-            g.strokePath(projection.path(points, 0, right), juce::PathStrokeType(1.f));
+            g.strokePath(projection.path(points, 0, right), automationLineStroke());
             for (const auto &p : points) {
-                const auto box = juce::Rectangle<float>(7, 7).withCentre(p.at);
                 const auto matches = [&](const auto &pick) {
                     return pick && env.lane && env.data && pick->track == body.track->id && pick->target == target &&
                            pick->lane == env.lane->id && pick->data == env.data->id && pick->point == p.id;
                 };
                 const bool chosen = p.selected || matches(chosenPoint_);
                 const bool focused = matches(keyboardAutomationFocus_);
-                g.setColour(chosen ? look::handleChosen : focused ? look::accent : look::panel);
-                g.fillRect(box);
-                g.setColour(look::record);
-                g.drawRect(box, 1.f);
+                paintBreakpoint(g, p.at, chosen ? BreakpointLook::Chosen : focused ? BreakpointLook::Focused
+                                         : matches(hoveredPoint_) ? BreakpointLook::Hovered : BreakpointLook::Plain);
             }
         };
         const auto paintReplacement = [&](std::span<const AutomationMark> draft, float left, float rightEdge) {
@@ -5056,7 +5084,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 paintStored();
             }
             g.setColour(look::record);
-            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), juce::PathStrokeType(1.f));
+            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), automationLineStroke());
         };
         if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
             std::vector<AutomationMark> draft;
@@ -5076,11 +5104,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             if (keyboard && !keyboard->address.point) {
                 const juce::Point<float> at{static_cast<float>(geo.x(keyboard->tick)),
                     automationY(keyboard->value, range, body.top, body.scaleBottom)};
-                const auto box = juce::Rectangle<float>(7, 7).withCentre(at);
-                g.setColour(look::handleChosen);
-                g.fillRect(box);
-                g.setColour(look::record);
-                g.drawRect(box, 1.f);
+                paintBreakpoint(g, at, BreakpointLook::Chosen);
             }
             continue;
         }
@@ -6865,6 +6889,7 @@ void ArrangementCanvas::mouseExit(const juce::MouseEvent &) {
         repaint();
     }
     if(!pointDrag_)clearAutomationValueReadout();
+    hoverAutomationPoint({});
     if (hoverClip_ != 0) {
         hoverClip_ = 0;
         repaint();
@@ -7837,10 +7862,22 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
     }
     return nullptr;
 }
+void ArrangementCanvas::hoverAutomationPoint(std::optional<AutomationPick> pick) {
+    const auto same = [](const auto &a, const auto &b) {
+        return a.has_value() == b.has_value() &&
+               (!a || (a->track == b->track && a->point == b->point && a->target == b->target &&
+                       a->lane == b->lane && a->data == b->data));
+    };
+    if (same(pick, hoveredPoint_))
+        return;
+    hoveredPoint_ = std::move(pick);
+    repaint();
+}
 void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
     if (showFades)
         if (const auto fade = fadeHandleAt(e.x, e.y)) {
             clearAutomationValueReadout();
+            hoverAutomationPoint({});
             setMouseCursor(fade->curve ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::LeftRightResizeCursor);
             return;
         }
@@ -7857,12 +7894,14 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
         if (const auto handle = automationTransformHandleAt(*bounds, e.position)) {
             const bool horizontal = *handle == AutomationTransformHandle::Left || *handle == AutomationTransformHandle::Right;
             clearAutomationValueReadout();
+            hoverAutomationPoint({});
             setMouseCursor(horizontal ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::UpDownResizeCursor);
             return;
         }
     if(const auto point=automationValueAt(e.position,false,false))
         showAutomationValue(point->target,point->value,e.position);
     else clearAutomationValueReadout();
+    hoverAutomationPoint(view.root.automationMode() ? automationPointAt(e.position) : std::nullopt);
     clearReleasedFadeHandles();
     if (view.root.automationMode() && view.root.drawMode()) {
         setMouseCursor(juce::MouseCursor::CrosshairCursor);

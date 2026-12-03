@@ -33147,6 +33147,142 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
               "one Undo restores the curve after straightening");
 }
 
+// The director's report of 3 December: a Volume breakpoint dragged to the bottom of its lane, and the
+// segment to the next point ran flat along the floor for half its length. Now the bottom stores silence
+// and the segment is one straight line from the foot to the next point, drawn and hit where it plays
+// (SPEC 6.3.3); its breakpoints are Live's round dots (manual 25.5.2's figures). Undo restores the line.
+void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-floor-line.adi", true, {}, error);
+    check(document != nullptr, "a project for the Volume floor");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto volume = volumeTarget(track);
+    automation::LaneSpec lane;
+    lane.id = 33;
+    lane.ownerId = track;
+    lane.paramRef = volume.paramRef;
+    lane.paramName = volume.paramName;
+    lane.valueDomain = volume.valueDomain;
+    lane.unit = volume.unit;
+    lane.minValue = kAutomationSilenceDb;
+    lane.maxValue = volume.maximum;
+    auto write = automation::writePoints(43, lane.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -12.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 2 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored = document->ops().submit({automation::createLane(lane), std::move(write)}).ok &&
+                          document->synchronise();
+    check(authored, "two Volume breakpoints, -12 dB and 0 dB");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-floor-line");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, volume);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == volume;
+    });
+    check(body != bodies.end(), "the Volume envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto original = readPoints();
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    // The lane's scale: -70 dB (its foot, shown as -inf) at the bottom, +6 dB at the top, linear in dB.
+    const auto y = [&](double db) {
+        const auto level = (std::clamp(db, volume.minimum, volume.maximum) - volume.minimum) /
+                           (volume.maximum - volume.minimum);
+        return body->scaleBottom - static_cast<float>(level) * (body->scaleBottom - body->top);
+    };
+    const juce::Point<float> first{x(bar), y(-12.)}, second{x(2 * bar), y(0.)};
+    check(original.size() == 2 && canvas.automationPointAt(first) && canvas.automationPointAt(second),
+          "both Volume breakpoints are hittable where the lane's scale puts them");
+
+    // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const juce::Point<float> below{first.x, body->bottom + 40.f};
+    canvas.mouseDown(pressAt(canvas, first, left));
+    canvas.mouseDrag(dragAt(canvas, first, below, left));
+    canvas.mouseUp(dragAt(canvas, first, below, left));
+    root.frame();
+    const auto dragged = readPoints();
+    const bool silent = dragged.size() == 2 && dragged[0].id == 7 && dragged[0].time == bar &&
+                        dragged[0].value == kAutomationSilenceDb && dragged[1] == original[1] &&
+                        undoStep() != baseline;
+    check(silent, "dragged to the bottom, the breakpoint stores silence at its time, one Undo step");
+    if (!silent)
+        return;
+
+    // The line from the foot to 0 dB: straight on the lane, hit along its chord, never along the floor.
+    const juce::Point<float> foot{x(bar), body->scaleBottom};
+    bool straight = true;
+    for (const float along : {.1f, .25f, .5f, .75f, .9f})
+        straight = straight && canvas.automationLineAt(foot + (second - foot) * along).has_value();
+    check(straight, "the segment from the foot is drawn as one straight line to the next breakpoint");
+    const juce::Point<float> flat{x(bar + bar / 4), body->scaleBottom};
+    check(!canvas.automationLineAt(flat), "a quarter along, the line has left the floor (it used to lie there)");
+    const auto value = [&](std::int64_t tick) {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+        return envelope.data ? envelopeValue(*envelope.data, tick, false, current->tempo.get(), root.editRate(),
+                                             automationFloor(volume))
+                             : std::nullopt;
+    };
+    const auto quarter = value(bar + bar / 4);
+    check(quarter && std::abs(*quarter - -52.5) < .01 && std::abs(y(*quarter) - (foot + (second - foot) * .25f).y) < .5f,
+          "a quarter along the value is -52.5 dB, at the drawn line's height");
+
+    // Live's breakpoint: a round dot, a ring in the line's colour round a grey centre; a lighter blue under
+    // the pointer. Drawn at twice the size, so each part covers whole pixels.
+    const auto picture = [&] {
+        return canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    };
+    const auto pixel = [](const juce::Image &image, juce::Point<float> at, float dx, float dy) {
+        return image.getPixelAt(static_cast<int>(std::floor(2.f * at.x + dx)), static_cast<int>(std::floor(2.f * at.y + dy)));
+    };
+    const auto plain = picture();
+    check(pixel(plain, second, 0.f, 0.f) == look::neutral && pixel(plain, second, 4.f, 0.f) == look::record &&
+              pixel(plain, second, 6.f, 6.f) != look::record,
+          "a breakpoint is a round dot: its grey centre, its ring in the line's colour, nothing at a square's corner");
+    canvas.mouseMove(pressAt(canvas, second));
+    const bool hovered = canvas.hoveredAutomationPoint() && canvas.hoveredAutomationPoint()->point == 9;
+    check(hovered && pixel(picture(), second, 0.f, 0.f) == look::handleChosen.brighter(.4f),
+          "the breakpoint under the pointer is a lighter blue dot");
+    canvas.mouseExit(pressAt(canvas, {0.f, 0.f}));
+    check(!canvas.hoveredAutomationPoint(), "leaving the lanes ends the hover");
+
+    check(root.command(AppCommands::Undo) && undoStep() == baseline && readPoints() == original,
+          "one Undo returns the breakpoint to -12 dB");
+    const auto restored = value(bar + bar / 2);
+    check(restored && std::abs(*restored - -6.) < 1.e-9 &&
+              canvas.automationLineAt((first + second) * .5f).has_value(),
+          "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
+}
+
 // The Mix View (ADR-0209, ruled 1 November): F4 and the control bar's Mix button open it in place
 // of the arrangement; its tabs in the draft's order, STACK first; kept per window.
 void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &dir) {
@@ -41361,6 +41497,7 @@ int main(int argc, char **argv) {
     trace("automationBreakpointModifiers", [&] { automationBreakpointModifiers(commands, temp.path()); });
     trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
+    trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
     trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });
     trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });
