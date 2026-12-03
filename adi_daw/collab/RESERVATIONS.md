@@ -46,7 +46,7 @@ The reservation table stays in `collab/README.md` ("Reserved ADR numbers"), wher
 `tools/validate_schema.py` reads it. #210, win's earlier fix that makes check 8 catch stray and missing
 rows, is kept open and folded into this work.
 
-Next free: **ADR-0281** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December).
+Next free: **ADR-0282** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December, ADR-0281 on 3 December).
 
 ## Register ids (`docs/DEFERRED.md`)
 

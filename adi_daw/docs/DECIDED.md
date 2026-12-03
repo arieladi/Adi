@@ -252,6 +252,8 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Editing and arrangement
 
+- A clip selected as a clip is its own colour, brighter, with a thin bright outline (sheet fades-1); a time selection over a clip keeps the selection colour behind its contents. ADR-0281 d1 (his answer). State: built.
+
 - After a clip is selected Play starts as Live's does: the title bar selects the whole clip and Play starts at its start; a click inside starts there. ADR-0280 d6. State: planned (SC-508).
 
 - Clips are drawn as Live 12 draws them. ADR-0245 d7. State: built.
@@ -483,6 +485,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - The Mix View's Align keeps its name; Live's Align Delay stays its own device. ADR-0269 d5. State: built.
 
 ## Mixer and routing
+
+- A Volume or send automation lane has a floor: a line from its bottom point is straight and heard as drawn; breakpoints are Live's round dots; Live's automation look is the target. ADR-0281 d2 to d4 (the lead's ruling, his to strike). State: built (d2, d3); planned (SC-513 to SC-519).
 
 - Every track has volume, pan, mute and solo, with Live's pan law by default and 5 ms ramps. ADR-0163 d1 to d4. State: built; the readings against Live deferred (AWAITING row 5).
 - A group is a folder and a bus at once, routed automatically, and the user can override it. ADR-0044 d1 to d4, ADR-0065. State: built.

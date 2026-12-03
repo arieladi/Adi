@@ -22396,3 +22396,51 @@ the pause.
 | ADR-0267 | every device, not only the seven of its sheets, is measured and drawn to a sheet (d7) |
 | `collab/README.md` | ADR 0280 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0281 |
+
+## ADR-0281 — A selected clip and a time selection look different; a fader's automation lane has a floor; Live's automation look is the target — `DECIDED` (2026-12-03) — **DIRECTOR'S ANSWER OF 3 DECEMBER ("A, and if i select the area of that exact clip length ... it looks exactly like B"); THE LEAD'S RULING ON THE AUTOMATION FLOOR UNDER "DEFAULT TO LIVE", HIS TO STRIKE; AMENDS SPEC §6.3.3; REPLACES THE SELECTED-CLIP LOOK OF 028c02405**
+
+**What this records.** The sanity check of 2 December found that a selected clip had been repainted
+(28 November, `028c02405`) in a slate selection colour no sheet or ruling asked for. Shown the agreed
+fades sheet beside the choices, the director chose its look for a clip selected as a clip, and the
+existing look for a time selection. The same day he showed a Volume breakpoint dragged to the bottom
+whose line ran flat along the floor for half its length, and said ADI's automation looks "a bit too
+Cubase-like and a bit less Ableton". Live 12's own figures (its manual, chapter 25) were extracted and
+read.
+
+### Decisions
+
+1. **A clip selected as a clip** (by its title bar, or among picked clips) is drawn in its own colour, a
+   little brighter, with a thin bright outline, as the agreed sheet `fades-1` draws it. **A time
+   selection over a clip** keeps the selection colour behind the waveform or notes, the title in the
+   clip's colour; a range of exactly the clip's length looks so. A picked clip shows the first look over
+   its whole length. (His answer.)
+2. **A fader's lane has a floor.** On a track's Volume lane and a send's level lane, a segment between a
+   point at or below -70 dB (the lane's bottom) and a point above it is evaluated from -70 dB, so it is
+   one straight line on the lane and is heard as drawn; the point keeps its stored value (silence). Every
+   reader evaluates it so: the engine, the window, edits that cut a segment. SPEC §6.3.3 says it
+   normatively ("A fader's lane has a floor"). Songs with such a segment play the corrected line; no
+   stored field or minor changes. (The lead's ruling, his to strike: Live's line from its bottom point,
+   labelled -inf dB in its figure, is straight.)
+3. **Breakpoints are Live's:** small round dots with a light centre on a 2 px line, the selected dot
+   solid, the one under the pointer lighter, in theme colours.
+4. **Live's automation look is the target.** The remaining differences found against Live's figures are
+   rows SC-513 to SC-519, fixes under "default to Live", not additions.
+5. **The Info box's pitch readout reads the sound,** the nearest peak near the pointer, not the pixel row
+   under it; with no peak it says so. A fault fix inside DF-W79, whose redesign still waits.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | built (`basics/selection-look`) |
+| d2, d3 | built (`basics/automation-floor`); SPEC §6.3.3 |
+| d4 | SC-513 to SC-519 |
+| d5 | built (`basics/info-readout-peak`); DF-W79 for the rest |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SPEC §6.3.3 | a fader's lane has a floor (d2) |
+| `collab/README.md` | ADR 0281 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0282 |
