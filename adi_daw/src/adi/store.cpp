@@ -756,9 +756,22 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     }
     const bool olderSupportedFormat = major == kSchemaMajor && minor < kSchemaMinor;
     if (!effectiveReadOnly && folderRejectsJournals(openPath)) {
-        // An upgrade also needs to publish its safety copy in this folder.
-        err = olderSupportedFormat ? StoreError::MigrationBackupFailed : StoreError::ProjectFolderReadOnly;
-        return nullptr;
+        // SQLite cannot create its journal files in this folder, and an upgrade
+        // could not publish its safety copy here. Such a project opens
+        // read-only, as a write-protected file does (ADR-0278 d4), and is not
+        // upgraded; Save As keeps changes. An exclusive open exists only to
+        // write, so it refuses.
+        if (exclusive) {
+            err = olderSupportedFormat ? StoreError::MigrationBackupFailed : StoreError::ProjectFolderReadOnly;
+            return nullptr;
+        }
+        try {
+            db = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+        } catch (const SQLite::Exception&) {
+            err = StoreError::ProjectFolderReadOnly;
+            return nullptr;
+        }
+        effectiveReadOnly = true;
     }
 
     // ADR-0144: an older minor of OUR major. Opened for writing, it is upgraded

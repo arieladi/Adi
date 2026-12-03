@@ -714,7 +714,12 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 return {};
             }
             const bool topologyChanged=committed && encodeTables(topology(committed->tables))!=encodeTables(topology(next->tables));
-            if(topologyChanged || owner->cueSettings_!=next->cue) {
+            // With a frozen track no base generation is staged below, so nothing would carry new
+            // transport settings (the metronome, its level and sound, the loop brace) to the
+            // audio's TimingView: the click stayed as it was until another edit. Refresh instead.
+            const bool frozen=!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty();
+            const bool frozenTransportChanged=frozen && owner->transportSettings_!=next->transport;
+            if(topologyChanged || owner->cueSettings_!=next->cue || frozenTransportChanged) {
                 // Foreign topology is ordinary committed work, never a scratch
                 // preview. Withdraw overlays, refresh the real Session, and
                 // retain every gesture as suspended against the new base.
@@ -742,7 +747,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             // A foreign clip/tempo/automation edit also has to become audible
             // while a scalar gesture is suspended. Stage the full base once.
             try {
-                if(owner->frozenSources_.empty() && owner->frozenGroupChildren_.empty())baseGeneration=generation(next,&nextOverrides);
+                if(!frozen)baseGeneration=generation(next,&nextOverrides);
                 baseControls=std::make_unique<PublishedControls>();
                 if(!baseGeneration) {baseControls->value=controls(next->model,nextOverrides);baseControls->generation=owner->gestureAudio_->currentGeneration();}
             } catch(...) {committed=old;throw;}

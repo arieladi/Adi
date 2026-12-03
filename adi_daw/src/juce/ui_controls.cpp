@@ -70,13 +70,9 @@ const settings::AppSettings *ValueSlider::inputSettings() const {
     return settingsSource_ ? &settingsSource_() : settings_;
 }
 bool ValueSlider::isResetClick(const juce::ModifierKeys &mods) const {
-    // Live, Cubase and Bitwig share the explicit ADI value-control chords.
-    // Never rewrite their command key to the Mac's physical Control key.
-    if (const auto *settings = inputSettings()) {
-        const auto preset = settings->get("editing.modifierPreset");
-        jassert(preset == "live" || preset == "cubase" || preset == "bitwig");
-        juce::ignoreUnused(preset);
-    }
+    // Every modifier preset (Live, Cubase, Bitwig, and any later one) shares the explicit ADI
+    // value-control chords: a click asks nothing of the preset. Never rewrite their command key to the
+    // Mac's physical Control key.
     return !mods.isPopupMenu() && mods.withoutMouseButtons().getRawFlags() == juce::ModifierKeys::commandModifier;
 }
 bool ValueSlider::opensOnClick() const {
@@ -320,6 +316,10 @@ void ValueSlider::applyDragProportion(double next) {
 }
 void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
     if (!pressed_ || !isEnabled() || !touchAccepted_ || event.position == last_)
+        return;
+    // A press becomes a drag once the pointer has really moved (the shared threshold): a slip of a
+    // pixel on the first click of a double-click stays a click, so the double-click is one reset.
+    if (!moved_ && !movedPastSlop(event))
         return;
     moved_ = true;
     const double fine = fineScale(event.mods);

@@ -1043,10 +1043,23 @@ class AdiApplication final : public juce::JUCEApplication,
         return appdata::pathsFor(appdata::App::Daw).data / "export-presets.json";
     }
     void loadExportPresets() {
-        std::ifstream in(exportPresetsFile(), std::ios::binary);
-        exportPresets_.load(std::string(std::istreambuf_iterator<char>(in), {}));
+        const auto file = exportPresetsFile();
+        std::error_code missing;
+        const bool there = std::filesystem::exists(file, missing);
+        std::ifstream in(file, std::ios::binary);
+        exportPresets_.load(in ? std::string(std::istreambuf_iterator<char>(in), {}) : std::string());
+        // A file that is there but cannot be opened is as unreadable as one that cannot be parsed.
+        if (there && (!in || in.bad()))
+            exportPresets_.markUnreadable();
     }
     void saveExportPresets() {
+        // A presets file that could not be read is never written over: it may hold presets this build cannot
+        // read. The page has said so already; say it here too for any other way in.
+        if (exportPresets_.unreadable()) {
+            if (root_)
+                root_->say(ExportPresets::kUnreadableRefusal);
+            return;
+        }
         // Written beside, then put in place, so a failed write leaves the presets as they were.
         const auto file = exportPresetsFile();
         std::error_code error;
@@ -1167,15 +1180,14 @@ class AdiApplication final : public juce::JUCEApplication,
             reportAudioExport("Wait for Collect and Export to finish before exporting audio.");
             return;
         }
-        if (backupJob_.valid()) {
-            reportAudioExport("Wait for the project backup to finish before exporting.");
-            return;
-        }
         try {
             if (const auto error = exportAdmissionError(c); !error.empty()) {
                 reportAudioExport(error);
                 return;
             }
+            // The user's export wins over a running timed backup, which is
+            // queued again and runs after the export.
+            yieldProjectBackup();
             if (!document_->beginExport()) {
                 reportAudioExport(document_->error());
                 return;
@@ -1671,6 +1683,16 @@ class AdiApplication final : public juce::JUCEApplication,
             if (root_) root_->say(std::string("Project backup could not start. ") + error.what());
         }
     }
+    // Stop a running timed backup for the user's own job and wait until it
+    // has let go of the project file (it stops between copy steps). Its
+    // request is queued again when pollProjectBackups reads the result.
+    void yieldProjectBackup() {
+        if (!backupJob_.valid())
+            return;
+        if (const auto lease = backupLease_.lock())
+            lease->giveWay();
+        backupJob_.wait();
+    }
     void pollProjectBackups() {
         using namespace std::chrono_literals;
         // Keep listed backups available while a person chooses one or recovery opens it.
@@ -1678,6 +1700,14 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         if (backupJob_.valid() && backupJob_.wait_for(0ms) == std::future_status::ready) {
             const auto backup = backupJob_.get();
+            if (backup.yielded) {
+                // The user's own job took the slot. Back up once it is free,
+                // unless a newer request for this song is already waiting.
+                if (std::ranges::find(pendingProjectBackups_, backup.request.project, &BackupRequest::project) ==
+                    pendingProjectBackups_.end())
+                    pendingProjectBackups_.insert(pendingProjectBackups_.begin(), backup.request);
+                return;
+            }
             auto status = backup.outcome.warning;
             if (!backup.outcome.ok)
                 status = "Project backup could not be saved. " + backup.outcome.error;
@@ -1703,7 +1733,9 @@ class AdiApplication final : public juce::JUCEApplication,
             queueProjectBackup(now);
         if (backupJob_.valid() || pendingProjectBackups_.empty())
             return;
-        auto lease = render::tryStartHeavyJob("Project backup");
+        // A backup waits for a free slot and gives it up to Freeze, Bounce,
+        // Export or any other job; it runs again when that job is done.
+        auto lease = render::tryStartYieldingHeavyJob("Project backup");
         if (!lease)
             return;
         auto request = std::move(pendingProjectBackups_.front());
@@ -1720,14 +1752,23 @@ class AdiApplication final : public juce::JUCEApplication,
                     return;
                 }
             }
+            backupLease_ = lease;
             backupJob_ = std::async(std::launch::async, [request = std::move(request), prepared = std::move(prepared),
-                                                         created, shutdown, lease = std::move(lease)]() mutable {
-                const std::stop_callback cancel(shutdown, [&] { lease->requestStop(); });
-                const auto stop = lease->stopToken();
-                lease->setStage(render::HeavyJobPhase::rendering);
+                                                         created, shutdown, admitted = std::move(lease)]() mutable {
+                // Give the slot back as soon as the work ends, not when the result is read.
+                const auto job = std::move(admitted);
+                const std::stop_callback cancel(shutdown, [&] { job->requestStop(); });
+                const auto stop = job->stopToken();
+                const auto yielded = [&](const StoreFileResult &written) {
+                    // Stopped for the user's own job, not cancelled by the user or by quitting.
+                    return !written.ok && job->gaveWay() && !shutdown.stop_requested();
+                };
+                job->setStage(render::HeavyJobPhase::rendering);
                 if (!prepared.path.empty()) {
                     auto result = backup::write(prepared, stop);
-                    return BackupJobResult{std::move(request), std::move(result.file), std::move(result.expired)};
+                    const bool gaveWay = yielded(result.file);
+                    return BackupJobResult{std::move(request), std::move(result.file), std::move(result.expired),
+                                           gaveWay};
                 }
                 std::filesystem::path writtenPath;
                 auto outcome = Store::writeProjectBackup(request.project, created, stop, &writtenPath);
@@ -1739,7 +1780,8 @@ class AdiApplication final : public juce::JUCEApplication,
                         outcome.warning = "Could not check backup retention. " + std::string(error.what());
                     }
                 }
-                return BackupJobResult{std::move(request), std::move(outcome), std::move(obsolete)};
+                const bool gaveWay = yielded(outcome);
+                return BackupJobResult{std::move(request), std::move(outcome), std::move(obsolete), gaveWay};
             });
         } catch (const std::system_error &error) {
             if (root_) root_->say(std::string("Project backup could not start. ") + error.what());
@@ -2407,8 +2449,18 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
-        // The driver's under- and overruns and the callbacks that overran their time (SC-447).
-        document_->deviceDropoutCount = [this] { return manager_.getXRunCount(); };
+        // SC-447. AudioDeviceManager::getXRunCount adds two causes: the driver's own under- and overruns
+        // (the device's count, -1 where the driver cannot count) and the callbacks that overran their time
+        // (the computer fell behind). Each is reported as what it is.
+        document_->deviceDropoutCount = [this] {
+            const auto *device = manager_.getCurrentAudioDevice();
+            return device ? device->getXRunCount() : -1;
+        };
+        document_->processingOverrunCount = [this] {
+            const auto *device = manager_.getCurrentAudioDevice();
+            const int driver = device ? std::max(0, device->getXRunCount()) : 0;
+            return std::max(0, manager_.getXRunCount() - driver);
+        };
         document_->pluginRouteDefault = [](const std::string &format, const std::string &uid)
             -> std::optional<engine::RouteChoice> {
             std::string why;
@@ -4268,13 +4320,33 @@ class AdiApplication final : public juce::JUCEApplication,
             cancelAttempt();
             chooser_.reset();
 
-            std::promise<BackupJobResult> backup;
-            backupJob_ = backup.get_future();
-            accept();
-            check(refused("backup"), "a timed backup already in flight excludes Audio Export");
-            cancelAttempt();
-            backup.set_value({});
-            (void)backupJob_.get();
+            {
+                // A timed backup in flight gives way to the user's Audio Export: Export stops it, waits the
+                // moment it takes to let go of the project file, and the backup is queued to run again.
+                auto running = render::tryStartYieldingHeavyJob("Project backup");
+                check(running != nullptr, "a timed backup takes the free heavy-job slot");
+                backupLease_ = running;
+                BackupRequest request{document_->store().path(), appliedSource(document_->store()), {}};
+                backupJob_ = std::async(std::launch::async, [job = running, request]() mutable {
+                    std::mutex mutex;
+                    std::condition_variable_any wake;
+                    std::unique_lock lock(mutex);
+                    if (job)
+                        (void)wake.wait(lock, job->stopToken(), [] { return false; });
+                    const bool gaveWay = job && job->gaveWay();
+                    job.reset();
+                    return BackupJobResult{std::move(request), {false, "cancelled", {}}, {}, gaveWay};
+                });
+                running.reset();
+                yieldProjectBackup();
+                check(backupJob_.valid() &&
+                          backupJob_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready,
+                      "Audio Export stops a timed backup in flight instead of waiting for it");
+                pollProjectBackups();
+                check(!backupJob_.valid() && pendingProjectBackups_.size() == 1,
+                      "the backup that gave way to Export is queued to run again");
+                pendingProjectBackups_.clear();
+            }
 
             // The real archive worker waits at its first ZIP checkpoint until admission is tested.
             const auto archive = std::make_shared<QuitExportProbe>(exportDoorsProbe_.getSiblingFile("Held.zip"));
@@ -4317,6 +4389,23 @@ class AdiApplication final : public juce::JUCEApplication,
                 backupJob_.wait();
                 pollProjectBackups();
             }
+
+            pendingProjectBackups_.push_back({document_->store().path(), appliedSource(document_->store()), {}});
+            pollProjectBackups();
+            const bool backupStarted = backupJob_.valid();
+            const auto runningBackup = backupLease_.lock();
+            auto usersJob = render::tryStartHeavyJob("Freeze Track");
+            check(backupStarted && usersJob && render::currentHeavyJobLease().lock() == usersJob &&
+                      (!runningBackup || runningBackup->stopToken().stop_requested()),
+                  "a running timed backup gives the slot to the user's own job at once");
+            if (backupJob_.valid()) {
+                backupJob_.wait();
+                pollProjectBackups();
+            }
+            check(!backupJob_.valid() && render::currentHeavyJobLease().lock() == usersJob,
+                  "the backup does not start again while the user's job runs");
+            usersJob.reset();
+            pendingProjectBackups_.clear();
 
             const auto sample = exportDoorsProbe_.getSiblingFile("Audition.wav");
             const auto samplePath = pathFromUtf8(sample.getFullPathName().toStdString());
@@ -5325,6 +5414,7 @@ class AdiApplication final : public juce::JUCEApplication,
         BackupRequest request;
         StoreFileResult outcome;
         std::vector<ProjectBackup> obsolete;
+        bool yielded = false; // stopped for another job; queue it again
     };
     struct RestoreJobResult {
         std::filesystem::path path;
@@ -5338,6 +5428,7 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::File startupProject_;
     juce::Component::SafePointer<juce::AlertWindow> recordingRecoveryPrompt_;
     std::future<BackupJobResult> backupJob_;
+    std::weak_ptr<render::HeavyJobLease> backupLease_;
     std::future<RestoreJobResult> restoreJob_;
     std::stop_source backupStop_;
     juce::Component::SafePointer<juce::AlertWindow> backupPrompt_;

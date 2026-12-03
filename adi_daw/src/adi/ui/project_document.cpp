@@ -4316,6 +4316,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     recording_ = true;
     dropoutsAtStart_ = deviceDropouts();
+    overrunsAtStart_ = processingOverruns();
     dropoutNote_.clear();
     session_.setRecordingForDevices(true); // SC-333
     session_.setAutomationWriteState(automationArmed(), true);
@@ -4438,6 +4439,12 @@ std::optional<int> ProjectDocument::deviceDropouts() const {
     if (!deviceDropoutCount)
         return std::nullopt;
     const int count = deviceDropoutCount();
+    return count < 0 ? std::nullopt : std::optional<int>(count);
+}
+std::optional<int> ProjectDocument::processingOverruns() const {
+    if (!processingOverrunCount)
+        return std::nullopt;
+    const int count = processingOverrunCount();
     return count < 0 ? std::nullopt : std::optional<int>(count);
 }
 namespace {
@@ -4721,6 +4728,7 @@ void ProjectDocument::landTake() {
     recordingAudio_ = false;
     // Dropouts the device counted while the take ran: input that never reached ADI, said with the take.
     const auto dropoutsBefore = std::exchange(dropoutsAtStart_, std::nullopt);
+    const auto overrunsBefore = std::exchange(overrunsAtStart_, std::nullopt);
     dropoutNote_.clear();
     const bool reportedLoss = audio && (audio->failure == engine::RecordingFailure::UnmeasuredInputGap ||
         audio->skippedInputFrames != 0 || std::ranges::any_of(audio->gaps(), [](const auto &gap) { return !gap.diskBacklog; }));
@@ -4731,6 +4739,15 @@ void ProjectDocument::landTake() {
                                                 "take may be missing.")
                                   : " The audio device reported " + std::to_string(count) +
                                         " dropouts while recording, so parts of the take may be missing.";
+    }
+    // Not the device's fault: the computer took longer than a buffer's time to process audio.
+    if (const auto overrunsAfter = processingOverruns();
+        audio && !reportedLoss && overrunsBefore && overrunsAfter && *overrunsAfter > *overrunsBefore) {
+        const auto count = *overrunsAfter - *overrunsBefore;
+        dropoutNote_ += count == 1 ? std::string(" The computer fell behind processing audio once while recording, "
+                                                 "so part of the take may be missing.")
+                                   : " The computer fell behind processing audio " + std::to_string(count) +
+                                         " times while recording, so parts of the take may be missing.";
     }
     if (std::exchange(cancelTake_, false)) {
         dropoutNote_.clear();

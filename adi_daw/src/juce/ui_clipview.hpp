@@ -407,6 +407,7 @@ class NoteEditor final : public juce::Component {
     // the previous and next note in time, left and right to those on the same key. Shift extends.
     bool walk(bool sideways, bool forward, bool extend);
     Drag drag_ = Drag::None;
+    bool pastSlop_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::optional<juce::Point<int>> hover_;
     juce::ModifierKeys hoverMods_;
     bool scrubGestureAt(juce::Point<int>, const juce::ModifierKeys &) const;

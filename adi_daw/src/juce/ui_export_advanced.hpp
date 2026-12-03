@@ -77,7 +77,8 @@ class ExportNameChips final : public juce::Component {
     void setPattern(std::vector<ExportNamePart>);
     const std::vector<ExportNamePart> &pattern() const noexcept { return pattern_; }
     std::function<void()> onChange;
-    static const std::vector<ExportNamePart::Kind> &addable(); // Date, Tempo, Key, Number, Format, Preset
+    // Song, Part and Track while the name lacks them, then Date, Tempo, Key, Number, Format, Preset.
+    std::vector<ExportNamePart::Kind> addable() const;
     juce::Rectangle<int> chipArea(std::size_t) const;           // a part of the name
     juce::Rectangle<int> addArea(std::size_t) const;            // an addable token
     void clickPart(std::size_t);

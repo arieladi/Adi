@@ -121,17 +121,32 @@ class ExportPresets {
             return false;
         }
     }
-    // The user's presets, by name, in their file's text; a file that cannot be read gives none.
+    // The user's presets, by name, in their file's text (empty: no file yet). A file that cannot be read gives
+    // none and is marked unreadable, so that a save does not overwrite the presets it may still hold.
     void load(const std::string &text) {
         presets_.clear();
+        unreadable_ = false;
+        if (text.empty())
+            return;
         try {
             const auto file = nlohmann::json::parse(text);
             if (file.is_object() && file.contains("presets") && file.at("presets").is_object())
                 for (const auto &[name, preset] : file.at("presets").items())
                     presets_[name] = preset;
+            else
+                unreadable_ = true;
         } catch (const nlohmann::json::exception &) {
+            presets_.clear();
+            unreadable_ = true;
         }
     }
+    // The file is there but could not be read (or opened): its owner must not write over it.
+    bool unreadable() const noexcept { return unreadable_; }
+    void markUnreadable() noexcept { unreadable_ = true; }
+    // What the page and its owner say when a save is refused for that.
+    static constexpr const char *kUnreadableRefusal =
+        "The export presets file could not be read, so it is left as it is and this preset was not saved. "
+        "Move the file aside or mend it, then open Export again.";
     std::string dump() const {
         nlohmann::json presets = nlohmann::json::object();
         for (const auto &[name, preset] : presets_)
@@ -152,5 +167,6 @@ class ExportPresets {
 
   private:
     std::map<std::string, nlohmann::json> presets_;
+    bool unreadable_ = false;
 };
 } // namespace adi::ui

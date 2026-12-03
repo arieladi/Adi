@@ -12,6 +12,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace adi::render {
@@ -216,6 +217,10 @@ struct RunReport {
 // Strict brace expansion, {{ / }} for literals; returns one portable filename
 // component without an extension. Unknown/malformed tokens and empty names throw.
 [[nodiscard]] std::string resolveName(const std::string&, const NameContext&);
+// A filename (UTF-8, one component) as the renderer compares names for a clash: Unicode composition and case
+// folding (utf8proc STABLE + COMPOSE + CASEFOLD), so "Straße.wav" and "STRASSE.wav" are one name. Only for
+// comparing; throws on invalid UTF-8.
+[[nodiscard]] std::string foldedFileName(std::string_view);
 // Check the 200 UTF-8 byte budget on the final filename component, after
 // resolveName's escaping and the actual output format's complete suffix.
 // Does not rename, truncate or otherwise change the resolved component.
