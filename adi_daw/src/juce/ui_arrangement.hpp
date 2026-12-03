@@ -417,6 +417,8 @@ class ArrangementCanvas final : public juce::Component,
     bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
 
   private:
+    friend class TimelineRuler;
+    void paintAutomationRulerTicks(juce::Graphics &, int width, int height) const;
     void clearReleasedFadeHandles();
     struct DropPreview {
         juce::Rectangle<int> bounds;

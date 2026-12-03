@@ -33306,6 +33306,14 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     check(original.size() == 2 && canvas.automationPointAt(first) && canvas.automationPointAt(second),
           "both Volume breakpoints are hittable where the lane's scale puts them");
 
+    auto &ruler = root.arrangement.ruler;
+    const int footY = ruler.getHeight();
+    const int firstX = juce::roundToInt(geometry.drawableX(bar));
+    const int secondX = juce::roundToInt(geometry.drawableX(2 * bar));
+    check(renderedPixel(ruler, {firstX, footY - 4}) == look::record &&
+              renderedPixel(ruler, {firstX, footY - 5}) != look::record &&
+              renderedPixel(ruler, {secondX, footY - 1}) == look::record,
+          "the active lane's breakpoints have four-pixel ticks in the beat ruler");
     const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
     const auto atZero = second.translated(17.f, 0.f);
     canvas.mouseDown(pressAt(canvas, second, left));
@@ -33372,6 +33380,8 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     geometry.selection.track = 3;
     check(pixel(picture(), second, 4.f, 0.f) == look::automationInactive,
           "a lane outside the current edit draws its envelope in pale pink");
+    check(renderedPixel(ruler, {firstX, footY - 1}) != look::record,
+          "a breakpoint in an inactive lane leaves no ruler tick");
     geometry.selection = savedSelection;
     const auto plain = picture();
     check(pixel(plain, second, 0.f, 0.f) == look::neutral && pixel(plain, second, 4.f, 0.f) == look::record &&

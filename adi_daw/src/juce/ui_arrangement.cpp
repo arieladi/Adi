@@ -3265,6 +3265,7 @@ void TimelineRuler::paint(juce::Graphics &g) {
         tickMark(x, at ? 5 : 3);
     });
     paintTempos(g);
+    view.canvas.paintAutomationRulerTicks(g, getWidth(), foot);
 }
 void TimelineRuler::paintTempos(juce::Graphics &g) const {
     const auto *tempo = view.reader().tempo();
@@ -4989,6 +4990,26 @@ bool ArrangementCanvas::automationPickIsCurrent(const AutomationPick &pick) cons
            std::any_of(envelope.data->points.begin(), envelope.data->points.end(),
                        [&](const auto &point) { return point.id == pick.point; });
 }
+void ArrangementCanvas::paintAutomationRulerTicks(juce::Graphics &g, int width, int height) const {
+    const auto lane = automationEditingLane();
+    const auto current = view.root.current();
+    if (!lane || !current)
+        return;
+    const auto envelope = envelopeOf(*current, lane->second);
+    if (!envelope.lane || !envelope.data)
+        return;
+    const auto &geo = view.geometry;
+    const auto begin = geo.tick(0.), end = geo.tick(static_cast<double>(width));
+    const auto &points = envelope.data->points;
+    g.setColour(look::record);
+    for (auto point = std::lower_bound(points.begin(), points.end(), begin,
+                [](const auto &entry, auto at) { return entry.time < at; });
+         point != points.end() && point->time <= end; ++point) {
+        const auto x = juce::roundToInt(geo.drawableX(point->time));
+        g.fillRect(x, height - 4, 1, 4);
+    }
+}
+
 void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
     // Each track's Volume envelope across its lane: the line, and a round dot on each breakpoint; with no
     // breakpoint, the fader's level as a line. The dragged point where the mouse has it.
@@ -7605,6 +7626,8 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     if (e.getNumberOfClicks() == 1)
         suppressAutomationDoubleClick_ = false;
     chosenPoint_.reset(); // chosen again below when the press is on a breakpoint
+    if (view.root.automationMode())
+        view.ruler.repaint();
     automationAddDrag_.reset();
     keyboardAutomationLane_.reset();
     keyboardAutomationFocus_.reset();
