@@ -54,7 +54,7 @@ Next free: **ADR-0281** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C11 | DF-C12 |
 | DF-M | Mix View | the Mix View seat, through win | DF-M82 | DF-M83 |
-| DF-W | Window | the window lane and win | DF-W78 | DF-W79 |
+| DF-W | Window | the window lane and win | DF-W79 | DF-W80 |
 | DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E120 | DF-E121 |
 | DF-R | Repository | win | DF-R13 | DF-R14 |
 
