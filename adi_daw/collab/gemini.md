@@ -4,6 +4,160 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-04 — Pre-landing adversarial review (read-only): `basics/fades-finish-chain` (`cf195cd94`) and `basics/finish2-chain` (`7c4c359d6`) against `origin/main` (`daecd3f2b`)
+
+*Reviewed heads (read-only; `basics/review-fixes-engine` and `basics/review-fixes-window` intentionally excluded):*
+- **Chain A (`origin/basics/fades-finish-chain`):** `cf195cd94e0cb9b3dd65f8f30739d833855a8103` (`cf195cd94`, merge-base `daecd3f2b` via merge commit `9ed8af10`; 9 files changed, +3921 / -163).
+- **Chain B (`origin/basics/finish2-chain`):** `7c4c359d6803d60812ecd8f246d5b03794b23fc4` (`7c4c359d6`, merge-base `f42b99471`; 67 files changed).
+- **Baseline:** `origin/main` `daecd3f2b34c12da38a321aa9d1e33b3e6a91b26` (`daecd3f2b`).
+
+*Build & test check (Ubuntu 24.04, GCC 13.3.0, Ninja, Debug, `-DADI_WERROR=ON`, headless):*
+- **Validators:** All **6/6 Python validators passed** (`validate_ci.py`, `validate_ops.py`, `validate_parity.py`, `validate_pd.py`, `validate_schema.py`, `validate_starter_drums.py`) on **both** `cf195cd94` and `7c4c359d6`.
+- **Chain B (`7c4c359d6`) headless suites:** **12/12 compiled cleanly with `-DADI_WERROR=ON` (zero warnings) and 12/12 passed:** `adi_audio_recording_tests`, `adi_builtin_devices_tests`, `adi_midi_clips_tests`, `adi_plan_tests`, `adi_session_tests`, `adi_track_delete_tests`, `adi_store_tests`, `adi_migrate_tests`, `adi_graph_tests`, `adi_recording_commands_tests`, `adi_undo_sequence_tests` (11/11 in `ctest`, 89.35 s), plus solo `adi_ui_document_tests` (**1464 checks, 0 failures**).
+- **Chain A (`cf195cd94`) headless check:** Chain A modifies zero compiled engine/core `.cpp` files beyond `daecd3f2b` (which passed 25/25 headless suites under `-DADI_WERROR=ON` on 2026-12-03). All 3 non-JUCE headers Chain A touches (`src/adi/ui/fade_presets.hpp`, `src/adi/ui/fade_edits.hpp`, `src/adi/ui/waveform.hpp`) syntax-checked cleanly under `g++ -std=c++20 -Wall -Wextra -Werror` (`exit 0`).
+- **Could not build:** JUCE window targets (`adi_app`, `adi_ui_shell_tests`, `adi_ui_shared_analysis_tests`) because this Linux VM lacks `libasound2-dev`/`libxrandr-dev`/`libgl-dev`. All `src/juce/*` findings below are from reading `cf195cd94` and `7c4c359d6`.
+
+---
+
+### Chain A — `origin/basics/fades-finish-chain` (`cf195cd94`)
+
+#### A1. Does it still hold what `#865` fixed?
+
+**Confirmed held:**
+- **No sheet annotations painted into the product:** Verified `FadeEditorPanel::paint` (`src/juce/ui_arrangement.cpp:3240-3375`), `paintCurveShaping` (`:9171-9211`), and `paintFadeDragChooser` (`:7819-7856`) paint no orange "addition" dots, no grey explanatory sentences, and no sheet titles or instructions.
+- **Double-click opens Fade Editor only on the fade's line/handles (`f6c7b77f`):** `ArrangementCanvas::fadeLineAt` (`:8018-8063`) and `mouseDoubleClick` (`:10680`) survived merge `9ed8af10` intact; double-clicking a fade's shaded body still opens Clip View.
+- **`Esc` keeps the selection (`dee8ea1a`):** `ArrangementCanvas::keyPressed` (`:11215`) focuses the selected track header without clearing clip/time/curve-pick selection; `Esc` during a held drag (`curveDrag_`, `curveShapeDrag_`, `fadeDrag_`, `FadeEditorPanel` drag/slide) cancels only that drag (`:2958-2976, 11057-11074`).
+- **`movedPastSlop` held on new shaping/draw gestures:** `dragCurveShaping` (`:9008`) and `CurveDrag::Kind::Draw` (`:8543`) use `movedPastSlop(e)`; `finishCurveBox` (`:9092`) requires `area.getHeight() >= kCurveShapeMinBox` (`8 px`).
+
+**Confirmed defects against `#865`:**
+
+| # | Defect | File and line (`cf195cd94`) | Scenario & smallest proving test |
+|---|---|---|---|
+| A1.1 | **`FadeEditorPanel::done()` discards Fade In/Out edits when switching to the Crossfade tab (and discards Crossfade edits when switching to Fade In/Out), and still fails to unify multi-clip shapes when matching `clips_.front()`.** | `src/juce/ui_arrangement.cpp:2643, 2978-2983, 2993` | **Scenario (a):** Select two overlapping audio clips, open the Fade Editor on Fade In, edit the Fade In curve (or type a length), switch to the Crossfade tab to inspect it, and click Done. `done()` (`:2978-2983`) branches exclusively on `if (crossfade_) return doneCrossfade(); else return doneFade();` — **all Fade In/Out edits are silently discarded** (and if no crossfade existed yet, `doneCrossfade()` writes an unrequested default crossfade instead!). Vice versa: editing Crossfade, switching to Fade In, and clicking Done silently discards the Crossfade edits. **Scenario (b):** Select Clip A (`Equal power`) and Clip B (`Linear`), open Fade Editor (`"2 clips selected: what you change here changes all of them"`), click the `Equal power` tile to unify both clips, and click Done. `sideEdits_[0].start` is seeded solely from `clips_.front()` (`:2643`), so `kept.shape != kept.start` (`:2993`) is `false` and Clip B stays `Linear`. **Test:** In `test_ui_shell.cpp`, open `FadeEditorPanel` on `{earlier, later}`, type a Fade In length, call `showCrossfade()` then `done()` -> Fade In length is lost. |
+| A1.2 | **`movedPastSlop` (`#865`) is missed in three press-drag-release gestures touched by Chain A — breaking `cf195cd9`'s own claim.** | `src/juce/ui_arrangement.cpp:2922-2950, 8515, 8533, 9952-9975, 10246-10260` | **Scenario (a — `fadeDrag_`):** `ArrangementCanvas::mouseDrag` (`:9952-9975`) has **no `movedPastSlop(e)` check**. Pressing a fade handle (slightly off its tick inside the 6 px hit radius) with a 1–3 px slip or a 300 ms stationary hold immediately sets `fadeDragMoved_ = true` (`:9972`), pops up the floating fade drag chooser (`:7771`), mutates `fadeTicks_`, and commits a `clip.setFades` Undo step on `mouseUp` (`:10251-10256`) — also corrupting click 1 of a double-click on a fade handle. **Scenario (b — `dragCurve` `Kind::Point` / `Kind::Bend`):** `cf195cd9` added `movedPastSlop(e)` at `:8495` so a 2 px slip on a multi-clip volume line does not become `Kind::Line`, **but left `:8515` on `e.mouseWasDraggedSinceMouseDown()`** (and `:8533` unguarded). A 2 px slip on a multi-clip line stays `Kind::Point` and **drags the newly added point 2 px off the line**; a 2 px slip on an existing point drags it and writes an Undo step (or turns a double-click into 2 Undo steps: Move + Delete). **Scenario (c — `FadeEditorPanel::mouseDrag`):** `slidingFrom_` (`:2922`) and `bending_` (`:2941`) have no slop guard; point drag (`:2943`) uses `e.mouseWasDraggedSinceMouseDown()`; and `:2950` calls `shapeChanged()` unconditionally even when `!e.mouseWasDraggedSinceMouseDown()` (marking `crossTouched_ = true` on a 0 px hold). **Test:** In `test_ui_shell.cpp:clipVolumeCurveManyClips` (`:23918`), assert `std::abs(addedPoint.db - lineDb) < 1e-6` after the 2 px slip -> fails because `:8515` moved the new point. On a fade handle, send `mouseDown` + 2 px `mouseDrag` + `mouseUp` -> commits an Undo step and shows `fadeDragChooser()`. |
+| A1.3 | **Fade presets regress `#865` (`83effd12`) preset-file safety: an unreadable or newer-version `fade-presets.json` is silently destroyed on next Save/Make Start, and duplicate names overwrite without asking.** | `src/adi/ui/fade_presets.hpp:54-68`; `src/juce/ui_main.cpp:1060-1082`; `src/juce/ui_arrangement.cpp:2356-2369` | **Scenario:** Right beside `#865`'s hardened `loadExportPresets`/`saveExportPresets` (`ui_main.cpp:1050-1054, 1083-1090`), `FadePresets` has **no `unreadable()` flag**. If `fade-presets.json` is corrupt, written by a future version (`version != 1`), or `chmod 000`, `load()` silently clears `presets_` and `start_` (`fade_presets.hpp:55-68`). The next Save or `"Make this the start for new fades"` writes a fresh file over `fade-presets.json` (`ui_main.cpp:1064-1082`), permanently destroying the user's saved fades; on write/rename error, `fade-presets.json.new` is also left orphaned. In addition, `savePreset.onClick` (`ui_arrangement.cpp:2364`) overwrites an existing preset of the same name without asking. **Test:** Seed `fade-presets.json` with `{"version":99,"presets":{...}}`, call `loadFadePresets()`, then Save a preset -> `fade-presets.json` is overwritten with `"version":1` instead of being preserved. |
+
+#### A2. Anything VISIBLE not called for by a row, agreed sheet (`fades-1.html`, `fades-3.html`), or Live 12
+
+**Verified against sheets (all called for):** Fade Editor tabs (`Fade In`, `Fade Out`, `Crossfade`), multi-clip banner (`N clips selected: what you change here changes all of them`), 6 preset shape tiles, `Length` + `ms`/`beats`, `Shared across clips` (5 relations), `Curve` slider, `Presets` + `Save`/`Delete`/`Make this the start for new fades`, 4 Crossfade switches (`Equal power`, `Link lengths`, `Mirror curves`, `Slide the cut`), `Cancel`/`Done`, floating fade drag chooser beside pointer (`1..5`, `Shift` badge, `×N` tag), curve shaping box + 6 round handles + stretch-of-time top handle, and `Volume Curve` context submenu (`Copy Volume Curve`, `Paste Volume Curve`, `Paste Volume Curve, Fit to Clip`).
+
+| # | Visible defect | File and line (`cf195cd94`) | Scenario & smallest proving test |
+|---|---|---|---|
+| A2.1 | **Dead/fake visible switch: `"Hear it while you change it (loops around the fade)"` is rendered visible, enabled, and toggled ON by default, yet does nothing.** | `src/juce/ui_arrangement.hpp:1016`; `src/juce/ui_arrangement.cpp:2386-2387, 3230` | **Scenario:** `hearSwitch` is shown enabled and ticked ON (`:2386`), but has **zero `onClick`, zero callers reading `getToggleState()`, and zero audio preview** (commit `82a00ead` notes *"its sound is not built"*). Showing a live, toggled-ON switch whose feature is unimplemented misleads the user (either build the loop audition or keep the control out until wired). **Test:** Open `FadeEditorPanel`, toggle `hearSwitch` off/on and drag the curve -> transport/audition state is completely untouched. |
+| A2.2 | **`FadeBendSlider` is a plain `juce::Slider`, not `ValueSlider` (violates ADR-0278 d11/d13).** | `src/juce/ui_arrangement.cpp:2246-2264` | **Scenario:** Unlike the shared `ValueSlider`, `FadeBendSlider` has no Shift fine-drag, no typed entry, and no Ctrl/Cmd+click or Delete reset (only double-click reset). **Test:** Focus `bendSlider` and press Delete, or Ctrl/Cmd+click it, or hold Shift while dragging -> none of the shared value-control gestures work. |
+
+#### A3. Undo (exactly one step per user action; zero when nothing changes)
+
+**Confirmed clean:** `doneFade()` (delegates to `fade_commands.cpp:268`, which skips unchanged clips), `endCurveShaping()` (`:9028` guards `drag->points == drag->before`), `pasteClipVolumeCurve()`, multi-clip `CurveDrag::Kind::Line`, and multi-clip `fadeDrag_` each submit one batch (1 Undo step).
+
+| # | Undo defect | File and line (`cf195cd94`) | Scenario & smallest proving test |
+|---|---|---|---|
+| A3.1 | **`FadeEditorPanel::doneCrossfade()` writes a no-op Undo step (`Undo Change Crossfade`) when nothing changed.** | `src/juce/ui_arrangement.cpp:2776, 2784-2798, 2950, 3089-3090, 3139-3148` | **Scenario:** Unlike `doneFade()`, `doneCrossfade()` builds two `clip.setFades` ops and calls `root_.submitEdits(std::move(ops))` unconditionally whenever `crossTouched_` is true (`:3089, 3139-3148`). Any of four non-changes sets `crossTouched_ = true` and writes an Undo step for zero change: (a) pressing and holding on a crossfade point without dragging (`mouseDrag` `:2950` calls `shapeChanged()` unconditionally); (b) typing the existing length `"500"` (without `" ms"`) or an over-limit length `"5000"` when the crossfade already fills the overlap (`commitLength` `:2796` sets `crossTouched_ = true` even when `ticks == inTicks_`); (c) dragging a point and moving it back to its original coordinates; (d) switching to the Crossfade tab on an un-crossfaded pair after editing Fade In and clicking Done (see A1.1). Minor related input bug: `commitLength` (`:2776`) uses `retainCharacters("0123456789.")`, silently turning typed `"-100"` into `+100 ms`. **Test:** On an existing full-overlap 500 ms crossfade, open Crossfade tab, type `"5000"` + Return, click Done -> `OpJournal::headSeq()` increments by 1 with identical fades. |
+| A3.2 | **Slipped clicks on `fadeDrag_` (`:9952-9975`) and `CurveDrag::Kind::Point` (`:8515`) write spurious Undo steps.** | `src/juce/ui_arrangement.cpp:8515, 9952-9975, 10251-10256` | See A1.2: a 2 px slip on a fade handle or an existing clip-volume point writes a `Change Fade` / `Move Volume Point` Undo step instead of treating the gesture as a click. |
+
+#### A4. Format staging (`RESERVATIONS.md`)
+- **Clean:** Touches zero schema, migration, or store files; remains on `1.24`.
+
+#### A5. Audio-thread safety & cross-compiler cleanliness
+- **Audio-thread safety: Clean.** Zero audio-callback code touched.
+- **Cross-compiler cleanliness:** All 3 non-JUCE headers (`fade_presets.hpp`, `fade_edits.hpp`, `waveform.hpp`) compile cleanly with `g++ -std=c++20 -Wall -Wextra -Werror`. Static scan of the `+2,507` JUCE lines found no MSVC `/W4 /WX` or Clang narrowing/C++23 issues (note: `src/juce/ui_arrangement.cpp` could not be compiled in this headless Linux VM).
+
+#### A6. Weakened or hollow tests
+
+| # | Test issue | File and line (`cf195cd94`) | Why it fails to prove the behaviour |
+|---|---|---|---|
+| A6.1 | **Tests a dead switch's default toggle state as if it were wired.** | `tests/test_ui_shell.cpp:23177` | Asserts `editor->hearSwitch.getToggleState()` — checks only the constructor's `setToggleState(true)`, proving nothing about audio preview (which does not exist; see A2.1). |
+| A6.2 | **`cf195cd9`'s slipped-click test never checks the added point's dB, hiding the bug at `ui_arrangement.cpp:8515`.** | `tests/test_ui_shell.cpp:23918-23929` | Claims *"a click on the line with a two-pixel slip adds one point to that clip and moves no line"*, but only checks `noLineMove` and `curveOf(first).size() == firstCurve.size() + 1` — never checks that the added point stayed at the line's dB (it was actually dragged 2 px off the line by `:8515`), and never tests a 2 px slip on an existing point or fade handle. |
+| A6.3 | **No preset-file safety tests.** | `tests/test_ui_shell.cpp:23292-23320` | Tests only valid save/load/delete round-trips; never tests corrupt JSON, future `version != 1`, unreadable file, or duplicate preset name overwrite (A1.3). |
+
+*(Note: `test_ui_shell.cpp:23060` narrowed the two `#865` `blank(...)` anti-sheet-note rectangles from `{230,2,480,40}` -> `{320,2,380,40}` and `{16,bottom+4,1000,22}` -> `{16,bottom+4,area.getWidth(),22}`; verified this was only to accommodate the new `Crossfade` tab and right-column presets, not to hide sheet notes.)*
+
+#### A7. Merge conflicts with `origin/main` (`daecd3f2b`)
+- **Zero conflicts:** `cf195cd94` already merged `daecd3f2b` at `9ed8af10`. Also merges cleanly with Chain B (`git merge-tree --write-tree cf195cd94 7c4c359d6` exits `0`, tree `f3c132a5`).
+
+---
+
+### Chain B — `origin/basics/finish2-chain` (`7c4c359d6`)
+
+#### B1. Does it still hold what `#865` fixed?
+
+Chain B is based on `f42b99471` (pre-`#865`/`#866`), so `#865` fixes arrive cleanly on merge (zero textual conflicts; see B7). Checking Chain B's own new UI against `#865`'s standards:
+
+| # | Defect | File and line (`7c4c359d6`) | Scenario & smallest proving test |
+|---|---|---|---|
+| B1.1 | **SC-504 Color Cab `Gamma`, `Smoothing`, `Pitch` knobs use plain `juce::Slider` instead of `ValueSlider` — missing `movedPastSlop` (4 px), Shift fine-drag, and Ctrl/Cmd+click / Delete reset.** | `src/juce/ui_devices.cpp:1269, 1321-1347` | **Scenario:** Clicking a Color Cab knob to double-click-reset it with a 1 px mouse slip on click 1 triggers `onDragStart` -> tiny value change -> `onDragEnd` -> `submitColorCabOptions` (`:1338-1343`) -> starts an async FIR rebuild, **disables the slider before click 2 arrives**, and commits an Undo step for a slipped click. Also violates ADR-0278 d11/d13 (no Shift fine-drag, no Ctrl/Cmd+click or Delete reset). **Test:** In `test_ui_shell.cpp:colorCabTile`, press `Gamma`, drag 2 px, release -> `colorCabBuilding` becomes true and a rebuild job starts instead of being ignored within 4 px slop. |
+| B1.2 | **SC-504 Color Cab non-card fallback layout makes all new controls visible at `0×0` bounds.** | `src/juce/ui_devices.cpp:2128-2137`; `src/juce/ui_builtin_cards.cpp:434` | **Scenario:** `DevicePanelView::resized()` calls `showColorCabControls(!isFolded && data && data->available)` (`ui_devices.cpp:2132`) before `if (layoutBuiltinCard(isFolded)) return;` (`:2136`), while `placeColorCabControls(...)` is called **only** inside `layoutBuiltinCard` (`ui_builtin_cards.cpp:434`). Whenever `layoutBuiltinCard` returns `false` (fallback/configuring view), all 5 Size buttons, 3 design sliders, and 4 captions are set visible with zero bounds (never laid out). **Test:** Put Color Cab into fallback view (where `layoutBuiltinCard` returns `false`), call `resized()`, and check `colorCabSizeButton(256)->getBounds().isEmpty()` -> true despite `isVisible() == true`. |
+
+#### B2. Anything VISIBLE not called for by a row, agreed sheet (`devices-8.html`), or Live 12
+
+**Confirmed clean against sheets and Live 12:**
+- **SC-504 Color Cab:** `"Its sample"`, `"The colour taken from it"`, `"HOW THE COLOUR IS MADE"`, Size buttons (`64, 128, 256, 512, 1024` with `1×..16× work` tooltips), and `Gamma` / `Smoothing` / `Pitch` knobs all match `devices-8.html:40, 43, 48`, and the sheet's grey explanatory note (*"changing one of these rebuilds..."*) was properly omitted.
+- **SC-505 Echo:** Unit-fraction Sync readouts (`1/60`, `1/16`, etc.) and `reduceClipRegion`-clipped Character readouts (`ui_builtin_cards.cpp:285`, inside existing `ScopedSaveState` at `:255`) match SC-505.
+- **SC-277 & SC-406:** Mixer `Audio From` track submenus (`Pre FX`, `Post FX`, `Post Mixer`), `Audio To` (`Sends Only`, `No Output`), and `MIDI To` (`MPE` -> `Lower Zone`/`Upper Zone` -> `Channel 2` / `Channels 2-16`) match Live 12 and stay completely hidden on `1.24`.
+
+**Minor functional/UI edge cases found:**
+
+| # | Defect | File and line (`7c4c359d6`) | Scenario & smallest proving test |
+|---|---|---|---|
+| B2.1 | **`audioOutputChoices` ignores `plan.trackInputs` when filtering cycles, and `audioInputMenu` lists tracks that would cycle.** | `src/juce/ui_shell.cpp:5192-5226`; `src/juce/ui_mixer.cpp:1143-1149` | **Scenario:** Track A has `Audio From = Track B (Post Mixer)` (staged 1.31). Opening Track A's `Audio To` menu calls `audioOutputChoices(A)`, which builds `upstream` only from `plan.edges` (`ui_shell.cpp:5193`), omitting `plan.trackInputs`. Track B is therefore offered as an enabled `Audio To` choice (only refused after the user clicks it via `validateAudioRouting` at `:5330`). Likewise, `audioInputMenu` (`ui_mixer.cpp:1143-1149`) lists downstream tracks that would loop. **Test:** Set Track A's `Audio From = Track B`, call `root.audioOutputChoices(trackA)` -> returns `trackB` even though `setTrackAudioOutput(trackA, trackB)` then refuses it. |
+| B2.2 | **SC-505 Echo `paramText` divides `4 / real` without checking `real > 0`, and non-unit fractions accepted on input display back as decimal `qn`.** | `src/juce/builtin_host.cpp:42-50, 137-143` | **Scenario:** (a) For normal `Echo.pd` values `min = 0.0625`, `real > 0` holds; however `natural(declaration, value)` does not clamp out-of-range `value`, so if a non-normalized/corrupted value produces `real <= 0`, `static_cast<int>(std::round(4 / real))` invokes UB (`inf` -> `int`). (b) Typing `"3/16"` is parsed by `echoNoteNumber` (`:42-50`) as `0.75 qn`, but `paramText` (`:137-143`) formats only `1/N` unit fractions, displaying `"0.75 qn"` instead of `"3/16"`. **Test:** Call `echo.paramText("6", -1.0)` -> `4 / real` overflows/UB; call `echo.parseParamText("6", "3/16")` then `paramText("6", *parsed)` -> returns `"0.75 qn"`. |
+
+#### B3. Undo (exactly one step per user action; zero when unchanged)
+- **Confirmed clean across all four features:**
+  - **SC-504 Color Cab (`sample_slots.cpp:155-163`, `ui_devices.cpp:1287-1293`):** `options != previous` and `options != sample->colorCabOptions()` guard no-ops; Size or Design rebuild writes 1 Undo step (`"Change Color Cab Size"` / `"Change Color Cab Design"`) restoring both options and derived kernel. (Exception: 1 px slip on plain `juce::Slider`, see B1.1.)
+  - **SC-505 Echo:** Display/parse only; Undo unchanged.
+  - **SC-277 (`ui_shell.cpp:5299-5388, 5401-5404`; `track_audio_output.cpp:95-115`; `track_audio_input.cpp:86-102`):** `setTrackAudioOutputMode`, `setTrackAudioInput`, `setTrackAudioOutput`, and `setAudioInput` each guard no-ops and submit 1 batch (1 Undo step); `track_image.cpp:433` + dynamic FK introspection preserve `track_inputs` and `track_outputs` across track delete, duplicate, Undo, and Redo.
+  - **SC-406 (`ui_shell.cpp:5247-5272`, `ops_catalog.cpp:1004-1028`):** `route.midiOutput == output` and `prepared.requests.empty()` guard no-ops; switching port/channel/zone commits disconnect+connect in 1 batch (1 Undo step); `routing.disconnect` inverse captures the raw `routing` row (`channel_map` BLOB verbatim).
+
+#### B4. Format staging rule (`adi_daw/collab/RESERVATIONS.md`, "The order of the minors")
+
+- **Do `1.28` and `1.31` stay switched off on `main` (`1.24`)? YES.** `src/adi/store.hpp:55` keeps `kSchemaMinor = 24`; `kMidiMpeSchemaUserVersion = 1028` and `kTrackRoutingSchemaUserVersion = 1031` are gated by `if constexpr (kUserVersion >= ...)` in `src/adi/store.cpp:281-285`. `docs/format/schema.sql` is untouched; 1.31 DDL lives only in `docs/format/pending/track-routing-1.31.sql`.
+- **Does anything write `1.28` or `1.31` in a real project today? NO.**
+  - `1.28`: `routingConnectApply` (`ops_catalog.cpp:961`), `readModel`/`decodeMidiOutput` (`store_rows.cpp:66, 81, 487`), `SnapshotBuilder` (`snapshot.cpp`), and `MixerStrip::midiOutputMenu` (`ui_mixer.cpp:1327`) all require `rows::midiMpeRoutingAvailable(store)` (`PRAGMA user_version >= 1028`).
+  - `1.31`: `track_audio_input.cpp:46, 116`, `track_audio_output.cpp:31, 86, 98`, `store_rows.cpp:253, 269`, `snapshot.cpp`, and `ui_mixer.cpp:1143, 1449` all require `tableExists("track_inputs")` / `tableExists("track_outputs")`.
+- **Does an older `1.24` build open a `1.28` or `1.31` file safely?**
+  - **`1.28` (SC-406): SAFE.** A `1.24` build opens a `1.28` file read-write (SPEC §11), ignores unknown `mpeZone`/`mpeMembers` CBOR keys in `routing.channel_map`, plays on the saved single `midiChannel`, and leaves the `channel_map` BLOB intact unless that route is edited.
+  - **Defect B4.1 — `1.31` (`docs/format/pending/track-routing-1.31.sql`): missing `extensions` marker causes silent playback divergence on `1.24` builds AND crashes `track.duplicate` on pre-Chain-B `1.24` builds:**
+
+| # | Format / backward-compat defect | File and line (`7c4c359d6`) | Scenario & smallest proving test |
+|---|---|---|---|
+| B4.1 | **`track-routing-1.31.sql` writes no `extensions` marker (`essential`), so older `1.24` builds silently route `No Output` / `Sends Only` tracks to Master and crash when duplicating a track used as another track's `Audio From` source.** | `docs/format/pending/track-routing-1.31.sql:1-14`; `src/adi/track_image.cpp:433-436` | **Scenario:** (a) Unlike `1.24`'s `clip_volume_envelopes` / `clip_fade_shapes` (which stamp an `essential` marker with `min_reader = 0`, ADR-0278 d16, so older builds refuse to play the song wrong), `track-routing-1.31.sql` stamps no `extensions` row. A `1.24` build opens a `1.31` song read-write with zero warning, **silently playing `No Output` and `Sends Only` tracks straight to Main** and reverting `Audio From = Track X` to `tracks.input_ref`. (b) On a `1.24` build shipped *before* Chain B (lacking `track_image.cpp:433`'s `else if (row.table == "track_inputs")` filter), duplicating Track 11 when Track 12 has `track_inputs(track_id=12, source_track_id=11)` fails with SQLite `UNIQUE constraint failed: track_inputs.track_id` because `TrackCopyImage` pulls Track 12's row via `source_track_id`'s `ON DELETE CASCADE` FK and tries to insert a second row with `track_id=12`. *(Once Chain B is on `main`, `track_image.cpp:433` prevents (b) for builds from Chain B onward, while (a) remains until 1.31 adds an `essential` marker or explicitly documents silent degradation.)* **Test:** Open a `1.31` project (with Track 1 `no_output` and Track 12 `track_inputs` -> Track 11) on `daecd3f2b`: Track 1 plays to Main, and `track.duplicate` on Track 11 throws `UNIQUE constraint failed: track_inputs.track_id`. |
+
+#### B5. Audio-thread safety & cross-compiler cleanliness
+- **Audio-thread safety: Confirmed clean.** Verified lock-free and allocation-free across every audio-callback path added or changed by Chain B:
+  - `AudioInputRecorder::captureAndRender` (`src/adi/engine/audio_recording.cpp:1057-1116`): `tapBuffer`/`tapOutput` preallocated in `start()`; `stageStereo` writes directly into the preallocated ring.
+  - `GraphHost::RenderBlock::trackRecordingTapNode` / `copyTrackRecordingTap` (`src/adi/engine/host.cpp`): `noexcept`, fixed-order scan over `receivers`, no allocation/locks.
+  - `Session::InputMonitors::Source::process` (`src/adi/engine/session.cpp:252-281`): `noexcept`, copies from `io.sidechain`/`io.sidechain64` or hardware input.
+  - `Session::MidiHardwareNode::processMpe` (`src/adi/engine/session.cpp:1087-1119`): `MpeRuntime` (with fixed `std::array<MpeOut, 4096> scratch`) is allocated once off-thread in `MidiHardwareNode`'s constructor; `processMpe`, `MpeRouter`, `encodeMpeMidi1`, and `MidiOutputFeed` are allocation-free and lock-free. (`MidiPortHost::Output`'s `std::map` / `zones` live strictly on the off-audio `runOutput` worker thread in `src/juce/app_midi_ports.cpp`.)
+- **Cross-compiler cleanliness:** All 12 headless suites compiled cleanly under GCC 13.3.0 `-DADI_WERROR=ON` (zero warnings). Static scan of the JUCE files (`ui_devices.cpp`, `ui_mixer.cpp`, `ui_mpe_menu.hpp`, `ui_shell.cpp`, `app_midi_ports.cpp`, `builtin_host.cpp`, `builtin_samples.cpp`, `builtin_cards/*`) found no obvious MSVC `/W4 /WX` or Clang failures (noting `std::ranges::any_of`/`all_of` in `app_midi_ports.cpp:77, 83`, `session.cpp:1749`, `ui_mixer.cpp:1310`, `ui_shell.cpp:5232` all include `<algorithm>`; JUCE targets could not be compiled on this Linux VM).
+
+#### B6. Weakened or hollow tests
+- **No existing tests weakened or removed.** New tests in `test_audio_recording.cpp`, `test_midi_clips.cpp`, `test_plan.cpp`, `test_session.cpp`, `test_track_delete.cpp`, `test_ui_document.cpp`, `test_builtin_devices.cpp`, and `test_ui_shell.cpp` (`midiOutputMpeZoneDebt`, `echoReadouts`, `colorCabTile`) assert real audio outputs, wire bytes, SQL rows, Undo/Redo, and staging refusals.
+- **Coverage gaps matching the defects above:**
+  - `test_ui_shell.cpp:colorCabTile` (`:7265-7365`) exercises `colorCab_` only inside the builtin card (`layoutBuiltinCard == true`) and invokes slider edits programmatically without testing 1 px click-slip / double-click reset (B1.1) or the fallback layout (B1.2).
+  - No test calls `audioOutputChoices` when `track_inputs` is active (B2.1).
+
+#### B7. Merge conflicts with `origin/main` (`daecd3f2b`)
+
+- **Textual conflicts: ZERO.** `git merge-tree --write-tree daecd3f2b 7c4c359d6` exits `0` (tree `4338e3ce`), and merging both Chain A and Chain B (`git merge-tree --write-tree cf195cd94 7c4c359d6`) also exits `0` (tree `f3c132a5`).
+- **11 files touched by both `origin/main` (`f42b99471..daecd3f2b`) and `basics/finish2-chain` (`7c4c359d6`) — map for `win`:**
+
+| File | What `origin/main` changed (`f42b99471..daecd3f2b`) | What `finish2-chain` changed (`7c4c359d6`) | Merge note |
+|---|---|---|---|
+| `src/adi/engine/gesture_preview.cpp` | Frozen-track refresh on metronome/transport settings (`:717, 750`) | `track_inputs`/`track_outputs` in `materialTables`/`topology` (`:33, 140`) & `trackInputMonitorFor` (`:626-656`) | Disjoint hunks; clean. |
+| `src/adi/engine/session.cpp` | Metronome floor silence in `triggerClick` (`:4748`) | `InputMonitors`, `startRecording` TrackTap, `MidiHardwareNode` MPE, `validateRouting`, `RenderBlock` tap callbacks | Disjoint hunks; clean. |
+| `src/adi/store.cpp` | Read-only folder open fallback in `openWithLease` (`:759`) | Staged `1.28` and `1.31` entries in `migrationSteps()` (`:280`) | Disjoint hunks; clean. |
+| `src/adi/ui/project_document.cpp` | Take dropout wording (`:4319, 4444, 4731-4743`) | `syncMonitorInputs` (`:1415`), `colorCabDesignJob` (`:3057-3074`), `startRecording` TrackTap (`:4194-4266`) | Disjoint hunks; clean. |
+| `src/adi/ui/project_document.hpp` | Take dropout fields (`:382-387, 652-657`) | `colorCabDesignJob` / `colorCabOptions` (`:433-437`) | Disjoint hunks; clean. |
+| `src/juce/ui_main.cpp` | Export presets hardening, timed backup yield, take dropout message (`:1046-1710`) | `rebuildColorCab` / `colorCabDesignJob` (`:2754-2757`) | Disjoint hunks; clean. |
+| `src/juce/ui_mixer.cpp` | Take lanes switch drawing in `MixerPanel::paint` (`:2549`) | `Audio From` track/tap chooser, `Audio To` modes, `MIDI To` MPE submenu (`:1-1515`) | Disjoint hunks; clean. |
+| `src/juce/ui_shell.cmake` | Hardened-runtime macOS signing & Ctrl+S CI test (`:186-225`) | `ADI_TRACK_ROUTING_SCHEMA` compile definition on `adi_ui_document_tests` (`:44`) | Disjoint hunks; clean. |
+| `tests/test_ui_document.cpp` | `dropoutsWhileRecordingAreSaid` (`:4820-4848`) | `colorDeviceUndo` SC-504 (`:1784-1840`), `trackAudioInputRecording` (`:3457-3555`) | Disjoint hunks; clean. |
+| `tests/test_ui_shell.cpp` | `#865`/`#866` UI tests (56 hunks across file) | `echoReadouts` (`:4615`), `colorCabTile` (`:7191-7365`), `midiOutputMpeZoneDebt` (`:27009`) | Disjoint hunks; clean. |
+| `tools/validate_schema.py` | Updated `9c` description in `Checks, in order:` header docstring (`:48-52`) | Added `[9d]` (1.28) and `[9e]` (1.31) checks (`:980-1030`) | **Semantic drift:** merge keeps `main`'s `9c` docstring, and `9d`/`9e` should be added to the `Checks, in order:` docstring header. |
+
+---
+
 ## 2026-12-03 — Adversarial review (read-only): PR #865 (`6fb94cbe1`, sanity-check fixes) and PR #866 (`daecd3f2b`: selected-clip look, fader-lane floor, Live's round breakpoints, Info pitch readout) on `origin/main` (`daecd3f2b`)
 
 *Build & test check (`origin/main` `daecd3f2b`, Ubuntu 24.04, GCC 13.3.0, Ninja, Debug, `-DADI_WERROR=ON`, headless):*
