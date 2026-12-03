@@ -281,7 +281,7 @@ void faderFloor() {
     }
     check(agree, "floor: the window's value on the segment is the engine's, sample by sample");
     check(straight, "floor: on the lane's scale the segment from the foot is one straight line");
-    check(std::abs(ui::envelopeValue(drawn, quarter / 4, false, nullptr, 0.0, ui::automationFloor(volume)).value_or(0) + 40.125) < 1e-12 &&
+    check(std::abs(ui::envelopeValue(drawn, quarter / 4, false, ui::automationFloor(volume)).value_or(0) + 40.125) < 1e-12 &&
               std::abs(engine::valueAt(*lane, 6000) + 40.125) < 1e-12 && engine::valueAt(*lane, 0) == foot,
           "floor: a click on the line a quarter along reads -40.125 dB, what plays there; the foot is silence");
     const auto moved = bytes(*s);

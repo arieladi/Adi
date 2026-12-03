@@ -35,6 +35,8 @@
 
 namespace adi::engine {
 
+class WarpArrangementClock;
+
 /// One point, placed. The segment from a point to the next is shaped by the
 /// point's curve and tension (SPEC §6.3.2).
 struct PlacedPoint {
@@ -43,6 +45,7 @@ struct PlacedPoint {
     double tension = 0.0;
     std::uint8_t curve = 1;
     const CurveSlice* slice = nullptr; // owned by the compiled program
+    double beatPosition = 0.0; // projected from the rounded sample when the tempo varies
 };
 
 struct AutomationClock;
@@ -67,6 +70,7 @@ struct AutomationLaneProgram {
     bool enabled = true;
     double defaultValue = 0.0;
     double laneFloor = kNoFloor;       ///< automationFloor: a fader's lane runs from -70 dB (SPEC §6.3.3)
+    std::shared_ptr<const WarpArrangementClock> beatClock;
     std::vector<PlacedPoint> points;   ///< by sample; equal samples are a step
     std::shared_ptr<const AutomationClock> clipClock;
     std::vector<ClipEnvelope> clipEnvelopes;

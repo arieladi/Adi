@@ -366,8 +366,8 @@ inline std::vector<OpRequest> deleteAutomationPoint(const TrackEnvelope &env, st
     ops.back().label = "Delete Automation Point";
     return ops;
 }
-// The engine places musical knots at rounded samples before evaluating a curve.
-inline double automationCurveTime(std::int64_t tick, const engine::TempoMap *tempo, double rate) noexcept {
+// The shape edit needs a range that spans at least one rendered sample.
+inline double automationSampleAtTick(std::int64_t tick, const engine::TempoMap *tempo, double rate) noexcept {
     return tempo && rate > 0.0 ? std::round(tempo->ticksToSeconds(tick) * rate) : static_cast<double>(tick);
 }
 // `laneFloor` is the lane's (automationFloor), as the engine plays it.
@@ -380,8 +380,7 @@ inline double automationSegmentValue(double from, double to, double fraction, st
 }
 // After coincident breakpoints the last point at their time is the effective one.
 inline std::optional<double> envelopeValue(const engine::AutomationEnvelopeNode &data, std::int64_t tick,
-                                           bool held = false, const engine::TempoMap *tempo = nullptr,
-                                           double rate = 0.0, double laneFloor = engine::kNoFloor) {
+                                           bool held = false, double laneFloor = engine::kNoFloor) {
     const auto &p = data.points;
     if (p.empty())
         return std::nullopt;
@@ -392,10 +391,7 @@ inline std::optional<double> envelopeValue(const engine::AutomationEnvelopeNode 
     const auto &left = *(right - 1);
     if (right == p.end() || held || left.curve == 0)
         return left.value;
-    const auto begin = automationCurveTime(left.time, tempo, rate);
-    const auto end = automationCurveTime(right->time, tempo, rate);
-    const auto position = end > begin ? (automationCurveTime(tick, tempo, rate) - begin) / (end - begin)
-                                      : static_cast<double>(tick - left.time) / static_cast<double>(right->time - left.time);
+    const auto position = static_cast<double>(tick - left.time) / static_cast<double>(right->time - left.time);
     return automationSegmentValue(left.value, right->value, position, left.curve, left.tension,
                                   left.curveSlice ? &*left.curveSlice : nullptr, laneFloor);
 }
@@ -418,7 +414,7 @@ inline FollowedLane followedLane(const engine::Snapshot &snapshot, std::string_v
     if (!out.overridden && lane->timeBase == 0)
         for (const auto &data : lane->envelopes)
             if (data && !data->clipId)
-                out.value = envelopeValue(*data, tick, false, snapshot.tempo.get(), snapshot.sampleRate,
+                out.value = envelopeValue(*data, tick, false,
                                           engine::automationFloor(lane->ownerKind, lane->paramRef, lane->valueDomain));
     return out;
 }

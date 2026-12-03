@@ -31,6 +31,10 @@ std::int64_t sampleAt(const edit::TimeMap &time, int base, std::int64_t native, 
             "automation splice exceeds sample precision");
     return static_cast<std::int64_t>(std::llround(sample));
 }
+SplicePosition splicePosition(const edit::TimeMap &time, int base, std::int64_t native, double rate) {
+    const auto sample = sampleAt(time, base, native, rate);
+    return {native, sample, time.automationBeat(base, sample, rate)};
+}
 struct Envelope {
     StreamHeader header{};
     std::vector<SpliceKnot> knots;
@@ -53,7 +57,8 @@ Envelope decode(const Payload &row, int base, const edit::TimeMap &time, double 
     result.header = reader.header();
     for (std::uint32_t i = 0; i < reader.count(); ++i) {
         const auto point = *reader.at(i);
-        result.knots.push_back({point, sampleAt(time, base, point.time, rate), {}});
+        const auto position = splicePosition(time, base, point.time, rate);
+        result.knots.push_back({point, position.sample, {}, position.beatPosition});
     }
     const auto end = sizeof(StreamHeader) + result.knots.size() * sizeof(AutomationPoint);
     result.trailer.assign(bytes.begin() + static_cast<std::ptrdiff_t>(end), bytes.end());
@@ -217,11 +222,11 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
                     (lane->at("max_value").is_null() ||
                      knot.point.value <= lane->at("max_value").get<double>()),
                 "replacement value is outside lane bounds");
-        incoming.push_back(
-            {knot.point, sampleAt(time, base, knot.point.time, rate), knot.slice});
+        const auto position = splicePosition(time, base, knot.point.time, rate);
+        incoming.push_back({knot.point, position.sample, knot.slice, position.beatPosition});
     }
-    const SpliceBounds bounds{{begin, sampleAt(time, base, begin, rate)},
-                              {end, sampleAt(time, base, end, rate)}};
+    const SpliceBounds bounds{splicePosition(time, base, begin, rate),
+                              splicePosition(time, base, end, rate)};
     const auto playedFloor = laneFloor(*lane);
     auto splice = simplification
         ? planEnvelopeSimplification(original.knots, bounds, *simplification, budget, playedFloor)

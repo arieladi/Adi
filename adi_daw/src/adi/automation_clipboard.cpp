@@ -95,7 +95,7 @@ Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
     auto fraction=[&](std::size_t index,std::int64_t position) {
         const auto first=sampleAt(time,base,points[index].time,rate),last=sampleAt(time,base,points[index+1].time,rate),at=sampleAt(time,base,position,rate);
         if(last<=first || at<first || at>last)throw std::runtime_error("time clipboard boundary is below automation sample precision");
-        return static_cast<double>(at-first)/static_cast<double>(last-first);
+        return time.automationPhase(base, first, last, at, rate);
     };
     auto value=[&](std::int64_t position,bool incoming) {
         if(points.empty())return lane.at("default_value").get<double>();

@@ -16,9 +16,11 @@ struct SpliceKnot {
     AutomationPoint point{};
     std::int64_t sample = 0;
     std::optional<engine::CurveSlice> slice;
+    std::optional<double> beatPosition{};
 };
 struct SplicePosition {
     std::int64_t native = 0, sample = 0;
+    std::optional<double> beatPosition{};
 };
 struct SpliceBounds {
     SplicePosition begin, end;

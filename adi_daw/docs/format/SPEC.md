@@ -600,6 +600,12 @@ off  size  type  field
 A point's `curve` and `tension` shape the segment to the next point with
 §6.3.2's formulas, the same for automation as for note expression.
 
+Arrangement segments in a musical lane use beat position for curve progress,
+including across tempo changes and ramps. The reader places each point at its
+nearest rendered sample and uses the beat positions of those samples for
+interpolation. At a coincident sample the later point wins. Nanosecond lanes
+retain sample-based interpolation.
+
 **A fader's lane uses the mixer scale and has a floor (since 3 December
 2026).** A track's `volume` lane and a send's `gain_db` lane (§6.9), in
 `real` dB, use the mixer's piecewise-linear meter scale:

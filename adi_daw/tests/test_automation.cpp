@@ -128,6 +128,38 @@ void placement() {
           "a musical automation point lands on the integrated midpoint of the tempo ramp");
 }
 
+void musicalCurveProgress() {
+    rows::Model model;
+    model.tempo = {{0, 120.0, 0, 0.0}, {kQuarter, 60.0, 0, 0.0}};
+    auto beats = laneRow(1, 0), elapsed = laneRow(2, 1), fader = laneRow(3, 0);
+    beats.paramRef = elapsed.paramRef = "pan";
+    add(model, beats, {pt(0, -1.0), pt(2 * kQuarter, 1.0)});
+    add(model, elapsed, {pt(0, -1.0), pt(1500000000, 1.0)});
+    add(model, fader, {pt(0, -150.0), pt(2 * kQuarter, 0.0)});
+    const AutomationProgram program(model, 48000.0);
+    check(program.problems().empty() && program.lane(1) && program.lane(2) && program.lane(3),
+          "tempo: musical and absolute automation compile");
+    if (!program.lane(1) || !program.lane(2) || !program.lane(3)) return;
+    const auto &musical = *program.lane(1);
+    const auto &linearTime = *program.lane(2);
+    std::vector<double> filled(72001);
+    fill(musical, 0, 1, filled.size(), filled.data());
+    bool agrees = true;
+    for (std::int64_t sample = 0; sample <= 72000; ++sample) {
+        const double beat = sample < 24000 ? static_cast<double>(sample) / 24000.0
+            : 1.0 + static_cast<double>(sample - 24000) / 48000.0;
+        const auto played = valueAt(musical, sample);
+        agrees = agrees && std::abs(played - (beat - 1.0)) < 1e-12 &&
+            filled[static_cast<std::size_t>(sample)] == played;
+    }
+    check(agrees && valueAt(musical, 24000) == 0.0 && valueAt(musical, 48000) == .5,
+          "tempo: every sample follows the straight beat-axis segment before and after the tempo change");
+    check(std::abs(valueAt(linearTime, 24000) + 1.0 / 3.0) < 1e-12,
+          "tempo: a nanosecond lane still uses elapsed sample time");
+    check(std::abs(valueAt(*program.lane(3), 24000) + 180.0 / 7.0) < 1e-12,
+          "tempo: Volume uses the same fader height at the beat midpoint");
+}
+
 // --- evaluation ------------------------------------------------------------------------
 
 void evaluation() {
@@ -399,6 +431,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         placement();
+        musicalCurveProgress();
         evaluation();
         faderFloor();
         refusals();

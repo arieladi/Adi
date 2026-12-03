@@ -33357,8 +33357,7 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     const auto value = [&](std::int64_t tick) {
         const auto current = root.current();
         const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
-        return envelope.data ? envelopeValue(*envelope.data, tick, false, current->tempo.get(), root.editRate(),
-                                             automationFloor(volume))
+        return envelope.data ? envelopeValue(*envelope.data, tick, false, automationFloor(volume))
                              : std::nullopt;
     };
     const auto quarter = value(bar + bar / 4);
@@ -33377,6 +33376,10 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     const auto laneColour = pixel(picture(), second, 4.f, 0.f);
     check(laneColour == look::record, "the lane being edited draws its envelope at full colour");
     const auto savedSelection = geometry.selection;
+    const juce::Point<float> away{x(3 * bar), body->scaleBottom - 4.f};
+    canvas.mouseDown(pressAt(canvas, away, left));
+    canvas.mouseUp(pressAt(canvas, away, left));
+    canvas.clearAutomationSelection();
     canvas.resetAutomationValueInput();
     geometry.selection = {};
     geometry.selection.track = 3;
@@ -33402,6 +33405,72 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     check(restored && std::abs(*restored - -6.) < 1.e-9 &&
               canvas.automationLineAt((first + second) * .5f).has_value(),
           "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
+}
+
+void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-tempo-axis.adi", true, {}, error);
+    check(document != nullptr, "a project for the automation beat axis");
+    if (!document)
+        return;
+    constexpr std::int64_t track = 2, bar = textproj::kWhole;
+    const auto pan = panTarget(track);
+    automation::LaneSpec lane;
+    lane.id = 34;
+    lane.ownerId = track;
+    lane.paramRef = pan.paramRef;
+    lane.minValue = pan.minimum;
+    lane.maxValue = pan.maximum;
+    auto write = automation::writePoints(44, lane.id, nullptr,
+        Payload::array({{{"id", 1}, {"time", bar}, {"value", -.75}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 2}, {"time", 3 * bar}, {"value", .75}, {"curve", 1}, {"tension", 0.}}}));
+    OpRequest tempo;
+    tempo.opType = "project.insertTempoEvent";
+    tempo.payload = {{"pos", 2 * bar}, {"bpm", 60.}, {"curve", 0}};
+    const auto authored = document->ops().submit({automation::createLane(lane), std::move(write), std::move(tempo)}).ok &&
+                          document->synchronise();
+    check(authored, "the Pan segment spans an authored tempo change");
+    if (!authored)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-tempo-axis");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 144);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    geometry.selection.track = track;
+    root.arrangement.changed();
+    root.showAutomation(track, pan);
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == pan;
+    });
+    check(body != bodies.end(), "the musical Pan lane is visible");
+    if (body == bodies.end())
+        return;
+    const auto x = [&](auto tick) { return static_cast<float>(geometry.x(tick)); };
+    const auto centre = (body->top + body->scaleBottom) / 2.f;
+    const auto atTempo = juce::Point<float>{x(2 * bar), centre};
+    check(renderedPixel(canvas, atTempo.roundToInt()) == look::record &&
+              canvas.automationLineAt(atTempo).has_value(),
+          "the drawn line reaches the centre at the middle beat despite the tempo change");
+    const juce::Point<float> from{x(3 * bar / 2), body->scaleBottom - 8.f};
+    const juce::Point<float> to{x(5 * bar / 2), from.y};
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const auto before = document->ops().nextUndo();
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    canvas.mouseUp(dragAt(canvas, from, to, left));
+    const auto after = document->ops().nextUndo();
+    const juce::Point<int> selected{atTempo.roundToInt().x + 5, to.roundToInt().y - 4};
+    check(canvas.hasAutomationSelection() && renderedPixel(canvas, selected) == look::automationTimeSelection &&
+              before && after && before->txnId == after->txnId,
+          "the automation time selection fills light blue and adds no Undo step");
 }
 
 // The Mix View (ADR-0209, ruled 1 November): F4 and the control bar's Mix button open it in place
@@ -41619,6 +41688,7 @@ int main(int argc, char **argv) {
     trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
+    trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
     trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });
     trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });
