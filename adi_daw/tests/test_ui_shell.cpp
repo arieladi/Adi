@@ -6886,7 +6886,25 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
         }
         return image;
     };
+    // The two clips' lanes at twice their size, for the PR's pictures (ADI_UI_PARITY).
+    const auto picture = [&](const char *name) {
+        const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
+        if (folder.isEmpty())
+            return;
+        const int from = laneTop(root, midiTrack), to = laneTop(root, audioTrack) + geo.heightFor(audioTrack);
+        juce::Image image(juce::Image::RGB, 2 * 320, 2 * (to - from), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(image);
+            graphics.addTransform(juce::AffineTransform::translation(0.f, static_cast<float>(-from)).scaled(2.f));
+            canvas.paintEntireComponent(graphics, true);
+        }
+        const auto file = juce::File(folder).getChildFile(name);
+        file.deleteFile();
+        juce::FileOutputStream out(file);
+        juce::PNGImageFormat().writeImageToStream(image, out);
+    };
     const auto plain = paint();
+    picture("adi-clip-plain.png");
     const juce::ModifierKeys primary(juce::ModifierKeys::leftButtonModifier);
     for (const auto trackId : {midiTrack, audioTrack}) {
         const int top = laneTop(root, trackId);
@@ -6916,6 +6934,33 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
         check(content, trackId == midiTrack ? "selected MIDI still draws its notes above the background"
                                            : "selected audio still draws its waveform above the background");
     }
+    // The director's answer of 3 December. B: a time selection of exactly a clip's length is the
+    // selection colour behind its body, its title strip and its dark edge as they were.
+    const std::int64_t audioClip = clip->id;
+    for (const auto &[trackId, rangeStart, rangeEnd] :
+         {std::tuple{midiTrack, std::int64_t{0}, 4 * beat}, std::tuple{audioTrack, clip->posTicks, clip->posTicks + clip->lengthTicks}}) {
+        auto &range = geo.selection;
+        range.picked.clear();
+        range.pickedClips.clear();
+        range.clip = 0;
+        range.track = trackId;
+        range.toTrack = 0;
+        range.marked = true;
+        range.insert = range.start = rangeStart;
+        range.end = rangeEnd;
+        picture(trackId == midiTrack ? "adi-clip-range-midi.png" : "adi-clip-range-audio.png");
+        const auto exact = paint();
+        const int top = laneTop(root, trackId);
+        const int bodyTop = top + 1 + ArrangementCanvas::kClipBarHeight;
+        check(exact.getPixelAt(192, bodyTop + 1) == look::selection &&
+                  exact.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3) &&
+                  exact.getPixelAt(192, top + 1) == plain.getPixelAt(192, top + 1) &&
+                  exact.getPixelAt(0, top + 30) == plain.getPixelAt(0, top + 30),
+              "a time selection of exactly a clip's length keeps its title colour and dark edge, with the selection colour behind its body");
+    }
+    // A: a clip picked by its title, alone or among several, is its own colour a little brighter,
+    // title strip and body alike, inside a thin outline in the theme's bright colour; what it holds
+    // is still drawn dark on it.
     const auto pick = [&](std::int64_t trackId, juce::ModifierKeys mods) {
         const juce::Point<float> title{96.f, static_cast<float>(laneTop(root, trackId) + 4)};
         canvas.mouseDown(pressAt(canvas, title, mods));
@@ -6924,13 +6969,40 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
     pick(midiTrack, primary);
     pick(audioTrack, primary.withFlags(juce::ModifierKeys::commandModifier));
     const auto picked = paint();
-    check(geo.clipSelected(midiClip) && geo.clipSelected(clip->id), "title clicks pick both clips");
+    picture("adi-clip-picked.png");
+    check(geo.clipSelected(midiClip) && geo.clipSelected(audioClip), "title clicks pick both clips");
     for (const auto trackId : {midiTrack, audioTrack}) {
         const int top = laneTop(root, trackId);
-        check(picked.getPixelAt(192, top + 2 + ArrangementCanvas::kClipBarHeight) == look::selection &&
-                  picked.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3),
-              "a picked clip has the selection background across its body and its own title colour");
+        const int bodyTop = top + 1 + ArrangementCanvas::kClipBarHeight;
+        const auto lit = plain.getPixelAt(192, bodyTop + 1).brighter(0.25f);
+        check(picked.getPixelAt(192, bodyTop + 1) == lit &&
+                  picked.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3).brighter(0.25f) &&
+                  picked.getPixelAt(192, top + 1) == look::textBright,
+              "a picked clip is its own colour a little brighter, title and body alike, inside a bright outline");
+        const auto contrast = std::abs(lit.overlaidWith(look::ink.withAlpha(0.75f)).getBrightness() - lit.getBrightness());
+        bool content = false;
+        for (int y = bodyTop + 2; y < top + geo.heightFor(trackId) - 4 && !content; ++y)
+            content = std::abs(picked.getPixelAt(96, y).getBrightness() - lit.getBrightness()) >= contrast;
+        check(content, trackId == midiTrack ? "a picked MIDI clip still draws its notes dark on its brighter colour"
+                                           : "a picked audio clip still draws its waveform dark on its brighter colour");
     }
+    {
+        const int top = laneTop(root, midiTrack);
+        check(picked.getPixelAt(0, top + 30) == look::textBright && picked.getPixelAt(255, top + 30) == look::textBright,
+              "the outline runs down both ends of a picked clip");
+    }
+    // A deactivated clip stays grey, a little brighter when picked, with the same outline.
+    check(root.submitEdit("clip.setMute", {{"id", midiClip}, {"muted", true}}, "Deactivate Clip"),
+          "deactivate the picked MIDI clip");
+    root.frame();
+    const auto mutedPick = paint();
+    picture("adi-clip-picked-deactivated.png");
+    const int mutedTop = laneTop(root, midiTrack);
+    check(geo.clipSelected(midiClip) &&
+              mutedPick.getPixelAt(192, mutedTop + 3) == look::mutedClip.brighter(0.25f) &&
+              mutedPick.getPixelAt(192, mutedTop + 2 + ArrangementCanvas::kClipBarHeight) == look::mutedClip.brighter(0.25f) &&
+              mutedPick.getPixelAt(192, mutedTop + 1) == look::textBright,
+          "a picked deactivated clip is grey a little brighter, inside the same outline");
 }
 void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

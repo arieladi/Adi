@@ -47,7 +47,7 @@ enum class ThemeId { Dark, MidGrey, Light, MixView };
     ADI_THEME_ROLE(textDim) /* a label, a unit, a quiet read-out */ \
     ADI_THEME_ROLE(textFaint) /* a search field's hint */ \
     ADI_THEME_ROLE(textOnBand) /* a ruler's numbers and a band's icons */ \
-    ADI_THEME_ROLE(textBright) /* a band's icon under the pointer, a lit marker */ \
+    ADI_THEME_ROLE(textBright) /* a band's icon under the pointer, a lit marker, a selected clip's outline */ \
     ADI_THEME_ROLE(rulerLabel) /* the second ruler's time labels, its dots */ \
     ADI_THEME_ROLE(ink) /* text and marks on a colour: a clip, an on switch, a track's title */ \
     /* states */ \

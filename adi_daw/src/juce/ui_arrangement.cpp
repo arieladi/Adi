@@ -4369,16 +4369,25 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         const bool picked = geo.clipSelected(c->id);
         // A clip as Live 12 draws it (the director's reference pictures, 18 November): the whole
         // clip in its colour, solid, title strip and body alike, and what it holds drawn dark on
-        // it. A deactivated clip or a clip on a deactivated track is grey.
+        // it. A deactivated clip or a clip on a deactivated track is grey. A clip selected as a
+        // clip (its title clicked, or picked among several) is its colour a little brighter, title
+        // strip and body alike, inside a thin bright outline (the director's answer of 3 December,
+        // as the fades sheet draws selected clips).
         const auto ownColour = c->color ? look::paletteColour(*c->color) : trackColour;
-        const auto clipColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        const auto baseColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        const auto clipColour = picked ? baseColour.brighter(0.25f) : baseColour;
         g.setColour(clipColour);
         g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
         g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
-        // Selection is the background of the body, with the title retaining its clip colour.
-        if (picked || (selectedRange && geo.selection.start != geo.selection.end)) {
-            const float s0 = picked ? left : std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
-            const float s1 = picked ? right : std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
+        // A time selection over it is the background of the body inside the range, the title keeping
+        // its clip colour: so a range of exactly the clip's length looks as it always did. Picking a
+        // clip sets the range to the clip's own length (as Live's does); that range is the pick, not
+        // a time selection, and Shift or a drag to make one lets the picked clips go.
+        const bool timeSelected = selectedRange && geo.selection.start != geo.selection.end &&
+                                  geo.selection.clip == 0 && geo.selection.pickedClips.empty();
+        if (timeSelected) {
+            const float s0 = std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
+            const float s1 = std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
             if (s1 > s0) {
                 g.setColour(look::selection);
                 g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
@@ -4417,9 +4426,12 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                                               static_cast<float>(kClipBarHeight)),
                        juce::Justification::centredLeft, false);
         }
-        g.setColour(clipColour.darker(0.5f));
+        // Its edge, dark; a picked clip's is the outline, inside the clip so that clips side by side
+        // keep theirs whichever is drawn first. Fades and their handles are drawn over it, as on the
+        // sheet.
+        g.setColour(picked ? look::textBright : clipColour.darker(0.5f));
         g.drawRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left),
-                   static_cast<float>(clipHeight - 4), 1.f);
+                   static_cast<float>(clipHeight - 4), picked ? kPickedOutline : 1.f);
         if (problem) {
             const float markWidth = std::clamp(right - left - 2.f, 1.f, kPlaybackProblemMarkSize);
             const float markX = std::max(left, right - markWidth - 1.f);

@@ -358,6 +358,8 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    // The width of the outline round a clip selected as a clip (the fades sheet's 1.4).
+    static constexpr float kPickedOutline = 1.4f;
     bool canToggleSelectedClipVolumeCurve() const;
     bool toggleSelectedClipVolumeCurve();
     bool clipVolumeCurveVisible(std::int64_t clip) const { return visibleClipVolumeCurves_.contains(clip); }
