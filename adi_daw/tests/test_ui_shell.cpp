@@ -30158,7 +30158,7 @@ void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &di
     check(about(now.rowVolume, -12, .05) && about(now.columnVolume, -12, .05) && about(now.rowPan, -.5, .02) &&
               about(now.columnPan, -.5, .02),
           "there the box and the fader read -12 dB and the pan 25L: the envelopes' values");
-    check(about(now.send, -25, .05), "and Send A's box -25 dB");
+    check(about(now.send, -24.19, .05), "Send A's box reads -24.19 dB halfway down the fader scale");
     check(now.rowVolumeLed == Led::Followed && now.columnVolumeLed == Led::Followed && now.rowPanLed == Led::Followed &&
               now.sendLed == Led::Followed,
           "Volume, Pan and Send A show their automation LEDs, lit");
@@ -31713,7 +31713,9 @@ void automationAdditionalLanes(AppCommands &commands, const std::filesystem::pat
           "the Volume and Pan rows retain their separate Volume and Pan targets");
     const auto pixel = [&](std::int64_t tick) { return static_cast<float>(root.arrangement.geometry.x(tick)); };
     const auto pointIn = [&](const auto &body) {
-        return juce::Point<float>{pixel(bar / 2), (body.top + body.scaleBottom) / 2};
+        // -32 dB is at .64 on the fader scale. Pan centre is halfway down.
+        const auto depth = body.target == volumeTargetHere ? .64f : .5f;
+        return juce::Point<float>{pixel(bar / 2), std::lerp(body.top, body.scaleBottom, depth)};
     };
     for (const auto &body : extra) {
         const auto hit = canvas.automationPointAt(pointIn(body));
