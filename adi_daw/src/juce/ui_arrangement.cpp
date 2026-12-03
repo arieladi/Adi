@@ -5845,7 +5845,7 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
         outline.lineTo(x0, y(0));
         outline.closeSubPath();
         g.strokePath(outline, juce::PathStrokeType(1.f));
-        const auto midpoint = [](float first, float last) { return std::midpoint(first, last); };
+        const auto midpoint = [](float a, float b) { return std::midpoint(a, b); };
         const std::array<juce::Point<float>, 8> handles{{
             {x0, y(1)}, {midpoint(x0, x1), midpoint(y(1), y(3))}, {x1, y(3)}, {x1, midpoint(y(2), y(3))},
             {x1, y(2)}, {midpoint(x0, x1), midpoint(y(0), y(2))}, {x0, y(0)}, {x0, midpoint(y(0), y(1))},
@@ -6117,7 +6117,7 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
             if (next != points.end() && tick != previous.time && !range.stepped && previous.curve != 0) {
                 const auto phase = static_cast<double>(tick - previous.time) /
                                    static_cast<double>(next->time - previous.time);
-                value = automationSegmentValue(previous.value, next->value, fraction, previous.curve,
+                value = automationSegmentValue(previous.value, next->value, phase, previous.curve,
                                                previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr,
                                                automationFloor(body.target));
             }
@@ -8881,6 +8881,7 @@ std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automatio
 void ArrangementCanvas::focusAutomationKeyboardLane(const AutomationLaneKey &lane, std::int64_t tick,
                                                       std::optional<AutomationPick> focused) {
     clearAutomationSelection();
+    chosenSegment_.reset();
     chosenPoint_.reset();
     auto &geo = view.geometry;
     auto &selection = geo.selection;

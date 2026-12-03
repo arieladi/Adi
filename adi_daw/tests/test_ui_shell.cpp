@@ -30903,7 +30903,7 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo) && laneOf().data->points[0].time == textproj::kWhole, "Undo puts it back");
     check(root.command(AppCommands::Redo), "and Redo moves it again");
     root.frame();
-    const juce::Point<float> movedAt{twoBars, audio->bottom -
+    const juce::Point<float> movedAt{twoBars, audio->scaleBottom -
         static_cast<float>(automationLevel(automationRange(volumeTarget(4)), laneOf().data->points[0].value)) * (audio->scaleBottom - audio->top)};
     if (const auto moved = canvas.automationPointAt(movedAt)) {
         const auto beforeDelete = OpJournal(document->store()).headSeq();

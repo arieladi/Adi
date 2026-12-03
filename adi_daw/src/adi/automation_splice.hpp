@@ -66,8 +66,8 @@ inline constexpr std::size_t kSplicePointBudget = 1u << 20;
                                             double laneFloor = engine::kNoFloor);
 /// Simplify only whole segments whose authored endpoints are inside the bounds.
 /// An empty successful plan means no point count reduction. On a lane with a
-/// floor, a run is fitted only where it lies wholly above the floor or wholly
-/// on it, where the stored values are what plays.
+/// fader scale, the fit uses meter depth and bounds its error in dB. Runs
+/// crossing a clamped end keep their original segments.
 [[nodiscard]] SplicePlan planEnvelopeSimplification(std::span<const SpliceKnot> original,
                                                     SpliceBounds, double maxValueError,
                                                     std::size_t pointBudget = kSplicePointBudget,

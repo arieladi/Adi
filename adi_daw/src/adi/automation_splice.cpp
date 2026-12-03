@@ -148,18 +148,21 @@ double phaseAt(const SpliceKnot &knot, std::span<const SpliceKnot> points) {
 // Linear segments need only knot checks. For an exponential or logarithm,
 // the error between neighboring source knots can also peak where slopes match.
 bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float tension,
-               double tolerance) {
-    const double first = points.front().point.value, last = points.back().point.value;
+               double tolerance, bool fader) {
+    const auto level = [fader](const auto &point) {
+        return fader ? engine::meterDepth(point.point.value) : point.point.value;
+    };
+    const double first = level(points.front()), last = level(points.back());
     double scale = 0;
     for (const auto &point : points)
-        scale = std::max(scale, std::abs(point.point.value));
+        scale = std::max(scale, std::abs(level(point)));
     const auto allowed = tolerance - 16 * (std::numeric_limits<double>::epsilon() * scale +
                                            std::numeric_limits<double>::denorm_min());
     const auto fits = [&](double phase, double value) {
         return std::abs(engine::curveValue(first, last, phase, curve, tension) - value) <= allowed;
     };
     for (const auto &point : points)
-        if (!fits(phaseAt(point, points), point.point.value))
+        if (!fits(phaseAt(point, points), level(point)))
             return false;
 
     if (curve == linear)
@@ -176,14 +179,14 @@ bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float ten
     for (std::size_t i = 1; i < points.size(); ++i) {
         const auto &a = points[i - 1], &b = points[i];
         const auto left = phaseAt(a, points), right = phaseAt(b, points);
-        const auto sourceSlope = (b.point.value - a.point.value) / (right - left);
+        const auto sourceSlope = (level(b) - level(a)) / (right - left);
         if (!std::isfinite(sourceSlope))
             return false;
         if (sourceSlope == 0 || std::signbit(sourceSlope) != std::signbit(startSlope))
             continue;
         const auto extremum = (std::log(std::abs(sourceSlope)) - logStartSlope) / k;
         if (extremum > left && extremum < right &&
-            !fits(extremum, std::lerp(a.point.value, b.point.value,
+            !fits(extremum, std::lerp(level(a), level(b),
                                      (extremum - left) / (right - left))))
             return false;
     }
@@ -192,22 +195,34 @@ bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float ten
 
 std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double tolerance,
                                      double laneFloor) {
-    // A run that crosses a fader's floor plays its points on the floor from the
-    // floor (SPEC §6.3.3), which the fits below do not model: such a run splits
-    // until each part lies wholly above the floor or wholly on it.
-    const auto above = [&](const auto &knot) { return knot.point.value > laneFloor; };
-    if (std::any_of(points.begin(), points.end(), above) && !std::all_of(points.begin(), points.end(), above))
-        return {};
+    bool fader = false;
+    if (laneFloor != engine::kNoFloor) {
+        const auto [low, high] = std::minmax_element(points.begin(), points.end(),
+            [](const auto &a, const auto &b) { return a.point.value < b.point.value; });
+        const auto floorMark = engine::meterLevel(1.0), ceiling = engine::meterLevel(0.0);
+        if (low->point.value >= floorMark && high->point.value <= ceiling) {
+            fader = true;
+            // The steepest inverse scale interval is 6 dB in .06 depth.
+            // A depth error within this smaller budget stays within the dB tolerance.
+            tolerance *= .01;
+        } else if (high->point.value > floorMark && low->point.value < ceiling) {
+            // Preserve a crossing of either clamped end without refitting it.
+            return {};
+        }
+    }
+    const auto level = [fader](const auto &point) {
+        return fader ? engine::meterDepth(point.point.value) : point.point.value;
+    };
     auto fitted = points.front();
     fitted.point.curve = linear;
     fitted.point.tension = 0;
-    if (fitsCurve(points, linear, 0, tolerance))
+    if (fitsCurve(points, linear, 0, tolerance, fader))
         return fitted;
     const auto &middle = points[points.size() / 2];
-    const auto delta = points.back().point.value - points.front().point.value;
+    const auto delta = level(points.back()) - level(points.front());
     if (delta == 0 || !std::isfinite(delta))
         return {};
-    const auto desired = (middle.point.value - points.front().point.value) / delta;
+    const auto desired = (level(middle) - level(points.front())) / delta;
     if (!(desired > 0 && desired < 1))
         return {};
     const auto phase = phaseAt(middle, points);
@@ -223,7 +238,7 @@ std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double 
     }
     fitted.point.curve = curve;
     fitted.point.tension = static_cast<float>((lower + upper) * 0.5);
-    return fitsCurve(points, curve, fitted.point.tension, tolerance) ? std::optional(fitted)
+    return fitsCurve(points, curve, fitted.point.tension, tolerance, fader) ? std::optional(fitted)
                                                                     : std::nullopt;
 }
 
