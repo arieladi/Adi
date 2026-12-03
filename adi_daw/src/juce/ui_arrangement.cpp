@@ -4897,11 +4897,12 @@ enum class BreakpointLook { Plain, Hovered, Chosen, Focused };
 juce::PathStrokeType automationLineStroke() {
     return {kAutomationLineWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded};
 }
-void paintBreakpoint(juce::Graphics &g, juce::Point<float> at, BreakpointLook state) {
+void paintBreakpoint(juce::Graphics &g, juce::Point<float> at, BreakpointLook state,
+                     juce::Colour envelopeColour = look::record) {
     const auto dot = juce::Rectangle<float>(kBreakpointDiameter, kBreakpointDiameter).withCentre(at);
     switch (state) {
     case BreakpointLook::Plain:
-        g.setColour(look::record);
+        g.setColour(envelopeColour);
         g.fillEllipse(dot);
         g.setColour(look::neutral);
         g.fillEllipse(juce::Rectangle<float>(kBreakpointCentre, kBreakpointCentre).withCentre(at));
@@ -4996,10 +4997,13 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
     const auto from = std::min(selection.start, selection.end), to = std::max(selection.start, selection.end);
     const auto *addDrag = automationAddDragIsCurrent() ? &*automationAddDrag_ : nullptr;
     const bool hasSpan = hasAutomationSelection();
+    const auto editingLane = automationEditingLane();
     const auto *drag = automationDrag_ && !automationDrag_->cancelled &&
                        automationDrag_->generation == view.root.committedGeneration() ? &*automationDrag_ : nullptr;
     for (const auto &body : laneBodies()) {
         const auto &target = body.target;
+        const bool active = editingLane && editingLane->first == body.track->id && editingLane->second == target;
+        const auto envelopeColour = active ? look::record : look::automationInactive;
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{geo, range, body.top, body.scaleBottom,
@@ -5065,7 +5069,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                              [](const auto &a, const auto &b) { return a.time < b.time; });
         const float right = static_cast<float>(getWidth());
         const auto paintStored = [&] {
-            g.setColour(look::record.withAlpha(.9f));
+            g.setColour(envelopeColour);
             if (points.empty()) {
                 const float y = automationY(view.root.automationCurrent(target), range, body.top, body.scaleBottom);
                 g.drawLine(0, y, right, y, kAutomationLineWidth);
@@ -5080,7 +5084,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 const bool chosen = p.selected || matches(chosenPoint_);
                 const bool focused = matches(keyboardAutomationFocus_);
                 paintBreakpoint(g, p.at, chosen ? BreakpointLook::Chosen : focused ? BreakpointLook::Focused
-                                         : matches(hoveredPoint_) ? BreakpointLook::Hovered : BreakpointLook::Plain);
+                                         : matches(hoveredPoint_) ? BreakpointLook::Hovered : BreakpointLook::Plain, envelopeColour);
             }
         };
         const auto paintReplacement = [&](std::span<const AutomationMark> draft, float left, float rightEdge) {
@@ -8778,10 +8782,18 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     view.root.showClipView();
 }
 std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automationKeyboardLane() const {
-    if (!view.root.automationMode() || view.root.drawMode() || view.loopSelected ||
-        view.selectedLocator != 0 || view.selectedMeter >= 0 || selectedFade_ || fadeDrag_ ||
-        resizing_ != 0 || moving_ != 0)
+    if (view.root.drawMode() || selectedFade_ || fadeDrag_ || resizing_ != 0 || moving_ != 0)
         return std::nullopt;
+    return automationEditingLane();
+}
+
+std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automationEditingLane() const {
+    if (!view.root.automationMode() || view.loopSelected || view.selectedLocator != 0 || view.selectedMeter >= 0)
+        return std::nullopt;
+    if (automationStroke_ && !automationStroke_->cancelled)
+        return AutomationLaneKey{automationStroke_->track, automationStroke_->target};
+    if (automationAddDragIsCurrent())
+        return AutomationLaneKey{automationAddDrag_->track, automationAddDrag_->target};
     if (chosenPoint_ && automationPickIsCurrent(*chosenPoint_))
         return AutomationLaneKey{chosenPoint_->track, chosenPoint_->target};
     if (view.geometry.selection.clip != 0 || !view.geometry.selection.pickedClips.empty())

@@ -598,6 +598,7 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationPick> keyboardAutomationFocus_;
     std::optional<KeyboardAutomationDraft> keyboardAutomationDraft_;
     bool keyboardValueEditing_ = false;
+    std::optional<AutomationLaneKey> automationEditingLane() const;
     std::optional<AutomationLaneKey> automationKeyboardLane() const;
     void focusAutomationKeyboardLane(const AutomationLaneKey &, std::int64_t tick,
                                      std::optional<AutomationPick> focused = {});

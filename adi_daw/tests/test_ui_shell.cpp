@@ -33262,6 +33262,7 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     geometry.grid.snap = false;
     root.arrangement.changed();
     root.showAutomation(track, volume);
+    geometry.selection.track = track;
     root.frame();
 
     auto &canvas = root.arrangement.canvas;
@@ -33334,6 +33335,15 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     const auto pixel = [](const juce::Image &image, juce::Point<float> at, float dx, float dy) {
         return image.getPixelAt(static_cast<int>(std::floor(2.f * at.x + dx)), static_cast<int>(std::floor(2.f * at.y + dy)));
     };
+    const auto laneColour = pixel(picture(), second, 4.f, 0.f);
+    check(laneColour == look::record, "the lane being edited draws its envelope at full colour");
+    const auto savedSelection = geometry.selection;
+    canvas.resetAutomationValueInput();
+    geometry.selection = {};
+    geometry.selection.track = 3;
+    check(pixel(picture(), second, 4.f, 0.f) == look::automationInactive,
+          "a lane outside the current edit draws its envelope in pale pink");
+    geometry.selection = savedSelection;
     const auto plain = picture();
     check(pixel(plain, second, 0.f, 0.f) == look::neutral && pixel(plain, second, 4.f, 0.f) == look::record &&
               pixel(plain, second, 6.f, 6.f) != look::record,
