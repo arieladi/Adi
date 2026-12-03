@@ -44,7 +44,7 @@ double segmentValue(const AutomationLaneProgram& lane, std::size_t i, std::int64
     // p[i-1].sample <= sample < p[i].sample, so the span is positive.
     const PlacedPoint& a = lane.points[i - 1];
     const PlacedPoint& b = lane.points[i];
-    if (sample == a.sample || a.curve == static_cast<std::uint8_t>(CurveShape::Hold))
+    if (sample == a.sample || (!a.slice && a.curve == static_cast<std::uint8_t>(CurveShape::Hold)))
         return a.value;
     const double x = lane.beatClock && b.beatPosition > a.beatPosition
         ? (lane.beatClock->tickAtFrame(static_cast<double>(sample)) - a.beatPosition) /

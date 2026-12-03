@@ -164,7 +164,9 @@ void musicalCurveProgress() {
 
 void evaluation() {
     rows::Model m;
-    add(m, laneRow(1, 1), {pt(0, 2.0), pt(1000000000, 2.0, 0), pt(1000000000, 5.0), pt(2000000000, 9.0)});
+    auto interpolation = laneRow(1, 1);
+    interpolation.paramRef = "pan";
+    add(m, interpolation, {pt(0, 2.0), pt(1000000000, 2.0, 0), pt(1000000000, 5.0), pt(2000000000, 9.0)});
     add(m, laneRow(2, 1), {});
     add(m, laneRow(3, 1), {pt(500000000, 4.0)});
     AutomationProgram prog(m, 48000.0);
