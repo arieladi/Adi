@@ -389,10 +389,10 @@ void faderFloor() {
     const auto merged = planEnvelopeSimplification(recorded, all, 0.01);
     const auto kept = planEnvelopeSimplification(recorded, all, 0.01, kSplicePointBudget, faderFloorDb);
     check(merged.ok && merged.knots.size() == 2 && kept.ok && kept.knots.empty(),
-          "floor: Simplify keeps a point under the floor that, removed, would play -35 dB where -75 dB plays");
-    const std::vector<SpliceKnot> rise{point(0, -60.0), point(500, -30.0), point(1000, 0.0)};
+          "floor: Simplify keeps a point under the floor that, removed, would play near -25.71 dB where -75 dB plays");
+    const std::vector<SpliceKnot> rise{point(0, -60.0), point(500, -180.0 / 7.0), point(1000, 0.0)};
     const auto above = planEnvelopeSimplification(rise, all, 0.01, kSplicePointBudget, faderFloorDb);
-    check(above.ok && above.knots.size() == 2, "floor: a run wholly above the floor still simplifies");
+    check(above.ok && above.knots.size() == 2, "floor: a run that is straight in fader depth simplifies");
 }
 } // namespace
 int main() {

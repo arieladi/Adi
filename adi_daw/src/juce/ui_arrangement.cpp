@@ -8811,8 +8811,20 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
                 return;
             }
         }
+        if (!e.mods.withoutMouseButtons().isAnyModifierKeyDown()) {
+            if (const auto segment = automationSegmentAt(e.position, 4.f)) {
+                const auto current = view.root.current();
+                const auto &target = segment->body.target;
+                const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.position.x));
+                const auto tick = view.snaps(e.mods) ? view.geometry.snap(raw, false) : raw;
+                if (const auto data = envelopeOf(*current, target).data)
+                    if (const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target)))
+                        view.root.addAutomationPoint(segment->body.track->id, target, tick, *value);
+                return;
+            }
+        }
         // Elsewhere on a lane a double-click is the envelope's too: off the line it adds a breakpoint
-        // there (manual 25.5.2; on the line the first press added it); it neither makes a clip nor opens one.
+        // there (manual 25.5.2). On an unauthored extension the first press placed the point.
         for (const auto &body : laneBodies())
             if (e.position.y >= body.top && e.position.y <= body.bottom && !e.mods.isShiftDown() && !e.mods.isCommandDown()) {
                 if (!automationLineAt(e.position)) {
