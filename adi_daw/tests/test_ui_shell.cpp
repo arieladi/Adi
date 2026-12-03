@@ -23615,6 +23615,19 @@ void clipVolumeCurveShaping(AppCommands &commands, const std::filesystem::path &
         root.frame();
     }
     check(head() == beforeEscape && curveNow() == was && !canvas.volumeCurveShaping(), "after Escape nothing is written");
+    // A press on a handle that slips by a pixel or two is a click: within the shared drag threshold nothing
+    // moves and nothing is written.
+    if (const auto at = canvas.volumeCurveHandlePoint(Handle::MoveAll)) {
+        canvas.mouseDown(pressAt(canvas, *at, left));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -2.f}, left));
+        const auto onScreen = canvas.volumeCurvePointsOnScreen(clip);
+        canvas.mouseDrag(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -3.f}, left));
+        const bool still = canvas.volumeCurvePointsOnScreen(clip) == onScreen;
+        canvas.mouseUp(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -2.f}));
+        root.frame();
+        check(still && head() == beforeEscape && curveNow() == was,
+              "a handle pressed with a two-pixel slip moves nothing and writes nothing");
+    }
 
     // A stretch of time: a drag across the clip with no point in its box selects time, with one handle at its top.
     const auto tickToFrame = [](std::int64_t tick) {
@@ -23900,6 +23913,21 @@ void clipVolumeCurveManyClips(AppCommands &commands, const std::filesystem::path
                       [&] { return curveOf(first) == gradedFirst && curveOf(second) == gradedSecond && curveOf(third) == gradedThird; }),
               "the graded move is one step of Undo for the three clips");
         check(root.command(AppCommands::Undo), "undo the graded move");
+        root.frame();
+
+        // A click on the line whose pointer slips by two pixels is still a click: it adds a point to that clip
+        // alone, as a click does, and moves no line.
+        const auto beforeSlip = head();
+        const juce::Point<float> slipped{midX, *lineY - 2.f};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseDrag(dragAt(canvas, on, slipped, left));
+        const bool noLineMove = canvas.volumeCurveLineMoveClips().empty();
+        canvas.mouseUp(dragAt(canvas, on, slipped));
+        root.frame();
+        check(noLineMove && head() != beforeSlip && curveOf(first).size() == firstCurve.size() + 1 &&
+                  curveOf(second) == secondCurve && curveOf(third).empty() && root.undoTitle(false) == "Undo Add Volume Point",
+              "a click on the line with a two-pixel slip adds one point to that clip and moves no line");
+        check(root.command(AppCommands::Undo), "undo the point");
         root.frame();
 
         // Escape cancels the move in hand.

@@ -8492,7 +8492,7 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
     const float x = std::clamp(e.position.x, std::max(body->left, 0.f), std::max(body->left, body->right - 1.f));
     const double db = shown->db(std::clamp(e.position.y, body->top, body->bottom));
     // Several clips held from the line: the drag moves their lines, and the point the press added goes.
-    if (d.kind == CurveDrag::Kind::Point && !d.lineMates.empty() && e.mouseWasDraggedSinceMouseDown()) {
+    if (d.kind == CurveDrag::Kind::Point && !d.lineMates.empty() && movedPastSlop(e)) {
         d.kind = CurveDrag::Kind::Line;
         d.added = false;
     }
@@ -9004,6 +9004,11 @@ void ArrangementCanvas::dragCurveShaping(const juce::MouseEvent &e) {
     auto &drag = *curveShapeDrag_;
     if (drag.cancelled || drag.generation != view.root.committedGeneration())
         return;
+    if (!drag.pastSlop) {
+        if (!movedPastSlop(e))
+            return;
+        drag.pastSlop = true;
+    }
     const auto motion = e.position - drag.lastPosition;
     drag.lastPosition = e.position;
     const bool sideways = drag.handle == VolumeCurveHandle::StretchTime;

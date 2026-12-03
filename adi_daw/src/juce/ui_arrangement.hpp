@@ -569,6 +569,7 @@ class ArrangementCanvas final : public juce::Component,
         double sampleRate = 0;
         std::uint64_t generation = 0;
         bool sideOnly = false, cancelled = false;
+        bool pastSlop = false; // moved the shared drag threshold from the press: a slip is still a click
     };
     std::optional<CurveShapeDrag> curveShapeDrag_;
     std::optional<VolumeCurveHandle> curveShapeHover_;
