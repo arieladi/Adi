@@ -122,6 +122,14 @@ std::map<std::int64_t, Payload> currentRows(std::vector<Payload> stored, const c
 }
 } // namespace
 
+double laneFloor(const Payload &lane) {
+    const auto text = [&](const char *key) {
+        const auto found = lane.find(key);
+        return found != lane.end() && found->is_string() ? found->get<std::string>() : std::string{};
+    };
+    return engine::automationFloor(text("owner_kind"), text("param_ref"), text("value_domain"));
+}
+
 static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds &ids,
                         const edit::TimeMap &time, std::int64_t laneId, std::int64_t begin,
                         std::int64_t end, std::span<const NativeSpliceKnot> replacement,
@@ -214,9 +222,11 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     }
     const SpliceBounds bounds{{begin, sampleAt(time, base, begin, rate)},
                               {end, sampleAt(time, base, end, rate)}};
+    const auto playedFloor = laneFloor(*lane);
     auto splice = simplification
-        ? planEnvelopeSimplification(original.knots, bounds, *simplification, budget)
-        : planEnvelopeSplice(original.knots, lane->at("default_value"), bounds, incoming, budget);
+        ? planEnvelopeSimplification(original.knots, bounds, *simplification, budget, playedFloor)
+        : planEnvelopeSplice(original.knots, lane->at("default_value"), bounds, incoming, budget,
+                             playedFloor);
     require(splice.ok, splice.error.c_str());
     if (splice.knots.empty())
         return;

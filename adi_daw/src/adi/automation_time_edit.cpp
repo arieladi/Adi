@@ -23,10 +23,13 @@ std::int64_t sample(double seconds,double rate) {
 void insertAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,const TimeMap& time,
                           std::int64_t atTicks,std::int64_t ticks,std::int64_t atNanos,std::int64_t nanos,double rate) {
     auto& db=store.db();
-    SQLite::Statement data(db,"SELECT d.id,l.time_base FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id WHERE d.clip_id IS NULL ORDER BY d.id");
+    SQLite::Statement data(db,"SELECT d.id,l.time_base,l.owner_kind,l.param_ref,l.value_domain FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id WHERE d.clip_id IS NULL ORDER BY d.id");
     while(data.executeStep()) {
         const auto id=data.getColumn(0).getInt64();const int base=data.getColumn(1).getInt();
         if(base!=0 && base!=1)throw std::runtime_error("automation has an unknown clock");
+        // The value held at the cut is the one the lane plays there (SPEC 6.3.3).
+        const double laneFloor=engine::automationFloor(data.getColumn(2).getString(),data.getColumn(3).getString(),
+                                                       data.getColumn(4).getString());
         const auto at=base==0?atTicks:atNanos,gap=base==0?ticks:nanos;
         auto row=*plan.current("automation_data",id);
         const auto& binary=row.at("data").get_binary();
@@ -94,7 +97,7 @@ void insertAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
                 const double fraction=end>begin?
                     std::clamp(static_cast<double>(cutSample-begin)/static_cast<double>(end-begin),0.0,1.0):
                     static_cast<double>(at-a.time)/static_cast<double>(b.time-a.time);
-                held=engine::curveSliceValue(a.value,b.value,fraction,a.curve,a.tension,&slice);
+                held=engine::curveSliceValue(a.value,b.value,fraction,a.curve,a.tension,&slice,laneFloor);
                 // Even a linear slice may already carry an original nonlinear
                 // domain; retain the original kind and domain through repeated edits.
                 if(a.curve>1 || previous!=ranges.end()) {
@@ -146,10 +149,12 @@ void insertAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
 void deleteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,const TimeMap& time,
                           std::int64_t beginTicks,std::int64_t endTicks,std::int64_t beginNanos,std::int64_t endNanos,double rate) {
     auto& db=store.db();
-    SQLite::Statement data(db,"SELECT d.id,l.time_base FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id WHERE d.clip_id IS NULL ORDER BY d.id");
+    SQLite::Statement data(db,"SELECT d.id,l.time_base,l.owner_kind,l.param_ref,l.value_domain FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id WHERE d.clip_id IS NULL ORDER BY d.id");
     while(data.executeStep()) {
         const auto id=data.getColumn(0).getInt64();const int base=data.getColumn(1).getInt();
         if(base!=0 && base!=1)throw std::runtime_error("automation has an unknown clock");
+        const double laneFloor=engine::automationFloor(data.getColumn(2).getString(),data.getColumn(3).getString(),
+                                                       data.getColumn(4).getString());
         const auto begin=base==0?beginTicks:beginNanos,end=base==0?endTicks:endNanos,gap=end-begin;
         auto row=*plan.current("automation_data",id);const auto& binary=row.at("data").get_binary();
         StreamReader<AutomationPoint> reader({reinterpret_cast<const std::byte*>(binary.data()),binary.size()},FourCC::Automation);
@@ -215,7 +220,7 @@ void deleteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
             if(left<points.size() && points[left].time==begin)before.value=points[left].value;
             else {
                 const auto index=left-1;const auto slice=sliceAt(index);const double at=fraction(index,begin);
-                before.value=engine::curveSliceValue(points[index].value,points[index+1].value,at,points[index].curve,points[index].tension,&slice);
+                before.value=engine::curveSliceValue(points[index].value,points[index+1].value,at,points[index].curve,points[index].tension,&slice,laneFloor);
                 if(points[index].curve>1 || ranges.contains(index))partialRange(index,index,slice.begin,slice.begin+(slice.end-slice.begin)*at,true);
             }
         }
@@ -225,7 +230,7 @@ void deleteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,co
             if(right<points.size()) {
                 const auto index=right-1;const auto slice=sliceAt(index);const double at=fraction(index,end);
                 after=points[index];after.time=begin;after.flags=0;
-                after.value=engine::curveSliceValue(points[index].value,points[index+1].value,at,points[index].curve,points[index].tension,&slice);
+                after.value=engine::curveSliceValue(points[index].value,points[index+1].value,at,points[index].curve,points[index].tension,&slice,laneFloor);
                 if(points[index].curve>1 || ranges.contains(index))partialRange(index,output.size(),slice.begin+(slice.end-slice.begin)*at,slice.end,index>=left);
             }
             after.point_id=freshId();

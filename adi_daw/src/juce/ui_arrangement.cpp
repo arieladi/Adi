@@ -4830,6 +4830,7 @@ struct AutomationCurveProjection {
     float top, bottom;
     const engine::TempoMap *tempo;
     double rate;
+    double laneFloor; // the lane's, as the engine plays it (SPEC §6.3.3)
 
     AutomationMark mark(std::int64_t time, double value, std::uint8_t curve = kAutomationLinear,
                         float tension = 0.f, const engine::AutomationCurveSlice *slice = nullptr,
@@ -4851,8 +4852,10 @@ struct AutomationCurveProjection {
             // and remain neighbors, even when their times change.
             const auto *slice = from.sliceEnd && (from.sliceEnd->id != to.id || from.sliceEnd->value != to.value)
                                     ? nullptr : from.slice;
-            const bool clamped = std::min(from.value, to.value) < range.minimum ||
-                                 std::max(from.value, to.value) > range.maximum;
+            // On a fader's lane a point at the foot starts the segment at the floor, as the engine plays it.
+            const bool lifted = (from.value > laneFloor) != (to.value > laneFloor);
+            const double low = std::min(from.value, to.value), high = std::max(from.value, to.value);
+            const bool clamped = (lifted ? std::max(low, laneFloor) : low) < range.minimum || high > range.maximum;
             const bool straight = !slice && !clamped && (from.curve == kAutomationLinear || from.tension == 0.f) &&
                                   (!tempo || tempo->events.size() < 2);
             if (!straight && visibleFrom < visibleTo) {
@@ -4870,7 +4873,7 @@ struct AutomationCurveProjection {
                     const auto phase = last > first ? (automationCurveTime(tick, tempo, rate) - first) / (last - first)
                                                    : (x - from.at.x) / (to.at.x - from.at.x);
                     const auto value = automationSegmentValue(from.value, to.value, phase, from.curve,
-                                                              from.tension, slice);
+                                                              from.tension, slice, laneFloor);
                     line.lineTo(x, automationY(value, range, top, bottom));
                 }
             }
@@ -4888,6 +4891,37 @@ struct AutomationCurveProjection {
         return line;
     }
 };
+// Live 12's envelope (manual 25.5.2's figures, measured at their 2x): a 2 px line, and each breakpoint a
+// 6 px round dot, a ring in the line's colour round a 2 px grey centre. A chosen breakpoint is filled in
+// the selection's blue, the one under the pointer in a lighter blue; ADI's keyboard focus fills it in
+// the accent. Round joins, so a sharp corner is not a spike past its dot.
+constexpr float kAutomationLineWidth = 2.f;
+constexpr float kBreakpointDiameter = 6.f, kBreakpointCentre = 2.f;
+enum class BreakpointLook { Plain, Hovered, Chosen, Focused };
+juce::PathStrokeType automationLineStroke() {
+    return {kAutomationLineWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded};
+}
+void paintBreakpoint(juce::Graphics &g, juce::Point<float> at, BreakpointLook state) {
+    const auto dot = juce::Rectangle<float>(kBreakpointDiameter, kBreakpointDiameter).withCentre(at);
+    switch (state) {
+    case BreakpointLook::Plain:
+        g.setColour(look::record);
+        g.fillEllipse(dot);
+        g.setColour(look::neutral);
+        g.fillEllipse(juce::Rectangle<float>(kBreakpointCentre, kBreakpointCentre).withCentre(at));
+        return;
+    case BreakpointLook::Hovered:
+        g.setColour(look::handleChosen.brighter(.4f));
+        break;
+    case BreakpointLook::Chosen:
+        g.setColour(look::handleChosen);
+        break;
+    case BreakpointLook::Focused:
+        g.setColour(look::accent);
+        break;
+    }
+    g.fillEllipse(dot);
+}
 constexpr float kPointHit = 5.f;
 constexpr float kAutomationDragSlop = 4.f;
 constexpr float kAutomationNeighborSnap = 4.f;
@@ -4956,7 +4990,7 @@ bool ArrangementCanvas::automationPickIsCurrent(const AutomationPick &pick) cons
                        [&](const auto &point) { return point.id == pick.point; });
 }
 void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
-    // Each track's Volume envelope across its lane: the line, and a square on each breakpoint; with no
+    // Each track's Volume envelope across its lane: the line, and a round dot on each breakpoint; with no
     // breakpoint, the fader's level as a line. The dragged point where the mouse has it.
     const auto current = view.root.current();
     if (!current)
@@ -4973,7 +5007,8 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{geo, range, body.top, body.scaleBottom,
-            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate()};
+            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate(),
+            automationFloor(target)};
         const auto curvePreview = automationCurvePreview(body, env);
         const bool selectedLane = hasSpan && automationLaneSelected(body);
         const auto *keyboard = keyboardAutomationDraft_ &&
@@ -5037,22 +5072,19 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             g.setColour(look::record.withAlpha(.9f));
             if (points.empty()) {
                 const float y = automationY(view.root.automationCurrent(target), range, body.top, body.scaleBottom);
-                g.drawLine(0, y, right, y, 1.f);
+                g.drawLine(0, y, right, y, kAutomationLineWidth);
                 return;
             }
-            g.strokePath(projection.path(points, 0, right), juce::PathStrokeType(1.f));
+            g.strokePath(projection.path(points, 0, right), automationLineStroke());
             for (const auto &p : points) {
-                const auto box = juce::Rectangle<float>(7, 7).withCentre(p.at);
                 const auto matches = [&](const auto &pick) {
                     return pick && env.lane && env.data && pick->track == body.track->id && pick->target == target &&
                            pick->lane == env.lane->id && pick->data == env.data->id && pick->point == p.id;
                 };
                 const bool chosen = p.selected || matches(chosenPoint_);
                 const bool focused = matches(keyboardAutomationFocus_);
-                g.setColour(chosen ? look::handleChosen : focused ? look::accent : look::panel);
-                g.fillRect(box);
-                g.setColour(look::record);
-                g.drawRect(box, 1.f);
+                paintBreakpoint(g, p.at, chosen ? BreakpointLook::Chosen : focused ? BreakpointLook::Focused
+                                         : matches(hoveredPoint_) ? BreakpointLook::Hovered : BreakpointLook::Plain);
             }
         };
         const auto paintReplacement = [&](std::span<const AutomationMark> draft, float left, float rightEdge) {
@@ -5064,7 +5096,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 paintStored();
             }
             g.setColour(look::record);
-            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), juce::PathStrokeType(1.f));
+            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), automationLineStroke());
         };
         if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
             std::vector<AutomationMark> draft;
@@ -5084,11 +5116,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             if (keyboard && !keyboard->address.point) {
                 const juce::Point<float> at{static_cast<float>(geo.x(keyboard->tick)),
                     automationY(keyboard->value, range, body.top, body.scaleBottom)};
-                const auto box = juce::Rectangle<float>(7, 7).withCentre(at);
-                g.setColour(look::handleChosen);
-                g.fillRect(box);
-                g.setColour(look::record);
-                g.drawRect(box, 1.f);
+                paintBreakpoint(g, at, BreakpointLook::Chosen);
             }
             continue;
         }
@@ -5224,7 +5252,8 @@ std::optional<ArrangementCanvas::AutomationValueAddress> ArrangementCanvas::auto
         result.tick=snapToGrid?view.geometry.snap(raw,false):raw;
         result.value=view.root.automationCurrent(result.target);
         if(envelope.data)result.value=envelopeValue(*envelope.data,result.tick,result.target.stepped,
-                                                     current->tempo.get(),view.root.editRate()).value_or(result.value);
+                                                     current->tempo.get(),view.root.editRate(),
+                                                     automationFloor(result.target)).value_or(result.value);
     }
     return result;
 }
@@ -5355,7 +5384,8 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
     const auto base = envelope.lane ? envelope.lane->defaultValue : view.root.automationCurrent(target);
     const auto valueAt = [&](std::int64_t tick) {
         return envelope.data ? envelopeValue(*envelope.data, tick, target.stepped,
-                                             current->tempo.get(), rate).value_or(base) : base;
+                                             current->tempo.get(), rate, automationFloor(target)).value_or(base)
+                             : base;
     };
     double before = valueAt(begin);
     if (envelope.data) {
@@ -6041,7 +6071,8 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
                     ? (automationCurveTime(tick, tempo, rate) - first) / (lastSample - first)
                     : static_cast<double>(tick - previous.time) / static_cast<double>(next->time - previous.time);
                 value = automationSegmentValue(previous.value, next->value, fraction, previous.curve,
-                                               previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr);
+                                               previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr,
+                                               automationFloor(body.target));
             }
             const auto curve = next == points.end() || range.stepped ? std::uint8_t{0} : previous.curve;
             return AutomationDragPoint{0, tick, value, curve, previous.tension};
@@ -6394,7 +6425,7 @@ bool ArrangementCanvas::automationDown(const juce::MouseEvent &e) {
     auto value = view.root.automationCurrent(target);
     if (env.data)
         value = envelopeValue(*env.data, tick, target.stepped, current->tempo.get(),
-                              view.root.editRate()).value_or(value);
+                              view.root.editRate(), automationFloor(target)).value_or(value);
     // The draft is painted with the envelope, and only the final point becomes an edit.
     automationAddDrag_ = AutomationAddDrag{target, track, tick, value, view.root.committedGeneration(),
                                           !editableEnvelope(env)};
@@ -6451,7 +6482,7 @@ std::optional<ArrangementCanvas::AutomationSegmentHit> ArrangementCanvas::automa
         const auto &leftPoint = *(right - 1), &rightPoint = *right;
         const auto range = automationRange(body.target);
         const AutomationCurveProjection projection{geometry, range, body.top, body.scaleBottom,
-            current->tempo.get(), view.root.editRate()};
+            current->tempo.get(), view.root.editRate(), automationFloor(body.target)};
         const auto from = projection.mark(leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension,
                                           leftPoint.curveSlice ? &*leftPoint.curveSlice : nullptr);
         const auto to = projection.mark(rightPoint.time, rightPoint.value);
@@ -6486,7 +6517,8 @@ std::optional<ArrangementCanvas::LaneBody> ArrangementCanvas::automationLineAt(j
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{view.geometry, range, body.top, body.scaleBottom,
-            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate()};
+            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate(),
+            automationFloor(target)};
         std::vector<AutomationMark> points;
         if (env.data != nullptr)
             for (const auto &p : env.data->points)
@@ -6869,6 +6901,7 @@ void ArrangementCanvas::mouseExit(const juce::MouseEvent &) {
         repaint();
     }
     if(!pointDrag_)clearAutomationValueReadout();
+    hoverAutomationPoint({});
     if (hoverClip_ != 0) {
         hoverClip_ = 0;
         repaint();
@@ -7841,10 +7874,22 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
     }
     return nullptr;
 }
+void ArrangementCanvas::hoverAutomationPoint(std::optional<AutomationPick> pick) {
+    const auto same = [](const auto &a, const auto &b) {
+        return a.has_value() == b.has_value() &&
+               (!a || (a->track == b->track && a->point == b->point && a->target == b->target &&
+                       a->lane == b->lane && a->data == b->data));
+    };
+    if (same(pick, hoveredPoint_))
+        return;
+    hoveredPoint_ = std::move(pick);
+    repaint();
+}
 void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
     if (showFades)
         if (const auto fade = fadeHandleAt(e.x, e.y)) {
             clearAutomationValueReadout();
+            hoverAutomationPoint({});
             setMouseCursor(fade->curve ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::LeftRightResizeCursor);
             return;
         }
@@ -7861,12 +7906,14 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
         if (const auto handle = automationTransformHandleAt(*bounds, e.position)) {
             const bool horizontal = *handle == AutomationTransformHandle::Left || *handle == AutomationTransformHandle::Right;
             clearAutomationValueReadout();
+            hoverAutomationPoint({});
             setMouseCursor(horizontal ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::UpDownResizeCursor);
             return;
         }
     if(const auto point=automationValueAt(e.position,false,false))
         showAutomationValue(point->target,point->value,e.position);
     else clearAutomationValueReadout();
+    hoverAutomationPoint(view.root.automationMode() ? automationPointAt(e.position) : std::nullopt);
     clearReleasedFadeHandles();
     if (view.root.automationMode() && view.root.drawMode()) {
         setMouseCursor(juce::MouseCursor::CrosshairCursor);
@@ -8792,7 +8839,7 @@ void ArrangementCanvas::focusAutomationKeyboardLane(const AutomationLaneKey &lan
     double value = view.root.automationCurrent(lane.second);
     if (envelope.data)
         value = envelopeValue(*envelope.data, tick, lane.second.stepped,
-                              current->tempo.get(), view.root.editRate()).value_or(value);
+                              current->tempo.get(), view.root.editRate(), automationFloor(lane.second)).value_or(value);
     for (const auto &line : laneBodies())
         if (line.track->id == lane.first && line.target == lane.second) {
             showAutomationValue(lane.second, value,
@@ -8915,8 +8962,8 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
         } else {
             address.value = view.root.automationCurrent(target);
             if (envelope.data)
-                address.value = envelopeValue(*envelope.data, tick, target.stepped,
-                                              current->tempo.get(), view.root.editRate()).value_or(address.value);
+                address.value = envelopeValue(*envelope.data, tick, target.stepped, current->tempo.get(),
+                                              view.root.editRate(), automationFloor(target)).value_or(address.value);
         }
         const auto x = static_cast<float>(view.geometry.x(tick));
         auto y = static_cast<float>(getHeight()) / 2;

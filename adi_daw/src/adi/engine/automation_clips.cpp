@@ -185,7 +185,7 @@ std::optional<double> clipEnvelopeValue(const AutomationLaneProgram& lane,std::i
     if(held || (!wrap && pointSample(a,e,*lane.clipClock,cycle)==sample))return a.value;
     const auto x=static_cast<double>((time-static_cast<long double>(a.time))/
         (static_cast<long double>(b.time)-static_cast<long double>(a.time)));
-    return curveValue(a.value,b.value,x,a.curve,a.tension);
+    return curveSliceValue(a.value,b.value,x,a.curve,a.tension,nullptr,lane.laneFloor);
 }
 void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane& row,
     const rows::Model& model,double rate,std::vector<std::string>& problems) {

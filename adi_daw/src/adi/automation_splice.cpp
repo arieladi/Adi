@@ -57,7 +57,7 @@ std::size_t afterSample(std::span<const SpliceKnot> knots, std::int64_t sample) 
         knots.begin());
 }
 double boundaryValue(std::span<const SpliceKnot> knots, double fallback, std::int64_t sample,
-                     std::size_t i) {
+                     std::size_t i, double laneFloor) {
     if (knots.empty())
         return fallback;
     if (!i)
@@ -71,7 +71,7 @@ double boundaryValue(std::span<const SpliceKnot> knots, double fallback, std::in
         static_cast<double>(sample - a.sample) / static_cast<double>(b.sample - a.sample);
     const auto result =
         engine::curveSliceValue(a.point.value, b.point.value, fraction, a.point.curve,
-                                a.point.tension, a.slice ? &*a.slice : nullptr);
+                                a.point.tension, a.slice ? &*a.slice : nullptr, laneFloor);
     require(std::isfinite(result), "automation splice boundary value is not finite");
     return result;
 }
@@ -180,7 +180,14 @@ bool fitsCurve(std::span<const SpliceKnot> points, std::uint8_t curve, float ten
     return true;
 }
 
-std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double tolerance) {
+std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double tolerance,
+                                     double laneFloor) {
+    // A run that crosses a fader's floor plays its points on the floor from the
+    // floor (SPEC §6.3.3), which the fits below do not model: such a run splits
+    // until each part lies wholly above the floor or wholly on it.
+    const auto above = [&](const auto &knot) { return knot.point.value > laneFloor; };
+    if (std::any_of(points.begin(), points.end(), above) && !std::all_of(points.begin(), points.end(), above))
+        return {};
     auto fitted = points.front();
     fitted.point.curve = linear;
     fitted.point.tension = 0;
@@ -211,7 +218,7 @@ std::optional<SpliceKnot> fitSegment(std::span<const SpliceKnot> points, double 
 }
 
 void appendReducedRun(std::span<const SpliceKnot> original, std::size_t first, std::size_t last,
-                      double tolerance, std::vector<SplicedKnot> &out) {
+                      double tolerance, double laneFloor, std::vector<SplicedKnot> &out) {
     if (last == first + 1) {
         out.push_back(retained(original[first], SplicePart::Original, first));
         return;
@@ -222,7 +229,8 @@ void appendReducedRun(std::span<const SpliceKnot> original, std::size_t first, s
         pending.pop_back();
         if (right == left + 1) {
             out.push_back(retained(original[left], SplicePart::Original, left));
-        } else if (const auto fitted = fitSegment(original.subspan(left, right - left + 1), tolerance)) {
+        } else if (const auto fitted =
+                       fitSegment(original.subspan(left, right - left + 1), tolerance, laneFloor)) {
             out.push_back({*fitted, {SplicePart::Original, left}, {}});
         } else {
             // Balanced splits bound fit work to O(n log n), including noisy
@@ -237,7 +245,7 @@ void appendReducedRun(std::span<const SpliceKnot> original, std::size_t first, s
 } // namespace
 SplicePlan planEnvelopeSplice(std::span<const SpliceKnot> original, double defaultValue,
                               SpliceBounds bounds, std::span<const SpliceKnot> replacement,
-                              std::size_t pointBudget) {
+                              std::size_t pointBudget, double laneFloor) {
     SplicePlan result;
     try {
         require(pointBudget > 0 && pointBudget <= hardPointLimit &&
@@ -277,13 +285,15 @@ SplicePlan planEnvelopeSplice(std::span<const SpliceKnot> original, double defau
         // left. If the clock later separates them, the guard holds the last
         // of those points up to the start of the replacement.
         result.knots.push_back(guard(
-            bounds.begin, boundaryValue(original, defaultValue, bounds.begin.sample, prefix), 0));
+            bounds.begin,
+            boundaryValue(original, defaultValue, bounds.begin.sample, prefix, laneFloor), 0));
         for (std::size_t i = 0; i < replacement.size(); ++i)
             result.knots.push_back(retained(replacement[i], SplicePart::Replacement, i));
         if (!exactEnd) {
             const auto after = afterSample(original, bounds.end.sample);
             auto outgoing = guard(
-                bounds.end, boundaryValue(original, defaultValue, bounds.end.sample, after), 1);
+                bounds.end,
+                boundaryValue(original, defaultValue, bounds.end.sample, after, laneFloor), 1);
             if (after && after < original.size() &&
                 (suffix == original.size() || original[suffix].sample > bounds.end.sample)) {
                 const auto index = after - 1;
@@ -303,7 +313,8 @@ SplicePlan planEnvelopeSplice(std::span<const SpliceKnot> original, double defau
     return result;
 }
 SplicePlan planEnvelopeSimplification(std::span<const SpliceKnot> original, SpliceBounds bounds,
-                                      double tolerance, std::size_t pointBudget) {
+                                      double tolerance, std::size_t pointBudget,
+                                      double laneFloor) {
     SplicePlan result;
     try {
         require(pointBudget > 0 && pointBudget <= hardPointLimit && original.size() <= pointBudget,
@@ -341,7 +352,7 @@ SplicePlan planEnvelopeSimplification(std::span<const SpliceKnot> original, Spli
             while (eligible(i) && original[i].point.curve == curve)
                 ++i;
             if (curve == linear) {
-                appendReducedRun(original, first, i, tolerance, result.knots);
+                appendReducedRun(original, first, i, tolerance, laneFloor, result.knots);
             } else {
                 // On a continuous lane, retain held steps larger than the bound
                 // and thin only redundant or near-identical recorded levels.
