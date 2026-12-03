@@ -2262,6 +2262,7 @@ void FadeEditorPanel::setSide(bool in) {
 }
 void FadeEditorPanel::setShape(engine::FadeShape shape) {
     shape_ = std::move(shape);
+    chosen_[in_ ? 0 : 1] = true;
     repaint();
 }
 engine::FadeShape FadeEditorPanel::startingShape(bool in) const {
@@ -2272,12 +2273,13 @@ engine::FadeShape FadeEditorPanel::startingShape(bool in) const {
             for (const auto &c : t->clips)
                 if (c && c->audio && !clips_.empty() && c->id == clips_.front())
                     clip = c.get();
-    if (clip == nullptr)
-        return preset(0);
-    if (clip->manualFadeShapes && (*clip->manualFadeShapes)[in ? 0 : 1].size() >= 2)
-        return (*clip->manualFadeShapes)[in ? 0 : 1];
-    const auto curve = in ? clip->fadeInCurve : clip->fadeOutCurve;
-    const auto tension = in ? clip->fadeInTension : clip->fadeOutTension;
+    return clip == nullptr ? preset(0) : shapeOf(*clip, in);
+}
+engine::FadeShape FadeEditorPanel::shapeOf(const engine::ClipNode &clip, bool in) {
+    if (clip.manualFadeShapes && (*clip.manualFadeShapes)[in ? 0 : 1].size() >= 2)
+        return (*clip.manualFadeShapes)[in ? 0 : 1];
+    const auto curve = in ? clip.fadeInCurve : clip.fadeOutCurve;
+    const auto tension = in ? clip.fadeInTension : clip.fadeOutTension;
     if (curve == 1 && !tension)
         return preset(0);
     // The curve it plays, as points that can be moved.
@@ -2385,16 +2387,19 @@ void FadeEditorPanel::mouseUp(const juce::MouseEvent &) {
     bending_ = false;
 }
 bool FadeEditorPanel::done() {
-    // Both sides as they stand; only a side changed from where it started is written, both in one step
-    // of Undo, and nothing at all when neither changed.
+    // Both sides as they stand; only a side edited, or given a shape from a tile, is written, both in
+    // one step of Undo, and nothing at all when neither was. The first clip's shape is only where the
+    // editor starts: a side's shape goes to every selected clip whose own shape differs from it, and
+    // to none already equal.
     sides_[in_ ? 0 : 1] = shape_;
-    const std::array<bool, 2> changed{sides_[0] != starts_[0], sides_[1] != starts_[1]};
+    const std::array<bool, 2> changed{chosen_[0] || sides_[0] != starts_[0], chosen_[1] || sides_[1] != starts_[1]};
     if (!changed[0] && !changed[1])
         return true;
     const auto now = root_.current();
     if (!now)
         return false;
     std::vector<OpRequest> ops;
+    std::array<bool, 2> faded{};
     for (const auto &t : now->tracks)
         for (const auto &c : t->clips) {
             if (!c || !c->audio || std::ranges::find(clips_, c->id) == clips_.end())
@@ -2405,6 +2410,9 @@ bool FadeEditorPanel::done() {
                 const auto handles = fadeHandles(*c, fadeIn);
                 if (!changed[side] || handles.peakTicks <= handles.zeroTicks)
                     continue;
+                faded[side] = true;
+                if (shapeOf(*c, fadeIn) == sides_[side])
+                    continue;
                 if (!request)
                     request = fade_edits_detail::setFades(c->id, std::nullopt, std::nullopt, "Change Fade Shape");
                 request->payload[fadeIn ? "in" : "out"] = {{"shape", clip_fade_shapes::payload(sides_[side])}};
@@ -2412,6 +2420,8 @@ bool FadeEditorPanel::done() {
             if (request)
                 ops.push_back(std::move(*request));
         }
+    if (ops.empty() && ((changed[0] && faded[0]) || (changed[1] && faded[1])))
+        return true; // every clip with the fade already has the shape
     if (ops.empty()) {
         root_.say(changed[0] && changed[1] ? "The selected clips have no fades to shape."
                   : changed[0]             ? "The selected clips have no fade in to shape."

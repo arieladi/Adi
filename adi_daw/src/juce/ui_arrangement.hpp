@@ -886,6 +886,9 @@ class FadeEditorPanel final : public juce::Component {
     engine::FadeShape shape_; // the side shown, as edited
     // Each side as the editor opened on it, and as edited so far (the side shown is in shape_).
     std::array<engine::FadeShape, 2> starts_, sides_;
+    // A side given a shape from a tile: written to every clip whose shape differs, even when the first
+    // clip, where the editor started, already had it.
+    std::array<bool, 2> chosen_{};
     bool opened_ = false;
     std::optional<std::size_t> dragging_;
     bool bending_ = false;
@@ -893,6 +896,8 @@ class FadeEditorPanel final : public juce::Component {
     double tensionFrom_ = 0, bendSign_ = 1;
     float fromY_ = 0;
     engine::FadeShape startingShape(bool in) const;
+    // The shape a clip's fade plays, as the editor shows it.
+    static engine::FadeShape shapeOf(const engine::ClipNode &, bool in);
     double valueAt(double position) const;
     double positionAt(float x) const;
 };

@@ -23182,6 +23182,58 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             const auto back = current()->manualFadeShapes;
             check(back && (*back)[0] == chosen && (*back)[1].empty(), "one Undo takes both sides back");
         }
+        // Several clips: the shape chosen goes to every clip whose own shape differs from it, even when the
+        // first clip, where the editor starts, already has it; one step of Undo, nothing to a clip that has it.
+        auto reused = imported;
+        reused.media = {}; // the pool row the first clip uses, as it is
+        auto secondDrop = dropAudio(*document->view().current(), 4, 2 * duration, "Second", std::move(reused));
+        check(secondDrop.refusal.empty() && document->ops().submit(std::move(secondDrop.ops)).ok && document->synchronise(),
+              "a second audio clip on the track");
+        root.frame();
+        std::int64_t second = 0;
+        for (const auto &c : root.reader().findTrack(4)->clips)
+            if (c->id != clip)
+                second = c->id;
+        const auto clipNode = [&](std::int64_t id) -> const engine::ClipNode * {
+            for (const auto &c : root.reader().findTrack(4)->clips)
+                if (c->id == id)
+                    return c.get();
+            return nullptr;
+        };
+        check(second != 0 && document->ops().submit(fade_edits_detail::setFades(second, duration / 4, std::nullopt, "Fade")).ok &&
+                  document->synchronise(),
+              "the second clip has a plain fade in");
+        root.frame();
+        root.arrangement.showFadeEditor({clip}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            editor->setShape(FadeEditorPanel::preset(2));
+            check(editor->done(), "the first clip's fade in is given the third shape");
+            root.frame();
+        }
+        const auto oneShaped = head();
+        root.arrangement.showFadeEditor({clip, second}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && second != 0) {
+            check(editor->clipCount() == 2 && editor->shape() == FadeEditorPanel::preset(2),
+                  "the editor on both clips starts from the first clip's shape");
+            editor->setShape(FadeEditorPanel::preset(2));
+            check(editor->done(), "Done with the first clip's own shape chosen for both");
+            root.frame();
+            const auto *a = clipNode(clip), *b = clipNode(second);
+            const auto step = History(store).nextUndo();
+            check(head() == oneShaped + 1 && step && step->opCount == 1 && root.undoTitle(false) == "Undo Change Fade Shape" &&
+                      a && a->manualFadeShapes && (*a->manualFadeShapes)[0] == FadeEditorPanel::preset(2) &&
+                      b && b->manualFadeShapes && (*b->manualFadeShapes)[0] == FadeEditorPanel::preset(2),
+                  "the second clip takes the shape chosen, one step of Undo, and the first, which had it, is not written");
+            root.arrangement.showFadeEditor({clip, second}, true);
+            editor = root.arrangement.fadeEditorPanel();
+            if (editor) {
+                const auto both = head();
+                editor->setShape(FadeEditorPanel::preset(2));
+                check(editor->done() && head() == both, "chosen again when both clips have it, nothing is written");
+            }
+        }
     }
     commands.detach(root);
 }
