@@ -546,6 +546,7 @@ void ScrubArea::mouseMove(const juce::MouseEvent &e) {
 }
 void ScrubArea::mouseExit(const juce::MouseEvent &) { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
 void ScrubArea::mouseDown(const juce::MouseEvent &e) {
+    pressMoved_ = false;
     view.canvas.clearAutomationSelection();
     // The loop brace pressed is selected, and the material in the loop with it (manual 6.6: "Clicking
     // on the loop brace is a shortcut for executing the Edit menu's Select Loop command"); it plays
@@ -630,11 +631,11 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
 }
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     const auto pan = [&] {
-        if (e.mouseWasDraggedSinceMouseDown() && view.edgeScroll(e.x, e.y, true, false))
+        if (pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
             view.frame(true);
     };
     if (locatorDragged_ != 0) {
-        if (e.getDistanceFromDragStart() < 3 && !locatorMoved_)
+        if (!pressMoved(e))
             return; // a click, not a drag
         locatorMoved_ = true;
         pan();
@@ -645,6 +646,8 @@ void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (brace_ != BracePart::None) {
+        if (!pressMoved(e))
+            return; // a click selects the loop; an off-grid brace stays where it is
         pan();
         // To the nearest grid line while snapping (manual 6.6: "dragging from the left or right edge
         // adjusts the loop start/end points, while dragging the brace bar horizontally moves the loop
@@ -678,7 +681,7 @@ void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
         repaint();
         return;
     }
-    if (dragged_ < 0)
+    if (dragged_ < 0 || !pressMoved(e))
         return;
     const auto raw = view.geometry.tick(e.position.x) - grabbed_;
     const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
@@ -2311,6 +2314,7 @@ juce::Rectangle<float> FadeEditorPanel::tileArea(int index) const {
 void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     dragging_.reset();
     bending_ = false;
+    pressMoved_ = false;
     for (int i = 0; i < 6; ++i)
         if (tileArea(i).contains(e.position)) {
             setShape(preset(i));
@@ -2359,12 +2363,15 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     repaint();
 }
 void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
-    if (!dragging_ || *dragging_ >= shape_.size())
+    // Nothing moves or bends until the pointer has really moved: a click with a slip of a pixel or a
+    // held press leaves the point where it is.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (!dragging_ || *dragging_ >= shape_.size() || !pressMoved_)
         return;
     auto &point = shape_[*dragging_];
     if (bending_) {
         point.tension = std::clamp(tensionFrom_ + bendSign_ * (fromY_ - e.position.y) / 60., -1., 1.);
-    } else if (e.mouseWasDraggedSinceMouseDown()) {
+    } else {
         const auto area = curveArea();
         const double low = std::nextafter(shape_[*dragging_ - 1].position, 2.);
         const double high = std::nextafter(shape_[*dragging_ + 1].position, -1.);
@@ -5746,12 +5753,14 @@ void ArrangementCanvas::updateAutomationTransform(const juce::MouseEvent &e) {
 }
 
 void ArrangementCanvas::finishAutomationTransform(const juce::MouseEvent &e) {
-    updateAutomationTransform(e);
+    const bool moved = pressMoved(e);
+    if (moved)
+        updateAutomationTransform(e);
     auto drag = std::move(*automationTransformDrag_);
     automationTransformDrag_.reset();
     repaint();
     const auto bounds = automationTransformBounds();
-    if (!bounds || drag.cancelled || !e.mouseWasDraggedSinceMouseDown() ||
+    if (!bounds || drag.cancelled || !moved ||
         drag.generation != view.root.committedGeneration() || drag.bounds.target != bounds->target ||
         drag.bounds.laneId != bounds->laneId || drag.bounds.dataId != bounds->dataId ||
         drag.bounds.begin != bounds->begin || drag.bounds.end != bounds->end)
@@ -7225,7 +7234,9 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
     const double db = shown->db(std::clamp(e.position.y, body->top, body->bottom));
     switch (d.kind) {
     case CurveDrag::Kind::Point: {
-        if (!e.mouseWasDraggedSinceMouseDown() || d.index >= d.points.size())
+        // A point moves only once the pointer has really moved: a click with a slip of a pixel or a held
+        // press leaves it where it is, so a double-click on it is one step, the delete.
+        if (!pressMoved(e) || d.index >= d.points.size())
             return;
         auto &point = d.points[d.index];
         if (const auto frame = shown->frameAt(x)) {
@@ -7244,6 +7255,8 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
         break;
     }
     case CurveDrag::Kind::Bend: {
+        if (!pressMoved(e))
+            return;
         const double bend = (d.fromY - e.position.y) / 60.;
         auto &point = d.points[d.index];
         point.tension = std::clamp(d.tensionFrom + d.bendSign * bend, -1., 1.);
@@ -7527,6 +7540,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
     }
 }
 void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
+    pressMoved_ = false;
     focusIfShowing(*this);
     view.takeHeaderTarget.reset();
     takeGesture_.reset();
@@ -7950,8 +7964,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     if (emptyTrackPress_ || emptyTrackDoubleClicked_ || contextMenuPress_ || ignoringAutomationClick_ || e.mods.isPopupMenu())
         return;
     if (takeGesture_) {
-        if (view.takeSelection && takeGesture_->generation == view.root.committedGeneration() &&
-            e.mouseWasDraggedSinceMouseDown()) {
+        if (view.takeSelection && takeGesture_->generation == view.root.committedGeneration() && pressMoved(e)) {
             takeGesture_->dragged = true;
             view.takeSelection->start = takeGesture_->anchor;
             view.takeSelection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
@@ -7959,13 +7972,15 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         }
         return;
     }
+    // The automation gestures below change nothing until the pointer has moved past the drag threshold.
     if (automationTransformDrag_) {
-        updateAutomationTransform(e);
+        if (pressMoved(e))
+            updateAutomationTransform(e);
         return;
     }
     if (automationCurveDrag_) {
         auto &drag = *automationCurveDrag_;
-        if (!drag.cancelled) {
+        if (!drag.cancelled && pressMoved(e)) {
             const auto delta = (e.position.y - drag.originY) / kCurveTensionDragPixels;
             drag.tension = std::clamp(drag.initialTension + delta * drag.direction, -1.f, 1.f);
             repaint();
@@ -7978,16 +7993,18 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (automationDrag_) {
-        updateAutomationDrag(e);
+        if (pressMoved(e))
+            updateAutomationDrag(e);
         return;
     }
     if (automationAddDrag_) {
-        updateAutomationAddDrag(e);
+        if (pressMoved(e))
+            updateAutomationAddDrag(e);
         repaint();
         return;
     }
     if (pointDrag_) {
-        if (e.position.getDistanceFrom(e.mouseDownPosition) >= kAutomationDragSlop &&
+        if (pressMoved(e) &&
             beginSingleAutomationDrag(*pointDrag_, e)) {
             pointDrag_.reset();
             updateAutomationDrag(e);
@@ -8049,7 +8066,10 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     }
     if (resizing_ != 0) {
         // Follow the mouse to the nearest grid line while snapping. The other edge stays anchored.
-        const bool scrolled = e.mouseWasDraggedSinceMouseDown() && view.edgeScroll(e.x, e.y, true, false);
+        // Nothing changes until the pointer has really moved: a click on an off-grid edge leaves it.
+        if (!pressMoved(e))
+            return;
+        const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
         const auto step = static_cast<std::int64_t>(view.geometry.gridQuarters() * textproj::kPPQ);
         const auto raw = view.geometry.tick(e.x);
         const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
@@ -8195,7 +8215,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (std::exchange(emptyTrackPress_, false)) {
-        emptyTrackClick_ = emptyTrackClick_ && !e.mouseWasDraggedSinceMouseDown() && inEmptyTrackArea(e.getPosition());
+        emptyTrackClick_ = emptyTrackClick_ && !pressMoved(e) && inEmptyTrackArea(e.getPosition());
         return;
     }
     if (emptyTrackDoubleClicked_)
@@ -8206,7 +8226,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         if (!selection || selection->track != gesture->track || selection->lane != gesture->lane ||
             gesture->generation != view.root.committedGeneration() || e.mods.isPopupMenu())
             return;
-        if (gesture->dragged || e.mouseWasDraggedSinceMouseDown()) {
+        if (gesture->dragged || pressMoved(e)) {
             selection->start = gesture->anchor;
             selection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
             if (gesture->swipe && view.root.drawMode())
@@ -8228,7 +8248,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (automationCurveDrag_) {
         auto drag = std::move(*automationCurveDrag_);
         automationCurveDrag_.reset();
-        if (!drag.cancelled && e.mouseWasDraggedSinceMouseDown() &&
+        if (!drag.cancelled && pressMoved(e) &&
             drag.generation == view.root.committedGeneration() && drag.tension != drag.initialTension) {
             const auto shape = drag.tension == 0 ? engine::CurveShape::Linear : engine::CurveShape::Bezier;
             commitAutomationCurve(drag.left, drag.right, static_cast<std::uint8_t>(shape), drag.tension);
@@ -8250,7 +8270,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (automationDrag_) {
-        const bool dragged = e.mouseWasDraggedSinceMouseDown();
+        const bool dragged = pressMoved(e);
         if (dragged)
             updateAutomationDrag(e);
         auto drag = std::move(*automationDrag_);
@@ -8270,7 +8290,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (automationAddDrag_) {
-        if (e.mouseWasDraggedSinceMouseDown())
+        if (pressMoved(e))
             updateAutomationAddDrag(e);
         const bool current = automationAddDragIsCurrent();
         auto draft = std::move(*automationAddDrag_);
@@ -8288,7 +8308,8 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         // The same press can begin a drag or act on an existing breakpoint.
         const auto drag = *pointDrag_;
         pointDrag_.reset();
-        if (!e.mouseWasDraggedSinceMouseDown()) {
+        // A click, however long held, unless the pointer moved past the drag threshold.
+        if (!pressMoved(e)) {
             finishAutomationPointClick(drag);
         }
         repaint();

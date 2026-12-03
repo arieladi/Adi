@@ -18658,6 +18658,17 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
           "CT-04: one click chooses the whole audio pass and restores the comp audition");
     check(root->command(AppCommands::Undo) && head() == original && initial(),
           "CT-04: one Undo restores the comp and leaves both take sources");
+    {
+        // The same click with a slip of two pixels, held past JUCE's 300 ms drag time: still a click.
+        const juce::Point<float> slip{earlier.x + 2.f, earlier.y + 1.f};
+        canvas.mouseDown(pressAt(canvas, earlier, left));
+        canvas.mouseDrag(dragAt(canvas, earlier, slip, left, 400));
+        canvas.mouseUp(dragAt(canvas, earlier, slip, {}, 400));
+        check(head() != original && oneEdit() && hasComp("Earlier", passFrames, 0, bar),
+              "CT-04: a click with a two-pixel slip, held, still chooses the whole audio pass");
+        check(root->command(AppCommands::Undo) && head() == original && initial(),
+              "CT-04: one Undo restores the comp after the slipped click");
+    }
 
     const auto from = point(bar / 4, laneY(1, 1));
     const auto to = point(3 * bar / 4, laneY(1, 1));
@@ -22739,6 +22750,16 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         const auto dots = canvas.volumeCurvePointsOnScreen(clip);
         check(dots.size() == 3, "three dots before the double-click");
         if (dots.size() == 3) {
+            // The double-click's first click slips two pixels and is held: it moves nothing, so the
+            // double-click stays one step of Undo, the delete.
+            const auto unslipped = curveNow();
+            const juce::Point<float> slip{dots[1].x + 2.f, dots[1].y + 1.f};
+            canvas.mouseDown(pressAt(canvas, dots[1], left));
+            canvas.mouseDrag(dragAt(canvas, dots[1], slip, left, 400));
+            canvas.mouseUp(dragAt(canvas, dots[1], slip, {}, 400));
+            root.frame();
+            check(head() == before + 3 && curveNow() == unslipped,
+                  "a click on a point with a slip of two pixels, held, moves nothing and writes nothing");
             const auto now = juce::Time::getCurrentTime();
             const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), dots[1], left, 1.f, 0.f, 0.f,
                                          0.f, 0.f, &canvas, &canvas, now, dots[1], now, 2, false};
@@ -23081,6 +23102,16 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         editor->mouseUp(dragAt(*editor, added, lower));
         check(editor->shape().size() == 3 && editor->shape()[1].position > .5 && editor->shape()[1].gain < .45,
               "a drag moves the point later and lower");
+        {
+            // A click on the point with a slip of two pixels, held: it stays where it is.
+            const auto shapeBefore = editor->shape();
+            const auto dot = editor->pointOnScreen(shapeBefore[1]);
+            const juce::Point<float> slip{dot.x + 2.f, dot.y + 1.f};
+            editor->mouseDown(pressAt(*editor, dot, left));
+            editor->mouseDrag(dragAt(*editor, dot, slip, left, 400));
+            editor->mouseUp(dragAt(*editor, dot, slip, {}, 400));
+            check(editor->shape() == shapeBefore, "a click on a point with a two-pixel slip, held, moves nothing");
+        }
         click(editor->pointOnScreen(editor->shape()[1]), left, 2);
         check(editor->shape().size() == 2, "a double-click removes it");
         click(at(.5f), left);
@@ -30913,10 +30944,13 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
         check(laneOf().data != nullptr && laneOf().data->points.size() == 1 &&
                   OpJournal(document->store()).headSeq() == beforeDelete,
               "pressing a breakpoint waits to distinguish a click from a drag");
-        canvas.mouseUp(press);
+        // A slip of two pixels and a press held past JUCE's 300 ms drag time: still a click.
+        const juce::Point<float> slip{movedAt.x + 2.f, movedAt.y + 1.f};
+        canvas.mouseDrag(dragAt(canvas, movedAt, slip, left, 400));
+        canvas.mouseUp(dragAt(canvas, movedAt, slip, {}, 400));
         root.frame();
         check(laneOf().lane == nullptr && root.undoTitle(false) == "Undo Delete Automation Point",
-              "one plain click deletes the last breakpoint and its lane");
+              "one plain click, even with a slip of two pixels and held, deletes the last breakpoint and its lane");
         const auto deleted = OpJournal(document->store()).headSeq();
         const auto second = juce::MouseEvent{press.source, movedAt, left, 1.f, 0.f, 0.f, 0.f, 0.f, &canvas, &canvas,
             press.eventTime, movedAt, press.eventTime, 2, false};
