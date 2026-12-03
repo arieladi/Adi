@@ -13,6 +13,7 @@
 #include "adi/store.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -212,6 +213,20 @@ void expectClicks(const std::vector<float> &audio, double amplitude, const std::
               std::to_string(amplitude) + " (peaks" + peaks + ")");
 }
 
+// No beat of `audio` clicks at all: nothing departs from the program level by more than float
+// rounding (a click at -70 dB would peak near 2.5e-4).
+void expectSilence(const std::vector<float> &audio, const std::string &label) {
+    const auto beats = static_cast<std::int64_t>(audio.size()) / kBeat;
+    double loudest = 0;
+    for (std::int64_t beat = 0; beat < beats; ++beat) {
+        const auto start = static_cast<std::size_t>(beat * kBeat);
+        const double program = audio[start + static_cast<std::size_t>(kBeat / 2)];
+        for (std::size_t i = start; i < start + 480; ++i)
+            loudest = std::max(loudest, std::abs(static_cast<double>(audio[i]) - program));
+    }
+    check(beats > 0 && loudest < 1e-6, label + ": silent, the loudest departure is " + std::to_string(loudest));
+}
+
 void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
     auto name = std::string(withClip ? "song with a clip" : "empty song");
     if (latency > 0) name += " and " + std::to_string(latency) + " frames of plug-in latency";
@@ -263,6 +278,9 @@ void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
     if (hasLevel) {
         require(song.op("transport.setMetronomeLevel", {{"levelDb", -12.0}}), "change the click level");
         expectClicks(song.play(from, length), nominal * std::pow(10., -12. / 20.), name + ", (d) level -12 dB");
+        // The floor is silence, -inf (ADR-0278 d12), not a click 70 dB down.
+        require(song.op("transport.setMetronomeLevel", {{"levelDb", kMetronomeMinLevelDb}}), "click level at its floor");
+        expectSilence(song.play(from, length), name + ", (d) level at the floor");
         require(song.op("transport.setMetronomeLevel", {{"levelDb", 0.0}}), "click level back to 0 dB");
     }
 
@@ -296,6 +314,46 @@ void run(const fs::path &folder, bool withClip, std::int32_t latency = 0) {
     expectClicks(song.play(from, length), nominal, name + ", (f) toggled after a fader drag");
     song.document->release();
 }
+
+// A song with a frozen track and a fader drag held open (a live gesture preview): switching the
+// metronome off and on and changing its level reach the audio at once, not at some later edit.
+void frozenDuringGesture(const fs::path &folder) {
+    const std::string name = "frozen track with a fader drag held";
+    Song song;
+    song.path = folder / "frozen.adi";
+    song.open(true);
+    ui::AudioImport import;
+    require(song.doc().prepareImport(media::pathUtf8(writeProgram(folder)), 1, import), song.doc().error());
+    auto dropped = ui::dropAudio(*song.doc().view().current(), kTrack, 0, "Program", import);
+    require(dropped.refusal.empty() && song.doc().ops().submit(std::move(dropped.ops)).ok && song.doc().synchronise(),
+            "drop the program clip");
+    require(song.doc().freezeTrack(kTrack), "start Freeze: " + song.doc().error());
+    const auto wait = test::waitWhileAdvancing([&] { return song.doc().trackRenderRunning(); }, [&] { song.tick(); },
+                                               std::chrono::seconds(30), std::chrono::seconds(300));
+    const auto status = song.doc().takeTrackRenderStatus();
+    require(wait.finished && status && status->ends_with("complete."),
+            "Freeze the program track: " + (status ? *status : wait.describe()));
+    require(song.op("transport.setMetronome", {{"on", true}}), "switch the metronome on");
+    const std::int64_t from = kBar, length = 3 * kBar;
+    expectClicks(song.play(from, length), nominal, name + ": before the drag");
+
+    const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, kTrack, {}, {-70, 6, -150}};
+    require(song.doc().beginMixerDrag(fader, -3, "Change Track Volume"), "begin a fader drag: " + song.doc().error());
+    song.tick();
+    require(song.op("transport.setMetronome", {{"on", false}}), "metronome off during the drag");
+    expectSilence(song.play(from, length), name + ": metronome off");
+    require(song.op("transport.setMetronome", {{"on", true}}), "metronome on during the drag");
+    expectClicks(song.play(from, length), nominal, name + ": metronome on again");
+    if (hasLevel) {
+        require(song.op("transport.setMetronomeLevel", {{"levelDb", -12.0}}), "click level during the drag");
+        expectClicks(song.play(from, length), nominal * std::pow(10., -12. / 20.), name + ": level -12 dB");
+    }
+    require(song.doc().mixerDrag(-6) && song.doc().endMixerDrag(), "let the fader go: " + song.doc().error());
+    song.tick();
+    expectClicks(song.play(from, length), hasLevel ? nominal * std::pow(10., -12. / 20.) : nominal,
+                 name + ": after the drag");
+    song.document->release();
+}
 } // namespace
 
 int main() {
@@ -309,6 +367,7 @@ int main() {
         run(folder.path(), true);
         // More than one callback of latency, as a look-ahead limiter on Main can have.
         run(folder.path(), true, 3000);
+        frozenDuringGesture(folder.path());
     } catch (const std::exception &error) {
         check(false, error.what());
     }

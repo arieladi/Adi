@@ -4745,7 +4745,7 @@ bool Session::countInTailActive() const noexcept {
 }
 void Session::triggerClick(bool accent, const TimingView& timing) noexcept {
     const auto& metronome = timing.settings.metronomeOptions;
-    clickVoice_ = {metronome.sound, kMetronomeNominalAmplitude * std::pow(10., metronome.levelDb / 20.),
+    clickVoice_ = {metronome.sound, kMetronomeNominalAmplitude * metronomeLevelGain(metronome.levelDb),
                    clickDecay(metronome, timing.sampleRate)};
     clickPhase_ = 0;
     clickEnvelope_ = clickVoice_.amplitude;

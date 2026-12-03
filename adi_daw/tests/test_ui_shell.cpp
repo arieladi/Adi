@@ -813,6 +813,12 @@ void sharedValueSlider(const std::filesystem::path &dir) {
     resetThenCheck([&] { slider.mouseDoubleClick(pressAt(slider, press, primary)); },
                    "double-click uses the same reset boundary");
     resetThenCheck([&] {
+        slider.mouseDown(pressAt(slider, press, primary));
+        slider.mouseDrag(dragAt(slider, press, press.translated(1.f, 0.f), primary));
+        slider.mouseUp(pressAt(slider, press, primary));
+        slider.mouseDoubleClick(pressAt(slider, press, primary));
+    }, "a 1 px slip on a double-click's first click starts no drag: the double-click is one reset");
+    resetThenCheck([&] {
         slider.mouseDown(pressAt(slider, press, primaryCmd));
         slider.mouseUp(pressAt(slider, press, primaryCmd));
     }, "Ctrl on Windows and Cmd on macOS reset inside one drag boundary");
@@ -3016,9 +3022,19 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(tempoMatches(bpm(), 121.1), "Shift changes the next part of a tempo drag to a tenth of the rate");
     check(bar.tempo.keyPressed({juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier, 0}) &&
               tempoMatches(bpm(), 121.2), "Shift+Up adds one tenth of the focused tempo digit's step");
-    check(bar.tempo.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && tempoMatches(bpm(), 120.),
-          "Delete resets the focused tempo to its default");
-    check(root.command(AppCommands::Undo) && tempoMatches(bpm(), 121.2), "one undo restores the tempo before reset");
+    // The Control Bar's fields have no reset, as Live's have none (ADR-0278 d11 does not list them): Delete,
+    // Ctrl/Cmd+click and a double-click leave the tempo as it is.
+    const auto headBeforeDelete = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
+    check(bar.tempo.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && tempoMatches(bpm(), 121.2) &&
+              (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
+          "Delete on the focused tempo does nothing, and is not passed on");
+    bar.tempo.mouseDown(pressAt(bar.tempo, at(bar.tempo, 0),
+                                juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::commandModifier));
+    bar.tempo.mouseUp(pressAt(bar.tempo, at(bar.tempo, 0), juce::ModifierKeys::commandModifier));
+    bar.tempo.mouseDoubleClick(pressAt(bar.tempo, at(bar.tempo, 0), juce::ModifierKeys::leftButtonModifier));
+    check(tempoMatches(bpm(), 121.2) && (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == headBeforeDelete,
+          "Ctrl/Cmd+click and a double-click do not reset the tempo");
+    bar.fieldEditor.setVisible(false);
     root.command(AppCommands::Undo);
     root.command(AppCommands::Undo);
     wheel(bar.tempo, 2, true);
@@ -3036,13 +3052,13 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     wheel(bar.signature, 2, false);
     check(meter().numerator == 5 && meter().denominator == 4, "signature wheel steps the power-of-two denominator");
 
-    // Click selects the digit and leaves the double-click interval for a reset.
+    // A click selects the digit; its typed entry opens after the double-click interval.
     root.frame();
     press(bar.position, 1);
     release(bar.position, 1, 0.f);
     check(bar.editing() == nullptr && bar.position.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) &&
               bar.editing() == &bar.position && bar.fieldEditor.getText() == "1.1.1",
-          "Enter opens the position editor immediately while a click waits for a possible reset");
+          "Enter opens the position editor immediately while a click waits out the double-click interval");
     check(bar.fieldEditor.keyPressed(up) && bar.editing() == nullptr && insert() == q,
           "up from the fresh editor steps the position's beats");
     const auto undoHead = [&] {
@@ -3056,6 +3072,22 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     release(bar.position, 0, 4.f);
     check(insert() == 6 * q + q / 4 && undoHead() == beforePosition,
           "position wheel and drag step sixteenths and bars with no undo entry");
+    {
+        // A habitual double-click to type into Position or Loop Length moves nothing (a158335b5 reset them).
+        const auto loopBefore = loopRange();
+        for (auto *field : {&bar.position, &bar.loopStart, &bar.loopLength, &bar.signature}) {
+            check(field->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "Delete is taken by the field");
+            field->mouseDown(pressAt(*field, at(*field, 0),
+                                     juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::commandModifier));
+            field->mouseUp(pressAt(*field, at(*field, 0), juce::ModifierKeys::commandModifier));
+            field->mouseDoubleClick(pressAt(*field, at(*field, 0), juce::ModifierKeys::leftButtonModifier));
+        }
+        bar.fieldEditor.setVisible(false);
+        check(insert() == 6 * q + q / 4 && loopRange().start == loopBefore.start &&
+                  loopRange().length() == loopBefore.length() && meter().numerator == 5 && meter().denominator == 4 &&
+                  undoHead() == beforePosition,
+              "Delete, Ctrl/Cmd+click and a double-click leave the position, the loop and the meter as they are");
+    }
 
     const auto originalLength = loopRange().length();
     press(bar.loopStart, 0);
@@ -6854,7 +6886,25 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
         }
         return image;
     };
+    // The two clips' lanes at twice their size, for the PR's pictures (ADI_UI_PARITY).
+    const auto picture = [&](const char *name) {
+        const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
+        if (folder.isEmpty())
+            return;
+        const int from = laneTop(root, midiTrack), to = laneTop(root, audioTrack) + geo.heightFor(audioTrack);
+        juce::Image image(juce::Image::RGB, 2 * 320, 2 * (to - from), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(image);
+            graphics.addTransform(juce::AffineTransform::translation(0.f, static_cast<float>(-from)).scaled(2.f));
+            canvas.paintEntireComponent(graphics, true);
+        }
+        const auto file = juce::File(folder).getChildFile(name);
+        file.deleteFile();
+        juce::FileOutputStream out(file);
+        juce::PNGImageFormat().writeImageToStream(image, out);
+    };
     const auto plain = paint();
+    picture("adi-clip-plain.png");
     const juce::ModifierKeys primary(juce::ModifierKeys::leftButtonModifier);
     for (const auto trackId : {midiTrack, audioTrack}) {
         const int top = laneTop(root, trackId);
@@ -6884,6 +6934,33 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
         check(content, trackId == midiTrack ? "selected MIDI still draws its notes above the background"
                                            : "selected audio still draws its waveform above the background");
     }
+    // The director's answer of 3 December. B: a time selection of exactly a clip's length is the
+    // selection colour behind its body, its title strip and its dark edge as they were.
+    const std::int64_t audioClip = clip->id;
+    for (const auto &[trackId, rangeStart, rangeEnd] :
+         {std::tuple{midiTrack, std::int64_t{0}, 4 * beat}, std::tuple{audioTrack, clip->posTicks, clip->posTicks + clip->lengthTicks}}) {
+        auto &range = geo.selection;
+        range.picked.clear();
+        range.pickedClips.clear();
+        range.clip = 0;
+        range.track = trackId;
+        range.toTrack = 0;
+        range.marked = true;
+        range.insert = range.start = rangeStart;
+        range.end = rangeEnd;
+        picture(trackId == midiTrack ? "adi-clip-range-midi.png" : "adi-clip-range-audio.png");
+        const auto exact = paint();
+        const int top = laneTop(root, trackId);
+        const int bodyTop = top + 1 + ArrangementCanvas::kClipBarHeight;
+        check(exact.getPixelAt(192, bodyTop + 1) == look::selection &&
+                  exact.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3) &&
+                  exact.getPixelAt(192, top + 1) == plain.getPixelAt(192, top + 1) &&
+                  exact.getPixelAt(0, top + 30) == plain.getPixelAt(0, top + 30),
+              "a time selection of exactly a clip's length keeps its title colour and dark edge, with the selection colour behind its body");
+    }
+    // A: a clip picked by its title, alone or among several, is its own colour a little brighter,
+    // title strip and body alike, inside a thin outline in the theme's bright colour; what it holds
+    // is still drawn dark on it.
     const auto pick = [&](std::int64_t trackId, juce::ModifierKeys mods) {
         const juce::Point<float> title{96.f, static_cast<float>(laneTop(root, trackId) + 4)};
         canvas.mouseDown(pressAt(canvas, title, mods));
@@ -6892,13 +6969,40 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
     pick(midiTrack, primary);
     pick(audioTrack, primary.withFlags(juce::ModifierKeys::commandModifier));
     const auto picked = paint();
-    check(geo.clipSelected(midiClip) && geo.clipSelected(clip->id), "title clicks pick both clips");
+    picture("adi-clip-picked.png");
+    check(geo.clipSelected(midiClip) && geo.clipSelected(audioClip), "title clicks pick both clips");
     for (const auto trackId : {midiTrack, audioTrack}) {
         const int top = laneTop(root, trackId);
-        check(picked.getPixelAt(192, top + 2 + ArrangementCanvas::kClipBarHeight) == look::selection &&
-                  picked.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3),
-              "a picked clip has the selection background across its body and its own title colour");
+        const int bodyTop = top + 1 + ArrangementCanvas::kClipBarHeight;
+        const auto lit = plain.getPixelAt(192, bodyTop + 1).brighter(0.25f);
+        check(picked.getPixelAt(192, bodyTop + 1) == lit &&
+                  picked.getPixelAt(192, top + 3) == plain.getPixelAt(192, top + 3).brighter(0.25f) &&
+                  picked.getPixelAt(192, top + 1) == look::textBright,
+              "a picked clip is its own colour a little brighter, title and body alike, inside a bright outline");
+        const auto contrast = std::abs(lit.overlaidWith(look::ink.withAlpha(0.75f)).getBrightness() - lit.getBrightness());
+        bool content = false;
+        for (int y = bodyTop + 2; y < top + geo.heightFor(trackId) - 4 && !content; ++y)
+            content = std::abs(picked.getPixelAt(96, y).getBrightness() - lit.getBrightness()) >= contrast;
+        check(content, trackId == midiTrack ? "a picked MIDI clip still draws its notes dark on its brighter colour"
+                                           : "a picked audio clip still draws its waveform dark on its brighter colour");
     }
+    {
+        const int top = laneTop(root, midiTrack);
+        check(picked.getPixelAt(0, top + 30) == look::textBright && picked.getPixelAt(255, top + 30) == look::textBright,
+              "the outline runs down both ends of a picked clip");
+    }
+    // A deactivated clip stays grey, a little brighter when picked, with the same outline.
+    check(root.submitEdit("clip.setMute", {{"id", midiClip}, {"muted", true}}, "Deactivate Clip"),
+          "deactivate the picked MIDI clip");
+    root.frame();
+    const auto mutedPick = paint();
+    picture("adi-clip-picked-deactivated.png");
+    const int mutedTop = laneTop(root, midiTrack);
+    check(geo.clipSelected(midiClip) &&
+              mutedPick.getPixelAt(192, mutedTop + 3) == look::mutedClip.brighter(0.25f) &&
+              mutedPick.getPixelAt(192, mutedTop + 2 + ArrangementCanvas::kClipBarHeight) == look::mutedClip.brighter(0.25f) &&
+              mutedPick.getPixelAt(192, mutedTop + 1) == look::textBright,
+          "a picked deactivated clip is grey a little brighter, inside the same outline");
 }
 void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -14488,6 +14592,15 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseDown(pressAt(ed, empty));
     ed.mouseUp(pressAt(ed, empty));
     check(ed.insertMarker() == 6 * beat && !ed.timeSelection(), "a click on empty space places the insert marker; no time is selected");
+    {
+        // The same click with a slip of a pixel or two, under the drag threshold: still no time selected.
+        const juce::Point<float> slip(empty.x + 2.f, empty.y + 1.f);
+        ed.mouseDown(pressAt(ed, empty));
+        ed.mouseDrag(dragAt(ed, empty, slip));
+        ed.mouseUp(dragAt(ed, empty, slip));
+        check(ed.insertMarker() == 6 * beat && !ed.timeSelection(),
+              "a click on empty space with a 2 px slip selects no time either");
+    }
     check(ed.keyPressed(key(right)) && ed.insertMarker() == 6 * beat + g, "Right moves the insert marker a grid step on");
     check(ed.keyPressed(key(left)) && ed.keyPressed(key(left)) && ed.insertMarker() == 6 * beat - g, "and Left, back");
     const auto beforeKeys = submitter.nextUndo()->txnId;
@@ -15426,9 +15539,32 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
     arrangement.canvas.grabKeyboardFocus();
     const auto insert = selection.insert;
     const juce::KeyPress esc(juce::KeyPress::escapeKey);
+    const auto start = selection.start, end = selection.end;
     check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false) && selection.track == 2 &&
-              selection.clip == 0 && !selection.marked && selection.start == insert && selection.end == insert,
-          "Escape focuses the highlighted title and selects its track at the existing insert marker");
+              selection.clip == 11 && selection.start == start && selection.end == end && selection.insert == insert,
+          "Escape moves the keyboard to the selected track's title and keeps the clip selection");
+    {
+        // A time selection and a selected locator stay too; Left/Right on the title still fold.
+        arrangement.canvas.grabKeyboardFocus();
+        selection.start = 2 * beat;
+        selection.end = 3 * beat;
+        selection.marked = true;
+        check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false) && selection.marked &&
+                  selection.start == 2 * beat && selection.end == 3 * beat && selection.clip == 11,
+              "Escape keeps a time selection");
+        const bool folded = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                            arrangement.geometry.foldedTracks.contains(2);
+        const bool unfolded = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::rightKey)) &&
+                              !arrangement.geometry.foldedTracks.contains(2);
+        check(folded && unfolded && selection.start == 2 * beat && selection.end == 3 * beat,
+              "Left/Right fold the track from its title with the selection kept");
+        selection.start = selection.end = insert;
+        selection.marked = false;
+        selection.clip = 0;
+        selection.pickedClips.clear();
+        arrangement.canvas.grabKeyboardFocus();
+        check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false), "Escape again with nothing else selected");
+    }
     check(peer->handleKeyPress(menu) && headerMenus == std::vector<bool>{true},
           "Shift+F10 on the title opens the track menu");
     check(peer->handleKeyPress(juce::KeyPress('2', alt, 0)) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) &&
@@ -16903,7 +17039,7 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.mouseDown(pressAt(canvas, {x(bar) + 6, barOf(1)}));
     canvas.mouseUp(pressAt(canvas, {x(bar) + 6, barOf(1)}));
     canvas.mouseDown(pressAt(canvas, {x(bar) + 6, barOf(1)}));
-    canvas.mouseDrag(pressAt(canvas, {x(bar) + 6, lane(2)}));
+    canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(2)}));
     check(canvas.movingClip() == 11 && canvas.movingTrack() == 2, "dragged over 2 MIDI, the clip would land there");
     if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
         juce::Image picture(juce::Image::ARGB, 2 * root.getWidth(), 2 * root.getHeight(), true, juce::SoftwareImageType{});
@@ -16918,9 +17054,9 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
             juce::PNGImageFormat{}.writeImageToStream(picture, *stream);
     }
     // Over the audio track it stays on 2 MIDI: Live keeps MIDI clips on MIDI tracks.
-    canvas.mouseDrag(pressAt(canvas, {x(bar) + 6, lane(3)}));
+    canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
     check(canvas.movingTrack() == 2, "over the audio track it stays on the last MIDI track");
-    canvas.mouseUp(pressAt(canvas, {x(bar) + 6, lane(3)}));
+    canvas.mouseUp(dragAt(canvas, {x(bar) + 6, barOf(1)}, {x(bar) + 6, lane(3)}));
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar &&
               submitter.nextUndo()->label == "Move Clip" && submitter.nextUndo()->opCount == 1 &&
@@ -16928,8 +17064,8 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
           "released, the clip is on 2 MIDI at bar 2, one undo step, and the selection follows it");
     // Back up to 1 MIDI and a bar later: track and time in one step.
     canvas.mouseDown(pressAt(canvas, {x(bar) + 6, barOf(2)}));
-    canvas.mouseDrag(pressAt(canvas, {x(2 * bar) + 6, barOf(1)}));
-    canvas.mouseUp(pressAt(canvas, {x(2 * bar) + 6, barOf(1)}));
+    canvas.mouseDrag(dragAt(canvas, {x(bar) + 6, barOf(2)}, {x(2 * bar) + 6, barOf(1)}));
+    canvas.mouseUp(dragAt(canvas, {x(bar) + 6, barOf(2)}, {x(2 * bar) + 6, barOf(1)}));
     root.frame();
     check(trackOf(11) == 1 && root.reader().findTrack(1)->clips.front()->posTicks == 2 * bar,
           "dragged up and a bar on, it moves track and time in one step");
@@ -17143,11 +17279,17 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
 #else
         const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::ctrlModifier : 0);
 #endif
+        const juce::Point<int> probe{static_cast<int>((geo.x(2 * bar) + geo.x(3 * bar)) / 2.),
+                                    geo.tracksHeight(root.reader()) - geo.scrollY + 2};
+        const auto emptyThere = renderedPixel(canvas, probe);
         canvas.mouseDown(pressAt(canvas, from, modifier));
         canvas.mouseDrag(dragAt(canvas, from, to, modifier));
         const auto previewHead = submitter.nextUndo();
         check(root.current()->tracks.size() == 4 && before && previewHead && previewHead->txnId == before->txnId,
               "SC-189: a drag preview leaves the project and its undo head alone");
+        // The clip itself is drawn in the empty area where it will land, and no outline box.
+        check(!canvas.dropPreviewShown() && renderedPixel(canvas, probe) != emptyThere,
+              "SC-189: the dragged clip is drawn below the last track, with no drop outline");
         canvas.mouseUp(dragAt(canvas, from, to, modifier));
         root.frame();
         const auto destination = geo.selection.track;
@@ -17181,6 +17323,35 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
                   scalar("SELECT lane_id FROM automation_data WHERE id=?", 71) == 61 &&
                   before && afterUndo && afterUndo->txnId == before->txnId,
               "SC-189: Undo restores the original tracks, clip and device envelope");
+    }
+
+    {
+        // A click on an off-grid clip's bar with a slip of a pixel leaves it where it is: nothing moves
+        // until the pointer has moved past the drag threshold.
+        OpRequest offGrid;
+        offGrid.opType = "clip.create";
+        offGrid.payload = {{"id", 13}, {"track", 1}, {"kind", "midi"}, {"pos", 5 * bar + bar / 8}, {"length", bar}};
+        offGrid.label = "Create clip";
+        check(submitter.submit(std::move(offGrid)).ok, "an off-grid clip for the drag threshold");
+        root.frame();
+        const auto posOf = [&] { return scalar("SELECT pos_ticks FROM clips WHERE id=?", 13); };
+        const auto stepBefore = submitter.nextUndo();
+        const juce::Point<float> press{static_cast<float>(geo.x(5 * bar + bar / 8)) + 6.f,
+                                       static_cast<float>(laneTop(root, 1) + 4)};
+        const juce::Point<float> slip{press.x + 1.f, press.y};
+        canvas.mouseDown(pressAt(canvas, press));
+        canvas.mouseDrag(dragAt(canvas, press, slip));
+        canvas.mouseUp(dragAt(canvas, press, slip));
+        root.frame();
+        const auto stepAfter = submitter.nextUndo();
+        check(posOf() == 5 * bar + bar / 8 && stepBefore && stepAfter && stepBefore->txnId == stepAfter->txnId,
+              "a click with a 1 px slip on an off-grid clip's bar does not snap it to the grid");
+        const juce::Point<float> barLater{press.x + static_cast<float>(geo.x(bar) - geo.x(0)), press.y};
+        canvas.mouseDown(pressAt(canvas, press));
+        canvas.mouseDrag(dragAt(canvas, press, barLater));
+        canvas.mouseUp(dragAt(canvas, press, barLater));
+        root.frame();
+        check(posOf() != 5 * bar + bar / 8, "a real drag still moves it");
     }
 }
 // Live's copy by dragging (walk-A A8): a clip dragged by its bar with Ctrl held (Option on the Mac) lands
@@ -18172,21 +18343,27 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         component.mouseDown(pressAt(component, point, mods));
         component.mouseUp(pressAt(component, point));
     };
-    const int countX = headers.getWidth() - 14;
     const int headerY = geo.rowTop(root.reader(), 1) + 8;
-    click(headers, countX, headerY);
+    const auto countBox = headers.takeLaneToggleBox(*root.reader().findTrack(1), 0, geo.rowTop(root.reader(), 1));
+    const int countX = countBox.getCentreX(), countY = countBox.getCentreY();
+    check(!countBox.isEmpty() && countBox.getY() - geo.rowTop(root.reader(), 1) == TrackHeaderList::kTakeSwitchTop &&
+              countBox.getX() < headers.getWidth() / 2,
+          "the take lanes' switch sits on the header's second line, under the name, as the sheet draws it");
+    click(headers, countX, countY);
     check(geo.rowTop(root.reader(), 2) == rowWithoutTakes,
           "SC-253: the lane count button hides the take rows and Insert button");
-    click(headers, countX, headerY);
+    click(headers, countX, countY);
     check(geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the lane count button reopens the take rows");
 
     click(headers, 11, headerY);
     check(geo.foldedTracks.contains(1) && !geo.takeLanesOpen(*root.reader().findTrack(1)),
           "SC-253: folding the track hides its open take rows");
-    click(headers, countX, headerY);
+    check(headers.takeLaneToggleBox(*root.reader().findTrack(1), 0, geo.rowTop(root.reader(), 1)).isEmpty(),
+          "a folded track's header has no second line, so no take lanes' switch");
+    click(headers, 11, headerY);
     check(!geo.foldedTracks.contains(1) && geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
-          "SC-253: the count button unfolds and restores its take rows in a single press");
+          "SC-253: unfolding the track restores its open take rows");
 
     const int insertY = geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) +
                         2 * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight / 2;
@@ -18197,7 +18374,27 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     click(headers, headers.getWidth() / 2, insertY, juce::ModifierKeys::middleButtonModifier);
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 2, "SC-253: blank footer and middle presses leave the takes alone");
-    click(headers, headers.getWidth() / 2, insertY);
+    const auto insertBox = headers.takeLaneInsertBox(0, insertY - ArrangementGeometry::takeLaneFooterHeight / 2);
+    {
+        // Its key, Shift + Alt + T, stands beside it in the track controls' column, as the sheet has it.
+        auto &mixer = root.mixer;
+        const int keyY = root.arrangement.topHeight() + insertY;
+        check(mixer.isVisible() && mixer.getWidth() > 80 && keyY + 5 < mixer.getHeight(), "the track controls are shown");
+        juce::Image image(juce::Image::RGB, std::max(1, mixer.getWidth()), std::max(1, mixer.getHeight()), true,
+                          juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            mixer.paintEntireComponent(g, true);
+        }
+        bool marked = false;
+        const auto ground = image.getPixelAt(mixer.getWidth() - 3, keyY);
+        for (int y = std::max(0, keyY - 5); y <= std::min(image.getHeight() - 1, keyY + 5); ++y)
+            for (int x = 8; x < std::min(image.getWidth(), 80); ++x)
+                marked = marked || image.getPixelAt(x, y) != ground;
+        check(insertBox.getWidth() <= 116 && insertBox.getRight() <= headers.getWidth() && marked,
+              "the Insert Take Lane button fits the names' column, its key written beside it");
+    }
+    click(headers, insertBox.getCentreX(), insertY);
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 3 &&
               geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
@@ -18305,7 +18502,8 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-339/253: show and author Pan in a separate lane above the takes");
     const auto followingWithoutTakes = geo.rowTop(root.reader(), 2);
     geo.selection.track = 1;
-    click(headers, headers.getWidth() - 49, geo.rowTop(root.reader(), 1) + 8);
+    const auto takeSwitch = headers.takeLaneToggleBox(*root.reader().findTrack(1), 0, geo.rowTop(root.reader(), 1));
+    click(headers, takeSwitch.getCentreX(), takeSwitch.getCentreY());
     const bool takesReopened = geo.takeLanesOpen(*root.reader().findTrack(1));
     root.frame();
     const auto trackTop = geo.rowTop(root.reader(), 1);
@@ -20049,6 +20247,65 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
     check(located().size() == 1 && located()[0].pos == 2 * bar, "undo brings it back");
+    {
+        // A selected locator is lit in the selection's colour whether or not it has a colour of its
+        // own; its menu's No Colour takes a colour away in one Undo step.
+        auto &scrub = arrangement.scrub;
+        const auto id = located()[0].id;
+        const int x = static_cast<int>(lanes.x(2 * bar)) + 16;
+        const auto column = [&] {
+            root.frame();
+            juce::Image image(juce::Image::RGB, scrub.getWidth(), scrub.getHeight(), true, juce::SoftwareImageType{});
+            {
+                juce::Graphics g(image);
+                scrub.paintEntireComponent(g, true);
+            }
+            std::vector<juce::uint32> out;
+            for (int y = 0; y < image.getHeight(); ++y)
+                out.push_back(image.getPixelAt(x, y).getARGB());
+            return out;
+        };
+        const auto chooseNoColour = [&](bool &enabled) {
+            const auto menu = scrub.menu();
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                if (const auto &item = it.getItem(); item.text == "No Colour") {
+                    enabled = item.isEnabled;
+                    if (item.isEnabled && item.action)
+                        item.action();
+                    root.frame();
+                    return true;
+                }
+            return false;
+        };
+        check(scrub.locatorAt(static_cast<float>(x)) == id, "the locator is under the column looked at");
+        arrangement.selectedLocator = id;
+        const auto selectedPlain = column();
+        bool enabled = true;
+        check(chooseNoColour(enabled) && !enabled, "No Colour is offered but off on a locator with no colour");
+        OpRequest colour;
+        colour.opType = "marker.setColor";
+        colour.payload = {{"id", id}, {"color", 5}};
+        colour.label = "Change Locator Color";
+        check(document->ops().submit(std::move(colour)).ok && document->synchronise(), "the locator gets a colour");
+        const auto selectedColoured = column();
+        arrangement.selectedLocator = 0;
+        const auto unselectedColoured = column();
+        check(selectedColoured == selectedPlain && unselectedColoured != selectedColoured,
+              "a selected coloured locator is drawn in the selection's colour, as one with no colour");
+        arrangement.selectedLocator = id;
+        const auto beforeClear = step();
+        check(chooseNoColour(enabled) && enabled && !located()[0].colour && step() != beforeClear &&
+                  document->ops().nextUndo()->label == "Change Locator Color" &&
+                  document->ops().nextUndo()->opCount == 1,
+              "No Colour takes the locator's colour away in one Undo step");
+        check(root.command(AppCommands::Undo), "undo No Colour");
+        root.frame();
+        check(located()[0].colour == 5, "Undo gives the locator its colour back");
+        check(root.command(AppCommands::Undo), "undo the colour");
+        root.frame();
+        check(!located()[0].colour, "and no colour before it");
+        arrangement.selectedLocator = 0;
+    }
     {
         const auto savedStep = step();
         const auto existing = located();
@@ -22516,6 +22773,68 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(root.command(AppCommands::Undo), "Undo the removal");
         root.frame();
         check(curveNow().size() == 3, "the next Undo brings the removed point back");
+
+        {
+            // A Ctrl/Cmd+click that does not move writes no point: it does what the same click does on
+            // the clip with its line hidden.
+            auto &sel = root.arrangement.geometry.selection;
+            const auto selectionBefore = sel;
+            const auto clickAt = [&] {
+                canvas.mouseDown(pressAt(canvas, start, ctrl));
+                canvas.mouseUp(pressAt(canvas, start, juce::ModifierKeys::commandModifier));
+                root.frame();
+                return std::tuple{sel.track, sel.clip, sel.pickedClips, sel.start, sel.end};
+            };
+            const auto unmoved = head();
+            const auto curveBefore = curveNow();
+            const auto withLine = clickAt();
+            check(head() == unmoved && curveNow() == curveBefore,
+                  "a Ctrl/Cmd+click on a clip with its line shown, without moving, writes nothing");
+            sel = selectionBefore;
+            root.keyPressed(visibilityKey);
+            const bool hiddenNow = !canvas.clipVolumeCurveVisible(clip);
+            const auto withoutLine = clickAt();
+            check(hiddenNow && withLine == withoutLine && head() == unmoved,
+                  "it changes the selection as a Ctrl/Cmd+click on the clip does everywhere else");
+            sel = selectionBefore;
+            root.keyPressed(visibilityKey);
+            root.frame();
+            const juce::Point<float> slip{start.x + 2.f, start.y + 1.f};
+            canvas.mouseDown(pressAt(canvas, start, ctrl));
+            canvas.mouseDrag(dragAt(canvas, start, slip, ctrl));
+            canvas.mouseUp(dragAt(canvas, start, slip, juce::ModifierKeys::commandModifier));
+            root.frame();
+            check(canvas.clipVolumeCurveVisible(clip) && head() == unmoved && curveNow() == curveBefore,
+                  "a slip of a pixel or two under the drag threshold draws nothing either");
+            sel = selectionBefore;
+        }
+        {
+            // A double-click on the line where it has no point: the first click adds one, the second
+            // takes it back. Nothing changes and no step of Undo is left.
+            const auto titleBefore = root.undoTitle(false);
+            const auto curveBefore = curveNow();
+            const float atX = static_cast<float>(right) * .8f;
+            const auto atY = canvas.volumeCurveLineY(clip, atX);
+            check(atY.has_value(), "the line has a height near the clip's end");
+            if (atY) {
+                const juce::Point<float> at{atX, *atY};
+                const auto now = juce::Time::getCurrentTime();
+                const juce::MouseEvent once{juce::Desktop::getInstance().getMainMouseSource(), at, left, 1.f, 0.f, 0.f,
+                                            0.f, 0.f, &canvas, &canvas, now, at, now, 1, false};
+                const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), at, left, 1.f, 0.f, 0.f,
+                                             0.f, 0.f, &canvas, &canvas, now, at, now, 2, false};
+                canvas.mouseDown(once);
+                canvas.mouseUp(once);
+                root.frame();
+                const bool addedFirst = curveNow().size() == curveBefore.size() + 1;
+                canvas.mouseDown(twice);
+                canvas.mouseUp(twice);
+                canvas.mouseDoubleClick(twice);
+                root.frame();
+                check(addedFirst && curveNow() == curveBefore && root.undoTitle(false) == titleBefore,
+                      "a double-click on the empty line leaves it as it was, with no step of Undo");
+            }
+        }
     }
 
     // Auto Fades (sheet fades-1, 1; ADR-0273 d6): off by default, set for the song or for one track.
@@ -22528,6 +22847,12 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     const auto header = root.arrangement.headerMenu(4);
     check(menuHas(header, "Auto Fades...") && menuHas(header, "Auto Fades on This Track..."),
           "a track name's right-click reaches Auto Fades for the song and for the track");
+    {
+        const auto midiMenu = root.arrangement.headerMenu(2), mainMenu = root.arrangement.headerMenu(1);
+        check(menuHas(midiMenu, "Auto Fades...") && !menuHas(midiMenu, "Auto Fades on This Track...") &&
+                  !menuHas(mainMenu, "Auto Fades on This Track..."),
+              "a MIDI track and Main offer the song's Auto Fades, not their own: only an audio track has those");
+    }
     root.arrangement.showAutoFades(std::nullopt);
     auto *song = root.arrangement.autoFadesPanel();
     check(song != nullptr && !song->track() && !song->fadeInSwitch.getToggleState() &&
@@ -22538,6 +22863,23 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
               song->in.getText() == "5 ms" && song->out.getText() == "5 ms" && song->law.getText() == "Equal power" &&
               song->getWidth() == AutoFadesPanel::kWidth && song->getHeight() == AutoFadesPanel::kHeight,
           "the song's Auto Fades start off: three switches, 5 ms in and out, equal power");
+    // Nothing painted where a region should hold no text or mark: every pixel in it the same.
+    const auto blank = [](juce::Component &component, juce::Rectangle<int> region) {
+        juce::Image image(juce::Image::RGB, component.getWidth(), component.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            component.paintEntireComponent(g, true);
+        }
+        const auto first = image.getPixelAt(region.getX(), region.getY());
+        for (int y = region.getY(); y < region.getBottom(); ++y)
+            for (int x = region.getX(); x < region.getRight(); ++x)
+                if (image.getPixelAt(x, y) != first)
+                    return false;
+        return true;
+    };
+    if (song)
+        check(blank(*song, {104, 6, 470, 20}) && blank(*song, {312, 59, 260, 22}),
+              "the Auto Fades box draws none of the sheet's grey notes");
     if (song) {
         // Undo's history branches, so one step is proved by one Undo taking it back and one Redo again.
         using Fades = AutoFadeConfiguration;
@@ -22592,6 +22934,23 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                           [](const Fades &f) { return f.project.inMilliseconds == 12.; }),
               "a length typed is one step of Undo");
         song->refresh();
+        {
+            // Return, then the focus leaving the field: one commit, and the value as typed.
+            const auto typedHead = head();
+            song->in.setText("5.25", false);
+            song->in.onReturnKey();
+            root.frame();
+            song->in.onFocusLost();
+            root.frame();
+            check(readAutoFades(store).project.inMilliseconds == 5.25 && song->in.getText() == "5.25 ms" &&
+                      head() == typedHead + 1,
+                  "5.25 typed, Return, then leaving the field keeps 5.25 ms in one step of Undo");
+            check(root.command(AppCommands::Undo), "Undo the typed length");
+            root.frame();
+            song->refresh();
+            check(readAutoFades(store).project.inMilliseconds == 12. && song->in.getText() == "12 ms",
+                  "one Undo takes the typed length back");
+        }
         song->law.setSelectedId(2, juce::sendNotificationSync);
         root.frame();
         fades = readAutoFades(store);
@@ -22653,19 +23012,55 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     root.frame();
     if (canvas.clipVolumeCurveVisible(clip))
         root.keyPressed(visibilityKey);
-    const juce::Point<float> inFade{static_cast<float>(lanes.x(duration / 8)), static_cast<float>(bodyBottom - 6)};
-    {
+    const auto doubleClick = [&](juce::Point<float> at) {
         const auto now = juce::Time::getCurrentTime();
-        const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), inFade, left, 1.f, 0.f, 0.f, 0.f,
-                                     0.f, &canvas, &canvas, now, inFade, now, 2, false};
+        const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), at, left, 1.f, 0.f, 0.f, 0.f,
+                                     0.f, &canvas, &canvas, now, at, now, 2, false};
         canvas.mouseDown(twice);
         canvas.mouseUp(twice);
         canvas.mouseDoubleClick(twice);
+    };
+    {
+        // Within the fade's time span but away from its line, a double-click opens the clip in the Clip
+        // View, as Live's; only on or near the drawn line or a handle does it open the fade editor.
+        const auto fadeX = static_cast<float>(lanes.x(duration / 8));
+        std::optional<float> onLine;
+        for (int y = bodyTop; y < bodyBottom && !onLine; ++y)
+            if (canvas.fadeLineAt({fadeX, static_cast<float>(y)}) == std::optional<bool>(true))
+                onLine = static_cast<float>(y);
+        float away = static_cast<float>(bodyBottom - 2);
+        if (onLine && std::abs(*onLine - away) < 20.f)
+            away = static_cast<float>(bodyTop + 2);
+        const bool automation = root.automationMode();
+        root.setAutomationMode(false);
+        root.setDetailViews(false, root.state().docked);
+        check(onLine.has_value() && !canvas.fadeLineAt({fadeX, away}), "the fade's line is found, and a place off it");
+        doubleClick({fadeX, away});
+        check(root.arrangement.fadeEditorPanel() == nullptr && root.state().clipView,
+              "a double-click inside a fade's span but off its line opens the clip in the Clip View, not the fade editor");
+        // The Clip View closed again, the line looked for where it is drawn now.
+        root.setDetailViews(false, root.state().docked);
+        root.frame();
+        onLine.reset();
+        const int rowNow = laneTop(root, 4);
+        for (int y = rowNow; y < rowNow + lanes.heightFor(4) && !onLine; ++y)
+            if (canvas.fadeLineAt({fadeX, static_cast<float>(y)}) == std::optional<bool>(true))
+                onLine = static_cast<float>(y);
+        if (onLine)
+            doubleClick({fadeX, *onLine + 2.f});
+        root.setAutomationMode(automation);
     }
     auto *editor = root.arrangement.fadeEditorPanel();
     check(editor != nullptr && editor->fadeIn() && editor->clipCount() == 1 && editor->shape() == FadeEditorPanel::preset(0) &&
               editor->getWidth() == FadeEditorPanel::kWidth,
           "a double-click on a fade opens its editor, from the straight line it plays");
+    if (editor) {
+        const auto area = editor->curveArea().toNearestInt();
+        check(editor->getHeight() == FadeEditorPanel::kHeight && editor->fadeInTab.getY() == FadeEditorPanel::kTabsTop &&
+                  blank(*editor, {320, 2, 380, 40}) && blank(*editor, {16, area.getBottom() + 4, area.getWidth(), 22}) &&
+                  editor->cancel.getY() < area.getBottom() + 60,
+              "the fade editor starts at its tabs, with no sheet title or instructions, and no room left for them");
+    }
     if (editor) {
         const auto start = head();
         const auto area = editor->curveArea();
@@ -22702,6 +23097,10 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(head() == start, "nothing is written while the editor is open");
         click(at(.3f), left);
         const auto chosen = editor->shape();
+        editor->setSide(false);
+        editor->setSide(true);
+        check(editor->shape() == chosen && head() == start,
+              "switching to Fade Out and back keeps the Fade In edits, and writes nothing");
         check(editor->done(), "Done writes the shape");
         root.frame();
         const auto shapes = current()->manualFadeShapes;
@@ -22720,7 +23119,37 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         check(editor && editor->shape() == chosen, "the editor opens again on the clip's own points");
         if (editor) {
             editor->setSide(false);
-            check(!editor->done() && head() == redone, "a side without a fade is refused, nothing written");
+            check(editor->done() && head() == redone, "Done with nothing changed writes nothing at all");
+            root.arrangement.showFadeEditor({clip}, true);
+            editor = root.arrangement.fadeEditorPanel();
+        }
+        if (editor) {
+            editor->setSide(false);
+            editor->setShape(FadeEditorPanel::preset(3));
+            check(!editor->done() && head() == redone, "a changed side without a fade is refused, nothing written");
+        }
+        // Both sides changed: Done writes both, one step of Undo.
+        check(document->ops().submit(fade_edits_detail::setFades(clip, std::nullopt, duration / 4, "Fade")).ok &&
+                  document->synchronise(),
+              "give the clip a fade out too");
+        root.frame();
+        const auto withOut = head();
+        root.arrangement.showFadeEditor({clip}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            editor->setShape(FadeEditorPanel::preset(4));
+            editor->setSide(false);
+            editor->setShape(FadeEditorPanel::preset(5));
+            check(editor->done(), "Done writes both sides");
+            root.frame();
+            const auto both = current()->manualFadeShapes;
+            check(head() == withOut + 1 && both && (*both)[0] == FadeEditorPanel::preset(4) &&
+                      (*both)[1] == FadeEditorPanel::preset(5) && root.undoTitle(false) == "Undo Change Fade Shape",
+                  "the fade in and the fade out edited in one opening are written together, one step of Undo");
+            check(root.command(AppCommands::Undo), "Undo both shapes");
+            root.frame();
+            const auto back = current()->manualFadeShapes;
+            check(back && (*back)[0] == chosen && (*back)[1].empty(), "one Undo takes both sides back");
         }
 
         // Sheet fades-1, 3, finished: the sheet's panel, Length in its unit, the Curve slider, Escape, the
@@ -22739,8 +23168,9 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         };
         const auto inPeak = [&] { return fadeHandles(*current(), true).peakTicks; };
         editor = reopen();
-        check(editor && editor->getWidth() == 1096 && editor->getHeight() == 646 && FadeEditorPanel::kHeight == 646,
-              "the fade editor is the sheet's panel, 1096 by 646");
+        check(editor && editor->getWidth() == 1096 && editor->getHeight() == FadeEditorPanel::kHeight &&
+                  editor->fadeInTab.getY() == FadeEditorPanel::kTabsTop,
+              "the fade editor is the sheet's panel without the sheet's notes: 1096 wide, starting at its tabs");
         if (editor) {
             check(editor->lengthBox.getText().endsWith(" ms") && editor->lengthTicks() == inPeak() &&
                       editor->lengthUnit.getText() == "ms" && editor->sharingChooser.getText() == "Same length" &&
@@ -22761,6 +23191,34 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                       root.undoTitle(false) == "Undo Change Fade" &&
                       undoesInOne([&] { return inPeak() == duration / 4; }, [&] { return inPeak() == textproj::kPPQ; }),
                   "the fade takes the length and keeps its points, one step of Undo");
+        }
+        // Each side keeps its typed length too: a length on the Fade In tab and a curve on the Fade Out tab,
+        // written together by one Done, one op for the clip, one step of Undo.
+        editor = reopen();
+        if (editor) {
+            const auto before = head();
+            const auto outShape = [&] {
+                const auto shapes = current()->manualFadeShapes;
+                return shapes ? (*shapes)[1] : engine::FadeShape{};
+            };
+            const auto outBefore = outShape();
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1.25", false);
+            editor->lengthBox.onReturnKey();
+            editor->setSide(false);
+            editor->setShape(FadeEditorPanel::preset(2));
+            editor->setSide(true);
+            check(editor->lengthBox.getText() == "1.25 beats" && editor->lengthTicks() == textproj::kPPQ * 5 / 4 && head() == before,
+                  "the Fade In tab keeps its typed length while the Fade Out tab is edited, nothing written");
+            check(editor->done(), "Done writes the length on one side and the curve on the other");
+            root.frame();
+            check(head() == before + 1 && inPeak() == textproj::kPPQ * 5 / 4 && outShape() == FadeEditorPanel::preset(2) &&
+                      root.undoTitle(false) == "Undo Change Fade" &&
+                      undoesInOne([&] { return inPeak() == textproj::kPPQ && outShape() == outBefore; },
+                                  [&] { return inPeak() == textproj::kPPQ * 5 / 4 && outShape() == FadeEditorPanel::preset(2); }),
+                  "a length typed on one side and a curve drawn on the other are written together, one step of Undo");
+            check(root.command(AppCommands::Undo), "take both back");
+            root.frame();
         }
         editor = reopen();
         if (editor) {
@@ -22860,6 +23318,10 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                   "Cancel closes the editor and writes nothing");
         }
         // A fade made where the clip had none starts from the chosen fade, in the drag's own step of Undo.
+        // (The fade out given above for the two sides taken off first.)
+        check(document->ops().submit(fade_edits_detail::setFades(clip, std::nullopt, 0, "No fade out")).ok &&
+                  document->synchronise(),
+              "take the clip's fade out off again");
         root.arrangement.selectClip(4, clip);
         root.frame();
         const auto outHandle = canvas.fadeHandlePoint(ArrangementCanvas::FadeHandle{clip, 4, false, false});
@@ -23823,6 +24285,20 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
                   editor->crossfadeShape(true) == FadeEditorPanel::crossfadeLaw(true) &&
                   editor->crossfadeShape(false) == editor->crossfadeShape(true),
               "equal power, lengths unlinked, mirrored, the cut slid: the sheet's switches");
+        // The sheet's Crossfade strip was its note on this tab: the four switches stand on the tab itself, under
+        // its picture, and only there.
+        const auto curveBottom = juce::roundToInt(editor->curveArea().getBottom());
+        bool onTab = true;
+        for (auto *crossSwitch : {&editor->equalPowerSwitch, &editor->linkSwitch, &editor->mirrorSwitch, &editor->slideSwitch})
+            onTab = onTab && crossSwitch->isVisible() && crossSwitch->getY() > curveBottom &&
+                    crossSwitch->getBottom() < editor->cancel.getY() && crossSwitch->getRight() <= juce::roundToInt(editor->curveArea().getRight());
+        check(onTab && editor->getHeight() == FadeEditorPanel::kHeight,
+              "the crossfade switches stand under the Crossfade tab's picture, inside the panel");
+        editor->setSide(true);
+        bool hidden = true;
+        for (auto *crossSwitch : {&editor->equalPowerSwitch, &editor->linkSwitch, &editor->mirrorSwitch, &editor->slideSwitch})
+            hidden = hidden && !crossSwitch->isVisible();
+        check(hidden && editor->showCrossfade(), "the Fade In tab shows none of them; back on the Crossfade tab");
         const auto area = editor->curveArea();
         const auto at = [&](float u) { return area.getX() + area.getWidth() * u; };
         const auto inEarly = editor->soundAt(at(.05f), true), inLate = editor->soundAt(at(.95f), true);
@@ -24850,8 +25326,23 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     // JUCE snaps to a hundredth of a dB. Fused arithmetic can round the same
     // step slightly differently, so compare well below the slider interval.
     const auto sameLevel = [](double actual, double expected) { return std::abs(actual - expected) < 1e-9; };
-    std::unique_ptr<juce::TextEditor> levelEntry;
-    bar.onMetronomeValueEntry = [&](std::unique_ptr<juce::TextEditor> editor) { levelEntry = std::move(editor); };
+    // The level rows type in place, in the row (Live types in place; no sheet shows another window): the menu's
+    // window hands the highlighted row its keys, as these calls do. The row's own field, never a dialog.
+    const auto entryOf = [](juce::Component *row) -> juce::TextEditor * {
+        if (row)
+            for (auto *child : row->getChildren())
+                if (auto *field = dynamic_cast<juce::TextEditor *>(child))
+                    return field;
+        return nullptr;
+    };
+    const auto typeInto = [](juce::Component &row, const char *text) {
+        bool taken = true;
+        for (const char *c = text; *c; ++c)
+            taken = row.keyPressed(juce::KeyPress(*c, {}, static_cast<juce::juce_wchar>(*c))) && taken;
+        return taken;
+    };
+    const auto enter = juce::KeyPress(juce::KeyPress::returnKey);
+    const auto escape = juce::KeyPress(juce::KeyPress::escapeKey);
     const auto volumeMenu = bar.metronomeMenu();
     auto *slider = volumeSlider(volumeMenu, "Cue Volume");
     auto *clickLevel = volumeSlider(volumeMenu, "Metronome");
@@ -24876,25 +25367,76 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     if (clickLevel && slider) {
         const auto clickRow = menuItem(volumeMenu, "Metronome").customComponent;
         const auto cueRow = menuItem(volumeMenu, "Cue Volume").customComponent;
-        check(clickRow && clickRow->keyPressed(juce::KeyPress('-', {}, '-')) && levelEntry && levelEntry->getText() == "-",
-              "typing a metronome value opens the keyboard entry panel outside the menu");
-        if (levelEntry) {
-            levelEntry->setText("-5.5 dB", false);
-            levelEntry->onReturnKey();
-            check(sameLevel(stored().metronomeOptions.levelDb, -5.5) &&
-                      sameLevel(readCueSettings(document->store()).volumeDb, -12.) &&
+        auto *clickEntry = entryOf(clickRow.get());
+        check(clickRow && clickEntry && !clickEntry->isVisible(), "the click level's row holds its own entry field, hidden");
+        // A single click is no typed entry: it opens nothing.
+        const auto middle = clickLevel->getLocalBounds().getCentre().toFloat();
+        clickLevel->mouseDown(pressAt(*clickLevel, middle, juce::ModifierKeys::leftButtonModifier));
+        clickLevel->mouseUp(pressAt(*clickLevel, middle));
+        check(clickEntry && !clickEntry->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "a single click on the level opens no entry and changes nothing");
+        // Enter types in place, the value as it reads, all of it chosen.
+        check(clickRow->keyPressed(enter) && clickEntry && clickEntry->isVisible() && clickEntry->getText() == "0.0 dB" &&
+                  clickEntry->getHighlightedText() == "0.0 dB" && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "Enter opens typed entry in the row, with the value chosen");
+        check(clickRow->keyPressed(escape) && clickEntry && !clickEntry->isVisible(),
+              "Escape leaves the typed entry and is not passed to the menu, which stays open");
+        check(typeInto(*clickRow, "-5.5 dB") && clickEntry && clickEntry->isVisible() &&
+                  clickEntry->getText() == "-5.5 dB",
+              "typing a metronome value types into the row's own field");
+        check(clickRow->keyPressed(enter) && clickEntry && !clickEntry->isVisible() &&
+                  sameLevel(stored().metronomeOptions.levelDb, -5.5) &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -12.) &&
+                  sameLevel(clickLevel->getValue(), -5.5) &&
+                  root.undoTitle(false) == "Undo Change Metronome Level",
+              "Enter keeps it: the click level alone changes, in one undo step, and the row shows it");
+        // A double-click resets the level to its default, 0 dB (ADR-0278 d11), and opens no entry.
+        clickLevel->mouseDoubleClick(pressAt(*clickLevel, middle, juce::ModifierKeys::leftButtonModifier));
+        check(clickEntry && !clickEntry->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                  sameLevel(clickLevel->getValue(), 0.) && root.undoTitle(false) == "Undo Change Metronome Level",
+              "a double-click resets the click level to 0 dB in one undo step, with no typed entry");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, -5.5),
+              "one Undo takes the reset back");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "one Undo restores the metronome level");
+        // The floor is silence (ADR-0278 d12): it reads -inf dB, and -inf typed is the floor.
+        check(clickLevel->getTextFromValue(kMetronomeMinLevelDb) == "-inf dB" &&
+                  clickLevel->getTextFromValue(-5.5) == "-5.5 dB",
+              "the click level reads -inf dB at its floor");
+        check(typeInto(*clickRow, "-inf") && clickRow->keyPressed(enter) &&
+                  sameLevel(stored().metronomeOptions.levelDb, kMetronomeMinLevelDb) &&
+                  clickLevel->getTextFromValue(clickLevel->getValue()) == "-inf dB" &&
+                  root.undoTitle(false) == "Undo Change Metronome Level",
+              "typed -inf sets the click level to its floor, silence, in one undo step, and the row reads -inf dB");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "one Undo restores the level after -inf");
+        // Up and Down step the level as on any value field, a dB a press, each one undo step; they do not
+        // move the menu's highlight. A menu opened again reads the level as it is now.
+        root.frame();
+        const auto reopened = bar.metronomeMenu();
+        if (const auto row = menuItem(reopened, "Metronome").customComponent) {
+            check(row->keyPressed(juce::KeyPress(juce::KeyPress::upKey)) &&
+                      sameLevel(stored().metronomeOptions.levelDb, 1.) && !entryOf(row.get())->isVisible() &&
                       root.undoTitle(false) == "Undo Change Metronome Level",
-                  "typing changes the click level independently in one undo step");
-            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
-                  "one Undo restores the metronome level");
+                  "Up raises the click level by a dB in one undo step");
+            check(row->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                      row->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) &&
+                      sameLevel(stored().metronomeOptions.levelDb, -1.),
+                  "Down lowers it a dB a press");
+            check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                      root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 1.) &&
+                      root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                  "each step is one Undo");
         }
-        levelEntry.reset();
-        check(cueRow && cueRow->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && levelEntry,
-              "Enter opens typed Cue Volume in the keyboard panel");
-        if (levelEntry) {
-            levelEntry->setText("-8", false);
-            levelEntry->onEscapeKey();
-            check(sameLevel(readCueSettings(document->store()).volumeDb, -12.), "Escape cancels Cue Volume entry");
+        auto *cueEntry = entryOf(cueRow.get());
+        check(cueRow && cueRow->keyPressed(enter) && cueEntry && cueEntry->isVisible() &&
+                  cueEntry->getText() == "-12.0 dB",
+              "Enter opens typed Cue Volume in its row");
+        if (cueEntry) {
+            cueEntry->setText("-8", false);
+            check(cueRow->keyPressed(escape) && !cueEntry->isVisible() &&
+                      sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+                  "Escape cancels Cue Volume entry");
         }
         check(slider->keyPressed(juce::KeyPress(juce::KeyPress::backspaceKey)) &&
                   sameLevel(readCueSettings(document->store()).volumeDb, 0.) &&
@@ -24902,7 +25444,6 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                   sameLevel(readCueSettings(document->store()).volumeDb, -12.),
               "the Cue Volume reset is undoable through the shared value control");
     }
-    bar.onMetronomeValueEntry = {};
 
     // Loop Selection (Ctrl/Cmd+L, manual 6.6) over a time selection from bar 3 to bar 5.
     sel.track = 2;
@@ -26495,6 +27036,15 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     // window, closed by Esc when the plug-in leaves the key; the Mix View's window is a normal one.
     {
         check(host.owned(key5) && !host.taskbarButton(key5), "a plug-in's window is owned, with no task bar button");
+        if (auto *frame = dynamic_cast<juce::DocumentWindow *>(host.window(key5))) {
+            const auto style = frame->getDesktopWindowStyleFlags();
+            check((style & juce::ComponentPeer::windowHasMinimiseButton) == 0 &&
+                      (style & juce::ComponentPeer::windowHasMaximiseButton) == 0 &&
+                      (style & juce::ComponentPeer::windowHasCloseButton) != 0 && frame->getMinimiseButton() == nullptr,
+                  "a plug-in's window has a close button only, as Live's: no minimise button");
+        } else {
+            check(false, "the plug-in's window is a document window");
+        }
         host.ownerMinimised(true);
         check(host.withOwner(key5) && host.contains(key5) && host.shown(key5), "the main window minimised takes it down, open still");
         host.ownerMinimised(false);
@@ -29853,6 +30403,8 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
                                                       root.reader().meters());
         auto &progressPage = *modalPage;
         AudioExportWindow progressWindow(std::move(modalPage), &root, false);
+        check(progressWindow.tooltips().getParentComponent() == &progressPage,
+              "the export window has tooltips of its own, so a line that cannot be ticked says why");
         int closeRequests = 0;
         progressWindow.onClose = [&] { ++closeRequests; progressPage.showCancelling(); };
         progressWindow.setVisible(true);
@@ -29970,7 +30522,8 @@ void exportAdvanced(const std::filesystem::path &dir) {
     std::vector<ExportTrack> tracks;
     tracks.push_back({7, "Drums", true, true, "group", 0, 0xfff08a5d, false});
     tracks.push_back({8, "Kick", false, true, "audio", 1, 0xffff6f61, false});
-    tracks.push_back({9, "Bass", false, true, "midi", 0, 0xfff2e15a, false});
+    // Drums (a group) and Bass (not one) are selected, so Groups only and Selected tracks tick different lines.
+    tracks.push_back({9, "Bass", true, true, "midi", 0, 0xfff2e15a, false});
     tracks.push_back({10, "Arp", false, false, "midi", 0, 0xff8f8cff, false});
     tracks.push_back({11, "A Reverb", false, true, "return", 0, 0xffb7b7c2, false});
     tracks.push_back({0, "Main", false, true, "master", 0, 0xffe8e8ee, false});
@@ -30023,7 +30576,7 @@ void exportAdvanced(const std::filesystem::path &dir) {
     side.groupsOnly.onClick();
     check(b.sources == std::vector<std::int64_t>{7}, "Groups only ticks the groups");
     side.selectedTracks.onClick();
-    check(b.sources == std::vector<std::int64_t>{7}, "Selected tracks ticks the selected ones");
+    check(b.sources == std::vector<std::int64_t>{7, 9}, "Selected tracks ticks the selected ones, a group or not");
     side.none.onClick();
     check(!page.exportButton.isEnabled() &&
               std::find(page.refusals().begin(), page.refusals().end(), "Tick at least one track, group or return, or Main.") !=
@@ -30162,6 +30715,22 @@ void exportAdvanced(const std::filesystem::path &dir) {
               std::find(page.refusals().begin(), page.refusals().end(), "The name does not tell the tracks apart. Add Track to it.") !=
                   page.refusals().end(),
           "a name without Track for two tracks is refused");
+    {
+        using K = ExportNamePart::Kind;
+        const auto offered = side.name.addable();
+        check(offered.size() == 7 && offered.front() == K::Track &&
+                  std::find(offered.begin(), offered.end(), K::Song) == offered.end() &&
+                  std::find(offered.begin(), offered.end(), K::Part) == offered.end(),
+              "Track taken out of the name is offered again, first in the add row; Song and Part, still in it, are not");
+        side.name.clickAdd(0);
+        check(page.exportButton.isEnabled() && side.name.pattern().back().kind == K::Track &&
+                  side.name.addable().size() == 6,
+              "a click on Track puts it back, as the refusal asked");
+        side.name.setPattern({{K::Format, {}}});
+        const auto missing = side.name.addable();
+        check(missing.size() == 9 && missing[0] == K::Song && missing[1] == K::Part && missing[2] == K::Track,
+              "a name without Song, Part or Track offers all three");
+    }
     side.name.setPattern(defaultExportPattern());
     side.name.onChange();
     side.ifExists.setSelectedId(2, juce::sendNotificationSync);
@@ -30174,6 +30743,31 @@ void exportAdvanced(const std::filesystem::path &dir) {
               jobs[0].session.sampleRate == 48000 && jobs[1].beginSample == exportSample(tempo, 8 * bar, 48000),
           "sheet 2: one job for each source, part and format, into the folder, named as the list shows; Stop when "
           "a file exists");
+    // "If a file exists: Stop" is judged before anything renders, with the file in the way by name (found as the
+    // renderer finds it, whatever its letters' case).
+    {
+        const auto folder = page.choices().batch.folder;
+        std::filesystem::create_directories(folder);
+        const auto inTheWay = folder / "norway_intro_drums.WAV";
+        std::ofstream(inTheWay) << "an earlier export";
+        const std::string said = "Already in the folder: Norway_Intro_Drums.wav. If a file exists is Stop: choose "
+                                 "Add a number, another folder or another name.";
+        const auto refused = [&] {
+            return std::find(page.refusals().begin(), page.refusals().end(), said) != page.refusals().end();
+        };
+        side.onChange();
+        check(refused() && !page.exportButton.isEnabled(), "a file already in the folder is named under Before it starts");
+        side.ifExists.setSelectedId(1, juce::sendNotificationSync);
+        check(!refused(), "with Add a number it is no reason to stop");
+        side.ifExists.setSelectedId(2, juce::sendNotificationSync);
+        std::filesystem::remove(inTheWay);
+        side.onChange();
+        check(!refused(), "and once it is gone, nothing stands in the way");
+        check(exportFilesThereRefusal({"a.wav", "b.wav", "c.wav", "d.wav", "e.wav"}) ==
+                  "Already in the folder: a.wav, b.wav, c.wav and 2 more. If a file exists is Stop: choose Add a "
+                  "number, another folder or another name.",
+              "many files in the way: the first three by name, and how many more");
+    }
     // Two files that would take one name are refused by that name: two locators named alike, two tracks.
     {
         ExportChoices twice = page.choices();
@@ -30191,6 +30785,16 @@ void exportAdvanced(const std::filesystem::path &dir) {
         twice = page.choices();
         twice.batch.names = {{7, "Bass"}, {9, "bass"}};
         check(!exportBatchRefusals(twice).empty(), "names that differ only in case are one name to a file system");
+        // Beyond A to Z, as the renderer folds them: É and é, ß and SS, a composed and a decomposed accent.
+        for (const auto &[nameA, nameB] : std::vector<std::pair<std::string, std::string>>{
+                 {"\xc3\x89t\xc3\xa9", "\xc3\xa9t\xc3\xa9"}, {"Stra\xc3\x9f" "e", "STRASSE"}, {"Caf\xc3\xa9", "Cafe\xcc\x81"}}) {
+            twice.batch.names = {{7, nameA}, {9, nameB}};
+            check(!exportBatchRefusals(twice).empty() &&
+                      exportFoldedName(nameA + ".wav") == render::foldedFileName(nameB + ".wav"),
+                  ("\"" + nameA + "\" and \"" + nameB + "\" are one name to the page as to the renderer").c_str());
+        }
+        twice.batch.names = {{7, "\xc3\x89t\xc3\xa9"}, {9, "Ete"}};
+        check(exportBatchRefusals(twice).empty(), "but a letter with an accent and one without stay two names");
         twice = page.choices();
         twice.batch.leftOut = twice.batch.sources;
         check(exportBatchRefusals(twice) == std::vector<std::string>{"Every ticked line is left out (named under Before "
@@ -30224,6 +30828,60 @@ void exportAdvanced(const std::filesystem::path &dir) {
     check(page.choices().batch.sources == std::vector<std::int64_t>{7, 9} && exportPartsOn(page.choices().batch).size() == 2 &&
               page.choices().batch.formats.size() == 2 && !page.choices().batch.addNumber,
           "choosing a preset puts back what it holds");
+    // Save as new... with a name already kept asks before it replaces that preset.
+    {
+        const auto asked = [&] {
+            return std::any_of(page.notes().begin(), page.notes().end(), [](const std::string &note) {
+                return note.find("is already kept") != std::string::npos;
+            });
+        };
+        page.saveAsNew.onClick();
+        page.presetName.setText("Stems for mastering", false);
+        page.keepPreset.onClick();
+        check(saved == 1 && page.presetName.isVisible() && page.keepPreset.getButtonText() == "Replace" && asked(),
+              "Save as new... with a taken name asks first: Keep turns to Replace and the page says why");
+        page.presetName.setText("Stems, louder", false);
+        page.presetName.onTextChange();
+        check(page.keepPreset.getButtonText() == "Keep" && !asked(), "another name withdraws the question");
+        page.presetName.setText("Stems for mastering", false);
+        page.keepPreset.onClick();
+        page.keepPreset.onClick();
+        check(saved == 2 && !page.presetName.isVisible() && page.keepPreset.getButtonText() == "Keep" && !asked() &&
+                  presets.names() == std::vector<std::string>{"Stems for mastering"},
+              "Replace, pressed, replaces it");
+    }
+    // A presets file that could not be read is not written over, and the page says so.
+    {
+        ExportPresets broken;
+        broken.load("{ \"presets\": { \"Half a file\"");
+        check(broken.unreadable() && broken.names().empty(), "a presets file cut short is unreadable");
+        page.setPresets(&broken);
+        const auto said = [&] {
+            return std::find(page.notes().begin(), page.notes().end(), ExportPresets::kUnreadableRefusal) !=
+                   page.notes().end();
+        };
+        page.saveAsNew.onClick();
+        page.presetName.setText("Into the broken file", false);
+        page.keepPreset.onClick();
+        check(saved == 2 && broken.names().empty() && !page.presetName.isVisible() && said(),
+              "Save as new... into an unreadable presets file saves nothing and says why");
+        page.setPresets(&presets);
+        ExportPresets none;
+        none.load("");
+        check(!none.unreadable(), "no presets file yet is no reason to refuse a save");
+    }
+    // The Preset token writes the preset's name, and nothing while none is chosen.
+    {
+        ExportBatch named = page.choices().batch;
+        named.pattern = {{ExportNamePart::Kind::Song, {}}, {ExportNamePart::Kind::Text, "_"}, {ExportNamePart::Kind::Preset, {}}};
+        named.preset = "Mix";
+        const auto withPreset = exportBatchFileNames(named, {}, nullptr);
+        named.preset.clear();
+        const auto withoutPreset = exportBatchFileNames(named, {}, nullptr);
+        check(!withPreset.empty() && withPreset[0] == "Norway_Mix.wav" && !withoutPreset.empty() &&
+                  withoutPreset[0] == "Norway_.wav",
+              "the Preset token: the preset's name, or nothing (never \"No preset\")");
+    }
     ExportPresets reread;
     reread.load(presets.dump());
     ExportBatch other = page.choices().batch;
@@ -33942,6 +34600,142 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (points() == original && undoStep() != beforeInsert)
         check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
               "one Undo restores the curve after straightening");
+}
+
+// The director's report of 3 December: a Volume breakpoint dragged to the bottom of its lane, and the
+// segment to the next point ran flat along the floor for half its length. Now the bottom stores silence
+// and the segment is one straight line from the foot to the next point, drawn and hit where it plays
+// (SPEC 6.3.3); its breakpoints are Live's round dots (manual 25.5.2's figures). Undo restores the line.
+void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-floor-line.adi", true, {}, error);
+    check(document != nullptr, "a project for the Volume floor");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto volume = volumeTarget(track);
+    automation::LaneSpec lane;
+    lane.id = 33;
+    lane.ownerId = track;
+    lane.paramRef = volume.paramRef;
+    lane.paramName = volume.paramName;
+    lane.valueDomain = volume.valueDomain;
+    lane.unit = volume.unit;
+    lane.minValue = kAutomationSilenceDb;
+    lane.maxValue = volume.maximum;
+    auto write = automation::writePoints(43, lane.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -12.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 2 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored = document->ops().submit({automation::createLane(lane), std::move(write)}).ok &&
+                          document->synchronise();
+    check(authored, "two Volume breakpoints, -12 dB and 0 dB");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-floor-line");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, volume);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == volume;
+    });
+    check(body != bodies.end(), "the Volume envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto original = readPoints();
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    // The lane's scale: -70 dB (its foot, shown as -inf) at the bottom, +6 dB at the top, linear in dB.
+    const auto y = [&](double db) {
+        const auto level = (std::clamp(db, volume.minimum, volume.maximum) - volume.minimum) /
+                           (volume.maximum - volume.minimum);
+        return body->scaleBottom - static_cast<float>(level) * (body->scaleBottom - body->top);
+    };
+    const juce::Point<float> first{x(bar), y(-12.)}, second{x(2 * bar), y(0.)};
+    check(original.size() == 2 && canvas.automationPointAt(first) && canvas.automationPointAt(second),
+          "both Volume breakpoints are hittable where the lane's scale puts them");
+
+    // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const juce::Point<float> below{first.x, body->bottom + 40.f};
+    canvas.mouseDown(pressAt(canvas, first, left));
+    canvas.mouseDrag(dragAt(canvas, first, below, left));
+    canvas.mouseUp(dragAt(canvas, first, below, left));
+    root.frame();
+    const auto dragged = readPoints();
+    const bool silent = dragged.size() == 2 && dragged[0].id == 7 && dragged[0].time == bar &&
+                        dragged[0].value == kAutomationSilenceDb && dragged[1] == original[1] &&
+                        undoStep() != baseline;
+    check(silent, "dragged to the bottom, the breakpoint stores silence at its time, one Undo step");
+    if (!silent)
+        return;
+
+    // The line from the foot to 0 dB: straight on the lane, hit along its chord, never along the floor.
+    const juce::Point<float> foot{x(bar), body->scaleBottom};
+    bool straight = true;
+    for (const float along : {.1f, .25f, .5f, .75f, .9f})
+        straight = straight && canvas.automationLineAt(foot + (second - foot) * along).has_value();
+    check(straight, "the segment from the foot is drawn as one straight line to the next breakpoint");
+    const juce::Point<float> flat{x(bar + bar / 4), body->scaleBottom};
+    check(!canvas.automationLineAt(flat), "a quarter along, the line has left the floor (it used to lie there)");
+    const auto value = [&](std::int64_t tick) {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+        return envelope.data ? envelopeValue(*envelope.data, tick, false, current->tempo.get(), root.editRate(),
+                                             automationFloor(volume))
+                             : std::nullopt;
+    };
+    const auto quarter = value(bar + bar / 4);
+    check(quarter && std::abs(*quarter - -52.5) < .01 && std::abs(y(*quarter) - (foot + (second - foot) * .25f).y) < .5f,
+          "a quarter along the value is -52.5 dB, at the drawn line's height");
+
+    // Live's breakpoint: a round dot, a ring in the line's colour round a grey centre; a lighter blue under
+    // the pointer. Drawn at twice the size, so each part covers whole pixels.
+    const auto picture = [&] {
+        return canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    };
+    const auto pixel = [](const juce::Image &image, juce::Point<float> at, float dx, float dy) {
+        return image.getPixelAt(static_cast<int>(std::floor(2.f * at.x + dx)), static_cast<int>(std::floor(2.f * at.y + dy)));
+    };
+    const auto plain = picture();
+    check(pixel(plain, second, 0.f, 0.f) == look::neutral && pixel(plain, second, 4.f, 0.f) == look::record &&
+              pixel(plain, second, 6.f, 6.f) != look::record,
+          "a breakpoint is a round dot: its grey centre, its ring in the line's colour, nothing at a square's corner");
+    canvas.mouseMove(pressAt(canvas, second));
+    const bool hovered = canvas.hoveredAutomationPoint() && canvas.hoveredAutomationPoint()->point == 9;
+    check(hovered && pixel(picture(), second, 0.f, 0.f) == look::handleChosen.brighter(.4f),
+          "the breakpoint under the pointer is a lighter blue dot");
+    canvas.mouseExit(pressAt(canvas, {0.f, 0.f}));
+    check(!canvas.hoveredAutomationPoint(), "leaving the lanes ends the hover");
+
+    check(root.command(AppCommands::Undo) && undoStep() == baseline && readPoints() == original,
+          "one Undo returns the breakpoint to -12 dB");
+    const auto restored = value(bar + bar / 2);
+    check(restored && std::abs(*restored - -6.) < 1.e-9 &&
+              canvas.automationLineAt((first + second) * .5f).has_value(),
+          "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
 }
 
 // The Mix View (ADR-0209, ruled 1 November): F4 and the control bar's Mix button open it in place
@@ -42031,14 +42825,29 @@ int main(int argc, char **argv) {
             if (box)
                 box->grabKeyboardFocus();
             const bool marked = row->keyFocused();
-            row->focusOfChildComponentChanged(juce::Component::focusChangedByMouseClick);
-            const bool clicked = !row->keyFocused();
-            if (box)
-                box->grabKeyboardFocus();
             if (box)
                 box->giveAwayKeyboardFocus();
-            check(marked && clicked && !row->keyFocused(),
-                  "the focus the keyboard gives is marked; a click's focus and none are not");
+            const bool none = !row->keyFocused();
+            // A real click on the box, through the window's peer: press and release where it is.
+            bool clicked = false;
+            if (auto *peer = settingsHost.getPeer(); peer != nullptr && box != nullptr) {
+                const auto spot = settingsHost.getLocalPoint(box, box->getLocalBounds().getCentre()).toFloat();
+                auto time = juce::Time::currentTimeMillis();
+                const auto mouse = [&](juce::ModifierKeys mods) {
+                    juce::ModifierKeys::currentModifiers = mods;
+                    peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, spot, mods, 1.f, 0.f,
+                                           time += 1000);
+                };
+                mouse({});
+                mouse(juce::ModifierKeys::leftButtonModifier);
+                mouse({});
+                juce::ModifierKeys::currentModifiers = {};
+                clicked = box->hasKeyboardFocus(true) && !row->keyFocused();
+            }
+            if (box)
+                box->giveAwayKeyboardFocus();
+            check(marked && none && clicked && !row->keyFocused(),
+                  "the focus the keyboard gives is marked; a real click on the box takes the focus unmarked");
             settingsHost.removeChildComponent(&panel);
             settingsHost.removeFromDesktop();
         }
@@ -42143,6 +42952,7 @@ int main(int argc, char **argv) {
     trace("automationBreakpointModifiers", [&] { automationBreakpointModifiers(commands, temp.path()); });
     trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
+    trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
     trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });
     trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });

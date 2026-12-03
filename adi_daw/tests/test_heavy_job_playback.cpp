@@ -86,6 +86,37 @@ int main() {
         exclusive = exclusive && (static_cast<bool>(job) != driverWon);
     }
     check(exclusive, "one side wins simultaneous playback and job admission");
+
+    // A timed backup gives way to the user's own job (Freeze, Bounce, Export).
+    {
+        auto backup = tryStartYieldingHeavyJob("Project backup");
+        check(backup && !backup->blocksPlayback() && !heavyJobBlocksPlayback() &&
+                  currentHeavyJob() && currentHeavyJob()->label == "Project backup",
+              "a timed backup takes a free slot without blocking playback");
+        check(!tryStartYieldingHeavyJob("Second backup"), "a second backup waits for the first");
+        auto freeze = tryStartHeavyJob("Freeze Track", HeavyJobPlayback::stoppedOnly);
+        check(freeze && backup && backup->stopToken().stop_requested() && backup->gaveWay() &&
+                  currentHeavyJobLease().lock() == freeze,
+              "Freeze takes the slot from a running backup and asks the backup to stop");
+        check(!tryStartYieldingHeavyJob("Project backup") && !tryStartHeavyJob("Bounce Track in Place"),
+              "while Freeze runs, the backup waits and other jobs are still refused");
+        backup.reset();
+        check(currentHeavyJobLease().lock() == freeze && heavyJobBlocksPlayback(),
+              "the stopped backup ending does not release Freeze's slot");
+        freeze.reset();
+        auto retried = tryStartYieldingHeavyJob("Project backup");
+        check(retried && !retried->stopToken().stop_requested(), "the backup runs again once the slot is free");
+
+        LivePlaybackReservation playing;
+        check(playing.tryAcquire() && !tryStartHeavyJob("Freeze Track", HeavyJobPlayback::stoppedOnly) &&
+                  retried && !retried->stopToken().stop_requested(),
+              "a job refused for playback leaves the running backup alone");
+        playing.release();
+        if (retried) {
+            retried->requestStop();
+            check(!retried->gaveWay(), "a backup the user cancels is not taken for one that gave way");
+        }
+    }
     if (passed) std::puts("Heavy job stopped-transport admission passed, including 1100 races");
     return passed ? 0 : 1;
 }

@@ -45,8 +45,11 @@ Checks, in order:
   9b. The reserved Session schema adds only its own objects to the current
      schema and enforces Session clip ownership before its version is activated.
   9c. Schema 1.24 adds only the fade tables and their marker triggers over the
-     frozen 1.23, keeps their ownership rules, and stamps its markers with the
-     minimum reader, so an older build names what it cannot read.
+     frozen 1.23, keeps their ownership rules, and stamps no minimum reader on
+     its essential markers (min_reader stays 0, ADR-0278 d16), so a 1.23 build
+     still deletes tracks and edits quickly in a 1.24 song; a build without the
+     fade code is still refused by the essential marker the first curve or
+     shape writes, which it does not know.
 """
 
 from __future__ import annotations

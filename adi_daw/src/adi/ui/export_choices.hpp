@@ -10,6 +10,7 @@
 // is shown and says why (`unsupported`), never silently dropped.
 #pragma once
 #include "adi/engine/snapshot.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/ui/meters.hpp"
 #include <algorithm>
@@ -451,8 +452,9 @@ inline std::vector<std::string> exportBatchRefusals(const ExportChoices &c,
     return out;
 }
 // The file name's template for one file: every token written as the text the page shows (the song's name,
-// the line's name, the part's, the format's, the tempo at the part's start, the preset's), so the files take the
-// names the list shows; Number is the renderer's {counter}, the file's place in the run from 1.
+// the line's name, the part's, the format's, the tempo at the part's start, the preset's, or nothing while no
+// preset is chosen), so the files take the names the list shows; Number is the renderer's {counter}, the
+// file's place in the run from 1.
 inline std::string exportTrackName(const ExportBatch &b, std::int64_t id) {
     for (const auto &[line, name] : b.names)
         if (line == id)
@@ -472,7 +474,7 @@ inline std::string exportNameTemplate(const ExportBatch &b, std::int64_t source,
         case K::Number: name += "{counter}"; break;
         case K::Part: name += literalTemplate(part.name); break;
         case K::Format: name += literalTemplate(format.name.empty() ? format.container : format.name); break;
-        case K::Preset: name += literalTemplate(b.preset.empty() ? std::string("No preset") : b.preset); break;
+        case K::Preset: name += literalTemplate(b.preset); break; // nothing while no preset is chosen
         case K::Date:
         case K::Key: break; // refused before a job is made
         }
@@ -506,19 +508,64 @@ inline std::vector<std::string> exportBatchFileNames(const ExportBatch &b,
             }
     return files;
 }
-// The first name two files would share (letters' case folded, as a file system may), or empty.
+// A file's name folded as the renderer compares names for a clash (every letter's case, composed accents), so
+// the page refuses exactly the names the renderer would find taken; a name that is not UTF-8 stays as it is.
+inline std::string exportFoldedName(const std::string &file) {
+    try {
+        return render::foldedFileName(file);
+    } catch (const std::exception &) {
+        return file;
+    }
+}
+// The first name two files would share (folded as above, as a file system may), or empty.
 inline std::string exportSharedName(const std::vector<std::string> &files) {
     std::vector<std::string> folded;
     for (const auto &file : files) {
-        std::string key = file;
-        for (char &ch : key)
-            if (ch >= 'A' && ch <= 'Z')
-                ch = static_cast<char>(ch - 'A' + 'a');
+        auto key = exportFoldedName(file);
         if (!file.empty() && std::find(folded.begin(), folded.end(), key) != folded.end())
             return file;
         folded.push_back(std::move(key));
     }
     return {};
+}
+// With "If a file exists: Stop", the files of the run (`files`, as exportBatchFileNames gives them) already in
+// the folder, as the renderer would find them at delivery (the same folding, and the file system's own lookup),
+// so the page can say so before anything renders. Empty with Add a number, without a folder, or when it cannot
+// be read.
+inline std::vector<std::string> exportFilesAlreadyThere(const ExportBatch &b, const std::vector<std::string> &files) {
+    std::vector<std::string> there;
+    if (b.addNumber || b.folder.empty())
+        return there;
+    std::error_code error;
+    if (!std::filesystem::is_directory(b.folder, error) || error)
+        return there;
+    std::vector<std::string> present;
+    for (std::filesystem::directory_iterator entry(b.folder, error), end; !error && entry != end; entry.increment(error))
+        present.push_back(exportFoldedName(media::pathUtf8(entry->path().filename())));
+    for (const auto &file : files) {
+        if (file.empty())
+            continue;
+        const auto key = exportFoldedName(file);
+        std::error_code missing;
+        if ((std::find(present.begin(), present.end(), key) != present.end() ||
+             std::filesystem::exists(b.folder / media::pathFromUtf8(file), missing)) &&
+            std::find(there.begin(), there.end(), file) == there.end())
+            there.push_back(file);
+    }
+    return there;
+}
+// The line "Before it starts" gives for them: the first three by name, and how many more.
+inline std::string exportFilesThereRefusal(const std::vector<std::string> &there) {
+    if (there.empty())
+        return {};
+    std::string names;
+    const std::size_t shown = std::min<std::size_t>(there.size(), 3);
+    for (std::size_t i = 0; i < shown; ++i)
+        names += (i == 0 ? "" : i + 1 == shown && there.size() == shown ? " and " : ", ") + there[i];
+    if (there.size() > shown)
+        names += " and " + std::to_string(there.size() - shown) + " more";
+    return "Already in the folder: " + names +
+           ". If a file exists is Stop: choose Add a number, another folder or another name.";
 }
 // The advanced side's jobs: one for each source, part and format ticked, in that order, all into the folder.
 inline std::vector<render::Job> exportBatchJobs(const ExportChoices &c, const std::filesystem::path &project,

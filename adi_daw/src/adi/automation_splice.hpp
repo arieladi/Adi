@@ -54,13 +54,20 @@ inline constexpr std::size_t kSplicePointBudget = 1u << 20;
 /// rows/header/trailer when assembling its single captured transaction. It
 /// validates the AAUT layout before decoding; this API cannot carry unknown
 /// record tails. No Store, SQL, settings, transport, file or callback access.
+///
+/// `laneFloor` is the lane's (engine::automationFloor): the values at the cuts
+/// are the ones the engine plays (SPEC §6.3.3).
 [[nodiscard]] SplicePlan planEnvelopeSplice(std::span<const SpliceKnot> original,
                                             double defaultValue, SpliceBounds,
                                             std::span<const SpliceKnot> replacement,
-                                            std::size_t pointBudget = kSplicePointBudget);
+                                            std::size_t pointBudget = kSplicePointBudget,
+                                            double laneFloor = engine::kNoFloor);
 /// Simplify only whole segments whose authored endpoints are inside the bounds.
-/// An empty successful plan means no point count reduction.
+/// An empty successful plan means no point count reduction. On a lane with a
+/// floor, a run is fitted only where it lies wholly above the floor or wholly
+/// on it, where the stored values are what plays.
 [[nodiscard]] SplicePlan planEnvelopeSimplification(std::span<const SpliceKnot> original,
                                                     SpliceBounds, double maxValueError,
-                                                    std::size_t pointBudget = kSplicePointBudget);
+                                                    std::size_t pointBudget = kSplicePointBudget,
+                                                    double laneFloor = engine::kNoFloor);
 } // namespace adi::automation

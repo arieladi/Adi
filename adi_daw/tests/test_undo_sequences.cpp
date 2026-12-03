@@ -19,9 +19,13 @@
 // run. ADR-0269 d10: no undoable operation reads a value outside the journal.
 // The only operation that still does is arranger.splice (the time edits), which
 // reads and writes the saved loop; its pending proof is in
-// test_undo_declared_reads.cpp. The Undo checkpoint itself reads loop metadata
-// before the inverse, so the net checks writes during Undo and all accesses
-// during the original commit and Redo.
+// test_undo_declared_reads.cpp. Every access is checked during the original
+// commit, its Undo and its Redo, with one exception made exactly: an Undo first
+// captures its Redo tip (history_content.cpp capturePendingRedoTip ->
+// history_detail::checkpointState), which reads the saved loop range from
+// session_state on purpose, before any inverse runs. The authorizer sees
+// tables, not keys, so the net excuses that many leading reads -- the count a
+// direct checkpoint capture makes -- and records every read or write after them.
 
 #include "session_layer_net.hpp"
 #include "temp_directory.hpp"
@@ -32,6 +36,7 @@
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
+#include "adi/history_compaction.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/take_lane_ops.hpp"
@@ -286,15 +291,22 @@ void sessionLayerStaysOutside() {
               .commit(request("transport.setLoop", {{"on", true}, {"start", 4 * kBar}, {"end", 5 * kBar}}))
               .ok,
           "the loop is set before the watched edits");
+    // What the Redo-tip capture reads of the session layer: the saved loop range.
+    net.arm("the Redo checkpoint", test::SessionLayerNet::Access::writesOnly);
+    (void)history_detail::checkpointState(*song.store);
+    net.disarm();
+    const int checkpointReads = net.reads();
+    check(checkpointReads > 0, "the net sees the Redo checkpoint read the saved loop range");
     const auto guarded = [&](const std::string& what, const std::function<bool()>& action) {
         net.arm(what);
         const bool ok = action();
         net.disarm();
         check(ok, what + " goes through");
-        net.arm("Undo of " + what, test::SessionLayerNet::Access::writesOnly);
+        net.arm("Undo of " + what, test::SessionLayerNet::Access::readsAndWrites, checkpointReads);
         const auto undone = History(*song.store).undo();
         net.disarm();
         check(undone.ok, "Undo of " + what + ": " + undone.error);
+        check(net.reads() >= checkpointReads, "Undo of " + what + " captured its Redo checkpoint first");
         net.arm("Redo of " + what);
         const auto redone = History(*song.store).redo();
         net.disarm();

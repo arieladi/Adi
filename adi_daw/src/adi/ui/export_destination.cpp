@@ -199,6 +199,32 @@ std::error_code restoreRecoveryLink(const fs::path& backup, const fs::path& dest
         return std::make_error_code(std::errc::io_error);
     }
 }
+
+std::error_code restoreRecoveryCopy(const fs::path& backup, const fs::path& destination,
+                                    const media::FileRevision& expected) noexcept {
+    try {
+        std::error_code error;
+        if (media::readFileRevision(backup, error) != expected)
+            return error ? error : std::make_error_code(std::errc::state_not_recoverable);
+        // This volume has no hard links. Move the private copy into the absent
+        // name with the exclusive rename, which never replaces a later arrival.
+        const auto restored = media::publishFile(backup, destination, {}, media::PublishPolicy::AtomicOnly);
+        if (restored.status == media::PublishStatus::published)
+            return {};
+        return std::make_error_code(restored.status == media::PublishStatus::exists ? std::errc::file_exists
+                                                                                    : std::errc::state_not_recoverable);
+    } catch (const std::bad_alloc&) {
+        return std::make_error_code(std::errc::not_enough_memory);
+    } catch (...) {
+        return std::make_error_code(std::errc::io_error);
+    }
+}
+
+std::error_code linkRecovery(const fs::path& existing, const fs::path& link) {
+    std::error_code error;
+    fs::create_hard_link(existing, link, error);
+    return error;
+}
 }
 
 ConfirmedExportDestination confirmExportDestination(const fs::path& path) {
@@ -209,8 +235,8 @@ ConfirmedExportDestination confirmExportDestination(const fs::path& path) {
     return {std::move(destination), revision};
 }
 
-ExportDestinationTransaction::ExportDestinationTransaction(fs::path directory)
-    : directory_(fs::canonical(directory)) {
+ExportDestinationTransaction::ExportDestinationTransaction(fs::path directory, ExportDestinationHooks hooks)
+    : directory_(fs::canonical(directory)), hooks_(hooks) {
     sweepAbandonedStages(directory_);
     stage_ = createStage(directory_, stageOwner_);
 }
@@ -252,8 +278,8 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
         return;
 
     // A hard link retains the original inode and its metadata independently
-    // of how the OS Trash moves the selected name. Refuse before Trash if
-    // this volume cannot give us an identity-preserving way back.
+    // of how the OS Trash moves the selected name. A volume without hard
+    // links (exFAT, FAT32, many SMB shares) keeps a private copy instead.
     const auto recoveryDirectory = stage_ / "recovery";
     fs::create_directory(recoveryDirectory);
     const auto backup = recoveryDirectory / confirmed->path.filename();
@@ -265,21 +291,42 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
     if (lease->identity() != original.identity || revisionAt(confirmed->path) != original)
         throw std::runtime_error("The export destination changed after confirmation. Choose it again.");
     checkCancellation(stop);
-    fs::create_hard_link(confirmed->path, backup, error);
-    if (error)
-        throw fs::filesystem_error("Cannot preserve the previous export for rollback. Choose an unused filename",
-                                   confirmed->path, error);
-    const auto linked = revisionAt(backup);
-    // Creating the link can change ctime. Check the original identity and
-    // data metadata, then require the exact new revision at the Trash path.
-    if (!linked || linked->identity != original.identity || linked->size != original.size ||
-        linked->modified != original.modified || revisionAt(confirmed->path) != linked)
-        throw std::runtime_error("The export destination changed while its recovery link was made. Choose it again.");
-    replacement_ = ConfirmedExportDestination{confirmed->path, linked};
+    std::optional<media::FileRevision> kept;
+    error = hooks_.createRecoveryLink ? hooks_.createRecoveryLink(confirmed->path, backup)
+                                      : linkRecovery(confirmed->path, backup);
+    if (!error) {
+        kept = revisionAt(backup);
+        // Creating the link can change ctime. Check the original identity and
+        // data metadata, then require the exact new revision at the Trash path.
+        if (!kept || kept->identity != original.identity || kept->size != original.size ||
+            kept->modified != original.modified || revisionAt(confirmed->path) != kept)
+            throw std::runtime_error("The export destination changed while its recovery link was made. Choose it again.");
+    } else {
+        // Copy the bytes and the former modification time. Reading leaves the
+        // file's revision alone, so an unchanged revision afterwards proves the
+        // copy holds what was confirmed. Cancel restores it under the old name.
+        lease.reset(); // a Windows lock on the file would refuse the copy's reads
+        std::error_code copyError;
+        const auto writeTime = fs::last_write_time(confirmed->path, copyError);
+        if (!copyError)
+            fs::copy_file(confirmed->path, backup, copyError);
+        if (!copyError)
+            fs::last_write_time(backup, writeTime, copyError);
+        if (copyError)
+            throw fs::filesystem_error("Cannot preserve the previous export for rollback. Choose an unused filename",
+                                       confirmed->path, copyError);
+        checkCancellation(stop);
+        const auto copied = revisionAt(backup);
+        if (!copied || copied->size != original.size || revisionAt(confirmed->path) != original)
+            throw std::runtime_error("The export destination changed while its recovery copy was made. Choose it again.");
+        recoveryCopy_ = copied;
+        kept = original;
+    }
+    replacement_ = ConfirmedExportDestination{confirmed->path, kept};
     recovery_ = backup;
     lease.reset(); // leave the native Trash operation free to open the file
     checkCancellation(stop);
-    if (!moveToTrash || !moveToTrash(confirmed->path, *linked)) {
+    if (!moveToTrash || !moveToTrash(confirmed->path, *kept)) {
         checkCancellation(stop);
         throw std::runtime_error("The existing export could not be moved to the Trash.");
     }
@@ -290,7 +337,6 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
 
 std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& entries, std::stop_token stop,
                                                   media::PublicationReceiptHooks hooks) {
-    constexpr auto collision = "The export destination already exists.";
     if (settled_ || entries.empty() || entries.size() != jobDirectories_.size() || !published_.empty())
         throw std::logic_error("The export must be prepared before delivery.");
     for (std::size_t i = 0; i < entries.size(); ++i) {
@@ -311,11 +357,14 @@ std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& en
         const auto source = entry.result.output;
         render::Result delivery;
         delivery.output = directory_ / source.filename();
-        render::detail::prepareOutput(delivery, entry.job.collision, render::pcmSuffix(entry.job.container), collision);
+        // The refusal names the file that is in the way.
+        const auto collision = "The export destination already exists: " + media::pathUtf8(source.filename()) + ".";
+        render::detail::prepareOutput(delivery, entry.job.collision, render::pcmSuffix(entry.job.container),
+                                      collision.c_str());
         const auto displaced = recoveryDirectory / (".delivery-" + std::to_string(published_.size()));
         auto& publication = published_.emplace_back(Publication{
             delivery.output, displaced, media::PublicationReceipt(displaced)});
-        render::detail::publishOutput(source, delivery, publication.receipt, hooks, collision);
+        render::detail::publishOutput(source, delivery, publication.receipt, hooks, collision.c_str());
         if (publication.receipt.inspect())
             throw std::runtime_error("An export file changed during delivery.");
         appendWarning(warnings, delivery.publication->warning);
@@ -378,7 +427,8 @@ std::string ExportDestinationTransaction::rollback() {
         const auto& path = replacement_->path;
         const auto present = media::readFileRevision(path, error);
         if (!present && error == std::errc::no_such_file_or_directory) {
-            keepFormerExport = bool(restoreRecoveryLink(recovery_, path, replacement_->existing->identity));
+            keepFormerExport = bool(recoveryCopy_ ? restoreRecoveryCopy(recovery_, path, *recoveryCopy_)
+                                                  : restoreRecoveryLink(recovery_, path, replacement_->existing->identity));
             restorationSyncFailed = !keepFormerExport && bool(media::syncPublishedDirectory(directory_));
         } else {
             // The same inode already at the selected name is the former file.

@@ -6,7 +6,12 @@
 #include "ui_third_octave.hpp"
 #include "adi/engine/main_loudness.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <complex>
+#include <limits>
+#include <numbers>
+#include <utility>
 
 namespace adi::ui {
 using SpectrumScale = SharedSpectrumView::SpectrumScale;
@@ -295,6 +300,166 @@ double spectrogramFrequency(SpectrogramScale scale, double position) noexcept {
     case SpectrogramScale::Erb: return std::expm1(position) / .00437;
     }
     return position;
+}
+
+// THE INFO READOUT'S PITCH. A pixel row is not a pitch: at 1,024 points one bin is 43-47 Hz, so
+// at 220 Hz one sine's Hann main lobe (four bins wide) covers more than an octave of Log rows. The
+// readout therefore reads the column's spectral peak near the pointer, not the pointer's row.
+struct SpectralPeak {
+    double frequency;
+    float level;
+};
+// A peak must stand this far above the first bins outside its own main lobe, on both sides. A pure
+// Hann sine stands more than 31 dB above them; a local maximum of white noise almost never does.
+constexpr float kPeakProminenceDb = 25.f;
+// Search a few semitones around the pointer, and never less than the half-width of a Hann main lobe
+// plus half a bin, so a pointer anywhere on a sine's drawn lobe reaches its peak bin.
+constexpr double kPeakSearchSemitones = 3., kPeakSearchBins = 2.5;
+// Below this bin a sine's negative-frequency image reaches into its main lobe and biases a
+// two-bin estimate by tens of cents (37 c at 55 Hz), so the image is modelled and fitted there.
+constexpr std::size_t kImageFitBins = 8;
+
+// The periodic Hann window's transform at a fractional bin offset (unnormalised, N at zero).
+std::complex<double> hannKernel(double offset, double size) noexcept {
+    const auto dirichlet = [size](double d) {
+        const auto denominator = std::sin(std::numbers::pi * d / size);
+        if (std::abs(denominator) < 1e-12) return std::complex<double>{size, 0.};
+        // Not std::polar: its magnitude must not be negative, and this one changes sign.
+        const auto phase = -std::numbers::pi * d * (size - 1.) / size;
+        return std::complex<double>{std::cos(phase), std::sin(phase)} * (std::sin(std::numbers::pi * d) / denominator);
+    };
+    return .5 * dirichlet(offset) - .25 * dirichlet(offset - 1.) - .25 * dirichlet(offset + 1.);
+}
+
+// Least squares for a real sine at fractional bin `nu`, with unknown amplitude and phase, against
+// measured calibrated powers: |X_k|^2 = u * (s_k - 2 Re(e^{2i phi} c_k)), u = A^2. For one phase u
+// is closed form; the phase is searched. (Fitting u cos 2phi and u sin 2phi as free linear terms
+// does not work: every c_k carries nearly the same phase, so those two columns are collinear and
+// the system is singular.) Returns the residual and u.
+std::pair<double, double> fitRealSine(std::span<const float> bins, std::size_t first, std::size_t last,
+                                      double nu, double size, double gain) noexcept {
+    constexpr std::size_t capacity = 8;
+    std::array<double, capacity> own{}, powers{};
+    std::array<std::complex<double>, capacity> cross{};
+    const auto half = static_cast<std::size_t>(size) / 2;
+    std::size_t count = 0;
+    for (auto k = first; k <= last && count < capacity; ++k, ++count) {
+        // Interior bins carry 2 / sum(w); DC and Nyquist half of that (dsp::Spectrum::analyse).
+        const auto scale = (k == 0 || k == half ? 1. : 2.) / (size * gain) * .5;
+        const auto a = hannKernel(static_cast<double>(k) - nu, size) * scale;
+        const auto b = hannKernel(static_cast<double>(k) + nu, size) * scale;
+        own[count] = std::norm(a) + std::norm(b);
+        cross[count] = a * std::conj(b);
+        const auto magnitude = std::pow(10., static_cast<double>(bins[k]) / 20.);
+        powers[count] = magnitude * magnitude;
+    }
+    const auto atPhase = [&](double twoPhi) {
+        const std::complex<double> turn{std::cos(twoPhi), std::sin(twoPhi)};
+        std::array<double, capacity> model{};
+        double along = 0., norm = 0.;
+        for (std::size_t i = 0; i < count; ++i) {
+            model[i] = own[i] - 2. * (turn * cross[i]).real();
+            along += model[i] * powers[i];
+            norm += model[i] * model[i];
+        }
+        const auto power = norm > 0. ? std::max(0., along / norm) : 0.;
+        double residual = 0.;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto error = power * model[i] - powers[i];
+            residual += error * error;
+        }
+        return std::pair{std::isfinite(residual) ? residual : std::numeric_limits<double>::infinity(), power};
+    };
+    constexpr int steps = 32;
+    const auto step = 2. * std::numbers::pi / steps;
+    int bestStep = 0;
+    double bestResidual = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < steps; ++i)
+        if (const auto r = atPhase(step * i).first; r < bestResidual) { bestResidual = r; bestStep = i; }
+    // The phase is periodic, so the bracket may run past either end.
+    auto a = step * (bestStep - 1), b = step * (bestStep + 1);
+    const auto golden = (std::sqrt(5.) - 1.) * .5;
+    for (int i = 0; i < 30; ++i) {
+        const auto m1 = b - golden * (b - a), m2 = a + golden * (b - a);
+        if (atPhase(m1).first < atPhase(m2).first) b = m2; else a = m1;
+    }
+    return atPhase((a + b) * .5);
+}
+
+// The nearest clear spectral peak to the pointer in one displayed column of calibrated dBFS bins
+// from a periodic Hann analysis, refined between bins. Its frequency, and its level corrected for
+// the window's scalloping, are those of the sine that would produce it.
+std::optional<SpectralPeak> spectralPeakNear(std::span<const float> bins, double sampleRate, std::int32_t fftSize,
+                                             double pointerHz) noexcept {
+    if (fftSize < 16 || !std::isfinite(sampleRate) || sampleRate <= 0. || !std::isfinite(pointerHz) ||
+        bins.size() != static_cast<std::size_t>(fftSize / 2 + 1)) return std::nullopt;
+    const auto size = static_cast<double>(fftSize);
+    const auto gain = dsp::coherentGain(dsp::Window::Hann, fftSize);
+    const auto half = bins.size() - 1;
+    const auto linear = [&](std::size_t k) {
+        // Raw-transform proportional magnitude: DC and Nyquist were calibrated at half.
+        return std::pow(10., static_cast<double>(bins[k]) / 20.) * (k == 0 || k == half ? 2. : 1.);
+    };
+    const auto pointerBin = pointerHz * size / sampleRate;
+    const auto spread = std::exp2(kPeakSearchSemitones / 12.);
+    const auto low = std::min(pointerBin / spread, pointerBin - kPeakSearchBins);
+    const auto high = std::max(pointerBin * spread, pointerBin + kPeakSearchBins);
+    if (high < 1. || low > static_cast<double>(half - 1)) return std::nullopt;
+    const auto first = static_cast<std::size_t>(std::max(1., std::ceil(low)));
+    const auto last = static_cast<std::size_t>(std::min(static_cast<double>(half - 1), std::floor(high)));
+    std::optional<SpectralPeak> best;
+    double bestDistance = 0.;
+    for (auto k = first; k <= last; ++k) {
+        const auto level = bins[k];
+        // Strict on the left so a flat DC skirt (bins 0 and 1 equal) is not a pitch.
+        if (!(level > bins[k - 1] && level >= bins[k + 1]) || !(level >= floorDb)) continue;
+        // Two-bin estimate, exact for one complex exponential under a Hann window (Grandke):
+        // |X(k+1)| / |X(k)| = (1 + d) / (2 - d). DC is never the partner bin: it holds the
+        // sine's negative-frequency image too.
+        const auto centre = linear(k), left = k > 1 ? linear(k - 1) : 0., right = linear(k + 1);
+        const auto ratio = std::max(left, right) / centre;
+        const auto offset = (2. * ratio - 1.) / (1. + ratio);
+        auto nu = static_cast<double>(k) + (right >= left ? offset : -offset);
+        auto peakDb = static_cast<double>(level) -
+            20. * std::log10(std::abs(hannKernel(nu - static_cast<double>(k), size)) / (size * .5));
+        if (k <= kImageFitBins) {
+            const auto fitFirst = k > 2 ? k - 2 : std::size_t{0};
+            const auto fitLast = std::min(half, std::max(k + 2, fitFirst + 4));
+            const auto residual = [&](double at) { return fitRealSine(bins, fitFirst, fitLast, at, size, gain).first; };
+            // Grid then golden section, both within half a bin of the two-bin estimate.
+            constexpr int steps = 20;
+            const auto from = std::max(.05, nu - .5), to = nu + .5, step = (to - from) / steps;
+            int bestStep = 0;
+            double bestResidual = std::numeric_limits<double>::infinity();
+            for (int i = 0; i <= steps; ++i)
+                if (const auto r = residual(from + step * i); r < bestResidual) { bestResidual = r; bestStep = i; }
+            auto a = from + step * std::max(0, bestStep - 1), b = from + step * std::min(steps, bestStep + 1);
+            const auto golden = (std::sqrt(5.) - 1.) * .5;
+            for (int i = 0; i < 40; ++i) {
+                const auto m1 = b - golden * (b - a), m2 = a + golden * (b - a);
+                if (residual(m1) < residual(m2)) b = m2; else a = m1;
+            }
+            const auto fitted = (a + b) * .5;
+            if (const auto [error, power] = fitRealSine(bins, fitFirst, fitLast, fitted, size, gain);
+                std::isfinite(error) && power > 0.) {
+                nu = fitted;
+                peakDb = 10. * std::log10(power);
+            }
+        }
+        // The first bins outside the main lobe (nu +- 2 bins) on each side. Below bin 1 the
+        // negative-frequency image owns the left side, so only the right is asked.
+        const auto outerLeft = std::floor(nu - 2.), outerRight = std::ceil(nu + 2.);
+        if (outerLeft >= 1. && peakDb - static_cast<double>(bins[static_cast<std::size_t>(outerLeft)]) < kPeakProminenceDb)
+            continue;
+        if (outerRight <= static_cast<double>(half) &&
+            peakDb - static_cast<double>(bins[static_cast<std::size_t>(outerRight)]) < kPeakProminenceDb) continue;
+        const auto distance = std::abs(static_cast<double>(k) - pointerBin);
+        if (!best || distance < bestDistance || (distance == bestDistance && peakDb > static_cast<double>(best->level))) {
+            best = SpectralPeak{nu * sampleRate / size, static_cast<float>(peakDb)};
+            bestDistance = distance;
+        }
+    }
+    return best;
 }
 } // namespace
 
@@ -1541,8 +1706,10 @@ void SharedSpectrumView::updateSpectrumCursorInput() {
 }
 juce::String SharedSpectrumView::SpectrumCursorReading::text(bool showTime) const {
     const auto note = filled_spectrum::noteAt(frequency);
-    auto reading = juce::String(frequency, 1) + " Hz   " + note.name + juce::String(note.octave) +
-        (note.cents >= 0 ? " +" : " ") + juce::String(note.cents) + "c   " + juce::String(level, 1) + " dBFS";
+    auto reading = juce::String(frequency, 1) + " Hz   " +
+        (noPeak ? juce::String("no peak") : note.name + juce::String(note.octave) +
+                      (note.cents >= 0 ? " +" : " ") + juce::String(note.cents) + "c") +
+        "   " + juce::String(level, 1) + " dBFS";
     if (showTime && time) {
         const auto milliseconds = 1000. * (static_cast<double>(time->sample) / time->sampleRate);
         reading << (time->heard ? "   Heard " : "   Capture ") << static_cast<juce::int64>(time->sample)
@@ -1564,7 +1731,7 @@ SharedSpectrumView::spectrumCursorReading(juce::Point<float> point) const noexce
     const auto frequency = std::min(axis.highHz, axis.lowHz * std::exp(static_cast<double>(x) * axis.logWidth));
     if (frequency > shown_->sampleRate * .5) return std::nullopt;
     const auto db = static_cast<float>(axis.topDb) - y * static_cast<float>(axis.topDb - axis.bottomDb);
-    return SpectrumCursorReading{frequency, db, std::nullopt};
+    return SpectrumCursorReading{frequency, db, std::nullopt, false};
 }
 std::optional<SharedSpectrumView::SpectrumCursorReading>
 SharedSpectrumView::spectrogramCursorReading(juce::Point<float> point, juce::Rectangle<float> plot) const noexcept {
@@ -1589,7 +1756,14 @@ SharedSpectrumView::spectrogramCursorReading(juce::Point<float> point, juce::Rec
     // Monitoring can fill several columns at one stopped transport position.
     // The capture sequence still records where those samples entered the tap.
     const auto sample = shown_->advancing ? found->firstStamp : found->firstSequence;
-    return SpectrumCursorReading{frequency, peak, SpectrumCursorReading::Time{sample, raster_->sampleRate, shown_->advancing}};
+    const SpectrumCursorReading::Time time{sample, raster_->sampleRate, shown_->advancing};
+    // The expanded view reads the cell under its crosshair. The Info box reads the sound: the
+    // nearest clear peak in the same displayed column, or, without one, the cell with no note.
+    if (!compact_) return SpectrumCursorReading{frequency, peak, time, false};
+    if (shown_->request.window == dsp::Window::Hann)
+        if (const auto located = spectralPeakNear(*found->binsDbfs, raster_->sampleRate, raster_->fftSize, frequency))
+            return SpectrumCursorReading{located->frequency, located->level, time, false};
+    return SpectrumCursorReading{frequency, peak, time, true};
 }
 void SharedSpectrumView::mouseEnter(const juce::MouseEvent &event) { mouseMove(event); }
 void SharedSpectrumView::mouseMove(const juce::MouseEvent &event) {

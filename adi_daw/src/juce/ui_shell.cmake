@@ -183,11 +183,26 @@ if(ADI_WITH_JUCE)
         ICON_BIG "${adi_program_icon}"
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "ADI uses audio input to record audio tracks."
-        # A build signed with the hardened runtime (codesign --options runtime, or Xcode) must carry
-        # audio-input, or macOS refuses the microphone without asking. JUCE writes the entitlements to
-        # adi_app_artefacts/JuceLibraryCode/adi_app.entitlements; sign with --entitlements that file.
+        # The hardened runtime's exceptions ADI needs, as a host of other makers' plug-ins:
+        #   device.audio-input: without it macOS refuses the microphone without asking.
+        #   cs.disable-library-validation: ADI loads VST3 and CLAP plug-ins into its own process;
+        #     they are signed by their makers, not by ADI's team, and library validation would refuse
+        #     every one of them.
+        #   cs.allow-unsigned-executable-memory: a plug-in that writes code to memory and makes it
+        #     executable without MAP_JIT, as LuaJIT does as Surge XT builds it (its formula modulator,
+        #     so ADI-Surge too) and as some copy protection does.
+        #   cs.allow-jit: a plug-in that compiles code into MAP_JIT memory.
+        # ADI's own code needs neither JIT entitlement; it asks for them only for the plug-ins it hosts.
+        # JUCE writes these to <build>/adi_app_artefacts/JuceLibraryCode/adi_app.entitlements. The Xcode
+        # generator signs with that file by itself. Other generators only sign ad hoc, so whoever signs
+        # the bundle passes the file: codesign --force --timestamp --options runtime --entitlements
+        # <that file> --sign "Developer ID Application: <team>" ADI.app (before notarising). Signing with
+        # --options runtime but without --entitlements gives a build with no microphone and no plug-ins.
         HARDENED_RUNTIME_ENABLED TRUE
         HARDENED_RUNTIME_OPTIONS com.apple.security.device.audio-input
+                                 com.apple.security.cs.disable-library-validation
+                                 com.apple.security.cs.allow-unsigned-executable-memory
+                                 com.apple.security.cs.allow-jit
         # macOS 15+ asks before Ableton Link or the plug-in server browse reach the local network.
         PLIST_TO_MERGE "<plist><dict><key>NSLocalNetworkUsageDescription</key><string>ADI uses the local network for Ableton Link and to find plug-in servers.</string></dict></plist>")
     set(_adi_starter_drums "${CMAKE_CURRENT_SOURCE_DIR}/content/starter-drums")
@@ -200,10 +215,18 @@ if(ADI_WITH_JUCE)
         add_test(NAME adi_ui_local_network_usage_tests
             COMMAND /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription"
                 "$<TARGET_BUNDLE_CONTENT_DIR:adi_app>/Info.plist")
+        # The microphone and, in the same file, the three that let other makers' plug-ins load under
+        # the hardened runtime (HARDENED_RUNTIME_OPTIONS above): each prints true, in this order. Still
+        # one test, so the window tests' CI filter keeps its name and count.
         add_test(NAME adi_ui_audio_input_entitlement_tests
-            COMMAND /usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input"
+            COMMAND /usr/libexec/PlistBuddy
+                -c "Print :com.apple.security.device.audio-input"
+                -c "Print :com.apple.security.cs.disable-library-validation"
+                -c "Print :com.apple.security.cs.allow-unsigned-executable-memory"
+                -c "Print :com.apple.security.cs.allow-jit"
                 "${CMAKE_CURRENT_BINARY_DIR}/adi_app_artefacts/JuceLibraryCode/adi_app.entitlements")
-        set_tests_properties(adi_ui_audio_input_entitlement_tests PROPERTIES PASS_REGULAR_EXPRESSION "^true")
+        set_tests_properties(adi_ui_audio_input_entitlement_tests PROPERTIES
+            PASS_REGULAR_EXPRESSION "^true\ntrue\ntrue\ntrue")
     endif()
     if(WIN32)
         # SC-388: a sample at a path over 260 characters imports (where Windows allows long paths).
@@ -237,6 +260,15 @@ if(ADI_WITH_JUCE)
     add_test(NAME adi_ui_export_batch_midi_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
                 -DPROBE_EXPORT_BATCH=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    # ADR-0278 d4: Ctrl+S on a write-protected project opens Save As. The probe drives the real
+    # window with xdotool, so it runs on Linux under an X server (CI: xvfb-run, in ui.yml).
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+        add_test(NAME adi_ui_read_only_save_tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_read_only_save_probe.py"
+                    "$<TARGET_FILE:adi_app>" "$<TARGET_FILE:adi_ui_document_tests>")
+        set_tests_properties(adi_ui_read_only_save_tests PROPERTIES TIMEOUT 60)
+    endif()
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})
     endif()

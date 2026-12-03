@@ -170,7 +170,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Alt bends a fade's curve as on an automation line; there is no key for moving one clip's fade alone; in the fade editor a curve takes any number of points. ADR-0273 d3. State: in work (the sheets on main still show the older rules).
 - A fade is always applied while playing; writing fades into a new audio file is a separate command that keeps the original. ADR-0273 d4. State: in work.
 - Smooth Comp Edges: one command puts a short fade on every cut of a comp, a real crossfade where the audio allows, in one step of Undo. ADR-0273 d5. State: in work.
-- Auto Fades as Cubase's, off by default: three switches (fade in, fade out, crossfade), for the song or one track, applied in playback and never stored on a clip; a punch while recording has its own short crossfade. ADR-0273 d6. State: in work.
+- Auto Fades as Cubase's, off by default: three switches (fade in, fade out, crossfade), for the song or one track, applied in playback and never stored on a clip; a punch while recording has its own short crossfade. ADR-0273 d6. A track's box has a "Use the song's Auto Fades" button that returns the track to the song's setting, as Cubase's "Use Project Settings" (his "1a", 2 December; recorded in the next entry). State: in work.
 - Crossfades are never longer than the overlap, never made silently where clips only touch or stand apart, with one choice between equal power and equal gain; fade-in and fade-out lengths can be linked; separate commands remove a fade in or a fade out; fades can be copied and pasted, and the last fade repeated. ADR-0273 d7. State: in work.
 - Cubase's fade editor opens on a double-click. ADR-0203 d7, ADR-0272 d1. State: in work; deferred (DF-W63).
 - Every audio clip carries a volume curve as Cubase's event volume curve, drawn on the clip in the Arrangement, with the waveform redrawn as it will sound. ADR-0115 d1, ADR-0273 d8. State: in work (tracks chain); PLAN AU-07 still places it at M6 and is moved up by ADR-0273.
@@ -251,6 +251,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - ADI never silently discards committed audio, says what it could not recover, and states the longest loss after a crash as a number. ADR-0271 d14. State: planned in part (PD-06, CT-09); deferred (DF-E100) for the longest loss stated as a number.
 
 ## Editing and arrangement
+
+- A clip selected as a clip is its own colour, brighter, with a thin bright outline (sheet fades-1); a time selection over a clip keeps the selection colour behind its contents. ADR-0281 d1 (his answer). State: built.
 
 - After a clip is selected Play starts as Live's does: the title bar selects the whole clip and Play starts at its start; a click inside starts there. ADR-0280 d6. State: planned (SC-508).
 
@@ -483,6 +485,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - The Mix View's Align keeps its name; Live's Align Delay stays its own device. ADR-0269 d5. State: built.
 
 ## Mixer and routing
+
+- A Volume or send automation lane has a floor: a line from its bottom point is straight and heard as drawn; breakpoints are Live's round dots; Live's automation look is the target. ADR-0281 d2 to d4 (the lead's ruling, his to strike). State: built (d2, d3); planned (SC-513 to SC-519).
 
 - Every track has volume, pan, mute and solo, with Live's pan law by default and 5 ms ramps. ADR-0163 d1 to d4. State: built; the readings against Live deferred (AWAITING row 5).
 - A group is a folder and a bus at once, routed automatically, and the user can override it. ADR-0044 d1 to d4, ADR-0065. State: built.

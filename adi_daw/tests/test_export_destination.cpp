@@ -293,6 +293,58 @@ void rollbackWithoutExclusiveRename() {
               !hasStage(tmp.path()), "rollback restores the former export even when exclusive rename is unsupported");
 }
 
+std::error_code refuseHardLink(const fs::path&, const fs::path&) {
+    return std::make_error_code(std::errc::operation_not_supported);
+}
+
+void replacementWithoutHardLinks() {
+    // exFAT, FAT32 and many SMB shares refuse hard links. Replacing an export
+    // there still works, and a cancelled export still brings the old one back.
+    adi::ui::ExportDestinationHooks noLinks;
+    noLinks.createRecoveryLink = refuseHardLink;
+    for (const bool cancel : {true, false}) {
+        adi::test::TempDirectory tmp("export_destination", cancel ? "no-links-cancel" : "no-links-commit");
+        const auto target = tmp.path() / "Song.wav";
+        const auto trash = tmp.path() / "trash.wav";
+        write(target, "former export");
+        fs::last_write_time(target, fs::file_time_type::clock::now() - std::chrono::hours(3));
+        const auto mtime = fs::last_write_time(target);
+        const auto approved = confirmExportDestination(target);
+        std::vector jobs{exactJob(target)};
+        ExportDestinationTransaction delivery(tmp.path(), noLinks);
+        bool trashedConfirmed = false;
+        const bool prepared = !refused([&] {
+            delivery.prepare(jobs, approved, [&](const fs::path& path, const adi::media::FileRevision& revision) {
+                trashedConfirmed = approved.existing && revision == *approved.existing;
+                fs::rename(path, trash);
+                return true;
+            });
+        });
+        check(prepared && trashedConfirmed && !fs::exists(target) && contents(trash) == "former export",
+              "without hard links the former export still goes to Trash before rendering");
+        if (!prepared)
+            continue;
+        auto files = std::vector{staged(jobs.front(), "Song.wav", "new export")};
+        if (cancel) {
+            std::stop_source stop;
+            stop.request_stop();
+            check(refused([&] { (void)delivery.publish(files, stop.get_token()); }),
+                  "without hard links a cancelled export publishes nothing");
+            const auto warning = delivery.rollback();
+            check(warning.find("could not be restored") == warning.npos && contents(target) == "former export" &&
+                      !hasStage(tmp.path()),
+                  "without hard links Cancel restores the former export from its private copy");
+            check(fs::last_write_time(target) == mtime,
+                  "without hard links the restored export keeps its former modification time");
+        } else {
+            (void)delivery.publish(files);
+            check(delivery.commit() && contents(target) == "new export" && contents(trash) == "former export" &&
+                      !hasStage(tmp.path()),
+                  "without hard links a finished export replaces the former file");
+        }
+    }
+}
+
 void completionFormattingFailure() {
     adi::test::TempDirectory tmp("export_destination", "completion-failure");
     const auto target = tmp.path() / "Song.wav";
@@ -395,7 +447,14 @@ void occupiedDuringRender() {
     });
     write(target, "external replacement");
     auto files = std::vector{staged(jobs.front(), "Song.wav", "rendered bytes")};
-    check(refused([&] { (void)delivery.publish(files); }), "delivery refuses a path occupied during the render");
+    std::string why;
+    try {
+        (void)delivery.publish(files);
+    } catch (const std::exception& error) {
+        why = error.what();
+    }
+    check(why == "The export destination already exists: Song.wav.",
+          "delivery refuses a path occupied during the render, and names the file in the way");
     const auto warning = delivery.rollback();
     check(contents(target) == "external replacement" && warning.find("recovery copy") != warning.npos,
           "rollback keeps an external replacement and names the recoverable former file");
@@ -719,6 +778,7 @@ int main(int argc, char** argv) {
 #endif
     successfulReplacement();
     cancelledReplacementPreservesIdentity();
+    replacementWithoutHardLinks();
     completionFormattingFailure();
     completionBeforeCommit();
     refuseSymlinkReplacement();

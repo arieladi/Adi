@@ -202,6 +202,8 @@ class ExportPage final : public juce::Component {
     void paintVeil(juce::Graphics &);
     void seedBatch();
     void fillPresets();
+    bool refusePresetSave(); // the presets file could not be read: said, and true
+    std::string replacing_;  // the kept preset's name Save as new... asks to replace
     void showSide();
     std::unique_ptr<ExportAdvanced> advanced_;
     ExportPresets *presets_ = nullptr;
@@ -238,5 +240,11 @@ class AudioExportWindow final : public juce::DialogWindow {
     std::function<void()> onClose;
     void closeButtonPressed() override;
     bool keyPressed(const juce::KeyPress &) override;
+    // The page's own tooltips, plain: why a line cannot be ticked, said when the pointer rests on it. The
+    // app's tooltip window shows only icons' titles, and only in ADI's window.
+    const juce::TooltipWindow &tooltips() const noexcept { return *tooltips_; }
+
+  private:
+    std::unique_ptr<juce::TooltipWindow> tooltips_;
 };
 } // namespace adi::ui

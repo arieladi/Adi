@@ -2348,6 +2348,95 @@ void compactSpectrogramCursor() {
     root.removeFromDesktop();
 }
 
+// The director's test of 3 December: a pure sine on A read "252.4 Hz B2 +38c" with the pointer on
+// its line, because the readout gave the pointer row's frequency and one 1,024-point bin covers
+// many Log rows at low frequencies. The Info readout now locks to the sine's own peak.
+void compactSpectrogramPeakReadout() {
+    using Access = adi::ui::SharedSpectrumViewTestAccess;
+    constexpr int fft = 1024, hop = fft / 4, rows = 256, columns = 4;
+    constexpr float amplitude = .2f; // -13.98 dBFS, near the director's -14.1
+    const auto expectedDb = 20. * std::log10(static_cast<double>(amplitude));
+    // The bound reached: the image-aware fit below bin 9 and the Hann two-bin ratio above it
+    // read a pure sine within 0.015 cents (worst at 440 Hz, 48 kHz); 0.05 leaves margin for floats.
+    constexpr double centsBound = .05, levelBound = .05;
+    double worstCents = 0., worstLevel = 0.;
+    int readings = 0;
+    for (const double rate : {44100., 48000.}) {
+        const auto topHz = std::min(20000., rate * .5);
+        // The view maps pointer row y to this frequency (Raster::frequencyAt on the Log scale).
+        const auto rowHz = [&](int y) {
+            return 20. * std::pow(topHz / 20., 1. - (static_cast<double>(y) + .5) / rows);
+        };
+        for (const double hz : {55., 110., 220., 440., 1000., 5000.}) {
+            Fixture f;
+            f.tap = std::make_shared<ScopeTap>(rate, SharedAnalysis::kTapSeconds);
+            Root root;
+            root.setBounds(0, 0, 160, 290);
+            root.setVisible(true);
+            root.addToDesktop(0);
+            SharedSpectrumView info(true);
+            info.setMode(SharedSpectrumView::Mode::Spectrogram);
+            root.addAndMakeVisible(info);
+            info.setBounds(0, 0, 128, rows);
+            info.present(f.broker, 1);
+            info.frame();
+            // Four hops give four columns, each window starting at another phase of the sine.
+            std::vector<float> tone(static_cast<std::size_t>(fft + (columns - 1) * hop));
+            for (std::size_t i = 0; i < tone.size(); ++i)
+                tone[i] = amplitude * static_cast<float>(std::sin(2. * std::numbers::pi * hz * static_cast<double>(i) / rate + .7));
+            f.tap->write(tone.data(), tone.data(), static_cast<std::int32_t>(tone.size()), 0, true);
+            f.broker->pump();
+            info.frame();
+            const auto shown = info.snapshot();
+            check(shown && shown->request.fftSize == fft && shown->columns.size() == static_cast<std::size_t>(columns) && shown->sampleRate == rate,
+                  "the peak readout test uses the analyser's own 1,024-point columns at the source rate");
+            const auto toneBin = hz * fft / rate;
+            bool allLocked = true, sawBand = false;
+            for (int x = 128 - columns; x < 128; ++x) {
+                for (int y = 0; y < rows; ++y) {
+                    // The drawn band: rows whose frequency lies inside the sine's Hann main lobe.
+                    if (std::abs(rowHz(y) * fft / rate - toneBin) >= 2.) continue;
+                    sawBand = true;
+                    const auto reading = Access::pollCompactCursor(info, {static_cast<float>(x) + .5f, static_cast<float>(y) + .5f});
+                    if (!reading || reading->noPeak) { allLocked = false; continue; }
+                    ++readings;
+                    worstCents = std::max(worstCents, std::abs(1200. * std::log2(reading->frequency / hz)));
+                    worstLevel = std::max(worstLevel, std::abs(static_cast<double>(reading->level) - expectedDb));
+                }
+            }
+            if (!sawBand || !allLocked) std::printf("  band not locked: %.0f Hz sine at %.0f Hz\n", hz, rate);
+            check(sawBand && allLocked, "every pointer row on a sine's drawn band locks to its peak");
+            // Far from the sine (more than two octaves above it, or below it for 5 kHz), the
+            // column holds only the window's falling skirt: no peak and no note.
+            const auto farHz = hz < 2000. ? hz * 5. : hz / 5.;
+            int farRow = 0;
+            for (int y = 0; y < rows; ++y)
+                if (std::abs(std::log(rowHz(y) / farHz)) < std::abs(std::log(rowHz(farRow) / farHz))) farRow = y;
+            const auto far = Access::pollCompactCursor(info, {127.5f, static_cast<float>(farRow) + .5f});
+            const auto farText = far ? far->text(false) : juce::String{};
+            check(far && far->noPeak && std::abs(far->frequency / rowHz(farRow) - 1.) < 1e-9 &&
+                      farText.contains(" Hz   no peak   ") && !farText.contains("c   "),
+                  "a pointer far from any peak shows its own frequency with no note");
+            if (hz == 220.) {
+                // The director's pointer: the row that read 252.4 Hz.
+                int pointerRow = 0;
+                for (int y = 0; y < rows; ++y)
+                    if (std::abs(rowHz(y) - 252.4) < std::abs(rowHz(pointerRow) - 252.4)) pointerRow = y;
+                const auto reading = Access::pollCompactCursor(info, {127.5f, static_cast<float>(pointerRow) + .5f});
+                const auto text = reading ? reading->text(false) : juce::String{};
+                check(text.startsWith("220.0 Hz   A2 +0c   -14.0 dBFS"),
+                      "a 220 Hz sine under the director's 252 Hz pointer reads 220.0 Hz, A2, and its own level");
+            }
+            root.removeFromDesktop();
+        }
+    }
+    std::printf("compact spectrogram peak readout: %d readings, worst %.4f cents, worst level %.4f dB\n",
+                readings, worstCents, worstLevel);
+    check(readings > 0 && worstCents <= centsBound,
+          "sines at 55 Hz to 5 kHz read within 0.05 cents at 44.1 and 48 kHz from anywhere on their band");
+    check(worstLevel <= levelBound, "the locked readout gives the sine's own level, corrected for scalloping");
+}
+
 void classicScopeSurface() {
     using namespace adi::ui;
     using Trigger = adi::dsp::TriggeredScope::Trigger;
@@ -3112,7 +3201,7 @@ int main() {
           linkedMainMeter(); parkedMainLoudnessProjection();
           compactAnalyzerDock(); wordsMaskedInComparison(); paletteMenuTheme(); palettesAndFrozenRaster(); restartedRasterDomain();
           clearSpectrogramWhileWorkerAhead(); freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); filledSpectrumProjection(); thirdOctaveAndPeriodSurface(); colourWaveformSurface(); spectrumDetailScale(); spectrumExtendedScale();
-          spectrumDeviceScale(); spectrogramHistoryMotion(); spectrogramFrequencyScales(); spectrogramCursor(); compactSpectrogramCursor(); classicScopeSurface();
+          spectrumDeviceScale(); spectrogramHistoryMotion(); spectrogramFrequencyScales(); spectrogramCursor(); compactSpectrogramCursor(); compactSpectrogramPeakReadout(); classicScopeSurface();
           classicScopeUnchangedTrace(); mixAnalyserPages(); compareAndAveragePages(); compareHoldSurvivesInvalidA(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);

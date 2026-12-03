@@ -177,6 +177,69 @@ void evaluation() {
     check(allocations.load() == 0 && std::isfinite(sum), "fill and valueAt allocate nothing");
 }
 
+// --- a fader's floor (SPEC §6.3.3) -----------------------------------------------------------
+
+// The director's lane of 3 December: a breakpoint dragged to the foot of a Volume lane (silence,
+// -150 dB) and the next one at 0 dB, a second later. The lane draws its foot at -70 dB; the engine
+// played the segment linear in dB from -150, so the first 53 % of it stayed under -70 dB (on the
+// floor where it is drawn), then rose. It now plays the line the lane draws: -70 dB up to 0 dB.
+void faderFloor() {
+    rows::Model m;
+    add(m, laneRow(1, 1), {pt(0, -150.0), pt(1000000000, 0.0), pt(2000000000, -150.0)});
+    auto send = laneRow(2, 1, "routing");
+    send.paramRef = "gain_db";
+    add(m, send, {pt(0, -150.0), pt(1000000000, -12.0)});
+    rows::Routing route;
+    route.id = 7;
+    route.kind = "send";
+    route.srcKind = "track";
+    route.srcId = 1;
+    route.dstKind = "track";
+    route.dstId = 2;
+    m.routing.push_back(route);
+    auto pan = laneRow(3, 1);
+    pan.paramRef = "pan";
+    add(m, pan, {pt(0, -1.0), pt(1000000000, 1.0)});
+    auto device = laneRow(4, 1, "device");
+    device.paramRef = "12";
+    device.valueDomain = "normalized";
+    add(m, device, {pt(0, 0.0), pt(1000000000, 1.0)});
+    auto quiet = laneRow(5, 1);
+    add(m, quiet, {pt(0, -150.0), pt(1000000000, -90.0)});
+    AutomationProgram prog(m, 48000.0);
+    const auto* volume = prog.lane(1);
+    const auto* level = prog.lane(2);
+    check(prog.problems().empty() && volume && level && prog.lane(3) && prog.lane(4) && prog.lane(5),
+          "floor: the volume, send, pan, device and quiet lanes compile");
+    if (!volume || !level || !prog.lane(3) || !prog.lane(4) || !prog.lane(5)) return;
+    check(volume->laneFloor == kFaderFloorDb && level->laneFloor == kFaderFloorDb &&
+              prog.lane(3)->laneFloor == kNoFloor && prog.lane(4)->laneFloor == kNoFloor,
+          "floor: the volume and send lanes carry the fader's floor; pan and a device parameter none");
+
+    // Rising, then falling: on the straight line between -70 dB and 0 dB at every sample.
+    bool rising = true, falling = true;
+    for (std::int64_t k = 1; k < 48000; ++k) {
+        const double x = static_cast<double>(k) / 48000.0;
+        rising = rising && std::fabs(valueAt(*volume, k) - (-70.0 + 70.0 * x)) < 1e-9;
+        falling = falling && std::fabs(valueAt(*volume, 48000 + k) - (-70.0 * x)) < 1e-9;
+    }
+    check(valueAt(*volume, 0) == -150.0 && valueAt(*volume, 48000) == 0.0 && valueAt(*volume, 96000) == -150.0,
+          "floor: at the points the lane plays their stored values, silence at the foot");
+    check(rising && falling, "floor: from the foot the segment plays the straight line from -70 dB, both ways");
+    check(valueAt(*volume, 12000) == -52.5 && valueAt(*volume, 24000) == -35.0 && valueAt(*volume, 36000) == -17.5,
+          "floor: -52.5, -35 and -17.5 dB at a quarter, half and three quarters (were -112.5, -75, -37.5)");
+    check(valueAt(*level, 24000) == -41.0, "floor: a send's level rises from the floor too");
+    check(valueAt(*prog.lane(3), 12000) == -0.5 && valueAt(*prog.lane(4), 12000) == 0.25 &&
+              valueAt(*prog.lane(5), 24000) == -120.0,
+          "floor: pan, a device parameter and a segment wholly under the floor are unchanged");
+    std::vector<double> buf(96001);
+    fill(*volume, 0, 1, buf.size(), buf.data());
+    bool agree = true;
+    for (std::size_t k = 0; k < buf.size(); ++k)
+        agree = agree && buf[k] == valueAt(*volume, static_cast<std::int64_t>(k));
+    check(agree, "floor: fill plays the same line as valueAt");
+}
+
 // --- refusals ---------------------------------------------------------------------------
 
 void refusals() {
@@ -333,6 +396,7 @@ int main() {
     try {
         placement();
         evaluation();
+        faderFloor();
         refusals();
         notPlayedYet();
         throughTheStore();

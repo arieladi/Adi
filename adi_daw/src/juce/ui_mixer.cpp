@@ -2546,6 +2546,26 @@ void MixerPanel::paint(juce::Graphics &g) {
     g.fillRect(0, bottom, getWidth(), std::max(0, getHeight() - bottom - ArrangementView::kTimeRulerHeight));
     g.setColour(look::separator);
     g.fillRect(0, bottom, 2, getHeight() - bottom);
+    // Beside each track's "+ Insert Take Lane" button in the names' column, its key (the take lanes
+    // sheet, ADR-0247 d1).
+    {
+        const auto rows = geometry.rows(root.reader());
+        const auto foot = geometry.footStart(rows);
+        const auto band = rowsBand();
+        juce::Graphics::ScopedSaveState keep(g);
+        g.reduceClipRegion(0, band.getStart(), getWidth(), std::max(0, std::min(footY, band.getEnd()) - band.getStart()));
+        g.setColour(look::textDim);
+        g.setFont(look::font(look::fontSmall));
+        int y = top - geometry.scrollY;
+        for (std::size_t i = 0; i < foot; ++i) {
+            const auto &track = *rows[i].track;
+            y += geometry.rowHeight(track);
+            if (geometry.heightFor(track.id) > 0 && geometry.hasTakeLaneFooter(track))
+                g.drawText(TrackHeaderList::kInsertTakeLaneKey, 8, y - ArrangementGeometry::takeLaneFooterHeight,
+                           std::max(0, getWidth() - 12), ArrangementGeometry::takeLaneFooterHeight,
+                           juce::Justification::centredLeft, true);
+        }
+    }
     paintTop(g);
 }
 void MixerPanel::paintTop(juce::Graphics &g) const {

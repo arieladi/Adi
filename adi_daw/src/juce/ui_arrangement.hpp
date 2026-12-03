@@ -170,6 +170,9 @@ class TrackHeaderList final : public juce::Component,
     bool focusSelected();
     bool keyStateChanged(bool) override;
     void focusGained(FocusChangeType) override { repaint(); }
+    // The focus frame on a track's title or a take lane's header shows only when the keyboard
+    // brought the focus there (Esc); a click never draws it (the director, 2 December).
+    bool keyboardFocus_ = false;
     // Rename (Ctrl/Cmd+R, the Edit menu): edit this track's name in its title bar.
     bool beginRename(std::int64_t track, bool selectTrack = true);
     std::int64_t renaming() const noexcept { return renaming_; }
@@ -229,8 +232,17 @@ class TrackHeaderList final : public juce::Component,
     juce::PopupMenu automationChooserMenu(std::int64_t track, bool device);
     juce::Rectangle<int> automationLaneButtonBox(std::int64_t track, std::uint32_t depth, int top,
                                                  bool add) const noexcept;
+    // The take lanes' switch, on the header's second line (the take lanes sheet, ADR-0247 d1), and
+    // how far it moves the header's choosers down: nothing on a track without one.
+    static constexpr int kTakeSwitchTop = 20, kTakeSwitchHeight = 14;
     juce::Rectangle<int> takeLaneToggleBox(const engine::TrackNode &, std::uint32_t depth, int top) const noexcept;
+    int takeSwitchRow(const engine::TrackNode &, std::uint32_t depth) const noexcept;
     juce::Rectangle<int> takeLaneInsertBox(std::uint32_t depth, int top) const noexcept;
+#if JUCE_MAC
+    static constexpr const char *kInsertTakeLaneKey = "Shift + Option + T";
+#else
+    static constexpr const char *kInsertTakeLaneKey = "Shift + Alt + T";
+#endif
     juce::Rectangle<int> automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept;
     // The bands drawn at most: deeper groups share the last one's place.
     static constexpr std::uint32_t kMaxBands = 16;
@@ -311,6 +323,7 @@ class ArrangementCanvas final : public juce::Component,
     // The lane whose envelope line, as drawn, passes within a few pixels of a point (A14).
     std::optional<LaneBody> automationLineAt(juce::Point<float>) const;
     const std::optional<AutomationPick> &chosenAutomationPoint() const noexcept { return chosenPoint_; }
+    const std::optional<AutomationPick> &hoveredAutomationPoint() const noexcept { return hoveredPoint_; }
     bool isInterestedInFileDrag(const juce::StringArray &) override;
     void fileDragEnter(const juce::StringArray &, int, int) override;
     void fileDragMove(const juce::StringArray &, int, int) override;
@@ -347,6 +360,8 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    // The width of the outline round a clip selected as a clip (the fades sheet's 1.4).
+    static constexpr float kPickedOutline = 1.4f;
     bool canToggleSelectedClipVolumeCurve() const;
     bool toggleSelectedClipVolumeCurve();
     bool clipVolumeCurveVisible(std::int64_t clip) const { return visibleClipVolumeCurves_.contains(clip); }
@@ -397,6 +412,10 @@ class ArrangementCanvas final : public juce::Component,
         friend bool operator==(const FadeHandle &, const FadeHandle &) = default;
     };
     std::optional<FadeHandle> fadeHandleAt(int x, int y) const;
+    // Which fade of an audio clip's a point is on: within a few pixels of its drawn line or of one of
+    // its handles. A double-click there opens the fade editor; elsewhere on the clip, the Clip View.
+    static constexpr float kFadeLineHitPixels = 4.f;
+    std::optional<bool> fadeLineAt(juce::Point<float>) const; // true: the fade in; false: the fade out
     // Where a handle is drawn, for its clip; nothing when the handle is not shown.
     std::optional<juce::Point<float>> fadeHandlePoint(const FadeHandle &) const;
     // The handle being dragged, and the fade it would set; none when no handle is.
@@ -433,6 +452,7 @@ class ArrangementCanvas final : public juce::Component,
     const juce::String &automationValueReadout() const noexcept { return automationValueReadout_; }
     void resetAutomationValueInput();
     void cancelAutomationAddDrag();
+    bool dropPreviewShown() const noexcept { return !dropPreview_.bounds.isEmpty(); }
 
   private:
     void clearReleasedFadeHandles();
@@ -465,6 +485,8 @@ class ArrangementCanvas final : public juce::Component,
         double tensionFrom = 0, bendSign = 1;
         float fromY = 0, drawnX = 0;
         bool added = false, changed = false, cancelled = false;
+        bool drawing = false; // a freehand stroke begun: the pointer has moved past the drag threshold
+        juce::ModifierKeys pressMods; // the press's keys and button, for a Ctrl/Cmd+click let go unmoved
         std::vector<std::pair<double, double>> drawn; // frame and dB, freehand
         // A line move across the selection: each selected audio clip's line, the level under the press,
         // and the selection's place in time for the Shift grading.
@@ -481,6 +503,17 @@ class ArrangementCanvas final : public juce::Component,
     };
     std::optional<CurveDrag> curveDrag_;
     bool curvePress_ = false;
+    bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
+    bool clipMoveStarted_ = false; // a clip press has moved past the drag threshold: the clips follow
+    // The point the last click on the line added, while nothing has been committed since: the second
+    // click of a double-click there takes it back instead of deleting it as a second step.
+    struct CurveAdd {
+        std::int64_t clip = 0;
+        double sourceFrame = 0;
+        std::int64_t txn = 0; // the step that added it, while it is the one Undo would take back
+    };
+    std::optional<CurveAdd> lastCurveAdd_;
+    std::int64_t undoHeadTxn() const;
     // The curve's frames under the clip's columns and its mapping of level to height, as painted.
     struct CurveView {
         float left = 0, right = 0, top = 0, bottom = 0, unity = 0;
@@ -749,6 +782,9 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationCurveDrag> automationCurveDrag_;
     void commitAutomationCurve(const AutomationPick &left, std::uint64_t right, std::uint8_t shape, float tension);
     std::optional<AutomationPick> pointDrag_, chosenPoint_;
+    // The breakpoint under the pointer, drawn in Live's hover look (a lighter blue dot).
+    std::optional<AutomationPick> hoveredPoint_;
+    void hoverAutomationPoint(std::optional<AutomationPick>);
     enum class AutomationPointClick { None, Delete, Select };
     AutomationPointClick automationPointClick_ = AutomationPointClick::None;
     bool suppressAutomationDoubleClick_ = false, ignoringAutomationClick_ = false;
@@ -890,7 +926,7 @@ class ArrangementPlayhead final : public juce::Component {
 class AutoFadesPanel final : public juce::Component {
   public:
     AutoFadesPanel(AdiRootComponent &, std::optional<std::int64_t> scope);
-    static constexpr int kWidth = 830, kHeight = 90;
+    static constexpr int kWidth = 788, kHeight = 90;
     void paint(juce::Graphics &) override;
     void resized() override;
     // What the store holds for this scope now, into the controls.
@@ -934,7 +970,7 @@ class FadeEditorPanel final : public juce::Component {
   public:
     FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in,
                     std::optional<std::int64_t> pointer = std::nullopt);
-    static constexpr int kWidth = 1096, kHeight = 646;
+    static constexpr int kWidth = 1096, kHeight = 464, kTabsTop = 12;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
@@ -952,8 +988,10 @@ class FadeEditorPanel final : public juce::Component {
     // Where a point of the curve in hand is drawn, and the curve's height at a place along it.
     juce::Point<float> pointOnScreen(const engine::FadeShapePoint &) const;
     float lineY(float x) const;
-    juce::Rectangle<float> curveArea() const noexcept { return {16.f, 80.f, 700.f, 330.f}; }
-    bool done(); // write the fade; false when nothing could be
+    juce::Rectangle<float> curveArea() const noexcept { return {16.f, 48.f, 700.f, 330.f}; }
+    // Write what changed on either side (its curve, its length), or the crossfade, in one step of Undo;
+    // nothing when nothing changed. False when nothing could be written.
+    bool done();
     std::size_t clipCount() const noexcept { return clips_.size(); }
     juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, crossfadeTab{"Crossfade"}, cancel{"Cancel"},
         doneButton{"Done"};
@@ -1008,10 +1046,21 @@ class FadeEditorPanel final : public juce::Component {
     std::vector<std::int64_t> clips_;
     std::int64_t pointer_ = 0;
     bool in_ = true, crossfade_ = false;
-    engine::FadeShape shape_, startShape_;
-    // The length typed, in its unit (beats or ms); 0 until one is.
+    engine::FadeShape shape_; // the side shown, as edited
+    // The length typed for the side shown, in its unit (beats or ms); 0 until one is.
     double typedLength_ = 0;
     bool lengthTyped_ = false, beats_ = false;
+    // Each side as the editor opened on it, and as edited so far (the side shown is in shape_ and the
+    // length fields above): both kept while the editor is open, Done writing every side that changed.
+    struct SideEdit {
+        engine::FadeShape start, shape;
+        double typedLength = 0;
+        bool lengthTyped = false, beats = false;
+    };
+    std::array<SideEdit, 2> sideEdits_{};
+    bool opened_ = false;
+    void keepSide();          // the side shown into sideEdits_
+    void restoreSide(bool in); // a side's edits back into the fields of the side shown
     // The text the Length box was last given: leaving the box with it unchanged types nothing.
     juce::String lengthShown_;
     // The Crossfade tab: the pairs that overlap (the first is drawn), whether some only touch, the two

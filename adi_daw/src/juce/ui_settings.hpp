@@ -35,6 +35,7 @@ class SettingRow final : public juce::Component, public juce::SettableTooltipCli
     std::unique_ptr<juce::TextButton> pathPicker_;
     const bool available_;
     bool keyFocus_ = false;
+    bool clickFocus_ = false; // the control has the focus a click gave it
 };
 // A page's head that holds some of its page's settings among its own controls, where Live has them
 // (the Audio page's Driver Error Compensation among the latencies, Live 11's Preferences). The row

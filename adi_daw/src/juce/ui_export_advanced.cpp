@@ -223,9 +223,15 @@ void ExportFormatCards::mouseDown(const juce::MouseEvent &e) {
     }
 }
 // --- ExportNameChips ---------------------------------------------------------------------------------------
-const std::vector<ExportNamePart::Kind> &ExportNameChips::addable() {
+std::vector<ExportNamePart::Kind> ExportNameChips::addable() const {
     using K = ExportNamePart::Kind;
-    static const std::vector<K> kinds{K::Date, K::Tempo, K::Key, K::Number, K::Format, K::Preset};
+    // Song, Part and Track first, each while the name lacks it (a click took it out, and the refusals ask
+    // for it back); then the sheet's six, which can be added again.
+    std::vector<K> kinds;
+    for (const auto kind : {K::Song, K::Part, K::Track})
+        if (std::none_of(pattern_.begin(), pattern_.end(), [kind](const ExportNamePart &p) { return p.kind == kind; }))
+            kinds.push_back(kind);
+    kinds.insert(kinds.end(), {K::Date, K::Tempo, K::Key, K::Number, K::Format, K::Preset});
     return kinds;
 }
 void ExportNameChips::setPattern(std::vector<ExportNamePart> pattern) {
@@ -248,8 +254,9 @@ juce::Rectangle<int> ExportNameChips::chipArea(std::size_t index) const {
 }
 juce::Rectangle<int> ExportNameChips::addArea(std::size_t index) const {
     int x = 30;
-    for (std::size_t i = 0; i < addable().size(); ++i) {
-        const int w = 14 + static_cast<int>(std::lround(static_cast<double>(std::strlen(exportTokenName(addable()[i]))) * 6.2));
+    const auto kinds = addable();
+    for (std::size_t i = 0; i < kinds.size(); ++i) {
+        const int w = 14 + static_cast<int>(std::lround(static_cast<double>(std::strlen(exportTokenName(kinds[i]))) * 6.2));
         if (i == index)
             return {x, 27, w, 18};
         x += w + 4;
@@ -280,11 +287,12 @@ void ExportNameChips::clickPart(std::size_t index) {
 }
 void ExportNameChips::clickAdd(std::size_t index) {
     using K = ExportNamePart::Kind;
-    if (index >= addable().size())
+    const auto kinds = addable();
+    if (index >= kinds.size())
         return;
     if (!pattern_.empty())
         pattern_.push_back({K::Text, "_"});
-    pattern_.push_back({addable()[index], {}});
+    pattern_.push_back({kinds[index], {}});
     repaint();
     if (onChange)
         onChange();
@@ -308,7 +316,8 @@ void ExportNameChips::paint(juce::Graphics &g) {
     g.setFont(look::font(look::fontCaption));
     g.setColour(look::textFaint);
     g.drawText("Add:", 0, 27, 28, 18, juce::Justification::centredLeft, false);
-    for (std::size_t i = 0; i < addable().size(); ++i) {
+    const auto kinds = addable();
+    for (std::size_t i = 0; i < kinds.size(); ++i) {
         const auto r = addArea(i).toFloat();
         g.setColour(look::group);
         g.fillRoundedRectangle(r, 9.f);
@@ -316,7 +325,7 @@ void ExportNameChips::paint(juce::Graphics &g) {
         g.drawRoundedRectangle(r.reduced(0.5f), 9.f, 1.f);
         g.setFont(look::font(look::fontSmall));
         g.setColour(look::textDim);
-        g.drawText(exportTokenName(addable()[i]), r, juce::Justification::centred, false);
+        g.drawText(exportTokenName(kinds[i]), r, juce::Justification::centred, false);
     }
 }
 void ExportNameChips::mouseDown(const juce::MouseEvent &e) {
@@ -325,7 +334,7 @@ void ExportNameChips::mouseDown(const juce::MouseEvent &e) {
     for (std::size_t i = 0; i < pattern_.size(); ++i)
         if (chipArea(i).contains(e.getPosition()))
             return clickPart(i);
-    for (std::size_t i = 0; i < addable().size(); ++i)
+    for (std::size_t i = 0, count = addable().size(); i < count; ++i)
         if (addArea(i).contains(e.getPosition()))
             return clickAdd(i);
 }

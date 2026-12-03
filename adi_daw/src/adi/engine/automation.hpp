@@ -9,7 +9,8 @@
 //   * One lane per arrangement lane: owner 'track' or 'device', and the
 //     arrangement stream plus clip overlays. Arrangement points are in samples: time_base 0 through
 //     the tempo map, 1 from nanoseconds. Values stay in the lane's
-//     value_domain.
+//     value_domain. A fader's lane evaluates a segment from its floor up
+//     (SPEC §6.3.3), so what it plays is the line the lane draws.
 //   * An arrangement with a bad point refuses its whole lane; a bad clip stream
 //     refuses that overlay. Both report named problems and keep no partial stream.
 //   * valueAt is O(log n); fill writes `count` values at a stride into the
@@ -65,6 +66,7 @@ struct AutomationLaneProgram {
     std::string valueDomain;
     bool enabled = true;
     double defaultValue = 0.0;
+    double laneFloor = kNoFloor;       ///< automationFloor: a fader's lane runs from -70 dB (SPEC §6.3.3)
     std::vector<PlacedPoint> points;   ///< by sample; equal samples are a step
     std::shared_ptr<const AutomationClock> clipClock;
     std::vector<ClipEnvelope> clipEnvelopes;

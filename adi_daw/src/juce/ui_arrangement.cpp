@@ -5,6 +5,7 @@
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/history.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "adi/engine/audio_recording.hpp"
@@ -520,13 +521,9 @@ void ScrubArea::paint(juce::Graphics &g) {
             const auto box = locatorBox(l);
             if (box.getRight() < 0 || box.getX() > static_cast<float>(getWidth()))
                 continue;
+            // The selected one is lit in the selection's colour, whatever colour it has of its own.
             const bool lit = l.id == view.selectedLocator;
-            if (l.colour) {
-                const auto colour = look::paletteColour(*l.colour);
-                g.setColour(lit ? colour.brighter(.25f) : colour);
-            } else {
-                g.setColour(lit ? look::selection : look::marker);
-            }
+            g.setColour(lit ? look::selection : l.colour ? look::paletteColour(*l.colour) : look::marker);
             g.fillRect(box);
             g.setColour(look::separator);
             g.drawRect(box, 1.5f);
@@ -773,6 +770,10 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
                     if (safe != nullptr)
                         safe->recolourLocator(id, colour);
                 }, locator->colour.value_or(-1)), nullptr, "Colour");
+                out.addItem("No Colour", locator->colour.has_value(), false, [safe, id = locator->id] {
+                    if (safe != nullptr)
+                        safe->recolourLocator(id, -1);
+                });
             }
         }
     }
@@ -800,9 +801,15 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
 void ScrubArea::recolourLocator(std::int64_t id, std::int64_t colour) {
     if (const auto current = view.root.current()) {
         const auto locators = locatorsOf(*current);
-        if (const auto *locator = locatorById(locators, id); locator != nullptr && locator->colour != colour)
-            if (view.root.submitEdit("marker.setColor", {{"id", id}, {"color", colour}}, "Change Locator Color"))
-                repaint();
+        // A colour below zero takes the locator's colour away: the op without one clears it.
+        const auto *locator = locatorById(locators, id);
+        if (locator == nullptr || (colour < 0 ? !locator->colour.has_value() : locator->colour == colour))
+            return;
+        Payload payload{{"id", id}};
+        if (colour >= 0)
+            payload["color"] = colour;
+        if (view.root.submitEdit("marker.setColor", std::move(payload), "Change Locator Color"))
+            repaint();
     }
 }
 void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
@@ -2083,6 +2090,18 @@ bool ArrangementView::copyTakeSelectionToMain(std::optional<std::int64_t> wholeA
         toggleTakeAudition(selected.track, active->second);
     return true;
 }
+namespace {
+// An Auto Fades length as its field shows it: as typed, to a thousandth of a millisecond, without
+// trailing zeros, so the text read back is the value kept.
+juce::String autoFadeLengthText(double milliseconds) {
+    auto text = juce::String(milliseconds, 3);
+    while (text.endsWithChar('0'))
+        text = text.dropLastCharacters(1);
+    if (text.endsWithChar('.'))
+        text = text.dropLastCharacters(1);
+    return text + " ms";
+}
+} // namespace
 AutoFadesPanel::AutoFadesPanel(AdiRootComponent &root, std::optional<std::int64_t> scope)
     : root_(root), track_(scope) {
     // Each switch writes its own field and leaves the other two as they are.
@@ -2132,12 +2151,11 @@ void AutoFadesPanel::refresh() {
         settings_ = {};
         own_ = false;
     }
-    const auto ms = [](double value) { return juce::String(value, value == std::floor(value) ? 0 : 1) + " ms"; };
     fadeInSwitch.setToggleState(settings_.fadeIn, juce::dontSendNotification);
     fadeOutSwitch.setToggleState(settings_.fadeOut, juce::dontSendNotification);
     crossfadeSwitch.setToggleState(settings_.crossfade, juce::dontSendNotification);
-    in.setText(ms(settings_.inMilliseconds), false);
-    out.setText(ms(settings_.outMilliseconds), false);
+    in.setText(autoFadeLengthText(settings_.inMilliseconds), false);
+    out.setText(autoFadeLengthText(settings_.outMilliseconds), false);
     law.setSelectedId(settings_.law == AutoFadeLaw::EqualGain ? 2 : 1, juce::dontSendNotification);
     useSong.setEnabled(own_);
     repaint();
@@ -2148,6 +2166,9 @@ void AutoFadesPanel::commit(AutoFadeSettings next) {
     refresh();
 }
 void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettings::*length) {
+    // The field still showing the value kept (Return, then the focus leaving it): nothing to commit.
+    if (field.getText() == autoFadeLengthText(settings_.*length))
+        return;
     const auto typed = field.getText().retainCharacters("0123456789.").getDoubleValue();
     auto next = settings_;
     if (typed > 0. && std::isfinite(typed))
@@ -2155,33 +2176,20 @@ void AutoFadesPanel::commitLength(juce::TextEditor &field, double AutoFadeSettin
     commit(next);
 }
 void AutoFadesPanel::paint(juce::Graphics &g) {
-    // The sheet's box: its title with the dot of an addition, what it is, the three switches, then the
-    // lengths and the law.
+    // The box: its title, the three switches, then the lengths and the law. The sheet's own marks (the
+    // dot of an addition, its grey notes) are the sheet's, not the product's.
     const auto r = getLocalBounds().toFloat();
     g.setColour(look::panel);
     g.fillRoundedRectangle(r, 6.f);
     g.setColour(look::outline);
     g.drawRoundedRectangle(r.reduced(.5f), 6.f, 1.f);
-    g.setColour(look::accent);
-    g.fillEllipse(11.f, 13.f, 6.f, 6.f);
     g.setColour(look::text);
     g.setFont(look::font(look::fontBody, true));
-    g.drawText("Auto Fades", 24, 8, 80, 16, juce::Justification::centredLeft);
-    g.setColour(look::textFaint);
-    g.setFont(look::font(look::fontSmall));
-    const juce::String scope = !track_ ? "for the song or for one track"
-                               : own_  ? "for this track alone"
-                                       : "for this track, which follows the song's until one is changed";
-    g.drawText("three switches: fade in, fade out, crossfade; " + scope, 104, 8, 600, 16,
-               juce::Justification::centredLeft);
+    g.drawText("Auto Fades", 12, 8, 80, 16, juce::Justification::centredLeft);
     g.setColour(look::textDim);
     g.setFont(look::font(look::fontBody));
     g.drawText("In", 12, 61, 16, 18, juce::Justification::centredLeft);
     g.drawText("Out", 96, 61, 26, 18, juce::Justification::centredLeft);
-    g.setColour(look::textFaint);
-    g.setFont(look::font(look::fontSmall));
-    g.drawText("A tiny fade at every clip edge, only while playing; never stored on the clip.", 312, 61,
-               getWidth() - 320, 18, juce::Justification::centredLeft);
 }
 void AutoFadesPanel::resized() {
     fadeInSwitch.setBounds(12, 33, 168, 18);
@@ -2533,18 +2541,54 @@ void FadeEditorPanel::clampCut() {
     outShift_ = outCentre - inCentre;
 }
 void FadeEditorPanel::setSide(bool in) {
+    // Each side keeps its own edits while the editor is open: the side left is kept, the side shown is
+    // what it was left as, or the curve it starts from. From the Crossfade tab the side was kept already.
+    if (!opened_) {
+        for (const bool side : {true, false}) {
+            auto &edit = sideEdits_[side ? 0 : 1];
+            edit.start = edit.shape = startingShape(side);
+        }
+        opened_ = true;
+    } else if (!crossfade_) {
+        keepSide();
+    }
     crossfade_ = false;
     in_ = in;
-    shape_ = startShape_ = startingShape(in);
-    lengthTyped_ = false;
-    typedLength_ = 0;
+    restoreSide(in);
     showTab();
+}
+void FadeEditorPanel::keepSide() {
+    auto &edit = sideEdits_[in_ ? 0 : 1];
+    edit.shape = shape_;
+    edit.typedLength = typedLength_;
+    edit.lengthTyped = lengthTyped_;
+    edit.beats = beats_;
+}
+void FadeEditorPanel::restoreSide(bool in) {
+    const auto &edit = sideEdits_[in ? 0 : 1];
+    shape_ = edit.shape;
+    lengthTyped_ = edit.lengthTyped;
+    typedLength_ = edit.typedLength;
+    if (lengthTyped_ && edit.beats != beats_) {
+        // Typed in the other unit: the same length said again in the unit shown.
+        bool forward = true;
+        const auto anchor = anchorTick(forward);
+        const bool shown = beats_;
+        beats_ = edit.beats;
+        const auto ticks = ticksOf(typedLength_, anchor, forward);
+        beats_ = shown;
+        typedLength_ = unitsOf(ticks, anchor, forward);
+    }
 }
 bool FadeEditorPanel::showCrossfade() {
     if (pairs_.empty() && !touching_) {
         root_.say("Select two overlapping audio clips on one track to crossfade.");
         return false;
     }
+    if (pairs_.empty())
+        root_.say("The selected clips only touch. A crossfade needs overlapping audio.");
+    if (opened_ && !crossfade_)
+        keepSide(); // the fade side shown keeps its edits while the Crossfade tab is shown
     crossfade_ = true;
     showTab();
     return true;
@@ -2554,8 +2598,10 @@ void FadeEditorPanel::showTab() {
     fadeOutTab.setToggleState(!crossfade_ && !in_, juce::dontSendNotification);
     crossfadeTab.setToggleState(crossfade_, juce::dontSendNotification);
     crossfadeTab.setEnabled(!pairs_.empty() || touching_);
-    for (auto *crossSwitch : {&equalPowerSwitch, &linkSwitch, &mirrorSwitch, &slideSwitch})
+    for (auto *crossSwitch : {&equalPowerSwitch, &linkSwitch, &mirrorSwitch, &slideSwitch}) {
+        crossSwitch->setVisible(crossfade_);
         crossSwitch->setEnabled(!pairs_.empty());
+    }
     sharingChooser.setEnabled(!crossfade_);
     dragging_.reset();
     slidingFrom_.reset();
@@ -2660,8 +2706,8 @@ juce::Point<float> FadeEditorPanel::crossfadePoint(bool in, const engine::FadeSh
 juce::Rectangle<float> FadeEditorPanel::tileArea(int index) const {
     const float columnX = 16.f + 718.f, columnWidth = static_cast<float>(kWidth) - columnX - 16.f;
     const float tileWidth = (columnWidth - 16.f) / 3.f;
-    return {columnX + static_cast<float>(index % 3) * (tileWidth + 8.f), 102.f + static_cast<float>(index / 3) * 74.f,
-            tileWidth, 64.f};
+    return {columnX + static_cast<float>(index % 3) * (tileWidth + 8.f),
+            curveArea().getY() + 22.f + static_cast<float>(index / 3) * 74.f, tileWidth, 64.f};
 }
 clip_edit::FadeRelation FadeEditorPanel::sharing() const noexcept {
     const auto chosen = sharingChooser.getSelectedId();
@@ -2929,54 +2975,110 @@ bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
     syncBend();
     return true;
 }
-bool FadeEditorPanel::done() { return crossfade_ ? doneCrossfade() : doneFade(); }
+bool FadeEditorPanel::done() {
+    if (crossfade_)
+        return doneCrossfade();
+    keepSide();
+    return doneFade();
+}
 bool FadeEditorPanel::doneFade() {
+    // Both fade sides as they stand: a side is written when its curve changed from where it started or a
+    // length was typed for it (or, for the side shown, a sharing other than the same length chosen); both
+    // in one step of Undo, and nothing at all when neither changed.
+    const auto relation = sharing();
+    std::array<bool, 2> sendLength{}, sendShape{};
+    for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {
+        const auto &kept = sideEdits_[side];
+        sendLength[side] = kept.lengthTyped || (relation != clip_edit::FadeRelation::SameLength && (side == 0) == in_);
+        sendShape[side] = kept.shape != kept.start;
+    }
+    if (!sendLength[0] && !sendLength[1] && !sendShape[0] && !sendShape[1])
+        return true; // nothing changed: nothing written
     const auto now = root_.current();
     if (!now)
         return false;
-    std::vector<std::int64_t> audio, faded;
+    std::vector<std::int64_t> audio;
+    std::array<std::vector<std::int64_t>, 2> faded;
     for (const auto id : clips_)
         if (const auto *clip = fadeEditorClip(*now, id)) {
             audio.push_back(id);
-            if (fadeHandles(*clip, in_).peakTicks > fadeHandles(*clip, in_).zeroTicks)
-                faded.push_back(id);
+            for (const bool sideIn : {true, false})
+                if (fadeHandles(*clip, sideIn).peakTicks > fadeHandles(*clip, sideIn).zeroTicks)
+                    faded[sideIn ? 0 : 1].push_back(id);
         }
-    const auto relation = sharing();
-    const bool sendLength = lengthTyped_ || relation != clip_edit::FadeRelation::SameLength;
-    const bool sendShape = shape_ != startShape_;
-    if (!sendLength && faded.empty()) {
-        root_.say(in_ ? "The selected clips have no fade in to shape." : "The selected clips have no fade out to shape.");
-        return false;
-    }
-    if (!sendLength && !sendShape)
-        return true; // nothing changed: nothing written
-    clip_edit::FadeSideEdit side;
     const bool toPoint = relation == clip_edit::FadeRelation::ToPointer || relation == clip_edit::FadeRelation::ToNextClip;
-    if (sendLength && !toPoint) {
-        if (!lengthTyped_)
-            side.length = clip_edit::TimePoint{0, lengthTicks()};
-        else if (beats_)
-            side.length = clip_edit::TimePoint{0, static_cast<std::int64_t>(std::llround(typedLength_ * static_cast<double>(textproj::kPPQ)))};
-        else
-            side.length = clip_edit::TimePoint{1, static_cast<std::int64_t>(std::llround(typedLength_ * 1e6))};
+    const auto sideEditOf = [&](std::size_t side, bool withLength) {
+        const auto &kept = sideEdits_[side];
+        clip_edit::FadeSideEdit edit;
+        if (withLength && !toPoint) {
+            if (!kept.lengthTyped)
+                edit.length = clip_edit::TimePoint{0, lengthTicks()}; // the side shown, its sharing chosen
+            else if (kept.beats)
+                edit.length = clip_edit::TimePoint{0, static_cast<std::int64_t>(std::llround(kept.typedLength * static_cast<double>(textproj::kPPQ)))};
+            else
+                edit.length = clip_edit::TimePoint{1, static_cast<std::int64_t>(std::llround(kept.typedLength * 1e6))};
+        }
+        if (sendShape[side])
+            edit.shape = kept.shape;
+        return edit;
+    };
+    const bool anyLength = sendLength[0] || sendLength[1];
+    std::optional<clip_edit::PreparedEdit> prepared;
+    const auto add = [&prepared](clip_edit::PreparedEdit next) {
+        if (!prepared || !next.ok) {
+            prepared = std::move(next);
+            return;
+        }
+        // One request for each clip: a clip whose fade in and fade out both changed takes both in one op.
+        for (auto &request : next.requests) {
+            const auto same = std::ranges::find_if(prepared->requests, [&request](const OpRequest &kept) {
+                return kept.opType == request.opType && kept.payload.contains("id") &&
+                       request.payload.contains("id") && kept.payload.at("id") == request.payload.at("id");
+            });
+            if (same == prepared->requests.end()) {
+                prepared->requests.push_back(std::move(request));
+                continue;
+            }
+            for (const char *key : {"in", "out"})
+                if (request.payload.contains(key) && !same->payload.contains(key))
+                    same->payload[key] = std::move(request.payload[key]);
+        }
+    };
+    if (anyLength) {
+        // The sides given a length, shared as chosen across every selected audio clip.
+        if (audio.empty()) {
+            root_.say("Select an audio clip to fade.");
+            return false;
+        }
+        clip_edit::FadeChange change;
+        change.relation = relation;
+        change.pointer = clip_edit::TimePoint{0, pointer_};
+        if (sendLength[0])
+            change.in = sideEditOf(0, true);
+        if (sendLength[1])
+            change.out = sideEditOf(1, true);
+        add(clip_edit::prepareSetFades(root_.editStore(), audio, change, audio.front()));
+        if (prepared->ok)
+            root_.arrangement.startNewFadesFromChosen(prepared->requests); // a fade made where there was none
     }
-    if (sendShape)
-        side.shape = shape_;
-    clip_edit::FadeChange change;
-    change.relation = relation;
-    change.pointer = clip_edit::TimePoint{0, pointer_};
-    (in_ ? change.in : change.out) = side;
-    const auto &targets = sendLength ? audio : faded;
-    if (targets.empty()) {
-        root_.say("Select an audio clip to fade.");
+    for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {
+        // A side whose curve alone changed: only the clips that have that fade.
+        if (sendLength[side] || !sendShape[side] || faded[side].empty() || (prepared && !prepared->ok))
+            continue;
+        clip_edit::FadeChange change;
+        (side == 0 ? change.in : change.out) = sideEditOf(side, false);
+        add(clip_edit::prepareSetFades(root_.editStore(), faded[side], change, faded[side].front()));
+    }
+    if (!prepared) {
+        const bool shapedIn = sendShape[0] && !sendLength[0], shapedOut = sendShape[1] && !sendLength[1];
+        root_.say(shapedIn && shapedOut ? "The selected clips have no fades to shape."
+                  : shapedIn            ? "The selected clips have no fade in to shape."
+                                        : "The selected clips have no fade out to shape.");
         return false;
     }
-    auto prepared = clip_edit::prepareSetFades(root_.editStore(), targets, change, targets.front());
-    if (!sendShape)
-        root_.arrangement.startNewFadesFromChosen(prepared.requests); // a fade made where there was none
-    for (auto &request : prepared.requests)
-        request.label = sendLength ? "Change Fade" : "Change Fade Shape";
-    return root_.commitEdit(std::move(prepared));
+    for (auto &request : prepared->requests)
+        request.label = anyLength ? "Change Fade" : "Change Fade Shape";
+    return root_.commitEdit(std::move(*prepared));
 }
 bool FadeEditorPanel::doneCrossfade() {
     if (pairs_.empty()) {
@@ -3112,43 +3214,40 @@ std::optional<float> FadeEditorPanel::soundAt(float x, bool later) const {
     return levels[std::min(column, levels.size() - 1)];
 }
 void FadeEditorPanel::resized() {
-    fadeInTab.setBounds(16, 44, 96, 24);
-    fadeOutTab.setBounds(118, 44, 96, 24);
-    crossfadeTab.setBounds(220, 44, 96, 24);
+    fadeInTab.setBounds(16, kTabsTop, 96, 24);
+    fadeOutTab.setBounds(118, kTabsTop, 96, 24);
+    crossfadeTab.setBounds(220, kTabsTop, 96, 24);
     // The right column, under the shape tiles: Length, Shared across clips, Curve, Presets, Hear it.
-    lengthBox.setBounds(844, 262, 110, 20);
-    lengthUnit.setBounds(962, 262, kWidth - 16 - 962, 20);
-    sharingChooser.setBounds(874, 290, kWidth - 16 - 874, 20);
-    bendSlider.setBounds(838, 318, 188, 20);
-    presetChooser.setBounds(734, 360, 196, 22);
-    savePreset.setBounds(kWidth - 16 - 144, 360, 68, 22);
-    deletePreset.setBounds(kWidth - 16 - 70, 360, 70, 22);
-    makeStart.setBounds(734, 390, kWidth - 16 - 734, 22);
-    hearSwitch.setBounds(733, 430, kWidth - 16 - 733, 18);
-    // The Crossfade strip's four switches, two by two.
-    equalPowerSwitch.setBounds(289, 530, 128, 18);
-    linkSwitch.setBounds(681, 530, 128, 18);
-    mirrorSwitch.setBounds(289, 564, 128, 18);
-    slideSwitch.setBounds(681, 564, 128, 18);
+    const int top = juce::roundToInt(curveArea().getY()) - 80; // the column as the sheet places it, under the tabs
+    lengthBox.setBounds(844, top + 262, 110, 20);
+    lengthUnit.setBounds(962, top + 262, kWidth - 16 - 962, 20);
+    sharingChooser.setBounds(874, top + 290, kWidth - 16 - 874, 20);
+    bendSlider.setBounds(838, top + 318, 188, 20);
+    presetChooser.setBounds(734, top + 360, 196, 22);
+    savePreset.setBounds(kWidth - 16 - 144, top + 360, 68, 22);
+    deletePreset.setBounds(kWidth - 16 - 70, top + 360, 70, 22);
+    makeStart.setBounds(734, top + 390, kWidth - 16 - 734, 22);
+    hearSwitch.setBounds(733, top + 430, kWidth - 16 - 733, 18);
+    // The Crossfade tab's four switches, in a row under its picture; shown on that tab alone.
+    const int switchesY = juce::roundToInt(curveArea().getBottom()) + 12;
+    equalPowerSwitch.setBounds(16, switchesY, 128, 18);
+    linkSwitch.setBounds(16 + 176, switchesY, 128, 18);
+    mirrorSwitch.setBounds(16 + 2 * 176, switchesY, 128, 18);
+    slideSwitch.setBounds(16 + 3 * 176, switchesY, 128, 18);
     cancel.setBounds(kWidth - 232, kHeight - 40, 100, 28);
     doneButton.setBounds(kWidth - 126, kHeight - 40, 110, 28);
 }
 void FadeEditorPanel::paint(juce::Graphics &g) {
+    // The sheet's panel title and its notes (what the editor is, how it opens, how to use the curve)
+    // are the sheet's, not the product's: the editor starts at its tabs.
     const auto r = getLocalBounds().toFloat();
     g.setColour(look::panel);
     g.fillRoundedRectangle(r, 8.f);
-    g.setColour(look::field);
-    g.fillRoundedRectangle(r.withHeight(32.f).reduced(1.f), 7.f);
-    g.setColour(look::text);
-    g.setFont(look::font(look::fontHeading, true));
-    g.drawText("The fade editor", 14, 0, 300, 32, juce::Justification::centredLeft);
-    g.setColour(look::textDim);
     g.setFont(look::font(look::fontBody));
-    g.drawText("opens on a double-click on any fade", getWidth() - 414, 0, 400, 32, juce::Justification::centredRight);
     if (clips_.size() > 1) {
         g.setColour(look::textBright);
         g.drawText(juce::String(static_cast<int>(clips_.size())) + " clips selected: what you change here changes all of them",
-                   getWidth() - 616, 44, 600, 24, juce::Justification::centredRight);
+                   getWidth() - 616, kTabsTop, 600, 24, juce::Justification::centredRight);
     }
     const auto area = curveArea();
     g.setColour(look::display);
@@ -3199,10 +3298,7 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
         }
     };
     if (crossfade_ && pairs_.empty()) {
-        g.setColour(look::textDim);
-        g.setFont(look::font(look::fontBody));
-        g.drawFittedText("These clips only touch. A crossfade needs them to overlap: none is made where clips only touch.",
-                         area.reduced(40.f).toNearestInt(), juce::Justification::centred, 2);
+        // Clips that only touch: no crossfade, the picture empty (the Status Bar said why).
     } else if (crossfade_) {
         paintSound(soundLevels(false), look::value.withAlpha(.24f));
         paintSound(soundLevels(true), look::accent.withAlpha(.2f));
@@ -3231,28 +3327,10 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
                juce::Justification::centredLeft);
     g.drawText("silence", juce::roundToInt(area.getX()) + 8, juce::roundToInt(area.getBottom()) - 20, 80, 14,
                juce::Justification::centredLeft);
-    g.drawText(lengthBox.getText(), juce::roundToInt(area.getRight()) - 128, juce::roundToInt(area.getBottom()) - 20, 120, 14,
-               juce::Justification::centredRight);
-    g.setColour(look::textDim);
-    g.setFont(look::font(look::fontBody));
-    g.drawText("As many points as you want: click the line to add one, double-click a point to remove it, drag to move. "
-               "Alt (Option) on a stretch between two points bends it.",
-               16, juce::roundToInt(area.getBottom()) + 8, 1060, 16, juce::Justification::centredLeft);
-    g.setColour(look::textFaint);
-    g.drawText("The clip's own sound is drawn behind the curve as it will be heard.", 16,
-               juce::roundToInt(area.getBottom()) + 26, 700, 16, juce::Justification::centredLeft);
-    g.setColour(look::text);
-    g.drawText("A fade is always applied while playing: nothing is changed in the file and it stays editable.", 16, 465,
-               700, 16, juce::Justification::centredLeft);
-    g.setColour(look::textFaint);
-    g.setFont(look::font(look::fontSmall));
-    g.drawText("Writing fades into a new audio file is its own command, \"Write Fades into Audio\", in the Edit menu: "
-               "never a switch on a fade.",
-               16, 483, 700, 14, juce::Justification::centredLeft);
-    // The right column.
     g.setColour(look::text);
     g.setFont(look::font(look::fontBody, true));
-    g.drawText("Shape", juce::roundToInt(tileArea(0).getX()), 80, 200, 16, juce::Justification::centredLeft);
+    g.drawText("Shape", juce::roundToInt(tileArea(0).getX()), juce::roundToInt(area.getY()), 200, 16,
+               juce::Justification::centredLeft);
     for (int i = 0; i < 6; ++i) {
         const auto tile = tileArea(i);
         g.setColour(look::chooser);
@@ -3278,55 +3356,14 @@ void FadeEditorPanel::paint(juce::Graphics &g) {
     const int column = juce::roundToInt(tileArea(0).getX()), columnRight = kWidth - 16;
     g.setColour(look::text);
     g.setFont(look::font(look::fontBody));
-    g.drawText("Length", column, 262, 100, 20, juce::Justification::centredLeft);
-    g.drawText("Shared across clips", column, 290, 140, 20, juce::Justification::centredLeft);
-    g.drawText("Curve", column, 318, 100, 20, juce::Justification::centredLeft);
+    g.drawText("Length", column, lengthBox.getY(), 100, 20, juce::Justification::centredLeft);
+    g.drawText("Shared across clips", column, sharingChooser.getY(), 140, 20, juce::Justification::centredLeft);
+    g.drawText("Curve", column, bendSlider.getY(), 100, 20, juce::Justification::centredLeft);
     const auto bend = juce::roundToInt(bendSlider.getValue());
-    g.drawText((bend > 0 ? "+" : "") + juce::String(bend), columnRight - 50, 318, 50, 20, juce::Justification::centredRight);
+    g.drawText((bend > 0 ? "+" : "") + juce::String(bend), columnRight - 50, bendSlider.getY(), 50, 20,
+               juce::Justification::centredRight);
     g.setFont(look::font(look::fontBody, true));
-    g.drawText("Presets", column, 340, 200, 16, juce::Justification::centredLeft);
-    // The Crossfade strip: what the Crossfade tab shows, a small picture of its two curves, its switches.
-    g.setColour(look::outline);
-    g.drawHorizontalLine(496, 16.f, static_cast<float>(kWidth - 16));
-    g.setColour(look::text);
-    g.drawText("On the Crossfade tab", 16, 507, 150, 16, juce::Justification::centredLeft);
-    g.setColour(look::textDim);
-    g.setFont(look::font(look::fontBody));
-    g.drawText("both curves on one picture, the two clips' sound behind them, and:", 170, 507, 600, 16,
-               juce::Justification::centredLeft);
-    const juce::Rectangle<float> miniPicture{16.f, 530.f, 250.f, 70.f};
-    g.setColour(look::display);
-    g.fillRoundedRectangle(miniPicture, 5.f);
-    g.setColour(look::outline);
-    g.drawRoundedRectangle(miniPicture, 5.f, 1.f);
-    for (const bool curveIn : {false, true}) {
-        juce::Path line;
-        for (int k = 0; k <= 30; ++k) {
-            const double u = k / 30.;
-            const auto &curve = curveIn ? crossIn_ : crossOut_;
-            const double level = engine::clipFadeShape(curveIn ? u : 1. - u, std::int64_t{1}, std::nullopt,
-                                                       std::span<const engine::FadeShapePoint>(curve));
-            const float px = miniPicture.getX() + miniPicture.getWidth() * static_cast<float>(u);
-            const float py = miniPicture.getBottom() - 6.f - (miniPicture.getHeight() - 12.f) * static_cast<float>(level);
-            if (k == 0)
-                line.startNewSubPath(px, py);
-            else
-                line.lineTo(px, py);
-        }
-        g.setColour(curveIn ? look::accent : look::value);
-        g.strokePath(line, juce::PathStrokeType(2.f));
-    }
-    g.setColour(look::textFaint);
-    g.setFont(look::font(look::fontSmall));
-    const std::array<std::pair<const juce::ToggleButton *, const char *>, 4> told{{
-        {&equalPowerSwitch, "or equal gain: one choice of the two"},
-        {&linkSwitch, "fade in and fade out kept the same length"},
-        {&mirrorSwitch, "one curve drawn, the other follows"},
-        {&slideSwitch, "move where the two meet inside the fade"},
-    }};
-    for (const auto &[crossSwitch, words] : told)
-        g.drawText(words, crossSwitch->getX() + 131, crossSwitch->getY(), 260, crossSwitch->getHeight(),
-                   juce::Justification::centredLeft);
+    g.drawText("Presets", column, presetChooser.getY() - 20, 200, 16, juce::Justification::centredLeft);
 }
 void ArrangementView::showFadeEditor(std::vector<std::int64_t> clips, bool in, std::optional<std::int64_t> pointer) {
     if (clips.empty())
@@ -3488,9 +3525,11 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
     menu.addItem("Auto Fades...", [safe = SafePointer<ArrangementView>(this)] {
         if (safe) safe->showAutoFades(std::nullopt);
     });
-    menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
-        if (safe) safe->showAutoFades(track);
-    });
+    // A track's own Auto Fades fade its audio clips, so only an audio track offers them.
+    if (const auto *target = reader().findTrack(track); target != nullptr && target->kind == "audio")
+        menu.addItem("Auto Fades on This Track...", [safe = SafePointer<ArrangementView>(this), track] {
+            if (safe) safe->showAutoFades(track);
+        });
     // Live's lane chooser (DF-W37; manual 25.2): the track's mixer, then each device's parameters; the
     // one chosen shows on the track's lane in Automation Mode.
     {
@@ -4510,8 +4549,7 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         const auto toggleLanes = automationLaneButtonBox(t->id, row.place.depth, y, false);
         const auto toggleTakes = takeLaneToggleBox(*t, row.place.depth, y);
         if (t->id != renaming_) {
-            const int titleEnd = !toggleTakes.isEmpty() ? toggleTakes.getX()
-                               : !toggleLanes.isEmpty() ? toggleLanes.getX()
+            const int titleEnd = !toggleLanes.isEmpty() ? toggleLanes.getX()
                                : !addLane.isEmpty()    ? addLane.getX() : getWidth();
             const int badgeSpace = t->frozen ? 14 : 0;
             g.setColour(look::ink);
@@ -4522,9 +4560,23 @@ void TrackHeaderList::paint(juce::Graphics &g) {
                 controls::frozenTrackBadge(g, {static_cast<float>(titleEnd - 14), static_cast<float>(y + 3), 11, 11});
         }
         if (!toggleTakes.isEmpty()) {
+            // The take lanes' switch on the header's second line, as the take lanes sheet draws it
+            // (ADR-0247 d1): the shared button with a lanes glyph (the main lane's thick bar, the take
+            // lanes thinner and indented under it), lit while they show, and the lane count beside it.
             const auto state = view.geometry.takeLanesOpen(*t) ? controls::ButtonState::On : controls::ButtonState::Rest;
-            controls::button(g, toggleTakes.toFloat(), state,
-                             juce::String(static_cast<int>(t->takeLanes.size())), look::fontSmall);
+            const auto box = toggleTakes.toFloat();
+            controls::button(g, box, state);
+            g.setColour(controls::labelColour(state));
+            g.fillRoundedRectangle(box.getX() + 5.f, box.getY() + 3.f, 12.f, 2.6f, 1.f);
+            g.fillRoundedRectangle(box.getX() + 8.f, box.getY() + 7.f, 9.f, 1.8f, .9f);
+            g.fillRoundedRectangle(box.getX() + 8.f, box.getY() + 10.f, 9.f, 1.8f, .9f);
+            const auto count = t->takeLanes.size();
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontSmall, true));
+            g.drawText(juce::String(static_cast<int>(count)) + (count == 1 ? " take lane" : " take lanes"),
+                       toggleTakes.getRight() + 6, toggleTakes.getY(),
+                       std::max(0, getWidth() - toggleTakes.getRight() - 10), toggleTakes.getHeight(),
+                       juce::Justification::centredLeft, true);
         }
         if (!addLane.isEmpty())
             controls::button(g, addLane.toFloat(), controls::ButtonState::Rest, "+", look::fontLabel);
@@ -4536,8 +4588,9 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         }
         if (automationSnapshot) {
             const bool midi = isMidiTrack(*t);
-            const auto device = automationChooserBox(row.place.depth, y, h, true, midi);
-            const auto parameter = automationChooserBox(row.place.depth, y, h, false, midi);
+            const int below = takeSwitchRow(*t, row.place.depth);
+            const auto device = automationChooserBox(row.place.depth, y + below, h - below, true, midi);
+            const auto parameter = automationChooserBox(row.place.depth, y + below, h - below, false, midi);
             if (!device.isEmpty()) {
                 const float font = std::min(static_cast<float>(look::fontSmall), static_cast<float>(device.getHeight() - 1));
                 if (view.root.automationOverlayShown(t->id)) {
@@ -4555,7 +4608,7 @@ void TrackHeaderList::paint(juce::Graphics &g) {
                 }
             }
         }
-        if (t->id == view.geometry.selection.track && hasKeyboardFocus(false)) {
+        if (t->id == view.geometry.selection.track && keyboardFocus_ && hasKeyboardFocus(false)) {
             g.setColour(look::focus);
             g.drawRect(x, y, getWidth() - x, std::min(h - 2, 18), 2);
         }
@@ -4563,7 +4616,9 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         // quantized to ([1/16] or [Free]) and the live quantization (a grid or Off).
         if (isMidiTrack(*t))
             for (const bool record : {true, false})
-                if (const auto box = quantizeBox(row.place.depth, y, h, record); !box.isEmpty()) {
+                if (const auto box = quantizeBox(row.place.depth, y + takeSwitchRow(*t, row.place.depth),
+                                                 h - takeSwitchRow(*t, row.place.depth), record);
+                    !box.isEmpty()) {
                     // Each opens a menu: the shared chooser, which draws the arrow.
                     const auto value = record ? recordQuantizeText(t->recording) : playQuantizeText(t->recording);
                     controls::chooser(g, box.toFloat(), juce::String(record ? "Rec-Q " : "Play-Q ") + juce::String(value),
@@ -4614,7 +4669,8 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             auto box = juce::Rectangle<int>{x + 7, y, std::max(0, getWidth() - x - 12), laneHeight - 2};
             g.drawText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)), juce::Justification::centredRight);
             g.drawFittedText(name, box, juce::Justification::centredLeft, 1);
-            if (view.takeHeaderTarget && view.takeHeaderTarget->track == t->id && view.takeHeaderTarget->lane == take.id) {
+            if (keyboardFocus_ && view.takeHeaderTarget && view.takeHeaderTarget->track == t->id &&
+                view.takeHeaderTarget->lane == take.id) {
                 g.setColour(look::focus);
                 g.drawRect(x, y, getWidth() - x, laneHeight - 2);
             }
@@ -4627,6 +4683,8 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             g.setColour(look::panel);
             g.fillRect(x, y, getWidth() - x, height);
             const auto button = takeLaneInsertBox(row.place.depth, y);
+            // Its key stands beside it, in the track controls' column (MixerPanel::paint), as the sheet
+            // draws it.
             if (!button.isEmpty())
                 controls::button(g, button.toFloat(), controls::ButtonState::Rest, "+ Insert Take Lane",
                                  look::fontSmall);
@@ -4737,17 +4795,20 @@ juce::Rectangle<int> TrackHeaderList::takeLaneToggleBox(const engine::TrackNode 
     if (!ArrangementGeometry::supportsTakeLanes(track) ||
         (track.takeLanes.empty() && !view.geometry.shownTakeLanes.contains(track.id)))
         return {};
-    const auto add = automationLaneButtonBox(track.id, depth, top, true);
-    const auto toggle = automationLaneButtonBox(track.id, depth, top, false);
-    const int end = !toggle.isEmpty() ? toggle.getX() : !add.isEmpty() ? add.getX() : getWidth();
-    const int badge = track.frozen ? 14 : 0;
-    const int width = std::min(22, end - nameLeft(depth) - 23 - badge - 10);
-    return width >= 12 ? juce::Rectangle<int>{end - width - 4, top + 3, width, 13} : juce::Rectangle<int>{};
+    // On its own line under the name, where the header is tall enough to have one.
+    const int left = nameLeft(depth) + 4;
+    if (view.geometry.heightFor(track.id) < kTakeSwitchTop + kTakeSwitchHeight + 4 || getWidth() - left < 30)
+        return {};
+    return {left, top + kTakeSwitchTop, 22, kTakeSwitchHeight};
+}
+int TrackHeaderList::takeSwitchRow(const engine::TrackNode &track, std::uint32_t depth) const noexcept {
+    return takeLaneToggleBox(track, depth, 0).isEmpty() ? 0 : kTakeSwitchHeight + 4;
 }
 juce::Rectangle<int> TrackHeaderList::takeLaneInsertBox(std::uint32_t depth, int top) const noexcept {
+    // The take lanes sheet's button, at most as wide as the sheet draws it.
     constexpr int height = ArrangementGeometry::takeLaneFooterHeight;
     const int left = nameLeft(depth) + 4;
-    return {left, top + 3, std::max(0, getWidth() - left - 4), height - 6};
+    return {left, top + 3, std::clamp(getWidth() - left - 4, 0, 116), height - 6};
 }
 juce::Rectangle<int> TrackHeaderList::automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept {
     constexpr int size = 14, padding = 4;
@@ -4836,20 +4897,21 @@ bool TrackHeaderList::focusSelected() {
     auto &selection = view.geometry.selection;
     if (selection.track == 0 || !view.geometry.shown(selection.track) || !view.reader().findTrack(selection.track))
         return false;
-    selection.start = selection.end = selection.insert;
-    selection.marked = false;
-    selection.clip = 0;
-    selection.pickedClips.clear();
-    view.loopSelected = false;
-    view.selectedLocator = 0;
-    view.selectedMeter = -1;
+    // Esc only moves the keyboard to the selected track's title: the selection (time, clips, loop,
+    // locator, meter) stays as it was (the director, 2 December).
     view.geometry.reveal(view.reader(), selection.track);
     view.changed();
+    keyboardFocus_ = true;
     focusIfShowing(*this);
+    repaint();
     return true;
 }
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
+    if (keyboardFocus_) {
+        keyboardFocus_ = false;
+        repaint();
+    }
     // A lane action can change the row under a double-click before the second press arrives.
     const bool repeated = e.getNumberOfClicks() > 1;
     if (repeated && laneButtonPressed_)
@@ -4979,8 +5041,9 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                 return;
             }
             const bool midi = isMidiTrack(*row.track);
+            const int below = takeSwitchRow(*row.track, depth);
             for (const bool device : {true, false})
-                if (const auto box = automationChooserBox(depth, top, height, device, midi);
+                if (const auto box = automationChooserBox(depth, top + below, height - below, device, midi);
                     box.contains(position)) {
                     if (device || view.root.automationOverlayShown(track))
                         automationChooserMenu(track, device)
@@ -4990,7 +5053,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                 }
             if (midi)
                 for (const bool record : {true, false})
-                    if (quantizeBox(depth, top, height, record).contains(position)) {
+                    if (quantizeBox(depth, top + below, height - below, record).contains(position)) {
                         quantizeMenu(track, record)
                             .showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
                         return;
@@ -5214,8 +5277,11 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
         automationLaneButtonBox(track, depth, top, false).contains(position))
         return;
     const bool midi = isMidiTrack(*row.track);
+    const int below = takeSwitchRow(*row.track, depth);
+    if (takeLaneToggleBox(*row.track, depth, top).contains(position))
+        return;
     for (const bool device : {true, false})
-        if (automationChooserBox(depth, top, height, device, midi).contains(position))
+        if (automationChooserBox(depth, top + below, height - below, device, midi).contains(position))
             return;
     view.root.showDeviceView();
 }
@@ -5255,6 +5321,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     }
 }
 void TrackHeaderList::focusLost(FocusChangeType) {
+    keyboardFocus_ = false;
     view.takeHeaderTarget.reset();
     repaint();
 }
@@ -5265,11 +5332,14 @@ bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
         return view.root.keyPressed(key);
     const auto code = key.getKeyCode();
     const auto &selection = view.geometry.selection;
-    // The track titles own Left/Right for folding. In the lanes the same keys edit time or clips.
+    // The track titles own Left/Right for folding. In the lanes the same keys edit time or clips. When the
+    // keyboard brought the focus here (Esc), the keys fold whatever else stays selected.
+    const bool nothingElse = !view.loopSelected && view.selectedLocator == 0 && view.selectedMeter < 0 &&
+                             selection.clip == 0 && selection.pickedClips.empty() &&
+                             selection.start == selection.end && !view.takeSelection;
     if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) &&
-        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && !view.loopSelected &&
-        view.selectedLocator == 0 && view.selectedMeter < 0 && selection.track != 0 && selection.clip == 0 &&
-        selection.pickedClips.empty() && selection.start == selection.end && !view.takeSelection) {
+        !key.getModifiers().isAnyModifierKeyDown() && renaming_ == 0 && selection.track != 0 &&
+        (keyboardFocus_ || nothingElse)) {
         const bool fold = code == juce::KeyPress::leftKey;
         const auto &groups = view.root.state().foldedGroups;
         const auto &tracks = view.geometry.foldedTracks;
@@ -5339,6 +5409,116 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
     auto lanes = [&](int top, int height, bool selected) {
         paintLanes(g, geo, getWidth(), top, height, selected);
     };
+    // One clip as the lanes draw it, on a track drawn in `trackColour`.
+    auto drawClipOn = [&](const engine::TrackNode &track, juce::Colour trackColour, const engine::ClipNode &clip,
+                          int clipY, int clipHeight, bool selectedRange, bool home = false) {
+        const auto *c = &clip;
+        // A clip being moved by its bar is drawn where it would land; `home`, where it is.
+        const bool along = !home && moving_ != 0 && !geo.selection.pickedClips.empty() && geo.clipSelected(c->id);
+        const auto contentPos = home ? c->posTicks : c->id == moving_ ? movingTo_
+                                                                    : along ? c->posTicks + movingDelta() : c->posTicks;
+        const auto length = c->id == resizing_ ? resizedLength() : c->lengthTicks;
+        const auto pos = c->id == resizing_ && resizeEdge_ == ResizeEdge::Left
+                             ? resizeStart_ + resizeFrom_ - length
+                             : contentPos;
+        const double x = geo.x(pos), end = geo.x(pos + length);
+        if (end < 0 || x > getWidth())
+            return;
+        const float left = static_cast<float>(std::max(-1., x)),
+                    right = static_cast<float>(std::min(end, static_cast<double>(getWidth() + 1)));
+        const bool picked = geo.clipSelected(c->id);
+        // A clip as Live 12 draws it (the director's reference pictures, 18 November): the whole
+        // clip in its colour, solid, title strip and body alike, and what it holds drawn dark on
+        // it. A deactivated clip or a clip on a deactivated track is grey. A clip selected as a
+        // clip (its title clicked, or picked among several) is its colour a little brighter, title
+        // strip and body alike, inside a thin bright outline (the director's answer of 3 December,
+        // as the fades sheet draws selected clips).
+        const auto ownColour = c->color ? look::paletteColour(*c->color) : trackColour;
+        const auto baseColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        const auto clipColour = picked ? baseColour.brighter(0.25f) : baseColour;
+        g.setColour(clipColour);
+        g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
+        g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
+        // A time selection over it is the background of the body inside the range, the title keeping
+        // its clip colour: so a range of exactly the clip's length looks as it always did. Picking a
+        // clip sets the range to the clip's own length (as Live's does); that range is the pick, not
+        // a time selection, and Shift or a drag to make one lets the picked clips go.
+        const bool timeSelected = selectedRange && geo.selection.start != geo.selection.end &&
+                                  geo.selection.clip == 0 && geo.selection.pickedClips.empty();
+        if (timeSelected) {
+            const float s0 = std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
+            const float s1 = std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
+            if (s1 > s0) {
+                g.setColour(look::selection);
+                g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
+                           static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
+            }
+        }
+        const bool offline = view.root.clipMediaOffline(*c);
+        const bool unavailable = offline ||
+            (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
+        if (!offline)
+            paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                          static_cast<float>(clipY + clipHeight - 3));
+        if (!c->audio)
+            paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                       static_cast<float>(clipY + clipHeight - 3));
+        // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
+        // arrangement).
+        const bool problem = unavailable || hasPlaybackProblem(c->id);
+        const bool curveShown = clipVolumeCurveVisible(c->id);
+        const auto curveButton = c->audio ? clipVolumeCurveButtonBounds(left, right, static_cast<float>(clipY + 1), problem)
+                                          : juce::Rectangle<float>{};
+        float nameEnd = problem ? right - kPlaybackProblemMarkSize - 1.f : right;
+        if (!curveButton.isEmpty()) {
+            nameEnd = curveButton.getX();
+            paintClipVolumeCurveButton(g, curveButton, curveShown, c->volumeCurve != nullptr);
+        } else if (c->volumeCurve && nameEnd - left >= 5.f) {
+            nameEnd -= 4.f;
+            g.setColour(look::ink);
+            g.fillEllipse(nameEnd, static_cast<float>(clipY + 4), 2.f, 2.f);
+        }
+        if (!c->name.empty() && nameEnd - left > 6.f) {
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontSmall));
+            g.drawText(juce::String::fromUTF8(c->name.c_str()),
+                       juce::Rectangle<float>(left + 3.f, static_cast<float>(clipY + 1), nameEnd - left - 5.f,
+                                              static_cast<float>(kClipBarHeight)),
+                       juce::Justification::centredLeft, false);
+        }
+        // Its edge, dark; a picked clip's is the outline, inside the clip so that clips side by side
+        // keep theirs whichever is drawn first. Fades and their handles are drawn over it, as on the
+        // sheet.
+        g.setColour(picked ? look::textBright : clipColour.darker(0.5f));
+        g.drawRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left),
+                   static_cast<float>(clipHeight - 4), picked ? kPickedOutline : 1.f);
+        if (problem) {
+            const float markWidth = std::clamp(right - left - 2.f, 1.f, kPlaybackProblemMarkSize);
+            const float markX = std::max(left, right - markWidth - 1.f);
+            paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
+        }
+        if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_) {
+            paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                                 static_cast<float>(clipY + clipHeight - 3));
+            paintCurveShaping(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+                              static_cast<float>(clipY + clipHeight - 3));
+        }
+        // Its fades, and their handles (manual 6.8), over the waveform and any selection tint;
+        // not while it moves.
+        if (c->audio && (home || (c->id != moving_ && !along)) && c->id != resizing_)
+            paintFades(g, *c, static_cast<float>(x), static_cast<float>(end), static_cast<float>(clipY + 1 + kClipBarHeight),
+                       static_cast<float>(clipY + clipHeight - 3));
+        if (unavailable) {
+            const auto banner = juce::Rectangle<float>(left + 1.f, static_cast<float>(clipY + 1 + kClipBarHeight),
+                std::max(0.f, right - left - 2.f), static_cast<float>(std::min(13, std::max(0, clipHeight - kClipBarHeight - 4))));
+            g.setColour(look::error);
+            g.fillRect(banner);
+            g.setColour(look::ink);
+            g.setFont(look::font(look::fontSmall));
+            g.drawText(offline ? "Sample Offline" : "Playback unavailable", banner.reduced(3.f, 0.f),
+                       juce::Justification::centredLeft, true);
+        }
+    };
     // Under the last track, Live's drop area, down to the foot or the bottom.
     auto dropArea = [&](int top, int bottom) {
         if (top >= bottom)
@@ -5346,11 +5526,28 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         lanes(top, bottom - top, false);
         // Its words, faint as the Arrangement sheet draws them, only where the area holds them.
         const auto font = look::font(look::fontField);
-        if (static_cast<float>(bottom - top) < font.getHeight() + 6.f)
+        if (static_cast<float>(bottom - top) >= font.getHeight() + 6.f) {
+            g.setColour(look::textFaint);
+            g.setFont(font);
+            g.drawText("Drop Files and Devices Here", 0, top, getWidth(), bottom - top, juce::Justification::centred);
+        }
+        // A clip dragged below the last track is drawn there itself, at a new track's height, as
+        // Live draws it: where the track it makes will hold it.
+        if (moving_ == 0 || !movingToNewTrack_)
             return;
-        g.setColour(look::textFaint);
-        g.setFont(font);
-        g.drawText("Drop Files and Devices Here", 0, top, getWidth(), bottom - top, juce::Justification::centred);
+        for (const auto source : rows) {
+            if (source.track->id != movingSource_)
+                continue;
+            for (const auto &c : source.track->clips)
+                if (c->id == moving_) {
+                    juce::Graphics::ScopedSaveState keep(g);
+                    g.reduceClipRegion(0, top, getWidth(), bottom - top);
+                    const int newHeight = geo.largeTracks ? geo.height
+                                                          : std::max(ArrangementGeometry::kMinTrackHeight, geo.height / 2);
+                    drawClipOn(*source.track, view.colourFor(source.position), *c, top, newHeight, false);
+                }
+            break;
+        }
     };
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto row = rows[i];
@@ -5401,100 +5598,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         if (row.place.group)
             paintGroupLane(g, i, y, h, colour);
         auto drawClip = [&](const engine::ClipNode &clip, int clipY, int clipHeight, bool selectedRange, bool home = false) {
-            const auto *c = &clip;
-            // A clip being moved by its bar is drawn where it would land; `home`, where it is.
-            const bool along = !home && moving_ != 0 && !geo.selection.pickedClips.empty() && geo.clipSelected(c->id);
-            const auto contentPos = home ? c->posTicks : c->id == moving_ ? movingTo_
-                                                                        : along ? c->posTicks + movingDelta() : c->posTicks;
-            const auto length = c->id == resizing_ ? resizedLength() : c->lengthTicks;
-            const auto pos = c->id == resizing_ && resizeEdge_ == ResizeEdge::Left
-                                 ? resizeStart_ + resizeFrom_ - length
-                                 : contentPos;
-            const double x = geo.x(pos), end = geo.x(pos + length);
-            if (end < 0 || x > getWidth())
-                return;
-            const float left = static_cast<float>(std::max(-1., x)),
-                        right = static_cast<float>(std::min(end, static_cast<double>(getWidth() + 1)));
-            const bool picked = geo.clipSelected(c->id);
-            // A clip as Live 12 draws it (the director's reference pictures, 18 November): the whole
-            // clip in its colour, solid, title strip and body alike, and what it holds drawn dark on
-            // it. A deactivated clip or a clip on a deactivated track is grey.
-            const auto ownColour = c->color ? look::paletteColour(*c->color) : colour;
-            const auto clipColour = c->muted || t->muted ? look::mutedClip : ownColour;
-            g.setColour(clipColour);
-            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
-            g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(kClipBarHeight));
-            // Selection is the background of the body, with the title retaining its clip colour.
-            if (picked || (selectedRange && geo.selection.start != geo.selection.end)) {
-                const float s0 = picked ? left : std::max(left, static_cast<float>(geo.x(std::min(geo.selection.start, geo.selection.end))));
-                const float s1 = picked ? right : std::min(right, static_cast<float>(geo.x(std::max(geo.selection.start, geo.selection.end))));
-                if (s1 > s0) {
-                    g.setColour(look::selection);
-                    g.fillRect(s0, static_cast<float>(clipY + 1 + kClipBarHeight), s1 - s0,
-                               static_cast<float>(std::max(0, clipHeight - 4 - kClipBarHeight)));
-                }
-            }
-            const bool offline = view.root.clipMediaOffline(*c);
-            const bool unavailable = offline ||
-                (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
-            if (!offline)
-                paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                              static_cast<float>(clipY + clipHeight - 3));
-            if (!c->audio)
-                paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                           static_cast<float>(clipY + clipHeight - 3));
-            // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
-            // arrangement).
-            const bool problem = unavailable || hasPlaybackProblem(c->id);
-            const bool curveShown = clipVolumeCurveVisible(c->id);
-            const auto curveButton = c->audio ? clipVolumeCurveButtonBounds(left, right, static_cast<float>(clipY + 1), problem)
-                                              : juce::Rectangle<float>{};
-            float nameEnd = problem ? right - kPlaybackProblemMarkSize - 1.f : right;
-            if (!curveButton.isEmpty()) {
-                nameEnd = curveButton.getX();
-                paintClipVolumeCurveButton(g, curveButton, curveShown, c->volumeCurve != nullptr);
-            } else if (c->volumeCurve && nameEnd - left >= 5.f) {
-                nameEnd -= 4.f;
-                g.setColour(look::ink);
-                g.fillEllipse(nameEnd, static_cast<float>(clipY + 4), 2.f, 2.f);
-            }
-            if (!c->name.empty() && nameEnd - left > 6.f) {
-                g.setColour(look::ink);
-                g.setFont(look::font(look::fontSmall));
-                g.drawText(juce::String::fromUTF8(c->name.c_str()),
-                           juce::Rectangle<float>(left + 3.f, static_cast<float>(clipY + 1), nameEnd - left - 5.f,
-                                                  static_cast<float>(kClipBarHeight)),
-                           juce::Justification::centredLeft, false);
-            }
-            g.setColour(clipColour.darker(0.5f));
-            g.drawRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left),
-                       static_cast<float>(clipHeight - 4), 1.f);
-            if (problem) {
-                const float markWidth = std::clamp(right - left - 2.f, 1.f, kPlaybackProblemMarkSize);
-                const float markX = std::max(left, right - markWidth - 1.f);
-                paintPlaybackProblemMark(g, {markX, static_cast<float>(clipY + 2), markWidth, kPlaybackProblemMarkSize});
-            }
-            if (c->audio && curveShown && !unavailable && (home || (c->id != moving_ && !along)) && c->id != resizing_) {
-                paintClipVolumeCurve(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                                     static_cast<float>(clipY + clipHeight - 3));
-                paintCurveShaping(g, *c, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
-                                  static_cast<float>(clipY + clipHeight - 3));
-            }
-            // Its fades, and their handles (manual 6.8), over the waveform and any selection tint;
-            // not while it moves.
-            if (c->audio && (home || (c->id != moving_ && !along)) && c->id != resizing_)
-                paintFades(g, *c, static_cast<float>(x), static_cast<float>(end), static_cast<float>(clipY + 1 + kClipBarHeight),
-                           static_cast<float>(clipY + clipHeight - 3));
-            if (unavailable) {
-                const auto banner = juce::Rectangle<float>(left + 1.f, static_cast<float>(clipY + 1 + kClipBarHeight),
-                    std::max(0.f, right - left - 2.f), static_cast<float>(std::min(13, std::max(0, clipHeight - kClipBarHeight - 4))));
-                g.setColour(look::error);
-                g.fillRect(banner);
-                g.setColour(look::ink);
-                g.setFont(look::font(look::fontSmall));
-                g.drawText(offline ? "Sample Offline" : "Playback unavailable", banner.reduced(3.f, 0.f),
-                           juce::Justification::centredLeft, true);
-            }
+            drawClipOn(*t, colour, clip, clipY, clipHeight, selectedRange, home);
         };
         // A clip dragged across tracks is drawn on the destination lane, using that track's
         // colour if the clip has no colour of its own.
@@ -5790,6 +5894,7 @@ struct AutomationCurveProjection {
     float top, bottom;
     const engine::TempoMap *tempo;
     double rate;
+    double laneFloor; // the lane's, as the engine plays it (SPEC §6.3.3)
 
     AutomationMark mark(std::int64_t time, double value, std::uint8_t curve = kAutomationLinear,
                         float tension = 0.f, const engine::AutomationCurveSlice *slice = nullptr,
@@ -5811,8 +5916,10 @@ struct AutomationCurveProjection {
             // and remain neighbors, even when their times change.
             const auto *slice = from.sliceEnd && (from.sliceEnd->id != to.id || from.sliceEnd->value != to.value)
                                     ? nullptr : from.slice;
-            const bool clamped = std::min(from.value, to.value) < range.minimum ||
-                                 std::max(from.value, to.value) > range.maximum;
+            // On a fader's lane a point at the foot starts the segment at the floor, as the engine plays it.
+            const bool lifted = (from.value > laneFloor) != (to.value > laneFloor);
+            const double low = std::min(from.value, to.value), high = std::max(from.value, to.value);
+            const bool clamped = (lifted ? std::max(low, laneFloor) : low) < range.minimum || high > range.maximum;
             const bool straight = !slice && !clamped && (from.curve == kAutomationLinear || from.tension == 0.f) &&
                                   (!tempo || tempo->events.size() < 2);
             if (!straight && visibleFrom < visibleTo) {
@@ -5830,7 +5937,7 @@ struct AutomationCurveProjection {
                     const auto phase = last > first ? (automationCurveTime(tick, tempo, rate) - first) / (last - first)
                                                    : (x - from.at.x) / (to.at.x - from.at.x);
                     const auto value = automationSegmentValue(from.value, to.value, phase, from.curve,
-                                                              from.tension, slice);
+                                                              from.tension, slice, laneFloor);
                     line.lineTo(x, automationY(value, range, top, bottom));
                 }
             }
@@ -5848,6 +5955,37 @@ struct AutomationCurveProjection {
         return line;
     }
 };
+// Live 12's envelope (manual 25.5.2's figures, measured at their 2x): a 2 px line, and each breakpoint a
+// 6 px round dot, a ring in the line's colour round a 2 px grey centre. A chosen breakpoint is filled in
+// the selection's blue, the one under the pointer in a lighter blue; ADI's keyboard focus fills it in
+// the accent. Round joins, so a sharp corner is not a spike past its dot.
+constexpr float kAutomationLineWidth = 2.f;
+constexpr float kBreakpointDiameter = 6.f, kBreakpointCentre = 2.f;
+enum class BreakpointLook { Plain, Hovered, Chosen, Focused };
+juce::PathStrokeType automationLineStroke() {
+    return {kAutomationLineWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded};
+}
+void paintBreakpoint(juce::Graphics &g, juce::Point<float> at, BreakpointLook state) {
+    const auto dot = juce::Rectangle<float>(kBreakpointDiameter, kBreakpointDiameter).withCentre(at);
+    switch (state) {
+    case BreakpointLook::Plain:
+        g.setColour(look::record);
+        g.fillEllipse(dot);
+        g.setColour(look::neutral);
+        g.fillEllipse(juce::Rectangle<float>(kBreakpointCentre, kBreakpointCentre).withCentre(at));
+        return;
+    case BreakpointLook::Hovered:
+        g.setColour(look::handleChosen.brighter(.4f));
+        break;
+    case BreakpointLook::Chosen:
+        g.setColour(look::handleChosen);
+        break;
+    case BreakpointLook::Focused:
+        g.setColour(look::accent);
+        break;
+    }
+    g.fillEllipse(dot);
+}
 constexpr float kPointHit = 5.f;
 constexpr float kAutomationDragSlop = 4.f;
 constexpr float kAutomationNeighborSnap = 4.f;
@@ -5916,7 +6054,7 @@ bool ArrangementCanvas::automationPickIsCurrent(const AutomationPick &pick) cons
                        [&](const auto &point) { return point.id == pick.point; });
 }
 void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
-    // Each track's Volume envelope across its lane: the line, and a square on each breakpoint; with no
+    // Each track's Volume envelope across its lane: the line, and a round dot on each breakpoint; with no
     // breakpoint, the fader's level as a line. The dragged point where the mouse has it.
     const auto current = view.root.current();
     if (!current)
@@ -5933,7 +6071,8 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{geo, range, body.top, body.scaleBottom,
-            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate()};
+            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate(),
+            automationFloor(target)};
         const auto curvePreview = automationCurvePreview(body, env);
         const bool selectedLane = hasSpan && automationLaneSelected(body);
         const auto *keyboard = keyboardAutomationDraft_ &&
@@ -5997,22 +6136,19 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             g.setColour(look::record.withAlpha(.9f));
             if (points.empty()) {
                 const float y = automationY(view.root.automationCurrent(target), range, body.top, body.scaleBottom);
-                g.drawLine(0, y, right, y, 1.f);
+                g.drawLine(0, y, right, y, kAutomationLineWidth);
                 return;
             }
-            g.strokePath(projection.path(points, 0, right), juce::PathStrokeType(1.f));
+            g.strokePath(projection.path(points, 0, right), automationLineStroke());
             for (const auto &p : points) {
-                const auto box = juce::Rectangle<float>(7, 7).withCentre(p.at);
                 const auto matches = [&](const auto &pick) {
                     return pick && env.lane && env.data && pick->track == body.track->id && pick->target == target &&
                            pick->lane == env.lane->id && pick->data == env.data->id && pick->point == p.id;
                 };
                 const bool chosen = p.selected || matches(chosenPoint_);
                 const bool focused = matches(keyboardAutomationFocus_);
-                g.setColour(chosen ? look::handleChosen : focused ? look::accent : look::panel);
-                g.fillRect(box);
-                g.setColour(look::record);
-                g.drawRect(box, 1.f);
+                paintBreakpoint(g, p.at, chosen ? BreakpointLook::Chosen : focused ? BreakpointLook::Focused
+                                         : matches(hoveredPoint_) ? BreakpointLook::Hovered : BreakpointLook::Plain);
             }
         };
         const auto paintReplacement = [&](std::span<const AutomationMark> draft, float left, float rightEdge) {
@@ -6024,7 +6160,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 paintStored();
             }
             g.setColour(look::record);
-            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), juce::PathStrokeType(1.f));
+            g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), automationLineStroke());
         };
         if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
             std::vector<AutomationMark> draft;
@@ -6044,11 +6180,7 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
             if (keyboard && !keyboard->address.point) {
                 const juce::Point<float> at{static_cast<float>(geo.x(keyboard->tick)),
                     automationY(keyboard->value, range, body.top, body.scaleBottom)};
-                const auto box = juce::Rectangle<float>(7, 7).withCentre(at);
-                g.setColour(look::handleChosen);
-                g.fillRect(box);
-                g.setColour(look::record);
-                g.drawRect(box, 1.f);
+                paintBreakpoint(g, at, BreakpointLook::Chosen);
             }
             continue;
         }
@@ -6184,7 +6316,8 @@ std::optional<ArrangementCanvas::AutomationValueAddress> ArrangementCanvas::auto
         result.tick=snapToGrid?view.geometry.snap(raw,false):raw;
         result.value=view.root.automationCurrent(result.target);
         if(envelope.data)result.value=envelopeValue(*envelope.data,result.tick,result.target.stepped,
-                                                     current->tempo.get(),view.root.editRate()).value_or(result.value);
+                                                     current->tempo.get(),view.root.editRate(),
+                                                     automationFloor(result.target)).value_or(result.value);
     }
     return result;
 }
@@ -6315,7 +6448,8 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
     const auto base = envelope.lane ? envelope.lane->defaultValue : view.root.automationCurrent(target);
     const auto valueAt = [&](std::int64_t tick) {
         return envelope.data ? envelopeValue(*envelope.data, tick, target.stepped,
-                                             current->tempo.get(), rate).value_or(base) : base;
+                                             current->tempo.get(), rate, automationFloor(target)).value_or(base)
+                             : base;
     };
     double before = valueAt(begin);
     if (envelope.data) {
@@ -7001,7 +7135,8 @@ bool ArrangementCanvas::beginAutomationSegmentDrag(const juce::MouseEvent &e) {
                     ? (automationCurveTime(tick, tempo, rate) - first) / (lastSample - first)
                     : static_cast<double>(tick - previous.time) / static_cast<double>(next->time - previous.time);
                 value = automationSegmentValue(previous.value, next->value, fraction, previous.curve,
-                                               previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr);
+                                               previous.tension, previous.curveSlice ? &*previous.curveSlice : nullptr,
+                                               automationFloor(body.target));
             }
             const auto curve = next == points.end() || range.stepped ? std::uint8_t{0} : previous.curve;
             return AutomationDragPoint{0, tick, value, curve, previous.tension};
@@ -7354,7 +7489,7 @@ bool ArrangementCanvas::automationDown(const juce::MouseEvent &e) {
     auto value = view.root.automationCurrent(target);
     if (env.data)
         value = envelopeValue(*env.data, tick, target.stepped, current->tempo.get(),
-                              view.root.editRate()).value_or(value);
+                              view.root.editRate(), automationFloor(target)).value_or(value);
     // The draft is painted with the envelope, and only the final point becomes an edit.
     automationAddDrag_ = AutomationAddDrag{target, track, tick, value, view.root.committedGeneration(),
                                           !editableEnvelope(env)};
@@ -7411,7 +7546,7 @@ std::optional<ArrangementCanvas::AutomationSegmentHit> ArrangementCanvas::automa
         const auto &leftPoint = *(right - 1), &rightPoint = *right;
         const auto range = automationRange(body.target);
         const AutomationCurveProjection projection{geometry, range, body.top, body.scaleBottom,
-            current->tempo.get(), view.root.editRate()};
+            current->tempo.get(), view.root.editRate(), automationFloor(body.target)};
         const auto from = projection.mark(leftPoint.time, leftPoint.value, leftPoint.curve, leftPoint.tension,
                                           leftPoint.curveSlice ? &*leftPoint.curveSlice : nullptr);
         const auto to = projection.mark(rightPoint.time, rightPoint.value);
@@ -7446,7 +7581,8 @@ std::optional<ArrangementCanvas::LaneBody> ArrangementCanvas::automationLineAt(j
         const auto range = automationRange(target);
         const auto env = envelopeOf(*current, target);
         const AutomationCurveProjection projection{view.geometry, range, body.top, body.scaleBottom,
-            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate()};
+            env.lane && env.lane->timeBase != 0 ? nullptr : current->tempo.get(), view.root.editRate(),
+            automationFloor(target)};
         std::vector<AutomationMark> points;
         if (env.data != nullptr)
             for (const auto &p : env.data->points)
@@ -7879,6 +8015,52 @@ std::optional<juce::Point<float>> ArrangementCanvas::fadeHandlePoint(const FadeH
     const auto shape = engine::clipFadeShape(0.5, curve, h.in ? inTension : outTension, fadeShapeOf(c, h.in));
     return juce::Point<float>((start + peak) / 2.f, b.bottom - static_cast<float>(shape) * (b.bottom - b.top));
 }
+std::optional<bool> ArrangementCanvas::fadeLineAt(juce::Point<float> at) const {
+    for (const auto &b : clipBodies()) {
+        const auto &c = *b.clip;
+        if (!c.audio || b.bottom - b.top < 8.f || at.x < b.left - kFadeLineHitPixels ||
+            at.x > b.right + kFadeLineHitPixels || at.y < b.top - kFadeLineHitPixels ||
+            at.y > b.bottom + kFadeLineHitPixels)
+            continue;
+        // Its handles, where they show.
+        if (const auto handle = fadeHandleAt(juce::roundToInt(at.x), juce::roundToInt(at.y));
+            handle && handle->clip == c.id) {
+            const auto point = fadeHandlePoint(*handle, b);
+            if (point && point->getDistanceFrom(at) <= kFadeLineHitPixels + 2.f)
+                return handle->in;
+        }
+        // The line as paintFades draws it, sampled near the point.
+        engine::ClipFadeHandles in, out;
+        std::optional<double> inTension, outTension;
+        fadesOf(c, in, out, inTension, outTension);
+        for (const bool fadeIn : {true, false}) {
+            const auto &h = fadeIn ? in : out;
+            if (h.peakTicks <= h.zeroTicks)
+                continue;
+            const auto x = [&](std::int64_t ticks) {
+                return static_cast<float>(view.geometry.x(fadeIn ? c.posTicks + ticks : c.posTicks + c.lengthTicks - ticks));
+            };
+            const float x0 = fadeIn ? x(h.zeroTicks) : x(h.peakTicks), x1 = fadeIn ? x(h.peakTicks) : x(h.zeroTicks);
+            const float width = x1 - x0;
+            const float from = std::max(x0, at.x - kFadeLineHitPixels), to = std::min(x1, at.x + kFadeLineHitPixels);
+            if (width < 1.f || to < from)
+                continue;
+            const auto points = fadeShapeOf(c, fadeIn);
+            const auto curve = fadeIn ? c.fadeInCurve : c.fadeOutCurve;
+            const auto &tension = fadeIn ? inTension : outTension;
+            for (float px = from;; px = std::min(to, px + .5f)) {
+                const double u = static_cast<double>(px - x0) / static_cast<double>(width);
+                const auto shape = engine::clipFadeShape(fadeIn ? u : 1.0 - u, curve, tension, points);
+                const float py = b.bottom - static_cast<float>(shape) * (b.bottom - b.top);
+                if (juce::Point<float>(px, py).getDistanceFrom(at) <= kFadeLineHitPixels)
+                    return fadeIn;
+                if (px >= to)
+                    break;
+            }
+        }
+    }
+    return std::nullopt;
+}
 std::optional<ArrangementCanvas::FadeHandle> ArrangementCanvas::fadeHandleAt(int x, int y) const {
     const juce::Point<float> at(static_cast<float>(x), static_cast<float>(y));
     std::optional<FadeHandle> nearest;
@@ -7906,6 +8088,7 @@ void ArrangementCanvas::mouseExit(const juce::MouseEvent &) {
         repaint();
     }
     if(!pointDrag_)clearAutomationValueReadout();
+    hoverAutomationPoint({});
     if (hoverClip_ != 0) {
         hoverClip_ = 0;
         repaint();
@@ -8179,6 +8362,15 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
                     hit = i;
                 }
         if (hit) {
+            if (e.getNumberOfClicks() >= 2 && lastCurveAdd_ && lastCurveAdd_->clip == c.id &&
+                lastCurveAdd_->sourceFrame == drag.points[*hit].sourceFrame &&
+                lastCurveAdd_->txn == undoHeadTxn()) {
+                // The second click of a double-click on the line, on the point its first click added:
+                // the double-click leaves the line as it was, and no step of Undo.
+                lastCurveAdd_.reset();
+                view.root.command(AppCommands::Undo);
+                return true;
+            }
             if (e.getNumberOfClicks() >= 2) {
                 drag.points.erase(drag.points.begin() + static_cast<std::ptrdiff_t>(*hit));
                 if (*hit > 0)
@@ -8195,9 +8387,11 @@ bool ArrangementCanvas::beginCurveGesture(const juce::MouseEvent &e) {
         }
         const auto frame = shown->frameAt(e.position.x);
         if (e.mods.isCommandDown()) {
+            // Ctrl/Cmd and a drag draws freehand, once the pointer has really moved; let go without
+            // moving, the press was a Ctrl/Cmd+click on the clip (mouseUp).
             drag.kind = CurveDrag::Kind::Draw;
+            drag.pressMods = e.mods;
             curveDrag_ = std::move(drag);
-            dragCurve(e);
             return true;
         }
         if (!frame || std::abs(e.position.y - shown->y(clip_volume::decibels(drag.points, *frame))) > 4.f)
@@ -8345,6 +8539,18 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
         break;
     }
     case CurveDrag::Kind::Draw: {
+        if (!d.drawing) {
+            if (!movedPastSlop(e))
+                return;
+            d.drawing = true;
+            // The stroke starts where the press was.
+            const float pressX = std::clamp(e.mouseDownPosition.x, std::max(body->left, 0.f),
+                                            std::max(body->left, body->right - 1.f));
+            if (const auto pressed = shown->frameAt(pressX)) {
+                d.drawn.emplace_back(*pressed, shown->db(std::clamp(e.mouseDownPosition.y, body->top, body->bottom)));
+                d.drawnX = pressX;
+            }
+        }
         const auto frame = shown->frameAt(x);
         if (!frame)
             return;
@@ -8378,6 +8584,7 @@ void ArrangementCanvas::dragCurve(const juce::MouseEvent &e) {
 }
 void ArrangementCanvas::endCurveGesture() {
     auto d = std::exchange(curveDrag_, std::nullopt);
+    lastCurveAdd_.reset();
     repaint();
     if (!d || d->cancelled || !d->changed)
         return;
@@ -8398,11 +8605,22 @@ void ArrangementCanvas::endCurveGesture() {
     if (d->points == d->before)
         return;
     auto request = clip_volume::set(d->clip, d->points);
+    const bool added = d->kind == Kind::Point && d->added;
     request.label = d->kind == Kind::Bend   ? "Bend Volume Curve"
                     : d->kind == Kind::Draw ? "Draw Volume Curve"
                     : d->added              ? "Add Volume Point"
                                             : "Move Volume Point";
-    view.root.submitEdits({std::move(request)});
+    if (view.root.submitEdits({std::move(request)}) && added && d->index < d->points.size())
+        if (const auto txn = undoHeadTxn(); txn != 0)
+            lastCurveAdd_ = CurveAdd{d->clip, d->points[d->index].sourceFrame, txn};
+}
+std::int64_t ArrangementCanvas::undoHeadTxn() const {
+    try {
+        const auto step = History(view.root.editStore()).nextUndo();
+        return step ? step->txnId : 0;
+    } catch (const std::exception &) {
+        return 0;
+    }
 }
 
 // Shaping part of the curve (sheet fades-3, 2; ADR-0273 d9): Cubase's gestures, set out as the Arrangement's
@@ -9229,11 +9447,11 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     }
     last = e.position;
     moving_ = resizing_ = 0;
+    clipMoveStarted_ = false;
     rangeDrag_.reset();
     copying_ = false;
     draggingTimeRange_ = false;
-    if (std::exchange(movingToNewTrack_, false))
-        clearDropPreview();
+    movingToNewTrack_ = false;
     keyResize_ = false; // a click ends a resize begun from the keyboard, as Esc does
     clipTimeBounds_.reset();
     selectedFade_.reset(); // a click chooses a fade handle again, or nothing
@@ -9319,7 +9537,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         repaint();
     }
     // A shown volume curve takes a press on its line or its points (sheet fades-3, 1); a fade's handle first.
-    curvePress_ = !panning && !fade && !contextMenuPress_ && beginCurveGesture(e);
+    curvePress_ = !skipCurvePress_ && !panning && !fade && !contextMenuPress_ && beginCurveGesture(e);
     if (curvePress_)
         return;
     // Elsewhere on its clip a drag selects time as on any clip, and a box over points picks them on release.
@@ -9569,10 +9787,22 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
     }
     return nullptr;
 }
+void ArrangementCanvas::hoverAutomationPoint(std::optional<AutomationPick> pick) {
+    const auto same = [](const auto &a, const auto &b) {
+        return a.has_value() == b.has_value() &&
+               (!a || (a->track == b->track && a->point == b->point && a->target == b->target &&
+                       a->lane == b->lane && a->data == b->data));
+    };
+    if (same(pick, hoveredPoint_))
+        return;
+    hoveredPoint_ = std::move(pick);
+    repaint();
+}
 void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
     if (showFades)
         if (const auto fade = fadeHandleAt(e.x, e.y)) {
             clearAutomationValueReadout();
+            hoverAutomationPoint({});
             setMouseCursor(fade->curve ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::LeftRightResizeCursor);
             return;
         }
@@ -9604,12 +9834,14 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
         if (const auto handle = automationTransformHandleAt(*bounds, e.position)) {
             const bool horizontal = *handle == AutomationTransformHandle::Left || *handle == AutomationTransformHandle::Right;
             clearAutomationValueReadout();
+            hoverAutomationPoint({});
             setMouseCursor(horizontal ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::UpDownResizeCursor);
             return;
         }
     if(const auto point=automationValueAt(e.position,false,false))
         showAutomationValue(point->target,point->value,e.position);
     else clearAutomationValueReadout();
+    hoverAutomationPoint(view.root.automationMode() ? automationPointAt(e.position) : std::nullopt);
     clearReleasedFadeHandles();
     if (view.root.automationMode() && view.root.drawMode()) {
         setMouseCursor(juce::MouseCursor::CrosshairCursor);
@@ -9738,7 +9970,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     }
     // JUCE also reports a drag for a held press. Require pointer movement before
     // changing a time selection, even when a tiny slip crosses a grid line.
-    if ((e.position - e.mouseDownPosition).getDistanceSquaredFromOrigin() >= 16.f)
+    if (movedPastSlop(e))
         draggingTimeRange_ = true;
     if (clipTimeBounds_) {
         if (!draggingTimeRange_)
@@ -9781,11 +10013,14 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // The clip's start follows the mouse, to the nearest grid line while snapping, and its
         // track follows the lane under it when that track can take it (Live 12 manual 6.7);
         // over one that cannot, it stays on the last that could. At the lanes' edge they scroll.
-        const bool scrolled = e.mouseWasDraggedSinceMouseDown() && view.edgeScroll(e.x, e.y, true);
-        if (e.mouseWasDraggedSinceMouseDown()) {
-            selectOnUp_ = false;
-            toggleOnUp_ = 0;
-        }
+        // Nothing moves until the pointer has really moved: a click with a slip of a pixel leaves an
+        // off-grid clip where it is.
+        clipMoveStarted_ = clipMoveStarted_ || movedPastSlop(e);
+        if (!clipMoveStarted_)
+            return;
+        const bool scrolled = view.edgeScroll(e.x, e.y, true);
+        selectOnUp_ = false;
+        toggleOnUp_ = 0;
         // Ctrl held (Option on the Mac) makes the drag a copy, the originals staying, as Live's and
         // the Note Editor's; it can be pressed or let go during the drag.
 #if JUCE_MAC
@@ -9797,8 +10032,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // when every one lands on a track that can take it; else they stay on the last rows that
         // could.
         const bool several = !view.geometry.selection.pickedClips.empty();
-        const bool wasNewTrack = movingToNewTrack_;
-        movingToNewTrack_ = !several && e.mouseWasDraggedSinceMouseDown() && inEmptyTrackArea(e.getPosition());
+        movingToNewTrack_ = !several && inEmptyTrackArea(e.getPosition());
         if (const auto *over = view.geometry.trackAt(view.reader(), e.y); over != nullptr && !several) {
             if (const auto *source = view.reader().findTrack(movingSource_);
                 source != nullptr && over->id != movingTrack_ && canTakeClip(*over, *source))
@@ -9832,19 +10066,6 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
                     if (view.geometry.clipSelected(c->id))
                         earliest = std::min(earliest, c->posTicks);
             movingTo_ = std::max(movingTo_, movingFrom_ - earliest);
-        }
-        if (movingToNewTrack_) {
-            const auto lane = dropLane(e.y).second;
-            const auto &geo = view.geometry;
-            const auto x = geo.x(movingTo_);
-            const auto span = geo.x(geo.selection.end) - geo.x(geo.selection.start);
-            const auto visible = [&](double at) {
-                return static_cast<int>(std::clamp(at, -2., static_cast<double>(getWidth())));
-            };
-            const int left = visible(x), right = visible(x + span);
-            setDropPreview({lane.withX(left).withWidth(std::max(2, right - left)).getIntersection(getLocalBounds()), true});
-        } else if (wasNewTrack) {
-            clearDropPreview();
         }
         if (scrolled)
             view.frame(true);
@@ -9892,6 +10113,22 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(clipVolumeCurveButtonPressed_, false))
         return;
     if (curvePress_) {
+        if (curveDrag_ && curveDrag_->kind == CurveDrag::Kind::Draw && !curveDrag_->drawing && !curveDrag_->cancelled) {
+            // A Ctrl/Cmd+click that never moved draws nothing: it toggles the clip in the selection, as a
+            // Ctrl/Cmd+click does on any clip.
+            const auto pressMods = curveDrag_->pressMods;
+            curveDrag_.reset();
+            curvePress_ = false;
+            const juce::MouseEvent press(e.source, e.mouseDownPosition, pressMods, e.pressure, e.orientation, e.rotation,
+                                         e.tiltX, e.tiltY, e.eventComponent, e.originalComponent, e.eventTime,
+                                         e.mouseDownPosition, e.mouseDownTime, e.getNumberOfClicks(), false);
+            skipCurvePress_ = true;
+            mouseDown(press);
+            skipCurvePress_ = false;
+            mouseUp(press);
+            repaint();
+            return;
+        }
         endCurveGesture();
         return;
     }
@@ -10097,8 +10334,6 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         const bool copy = std::exchange(copying_, false);
         const bool newTrack = std::exchange(movingToNewTrack_, false);
         moving_ = 0;
-        if (newTrack)
-            clearDropPreview();
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
         if (newTrack && inEmptyTrackArea(e.getPosition())) {
@@ -10430,26 +10665,22 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     if (e.mods.isPopupMenu() || view.geometry.takeLaneAt(view.reader(), e.y) ||
         view.geometry.takeLaneFooterAt(view.reader(), e.y))
         return;
-    // A double-click on a fade opens the fade editor (sheet fades-1, 3), for the selected clips with it.
+    // A double-click on a fade's line or its handles opens the fade editor (sheet fades-1, 3), for the
+    // selected clips with it; elsewhere on the clip, the clip opens in the Clip View, as in Live.
     for (const auto &b : clipBodies()) {
         const auto &c = *b.clip;
-        if (!c.audio || e.position.x < b.left || e.position.x >= b.right || e.position.y < b.top || e.position.y >= b.bottom)
+        if (!c.audio || e.position.x < b.left - kFadeLineHitPixels || e.position.x >= b.right + kFadeLineHitPixels ||
+            e.position.y < b.top - kFadeLineHitPixels || e.position.y >= b.bottom + kFadeLineHitPixels)
             continue;
-        const auto x = [&](std::int64_t ticks) { return static_cast<float>(view.geometry.x(ticks)); };
-        const auto in = fadeHandles(c, true), out = fadeHandles(c, false);
-        const bool inFade = in.peakTicks > in.zeroTicks && e.position.x >= x(c.posTicks + in.zeroTicks) - 3.f &&
-                            e.position.x <= x(c.posTicks + in.peakTicks) + 3.f;
-        const bool outFade = out.peakTicks > out.zeroTicks &&
-                             e.position.x >= x(c.posTicks + c.lengthTicks - out.peakTicks) - 3.f &&
-                             e.position.x <= x(c.posTicks + c.lengthTicks - out.zeroTicks) + 3.f;
-        if (!inFade && !outFade)
+        const auto fade = fadeLineAt(e.position);
+        if (!fade)
             break;
         auto clips = view.geometry.selectedClips();
         if (std::ranges::find(clips, c.id) == clips.end())
             clips = {c.id};
         std::erase(clips, c.id);
         clips.insert(clips.begin(), c.id); // the clip clicked gives the curve the editor starts from
-        view.showFadeEditor(std::move(clips), inFade, view.geometry.tick(e.position.x));
+        view.showFadeEditor(std::move(clips), *fade, view.geometry.tick(e.position.x));
         return;
     }
     // A breakpoint's hit slop does not cover a clip title.
@@ -10554,7 +10785,7 @@ void ArrangementCanvas::focusAutomationKeyboardLane(const AutomationLaneKey &lan
     double value = view.root.automationCurrent(lane.second);
     if (envelope.data)
         value = envelopeValue(*envelope.data, tick, lane.second.stepped,
-                              current->tempo.get(), view.root.editRate()).value_or(value);
+                              current->tempo.get(), view.root.editRate(), automationFloor(lane.second)).value_or(value);
     for (const auto &line : laneBodies())
         if (line.track->id == lane.first && line.target == lane.second) {
             showAutomationValue(lane.second, value,
@@ -10677,8 +10908,8 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
         } else {
             address.value = view.root.automationCurrent(target);
             if (envelope.data)
-                address.value = envelopeValue(*envelope.data, tick, target.stepped,
-                                              current->tempo.get(), view.root.editRate()).value_or(address.value);
+                address.value = envelopeValue(*envelope.data, tick, target.stepped, current->tempo.get(),
+                                              view.root.editRate(), automationFloor(target)).value_or(address.value);
         }
         const auto x = static_cast<float>(view.geometry.x(tick));
         auto y = static_cast<float>(getHeight()) / 2;
@@ -10971,8 +11202,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         moving_ = resizing_ = 0;
         pointDrag_.reset();
         panning = false;
-        if (std::exchange(movingToNewTrack_, false))
-            clearDropPreview();
+        movingToNewTrack_ = false;
         contextMenuPress_ = true; // consume the cancelled drag through mouse-up
         repaint();
         return true;

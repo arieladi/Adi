@@ -32,6 +32,13 @@ public:
     [[nodiscard]] bool readyForRender() const noexcept;
     [[nodiscard]] std::stop_token stopToken() const noexcept { return stop_.get_token(); }
     void requestStop() noexcept { stop_.request_stop(); }
+    // A yielding job stopped for another job (not cancelled by the user):
+    // it should try again once the slot is free.
+    void giveWay() noexcept {
+        gaveWay_.store(true, std::memory_order_release);
+        stop_.request_stop();
+    }
+    [[nodiscard]] bool gaveWay() const noexcept { return gaveWay_.load(std::memory_order_acquire); }
     [[nodiscard]] HeavyJobStatus status() const;
     void setStage(HeavyJobPhase, std::size_t completedDevices = 0,
                   std::size_t totalDevices = 0, std::string_view device = {});
@@ -40,19 +47,27 @@ public:
 private:
     friend std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string, HeavyJobPlayback,
                                                           const LivePlaybackReservation*);
+    friend std::shared_ptr<HeavyJobLease> tryStartYieldingHeavyJob(std::string);
     explicit HeavyJobLease(std::string label);
 
     mutable std::mutex mutex_;
     HeavyJobStatus status_;
     std::stop_source stop_;
-    bool stoppedOnly_ = false;
+    std::atomic<bool> gaveWay_{false};
+    bool stoppedOnly_ = false, yields_ = false;
 };
 
 // Foreground export can reserve stopped playback while its own driver is
 // still rolling, then waits for readyForRender() after acknowledging Stop.
+// A job admitted here takes the slot from a yielding job: that job is asked
+// to stop (its stop token fires) and is no longer the current job.
 [[nodiscard]] std::shared_ptr<HeavyJobLease> tryStartHeavyJob(
     std::string label, HeavyJobPlayback playback = HeavyJobPlayback::unrestricted,
     const LivePlaybackReservation* exportDriver = nullptr);
+// Housekeeping (a timed backup) that waits for a free slot and gives it up to
+// any other job: it must stop when its token fires and try again later. It
+// never blocks playback.
+[[nodiscard]] std::shared_ptr<HeavyJobLease> tryStartYieldingHeavyJob(std::string label);
 [[nodiscard]] bool heavyJobBlocksPlayback() noexcept;
 
 // Kept by a live document from Play/Count-In admission until Stop. Only the

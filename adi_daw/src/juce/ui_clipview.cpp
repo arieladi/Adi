@@ -2090,6 +2090,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     focusIfShowing(*this);
     releasePianoPreview();
     drag_ = Drag::None;
+    pastSlop_ = false;
     mouseMove(e);
     copying_ = false;
     dragTicks_ = 0;
@@ -2381,6 +2382,14 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     const auto *clip = panel.details();
     if (clip == nullptr || drag_ == Drag::None)
         return;
+    // A press on the empty grid becomes a band only once the pointer has really moved: a click with a
+    // slip of a pixel makes no time selection. (A note follows the mouse from the first pixel, as its
+    // magnetic snapping needs.)
+    if (drag_ == Drag::Band) {
+        pastSlop_ = pastSlop_ || movedPastSlop(e);
+        if (!pastSlop_)
+            return;
+    }
     to_ = e.getPosition();
 #if JUCE_MAC
     copying_ = drag_ == Drag::Move && e.mods.isAltDown();
