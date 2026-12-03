@@ -148,7 +148,7 @@ void curves(const std::filesystem::path &directory) {
             const std::int64_t unit = base ? 1000000 : 10000;
             if (!base)
                 db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) "
-                        "VALUES(20,1000000,90,0),(21,2000000,150,0)");
+                        "VALUES(19,0,120,0),(20,1000000,90,0),(21,2000000,150,0)");
             auto old = std::vector{point(0, 0.1, curve, UINT64_MAX), point(300 * unit, 0.9, 1, 0)};
             stream(*store, std::vector{point(0, 0.3)}, base, 8, true);
             // Use the real retained-domain endpoints, rather than an inconsistent fixture.
