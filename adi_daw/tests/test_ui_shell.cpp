@@ -24184,6 +24184,27 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                 field->focusLost(juce::Component::focusChangedDirectly);
                 unchanged("the field losing the keyboard closes it and keeps the old level");
             }
+            const auto pumpTimers = [&] {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+                while (std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    juce::Timer::callPendingTimersSynchronously();
+                }
+            };
+            // A field clicked into has the keyboard itself: the pointer leaving the row does not throw the typing away.
+            row->setHighlighted(true);
+            if (field && row->keyPressed(enter) && typeInto(*row, "-6")) {
+                clickInto();
+                field->focusGained(juce::Component::focusChangedByMouseClick); // what the click gives it
+                row->setHighlighted(false);
+                pumpTimers();
+                check(field->isVisible() && field->getText() == "-6",
+                      "a field that has the keyboard stays open, with its typing, when the pointer leaves the row");
+                check(field->keyPressed(enter) && !field->isVisible() && sameLevel(stored().metronomeOptions.levelDb, -6.),
+                      "and Return there keeps it");
+                check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                      "one Undo takes it back");
+            }
             // The menu moves its highlight to another row as the pointer goes there: the field closes too,
             // keeping the old level, rather than staying open on a row that no longer takes the keys.
             row->setHighlighted(true);
