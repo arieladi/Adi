@@ -48,6 +48,22 @@ std::optional<double> echoNoteNumber(std::string_view text) {
     const double quarters = *numerator / *denominator * 4;
     return std::isfinite(quarters) ? std::optional{quarters} : std::nullopt;
 }
+std::string echoNoteFraction(double quarters) {
+    if (!(quarters > 0)) return {};
+    const double whole = quarters / 4;
+    // Prefer the simplest short division that survives the stored float position.
+    // Free dial values keep their quarter-note readout when no division matches.
+    constexpr int maxDenominator = 256;
+    constexpr double relativeTolerance = 4 * std::numeric_limits<float>::epsilon();
+    for (int denominator = 1; denominator <= maxDenominator; ++denominator) {
+        const double scaled = whole * denominator;
+        const double numerator = std::round(scaled);
+        if (numerator >= 1 && numerator <= std::numeric_limits<int>::max() &&
+            std::abs(numerator - scaled) <= scaled * relativeTolerance)
+            return std::to_string(static_cast<int>(numerator)) + "/" + std::to_string(denominator);
+    }
+    return {};
+}
 class BuiltinDevice final:public DeviceInstance {
 public:
     BuiltinDevice(const BuiltinInfo& info,const rows::PluginRef& reference)
@@ -135,11 +151,8 @@ public:
         const auto index=findIndex(id);if(index==descriptors_.size() || !std::isfinite(value))return {};
         const auto& declaration=declarations_.params[index];const double real=natural(declaration,value);
         if (echoNoteTime(info_, declaration)) {
-            // A whole note contains four quarter notes. Only name a unit
-            // fraction when it represents the value, within the float wire precision.
-            const auto denominator = static_cast<int>(std::round(4 / real));
-            if (denominator >= 1 && std::abs(real * denominator - 4) < 1e-5)
-                return "1/" + std::to_string(denominator);
+            if (auto division = echoNoteFraction(real); !division.empty())
+                return division;
         }
         if(declaration.curve==PdCurve::Menu) {
             const auto item=static_cast<std::size_t>(real);

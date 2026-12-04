@@ -103,7 +103,15 @@ void paramsAndState() {
             check(note.normalized && echo->setParam(id, ParamValue::fromNormalized(*note.normalized)) &&
                   echo->paramText(id, echo->getParam(id).normalized) == "1/60",
                   "Echo's Pd note time accepts and displays a 1/60 division");
+            const auto dotted = echo->paramValueFromText(id, "3/16");
+            check(dotted.normalized && echo->setParam(id, ParamValue::fromNormalized(*dotted.normalized)) &&
+                  echo->paramText(id, echo->getParam(id).normalized) == "3/16",
+                  "Echo displays a non-unit division after storing the float position");
         }
+        const auto freeNote = echo->paramValueFromText("6", "0.731 qn");
+        check(freeNote.normalized && echo->paramText("6", *freeNote.normalized) == "0.731 qn" &&
+              echo->paramText("6", -1.0) == "1/64" && echo->paramText("6", 2.0) == "1/1",
+              "Echo keeps an unmatched quarter-note value and clamps positions to the declared range");
         check(echo->paramText("2", echo->getParam("2").normalized).ends_with(" ms") &&
               !echo->paramValueFromText("2", "1/60").normalized &&
               !echo->paramValueFromText("6", "1/0").normalized,
