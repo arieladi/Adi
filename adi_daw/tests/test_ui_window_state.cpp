@@ -736,7 +736,7 @@ int main() {
     check(!restored.noteGridSnap && restored.noteGridFixed && restored.noteGridTriplet && restored.noteGridNarrow == -1 &&
               restored.noteGridFixedQuarters == 2 && restored.highlightScale && restored.noteColours == 3 && restored.quantizeValue == 6 &&
               restored.noteLaneHeight == 90 && views.load("other").noteLaneHeight == 56 &&
-              restored.clipPanelsArrangement == 2 && views.load("other").clipPanelsArrangement == 0 &&
+              restored.clipPanelsArrangement == 2 && views.load("other").clipPanelsArrangement == 2 &&
               restored.quantizeAmount == 40 && restored.quantizeSwing == 15 && !restored.quantizeStarts && restored.quantizeEnds &&
               views.load("other").noteGridSnap && views.load("other").noteGridFixed &&
               views.load("other").noteGridFixedQuarters == .25 && !views.load("other").highlightScale &&

@@ -916,7 +916,9 @@ class BarButton final : public juce::Button {
 // sheet, arrangement.png; ADR-0244 d8; DF-W25), left to right: Flip Sides (the track names to the
 // window's other side, ADR-0080); Show, the project view; the track row's sections, In/Out, Sends,
 // Returns, Mixer and Track Delay, in one group; Live's Optimize Arrangement Height and Width (H, W)
-// in another; Automation Mode; Lock Envelopes.
+// and Auto-zoom in another, all three about the tracks' size (Auto-zoom moved here from the strip
+// down the window's right edge, the director's Mac test of 4 December); Automation Mode; Lock
+// Envelopes.
 class NamesBar final : public juce::Component {
   public:
     NamesBar();
@@ -925,7 +927,7 @@ class NamesBar final : public juce::Component {
     BarButton flip;
     ProjectViewButton show;
     BarButton inOut, sends, returns, mixer, delay;
-    BarButton height, width;
+    BarButton height, width, autoZoom;
     BarButton automation, lock;
     // Show's least width: "Show" and a few letters of the view.
     static constexpr int kShowMin = 80;

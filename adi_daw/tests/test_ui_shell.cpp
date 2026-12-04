@@ -297,8 +297,6 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             const auto m = root.mixer.getBounds();
             g.fillRect(m.getRight() - 44, m.getY() + 3, 42, 17);
         }
-        if (root.strip.isVisible())
-            g.fillRect(root.stripArea());
         int chainEnd = root.devices.getX();
         for (const auto &device : root.devices.panels) {
             const auto b = root.getLocalArea(device.get(), device->getLocalBounds());
@@ -565,7 +563,7 @@ void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool wr
     // The capture's mouse rests on the beat-time ruler.
     root.hover(&root.arrangement.ruler);
     check(root.arrangement.headers.getWidth() == ArrangementView::kHeaderWidth &&
-              root.mixer.getWidth() + root.strip.getWidth() == MixerPanel::kFullWidth &&
+              root.mixer.getWidth() == MixerPanel::kFullWidth &&
               root.devices.panels.size() == 2,
           "the parity scene has Live's columns and the fourth track's two devices");
     reference(root, "live-parity", write);
@@ -11784,19 +11782,63 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     check(root.clipArea().getHeight() == before + 60 && root.state().clipViewHeight == before + 60 &&
               ViewStateStore(*store).load("clip-view").clipViewHeight == before + 60,
           "dragging its top edge up grows it, and the height is kept");
+    // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
+    // Let go short of the window's foot it stays at its floor; at the very bottom of the window (Live,
+    // manual 8), past the Device View below it, it closes.
+    const int grown = before + 60;
+    const float aboveFoot = static_cast<float>(root.status.getY() - ClipViewResizer::kCloseReach - 20 - resizer.getY());
     resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
-    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, 600.f}));
+    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, aboveFoot}));
+    resizer.mouseUp(pressAt(resizer, {100.f, aboveFoot}));
+    check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor && root.state().docked,
+          "let go above the window's foot it stays open at its floor");
+    root.resizeClipView(grown);
+    const float atFoot = static_cast<float>(root.status.getY() - resizer.getY() + 2);
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, atFoot}));
     check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor,
-          "dragged down it stops at its floor while the mouse is held");
-    resizer.mouseUp(pressAt(resizer, {100.f, 600.f}));
+          "dragged to the window's foot it stops at its floor while the mouse is held");
+    resizer.mouseUp(pressAt(resizer, {100.f, atFoot}));
     check(!root.state().clipView && root.clipArea().isEmpty() && root.deviceArea() == deviceAlone &&
-              !ViewStateStore(*store).load("clip-view").clipView,
-          "let go at the foot it closes, and the Device View is as it was");
+              !ViewStateStore(*store).load("clip-view").clipView && root.state().clipViewHeight == grown &&
+              ViewStateStore(*store).load("clip-view").clipViewHeight == grown,
+          "let go at the foot it closes, the Device View as it was, and the height it had before the drag is kept");
 
-    // The Status Bar's selector and the command open it again.
+    // The Status Bar's selector and the command open it again, at that height.
     root.status.clipToggle.clicked({});
-    check(root.state().clipView && ViewStateStore(*store).load("clip-view").clipView, "the Clip View Selector opens it, and that is kept");
-    check(root.command(AppCommands::ToggleClipView) && !root.state().clipView, "and the command hides it");
+    check(root.state().clipView && ViewStateStore(*store).load("clip-view").clipView && root.clipArea().getHeight() == grown,
+          "the Clip View Selector opens it at the height it had, and that is kept");
+
+    // A double-click on the edge closes the detail views; the edge stays at the Arrangement's foot, and a
+    // double-click there opens them again, each at its height (the director's Mac test of 4 December).
+    const auto clipOpen = root.clipArea(), devicesOpen = root.deviceArea();
+    resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}));
+    check(!root.state().clipView && !root.state().docked && root.clipArea().isEmpty() && root.deviceArea().isEmpty() &&
+              resizer.isVisible() && resizer.getY() > root.arrangement.getBottom() - 3 && resizer.getBottom() <= root.status.getY() &&
+              !ViewStateStore(*store).load("clip-view").docked,
+          "a double-click on the edge closes the Clip View and the Device View; the edge stays under the Arrangement");
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -200.f}));
+    resizer.mouseUp(pressAt(resizer, {100.f, -200.f}));
+    check(!root.state().clipView && !root.state().docked, "closed, the edge is no handle to drag");
+    resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}));
+    check(root.state().clipView && root.state().docked && root.clipArea() == clipOpen && root.deviceArea() == devicesOpen,
+          "a double-click there opens both again, each at the height it had");
+    // The Device View alone: its edge is the one under the Arrangement, and does the same.
+    check(root.command(AppCommands::ToggleClipView) && !root.state().clipView, "and the command hides the Clip View");
+    root.dockResizer.mouseDoubleClick(pressAt(root.dockResizer, {100.f, 3.f}));
+    check(!root.state().docked && root.deviceArea().isEmpty() && root.clipResizer.isVisible(),
+          "with the Device View alone, a double-click on its edge closes it");
+    resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}));
+    check(!root.state().clipView && root.deviceArea() == deviceAlone, "and a double-click opens the Device View alone again");
+    const float deviceFoot = static_cast<float>(root.status.getY() - root.dockResizer.getY() + 2);
+    const int deviceStored = root.state().deviceHeight;
+    root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}));
+    root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, deviceFoot}));
+    root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, deviceFoot}));
+    check(!root.state().docked && root.state().deviceHeight == deviceStored,
+          "dragged to the window's foot the Device View closes, its height kept");
+    check(root.command(AppCommands::ToggleDeviceView) && root.deviceArea() == deviceAlone, "and Ctrl/Cmd+Alt+4 opens it as it was");
 }
 void detailViewSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -11851,9 +11893,60 @@ void clickControl(juce::Component &control, juce::Point<int> at) {
     control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
     control.mouseUp(pressAt(control, at.toFloat()));
 }
+// The director's Mac test of 4 December: in the Mix View a click on the Status Bar's Clip View or
+// Device View selector did nothing. It leaves the Mix View for the Arrangement with that view shown;
+// in the Arrangement the selectors show and hide their views as before. The track's name is Live's
+// Device View Selector.
+void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mix-detail.adi", true, {}, error);
+    check(document != nullptr, "a project for the Status Bar's selectors in the Mix View");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "mix-detail");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &bar = root.status;
+    check(root.setDetailViews(false, false) && root.setMixView(true, false) && root.mixViewArea() == root.mixViewDock() &&
+              root.clipArea().isEmpty() && root.deviceArea().isEmpty(),
+          "the Mix View fills the window, the detail views closed");
+    bar.clipToggle.clicked({});
+    check(!root.state().mixView && root.arrangement.isVisible() && root.state().clipView && !root.clipArea().isEmpty() &&
+              !root.state().docked && root.deviceArea().isEmpty() && document->views().load("mix-detail").clipView,
+          "in the Mix View, the Clip View Selector leads back to the Arrangement with the Clip View shown");
+    bar.clipToggle.clicked({});
+    check(!root.state().mixView && !root.state().clipView && root.clipArea().isEmpty(),
+          "clicked again in the Arrangement it hides the Clip View, as before");
+
+    check(root.setMixView(true, false), "the Mix View again");
+    bar.detailToggle.clicked({});
+    check(!root.state().mixView && root.state().docked && !root.deviceArea().isEmpty() && !root.state().clipView,
+          "its corner button leads back with the Device View shown");
+    bar.detailToggle.clicked({});
+    check(!root.state().mixView && !root.state().docked && root.deviceArea().isEmpty(), "and hides it in the Arrangement");
+
+    // The selected track's name: a click shows or hides the Device View, from the Mix View too.
+    const auto name = bar.deviceSelector().getCentre();
+    check(bar.getComponentAt(name) == &bar && !bar.deviceSelector().intersects(bar.mixerToggle.getBounds()),
+          "the track's name is the bar's own field, beside the Mixer View Control");
+    check(root.setMixView(true, false), "the Mix View once more");
+    clickControl(bar, name);
+    check(!root.state().mixView && root.state().docked && !root.deviceArea().isEmpty(),
+          "a click on the track's name leads back with the Device View shown");
+    clickControl(bar, name);
+    check(!root.state().docked && root.deviceArea().isEmpty(), "and in the Arrangement hides it, as the corner button does");
+
+    // Alt shows both, from the Mix View as in the Arrangement.
+    check(root.setMixView(true, false), "the Mix View for Alt");
+    bar.clipToggle.clicked(juce::ModifierKeys(juce::ModifierKeys::altModifier));
+    check(!root.state().mixView && root.state().clipView && root.state().docked, "Alt and the selector show both views");
+}
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
-// Ctrl/Cmd+Alt+B each show it again, on either side of the window.
+// Ctrl/Cmd+Alt+B each show it again, on either side of the window. His test of 4 December: no column
+// is kept for it; the button stands in the top row's corner over the Arrangement, which takes the
+// window's width.
 void browserShowControl(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "browser-show.adi", true, {}, error);
@@ -11879,14 +11972,17 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
             for (int x = b.getX(); x < b.getRight(); ++x)
                 everyPixel = everyPixel && root.getComponentAt(x, y) == &root.browserShow;
         return root.browserShow.isVisible() && b == expected && b.getWidth() >= 19 && b.getHeight() >= 19 &&
-               root.getLocalBounds().contains(b) && !b.intersects(root.arrangement.getBounds()) && everyPixel;
+               root.getLocalBounds().contains(b) && b.getY() == root.arrangement.getY() &&
+               !b.intersects(root.arrangement.overview.getBounds()) && everyPixel;
     };
     check(shown() && !open.isEmpty(), "the Browser starts open, its show control put away");
     const auto ownButton = BrowserPanel::hideButtonArea();
     clickControl(root.browser, ownButton.getCentre());
     const auto leftSpot = ownButton + open.getPosition();
-    check(hidden() && reachable(leftSpot) && root.arrangement.getX() >= leftSpot.getRight(),
-          "closed by its round button, the Browser leaves that button where it stood, beside the arrangement");
+    check(hidden() && reachable(leftSpot) && root.arrangement.getX() == look::gap && leftSpot.getX() == look::gap &&
+              root.arrangement.overview.getX() >= leftSpot.getRight(),
+          "closed by its round button, the Browser leaves that button where it stood, over the Arrangement's corner; "
+          "the Arrangement starts at the window's left edge, the Overview beside the button");
     check(root.clipArea().isEmpty() && root.deviceArea().getX() == look::gap,
           "and the detail row below keeps the window's full width");
     clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
@@ -11910,15 +12006,54 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
     check(root.command(AppCommands::SwapPanels), "the Browser to the window's right side");
     const auto right = root.browserArea();
     check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
-    // The open Browser's button stands at its inner edge; hidden, its column is the strip at the edge.
-    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - BrowserPanel::kStripWidth - look::gap, right.getY());
-    check(reachable(rightSpot) && rightSpot.getRight() <= root.getWidth() - look::gap &&
-              root.arrangement.getRight() <= rightSpot.getX(),
-          "on the right the button stays at the window's right edge, beside the arrangement");
+    // Hidden on the right, the button stands in the top row's right corner, over the Arrangement.
+    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - look::gap - ownButton.getWidth(), right.getY());
+    check(reachable(rightSpot) && rightSpot.getRight() == root.getWidth() - look::gap &&
+              root.arrangement.getRight() == root.getWidth() - look::gap && root.arrangement.overview.getRight() <= rightSpot.getX(),
+          "on the right the button stays at the window's right edge, over the Arrangement, which reaches that edge");
     clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
     check(root.browserArea() == right && root.browser.isVisible() && !root.browserShow.isVisible(),
           "and opens the Browser there");
     check(root.command(AppCommands::SwapPanels) && shown(), "swap back");
+
+    // With the Overview hidden the top row is the beat ruler, whose start holds bar 1's label: the
+    // button stands in the Control Bar's row instead, at its end, and the bar's controls leave it room
+    // (the director's Mac test of 4 December), on either side.
+    const auto linkAt = root.transport.link.getBounds();
+    const auto lastAt = root.transport.midiOutIndicator.getBounds();
+    check(root.command(AppCommands::ToggleOverview) && !root.state().overview, "hide the Overview");
+    const auto inTheBar = [&](bool left) {
+        const auto b = root.browserShow.getBounds();
+        const auto ruler = root.arrangement.ruler.getBounds() + root.arrangement.getPosition();
+        const auto barOne = ruler.withWidth(40); // the ruler's start, where bar 1's label is drawn
+        bool rulerWhole = !ruler.isEmpty();
+        for (int y = barOne.getY(); y < barOne.getBottom(); ++y)
+            for (int x = barOne.getX(); x < barOne.getRight(); ++x)
+                rulerWhole = rulerWhole && root.getComponentAt(x, y) != &root.browserShow;
+        const bool roomKept = left ? root.transport.link.getX() >= b.getRight() + look::gap
+                                   : root.transport.midiOutIndicator.getRight() <= b.getX();
+        return root.browserShow.isVisible() && b.getBottom() <= root.transport.getBottom() && b.getY() >= 0 &&
+               (left ? b.getX() == look::gap : b.getRight() == root.getWidth() - look::gap) &&
+               !b.intersects(root.arrangement.getBounds()) && !b.intersects(ruler) && rulerWhole && roomKept;
+    };
+    const auto reachableAnywhere = [&] {
+        const auto b = root.browserShow.getBounds();
+        bool every = !b.isEmpty();
+        for (int y = b.getY(); y < b.getBottom(); ++y)
+            for (int x = b.getX(); x < b.getRight(); ++x)
+                every = every && root.getComponentAt(x, y) == &root.browserShow;
+        return root.browserShow.isVisible() && every;
+    };
+    check(root.command(AppCommands::ToggleBrowser) && hidden() && inTheBar(true) && reachableAnywhere(),
+          "Overview hidden, Browser hidden on the left: the button stands in the Control Bar's row, bar 1's label whole");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(shown() && root.transport.link.getBounds() == linkAt, "it opens the Browser, and the Control Bar's controls go back");
+    check(root.command(AppCommands::SwapPanels) && root.command(AppCommands::ToggleBrowser) && inTheBar(false) && reachableAnywhere(),
+          "on the right, too: the button at the Control Bar's right end, the ruler whole");
+    check(root.command(AppCommands::ToggleOverview) && root.state().overview && reachable(rightSpot) &&
+              root.transport.midiOutIndicator.getBounds() == lastAt,
+          "the Overview shown again, the button goes back to the top row's corner and the bar's controls to their places");
+    check(root.command(AppCommands::ToggleBrowser) && root.command(AppCommands::SwapPanels) && shown(), "back to the start");
 
     // The Mix View fills the window: no Browser and no button over it.
     check(root.command(AppCommands::ToggleBrowser) && root.setMixView(true, false) && !root.browserShow.isVisible(),
@@ -13832,17 +13967,19 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         return undo && undo->label == label && undo->opCount == ops;
     };
 
-    // An audio clip has the Main panel only; a MIDI clip has the Pitch and Time panel beside it.
+    // An audio clip has the Main panel only; a MIDI clip has the Pitch and Time panel under it, in one
+    // column (stacked by default since the director's Mac test of 4 December).
     open(2);
     check(panel.audio() && panel.toolsArea().isEmpty() && panel.panelWidth() == ClipViewPanel::kPanelWidth &&
               panel.sample.getX() == ClipViewPanel::kPanelWidth + 1 && !panel.scaleNameBox().isEmpty(),
           "an audio clip has Scale controls in Main and the Sample Editor beside them");
     open(1);
-    const int both = ClipViewPanel::kPanelWidth + ClipViewPanel::kToolsWidth;
+    const int both = ClipViewPanel::kToolsWidth;
     check(panel.midi() && !panel.toolsArea().isEmpty() && panel.panelWidth() == both && ed.getX() == both + 1 &&
+              panel.toolsArea().getY() == panel.mainArea().getBottom() + 1 &&
               panel.readings().range == "C3 - F#3" && panel.readings().transpose == "0 st" &&
               panel.readings().scaleRoot == "C" && panel.readings().scaleName == "Major",
-          "a MIDI clip: the Pitch and Time panel, the Note Editor beside both; the range C3 - F#3, C Major");
+          "a MIDI clip: the Pitch and Time panel under the Main panel, the Note Editor beside them; the range C3 - F#3, C Major");
     const auto fit = ed.boxOf(note(3));
     check(fit && fit->x + fit->width <= ed.notesArea().getRight(), "and the editor still opens with the whole clip in view");
 
@@ -16077,8 +16214,8 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     // A double-click on the title folds the panels (manual 8.1.1).
     {
         using Field = ClipViewPanel::Field;
-        const int open = ClipViewPanel::kPanelWidth + ClipViewPanel::kToolsWidth;
-        check(!panel.panelsFolded() && panel.panelWidth() == open && ed.getX() == open + 1, "the panels are open: the Main panel, the tools, then the editor");
+        const int open = ClipViewPanel::kToolsWidth;
+        check(!panel.panelsFolded() && panel.panelWidth() == open && ed.getX() == open + 1, "the panels are open: the Main panel over the tools, then the editor");
         const juce::Point<float> onTitle(80.f, 8.f);
         panel.mouseDoubleClick(pressAt(panel, onTitle));
         check(panel.panelsFolded() && panel.panelWidth() == ClipViewPanel::kFoldedWidth && ed.getX() == ClipViewPanel::kFoldedWidth + 1 &&
@@ -16292,9 +16429,16 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             return (i.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
         commands.activate(root);
-        check(panel.arrangement() == Panels::Automatic && panel.getHeight() < ClipViewPanel::kStackedHeight && !panel.panelsVertical() &&
-                  panel.panelWidth() == side && ticked(C::ArrangePanelsAutomatically) && !ticked(C::ArrangePanelsVertically),
-              "the panels follow the Clip View's height by default: at this height, side by side");
+        // The director's Mac test of 4 December: stacked in one left column by default, the Note Editor
+        // takes the width the side-by-side tools had; at this height the column scrolls.
+        check(panel.arrangement() == Panels::Vertical && panel.getHeight() < ClipViewPanel::kStackedHeight && panel.panelsVertical() &&
+                  panel.panelWidth() == column && ed.getX() == column + 1 && ticked(C::ArrangePanelsVertically) &&
+                  !ticked(C::ArrangePanelsAutomatically) && panel.columnScrollLimit() > 0,
+              "the panels stand stacked in one left column by default, scrolling at this height");
+        const int stackedNotesX = ed.getX() + ed.notesArea().getX();
+        check(root.command(C::ArrangePanelsAutomatically) && !panel.panelsVertical() && panel.panelWidth() == side &&
+                  ed.getX() + ed.notesArea().getX() == stackedNotesX + ClipViewPanel::kPanelWidth && arranged() == 0,
+              "side by side, as Automatically stands them at this height, the note area starts the Main panel's width further right");
         check(root.command(C::ArrangePanelsVertically) && panel.panelsVertical() && panel.panelWidth() == column && ed.getX() == column + 1 &&
                   panel.toolsArea().getX() == 0 && panel.toolsArea().getY() == panel.mainArea().getBottom() + 1 &&
                   panel.tabBox(0).getY() > panel.fieldBox(Field::Signature).getBottom() && panel.fieldBox(Field::End).getRight() <= column &&
@@ -36481,7 +36625,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     check(root.state().mixView && panel.isVisible() && !root.arrangement.isVisible() && !root.mixer.isVisible() &&
               panel.getBounds() == workspaceBody,
           "docked Mix View uses the full area between the Control Bar and Status Bar");
-    check(!root.browser.isVisible() && !root.strip.isVisible() && !root.devices.isVisible() &&
+    check(!root.browser.isVisible() && !root.devices.isVisible() &&
               !root.arrangement.overview.isVisible() && !root.clipView.isVisible() && !root.dockResizer.isVisible() &&
               !root.infoSpectrum.isVisible() && root.transport.isVisible() && root.status.isVisible(),
           "Arrangement panels and their hit targets leave the workspace");
@@ -40199,26 +40343,24 @@ int main(int argc, char **argv) {
     reference(a, "root-swapped", write);
     {
         // The director's layout C (2026-10-28): names, track controls, lanes; the browser on the
-        // right; Live's strip at the window's left edge, so the track controls meet the lanes.
-        // Live's sides: lanes, names, track controls, the strip at the right edge.
+        // right; the track controls meet the lanes. Live's sides: lanes, names, track controls. No strip
+        // at either edge (the director's Mac test of 4 December).
         const auto at = a.arrangement.getPosition();
         const auto namesC = a.arrangement.headers.getBounds() + at;
         const auto lanesC = a.arrangement.canvas.getBounds() + at;
         check(a.arrangement.namesFirst() && a.namesBar.flip.getToggleState() &&
-                  a.stripArea().getX() == look::gap && a.stripArea().getRight() <= namesC.getX() &&
-                  namesC.getRight() <= a.mixerArea().getX() &&
+                  namesC.getX() == look::gap && namesC.getRight() <= a.mixerArea().getX() &&
                   lanesC.getX() - a.mixerArea().getRight() <= ArrangementView::kLeftMargin &&
                   lanesC.getRight() <= a.browserArea().getX() &&
                   a.arrangement.ruler.getX() + at.x == lanesC.getX(),
-              "flipped: the strip at the left edge, the names, the track controls against the lanes");
+              "flipped: the names at the left edge, the track controls against the lanes");
         // The Arrangement sheet's place for the flip (DF-W25): first on the bar over the track names,
-        // which spans the names, their controls and the strip, level with the beat ruler.
+        // which spans the names and their controls, level with the beat ruler.
         auto onTheBar = [&a] {
             const auto bar = a.namesBar.getBounds();
             const auto names = a.arrangement.headers.getBounds() + a.arrangement.getPosition();
             const auto r = a.namesBar.flip.getBounds() + bar.getPosition();
-            return a.namesBar.isVisible() && bar.getX() <= std::min(names.getX(), a.stripArea().getX()) &&
-                   bar.getRight() >= std::max(a.mixerArea().getRight(), a.stripArea().getRight()) &&
+            return a.namesBar.isVisible() && bar.getX() <= names.getX() && bar.getRight() >= a.mixerArea().getRight() &&
                    bar.getY() == a.arrangement.ruler.getY() + a.arrangement.getY() && r.getX() < names.getRight() &&
                    bar.contains(r) && a.namesBar.flip.getTooltip() == "Flip sides";
         };
@@ -40233,15 +40375,13 @@ int main(int argc, char **argv) {
                   a.browserArea().getRight() <= lanesL.getX() &&
                   lanesL.getRight() <= namesL.getX() &&
                   namesL.getRight() <= a.mixerArea().getX() &&
-                  a.mixerArea().getRight() == a.stripArea().getX() && onTheBar(),
-              "the arrows put Live's sides back: lanes, names, track controls, the strip at the edge");
-        // With the track controls hidden, the strip goes with them and the arrangement takes
-        // their place, up to the window's edge.
+                  a.mixerArea().getRight() == a.getWidth() - look::gap && onTheBar(),
+              "the arrows put Live's sides back: lanes, names, track controls at the edge, no strip beside them");
+        // With the track controls hidden, the arrangement takes their place, up to the window's edge.
         a.command(AppCommands::ToggleMixer);
         a.frame();
-        check(!a.mixer.isVisible() && !a.strip.isVisible() &&
-                  a.arrangement.getRight() == a.getWidth() - look::gap,
-              "hidden track controls take the strip with them; the arrangement reaches the edge");
+        check(!a.mixer.isVisible() && a.arrangement.getRight() == a.getWidth() - look::gap,
+              "with the track controls hidden the arrangement reaches the edge");
         // The bar over the names alone keeps Flip and Show, Show wide enough to read, and leaves out
         // what does not fit, every part it keeps inside it.
         {
@@ -40264,9 +40404,11 @@ int main(int argc, char **argv) {
               "and swaps them again");
     }
     {
-        // Auto-zoom, as Bitwig 6 does it (the director's "3a" of 4 December), on the strip's button
-        // that was Bitwig 5's Use Large Track Height: the selected track at the zoom size, the
-        // others at their own; the track controls' rows with them.
+        // Auto-zoom, as Bitwig 6 does it (the director's "3a" of 4 December), on the button that was
+        // Bitwig 5's Use Large Track Height: the selected track at the zoom size, the others at their
+        // own; the track controls' rows with them. The button stands beside H and W on the bar over the
+        // track names, where the strip down the window's edge held it before (the director's Mac test
+        // of 4 December).
         auto &lanes = a.arrangement.geometry;
         const auto rows = laneOrder(a);
         const std::int64_t first = rows.empty() ? 0 : rows.front();
@@ -40283,25 +40425,28 @@ int main(int argc, char **argv) {
                     return false;
             return true;
         };
-        const auto at = a.strip.tracks.getBounds() + a.strip.getPosition();
-        check(first != 0 && !a.state().autoZoom && !a.strip.tracks.getToggleState() && !ticked() &&
-                  at.getY() >= a.namesBar.getBottom() && a.stripArea().contains(at),
-              "Auto-zoom off by default: the button unlit on the strip under the bar, the View menu not ticked");
-        const auto stripBounds = a.strip.getLocalBounds();
-        juce::Image side(juce::Image::ARGB, stripBounds.getWidth(), stripBounds.getHeight(), true,
-                        juce::SoftwareImageType{});
+        auto &zoom = a.namesBar.autoZoom;
+        const auto at = zoom.getBounds() + a.namesBar.getPosition();
+        check(first != 0 && !a.state().autoZoom && !zoom.getToggleState() && !ticked() && zoom.isVisible() &&
+                  zoom.cell && zoom.getX() == a.namesBar.width.getRight() && zoom.getY() == a.namesBar.width.getY() &&
+                  zoom.getHeight() == a.namesBar.width.getHeight() && a.namesBar.getBounds().contains(at) &&
+                  zoom.getTooltip() == "Auto-zoom (Shift+Z)",
+              "Auto-zoom off by default: the button unlit beside H and W on the bar over the names, the View menu not ticked");
+        // No strip down the window's edge: flipped as the window stands here, the track names start at its
+        // frame and the track controls meet them; on Live's sides the controls reach the frame.
         {
-            juce::Graphics g(side);
-            a.strip.paintEntireComponent(g, false);
+            const bool flipped = a.state().panels.slots()[0].panel == Panel::Mixer;
+            const auto names = a.arrangement.headers.getBounds() + a.arrangement.getPosition();
+            check(flipped && names.getX() == look::gap && a.mixer.getBounds() == a.mixerArea() &&
+                      names.getRight() <= a.mixerArea().getX(),
+                  "no column is drawn at the window's edge beside the track names and their controls");
+            a.namesBar.flip.onClick();
+            a.frame();
+            check(a.mixer.getBounds() == a.mixerArea() && a.mixerArea().getRight() == a.getWidth() - look::gap,
+                  "on Live's sides the track controls reach the window's right edge, with no column beside them");
+            a.namesBar.flip.onClick();
+            a.frame();
         }
-        const auto oldSwitches = juce::Rectangle<int>(4, a.strip.tracks.getY() - 44, 19, 41);
-        bool clear = stripBounds.contains(oldSwitches);
-        if (clear)
-            for (int y = oldSwitches.getY(); y < oldSwitches.getBottom(); ++y)
-                for (int x = oldSwitches.getX(); x < oldSwitches.getRight(); ++x)
-                    clear = clear && side.getPixelAt(x, y) == look::band;
-        check(clear && a.strip.getNumChildComponents() == 1,
-              "SC-356: no painted Arrangement and Session buttons or invisible hit targets on the side strip");
         // A shown, unfolded track chosen by a click on its header, and another shown one.
         std::int64_t chosen = 0, other = 0;
         for (const auto id : rows)
@@ -40320,18 +40465,17 @@ int main(int argc, char **argv) {
             if (other == 0 && id != chosen && lanes.heightFor(id) > 0)
                 other = id;
         const int chosenFull = lanes.heightFor(chosen), otherFull = lanes.heightFor(other);
-        a.strip.tracks.onClick();
+        zoom.onClick();
         a.frame();
-        check(a.state().autoZoom && a.strip.tracks.getToggleState() && ticked(),
-              "on: the button lit, the View menu ticked");
+        check(a.state().autoZoom && zoom.getToggleState() && ticked(), "on: the button lit, the View menu ticked");
         check(chosen != 0 && lanes.selection.track == chosen, "the track clicked is the selected one");
         check(lanes.heightFor(chosen) == ArrangementGeometry::kDefaultZoomHeight &&
                   (other == 0 || lanes.heightFor(other) == otherFull),
               "on, the selected track takes the zoom size and any other keeps its own");
         check(rowsFollow(), "the track controls' rows follow the zoomed track");
-        a.strip.tracks.onClick();
+        zoom.onClick();
         a.frame();
-        check(!a.state().autoZoom && !a.strip.tracks.getToggleState() && !ticked() &&
+        check(!a.state().autoZoom && !zoom.getToggleState() && !ticked() &&
                   lanes.heightFor(chosen) == chosenFull && lanes.heightFor(first) == full && rowsFollow(),
               "off again, the selected track is back at its own height");
         lanes.resizeTrack(first, full);
@@ -40629,11 +40773,22 @@ int main(int argc, char **argv) {
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(dragAt(a, centre, centre.translated(20.f, 0.f)));
         check(!a.state().mixView, "dragging across the Info box does not open Analysers");
+        // The director's Mac test of 4 December: one click starts the box's picture again, held or
+        // frozen as it was; only a double-click opens the Analysis tab.
+        infoView.freeze(true);
+        check(infoView.frozen() && infoView.mode() == Mode::Spectrogram, "the Info box's spectrogram held");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(pressAt(a, centre));
         a.frame();
+        check(!a.state().mixView && !infoView.frozen() && infoView.mode() == Mode::Spectrogram && infoView.isVisible() &&
+                  infoView.snapshot() == nullptr && infoView.status() != SharedSpectrumView::Status::Ready,
+              "a left click on the Info box starts its picture again, its renderer kept, and opens nothing");
+        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
+        a.mouseUp(pressAt(a, centre));
+        a.mouseDoubleClick(pressAt(a, centre));
+        a.frame();
         check(a.state().mixView && a.mixViewPanel.tab() == MixViewPanel::Tab::Analysis && !infoView.isVisible(),
-              "a left click on the moved Info dock opens the Analysers page");
+              "a double-click on the moved Info dock opens the Analysers page");
         check(a.setMixView(false, false) && a.command(AppCommands::SwapPanels),
               "return to the original Arrangement after checking the relocated Info click");
         a.frame();
@@ -44092,6 +44247,7 @@ int main(int argc, char **argv) {
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
     trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
+    trace("mixViewDetailSelectors", [&] { mixViewDetailSelectors(commands, temp.path()); });
     trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
     trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });

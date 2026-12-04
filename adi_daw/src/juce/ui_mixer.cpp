@@ -2535,8 +2535,7 @@ void MixerPanel::paint(juce::Graphics &g) {
         g.fillAll(look::panel);
         return;
     }
-    // Live's arrangement frame above the rows; the columns' grey under the last track. The
-    // strip down the outer edge is the root's SideStrip.
+    // Live's arrangement frame above the rows; the columns' grey under the last track.
     g.fillAll(look::band);
     const int top = root.arrangement.topHeight();
     const auto &geometry = root.arrangement.geometry;
@@ -2606,38 +2605,6 @@ void MixerPanel::paintOverChildren(juce::Graphics &g) {
     g.fillRect(0, std::max(bottom, ruler), getWidth(), getHeight() - std::max(bottom, ruler));
     g.setColour(look::separator);
     g.fillRect(0, bottom, 2, getHeight() - bottom);
-}
-TrackHeightButton::TrackHeightButton() : juce::Button("Auto-zoom") {
-    setTitle("Auto-zoom");
-    setTooltip("Auto-zoom (Shift+Z): the selected track or automation lane at the zoom size; resize it to set the size.");
-    setClickingTogglesState(false);
-    // A view command, reached from the keyboard through the View menu: it takes no focus.
-    setWantsKeyboardFocus(false);
-    setMouseClickGrabsKeyboardFocus(false);
-}
-void TrackHeightButton::paintButton(juce::Graphics &g, bool over, bool down) {
-    g.setColour(getToggleState() ? look::accent : over || down ? look::textBright : look::textOnBand);
-    const auto r = getLocalBounds().toFloat().reduced(3.f, 3.f);
-    const float w = (r.getWidth() - 2.f) / 2.f, pitch = r.getHeight() / 3.f;
-    for (int column = 0; column < 2; ++column)
-        for (int bar = 0; bar < 3; ++bar)
-            g.fillRect(r.getX() + static_cast<float>(column) * (w + 2.f), r.getY() + static_cast<float>(bar) * pitch, w,
-                       std::max(1.f, pitch - 1.5f));
-}
-SideStrip::SideStrip() { addAndMakeVisible(tracks); }
-void SideStrip::setHead(int y) {
-    if (y == head_)
-        return;
-    head_ = y;
-    resized();
-    repaint();
-}
-void SideStrip::resized() {
-    // Keep the track height control at its position under the names bar.
-    tracks.setBounds(4, head_ + 47, 19, 14);
-}
-void SideStrip::paint(juce::Graphics &g) {
-    g.fillAll(look::band);
 }
 void MixerPanel::mouseDown(const juce::MouseEvent &e) {
     if (e.mods.isPopupMenu())

@@ -1298,6 +1298,16 @@ void lockGlyph(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour ink) {
     shackle.lineTo(c.x - 2.5f, c.y - 0.5f);
     g.strokePath(shackle, juce::PathStrokeType(1.4f));
 }
+// Auto-zoom's icon, as the strip down the window's edge drew it: two columns of three bars.
+void autoZoomGlyph(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour ink) {
+    g.setColour(ink);
+    const auto box = r.withSizeKeepingCentre(12.f, 10.f);
+    const float w = (box.getWidth() - 2.f) / 2.f, pitch = box.getHeight() / 3.f;
+    for (int column = 0; column < 2; ++column)
+        for (int bar = 0; bar < 3; ++bar)
+            g.fillRect(box.getX() + static_cast<float>(column) * (w + 2.f), box.getY() + static_cast<float>(bar) * pitch, w,
+                       std::max(1.f, pitch - 1.5f));
+}
 } // namespace
 NamesBar::NamesBar()
     : flip("Flip Sides", "Flip sides", false, flipGlyph),
@@ -1307,11 +1317,12 @@ NamesBar::NamesBar()
       mixer("M", "Mixer: show or hide volume, pan and meters in the track controls.", true),
       delay("D", "Track Delay: show or hide the track controls' Track Delay (Live's Track Options).", true),
       height("H", "Optimize Arrangement Height (H).", true), width("W", "Optimize Arrangement Width (W).", true),
+      autoZoom("Auto-zoom", "Auto-zoom (Shift+Z)", true, autoZoomGlyph),
       automation("Automation Mode", "Automation Mode", false, automationGlyph),
       lock("Lock Envelopes", "Lock Envelopes", false, lockGlyph) {
     setOpaque(true);
     for (juce::Component *c : std::initializer_list<juce::Component *>{
-             &flip, &show, &inOut, &sends, &returns, &mixer, &delay, &height, &width, &automation, &lock})
+             &flip, &show, &inOut, &sends, &returns, &mixer, &delay, &height, &width, &autoZoom, &automation, &lock})
         addAndMakeVisible(c);
     for (auto *b : {&inOut, &sends, &returns, &mixer})
         b->setToggleState(true, juce::dontSendNotification);
@@ -1325,7 +1336,7 @@ void NamesBar::resized() {
     constexpr int kEdge = 2, kGap = 3, kPad = 2, kFlip = 22, kCell = 18, kSize = 18, kAutomation = 22, kLock = 20;
     const int h = std::min(20, std::max(0, getHeight() - 4));
     const int y = (getHeight() - h) / 2;
-    const int sectionsW = 5 * kCell + 2 * kPad, sizesW = 2 * kSize + 2 * kPad;
+    const int sectionsW = 5 * kCell + 2 * kPad, sizesW = 3 * kSize + 2 * kPad;
     const int base = kEdge + kFlip + kGap + kEdge;
     const std::array<int, 3> extra{kGap + sectionsW, kGap + sizesW, kGap + kAutomation + kGap + kLock};
     int parts = 3, fixed = base + extra[0] + extra[1] + extra[2];
@@ -1341,7 +1352,7 @@ void NamesBar::resized() {
     x += showW;
     for (auto *b : {&inOut, &sends, &returns, &mixer, &delay})
         b->setVisible(parts >= 1);
-    for (auto *b : {&height, &width})
+    for (auto *b : {&height, &width, &autoZoom})
         b->setVisible(parts >= 2);
     for (auto *b : {&automation, &lock})
         b->setVisible(parts >= 3);
@@ -1361,6 +1372,7 @@ void NamesBar::resized() {
         sizes_ = juce::Rectangle<int>(x, y, sizesW, h).toFloat();
         height.setBounds(x + kPad, y, kSize, h);
         width.setBounds(x + kPad + kSize, y, kSize, h);
+        autoZoom.setBounds(x + kPad + 2 * kSize, y, kSize, h);
         x += sizesW;
     }
     if (parts >= 3) {
@@ -1371,14 +1383,15 @@ void NamesBar::resized() {
     }
 }
 void NamesBar::paint(juce::Graphics &g) {
-    // The ruler's band, and the two groups' boxes (part B: related buttons share one), H and W with
-    // the line between them.
+    // The ruler's band, and the two groups' boxes (part B: related buttons share one), H, W and
+    // Auto-zoom with a line between each two.
     g.fillAll(look::band);
     if (!sections_.isEmpty())
         controls::group(g, sections_);
     if (!sizes_.isEmpty()) {
         controls::group(g, sizes_);
         controls::separator(g, static_cast<float>(height.getRight()), sizes_.getY() + 3.f, sizes_.getHeight() - 6.f);
+        controls::separator(g, static_cast<float>(width.getRight()), sizes_.getY() + 3.f, sizes_.getHeight() - 6.f);
     }
 }
 void ArrangementView::setTrackRows(TrackRows rows) {

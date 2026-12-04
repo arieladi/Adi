@@ -448,27 +448,6 @@ class MixerPanel final : public juce::Component {
     std::optional<TitleDrop> trackDrop_;
     std::vector<std::unique_ptr<MixerStrip>> strips_;
 };
-// Auto-zoom, as Bitwig 6 does it (AppCommands::AutoZoom, Shift+Z), on the button that was Bitwig 5's
-// Use Large Track Height (the director, 28 October and 4 December 2026): lit while Auto-zoom is on.
-class TrackHeightButton final : public juce::Button {
-  public:
-    TrackHeightButton();
-    void paintButton(juce::Graphics &, bool over, bool down) override;
-};
-// The strip down the Arrangement's outer edge holds the track height control. Flipped, it moves to
-// the window's left edge so the track controls meet the lanes (the director, 28 October 2026).
-class SideStrip final : public juce::Component {
-  public:
-    SideStrip();
-    void paint(juce::Graphics &) override;
-    void resized() override;
-    // Where its head begins: under the bar over the track names.
-    void setHead(int y);
-    TrackHeightButton tracks;
-
-  private:
-    int head_ = 0;
-};
 // The Mixer View's top edge: drag it up for taller strips.
 class MixerViewResizer final : public juce::Component {
   public:

@@ -538,6 +538,9 @@ class ClipViewPanel final : public juce::Component,
     // once it is high enough to hold both. Chosen from the View menu, from the title's menu
     // (Automatically), or by a pull on the panels' right edge: to the left stacks them, to the
     // right stands them side by side. Kept with the window. An audio clip has the one panel.
+    // Stacked until changed, so the Note Editor has the width (the director's Mac test of 4
+    // December; Live 11 stacks its Clip, Notes and Envelopes panels in one left column); a column
+    // higher than the view scrolls.
     enum class Panels { Automatic, Horizontal, Vertical };
     static constexpr int kMainHeight = 132, kToolsHeight = 264, kStackedHeight = kTitleHeight + kMainHeight + 1 + kToolsHeight;
     static constexpr int kEdgePull = 24;
@@ -886,7 +889,7 @@ class ClipViewPanel final : public juce::Component,
     juce::TextButton envelopesTab_{"Envelopes"};
     bool envelopesShown_ = false;
     bool panelsFolded_ = false;
-    Panels arrangement_ = Panels::Automatic;
+    Panels arrangement_ = Panels::Vertical;
     bool edgeDrag_ = false, wasVertical_ = false;
     int edgeFrom_ = 0;
     int scroll_ = 0, thumbFrom_ = 0, thumbScroll_ = 0;
@@ -944,18 +947,23 @@ class ClipViewPanel final : public juce::Component,
     } editor_{*this};
 };
 
-// The Clip View's top edge: dragging it grows the view, and dragging it to the window's foot
-// closes it (manual 8).
+// The Clip View's top edge: dragging it grows the view, and dragging it to the very bottom of the
+// window closes it when the mouse is let go (manual 8), its height kept for when it opens again.
+// A double-click on it closes the detail views, and with both closed it stays at the Arrangement's
+// foot, where a double-click opens them again as they were (the director's Mac test of 4 December).
 class ClipViewResizer final : public juce::Component {
   public:
     explicit ClipViewResizer(AdiRootComponent &);
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
+    // How near the Status Bar the mouse must come for a drag to close the view: the window's foot.
+    static constexpr int kCloseReach = 24;
 
   private:
     AdiRootComponent &root;
-    int start = 0;
-    bool closing = false;
+    int start = 0, stored = 0;
+    bool closing = false, held = false;
 };
 } // namespace adi::ui

@@ -7121,20 +7121,33 @@ ClipViewResizer::ClipViewResizer(AdiRootComponent &r) : root(r) {
     setTitle("Clip View height");
 }
 void ClipViewResizer::mouseDown(const juce::MouseEvent &) {
+    // With the detail views closed this edge only answers a double-click.
+    held = root.state().clipView;
     start = root.clipArea().getHeight();
+    stored = root.state().clipViewHeight;
     closing = false;
 }
 void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
-    const int wanted = start - e.getDistanceFromDragStartY();
-    // Dragged to the foot of its space, the view closes when the mouse is let go.
-    closing = wanted < 40;
-    root.resizeClipView(wanted);
+    if (!held)
+        return;
+    // Dragged to the very bottom of the window, past the Device View when it is open below, the view
+    // closes when the mouse is let go; until then it stops at its floor.
+    closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - kCloseReach;
+    root.resizeClipView(start - e.getDistanceFromDragStartY());
 }
 void ClipViewResizer::mouseUp(const juce::MouseEvent &) {
-    if (closing && root.state().clipView)
-        root.command(AppCommands::ToggleClipView);
-    else
+    if (!std::exchange(held, false))
+        return;
+    if (std::exchange(closing, false) && root.state().clipView) {
+        // Opened again, it has the height it had before the drag, not its floor.
+        root.state().clipViewHeight = stored;
+        root.setDetailViews(false, root.state().docked);
+    } else {
         root.persist();
-    closing = false;
+    }
+}
+void ClipViewResizer::mouseDoubleClick(const juce::MouseEvent &) {
+    held = closing = false;
+    root.toggleDetailRow();
 }
 } // namespace adi::ui
