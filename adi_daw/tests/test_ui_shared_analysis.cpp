@@ -2470,24 +2470,26 @@ void compactSpectrogramPeakReadout() {
     fill([](double) { return .3; });
     check(slopes && !readAt(50.), "a ramp, either way, and a DC offset alone read no peak");
     // A DC offset beside a low sine (3.2: 55 Hz at -6 dBFS with an offset of 0.1 read 58.74 Hz): the offset's
-    // bins are left out, so the sine reads as it is.
+    // bins are left out, so the sine reads as it is; where the sine's mirror about bin 1 fits as well and
+    // nothing tells which, it reads no peak.
     double worstOffsetCents = 0., worstOffsetLevel = 0.;
-    bool offsetLocked = true;
+    int offsetReadings = 0;
     for (const auto &withOffset : std::array<std::pair<double, double>, 4>{{{55., .1}, {55., -.03}, {110., .1}, {82.4, -.1}}})
         for (int i = 0; i < 8; ++i) {
             const auto hz = withOffset.first, offset = withOffset.second;
             const auto tone = sineAt(hz, .5, .3 + .8 * i);
             fill([&](double n) { return tone(n) + offset; });
             const auto reading = readAt(hz);
-            offsetLocked = offsetLocked && reading.has_value();
+            offsetReadings += reading.has_value() ? 1 : 0;
             if (reading) {
                 worstOffsetCents = std::max(worstOffsetCents, centsFrom(reading->first, hz));
                 worstOffsetLevel = std::max(worstOffsetLevel, std::abs(static_cast<double>(reading->second) - 20. * std::log10(.5)));
             }
         }
-    std::printf("sines beside a DC offset: worst %.4f cents, %.4f dB\n", worstOffsetCents, worstOffsetLevel);
-    check(offsetLocked && worstOffsetCents <= centsBound && worstOffsetLevel <= levelBound,
-          "a low sine beside a DC offset reads its own frequency and level, within 0.05 cents and 0.05 dB");
+    std::printf("sines beside a DC offset: %d of 32 read, worst %.4f cents, %.4f dB\n", offsetReadings, worstOffsetCents,
+                worstOffsetLevel);
+    check(offsetReadings >= 20 && worstOffsetCents <= centsBound && worstOffsetLevel <= levelBound,
+          "a low sine beside a DC offset reads its own frequency and level, within 0.05 cents and 0.05 dB, or no peak");
     // Noise. Gaussian from the raw Mersenne Twister (Box-Muller), the same on every standard library.
     std::mt19937 noise(11);
     const auto uniform = [&] { return (static_cast<double>(noise()) + .5) / 4294967296.; };
@@ -2572,6 +2574,114 @@ void compactSpectrogramPeakReadout() {
         twoTones(pair, [&](const auto &reading, double) { none = none && !reading; });
         if (!none) std::printf("  a middle pitch read: %s\n", pair.name);
         check(none, "a semitone, or a unison 20 Hz apart, reads no peak rather than a pitch between them");
+    }
+
+    // The review of chain A (A1.4 to A1.7): the readout is for music. Pointed at a partial or a note it reads
+    // that partial or note, never a pitch more than a few cents off a real component, and "no peak" only where
+    // the window cannot tell. `parts` are the real components; a reading must lie within `tolerance` of one.
+    const auto offAll = [&](const auto &reading, std::span<const double> parts) {
+        double nearest = 1e9;
+        for (const double part : parts) nearest = std::min(nearest, centsFrom(reading->first, part));
+        return nearest;
+    };
+    // A1.4: a pure 47 Hz sine, just over one cycle in the window, reads on every phase; 46 Hz, just under, reads
+    // its own frequency or nothing, never its mirror above bin 1 (it read 47.71 Hz, +63 c).
+    int read47 = 0;
+    bool near46 = true;
+    for (int p = 0; p < 16; ++p) {
+        const auto at47 = sineAt(47., .5, .4 * p), at46 = sineAt(46., .5, .4 * p);
+        fill(at47);
+        if (const auto reading = readAt(47.); reading && centsFrom(reading->first, 47.) <= 1.) ++read47;
+        fill(at46);
+        if (const auto reading = readAt(46.)) near46 = near46 && centsFrom(reading->first, 46.) <= 5.;
+    }
+    check(read47 == 16 && near46, "47 Hz reads on every phase within a cent; 46 Hz reads itself or nothing, never its mirror");
+    // A1.5 and A1.6: a quieter tone beside 440 Hz at 0.4. Within the window's resolution it is no peak or 440 Hz
+    // itself, never a pitch pulled between them (it read 189.7 c off at the quieter tone's pointer); a lobe and
+    // more apart, both read, each within a cent.
+    const auto bin = rate / fft;
+    struct Beside {
+        double bins, level;
+    };
+    bool unpulled = true;
+    for (const auto beside : {Beside{.3, 1.}, Beside{.5, .25}, Beside{.5, .125}, Beside{1., .125}, Beside{1.25, .25}})
+        for (int p = 0; p < 16; ++p) {
+            const auto other = 440. + beside.bins * bin;
+            const auto one = sineAt(440., .4, .3), two = sineAt(other, .4 * beside.level, .3 + .39 * p);
+            fill([&](double n) { return one(n) + two(n); });
+            const std::array parts{440., other};
+            for (const double pointer : parts)
+                if (const auto reading = readAt(pointer)) unpulled = unpulled && offAll(reading, parts) <= 5.;
+        }
+    check(unpulled, "a quieter tone within the window's resolution of 440 Hz pulls no reading more than 5 c off either");
+    int separateRead = 0, separateWrong = 0, weakerRead = 0;
+    for (int p = 0; p < 16; ++p) {
+        const auto one = sineAt(440., .4, .3);
+        const auto three = sineAt(440. + 3. * bin, .1, .3 + .39 * p), twoAndHalf = sineAt(440. + 2.5 * bin, .4 * std::pow(10., -18. / 20.), .3 + .39 * p);
+        fill([&](double n) { return one(n) + three(n); });
+        for (const double pointer : {440., 440. + 3. * bin}) {
+            const auto reading = readAt(pointer);
+            if (reading && centsFrom(reading->first, pointer) <= 1.) ++separateRead;
+            else if (reading) ++separateWrong;
+        }
+        fill([&](double n) { return one(n) + twoAndHalf(n); });
+        for (const double pointer : {440., 440. + 2.5 * bin}) {
+            const auto reading = readAt(pointer);
+            if (reading && centsFrom(reading->first, pointer) <= 1.) ++weakerRead;
+            else if (reading) ++separateWrong;
+        }
+    }
+    std::printf("  440 Hz and a tone 3 bins above at -12 dB: %d of 32 read; 2.5 bins above at -18 dB: %d of 32\n",
+                separateRead, weakerRead);
+    check(separateRead == 32 && weakerRead >= 10 && separateWrong == 0,
+          "440 Hz with a tone 3 bins above at -12 dB reads both on every phase; 2.5 bins at -18 dB, each or nothing");
+    // A1.7: sawtooth notes (15 partials falling 6 dB an octave), pointed at partials 1 to 6. Down to partials
+    // 4.7 bins apart (220 Hz) they read; closer (146.8 Hz and below, a fit of more tones than the bins hold)
+    // they read a partial within a few cents or nothing.
+    for (const double f0 : {55., 65.4, 82.4, 110., 146.8, 220., 440.}) {
+        std::array<double, 15> parts{};
+        for (std::size_t h = 0; h < parts.size(); ++h) parts[h] = f0 * static_cast<double>(h + 1);
+        int readings = 0;
+        double worstSaw = 0.;
+        for (const double phase : {0., 1., 2.}) {
+            fill([&](double n) {
+                double sum = 0.;
+                for (std::size_t h = 0; h < parts.size(); ++h)
+                    if (parts[h] < 20000.) sum += .3 / static_cast<double>(h + 1) * std::sin(2. * std::numbers::pi * parts[h] * n / rate + .3 * static_cast<double>(h + 1) + phase);
+                return sum;
+            });
+            for (std::size_t h = 0; h < 6; ++h)
+                if (const auto reading = readAt(parts[h])) {
+                    ++readings;
+                    worstSaw = std::max(worstSaw, offAll(reading, parts));
+                }
+        }
+        std::printf("  a %.1f Hz saw: %d of 18 partial pointers read, worst %.2f c off a partial\n", f0, readings, worstSaw);
+        check(worstSaw <= 5. && (f0 < 200. || readings >= 12), "a saw's partials read within 5 c, and from 220 Hz up they read");
+    }
+    // Major triads, the notes at -10 dBFS each at four phases against each other: every reading is a note within
+    // 5 c; A5's notes (2.4 to 4.7 bins apart) read; A4's (2.2 to 2.4 bins) read at least half the time; A3 and C4
+    // (1.1 to 1.5 bins) are within the window's resolution.
+    struct Triad {
+        const char *name;
+        double root;
+        int least;
+    };
+    for (const Triad triad : {Triad{"A5", 880., 10}, Triad{"A4", 440., 4}, Triad{"A3", 220., 0}, Triad{"C4", 261.63, 0}}) {
+        const std::array notes{triad.root, semitones(triad.root, 4), semitones(triad.root, 7)};
+        int readings = 0;
+        double worstNote = 0.;
+        for (const double phase : {0., 1., 2., 3.}) {
+            const auto a = sineAt(notes[0], .3, .2), b = sineAt(notes[1], .3, .2 + phase), c = sineAt(notes[2], .3, .2 + 2. * phase);
+            fill([&](double n) { return a(n) + b(n) + c(n); });
+            for (const double note : notes)
+                if (const auto reading = readAt(note)) {
+                    ++readings;
+                    worstNote = std::max(worstNote, offAll(reading, notes));
+                }
+        }
+        std::printf("  the %s triad: %d of 12 note pointers read, worst %.2f c off a note\n", triad.name, readings, worstNote);
+        check(worstNote <= 5. && readings >= triad.least, "a major triad reads its notes within 5 c, where the window parts them");
     }
 }
 
