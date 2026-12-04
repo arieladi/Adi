@@ -38345,7 +38345,7 @@ int main(int argc, char **argv) {
                   analysis.spectrumTraceBox.getText() == "Realtime Maximum",
               "the Mix Spectrum opens Filled Spectrum with four curves and Realtime Maximum selected");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
-        a.mouseUp(dragAt(a, centre, centre));
+        a.mouseUp(dragAt(a, centre, centre.translated(20.f, 0.f)));
         check(!a.state().mixView, "dragging across the Info box does not open Analysers");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(pressAt(a, centre));
