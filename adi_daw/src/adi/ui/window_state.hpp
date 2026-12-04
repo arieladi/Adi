@@ -55,7 +55,9 @@ struct WindowState {
     int noteLaneHeight = 56; // the Velocity lane, as its divider left it
     int noteSpelling = 0;    // sharps, flats, both, auto, numbers (manual 10.6)
     bool clipPanelsFolded = false; // the Clip View's panels folded to a strip (manual 8.1.1)
-    int clipPanelsArrangement = 0; // by the view's height, side by side, stacked (manual 8.1.2)
+    // By the view's height, side by side, stacked (manual 8.1.2): stacked in one left column until
+    // changed (the director's Mac test of 4 December).
+    int clipPanelsArrangement = 2;
     int quantizeValue = 0, quantizeAmount = 100, quantizeSwing = 0;
     bool quantizeStarts = true, quantizeEnds = false;
     bool aiChatOpen = false; // legacy state from before removal of the Browser's AI tab (SC-110)

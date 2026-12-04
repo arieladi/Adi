@@ -13876,17 +13876,19 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         return undo && undo->label == label && undo->opCount == ops;
     };
 
-    // An audio clip has the Main panel only; a MIDI clip has the Pitch and Time panel beside it.
+    // An audio clip has the Main panel only; a MIDI clip has the Pitch and Time panel under it, in one
+    // column (stacked by default since the director's Mac test of 4 December).
     open(2);
     check(panel.audio() && panel.toolsArea().isEmpty() && panel.panelWidth() == ClipViewPanel::kPanelWidth &&
               panel.sample.getX() == ClipViewPanel::kPanelWidth + 1 && !panel.scaleNameBox().isEmpty(),
           "an audio clip has Scale controls in Main and the Sample Editor beside them");
     open(1);
-    const int both = ClipViewPanel::kPanelWidth + ClipViewPanel::kToolsWidth;
+    const int both = ClipViewPanel::kToolsWidth;
     check(panel.midi() && !panel.toolsArea().isEmpty() && panel.panelWidth() == both && ed.getX() == both + 1 &&
+              panel.toolsArea().getY() == panel.mainArea().getBottom() + 1 &&
               panel.readings().range == "C3 - F#3" && panel.readings().transpose == "0 st" &&
               panel.readings().scaleRoot == "C" && panel.readings().scaleName == "Major",
-          "a MIDI clip: the Pitch and Time panel, the Note Editor beside both; the range C3 - F#3, C Major");
+          "a MIDI clip: the Pitch and Time panel under the Main panel, the Note Editor beside them; the range C3 - F#3, C Major");
     const auto fit = ed.boxOf(note(3));
     check(fit && fit->x + fit->width <= ed.notesArea().getRight(), "and the editor still opens with the whole clip in view");
 
@@ -16121,8 +16123,8 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     // A double-click on the title folds the panels (manual 8.1.1).
     {
         using Field = ClipViewPanel::Field;
-        const int open = ClipViewPanel::kPanelWidth + ClipViewPanel::kToolsWidth;
-        check(!panel.panelsFolded() && panel.panelWidth() == open && ed.getX() == open + 1, "the panels are open: the Main panel, the tools, then the editor");
+        const int open = ClipViewPanel::kToolsWidth;
+        check(!panel.panelsFolded() && panel.panelWidth() == open && ed.getX() == open + 1, "the panels are open: the Main panel over the tools, then the editor");
         const juce::Point<float> onTitle(80.f, 8.f);
         panel.mouseDoubleClick(pressAt(panel, onTitle));
         check(panel.panelsFolded() && panel.panelWidth() == ClipViewPanel::kFoldedWidth && ed.getX() == ClipViewPanel::kFoldedWidth + 1 &&
@@ -16336,9 +16338,16 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             return (i.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
         commands.activate(root);
-        check(panel.arrangement() == Panels::Automatic && panel.getHeight() < ClipViewPanel::kStackedHeight && !panel.panelsVertical() &&
-                  panel.panelWidth() == side && ticked(C::ArrangePanelsAutomatically) && !ticked(C::ArrangePanelsVertically),
-              "the panels follow the Clip View's height by default: at this height, side by side");
+        // The director's Mac test of 4 December: stacked in one left column by default, the Note Editor
+        // takes the width the side-by-side tools had; at this height the column scrolls.
+        check(panel.arrangement() == Panels::Vertical && panel.getHeight() < ClipViewPanel::kStackedHeight && panel.panelsVertical() &&
+                  panel.panelWidth() == column && ed.getX() == column + 1 && ticked(C::ArrangePanelsVertically) &&
+                  !ticked(C::ArrangePanelsAutomatically) && panel.columnScrollLimit() > 0,
+              "the panels stand stacked in one left column by default, scrolling at this height");
+        const int stackedNotesX = ed.getX() + ed.notesArea().getX();
+        check(root.command(C::ArrangePanelsAutomatically) && !panel.panelsVertical() && panel.panelWidth() == side &&
+                  ed.getX() + ed.notesArea().getX() == stackedNotesX + ClipViewPanel::kPanelWidth && arranged() == 0,
+              "side by side, as Automatically stands them at this height, the note area starts the Main panel's width further right");
         check(root.command(C::ArrangePanelsVertically) && panel.panelsVertical() && panel.panelWidth() == column && ed.getX() == column + 1 &&
                   panel.toolsArea().getX() == 0 && panel.toolsArea().getY() == panel.mainArea().getBottom() + 1 &&
                   panel.tabBox(0).getY() > panel.fieldBox(Field::Signature).getBottom() && panel.fieldBox(Field::End).getRight() <= column &&
