@@ -22430,6 +22430,142 @@ void panelFocusAndOverflow(AppCommands &commands, const std::filesystem::path &d
     check(geometry.tracksHeight(root.reader()) > bottom && renderedPixel(canvas, overflowPoint) != look::frame,
           "no arrow badge above the pinned foot while tracks continue below");
 }
+// The director's Mac test of 4 December: a click gives a panel the keyboard and draws no mark; the
+// keyboard moving the focus draws it; any click hides it again.
+void panelFocusMarkKeyboardOnly(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "panel-focus-keys.adi", true, {}, error);
+    check(document != nullptr, "SC-91: a project for the keyboard-only panel mark");
+    if (!document)
+        return;
+    auto publication = std::make_shared<ParameterPublication>();
+    DevicePanelData data;
+    data.id = 50;
+    data.track = 2;
+    data.instance = 1;
+    data.available = true;
+    data.name = "Multiband Dynamics";
+    publication->push_back(data);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "panel-focus-keys");
+    UiPeerRoot surface;
+    surface.setSize(1200, 720);
+    surface.addAndMakeVisible(root);
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    root.setBounds(surface.getLocalBounds());
+    root.frame();
+    root.devices.publication = [&] { return publication; };
+    root.arrangement.geometry.selection.track = data.track;
+    root.frame();
+    auto *peer = surface.getPeer();
+    check(peer != nullptr && root.devices.panels.size() == 1 && root.browser.search.isShowing(),
+          "SC-91: a software peer shows the Browser and one device");
+    if (peer == nullptr || root.devices.panels.size() != 1)
+        return;
+    auto &device = *root.devices.panels.front();
+    const auto marked = [&](const juce::Component &panel) {
+        return renderedPixel(root, panel.getPosition() + juce::Point<int>{8, 1}) == look::focus;
+    };
+    auto when = juce::Time::currentTimeMillis();
+    const auto click = [&](juce::Component &target, juce::Point<int> at) {
+        const auto point = surface.getLocalPoint(&target, at).toFloat();
+        for (const auto mods : std::array<juce::ModifierKeys, 3>{
+                 juce::ModifierKeys(), juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), juce::ModifierKeys()}) {
+            juce::ModifierKeys::currentModifiers = mods;
+            peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, point, mods, 1.f, 0.f, when += 1000);
+        }
+    };
+    const auto clickSearch = [&] { click(root.browser.search, root.browser.search.getLocalBounds().getCentre()); };
+    const auto clickDevice = [&] { click(device, {device.getWidth() / 2, device.getHeight() - 8}); };
+    clickSearch();
+    check(root.browser.search.hasKeyboardFocus(false) && !marked(root.browser),
+          "SC-91: a click into the Browser gives it the keyboard and draws no mark");
+    clickDevice();
+    check(device.hasKeyboardFocus(true) && !marked(root.devices) && !marked(root.browser),
+          "SC-91: a click into the Device View draws no mark above the chain");
+    check(root.command(AppCommands::FocusBrowser) && root.browser.hasKeyboardFocus(true) && marked(root.browser) &&
+              !marked(root.devices),
+          "SC-91: the Navigate menu's Focus Browser draws the mark on the Browser");
+    clickSearch();
+    check(root.browser.search.hasKeyboardFocus(false) && !marked(root.browser),
+          "SC-91: a click after the keyboard hides the mark");
+    check(root.command(AppCommands::FocusDeviceView) && device.hasKeyboardFocus(true) && marked(root.devices),
+          "SC-91: Focus Device View draws the mark above the chain");
+    clickDevice();
+    check(device.hasKeyboardFocus(true) && !marked(root.devices), "SC-91: a click in the same panel hides it too");
+
+    check(root.command(AppCommands::TabMovesFocus) && commands.tabMovesFocus(), "SC-91: Tab moves the focus");
+    clickSearch();
+    const auto *before = juce::Component::getCurrentlyFocusedComponent();
+    const bool tabbed = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::tabKey));
+    const auto *after = juce::Component::getCurrentlyFocusedComponent();
+    const juce::Component *owner = nullptr;
+    for (const auto *panel : std::array<const juce::Component *, 8>{&root.transport, &root.browser, &root.arrangement,
+                                                                   &root.mixer, &root.mixerView, &root.devices,
+                                                                   &root.clipView, &root.mixViewPanel})
+        if (after != nullptr && panel->isVisible() && (panel == after || panel->isParentOf(after))) {
+            owner = panel;
+            break;
+        }
+    check(tabbed && after != before && owner != nullptr && marked(*owner),
+          "SC-91: Tab moves the focus and the mark shows on the panel it reached");
+    clickDevice();
+    check(device.hasKeyboardFocus(true) && !marked(root.devices) && (owner == nullptr || !marked(*owner)),
+          "SC-91: a click after Tab hides the mark");
+    check(root.command(AppCommands::TabMovesFocus) && !commands.tabMovesFocus(), "SC-91: restore the default Tab mode");
+}
+// The director's Mac test of 4 December: a folded built-in card, selected, keeps its card look (its
+// own fill, the border lighter) and never turns into the plug-ins' blue bar.
+void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "folded-card.adi", true, {}, error);
+    check(document != nullptr, "folded card: a project for the Device View");
+    if (!document)
+        return;
+    auto publication = std::make_shared<ParameterPublication>();
+    DevicePanelData data;
+    data.id = 51;
+    data.track = 2;
+    data.instance = 1;
+    data.available = true;
+    data.name = "Utility";
+    data.uid = "org.adidaw.builtin.utility";
+    data.format = "internal";
+    data.plugin = false;
+    publication->push_back(data);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "folded-card");
+    UiPeerRoot surface;
+    surface.setSize(1200, 720);
+    surface.addAndMakeVisible(root);
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    root.setBounds(surface.getLocalBounds());
+    root.frame();
+    root.devices.publication = [&] { return publication; };
+    root.arrangement.geometry.selection.track = data.track;
+    root.frame();
+    check(root.devices.panels.size() == 1, "folded card: the Device View shows one built-in device");
+    if (root.devices.panels.size() != 1)
+        return;
+    auto &panel = *root.devices.panels.front();
+    check(panel.enabled.getAlpha() == 0.f, "folded card: the open device is drawn as its card");
+    root.devices.fold(data.id);
+    root.frame();
+    check(root.devices.folded(data.id) && panel.getWidth() > 8 && panel.getHeight() > 40,
+          "folded card: the device folds to a bar");
+    focusIfShowing(root.arrangement.canvas);
+    const juce::Point<int> body{5, panel.getHeight() / 2}, edge{0, panel.getHeight() / 2};
+    const auto plainBody = renderedPixel(panel, body), plainEdge = renderedPixel(panel, edge);
+    focusIfShowing(panel);
+    const auto chosenBody = renderedPixel(panel, body), chosenEdge = renderedPixel(panel, edge);
+    check(panel.hasKeyboardFocus(true) && chosenBody != look::focus && plainBody != look::focus &&
+              chosenBody == plainBody,
+          "folded card: selected or not, the bar keeps the card's fill, never the blue one");
+    check(chosenEdge.getBrightness() > plainEdge.getBrightness(),
+          "folded card: the border is lighter when the card is selected");
+}
 void arrangementClipColour(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "clip-colour.adi", true, {}, error);
@@ -44281,6 +44417,8 @@ int main(int argc, char **argv) {
     trace("snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
     trace("undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
     trace("panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
+    trace("panelFocusMarkKeyboardOnly", [&] { panelFocusMarkKeyboardOnly(commands, temp.path()); });
+    trace("foldedBuiltinCardLook", [&] { foldedBuiltinCardLook(commands, temp.path()); });
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
     trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });

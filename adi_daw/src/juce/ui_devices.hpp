@@ -414,6 +414,10 @@ class DevicePanelView final : public juce::Component,
     int builtinCardWidth(int height) const noexcept;
     bool layoutBuiltinCard(bool folded);
     bool paintBuiltinCard(juce::Graphics &);
+    // A folded built-in card's bar: the card's own fill and border, the border brighter when the
+    // card is selected or has the focus. Gives the colour for its name, or nothing when the device
+    // is no folded built-in card.
+    std::optional<juce::Colour> paintFoldedBuiltinCard(juce::Graphics &);
     void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
     bool pressBuiltinGraph(juce::Point<float>);
     bool dragBuiltinGraph(juce::Point<float>);

@@ -2133,11 +2133,15 @@ void DevicePanelView::paint(juce::Graphics &g) {
         edge = look::accent;
     const bool loadFailed = data && !data->loadIssue.empty();
     const bool isFolded = strip.folded(id);
-    g.fillAll(look::panel);
-    g.setColour(edge);
-    if (!mixCard_) g.fillRect(0, 0, getWidth(), isFolded ? getHeight() : kTitleHeight);
-    if (loadFailed) g.setColour(look::error);
-    g.drawRect(getLocalBounds().toFloat(), mixCard_ ? look::hairline : look::heavyLine);
+    // A folded built-in card stays a card (the director, 4 December): its own fill and border.
+    const auto cardInk = paintFoldedBuiltinCard(g);
+    if (!cardInk) {
+        g.fillAll(look::panel);
+        g.setColour(edge);
+        if (!mixCard_) g.fillRect(0, 0, getWidth(), isFolded ? getHeight() : kTitleHeight);
+        if (loadFailed) g.setColour(look::error);
+        g.drawRect(getLocalBounds().toFloat(), mixCard_ ? look::hairline : look::heavyLine);
+    }
     if (mixCard_ && eqPreview_) {
         const auto graph = eqPreviewBounds();
         if (!graph.isEmpty()) {
@@ -2179,7 +2183,7 @@ void DevicePanelView::paint(juce::Graphics &g) {
     }
     if (isFolded && data) {
         // A folded device is a narrow bar with its name running up it, as Live's.
-        g.setColour(loadFailed ? look::error : look::text);
+        g.setColour(loadFailed ? look::error : cardInk.value_or(look::text));
         g.setFont(look::font(11.5f));
         juce::Graphics::ScopedSaveState saved(g);
         g.addTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi)
