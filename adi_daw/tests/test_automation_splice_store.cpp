@@ -21,6 +21,8 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace {
 using namespace adi;
@@ -914,6 +916,178 @@ void faderHeightTransforms(const std::filesystem::path &directory) {
         {0,2*quarter,0,2*quarter,edit::AutomationValueTransform{0.,1.,0.,.5,0.,.5,true}},rate);
     check(!refused.ok && refused.requests.empty(),"a transform by fader height refuses a lane that is not a fader's");
 }
+// SC-513: a selection that starts inside a curved segment of a Volume lane
+// trims it to a slice. The lane plays a slice between two heights in meter
+// depth, so a transform refits the slice there: just after the selection's
+// edge the engine plays the edge's knot, and the slice plays the transformed
+// curve. A fit no pair of stored values can play keeps the segment's shape
+// between its two knots.
+void faderSliceRefit(const std::filesystem::path &directory) {
+    constexpr std::int64_t quarter=5765760;
+    constexpr double rate=48000,top=6;
+    const auto height=[&](double value){return engine::faderHeight(value,top);};
+    // The splice keeps the old envelope up to a selection's edge and starts
+    // the transformed one there, so an edge holds two knots: the transformed
+    // one is the later knot at a start and the earlier one at an end.
+    const auto knotAt=[](std::span<const SpliceKnot> knots,std::int64_t tick,bool start) -> const SpliceKnot & {
+        const SpliceKnot *found=nullptr;
+        for(const auto &knot:knots)
+            if(knot.point.time==tick && (start || !found))found=&knot;
+        if(!found)throw std::runtime_error("transformed knot missing");
+        return *found;
+    };
+    int file=0;
+    for(const double foot:{-60.,-150.}) {
+        auto store=project(directory/("fader-slice-refit-"+std::to_string(file++)+".adi"));
+        auto &db=store->db();
+        db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+                "UPDATE automation_lanes SET value_domain='real',min_value=-150,max_value=6,default_value=0");
+        auto rise=point(0,foot,2,1);
+        rise.point.tension=0.5f;
+        const auto old=std::vector{rise,point(4*quarter,0,1,2),point(5*quarter,-12,1,3)};
+        stream(*store,old,0,4,false,false);
+        const auto before=rows(*store);
+        const auto played=[](std::span<const SpliceKnot> knots) {
+            auto compiled=program(knots);
+            compiled.laneFloor=engine::kFaderFloorDb;
+            return compiled;
+        };
+        const auto originalProgram=played(decoded(*store,0));
+        const edit::TimeMap time(db);
+        const auto at=[&](std::int64_t tick) {
+            return static_cast<std::int64_t>(std::llround(time.seconds(tick)*rate));
+        };
+        const auto transformed=[&](const edit::AutomationTransform &transform,auto &&verify) {
+            const auto prepared=edit::prepareAutomationTransform(*store,2,transform,rate,"Stretch Automation");
+            check(prepared.ok && prepared.requests.size()==1,"a stretch over a trimmed Volume rise prepares one edit");
+            if(!prepared.ok || prepared.requests.empty())return;
+            const auto committed=OpJournal(*store).commit(prepared.requests);
+            check(committed.ok,"a stretch over a trimmed Volume rise commits");
+            if(!committed.ok)return;
+            const auto knots=decoded(*store,0);
+            verify(knots,played(knots));
+            check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the trimmed Volume rise");
+        };
+
+        // The selection starts a quarter of the way into the Exp rise and ends
+        // on its 0 dB knot. Each handle moves every height inside it to
+        // low + (high - low) * height, the slice's interior included.
+        for(const auto &edges:{std::pair{0.,.5},std::pair{.5,1.},std::pair{.25,.75}}) {
+            // Named copies: Clang 14 lambdas cannot capture structured bindings.
+            const double low=edges.first,high=edges.second;
+            transformed({quarter,4*quarter,quarter,4*quarter,edit::AutomationValueTransform{-70.,top,low,high,low,high,true}},
+                        [&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &compiled) {
+                const auto &edge=knotAt(knots,quarter,true);
+                const auto expected=[&](std::int64_t sample) {
+                    return low+(high-low)*height(engine::valueAt(originalProgram,sample));
+                };
+                check(edge.slice.has_value() && std::abs(height(edge.point.value)-expected(at(quarter)))<1e-9,
+                      "the selection's edge is a knot at its transformed height and keeps a slice");
+                check(std::abs(engine::valueAt(compiled,at(quarter)+1)-edge.point.value)<1e-3,
+                      "just after the selection's edge the engine plays the edge's knot, with no step");
+                bool follows=true;
+                for(const auto sample:{at(quarter)+1,at(3*quarter/2),at(2*quarter),at(3*quarter),at(4*quarter)-1})
+                    follows=follows && std::abs(height(engine::valueAt(compiled,sample))-expected(sample))<1e-9;
+                check(follows,"the trimmed rise plays the transformed curve on the fader's scale");
+                check(std::abs(engine::valueAt(compiled,at(4*quarter)-1)-knotAt(knots,4*quarter,false).point.value)<1e-2,
+                      "the trimmed rise reaches its transformed 0 dB knot without a step");
+                check(std::abs(engine::valueAt(compiled,at(quarter)-1)-engine::valueAt(originalProgram,at(quarter)-1))<1e-9 &&
+                          engine::valueAt(compiled,at(9*quarter/2))==engine::valueAt(originalProgram,at(9*quarter/2)),
+                      "the envelope outside the selection is unchanged");
+            });
+        }
+
+        // The selection ends half way up the rise and its top handle is
+        // dragged to twice the lane's height. The fitted slice would need a
+        // depth above the lane's top, which no stored value plays, so the
+        // segment keeps its shape between its two knots.
+        transformed({0,2*quarter,0,2*quarter,edit::AutomationValueTransform{-70.,top,0.,2.,0.,2.,true}},
+                    [&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &compiled) {
+            const auto &start=knotAt(knots,0,true);
+            const auto &edge=knotAt(knots,2*quarter,false);
+            check(start.point.value==foot && !start.slice,"an unplayable fit leaves the rise without a slice");
+            check(std::abs(height(edge.point.value)-2*height(engine::valueAt(originalProgram,at(2*quarter))))<1e-9,
+                  "the cut at the selection's end lands at twice its height");
+            check(std::abs(engine::valueAt(compiled,at(2*quarter)-1)-edge.point.value)<1e-2,
+                  "the rise reaches its transformed cut without a step");
+            const auto from=engine::meterDepth(foot),to=engine::meterDepth(edge.point.value);
+            bool shaped=true;
+            double previous=-std::numeric_limits<double>::infinity();
+            for(const auto tick:{quarter/4,quarter/2,quarter,3*quarter/2,2*quarter-quarter/8}) {
+                const auto x=static_cast<double>(at(tick))/static_cast<double>(at(2*quarter));
+                const auto value=engine::valueAt(compiled,at(tick));
+                shaped=shaped && value>previous && value<=edge.point.value &&
+                    std::abs(value-engine::meterLevel(engine::curveValue(from,to,x,2,0.5f)))<1e-9;
+                previous=value;
+            }
+            check(shaped,"the rise keeps its Exp shape between the foot and the cut, inside the lane");
+        });
+    }
+}
+// SC-513: a Volume lane plays a slice whose source values share a meter depth
+// (the quiet range under -60 dB) in dB, from the -70 dB floor in place of
+// silence (SPEC §6.3.3). A transform that leaves the slice's knots where they
+// are refits it in dB, so the trimmed bend plays as it did before.
+void quietSliceRefit(const std::filesystem::path &directory) {
+    constexpr std::int64_t quarter=5765760;
+    constexpr double rate=48000,top=6;
+    auto store=project(directory/"quiet-slice-refit.adi");
+    auto &db=store->db();
+    db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+            "UPDATE automation_lanes SET value_domain='real',min_value=-150,max_value=6,default_value=0");
+    auto rise=point(0,-150,2,1);
+    rise.point.tension=0.5f;
+    const auto old=std::vector{rise,point(4*quarter,-62,1,2),point(5*quarter,0,1,3),point(6*quarter,-12,1,4)};
+    stream(*store,old,0,4,false,false);
+    const auto before=rows(*store);
+    const auto played=[](std::span<const SpliceKnot> knots) {
+        auto compiled=program(knots);
+        compiled.laneFloor=engine::kFaderFloorDb;
+        return compiled;
+    };
+    const auto originalProgram=played(decoded(*store,0));
+    const edit::TimeMap time(db);
+    const auto at=[&](std::int64_t tick) {
+        return static_cast<std::int64_t>(std::llround(time.seconds(tick)*rate));
+    };
+    check(engine::valueAt(originalProgram,at(2*quarter))>engine::kFaderFloorDb &&
+              engine::valueAt(originalProgram,at(2*quarter))<-60,
+          "quiet fixture: the Exp rise from silence to -62 dB plays above the floor, under the last mark");
+    const auto knotAt=[](std::span<const SpliceKnot> knots,std::int64_t tick,bool start) -> const SpliceKnot & {
+        const SpliceKnot *found=nullptr;
+        for(const auto &knot:knots)
+            if(knot.point.time==tick && (start || !found))found=&knot;
+        if(!found)throw std::runtime_error("transformed knot missing");
+        return *found;
+    };
+    // The top handle dragged to half the lane's height moves the 0 dB knot
+    // and leaves every knot at the foot where it is.
+    const auto transformed=[&](std::int64_t begin,std::int64_t end,std::int64_t sliced,
+                               const std::vector<std::int64_t> &inside,bool lowers) {
+        const auto prepared=edit::prepareAutomationTransform(*store,2,
+            {begin,end,begin,end,edit::AutomationValueTransform{-70.,top,0.,.5,0.,.5,true}},rate,"Stretch Automation");
+        check(prepared.ok && prepared.requests.size()==1,"a stretch over a trimmed quiet rise prepares one edit");
+        if(!prepared.ok || prepared.requests.empty())return;
+        const auto committed=OpJournal(*store).commit(prepared.requests);
+        check(committed.ok,"a stretch over a trimmed quiet rise commits");
+        if(!committed.ok)return;
+        const auto knots=decoded(*store,0);
+        const auto compiled=played(knots);
+        check(!lowers || knotAt(knots,5*quarter,false).point.value<0,"the top handle lowers the 0 dB knot");
+        check(knotAt(knots,sliced,true).slice.has_value(),"the trimmed quiet rise keeps its slice");
+        bool kept=true;
+        for(const auto tick:inside)
+            kept=kept && std::abs(engine::valueAt(compiled,at(tick))-engine::valueAt(originalProgram,at(tick)))<1e-9;
+        check(kept,"a trimmed quiet rise whose knots stay at the foot plays its bend unchanged");
+        check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the trimmed quiet rise");
+    };
+    // The selection starts a quarter of the way into the rise: its edge knot
+    // and the -62 dB knot share the bottom height.
+    transformed(quarter,5*quarter,quarter,{quarter+quarter/8,2*quarter,3*quarter,4*quarter-quarter/8},true);
+    // The selection ends part way up the rise: the slice runs from silence,
+    // played from the floor, to the cut.
+    transformed(0,2*quarter+quarter/2,0,{quarter/8,quarter/2,quarter,2*quarter},false);
+}
 } // namespace
 int main() {
     try {
@@ -922,6 +1096,8 @@ int main() {
         exactBoundaries(temp.path());
         rangeTransforms(temp.path());
         faderHeightTransforms(temp.path());
+        faderSliceRefit(temp.path());
+        quietSliceRefit(temp.path());
         stagedSplices(temp.path());
         guards(temp.path());
         failuresAndAbsence(temp.path());

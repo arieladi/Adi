@@ -527,20 +527,54 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                     continue;
                 }
                 if(fader) {
-                    // A fader's lane plays a slice between two heights in
-                    // meter depth (engine::curveSliceValue), so the bend is
-                    // fitted there. Knots at one depth play no slice; a fit
-                    // that no pair of stored values can play keeps the
-                    // segment's shape between its two knots without one.
                     const auto from=engine::meterDepth(outgoing.point.value);
                     const auto to=engine::meterDepth(incoming[i+1].point.value);
+                    if(from==to) {
+                        // Knots at one depth (the quiet range under the
+                        // meter's last mark, or the top) play a slice in dB,
+                        // from the floor in place of a lower knot when the
+                        // other is above it (SPEC §6.3.3). Fit there, so a
+                        // slice whose knots stay put plays its bend as before.
+                        const auto foot=automation::laneFloor(*lane);
+                        auto played=outgoing.point.value,reached=incoming[i+1].point.value;
+                        if((played>foot)!=(reached>foot)) {
+                            played=std::max(played,foot);
+                            reached=std::max(reached,foot);
+                        }
+                        const auto difference=(reached-played)/(last-first);
+                        auto sourceFirst=played-difference*first,sourceLast=sourceFirst+difference;
+                        // A fit that starts or ends on the floor comes back a
+                        // rounding error away from it.
+                        constexpr double onFloor=1e-9;
+                        if(std::abs(sourceFirst-foot)<=onFloor)sourceFirst=foot;
+                        if(std::abs(sourceLast-foot)<=onFloor)sourceLast=foot;
+                        // Only a pair at one depth that the lift to the floor
+                        // leaves alone plays the fitted line; otherwise the
+                        // segment keeps its shape between its two knots.
+                        if(engine::meterDepth(sourceFirst)!=engine::meterDepth(sourceLast) ||
+                           ((sourceFirst>foot)!=(sourceLast>foot) && std::min(sourceFirst,sourceLast)!=foot)) {
+                            outgoing.slice.reset();
+                            continue;
+                        }
+                        slice.sourceFirst=sourceFirst;
+                        slice.sourceLast=sourceLast;
+                        continue;
+                    }
+                    // Between two depths a fader's lane plays a slice in meter
+                    // depth (engine::curveSliceValue), so the bend is fitted
+                    // there (SC-513): solving in dB would leave the slice a
+                    // step away from its knots. A fit whose ends fall outside
+                    // depth 0..1 (above the scale's top or under its last
+                    // mark) has no stored values: clamped ones would miss the
+                    // knots, so the segment keeps its shape between its two
+                    // knots instead.
                     const auto slope=(to-from)/(last-first);
                     const auto firstDepth=from-slope*first,lastDepth=firstDepth+slope;
                     constexpr double slack=1e-9;
                     const auto playable=[&](double depth) { return depth>=-slack && depth<=1+slack; };
                     const auto sourceFirst=engine::meterLevel(std::clamp(firstDepth,0.,1.));
                     const auto sourceLast=engine::meterLevel(std::clamp(lastDepth,0.,1.));
-                    if(from==to || !playable(firstDepth) || !playable(lastDepth) ||
+                    if(!playable(firstDepth) || !playable(lastDepth) ||
                        sourceFirst<minimum || sourceFirst>maximum || sourceLast<minimum || sourceLast>maximum) {
                         outgoing.slice.reset();
                         continue;
