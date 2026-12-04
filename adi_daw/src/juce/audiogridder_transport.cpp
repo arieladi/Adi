@@ -499,7 +499,7 @@ public:
         sampleRate_ = sampleRate;
         channels_ = channels;
         frames_ = frames;
-        blockTimeout_ = offline ? std::max(endpoint_.blockTimeout, kAudioGridderOfflineBlockTimeout)
+        blockTimeout_ = offline ? std::max(endpoint_.blockTimeout, kRemoteOfflineBlockTimeout)
                                 : endpoint_.blockTimeout;
         const auto deadline = Clock::now() + endpoint_.setupTimeout;
         const HandshakeShape setup{sampleRate, channels, frames, plugin_.instrument};

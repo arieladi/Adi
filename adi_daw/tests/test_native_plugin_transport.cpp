@@ -34,13 +34,16 @@ int main(int argc, char** argv) {
 
     std::string endpoint = mode == "loopback" ? "192.0.2.1" : "127.0.0.1";
     if (mode == "embedded-null") endpoint.append("\0.example", 9);
-    // Generous ceilings guard against hangs; only deadline mode arms a short block timeout.
+    // Generous ceilings guard against hangs. Only the modes about the block timeout arm a
+    // short one (250 ms): deadline proves a realtime preparation obeys it; in offline-slow
+    // the fixture holds its reply four times that long and an offline preparation waits.
+    const bool shortBlock = mode == "deadline" || mode == "offline-slow";
     adi::device::NativePluginProcessor transport(
-        {{endpoint, port}, 30s, mode == "deadline" ? 250ms : 10s},
+        {{endpoint, port}, 30s, shortBlock ? 250ms : 10s},
         {"org.adi.native-fixture"});
     std::int32_t latency = 0;
     std::string error;
-    const bool prepared = transport.prepare(48000, 2, 64, true, latency, error);
+    const bool prepared = transport.prepare(48000, 2, 64, mode != "deadline", latency, error);
     if (mode == "loopback" || mode == "embedded-null")
         return check(!prepared && error.find("loopback") != std::string::npos, error.c_str()) ? 0 : 1;
     if (mode == "version")

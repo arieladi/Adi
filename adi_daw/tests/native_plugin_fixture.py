@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 from audiogridder_fixture import accept_until, listener, read
 
@@ -57,7 +58,9 @@ def session(server, mode, finished):
         peer.settimeout(30)
         command, hello = receive(peer)
         rate, channels, frames, flags, id_bytes = struct.unpack_from("<dIIII", hello)
-        assert (command, rate, channels, frames, flags, id_bytes) == (1, 48000, 2, 64, 1, 22)
+        # Flag 1 is offline: only the deadline mode prepares for realtime playback.
+        expected_flags = 0 if mode == "deadline" else 1
+        assert (command, rate, channels, frames, flags, id_bytes) == (1, 48000, 2, 64, expected_flags, 22)
         assert hello[24:] == b"org.adi.native-fixture"
         if mode == "version":
             send(peer, 2, struct.pack("<II", 7, 1), version=2)
@@ -94,7 +97,7 @@ def session(server, mode, finished):
             else:
                 send(peer, 6, state)
 
-        for sequence in range(2 if mode in ("pcm", "state-failure") else 1):
+        for sequence in range(2 if mode in ("pcm", "state-failure", "offline-slow") else 1):
             command, audio = receive(peer)
             assert command == 3
             result = process(audio, sequence)
@@ -110,6 +113,10 @@ def session(server, mode, finished):
                 if not finished.wait(30):
                     raise TimeoutError("native client did not finish deadline mode within 30 s")
                 return
+            if mode == "offline-slow" and sequence == 0:
+                # Four times the client's 250 ms realtime block timeout; an
+                # offline preparation must wait for this reply.
+                time.sleep(1.0)
             send(peer, 4, response)
 
 
@@ -151,7 +158,7 @@ def main():
     run_mode(binary, 1, "loopback")
     run_mode(binary, 1, "embedded-null")
     for mode in ("pcm", "version", "refused", "state-failure", "sequence", "latency", "deadline",
-                 "parameters", "parameters-corrupt", "parameters-refused", "parameters-bad-set"):
+                 "parameters", "parameters-corrupt", "parameters-refused", "parameters-bad-set", "offline-slow"):
         check_case(binary, mode)
 
 

@@ -205,7 +205,9 @@ receipt as part of SC-430.
 
 The stock prototype covers explicit IPv4 endpoints, mono or stereo float32
 PCM, ordinary MIDI input and transport. The native loopback protocol
-negotiates activation, offline mode and state. Its typed block codec carries
+negotiates activation, offline mode and state. Its client applies the same
+60 s offline block ceiling as the stock one, and the realtime block timeout
+only to a realtime preparation. Its typed block codec carries
 sample offsets and double-precision expression with independent note and
 port identities. The client exposes decoded reply events to its caller.
 The release server will need peer authentication, encrypted transport and

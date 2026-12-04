@@ -56,6 +56,12 @@ public:
     virtual void release() noexcept {}
 };
 
+/// The block ceiling of an offline preparation (export, freeze) for every remote
+/// transport. An offline render has no realtime deadline, so a slow block on a
+/// loaded server is waited for instead of failing at the realtime block timeout.
+/// This only ends a render whose server stopped answering with its connection open.
+inline constexpr std::chrono::milliseconds kRemoteOfflineBlockTimeout{60000};
+
 /// How long the owner waits for the worker to answer a control call; the same
 /// span is the deadline the worker passes to the processor. A parameter write
 /// is interactive and stays short. State transfers and the parameter catalogue
