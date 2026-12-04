@@ -4,6 +4,99 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-04 — Re-review of two new commits (read-only): `basics/kiro-audit-859` (`1a249e107`) against `origin/main` (`b4612dd88`)
+
+*Reviewed heads (read-only on code; live probes linked in a scratch binary against the built `1a249e107` library with zero edits to the repo):*
+- **Target (`origin/basics/kiro-audit-859`):** `1a249e1075787dd466eac407bf52b6da9c187636` (`1a249e107`) — reviewing **only** the two new commits on top of `2daf3a0d8`:
+  - `91702e424` (*Hold published files open so POSIX rollback cannot delete a reused inode*, 7 files, +173 / -70)
+  - `1a249e107` (*Remove the dead skipped-input message: device skips are recorded as gaps now*, 3 files, +2 / -14)
+- **Seat log (`origin/kiro/log`):** `09737f68005bc5895bc3d133c49b4e10618e1bf6` (`adi_daw/collab/kiro.md`).
+- **Baseline (`origin/main`):** `b4612dd88ab9307e9b2fed9278ab8109a6ec9301` (`b4612dd88`). Clean textual merge (`git merge-tree --write-tree` exits `0`, tree `44d5fb3bc`).
+- **Verdict:** **DO NOT LAND `91702e424` as-is (`1a249e107` is clean).** Both blockers from the previous review (the 4 `-Werror=missing-field-initializers` errors and the post-rename `st_ctime` rollback failure) are fixed, and all 10 headless suites compile and pass cleanly under `-DADI_WERROR=ON`. However, `91702e424` introduces **two real POSIX defects** proved live on Linux, plus a **FIFO hang hazard**, and Kiro's **`originalMedia` exception** is **not safe**:
+  1. **Post-publish TOCTOU in `publishedResult()` (`src/adi/media/publish_file.cpp:570-577`):** rollback **can still delete a file ADI did not publish** (proved live).
+  2. **Unbounded open FDs + cascading `EMFILE` rollback failure (`published_rollback.hpp`, `project_files.cpp`, `collect_export.cpp`):** under macOS's default `RLIMIT_NOFILE = 256` (ADI never raises `RLIMIT_NOFILE`), collecting 250 audio files fails mid-way with `Too many open files` and **leaves all 248 published files orphaned** because rollback never closes its held fds before needing 2 more fds per removal (proved live).
+  3. **Kiro's `originalMedia` exception (`src/adi/project_files.cpp:1708-1715`):** deferred raw `readFileIdentity` + `fs::remove` in `<Projects>/Untitled/` (which lives in the user's normal `Projects` folder, not a `0700` app-private dir) remains vulnerable to inode reuse, check-then-unlink TOCTOU, and symlink following.
+
+*Build & test check (Ubuntu 24.04, GCC 13.3.0, Clang 18.1.3, Ninja, Debug, `-DADI_WERROR=ON`, headless):*
+- **Validators:** All **6/6 Python validators passed** (`validate_ci.py`, `validate_ops.py`, `validate_parity.py`, `validate_pd.py`, `validate_schema.py`, `validate_starter_drums.py`).
+- **GCC 13.3.0 `-DADI_WERROR=ON` headless build & tests (`10/10 passed`, `96.58 s`, zero warnings):**
+  - `adi_project_files_tests`: **PASS** (`236 checks, 0 failure(s)`, `18.42 s`)
+  - `adi_project_replace_tests`: **PASS** (`66 checks, 0 failure(s)`, `5.47 s`)
+  - `adi_device_tests`: **PASS** (`60 checks, 0 failure(s)`, `0.01 s`)
+  - `adi_collect_export_tests`: **PASS** (`167 checks, 0 failure(s)`, `9.03 s`)
+  - `adi_audio_recording_tests`: **PASS** (`241 checks, 0 failures`, `2.27 s`)
+  - `adi_recording_commands_tests`: **PASS** (`416 checks, 0 failures`, `17.12 s`)
+  - `adi_clip_edit_tests`: **PASS** (`599 checks, 0 failures`, `17.40 s`)
+  - `adi_export_destination_tests`: **PASS** (`67 checks, 0 failures`, `0.22 s`)
+  - `adi_foreground_export_exclusion_tests`: **PASS** (`28 checks, 0 failures`, `1.09 s`)
+  - `adi_undo_sequence_tests`: **PASS** (`3941 checks, 0 failure(s)`, `25.53 s`)
+- **Clang 18.1.3 (`-std=c++20 -Wall -Wextra -Wpedantic -Wshadow -Werror -fsyntax-only`):** **7/7 modified C++ translation units clean** (`publish_file.cpp`, `collect_export.cpp`, `project_files.cpp`, `recording_commands.cpp`, `audio_recording.cpp`, `project_document.cpp`, `test_collect_export.cpp`).
+
+---
+
+### 1. Rollback (`91702e424`): correctness, leaks, FD bounds, and Windows
+
+#### Defects found
+
+| # | Severity | Defect | File and line (`1a249e107`) | Scenario & live proof |
+|---|---|---|---|---|
+| **1.1** | **Blocker** | **Post-publish TOCTOU in `publishedResult()`: rollback CAN still delete a file ADI did not publish.** | `src/adi/media/publish_file.cpp:570-577` (called from `:986, :998, :1019, :1038, :1048, :1328, :1372`); `src/adi/recording_commands.cpp:2052-2081` | After `renameExclusive(source, target)` (`:1326`) or `create_hard_link(copy.path, target)` (`:1364`), `publishedResult(target, identity)` calls `PublishedFileAccess::open(target, fileError)` **by path** and **never verifies `PublishedFileAccess::identity(result.file) == identity`**. If another writer replaces `target` in that window, `result.file` pins the **replacement file's** inode (`I2`) while `result.identity` holds `I1`. Subsequent rollback compares `fstatat(target)` (`I2`) against `fstat(held)` (`I2`) and **deletes the innocent replacement file**. Even `recording_commands.cpp:2056-2059` — the one caller that checks `published.identity != proof.identity` and throws `"recording publication changed during rename"` — immediately calls `files->publications->rollback()` (`:2080`) using `rollback->files.back().file` (pinned to `I2`) and deletes the very replacement it just detected. **Live proof (`probe_859` against `libadi_core.a`):** hook swaps `target` after rename -> `[TOCTOU] status=0 pub.file.valid=1 origId==targetId:0` -> `removePublishedFile(target, pub.file)` returned `Success` and deleted the third-party file (`target_exists=0`). *Fix: open the read-only `PublishedFile` on the private `source` / `copy.path` **before** `renameExclusive` / `create_hard_link` and verify `identityOf(fd) == *identity` (zero post-publish window, and the inode is pinned before `target` is ever visible).* |
+| **1.2** | **Blocker** | **Unbounded open FDs (`EMFILE` on macOS default `RLIMIT_NOFILE = 256`) + cascading rollback failure that orphans every published file.** | `src/adi/media/published_rollback.hpp:20, 30-46`; `src/adi/project_files.cpp:138, 241-270, 568-575, 1761, 1817-1831`; `src/adi/media/collect_export.cpp:72-75, 117, 125-136`; `src/adi/media/publish_file.cpp:396, 405, 576` | `Store::collectAllAndSave()`, `media::extractMedia()`, and `UntitledMedia::publish()` hold **one open `PublishedFile` fd per published file simultaneously** with no upper bound. ADI never calls `setrlimit(RLIMIT_NOFILE, ...)` anywhere in `src/`, so macOS runs with the default soft limit of **256** (and JUCE/SQLite/plugins already use tens of fds). On any ~220+ file Collect & Save / Extract / First Save: (1) `PublishedFileAccess::open` (`:576`) silently swallows `EMFILE` and returns an invalid `PublishedFile{}`; (2) the next `copy_file`/lease/sync throws `EMFILE`; (3) `PublishedRollback::rollback()` (`:37-44`), `~PublishedRollback()` (`:31-32`), and `~UntitledMedia()` (`project_files.cpp:259-265`) loop over all entries **without closing any `file.file` fds**, while `removePublishedPosix` (`publish_file.cpp:396, 405`) needs **2 additional fds** (`::open(parent)` + `RollbackDirectory::create()`). Every rollback call then fails with `EMFILE`. **Live proof (`probe_859` under `RLIMIT_NOFILE = 256`, 250 clips):** `[EMFILE] collect ok=0 error='filesystem error: cannot copy file: Too many open files ...' warning_len=28658 leftover_files=248` (`rollback retained or changed public media: .../clip_194.wav (Too many open files); ...`) — **all 248 published files left orphaned on disk**. *Note: all four bulk callers (`collectAllAndSave`, `extractMedia`, `UntitledMedia::stage`, `recording_commands`) already hold each file's 256-bit BLAKE3 digest; bounding concurrent held fds (or verifying identity + BLAKE3 inside `RollbackDirectory` once past a small cap) and closing each `file.file.reset()` during rollback/commit avoids `EMFILE` completely.* |
+| **1.3** | **Medium** | **`PublishedFileAccess::open()` lacks `O_NONBLOCK` — hangs indefinitely if a FIFO is swapped at `target`.** | `src/adi/media/publish_file.cpp:647` (called from `:576` and `RetryOwnCopy` `:969`) | `::open(path.c_str(), O_RDONLY \| O_CLOEXEC \| O_NOFOLLOW)` blocks forever if `target` is replaced by a named pipe (FIFO) before `:576` or `:969`. Contrast `blake3FileWithRevision` (`:706`) in the same file, which already passes `O_NONBLOCK`. Opening `source`/`copy.path` before rename fixes `:576`; adding `O_NONBLOCK` (and verifying `S_ISREG` via `fstat`) fixes `:969` too. |
+| **1.4** | **Minor** | **Post-decision FD retention on commit and rollback.** | `src/adi/media/published_rollback.hpp:34-46`; `src/adi/recording_commands.cpp:2080, 2100, 2299, 2302`; `src/adi/project_files.cpp:1581-1589, 1828-1829`; `src/adi/media/publish_file.cpp:977-987` | `PublishedRollback::rollback()` sets `committed = true` (`:45`) without `files.clear()`, and commit sites set `committed = true` / `keepPublished = true` without releasing held fds. Thus: `RecordingEdit::Files::publications` keeps fds open across `synchronise()`, `waveforms_.seedRecording()`, and until `edit = {}` in the async cleanup task (`project_document.cpp:5018-5021`) or after rollback until `RecordingEdit` dies; `collectAllAndSave` keeps all N fds open across `sqlite3_wal_checkpoint_v2` (`project_files.cpp:1829`); `UntitledMedia` keeps all N fds open across `syncPublishedDirectory` (`project_files.cpp:1588`); `RetryOwnCopy` keeps `oldFile` open past `:977` unlink across `renameExclusive` + sync (`publish_file.cpp:977-987`). |
+
+#### Verified clean in `91702e424`
+
+- **POSIX rename into `.adi-rollback-*`, fd identity after rename, hard links, and symlinks:** Once `PublishedFile` pins the true published inode, `renameExclusiveAt` (`renameat2` `RENAME_NOREPLACE` on Linux, `renameatx_np` `RENAME_EXCL` on macOS) preserves `(st_dev, st_ino)` across the rename into `.adi-rollback-*` while the open fd prevents inode reuse. External hard links to our inode survive when `target` is unlinked; an unrelated hard link at `target` fails the `fstatat`/`fstat` comparison; a symlink at `target` is rejected by `AT_SYMLINK_NOFOLLOW` + `!S_ISREG` (`publish_file.cpp:382-383`). Verified live in `probe_859`: `[PIN] oldId==newId:0 rmErr_state_not_recoverable:1 emptyErr_state_not_recoverable:1 preserved:1`.
+- **No permanent FD leaks on errors, early returns, moved-from, or Cancel:** `PublishedFile` (`publish_file.hpp:106-132`) is move-only RAII with a self-move check (`if (this != &other)`) and closes `handle_` in `reset()`/`~PublishedFile()`.
+- **Long recording session with many sequential takes:** Across *separate* takes, fds do **not** accumulate once each take lands because `project_document.cpp:5018-5021` destroys `RecordingEdit` in the cleanup task. Within a *single* take, held fds equal `files->assets.size()` (simultaneous armed tracks).
+- **Windows behavior and `FILE_SHARE_DELETE`:** Unchanged. `PublishedFileAccess::open()` is a no-op returning `{}` on `_WIN32` (`publish_file.cpp:642-645`). Zero handles are opened or held on Windows, so nothing can block delete/rename (`FILE_SHARE_DELETE` unaffected), and all `#if defined(_WIN32)` branches preserve the prior identity / `lease->removeExclusive` paths. *(Minor comment carryover: `publish_file.hpp:103-104` still states "NTFS file IDs are already unique", ignoring FAT32/exFAT/SMB `WindowsLegacy64`.)*
+
+---
+
+### 2. Kiro's `originalMedia` exception (`src/adi/project_files.cpp:1708-1715`)
+
+**Verdict: NOT SAFE — can delete a file ADI did not own on POSIX.**
+
+- **Not an app-private directory:** Kiro's log says *"the folder is app-private"*. In reality, Untitled songs are created at `<Projects>/Untitled/Untitled.adi` inside the user's normal `Projects` folder (`src/juce/ui_main.cpp:2355, 2475, 3879-3880`), not a `0700` temp directory. Moreover, `privateFolder` (`project_files.cpp:1690`) only tests `oldFolder.filename() == path_.stem()`, and when true, `UntitledMedia::relocate()` (`:215`) includes **every** referenced local file inside `oldFolder` (not only `audio/` or `Samples/`, despite the `:1713` comment *"only remove owned recordings"*).
+- **Long deferred window + three separate gaps at `:1714`:**
+  ```cpp
+  if(privateFolder && media::readFileIdentity(path,cleanupError)==file->second)fs::remove(path,cleanupError);
+  ```
+  `cleanup` is deferred via `Store::untitledCleanup_` (`:1743`) until `Store::finishUntitledSave()` and retried in `Store::~Store()` (`src/adi/store.cpp:467`) — potentially long after `UntitledMedia::stage()` captured `move.identity` (`:195`). Over that window:
+  1. **Inode reuse:** if another process/user deletes `path` and creates a new file that reuses the inode number, `readFileIdentity(path) == file->second` matches and `fs::remove(path)` deletes the new file.
+  2. **Check-then-unlink TOCTOU:** `:1714` does not even capture into a `RollbackDirectory` before unlinking, so a swap between `readFileIdentity` and `fs::remove` deletes the replacement.
+  3. **Symlink following:** `readFileIdentity` uses `::stat` (`publish_file.cpp:280`), following symlinks. If the original file was moved elsewhere and replaced at `path` by a symlink pointing to it, `readFileIdentity` sees `file->second` and `fs::remove` deletes the user's symlink.
+- **Easy fd-free fix:** `UntitledMedia::stage()` (`project_files.cpp:206`) **already computes `originalHash = media::blake3File(source)`**. Carrying plain copyable `{FileIdentity, blake3Hex}` in `CopyState::originalMedia` and verifying `(dev, ino)` + BLAKE3 inside a `RollbackDirectory` (with `AT_SYMLINK_NOFOLLOW` + `S_ISREG`) before `unlinkat` requires **zero open descriptors** across `CopyState` copies and closes all three gaps.
+
+---
+
+### 3. Item 4 (`1a249e107` — removal of `skippedInputFrames`)
+
+**Verdict: CLEAN.**
+- Grepped `skippedInput`, `the audio device skipped`, `skipped .* of input`, and `refusedDeviceBlockEndsTheTake` across `src/`, `tests/`, and `docs/`: **zero remaining references** (only a historical note in `collab/local/review-recording.md:31`).
+- `recordedLength(...)` in `src/adi/ui/project_document.cpp` still has live callers (`DiskFull` at `:4492` and `recordingGaps`), so no unused-function warning.
+- `tests/test_audio_recording.cpp:1394` (`loopDiscontinuities`) still exercises and asserts `RecordingFailure::Discontinuity` cleanly (`241 checks, 0 failures`), and `adi_device_tests` passes (`60 checks, 0 failure(s)`).
+
+---
+
+### 4. Compile safety & test quality
+
+- **Compile safety (GCC `-Werror`, Clang `-Werror`, MSVC `/W4 /WX`, Apple clang FMA):** **CLEAN.**
+  - `PublishedRollback::File` (`src/adi/media/published_rollback.hpp:11-15`) now has `{}` default member initializers, fixing all 4 prior `-Werror=missing-field-initializers` errors.
+  - All 10 headless targets built cleanly with GCC 13.3.0 `-DADI_WERROR=ON`; all 7 modified C++ translation units passed Clang 18.1.3 `-Wall -Wextra -Wpedantic -Wshadow -Werror`.
+  - Static scan of all `_WIN32` guards (`publish_file.cpp:642-665, 953-963, 1090-1093`, `published_rollback.hpp:23-24`, `project_files.cpp:260-261, 1710-1711`) shows no MSVC `/W4 /WX` unused-parameter, narrowing, or shadowing hazards, and zero floating-point code was touched (no Apple clang FMA risk).
+- **Test gap in `tests/test_collect_export.cpp:612-636` (`heldDescriptorRollback`):**
+  - No existing tests were weakened, and `heldDescriptorRollback` is not hollow on its own checks, **but it does not actually test inode pinning or delete-and-recreate.** Calling `removePublishedFile(targetA, publishedB.file)` only compares two distinct simultaneously existing files (`a.bin` vs `b.bin`) whose inodes already differ — the old identity-only overload passed that too.
+  - Missing tests needed before landing:
+    1. Delete `targetA` while `publishedA.file` is open, write a new file at `targetA`, and assert `removePublishedFile(targetA, publishedA.file) == std::errc::state_not_recoverable` with the new occupant preserved.
+    2. Empty/moved-from `media::PublishedFile{}` passed to `removePublishedFile(targetA, {})` returns `state_not_recoverable` and preserves `targetA`.
+    3. Post-rename swap hook (`PublishHooks::rename`) proving rollback refuses a replacement swapped in between `renameExclusive` and `publishFile` returning (regression test for Defect 1.1).
+    4. `replaceFile`'s `RetryOwnCopy` POSIX descriptor path (`publish_file.cpp:969-978`) and `UntitledMedia` rollback.
+    5. Collecting >256 files (or under a lowered `RLIMIT_NOFILE`) without `EMFILE` failure or orphaned rollback files (regression test for Defect 1.2).
+
+---
+
 ## 2026-12-04 — Pre-landing adversarial review (read-only): `basics/kiro-audit-859` (`2daf3a0d8`) against `origin/main` (`7b4dbaaad`)
 
 *Reviewed heads (read-only on code; negative proofs and unblock test run in a separate scratch worktree and reset cleanly afterwards):*
