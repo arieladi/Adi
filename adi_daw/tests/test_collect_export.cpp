@@ -16,10 +16,16 @@
 #include <sqlite3.h>
 #include <miniz.h>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -609,6 +615,132 @@ void ownedPublicationRemoval() {
               read(linked)=="owned bytes", "a symbolic link to the expected inode and its referent survive");
     }
 }
+void digestRollbackRemovesPublishedFile() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto staged=f.temp.path()/"digest-stage";
+    const auto target=f.temp.path()/"digest-target";
+    write(staged,"owned content");
+    media::PublishHooks hooks;
+    hooks.captureDigest=true;
+    const auto published=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);
+    check(published.status==media::PublishStatus::published && published.identity && !published.digest.empty(),
+          "digest fixture publishes with identity and digest");
+    if(published.status!=media::PublishStatus::published || !published.identity)return;
+    check(!media::removePublishedFile(target,*published.identity,published.digest) && !fs::exists(target),
+          "rollback removes the published file when identity and digest match");
+#endif
+}
+void inodeReuseIsRefused() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto staged=f.temp.path()/"inode-stage";
+    const auto target=f.temp.path()/"inode-target";
+    bool exercised=false;
+    for(int attempt=0;attempt<50 && !exercised;++attempt){
+        std::error_code ec;
+        fs::remove(target,ec);
+        write(staged,"original content");
+        media::PublishHooks hooks;
+        hooks.captureDigest=true;
+        const auto published=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);
+        check(published.status==media::PublishStatus::published && published.identity && !published.digest.empty(),
+              "inode fixture publishes with identity and digest");
+        if(published.status!=media::PublishStatus::published || !published.identity || published.digest.empty())return;
+        fs::remove(target,ec);
+        write(target,"replacement content");
+        struct stat info{};
+        if(::stat(target.c_str(),&info)!=0)throw std::runtime_error("stat replacement");
+        if(static_cast<std::uint64_t>(info.st_dev)!=published.identity->volume ||
+           static_cast<std::uint64_t>(info.st_ino)!=published.identity->file)continue;
+        exercised=true;
+        check(media::removePublishedFile(target,*published.identity,published.digest)==std::errc::state_not_recoverable,
+              "a different file that reused the published inode is not removed");
+        check(read(target)=="replacement content","the inode-reusing replacement survives");
+    }
+    if(!exercised)std::printf("NOTE: this filesystem did not reuse the freed inode; DF-E121 inode test not exercised\n");
+#endif
+}
+fs::path swapSavedPath;
+std::error_code swapAfterRename(const fs::path& source, const fs::path& dest) {
+    std::error_code ec;
+    fs::rename(source,dest,ec);
+    if(ec)return ec;
+    fs::rename(dest,swapSavedPath,ec);
+    if(ec)return ec;
+    write(dest,"replacement");
+    return {};
+}
+void swapAfterRenameIsRefused() {
+    Fixture f;
+    const auto staged=f.temp.path()/"swap-stage";
+    const auto target=f.temp.path()/"swap-target";
+    const auto saved=f.temp.path()/"swap-saved";
+    swapSavedPath=saved;
+    write(staged,"original");
+    media::PublishHooks hooks;
+    hooks.captureDigest=true;
+    hooks.rename=swapAfterRename;
+    const auto result=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);
+    check(result.status==media::PublishStatus::failed,
+          "a file swapped in after the rename is not accepted as published");
+    check(read(target)=="replacement","the swapped file is left in place");
+    check(read(saved)=="original","the original published bytes are preserved");
+}
+void swappedPublicationIsRetained() {
+    Fixture f;
+    const auto staged=f.temp.path()/"swap2-stage";
+    const auto target=f.temp.path()/"swap2-target";
+    const auto saved=f.temp.path()/"swap2-saved";
+    write(staged,"original");
+    media::PublishHooks hooks;
+    hooks.captureDigest=true;
+    const auto published=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);
+    check(published.status==media::PublishStatus::published && published.identity,
+          "swap fixture publishes");
+    if(published.status!=media::PublishStatus::published || !published.identity)return;
+    std::error_code ec;
+    fs::rename(target,saved,ec);
+    write(target,"replacement");
+    check(media::removePublishedFile(target,*published.identity,published.digest)==std::errc::state_not_recoverable,
+          "a file swapped in after publication is not removed");
+    check(read(target)=="replacement","the swapped file survives rollback");
+}
+void fifoIsRefused() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto fifo=f.temp.path()/"fifo";
+    if(::mkfifo(fifo.c_str(),0600)!=0){check(false,"mkfifo");return;}
+    const auto start=std::chrono::steady_clock::now();
+    const auto error=media::removePublishedFile(fifo,media::FileIdentity{},std::string{});
+    const auto elapsed=std::chrono::steady_clock::now()-start;
+    check(error==std::errc::state_not_recoverable,"a FIFO at the published path is refused");
+    check(elapsed<std::chrono::seconds(2),"the FIFO is not opened");
+#endif
+}
+void collectUnderLowFdLimit() {
+#if !defined(_WIN32)
+    struct rlimit old{};
+    if(::getrlimit(RLIMIT_NOFILE,&old)!=0){check(false,"getrlimit");return;}
+    if(old.rlim_cur<=64){std::printf("NOTE: fd limit already %llu; DF-E121 low-fd test not exercised\n",
+                                     static_cast<unsigned long long>(old.rlim_cur));return;}
+    struct rlimit low=old;
+    low.rlim_cur=64;
+    if(::setrlimit(RLIMIT_NOFILE,&low)!=0){check(false,"setrlimit");return;}
+    struct Restore {
+        struct rlimit old;
+        ~Restore(){::setrlimit(RLIMIT_NOFILE,&old);}
+    } restore{old};
+    Fixture f;
+    for(int i=0;i<80;++i)f.add("clip"+std::to_string(i)+".wav","content "+std::to_string(i),1000+i);
+    const auto result=f.store->collectAllAndSave();
+    check(result.ok,"Collect and Save of 80 files succeeds under a 64-descriptor limit");
+    std::size_t count=0;
+    const auto audio=f.temp.path()/"audio";
+    if(fs::is_directory(audio))for(const auto& entry:fs::directory_iterator(audio))if(entry.is_regular_file())++count;
+    check(count==80,"all 80 collected files are present and none are orphaned");
+#endif
+}
 void documentRollbackWarning() {
     Fixture f;f.add("source.bin","document-owned bytes",10);
     f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main')");
@@ -634,7 +766,7 @@ void documentRollbackWarning() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); }
+    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); digestRollbackRemovesPublishedFile(); inodeReuseIsRefused(); swapAfterRenameIsRefused(); swappedPublicationIsRetained(); fifoIsRefused(); collectUnderLowFdLimit(); documentRollbackWarning(); }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
