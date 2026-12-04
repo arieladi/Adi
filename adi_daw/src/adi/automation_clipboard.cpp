@@ -506,15 +506,23 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                     to=std::max(to,playedFloor);
                 }
                 const auto difference=(to-from)/(last-first);
-                const auto sourceFirst=from-difference*first;
-                const auto sourceLast=sourceFirst+difference;
+                // Each source value from its own knot, so a slice ending at the
+                // segment's end (last==1) or starting at its start (first==0)
+                // keeps that knot's value exactly, the floor included.
+                auto sourceFirst=from-difference*first;
+                auto sourceLast=to+difference*(1-last);
                 // Readers lift a source value under the floor to the floor when
                 // the other is above it. Only a pair that the lift leaves alone
-                // plays the fitted line; otherwise the segment keeps its shape
-                // between the two knots without a slice.
-                if((sourceFirst>playedFloor)!=(sourceLast>playedFloor) && std::min(sourceFirst,sourceLast)!=playedFloor) {
-                    outgoing.slice.reset();
-                    continue;
+                // (to rounding) plays the fitted line; otherwise the segment
+                // keeps its shape between the two knots without a slice.
+                if((sourceFirst>playedFloor)!=(sourceLast>playedFloor)) {
+                    auto& lower=sourceFirst<sourceLast?sourceFirst:sourceLast;
+                    const auto tolerance=1e-9*std::max({1.,std::abs(from),std::abs(to)});
+                    if(!(std::abs(lower-playedFloor)<=tolerance)) {
+                        outgoing.slice.reset();
+                        continue;
+                    }
+                    lower=playedFloor;
                 }
                 slice.sourceFirst=sourceFirst;
                 slice.sourceLast=sourceLast;
