@@ -2,6 +2,8 @@
 
 **Chain:** Audit leftovers from PR #859 (merge 21e5aaab6)
 
+**Status: PR requested** - all eight items verified; fixes for items 2, 3, 5, 6, 7 committed on `basics/kiro-audit-859`.
+
 ---
 
 ## Item 1: ad23a12f8 - Sub-tick loop recording
@@ -30,7 +32,7 @@
 
 **Change:** `tests/test_clip_edit.cpp` - added `readControllerBindings` checks to the clip-delete mapping test.
 
-**Test:** `adi_clip_edit_tests` (pending run)
+**Test:** `adi_clip_edit_tests` (see ctest summary below)
 
 ---
 
@@ -83,7 +85,7 @@ Both branches passed, so a regression that wrongly admitted the export would not
 
 **Fix:** `tests/test_foreground_export_exclusion.cpp` - assert `!admitted && named(error, "playback") && other->mailbox().playing()` unconditionally; removed the dead branch and dead cleanup.
 
-**Test:** `adi_foreground_export_exclusion_tests` (pending run)
+**Test:** `adi_foreground_export_exclusion_tests` (see ctest summary below)
 
 ---
 
@@ -97,7 +99,7 @@ Both branches passed, so a regression that wrongly admitted the export would not
 - `tests/session_layer_net.hpp`: added per-phase `touches(phase)` returning exact accesses ("delete session_state", "read session_state key", "update session_state <col>", etc.).
 - `tests/test_undo_sequences.cpp`: the three phases are now excused only for `delete session_state` + `read session_state key`; any other access in those phases fails the test. The rest of the phases are still checked as before.
 
-**Test:** `adi_undo_sequence_tests` (pending run)
+**Test:** `adi_undo_sequence_tests` (see ctest summary below)
 
 ---
 
@@ -109,7 +111,7 @@ Both branches passed, so a regression that wrongly admitted the export would not
 
 **Fix:** `tests/test_project_files.cpp` - `missed` starts false; the catch only accepts `SQLITE_ERROR` whose message is `no such table: project` (the WAL-only fixture case). Any other SQLite failure leaves `missed` false and fails the test.
 
-**Test:** `adi_project_files_tests` (pending run)
+**Test:** `adi_project_files_tests` (see ctest summary below)
 
 ---
 
@@ -138,6 +140,19 @@ Both branches passed, so a regression that wrongly admitted the export would not
 - Item 5: test now asserts the exclusion deterministically
 - Item 6: test excuses only the Arm cleanup statement, not whole phases
 - Item 7: plain-copy premise passes only on the missing-table failure
+
+**ctest summary (Windows, MSVC Debug):**
+```
+100% tests passed, 0 tests failed out of 5
+Total Test time (real) = 139.34 sec
+```
+- `adi_project_files_tests` (item 7): Passed, 232 checks, 0 failures
+- `adi_collect_export_tests` (item 3): Passed, 159 checks, 0 failures
+- `adi_clip_edit_tests` (item 2): Passed, 599 checks, 0 failures
+- `adi_foreground_export_exclusion_tests` (item 5): Passed, 28 checks, 0 failures
+- `adi_undo_sequence_tests` (item 6): Passed, 6617 checks, 0 failures
+
+Note: item 3's new revision test is POSIX-only (`#if !defined(_WIN32)`); it compiles out on Windows and will run on the POSIX CI legs.
 
 ## For win
 
