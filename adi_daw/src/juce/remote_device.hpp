@@ -3,7 +3,9 @@
 
 #include "juce/device_model.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <span>
 
@@ -53,6 +55,19 @@ public:
     virtual bool setParameter(std::uint32_t, double, double&, StateDeadline, std::string&) { return false; }
     virtual void release() noexcept {}
 };
+
+/// How long the owner waits for the worker to answer a control call; the same
+/// span is the deadline the worker passes to the processor. A parameter write
+/// is interactive and stays short. State transfers and the parameter catalogue
+/// read are bulk calls a loaded host or a large plug-in state can slow down:
+/// 10 s plus 1 s for each whole MiB of state, at most 60 s.
+inline constexpr std::chrono::milliseconds kRemoteParameterTimeout{500};
+[[nodiscard]] constexpr std::chrono::milliseconds remoteStateTimeout(std::size_t stateBytes) noexcept {
+    constexpr std::size_t kMiB = 1024 * 1024;
+    constexpr std::size_t kBaseSeconds = 10, kMaxSeconds = 60;
+    const auto seconds = std::min(kBaseSeconds + std::min(stateBytes / kMiB, kMaxSeconds), kMaxSeconds);
+    return std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(seconds * 1000)};
+}
 
 /// ADR-0053. A regular DeviceInstance with one prepared processing quantum
 /// of additional latency. The device collects Graph's event and transport
