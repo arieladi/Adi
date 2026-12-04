@@ -229,3 +229,7 @@ The published audit leftovers at `8d7f5ebac` passed the hosted Step 7 window mat
 The exact audit head `8d7f5ebac` passed all 777 checks in the local strict GCC Pd-enabled shared-analysis suite. The separate Pd-enabled shell build for the OneShot sample trim fixture is running.
 
 The full local Linux window suite at `416eff8a3` also passed 27/27 in 179.89 seconds with native Pd enabled and GCC warnings as errors. CTest reported zero failures, disabled tests or skips.
+
+### For win
+
+#868 landed the Fade Editor follow-ups before this continuation resumed. Main `c457ea84e` contains the separate sharing choices, no-op return drags, malformed preset refusal, curve-box slop and existing FMA tolerance. The remaining Arrangement overlap was reproducible in the code on main. Pressing a numbered sharing choice while a fade handle was held could prepare an edit before a drag, and mouse-up could write it. The follow-up at `f72394906` on `basics/fade-sharing-slop` keeps the chosen relation and waits for a real drag before planning. Its fixture checks key 5 after a held 1 px slip leaves the status, all fades and Undo unchanged, then checks key 5 still applies after a real drag. Exact-head Step 7 has been requested. [#868](https://github.com/arieladi/Adi/pull/868) · [Fade sharing follow-up](https://github.com/arieladi/Adi/commit/f72394906)
