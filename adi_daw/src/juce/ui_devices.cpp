@@ -1252,6 +1252,7 @@ void DevicePanelView::finishEqEdit(bool cancel) {
 }
 
 namespace {
+constexpr int kColorCabFallbackWidth = 168;
 struct ColorCabSetting {
     const char *name;
     const char *suffix;
@@ -1266,7 +1267,7 @@ constexpr std::array colorCabSettings{
 }
 struct DevicePanelView::ColorCabControls {
     std::array<juce::TextButton, device::kColorCabSizes.size()> sizes;
-    std::array<juce::Slider, colorCabSettings.size()> design;
+    std::array<ValueSlider, colorCabSettings.size()> design;
     std::array<juce::Label, colorCabSettings.size()> captions;
     std::array<bool, colorCabSettings.size()> dragging{};
     juce::Label sizeCaption;
@@ -1329,7 +1330,14 @@ void DevicePanelView::makeColorCabControls() {
         slider.setRange(setting.minimum, setting.maximum, setting.step);
         slider.setNumDecimalPlacesToDisplay(i == 2 ? 0 : 2);
         slider.setTextValueSuffix(setting.suffix);
-        slider.setDoubleClickReturnValue(true, dsp::ColorCabOptions{}.*setting.value);
+        slider.enableValueEdits(dsp::ColorCabOptions{}.*setting.value, setting.step);
+        slider.applyInputSettings(strip.root.commandSettings());
+        slider.valueFromTextFunction = [&slider, suffix = juce::String(setting.suffix)](juce::String text) {
+            text = text.trim();
+            if (suffix.isNotEmpty() && text.endsWithIgnoreCase(suffix))
+                text = text.dropLastCharacters(suffix.length());
+            return valueNumber(text).value_or(slider.getValue());
+        };
         const auto submit = [this, i] {
             auto options = sample->colorCabOptions();
             options.*colorCabSettings[i].value = colorCab_->design[i].getValue();
@@ -2065,8 +2073,9 @@ int DevicePanelView::widthFor(int height) const noexcept {
     // Wide enough for the title bar's switches, a name and Configure; and a sample tile beside.
     int pageWidth = 12;
     for (const auto &page : parameterPages) pageWidth += pageSelectorWidth(page) + (page.enableParameter.empty() ? 0 : 18) + 3;
+    const int sampleWidth = !sample ? 0 : colorCab_ && data && data->available ? kColorCabFallbackWidth : kTileWidth;
     return std::max({eqPresentation() ? 270 : hotSwapButton.isVisible() ? 168 : 150, pageWidth,
-                     columns * ParameterControl::kWidth + 12 + (sample ? kTileWidth : 0)});
+                     columns * ParameterControl::kWidth + 12 + sampleWidth});
 }
 void DevicePanelView::layoutCompactControls(int top) {
     const int h = std::min(ParameterControl::kHeight, getHeight() - top - 2);
@@ -2120,21 +2129,31 @@ void DevicePanelView::layoutTitle(bool isFolded) {
 }
 void DevicePanelView::resized() {
     const bool isFolded = strip.folded(id);
+    const bool showColorCab = colorCab_ && !isFolded && data && data->available;
+    const int tileTop = kTitleHeight + (configuring ? 26 : 4) + (parameterPages.empty() ? 0 : kPageHeight);
     layoutTitle(isFolded);
     if (sample) {
         sample->setVisible(!isFolded);
         sample->hotSwapButton.setVisible(hotSwapButton.isVisible());
-        const int tileTop = kTitleHeight + (configuring ? 26 : 4) + (parameterPages.empty() ? 0 : kPageHeight);
         const int sizeArea = colorCab_ ? 38 : 0;
         sample->setBounds(getWidth() - kTileWidth, tileTop, kTileWidth - 6,
                           std::min(84, std::max(0, getHeight() - tileTop - sizeArea - 4)));
         if (colorCab_) {
-            showColorCabControls(!isFolded && data && data->available);
+            showColorCabControls(showColorCab);
             refreshColorCabControls();
         }
     }
     if (layoutBuiltinCard(isFolded)) return;
     if (sample) sample->setCardPresentation(false);
+    if (showColorCab) {
+        auto area = getLocalBounds().withTrimmedTop(tileTop).removeFromRight(kColorCabFallbackWidth).reduced(4, 0);
+        sample->setBounds(area.removeFromTop(std::min(84, 2 * area.getHeight() / 5)));
+        area.removeFromTop(4);
+        const auto sizes = area.removeFromTop(std::min(34, area.getHeight() / 3));
+        area.removeFromTop(4);
+        const auto status = area.removeFromBottom(std::min(17, area.getHeight() / 3));
+        placeColorCabControls(sizes, area, status);
+    }
     search.setVisible(!isFolded && configuring);
     parameterList.setVisible(search.isVisible() && data && data->plugin && !mixCard_);
     auto searchRow = juce::Rectangle<int>{4, kTitleHeight + 2, std::max(0, getWidth() - 8), 22};

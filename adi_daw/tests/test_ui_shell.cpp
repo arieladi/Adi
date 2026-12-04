@@ -2,6 +2,7 @@
 #include "../src/juce/app_audio_page.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
+#include "../src/juce/builtin_samples.hpp"
 #include "../src/juce/device_bridge.hpp"
 #include "../src/juce/editor_host_component.hpp"
 #include "../src/juce/pd_declarations.hpp"
@@ -7187,8 +7188,10 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     };
 #if ADI_WITH_PD
     std::optional<ProjectDocument::SampleEditJob> pending;
+    int designRequests = 0;
     root.devices.colorCabBuilding = [&](std::int64_t device) { return pending && pending->device == device; };
     root.devices.rebuildColorCab = [&](const DevicePanelData &target, dsp::ColorCabOptions options) {
+        ++designRequests;
         pending = document->colorCabDesignJob(target.id, options);
         return true;
     };
@@ -7295,6 +7298,40 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     check(buildStatus->isVisible() && buildStatus->getText().contains("Building new colour") &&
               !size->isEnabled() && panels[0]->sample->state() == SampleTile::State::Empty,
           "SC-484: a pending sample build is shown before any slot or journal change");
+    const auto publication = document->parameterFeed().current();
+    if (publication) {
+        const auto found = std::ranges::find(*publication, std::int64_t{40}, &DevicePanelData::id);
+        if (found != publication->end() && !found->parameters().empty()) {
+            auto fallbackData = *found;
+            fallbackData.records = fallbackData.parameters();
+            fallbackData.cachedRecords.reset();
+            // A native parameter outside the authored card drives the generic device layout.
+            fallbackData.records.front().id = "99";
+            fallbackData.resolved.entries = {{"99", false}};
+            DevicePanelView fallback(root.devices, fallbackData);
+            constexpr int height = 196;
+            fallback.setSize(fallback.widthFor(height), height);
+            const auto *fallbackStatus = fallback.colorCabBuildStatus();
+            const auto placed = [&](const juce::Component *control) {
+                return control && control->isVisible() && !control->getBounds().isEmpty() &&
+                       fallback.getLocalBounds().contains(control->getBounds()) && fallback.sample &&
+                       !fallback.sample->getBounds().intersects(control->getBounds()) &&
+                       std::none_of(fallback.controls.begin(), fallback.controls.end(), [&](const auto &parameter) {
+                           return parameter->isVisible() && parameter->getBounds().intersects(control->getBounds());
+                       });
+            };
+            check(!fallback.foldSwitch().isEmpty() && placed(fallbackStatus) &&
+                      std::all_of(device::kColorCabSizes.begin(), device::kColorCabSizes.end(),
+                                  [&](auto taps) { return placed(fallback.colorCabSizeButton(taps)); }) &&
+                      placed(fallback.colorCabDesignControl(0)) && placed(fallback.colorCabDesignControl(1)) &&
+                      placed(fallback.colorCabDesignControl(2)),
+                  "Color Cab fallback places Size, design knobs and status beside the sample and native parameters");
+        } else {
+            check(false, "Color Cab publishes a native parameter for the fallback layout fixture");
+        }
+    } else {
+        check(false, "Color Cab has a parameter publication for the fallback layout fixture");
+    }
     check(root.command(AppCommands::ToggleDeviceView) && !root.devices.isVisible() &&
               root.command(AppCommands::ToggleDeviceView),
           "SC-484: Device View can close and reopen during a build");
@@ -7339,10 +7376,58 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     check(pending && pending->colorCabOptions && pending->colorCabOptions->gamma == .75 &&
               finishBuild(), "SC-504: turning a knob queues and commits a design rebuild");
     refresh();
+    auto *gamma = dynamic_cast<ValueSlider *>(editable[0]);
+    check(gamma && dynamic_cast<ValueSlider *>(editable[1]) && dynamic_cast<ValueSlider *>(editable[2]),
+          "the three Color Cab knobs use the shared value control");
+    if (!gamma) return;
+    gamma->setMouseDragSensitivity(100);
+    constexpr int left = juce::ModifierKeys::leftButtonModifier;
+    const auto knob = juce::Point<float>{static_cast<float>(gamma->getWidth()) * .5f, 6.f};
+    const auto headSeq = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto beforeSlip = headSeq();
+    const auto beforeRequests = designRequests;
+    const auto slip = dragAt(*gamma, knob, knob.translated(0.f, -1.f), left);
+    gamma->mouseDown(pressAt(*gamma, knob, left));
+    gamma->mouseDrag(slip);
+    gamma->mouseUp(slip);
+    check(!pending && designRequests == beforeRequests && gamma->getValue() == .75 && headSeq() == beforeSlip,
+          "a one-pixel slip before reset queues no rebuild and makes no Undo step");
+    const auto checkReset = [&](const auto &reset, const char *label) {
+        const auto beforeReset = designRequests;
+        reset();
+        const bool saved = designRequests == beforeReset + 1 && pending && pending->colorCabOptions &&
+                           pending->colorCabOptions->gamma == .5 && finishBuild();
+        refresh();
+        const bool undone = saved && gamma->getValue() == .5 && root.command(AppCommands::Undo);
+        refresh();
+        check(undone && gamma->getValue() == .75, label);
+    };
+    checkReset([&] { gamma->mouseDoubleClick(pressAt(*gamma, knob, left)); },
+               "double-click after a slipped press resets Gamma in one edit");
+    checkReset([&] { gamma->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)); },
+               "Delete resets Gamma in one edit");
+    checkReset([&] {
+        const auto press = pressAt(*gamma, knob, left | juce::ModifierKeys::commandModifier);
+        gamma->mouseDown(press);
+        gamma->mouseUp(press);
+    }, "Ctrl/Cmd-click resets Gamma in one edit");
     check(editable[0]->getValue() == .75 && root.command(AppCommands::Undo),
           "SC-504: the knob displays the published value and can be undone");
     refresh();
     check(editable[0]->getValue() == .5, "SC-504: Undo restores the displayed Gamma");
+    const auto beforeDrag = designRequests;
+    const auto fine = dragAt(*gamma, knob, knob.translated(0.f, -50.f), left | juce::ModifierKeys::shiftModifier);
+    gamma->mouseDown(pressAt(*gamma, knob, left));
+    gamma->mouseDrag(fine);
+    check(!pending && designRequests == beforeDrag && std::abs(gamma->getValue() - .55) < 1e-8,
+          "Shift fine drag moves Gamma by one tenth of normal travel and defers the rebuild");
+    gamma->mouseUp(fine);
+    const bool fineSaved = designRequests == beforeDrag + 1 && pending && pending->colorCabOptions &&
+                           std::abs(pending->colorCabOptions->gamma - .55) < 1e-8 && finishBuild();
+    refresh();
+    const bool fineUndone = fineSaved && std::abs(gamma->getValue() - .55) < 1e-8 && root.command(AppCommands::Undo);
+    refresh();
+    check(fineUndone && gamma->getValue() == .5, "releasing the fine drag rebuilds once and is undone in one step");
     std::filesystem::rename(wav, dir / "cab-impulse-moved.wav");
     document->view().refresh(document->store());
     root.frame();
