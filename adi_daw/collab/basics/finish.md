@@ -227,3 +227,5 @@ The published audit leftovers at `8d7f5ebac` passed the hosted Step 7 window mat
 | A1.7 triad edge | PR requested at `8d7f5ebac` for the triad fit. The regression and 28/28 standalone checks passed. |
 
 The exact audit head `8d7f5ebac` passed all 777 checks in the local strict GCC Pd-enabled shared-analysis suite. The separate Pd-enabled shell build for the OneShot sample trim fixture is running.
+
+The full local Linux window suite at `416eff8a3` also passed 27/27 in 179.89 seconds with native Pd enabled and GCC warnings as errors. CTest reported zero failures, disabled tests or skips.
