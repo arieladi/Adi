@@ -1013,7 +1013,6 @@ class FadeEditorPanel final : public juce::Component {
     juce::TextButton savePreset{"Save"}, deletePreset{"Delete"}, makeStart{"Make this the fade new fades start from"};
     FadePreset currentFade() const;
     void applyPreset(const FadePreset &);
-    juce::ToggleButton hearSwitch{"Hear it while you change it (loops around the fade)"};
     // The Crossfade tab's switches: equal power or equal gain, Link lengths, Mirror, Slide the cut.
     juce::ToggleButton equalPowerSwitch{"Equal power"}, linkSwitch{"Link lengths"}, mirrorSwitch{"Mirror"},
         slideSwitch{"Slide the cut"};

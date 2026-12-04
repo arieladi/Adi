@@ -23057,9 +23057,16 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     if (editor) {
         const auto area = editor->curveArea().toNearestInt();
         check(editor->getHeight() == FadeEditorPanel::kHeight && editor->fadeInTab.getY() == FadeEditorPanel::kTabsTop &&
-                  blank(*editor, {320, 2, 380, 40}) && blank(*editor, {16, area.getBottom() + 4, area.getWidth(), 22}) &&
+                  blank(*editor, {320, 2, 380, 40}) && blank(*editor, {16, area.getBottom() + 4, 1000, 22}) &&
                   editor->cancel.getY() < area.getBottom() + 60,
               "the fade editor starts at its tabs, with no sheet title or instructions, and no room left for them");
+        // No control that does nothing: the sheet's "Hear it while you change it" has no sound to play (the engine
+        // has no looped preview of an unsaved fade), so the editor has no such switch.
+        bool hearIt = false;
+        for (auto *child : editor->getChildren())
+            if (auto *button = dynamic_cast<juce::Button *>(child))
+                hearIt = hearIt || button->getButtonText().containsIgnoreCase("Hear it");
+        check(!hearIt, "the fade editor shows no \"Hear it\" switch, which would do nothing");
     }
     if (editor) {
         const auto start = head();
@@ -23174,7 +23181,7 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         if (editor) {
             check(editor->lengthBox.getText().endsWith(" ms") && editor->lengthTicks() == inPeak() &&
                       editor->lengthUnit.getText() == "ms" && editor->sharingChooser.getText() == "Same length" &&
-                      editor->hearSwitch.getToggleState() && !editor->crossfadeAvailable() &&
+                      !editor->crossfadeAvailable() &&
                       !editor->crossfadeTab.isEnabled() && !editor->showCrossfade(),
                   "Length shows the fade in ms, shared at the same length; one clip has no crossfade");
             editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);

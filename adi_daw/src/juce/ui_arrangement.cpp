@@ -2382,9 +2382,6 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
             root_.onFadePresetsChanged();
         root_.say("New fades start from this fade.");
     };
-    // Heard while it changes: drawn as the sheet draws it, on.
-    hearSwitch.setToggleState(true, juce::dontSendNotification);
-    addAndMakeVisible(hearSwitch);
     // The Crossfade tab's switches, as the sheet sets them: equal power, lengths not linked, mirrored, the cut
     // slid by a drag across the picture.
     equalPowerSwitch.setToggleState(true, juce::dontSendNotification);
@@ -3217,7 +3214,7 @@ void FadeEditorPanel::resized() {
     fadeInTab.setBounds(16, kTabsTop, 96, 24);
     fadeOutTab.setBounds(118, kTabsTop, 96, 24);
     crossfadeTab.setBounds(220, kTabsTop, 96, 24);
-    // The right column, under the shape tiles: Length, Shared across clips, Curve, Presets, Hear it.
+    // The right column, under the shape tiles: Length, Shared across clips, Curve, Presets.
     const int top = juce::roundToInt(curveArea().getY()) - 80; // the column as the sheet places it, under the tabs
     lengthBox.setBounds(844, top + 262, 110, 20);
     lengthUnit.setBounds(962, top + 262, kWidth - 16 - 962, 20);
@@ -3227,7 +3224,6 @@ void FadeEditorPanel::resized() {
     savePreset.setBounds(kWidth - 16 - 144, top + 360, 68, 22);
     deletePreset.setBounds(kWidth - 16 - 70, top + 360, 70, 22);
     makeStart.setBounds(734, top + 390, kWidth - 16 - 734, 22);
-    hearSwitch.setBounds(733, top + 430, kWidth - 16 - 733, 18);
     // The Crossfade tab's four switches, in a row under its picture; shown on that tab alone.
     const int switchesY = juce::roundToInt(curveArea().getBottom()) + 12;
     equalPowerSwitch.setBounds(16, switchesY, 128, 18);
