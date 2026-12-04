@@ -1102,6 +1102,10 @@ class FadeEditorPanel final : public juce::Component {
     void showLength();
     void commitLength(bool evenUnchanged = false);
     void fillPresets();
+    // The presets may be changed: kept by the application, and their file was read (else said why).
+    bool presetsWritable();
+    void withdrawReplace(); // Save is Save again, no taken name asked about
+    juce::String replacing_; // the taken name Save asked about, now Replace
     std::vector<float> soundLevels(bool later) const;
     bool doneFade();
     bool doneCrossfade();

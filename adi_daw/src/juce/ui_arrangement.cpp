@@ -2347,6 +2347,8 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     presetChooser.setEditableText(true);
     presetChooser.setTextWhenNothingSelected("Saved fades");
     presetChooser.onChange = [this] {
+        if (presetChooser.getText().trim() != replacing_)
+            withdrawReplace(); // another name: the question about the taken one is withdrawn
         if (root_.fadePresets == nullptr || presetChooser.getSelectedId() <= 0)
             return;
         if (const auto *saved = root_.fadePresets->find(presetChooser.getText().toStdString()))
@@ -2354,11 +2356,19 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     };
     addAndMakeVisible(presetChooser);
     savePreset.onClick = [this] {
-        if (root_.fadePresets == nullptr)
+        if (!presetsWritable())
             return;
         const auto name = presetChooser.getText().trim();
         if (name.isEmpty()) {
             root_.say("Type a name for this fade in the presets' chooser, then Save.");
+            return;
+        }
+        // A name already kept is asked about first, as the Export page's presets are: Save turns to Replace,
+        // and a second press replaces it; another name withdraws the question.
+        if (root_.fadePresets->find(name.toStdString()) != nullptr && replacing_ != name) {
+            replacing_ = name;
+            savePreset.setButtonText("Replace");
+            root_.say("A saved fade is already called \"" + name.toStdString() + "\". Press Replace to replace it.");
             return;
         }
         root_.fadePresets->put(name.toStdString(), currentFade());
@@ -2368,14 +2378,14 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
         presetChooser.setText(name, juce::dontSendNotification);
     };
     deletePreset.onClick = [this] {
-        if (root_.fadePresets == nullptr || !root_.fadePresets->erase(presetChooser.getText().trim().toStdString()))
+        if (!presetsWritable() || !root_.fadePresets->erase(presetChooser.getText().trim().toStdString()))
             return;
         if (root_.onFadePresetsChanged)
             root_.onFadePresetsChanged();
         fillPresets();
     };
     makeStart.onClick = [this] {
-        if (root_.fadePresets == nullptr)
+        if (!presetsWritable())
             return;
         root_.fadePresets->setStart(currentFade());
         if (root_.onFadePresetsChanged)
@@ -2810,7 +2820,21 @@ void FadeEditorPanel::applyPreset(const FadePreset &saved) {
         commitLength(true); // a saved fade's length is chosen, even where it reads as the one shown
     }
 }
+bool FadeEditorPanel::presetsWritable() {
+    if (root_.fadePresets == nullptr)
+        return false;
+    if (root_.fadePresets->unreadable()) {
+        root_.say(FadePresets::kUnreadableRefusal);
+        return false;
+    }
+    return true;
+}
+void FadeEditorPanel::withdrawReplace() {
+    replacing_.clear();
+    savePreset.setButtonText("Save");
+}
 void FadeEditorPanel::fillPresets() {
+    withdrawReplace();
     presetChooser.clear(juce::dontSendNotification);
     const bool kept = root_.fadePresets != nullptr;
     for (auto *control : std::initializer_list<juce::Component *>{&presetChooser, &savePreset, &deletePreset, &makeStart})

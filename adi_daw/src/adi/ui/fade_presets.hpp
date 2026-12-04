@@ -50,23 +50,59 @@ class FadePresets {
             return std::nullopt;
         }
     }
-    // The user's fades in their file's text; a file that cannot be read gives none.
+    // The user's fades in their file's text (empty: no file yet). A file that cannot be read, or one written by
+    // a newer version, gives none and is marked unreadable, so that a save never writes over the fades it may
+    // still hold (as the Export page's presets are kept).
     void load(const std::string &text) {
         presets_.clear();
         start_.reset();
+        unreadable_ = false;
+        if (text.empty())
+            return;
         try {
             const auto file = nlohmann::json::parse(text);
-            if (!file.is_object() || file.value("version", 0) != kVersion)
+            if (!file.is_object() || !file.contains("version") || !file.at("version").is_number_integer() ||
+                file.at("version").get<int>() != kVersion) {
+                unreadable_ = true;
                 return;
-            if (file.contains("presets") && file.at("presets").is_object())
-                for (const auto &[name, saved] : file.at("presets").items())
-                    if (auto preset = fromJson(saved); preset && !name.empty())
+            }
+            // Any part this build cannot read makes the whole file unreadable: a save would drop that part.
+            if (file.contains("presets")) {
+                if (!file.at("presets").is_object()) {
+                    unreadable_ = true;
+                } else {
+                    for (const auto &[name, saved] : file.at("presets").items()) {
+                        auto preset = fromJson(saved);
+                        if (!preset || name.empty()) {
+                            unreadable_ = true;
+                            continue;
+                        }
                         presets_[name] = std::move(*preset);
-            if (file.contains("start"))
+                    }
+                }
+            }
+            if (file.contains("start")) {
                 start_ = fromJson(file.at("start"));
+                if (!start_)
+                    unreadable_ = true;
+            }
+            if (unreadable_) {
+                presets_.clear();
+                start_.reset();
+            }
         } catch (const nlohmann::json::exception &) {
+            presets_.clear();
+            start_.reset();
+            unreadable_ = true;
         }
     }
+    // The file is there but could not be read (or opened, or is a newer version's): it is never written over.
+    bool unreadable() const noexcept { return unreadable_; }
+    void markUnreadable() noexcept { unreadable_ = true; }
+    // What the editor and the application say when a change is refused for that.
+    static constexpr const char *kUnreadableRefusal =
+        "The fade presets file could not be read, so it is left as it is and nothing was saved. "
+        "Move the file aside or mend it, then open the fade editor again.";
     std::string dump() const {
         nlohmann::json saved = nlohmann::json::object();
         for (const auto &[name, preset] : presets_)
@@ -95,5 +131,6 @@ class FadePresets {
   private:
     std::map<std::string, FadePreset> presets_;
     std::optional<FadePreset> start_;
+    bool unreadable_ = false;
 };
 } // namespace adi::ui

@@ -1058,10 +1058,23 @@ class AdiApplication final : public juce::JUCEApplication,
         return appdata::pathsFor(appdata::App::Daw).data / "fade-presets.json";
     }
     void loadFadePresets() {
-        std::ifstream in(fadePresetsFile(), std::ios::binary);
-        fadePresets_.load(std::string(std::istreambuf_iterator<char>(in), {}));
+        const auto file = fadePresetsFile();
+        std::error_code missing;
+        const bool there = std::filesystem::exists(file, missing);
+        std::ifstream in(file, std::ios::binary);
+        fadePresets_.load(in ? std::string(std::istreambuf_iterator<char>(in), {}) : std::string());
+        // A file that is there but cannot be opened is as unreadable as one that cannot be parsed.
+        if (there && (!in || in.bad()))
+            fadePresets_.markUnreadable();
     }
     void saveFadePresets() {
+        // A presets file that could not be read is never written over (the editor refuses first; this is any
+        // other way in).
+        if (fadePresets_.unreadable()) {
+            if (root_)
+                root_->say(FadePresets::kUnreadableRefusal);
+            return;
+        }
         const auto file = fadePresetsFile();
         std::error_code error;
         std::filesystem::create_directories(file.parent_path(), error);
@@ -1070,15 +1083,21 @@ class AdiApplication final : public juce::JUCEApplication,
         {
             std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
             out << fadePresets_.dump();
+            out.close();
             if (!out) {
+                std::filesystem::remove(temporary, error); // no half-written file left beside
                 if (root_)
                     root_->say("The fade presets could not be saved.");
                 return;
             }
         }
         std::filesystem::rename(temporary, file, error);
-        if (error && root_)
-            root_->say("The fade presets could not be saved: " + error.message());
+        if (error) {
+            std::error_code removed;
+            std::filesystem::remove(temporary, removed);
+            if (root_)
+                root_->say("The fade presets could not be saved: " + error.message());
+        }
     }
     void saveExportPresets() {
         // A presets file that could not be read is never written over: it may hold presets this build cannot

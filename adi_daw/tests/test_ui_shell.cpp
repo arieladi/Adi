@@ -23317,6 +23317,63 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             check(saves == 3 && !presets.find("Vocal breath out") && editor->presetChooser.getNumItems() == 0 &&
                       head() == unchanged,
                   "Delete removes the saved fade; presets write nothing to the song");
+            // A name already kept is asked about first: Save turns to Replace, and only a second press replaces.
+            editor->setShape(FadeEditorPanel::preset(2));
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            const int savedOnce = saves;
+            editor->setShape(FadeEditorPanel::preset(5));
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            check(saves == savedOnce && presets.find("Soft in") && presets.find("Soft in")->shape == FadeEditorPanel::preset(2) &&
+                      editor->savePreset.getButtonText() == "Replace",
+                  "saving under a name already kept replaces nothing yet: Save turns to Replace");
+            editor->savePreset.onClick();
+            check(saves == savedOnce + 1 && presets.find("Soft in")->shape == FadeEditorPanel::preset(5) &&
+                      editor->savePreset.getButtonText() == "Save",
+                  "a second press replaces the kept fade, and Replace is Save again");
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            editor->presetChooser.setText("Another name", juce::sendNotificationSync);
+            check(editor->savePreset.getButtonText() == "Save" && saves == savedOnce + 1,
+                  "another name withdraws the question about the taken one");
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->deletePreset.onClick();
+            // A presets file this build cannot read (another version's, or broken) is never written over.
+            FadePresets fromLater, broken, none;
+            fromLater.load(R"({"version":99,"presets":{"Keep me":{"shape":[]}}})");
+            broken.load("{ not json");
+            none.load("");
+            check(fromLater.unreadable() && broken.unreadable() && !none.unreadable(),
+                  "a newer version's or a broken presets file is marked unreadable; no file at all is not");
+            {
+                // A file with one fade this build cannot read (a unit it does not know) is unreadable as a whole:
+                // a save would drop that fade.
+                auto file = nlohmann::json::parse(presets.dump());
+                file["presets"]["Good"] = FadePresets::toJson({FadeEditorPanel::preset(3), 0., "ms"});
+                file["presets"]["Bars"] = FadePresets::toJson({FadeEditorPanel::preset(3), 2., "ms"});
+                file["presets"]["Bars"]["unit"] = "bars";
+                FadePresets partly;
+                partly.load(file.dump());
+                check(partly.unreadable() && partly.names().empty(),
+                      "a presets file with one fade this build cannot read is unreadable as a whole");
+            }
+            root.fadePresets = &fromLater;
+            editor = reopen();
+            if (editor) {
+                const int before = saves;
+                editor->presetChooser.setText("New one", juce::dontSendNotification);
+                editor->savePreset.onClick();
+                editor->makeStart.onClick();
+                editor->presetChooser.setText("Keep me", juce::dontSendNotification);
+                editor->deletePreset.onClick();
+                check(saves == before && fromLater.names().empty() && !fromLater.start() && fromLater.unreadable(),
+                      "with an unreadable presets file, Save, Delete and Make this... change nothing and write nothing");
+            }
+            root.fadePresets = &presets;
+            editor = reopen();
+            if (!editor)
+                return;
             int closed = 0;
             editor->onClose = [&] { ++closed; };
             editor->cancel.onClick();
