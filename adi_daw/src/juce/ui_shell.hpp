@@ -536,6 +536,7 @@ class AdiRootComponent final : public juce::Component,
     void resized() override;
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     bool keyPressed(const juce::KeyPress &) override;
     // The ★ Reference's key comes up: a hold ends (ADR-0209 d9). A latching key comes up: a hold

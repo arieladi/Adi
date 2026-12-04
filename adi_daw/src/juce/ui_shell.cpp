@@ -2678,6 +2678,10 @@ void AdiRootComponent::mouseDown(const juce::MouseEvent &e) {
     menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(
         juce::Rectangle<int>(where.x, where.y, 1, 1)));
 }
+void AdiRootComponent::mouseDrag(const juce::MouseEvent &e) {
+    if (infoPressed_ && movedPastSlop(e))
+        infoPressed_ = false;
+}
 void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(infoPressed_, false) && infoArea_.contains(e.getPosition()) &&
         !movedPastSlop(e) && (state_.mixView || setMixView(true, state_.mixViewDetached)))

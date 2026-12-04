@@ -33653,8 +33653,13 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
     nav.infoMode.setSelectedId(2, juce::sendNotificationSync);
     mix.analysis.setMode(SharedSpectrumView::Mode::Phase);
     const auto previewCentre = nav.preview.getLocalBounds().getCentre().toFloat();
+    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+    nav.mouseDown(pressAt(nav.preview, previewCentre, leftButton));
+    nav.mouseDrag(dragAt(nav.preview, previewCentre, previewCentre.translated(4.f, 0.f), leftButton));
+    nav.mouseUp(dragAt(nav.preview, previewCentre, previewCentre));
+    check(mix.tab() != MixViewPanel::Tab::Analysis, "a channel preview drag returning to its press leaves Analysers closed");
     // A click on the preview, even with a slip of two pixels and held past JUCE's 300 ms drag time.
-    nav.mouseDown(pressAt(nav.preview, previewCentre, juce::ModifierKeys::leftButtonModifier));
+    nav.mouseDown(pressAt(nav.preview, previewCentre, leftButton));
     nav.mouseUp(dragAt(nav.preview, previewCentre, previewCentre.translated(2.f, 1.f), {}, 400));
     root.frame();
     check(mix.tab() == MixViewPanel::Tab::Analysis && mix.analysis.isVisible() &&
@@ -38347,6 +38352,10 @@ int main(int argc, char **argv) {
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(dragAt(a, centre, centre.translated(20.f, 0.f)));
         check(!a.state().mixView, "dragging across the Info box does not open Analysers");
+        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
+        a.mouseDrag(dragAt(a, centre, centre.translated(4.f, 0.f), juce::ModifierKeys::leftButtonModifier));
+        a.mouseUp(dragAt(a, centre, centre));
+        check(!a.state().mixView, "an Info box drag returning to its press leaves Analysers closed");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(pressAt(a, centre));
         a.frame();

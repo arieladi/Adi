@@ -393,6 +393,11 @@ void MixChannelBrowser::mouseDown(const juce::MouseEvent &event) {
     infoPressed_ = event.eventComponent == &preview && event.mods.isLeftButtonDown() && current();
 }
 
+void MixChannelBrowser::mouseDrag(const juce::MouseEvent &event) {
+    if (infoPressed_ && movedPastSlop(event))
+        infoPressed_ = false;
+}
+
 void MixChannelBrowser::mouseUp(const juce::MouseEvent &event) {
     if (std::exchange(infoPressed_, false) && event.eventComponent == &preview &&
         preview.getLocalBounds().contains(event.getPosition()) && !movedPastSlop(event) &&
