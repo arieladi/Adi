@@ -4,6 +4,32 @@
 
 **Status: PR requested** - all eight items verified; fixes for items 2, 3, 4, 5, 6, 7 committed on `basics/kiro-audit-859`. POSIX verified by CI run 47360019661 (all jobs success, including gcc/clang strict and both JUCE legs).
 
+**New chain: DF-E121** on `basics/kiro-df-e121` (from `origin/main`). Status: implementation and tests committed; POSIX CI running (run 47449198591).
+
+---
+
+## DF-E121: POSIX rollback can remove a file whose inode was reused
+
+**Design (from the row and Gemini's two reviews):**
+- No open descriptors are held. At publication the identity is taken from the private source before the rename, and `publishedResult` verifies the published name still has that identity before recording it. The BLAKE3 of the source (caller-provided where it already exists, otherwise computed with an O_NONBLOCK open) is carried in `PublishResult.digest`.
+- Before removing, the file is moved into the private `.adi-rollback-*` folder; its device+inode is checked there, and its BLAKE3 is computed there (O_NONBLOCK open, `fstat` S_ISREG) and compared with the digest recorded at publication. Only then is it unlinked; a mismatch restores it.
+- The same rule is applied to the Untitled project's `originalMedia` cleanup (`project_files.cpp` ~1703): `CopyState::OriginalMedia` carries `{identity, digest}`, and cleanup uses the new identity+digest overload instead of `readFileIdentity` + `fs::remove`.
+- `replaceFile`'s `RetryOwnCopy` path carries the previous publication's digest in `CopyState`/`StoreFileSave::Data` and removes the old target with identity+digest.
+- All new opens use O_NONBLOCK; no descriptors are held across publication/rollback, so a large Collect and Save cannot hit EMFILE.
+
+**Tests added:**
+- `digestRollbackRemovesPublishedFile` (POSIX): identity+digest match removes the file.
+- `inodeReuseIsRefused` (POSIX): delete/recreate until the inode is reused, then rollback must refuse and preserve the replacement.
+- `swapAfterRenameIsRefused` (all platforms): a `PublishHooks::rename` hook swaps the target after the rename; publication must fail and leave the replacement.
+- `swappedPublicationIsRetained` (all platforms): a file swapped after publication is not removed.
+- `fifoIsRefused` (POSIX): a FIFO at the published path is refused without blocking.
+- `collectUnderLowFdLimit` (POSIX): 80 files collected under RLIMIT_NOFILE=64, all present.
+- `untitledCleanupUsesDigest` (POSIX, test_project_replace.cpp): a source file replaced after Save Untitled As survives cleanup.
+
+**Windows results (ADI_WERROR=ON):** `adi_collect_export_tests` PASS 165 checks; `adi_recording_commands_tests` 416 checks, 0 failures; `adi_project_files_tests` PASS 232 checks; `adi_project_replace_tests` PASS 86 checks; `adi_render_queue_tests` PASS 556 checks; `adi_audio_recording_tests` 244 checks; `adi_device_tests` PASS 60 checks; `adi_export_destination_tests` 79 checks; `adi_plugin_admission_tests` 27 checks; `adi_warp_tests` 166 checks.
+
+**POSIX CI:** pending run 47449198591.
+
 ---
 
 ## Item 1: ad23a12f8 - Sub-tick loop recording
