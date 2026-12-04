@@ -43,7 +43,7 @@ std::optional<Catalogue> readCatalogue(const std::filesystem::path& registry,std
         require(!filesystemError,"catalogue registry path unavailable");
         if(!exists){if(status)*status=CatalogueReadStatus::Missing;error="plug-in registry does not exist";return std::nullopt;}
         SQLite::Database db(utf8(registry),SQLite::OPEN_READONLY);
-        db.setBusyTimeout(2000);
+        db.setBusyTimeout(5000);
         SQLite::Transaction transaction(db);
         require(db.execAndGet("PRAGMA application_id").getInt()==PluginRegistry::kApplicationId,
             "file is not a plug-in registry");

@@ -217,7 +217,7 @@ ScanPruneResult pruneMissingScans(const std::filesystem::path& registryPath,cons
         std::vector<Key> candidates;
         {
             SQLite::Database reader(utf8(registryPath),SQLite::OPEN_READONLY);
-            reader.setBusyTimeout(2000);
+            reader.setBusyTimeout(5000);
             if(!schema(reader)){result.legacySkipped=true;result.status=ScanPruneStatus::Complete;return result;}
             SQLite::Statement rows(reader,"SELECT format,path,length(CAST(path AS BLOB)) FROM ("
                 "SELECT format,path FROM plugin_scan_cache UNION SELECT format,path FROM plugin_scan_failures)");
@@ -239,7 +239,7 @@ ScanPruneResult pruneMissingScans(const std::filesystem::path& registryPath,cons
         }
         stop(request);for(const auto& root:walked.roots)rootStable(root);
         if(candidates.empty()){result.status=ScanPruneStatus::Complete;return result;}
-        SQLite::Database writer(utf8(registryPath),SQLite::OPEN_READWRITE);writer.setBusyTimeout(2000);
+        SQLite::Database writer(utf8(registryPath),SQLite::OPEN_READWRITE);writer.setBusyTimeout(5000);
         SQLite::Transaction transaction(writer,SQLite::TransactionBehavior::IMMEDIATE);
         if(!schema(writer))throw Refusal(ScanPruneStatus::Failed,"registry schema changed during pruning");
         std::uint64_t caches=0,failures=0,blocks=0;
