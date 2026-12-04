@@ -13445,6 +13445,15 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         check(OpJournal(document->store()).headSeq() == beforeSlip && current(mod.id) == points,
               "a slipped, held click on a controller breakpoint writes nothing");
     }
+    {
+        const auto beforeDrag = OpJournal(document->store()).headSeq();
+        const auto offCentre = selected.translated(2.f, 1.f);
+        editor.mouseDown(pressAt(editor, offCentre));
+        editor.mouseDrag(dragAt(editor, offCentre, offCentre.translated(12.f, 8.f)));
+        editor.mouseUp(dragAt(editor, offCentre, offCentre));
+        check(OpJournal(document->store()).headSeq() == beforeDrag && current(mod.id) == points,
+              "a controller breakpoint dragged back to an off-centre press keeps its time, value and Undo history");
+    }
     check(editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && current(mod.id).size() == 2,
           "Delete removes the selected breakpoint");
     root.frame();

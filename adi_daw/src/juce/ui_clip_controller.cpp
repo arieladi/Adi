@@ -404,11 +404,13 @@ void ClipControllerEditor::mouseUp(const juce::MouseEvent& e) {
     if (!gesture_ || !clip_)
         return;
     const bool moved = pressMoved_ || movedPastSlop(e);
+    if (gesture_->id && (!moved || e.position == pressed_)) {
+        cancelGesture();
+        return;
+    }
     auto point = moved ? at(*gesture_, e) : *gesture_;
     const auto head = gestureHead_;
     cancelGesture();
-    if (point.id && !moved)
-        return;
     if (point.id == 0) {
         const auto atTick = std::find_if(points_.rbegin(), points_.rend(),
                                         [&point](const auto* p) { return p->timeTicks == point.timeTicks; });
