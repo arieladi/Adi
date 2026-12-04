@@ -24596,6 +24596,185 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
         check(editor->done(), "Done takes the curves as they are");
         root.frame();
     }
+    // Done writes nothing when nothing changed (Gemini A3.1): the length the crossfade has, typed again; a
+    // minus sign, which is no length; a press on a curve's point that slips by two pixels (the shared drag
+    // threshold). The crossfade is touched by none of them.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        const auto unchanged = head();
+        const auto shown = editor->lengthBox.getText();
+        editor->lengthBox.setText(shown.upToFirstOccurrenceOf(" ", false, false), false);
+        editor->lengthBox.onReturnKey();
+        const auto inRampBefore = editor->crossfadeRamp(true);
+        editor->lengthBox.setText("-100", false);
+        editor->lengthBox.onReturnKey();
+        check(editor->lengthBox.getText() == shown && editor->crossfadeRamp(true).begin == inRampBefore.begin &&
+                  editor->crossfadeRamp(true).end == inRampBefore.end,
+              "a minus sign is no length: the crossfade keeps its own");
+        const auto curveIn = editor->crossfadeShape(true);
+        const auto grip = editor->crossfadePoint(true, curveIn[curveIn.size() / 2]);
+        editor->mouseDown(pressAt(*editor, grip, left));
+        editor->mouseDrag(dragAt(*editor, grip, grip + juce::Point<float>{2.f, 0.f}, left));
+        editor->mouseUp(dragAt(*editor, grip, grip + juce::Point<float>{2.f, 0.f}));
+        check(editor->crossfadeShape(true).size() >= curveIn.size() && editor->done() && head() == unchanged,
+              "the length typed again, a minus sign and a slipped press change nothing: Done writes nothing");
+    }
+    // Done keeps every tab's edits (Gemini A1.1): a curve chosen on the Fade In tab is written although Done is
+    // pressed on the Crossfade tab, and the crossfade, untouched, is not.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        const auto earlierOut = fadeHandles(node(earlier), false);
+        const auto earlierOutCurve = node(earlier).fadeOutCurve;
+        editor->setShape(FadeEditorPanel::preset(2));
+        check(editor->showCrossfade() && editor->done(), "a Fade In curve chosen, then Done on the Crossfade tab");
+        root.frame();
+        const auto shapes = node(later).manualFadeShapes;
+        const auto earlierShapes = node(earlier).manualFadeShapes;
+        check(head() == before + 2 && shapes && (*shapes)[0] == FadeEditorPanel::preset(2) && earlierShapes &&
+                  (*earlierShapes)[0] == FadeEditorPanel::preset(2) &&
+                  fadeHandles(node(earlier), false).peakTicks == earlierOut.peakTicks &&
+                  node(earlier).fadeOutCurve == earlierOutCurve && root.undoTitle(false) == "Undo Change Fade Shape",
+              "the Fade In tab's curve is written to both clips' fades in, one op each; the untouched crossfade is not");
+        check(root.command(AppCommands::Undo), "take the curve back");
+        root.frame();
+    }
+    // ...and the Crossfade tab's edits are written although Done is pressed on the Fade In tab.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        const auto before = head();
+        const bool wasPower = editor->equalPowerSwitch.getToggleState();
+        editor->equalPowerSwitch.setToggleState(!wasPower, juce::dontSendNotification);
+        editor->equalPowerSwitch.onClick();
+        editor->setSide(true);
+        check(editor->done(), "the law changed on the Crossfade tab, then Done on the Fade In tab");
+        root.frame();
+        const auto law = wasPower ? 1 : 3;
+        check(head() > before && node(earlier).fadeOutCurve == law && node(later).fadeInCurve == law &&
+                  root.undoTitle(false) == "Undo Change Crossfade",
+              "the Crossfade tab's edit is written from the Fade In tab");
+        check(root.command(AppCommands::Undo), "take the law back");
+        root.frame();
+        check(node(earlier).fadeOutCurve != law && node(later).fadeInCurve != law, "one Undo takes the crossfade back");
+    }
+    // A curve chosen is given to every selected clip whose curve differs, even when it is the one the first
+    // clip already plays, and to none whose curve is already that one (Gemini A1.1).
+    {
+        auto fadeIn = fade_edits_detail::setFades(touching, q / 4, std::nullopt, "Fade");
+        fadeIn.payload["in"]["shape"] = clip_fade_shapes::payload(FadeEditorPanel::preset(1));
+        check(document->ops().submit(std::move(fadeIn)).ok && document->synchronise(),
+              "give the touching clip a fade in on the Equal power tile's curve");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({touching, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        check(editor->shape() == FadeEditorPanel::preset(1), "the editor shows the first clip's curve");
+        editor->mouseDown(pressAt(*editor, editor->tileArea(1).getCentre(), left));
+        editor->mouseUp(pressAt(*editor, editor->tileArea(1).getCentre(), left));
+        check(editor->done(), "Done after choosing the curve the first clip already has");
+        root.frame();
+        const auto laterShapes = node(later).manualFadeShapes;
+        check(head() == before + 1 && laterShapes && (*laterShapes)[0] == FadeEditorPanel::preset(1),
+              "the other clip, whose curve differed, takes it; the first, already equal, is written nothing (one op)");
+        check(root.command(AppCommands::Undo), "take it back");
+        root.frame();
+    }
+    // The review of 4 December: Escape takes back a curve's "chosen" mark with the drag (C1); on the Crossfade
+    // tab the sharing chosen gives no fade side a length (C0); an untouched crossfade that differs from the
+    // editor's own reading of it is not rewritten (C2); the crossfade's sides win over a fade tab's edit of the
+    // same side (C3); a fade and a crossfade that would overlap on one clip are refused (C4); a slide dragged
+    // back to its start writes nothing (C5).
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        const auto area = editor->curveArea();
+        const juce::Point<float> onLine{area.getX() + area.getWidth() * .5f, editor->lineY(area.getX() + area.getWidth() * .5f)};
+        editor->mouseDown(pressAt(*editor, onLine, left));
+        editor->mouseDrag(dragAt(*editor, onLine, onLine + juce::Point<float>{20.f, 30.f}, left));
+        const bool put = editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        editor->mouseUp(dragAt(*editor, onLine, onLine + juce::Point<float>{20.f, 30.f}));
+        check(put && editor->done() && head() == before,
+              "a point added and dragged, then Escape: Done writes nothing to any clip");
+    }
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync); // Graded by time
+        check(editor->showCrossfade() && editor->done() && head() == before,
+              "a sharing chosen, then Done on the Crossfade tab: no fade side takes the crossfade's length");
+    }
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        const auto before = head();
+        const auto start = editor->crossfadeCut();
+        const auto area = editor->curveArea();
+        // Pressed away from both curves (Slide the cut is on): the slide moves the cut, then comes back.
+        const juce::Point<float> grab{area.getX() + 6.f, area.getCentreY()};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, grab + juce::Point<float>{60.f, 0.f}, left));
+        const bool slid = editor->crossfadeCut() != start;
+        editor->mouseDrag(dragAt(*editor, grab, grab, left));
+        editor->mouseUp(dragAt(*editor, grab, grab));
+        check(slid && editor->crossfadeCut() == start && editor->done() && head() == before,
+              "a slide dragged away and back to its start puts the cut back, and Done writes nothing");
+    }
+    {
+        // The earlier clip's half of the crossfade on equal gain, the later's on equal power: the editor reads
+        // one law, and an untouched Done leaves both as they are.
+        auto out = fade_edits_detail::setFades(earlier, std::nullopt, std::nullopt, "Law");
+        out.payload["out"] = {{"curve", 1}};
+        check(document->ops().submit(std::move(out)).ok && document->synchronise(), "put the earlier clip's fade out on equal gain");
+        root.frame();
+        root.arrangement.showFadeEditor({earlier, later}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        const auto before = head();
+        check(editor && editor->showCrossfade() && editor->done() && head() == before && node(earlier).fadeOutCurve == 1,
+              "an untouched crossfade unlike the editor's reading of it is not rewritten");
+        check(root.command(AppCommands::Undo), "take the equal gain back");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        const auto earlierOut = node(earlier).manualFadeShapes ? (*node(earlier).manualFadeShapes)[1] : engine::FadeShape{};
+        editor->setSide(false);
+        editor->setShape(FadeEditorPanel::preset(5)); // a Fade Out curve for the earlier clip's crossfade side
+        check(editor->showCrossfade(), "on to the Crossfade tab");
+        editor->mirrorSwitch.setToggleState(false, juce::dontSendNotification);
+        editor->mirrorSwitch.onClick();
+        editor->setShape(FadeEditorPanel::preset(4));
+        check(editor->done(), "Done with a Fade Out curve and a crossfade edit");
+        root.frame();
+        const auto earlierNow = node(earlier).manualFadeShapes ? (*node(earlier).manualFadeShapes)[1] : engine::FadeShape{};
+        check(head() > before && earlierNow != FadeEditorPanel::preset(5) && earlierNow == earlierOut,
+              "the crossfade's side is the crossfade's: the Fade Out tab's curve does not replace it");
+        check(root.command(AppCommands::Undo), "take the crossfade edit back");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({earlier, later}, false);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+        editor->lengthBox.setText("1.25", false);
+        editor->lengthBox.onReturnKey();
+        check(editor->showCrossfade(), "on to the Crossfade tab");
+        editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+        editor->linkSwitch.onClick();
+        editor->lengthBox.setText("1", false);
+        editor->lengthBox.onReturnKey();
+        check(!editor->done() && head() == before,
+              "a fade out and a crossfade that would overlap on the later clip are refused, nothing written");
+    }
     // The room is the engine's: a crossfade never reaches past where a clip's audio ends.
     const auto placeLong = [&](std::int64_t at, std::int64_t length, const char *name) {
         auto copy = imported;
@@ -24624,6 +24803,30 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
             check(12 * q - outSide.zeroTicks <= 10 * q + 2 && 12 * q - outSide.peakTicks == 9 * q && inSide.zeroTicks == 0 &&
                       std::abs(inSide.peakTicks - q) <= 2,
                   "the crossfade ends where the audio does, not past it");
+        }
+    }
+    // Two overlapping clips with no crossfade yet: a Fade In curve chosen, then Done on the Crossfade tab,
+    // writes the fades in and makes no crossfade nobody asked for (Gemini A1.1).
+    if (place(30 * q, "First of a pair", false) && place(31 * q, "Second of a pair", false)) {
+        const auto pairFirst = clipsNow()[clipsNow().size() - 2]->id, pairSecond = clipsNow().back()->id;
+        for (const auto id : {pairFirst, pairSecond})
+            check(document->ops().submit(fade_edits_detail::setFades(id, q / 4, std::nullopt, "Fade")).ok &&
+                      document->synchronise(),
+                  "a short fade in on each clip of the new pair");
+        root.frame();
+        root.arrangement.showFadeEditor({pairFirst, pairSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            const auto before = head();
+            editor->setShape(FadeEditorPanel::preset(2));
+            check(editor->showCrossfade() && editor->crossfadeAvailable() && editor->done(),
+                  "a Fade In curve, then Done on the Crossfade tab of a pair with no crossfade");
+            root.frame();
+            const auto firstShapes = node(pairFirst).manualFadeShapes, secondShapes = node(pairSecond).manualFadeShapes;
+            check(head() == before + 2 && fadeHandles(node(pairFirst), false).peakTicks == 0 &&
+                      fadeHandles(node(pairSecond), true).peakTicks == q / 4 && firstShapes && secondShapes &&
+                      (*firstShapes)[0] == FadeEditorPanel::preset(2) && (*secondShapes)[0] == FadeEditorPanel::preset(2),
+                  "the two fades in take the curve, and no crossfade is made");
         }
     }
     // Clips that only touch: the tab says so, and Done makes nothing.

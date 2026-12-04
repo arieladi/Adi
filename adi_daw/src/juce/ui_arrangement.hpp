@@ -1052,12 +1052,13 @@ class FadeEditorPanel final : public juce::Component {
     // The length typed for the side shown, in its unit (beats or ms); 0 until one is.
     double typedLength_ = 0;
     bool lengthTyped_ = false, beats_ = false;
+    bool shapeChosen_ = false; // the side shown: its curve acted on
     // Each side as the editor opened on it, and as edited so far (the side shown is in shape_ and the
     // length fields above): both kept while the editor is open, Done writing every side that changed.
     struct SideEdit {
         engine::FadeShape start, shape;
         double typedLength = 0;
-        bool lengthTyped = false, beats = false;
+        bool lengthTyped = false, beats = false, chosen = false;
     };
     std::array<SideEdit, 2> sideEdits_{};
     bool opened_ = false;
@@ -1079,11 +1080,13 @@ class FadeEditorPanel final : public juce::Component {
     std::optional<std::int64_t> slidingFrom_;
     float slideX_ = 0;
     engine::FadeShape shapeAtPress_, otherAtPress_;
-    bool touchedAtPress_ = false;
+    bool touchedAtPress_ = false, chosenAtPress_ = false;
+    bool pastSlop_ = false; // the press has moved past the shared drag threshold (latched until the next press)
     double tensionFrom_ = 0, bendSign_ = 1;
     float fromY_ = 0;
     double bend_ = 0; // the Curve slider's value
     engine::FadeShape startingShape(bool in) const;
+    engine::FadeShape clipShape(const engine::ClipNode *, bool in) const; // the curve a clip's side plays, as points
     engine::FadeShape &held() noexcept;
     bool outHeld() const noexcept { return crossfade_ && outInHand_; }
     double valueFor(bool out, double position) const;
@@ -1109,8 +1112,12 @@ class FadeEditorPanel final : public juce::Component {
     void withdrawReplace(); // Save is Save again, no taken name asked about
     juce::String replacing_; // the taken name Save asked about, now Replace
     std::vector<float> soundLevels(bool later) const;
-    bool doneFade();
-    bool doneCrossfade();
+    // The fade sides' edits as one prepared edit (none when nothing is to be written; `refusal` says why a
+    // chosen side could not be), and the crossfade's ops (false, with `refusal`, when it cannot be written).
+    std::optional<clip_edit::PreparedEdit> fadeSideEdits(std::string &refusal);
+    // `covered` gets each clip side the crossfade writes (clip, fade in): those sides are the crossfade's.
+    bool crossfadeOps(std::vector<OpRequest> &ops, std::vector<std::pair<std::int64_t, bool>> &covered,
+                      std::string &refusal);
 };
 // The Overview is the root's child, not the view's: Live draws it across the track
 // headers as well, up to the H and W buttons.

@@ -2570,6 +2570,7 @@ void FadeEditorPanel::setSide(bool in) {
 void FadeEditorPanel::keepSide() {
     auto &edit = sideEdits_[in_ ? 0 : 1];
     edit.shape = shape_;
+    edit.chosen = shapeChosen_;
     edit.typedLength = typedLength_;
     edit.lengthTyped = lengthTyped_;
     edit.beats = beats_;
@@ -2577,6 +2578,7 @@ void FadeEditorPanel::keepSide() {
 void FadeEditorPanel::restoreSide(bool in) {
     const auto &edit = sideEdits_[in ? 0 : 1];
     shape_ = edit.shape;
+    shapeChosen_ = edit.chosen;
     lengthTyped_ = edit.lengthTyped;
     typedLength_ = edit.typedLength;
     if (lengthTyped_ && edit.beats != beats_) {
@@ -2632,6 +2634,9 @@ void FadeEditorPanel::setShape(engine::FadeShape points) {
     shapeChanged();
 }
 void FadeEditorPanel::shapeChanged() {
+    // A fade side's curve acted on is chosen: Done gives it to every selected clip whose curve differs.
+    if (!crossfade_)
+        shapeChosen_ = true;
     // Mirror: the other curve of a crossfade follows the one drawn.
     if (crossfade_) {
         crossTouched_ = true;
@@ -2650,7 +2655,9 @@ void FadeEditorPanel::syncBend() {
 }
 engine::FadeShape FadeEditorPanel::startingShape(bool in) const {
     const auto now = root_.current();
-    const engine::ClipNode *clip = now && !clips_.empty() ? fadeEditorClip(*now, clips_.front()) : nullptr;
+    return clipShape(now && !clips_.empty() ? fadeEditorClip(*now, clips_.front()) : nullptr, in);
+}
+engine::FadeShape FadeEditorPanel::clipShape(const engine::ClipNode *clip, bool in) const {
     if (clip == nullptr)
         return preset(0);
     if (clip->manualFadeShapes && (*clip->manualFadeShapes)[in ? 0 : 1].size() >= 2)
@@ -2784,7 +2791,8 @@ void FadeEditorPanel::commitLength(bool evenUnchanged) {
     if (!evenUnchanged && lengthBox.getText().trim() == lengthShown_.trim())
         return;
     const auto typed = lengthBox.getText().retainCharacters("0123456789.").getDoubleValue();
-    if (!(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
+    // A minus sign is not a length (it is not dropped to make one).
+    if (lengthBox.getText().containsChar('-') || !(typed > 0.) || !std::isfinite(typed) || typed > 1e7) {
         showLength(); // not a length: the box says the one there is
         return;
     }
@@ -2799,12 +2807,15 @@ void FadeEditorPanel::commitLength(bool evenUnchanged) {
         const auto ticks = std::clamp(wanted, std::int64_t{1}, window.end - window.begin);
         if (wanted > ticks)
             root_.say("A crossfade is never longer than the overlap: it fills the overlap.");
+        const auto inBefore = inTicks_, outBefore = outTicks_, cutBefore = cut_, shiftBefore = outShift_;
         if (linkSwitch.getToggleState())
             inTicks_ = outTicks_ = ticks;
         else
             (outInHand_ ? outTicks_ : inTicks_) = ticks;
-        crossTouched_ = true;
         clampCut();
+        // Touched only by a length that changes the crossfade: the one it has, typed again, changes nothing.
+        crossTouched_ = crossTouched_ || inTicks_ != inBefore || outTicks_ != outBefore || cut_ != cutBefore ||
+                        outShift_ != shiftBefore;
     }
     showLength();
     repaint();
@@ -2853,7 +2864,9 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     slidingFrom_.reset();
     bending_ = false;
     dragCancelled_ = false;
+    pastSlop_ = false;
     touchedAtPress_ = crossTouched_;
+    chosenAtPress_ = shapeChosen_;
     if (isShowing())
         grabKeyboardFocus();
     for (int i = 0; i < 6; ++i)
@@ -2941,8 +2954,11 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
     shapeChanged();
 }
 void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
-    if (dragCancelled_)
+    // A press that slips by a pixel or two is still a click (the shared drag threshold): it slides, bends or
+    // moves nothing until the pointer has moved past it.
+    if (dragCancelled_ || (!pastSlop_ && !movedPastSlop(e)))
         return;
+    pastSlop_ = true; // once past, the drag follows the pointer back to where it was pressed
     if (slidingFrom_) {
         // Slide the cut: both ramps move along the overlap together, never past it.
         const auto window = crossfadeWindow();
@@ -2954,7 +2970,7 @@ void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
                                       window.end - (outTicks_ - outTicks_ / 2) - outShift_);
         const auto wantedCut = *slidingFrom_ + static_cast<std::int64_t>(std::llround(moved));
         cut_ = lowest <= highest ? std::clamp(wantedCut, lowest, highest) : *slidingFrom_;
-        crossTouched_ = true;
+        crossTouched_ = touchedAtPress_ || cut_ != *slidingFrom_; // a slide back to where it was changes nothing
         repaint();
         return;
     }
@@ -2962,16 +2978,18 @@ void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
     if (!dragging_ || *dragging_ >= curve.size())
         return;
     auto &point = curve[*dragging_];
+    const auto before = point;
     if (bending_) {
         point.tension = std::clamp(tensionFrom_ + bendSign_ * (fromY_ - e.position.y) / 60., -1., 1.);
-    } else if (e.mouseWasDraggedSinceMouseDown()) {
+    } else {
         const auto area = curveArea();
         const double low = std::nextafter(curve[*dragging_ - 1].position, 2.);
         const double high = std::nextafter(curve[*dragging_ + 1].position, -1.);
         point.position = std::clamp(positionAt(e.position.x), low, high);
         point.gain = std::clamp(1. - static_cast<double>((e.position.y - area.getY() - 8.f) / (area.getHeight() - 16.f)), 0., 1.);
     }
-    shapeChanged();
+    if (point != before)
+        shapeChanged(); // only a real change marks the curve (and a crossfade) as touched
 }
 void FadeEditorPanel::mouseUp(const juce::MouseEvent &) {
     dragging_.reset();
@@ -2992,6 +3010,7 @@ bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
     }
     // As it was before the press: a drag put back leaves nothing for Done to write.
     crossTouched_ = touchedAtPress_;
+    shapeChosen_ = chosenAtPress_;
     dragging_.reset();
     slidingFrom_.reset();
     bending_ = false;
@@ -3000,35 +3019,115 @@ bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
     return true;
 }
 bool FadeEditorPanel::done() {
-    if (crossfade_)
-        return doneCrossfade();
-    keepSide();
-    return doneFade();
+    // Every tab's edits are kept while the editor is open, and Done writes them all in one step of Undo:
+    // each fade side whose curve was chosen or whose length was typed, and the crossfade if it was touched
+    // (its two sides over the fade sides', as last edited on its own tab). Nothing at all when nothing changed.
+    if (!crossfade_)
+        keepSide();
+    std::string refusal;
+    auto prepared = fadeSideEdits(refusal);
+    // The crossfade is written when it was touched, or when Done is pressed on its own tab with nothing else
+    // edited: then it makes the crossfade the tab shows (nothing, when the clips already have it). An untouched
+    // crossfade is never written beside the other tabs' edits.
+    const bool crossWanted =
+        crossTouched_ || (crossfade_ && !crossExisted_ && !prepared && refusal.empty() && !pairs_.empty());
+    std::vector<OpRequest> cross;
+    std::vector<std::pair<std::int64_t, bool>> covered;
+    if (crossWanted && !crossfadeOps(cross, covered, refusal)) {
+        root_.say(refusal);
+        return false;
+    }
+    if (!prepared && cross.empty()) {
+        if (!refusal.empty()) {
+            root_.say(refusal);
+            return false;
+        }
+        if (crossfade_ && pairs_.empty()) {
+            root_.say(touching_ ? "The selected clips only touch. A crossfade needs overlapping audio."
+                                : "Select two overlapping audio clips on one track to crossfade.");
+            return false;
+        }
+        return true; // nothing changed: nothing written
+    }
+    if (!prepared)
+        return root_.submitEdits(std::move(cross));
+    if (prepared->ok) {
+        // The sides the crossfade covers are the crossfade's, as its tab shows them: a fade tab's edit of the
+        // same side is left out, even where the crossfade writes nothing because the clip already has it.
+        for (auto &request : prepared->requests)
+            if (request.payload.contains("id"))
+                for (const auto &[clipId, sideIn] : covered)
+                    if (request.payload.at("id") == clipId)
+                        request.payload.erase(sideIn ? "in" : "out");
+        std::erase_if(prepared->requests, [](const OpRequest &request) {
+            return request.opType == "clip.setFades" && !request.payload.contains("in") && !request.payload.contains("out");
+        });
+        for (auto &op : cross) {
+            const auto same = std::ranges::find_if(prepared->requests, [&op](const OpRequest &kept) {
+                return kept.opType == op.opType && kept.payload.contains("id") && kept.payload.at("id") == op.payload.at("id");
+            });
+            if (same == prepared->requests.end()) {
+                prepared->requests.push_back(std::move(op));
+                continue;
+            }
+            for (const char *key : {"in", "out"})
+                if (op.payload.contains(key))
+                    same->payload[key] = std::move(op.payload[key]);
+        }
+        // A clip's fade in and fade out never overlap: the fades written together are checked against each
+        // other and the clip's length (each part was fitted against the other side as it was stored).
+        if (const auto now = root_.current())
+            for (const auto &request : prepared->requests) {
+                if (request.opType != "clip.setFades" || !request.payload.contains("id"))
+                    continue;
+                const auto *clip = fadeEditorClip(*now, request.payload.at("id").get<std::int64_t>());
+                if (clip == nullptr)
+                    continue;
+                const auto peak = [&](bool sideIn) -> std::int64_t {
+                    const char *key = sideIn ? "in" : "out";
+                    if (request.payload.contains(key) && request.payload.at(key).contains("ticks") &&
+                        request.payload.at(key).at("ticks").is_number_integer())
+                        return request.payload.at(key).at("ticks").get<std::int64_t>();
+                    return fadeHandles(*clip, sideIn).peakTicks;
+                };
+                if (peak(true) + peak(false) > clip->lengthTicks) {
+                    root_.say("The fade and the crossfade would overlap on one clip: shorten the fade or the crossfade.");
+                    return false;
+                }
+            }
+    }
+    return root_.commitEdit(std::move(*prepared));
 }
-bool FadeEditorPanel::doneFade() {
-    // Both fade sides as they stand: a side is written when its curve changed from where it started or a
-    // length was typed for it (or, for the side shown, a sharing other than the same length chosen); both
-    // in one step of Undo, and nothing at all when neither changed.
+std::optional<clip_edit::PreparedEdit> FadeEditorPanel::fadeSideEdits(std::string &refusal) {
+    // Both fade sides as they stand: a side is written when its curve was chosen (acted on, even to the
+    // curve it had: then to the clips whose curve differs) or a length was typed for it (or, for the side
+    // shown, a sharing other than the same length chosen).
     const auto relation = sharing();
     std::array<bool, 2> sendLength{}, sendShape{};
     for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {
         const auto &kept = sideEdits_[side];
-        sendLength[side] = kept.lengthTyped || (relation != clip_edit::FadeRelation::SameLength && (side == 0) == in_);
-        sendShape[side] = kept.shape != kept.start;
+        // The sharing chosen gives a length to the fade side shown; on the Crossfade tab no fade side is shown.
+        sendLength[side] = kept.lengthTyped ||
+                           (!crossfade_ && relation != clip_edit::FadeRelation::SameLength && (side == 0) == in_);
+        sendShape[side] = kept.chosen || kept.shape != kept.start;
     }
     if (!sendLength[0] && !sendLength[1] && !sendShape[0] && !sendShape[1])
-        return true; // nothing changed: nothing written
+        return std::nullopt;
     const auto now = root_.current();
     if (!now)
-        return false;
+        return std::nullopt;
+    // The clips with each fade, and among them those whose curve differs from the one chosen for that side.
     std::vector<std::int64_t> audio;
-    std::array<std::vector<std::int64_t>, 2> faded;
+    std::array<std::vector<std::int64_t>, 2> faded, differing;
     for (const auto id : clips_)
         if (const auto *clip = fadeEditorClip(*now, id)) {
             audio.push_back(id);
             for (const bool sideIn : {true, false})
-                if (fadeHandles(*clip, sideIn).peakTicks > fadeHandles(*clip, sideIn).zeroTicks)
+                if (fadeHandles(*clip, sideIn).peakTicks > fadeHandles(*clip, sideIn).zeroTicks) {
                     faded[sideIn ? 0 : 1].push_back(id);
+                    if (clipShape(clip, sideIn) != sideEdits_[sideIn ? 0 : 1].shape)
+                        differing[sideIn ? 0 : 1].push_back(id);
+                }
         }
     const bool toPoint = relation == clip_edit::FadeRelation::ToPointer || relation == clip_edit::FadeRelation::ToNextClip;
     const auto sideEditOf = [&](std::size_t side, bool withLength) {
@@ -3071,8 +3170,8 @@ bool FadeEditorPanel::doneFade() {
     if (anyLength) {
         // The sides given a length, shared as chosen across every selected audio clip.
         if (audio.empty()) {
-            root_.say("Select an audio clip to fade.");
-            return false;
+            refusal = "Select an audio clip to fade.";
+            return std::nullopt;
         }
         clip_edit::FadeChange change;
         change.relation = relation;
@@ -3086,32 +3185,37 @@ bool FadeEditorPanel::doneFade() {
             root_.arrangement.startNewFadesFromChosen(prepared->requests); // a fade made where there was none
     }
     for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {
-        // A side whose curve alone changed: only the clips that have that fade.
-        if (sendLength[side] || !sendShape[side] || faded[side].empty() || (prepared && !prepared->ok))
+        // A side whose curve alone was chosen: the clips that have that fade and whose curve differs; none
+        // to those already equal.
+        if (sendLength[side] || !sendShape[side] || differing[side].empty() || (prepared && !prepared->ok))
             continue;
         clip_edit::FadeChange change;
         (side == 0 ? change.in : change.out) = sideEditOf(side, false);
-        add(clip_edit::prepareSetFades(root_.editStore(), faded[side], change, faded[side].front()));
+        add(clip_edit::prepareSetFades(root_.editStore(), differing[side], change, differing[side].front()));
     }
     if (!prepared) {
-        const bool shapedIn = sendShape[0] && !sendLength[0], shapedOut = sendShape[1] && !sendLength[1];
-        root_.say(shapedIn && shapedOut ? "The selected clips have no fades to shape."
-                  : shapedIn            ? "The selected clips have no fade in to shape."
-                                        : "The selected clips have no fade out to shape.");
-        return false;
+        // A curve chosen for a side no selected clip has: said, if nothing else is written.
+        const bool shapedIn = sendShape[0] && !sendLength[0] && faded[0].empty();
+        const bool shapedOut = sendShape[1] && !sendLength[1] && faded[1].empty();
+        if (shapedIn || shapedOut)
+            refusal = shapedIn && shapedOut ? "The selected clips have no fades to shape."
+                      : shapedIn            ? "The selected clips have no fade in to shape."
+                                            : "The selected clips have no fade out to shape.";
+        return std::nullopt;
     }
     for (auto &request : prepared->requests)
         request.label = anyLength ? "Change Fade" : "Change Fade Shape";
-    return root_.commitEdit(std::move(*prepared));
+    return prepared;
 }
-bool FadeEditorPanel::doneCrossfade() {
+bool FadeEditorPanel::crossfadeOps(std::vector<OpRequest> &ops, std::vector<std::pair<std::int64_t, bool>> &covered,
+                                   std::string &refusal) {
+    // The crossfade as edited, each pair's two sides; a side the clip already has exactly is left out, so a
+    // crossfade touched but not changed writes nothing.
     if (pairs_.empty()) {
-        root_.say(touching_ ? "The selected clips only touch. A crossfade needs overlapping audio."
-                            : "Select two overlapping audio clips on one track to crossfade.");
+        refusal = touching_ ? "The selected clips only touch. A crossfade needs overlapping audio."
+                            : "Select two overlapping audio clips on one track to crossfade.";
         return false;
     }
-    if (crossExisted_ && !crossTouched_)
-        return true; // the crossfade as it is: nothing written
     const auto now = root_.current();
     if (!now)
         return false;
@@ -3124,10 +3228,18 @@ bool FadeEditorPanel::doneCrossfade() {
     // The engine's own judgement of the overlaps first: audio in them, room left by other fades and loops.
     const auto judged = clip_edit::prepareCrossfade(root_.editStore(), paired, std::nullopt, power ? 3 : 1);
     if (!judged.ok) {
-        root_.say(judged.error);
+        refusal = judged.error;
         return false;
     }
     const auto law = crossfadeLaw(power);
+    // Whether a clip's side is already the one written: its handles, its law, no bend, the same curve.
+    const auto already = [&law, power](const engine::ClipNode &c, bool sideIn, const engine::FadeShape &curve,
+                                             std::int64_t peak, std::int64_t zero) {
+        const auto handles = fadeHandles(c, sideIn);
+        const auto stored = c.manualFadeShapes ? (*c.manualFadeShapes)[sideIn ? 0 : 1] : engine::FadeShape{};
+        return handles.peakTicks == peak && handles.zeroTicks == zero && (sideIn ? c.fadeInCurve : c.fadeOutCurve) == (power ? 3 : 1) &&
+               !(sideIn ? c.fadeInTension : c.fadeOutTension) && (curve == law ? stored.empty() : stored == curve);
+    };
     const auto sideOf = [&law, power](const engine::ClipNode &c, bool sideIn, const engine::FadeShape &curve,
                                       std::int64_t peak, std::int64_t zero) {
         Payload side{{"ticks", peak}, {"startTicks", zero}, {"curve", power ? 3 : 1}, {"tension", nullptr}};
@@ -3140,7 +3252,7 @@ bool FadeEditorPanel::doneCrossfade() {
     const double share = first.end > first.begin ? static_cast<double>(cut_ - first.begin) /
                                                        static_cast<double>(first.end - first.begin)
                                                  : .5;
-    std::vector<OpRequest> ops;
+    ops.clear();
     for (std::size_t pairIndex = 0; pairIndex < pairs_.size(); ++pairIndex) {
         const auto &pair = pairs_[pairIndex];
         const auto *earlier = fadeEditorClip(*now, pair.earlier);
@@ -3160,16 +3272,22 @@ bool FadeEditorPanel::doneCrossfade() {
         const Ramp inRamp = pairIndex == 0 ? crossfadeRamp(true) : centred(meet, inLength);
         const Ramp outRamp = pairIndex == 0 ? crossfadeRamp(false) : centred(meet + outShift_, outLength);
         const auto earlierEnd = earlier->posTicks + earlier->lengthTicks;
-        auto fadeOut = fade_edits_detail::setFades(earlier->id, std::nullopt, std::nullopt, "Change Crossfade");
-        fadeOut.payload["out"] = sideOf(*earlier, false, crossOut_, earlierEnd - outRamp.begin, earlierEnd - outRamp.end);
-        auto fadeIn = fade_edits_detail::setFades(later->id, std::nullopt, std::nullopt, "Change Crossfade");
-        fadeIn.payload["in"] = sideOf(*later, true, crossIn_, inRamp.end - later->posTicks, inRamp.begin - later->posTicks);
-        ops.push_back(std::move(fadeOut));
-        ops.push_back(std::move(fadeIn));
+        const auto outPeak = earlierEnd - outRamp.begin, outZero = earlierEnd - outRamp.end;
+        const auto inPeak = inRamp.end - later->posTicks, inZero = inRamp.begin - later->posTicks;
+        covered.emplace_back(earlier->id, false);
+        covered.emplace_back(later->id, true);
+        if (!already(*earlier, false, crossOut_, outPeak, outZero)) {
+            auto fadeOut = fade_edits_detail::setFades(earlier->id, std::nullopt, std::nullopt, "Change Crossfade");
+            fadeOut.payload["out"] = sideOf(*earlier, false, crossOut_, outPeak, outZero);
+            ops.push_back(std::move(fadeOut));
+        }
+        if (!already(*later, true, crossIn_, inPeak, inZero)) {
+            auto fadeIn = fade_edits_detail::setFades(later->id, std::nullopt, std::nullopt, "Change Crossfade");
+            fadeIn.payload["in"] = sideOf(*later, true, crossIn_, inPeak, inZero);
+            ops.push_back(std::move(fadeIn));
+        }
     }
-    if (ops.empty())
-        return false;
-    return root_.submitEdits(std::move(ops));
+    return true;
 }
 std::vector<float> FadeEditorPanel::soundLevels(bool later) const {
     // The clip's own sound as it will be heard: its peaks over the fade, times its gain, its volume curve
