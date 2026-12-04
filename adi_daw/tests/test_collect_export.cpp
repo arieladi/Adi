@@ -712,7 +712,7 @@ void fifoIsRefused() {
     const auto fifo=f.temp.path()/"fifo";
     if(::mkfifo(fifo.c_str(),0600)!=0){check(false,"mkfifo");return;}
     const auto start=std::chrono::steady_clock::now();
-    const auto error=media::removePublishedFile(fifo,media::FileIdentity{},std::string{});
+    const auto error=media::removePublishedFile(fifo,media::FileIdentity{},std::string(64,'0'));
     const auto elapsed=std::chrono::steady_clock::now()-start;
     check(error==std::errc::state_not_recoverable,"a FIFO at the published path is refused");
     check(elapsed<std::chrono::seconds(2),"the FIFO is not opened");
