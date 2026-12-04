@@ -23433,6 +23433,20 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                 check(partly.unreadable() && partly.names().empty(),
                       "a presets file with one fade this build cannot read is unreadable as a whole");
             }
+            {
+                // A fade whose curve is saved as an object of points, not a list, is no fade this build reads
+                // (Gemini 4.1): read as one, a save would write the curve back as a list and drop its keys.
+                auto file = nlohmann::json::parse(presets.dump());
+                file["presets"]["Good"] = FadePresets::toJson({FadeEditorPanel::preset(3), 0., "ms"});
+                auto keyed = FadePresets::toJson({FadeEditorPanel::preset(0), 0., "ms"});
+                keyed["shape"] = {{"a", keyed["shape"][0]}, {"b", keyed["shape"][1]}};
+                file["presets"]["Keyed"] = keyed;
+                FadePresets keyedFile;
+                keyedFile.load(file.dump());
+                check(!FadePresets::fromJson(keyed) && keyed["shape"].is_object() && keyedFile.unreadable() &&
+                          keyedFile.names().empty(),
+                      "a fade whose curve is an object, not a list of points, makes the presets file unreadable");
+            }
             root.fadePresets = &fromLater;
             editor = reopen();
             if (editor) {

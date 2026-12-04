@@ -35,10 +35,9 @@ class FadePresets {
             if (!saved.is_object())
                 return std::nullopt;
             FadePreset preset;
-            for (const auto &point : saved.at("shape"))
-                preset.shape.push_back({point.at("position").get<double>(), point.at("gain").get<double>(),
-                                        point.at("tension").get<double>()});
-            clip_fade_shapes::validate(preset.shape);
+            // Read as a clip's own curve is: a list of points of exactly a position, a gain and a tension, each a
+            // number, in order between fixed ends (an object of points is not a list, and is no curve).
+            preset.shape = clip_fade_shapes::parse(saved.at("shape"));
             if (preset.shape.size() < 2)
                 return std::nullopt;
             preset.length = saved.value("length", 0.);
