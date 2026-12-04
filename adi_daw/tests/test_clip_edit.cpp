@@ -6,6 +6,7 @@
 #include "adi/clip_commands.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/controller_maps.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
@@ -1409,14 +1410,26 @@ void clipOwnedLaneDeletion() {
         check(OpJournal(*p.store).commit(lane(504,8)).ok && OpJournal(*p.store).commit(mapping(71,8)).ok &&
               OpJournal(*p.store).commit(mapping(72,7)).ok,"two clips get a mapping each");
         const auto before=digestProject(*p.store).text;
+        const auto liveBefore=readControllerBindings(*p.store);
+        check(liveBefore.size()==2,"both mappings are live before the delete");
         check(OpJournal(*p.store).commit(deletion(8)).ok && mapped(*p.store)==0 && orphans(*p.store)==0 &&
               p.store->db().execAndGet("SELECT COUNT(*) FROM controller_maps WHERE id=72").getInt()==1,
               "Delete Clip takes the mapping that targets it, and no other");
+        const auto liveAfterDelete=readControllerBindings(*p.store);
+        check(liveAfterDelete.size()==1 && liveAfterDelete[0].id==72,
+              "the live bindings no longer dispatch the deleted clip's mapping");
         const auto after=digestProject(*p.store).text;
         check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
               "Undo of Delete Clip brings back its mapping, row for row");
+        const auto liveAfterUndo=readControllerBindings(*p.store);
+        check(liveAfterUndo.size()==2 && liveAfterUndo[0].id==71 && liveAfterUndo[0].binding==liveBefore[0].binding &&
+              liveAfterUndo[1].id==72 && liveAfterUndo[1].binding==liveBefore[1].binding,
+              "Undo of Delete Clip restores the live binding, not only the row");
         check(History(*p.store).redo().ok && digestProject(*p.store).text==after && mapped(*p.store)==0,
               "Redo of Delete Clip takes the mapping again, row for row");
+        const auto liveAfterRedo=readControllerBindings(*p.store);
+        check(liveAfterRedo.size()==1 && liveAfterRedo[0].id==72,
+              "Redo of Delete Clip removes the live binding again");
     }
     {
         Project p;
