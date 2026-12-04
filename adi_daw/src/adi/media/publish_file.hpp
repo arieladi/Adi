@@ -61,7 +61,20 @@ struct FileRevisionDigest {
                                                   const FileIdentity&) noexcept;
 [[nodiscard]] std::error_code syncPublishedDirectory(const std::filesystem::path&) noexcept;
 // Flush one closed regular file's data to storage (fsync / F_FULLFSYNC / FlushFileBuffers).
+// macOS refuses F_FULLFSYNC on SMB, NFS, FUSE and many FAT32/exFAT volumes;
+// every file flush here then falls back to fsync, as SQLite does.
 [[nodiscard]] std::error_code syncPublishedFile(const std::filesystem::path&) noexcept;
+// A flush error meaning "this volume cannot flush" (ENOTSUP, EOPNOTSUPP,
+// EINVAL, ENOTTY, ENOSYS; Windows invalid function / not supported), not a
+// failed write. Publication goes ahead with a warning rather than refusing.
+[[nodiscard]] bool syncUnsupported(const std::error_code&) noexcept;
+// Test support, for the calling thread: make the full file flush (F_FULLFSYNC
+// on macOS) and its plain fallback (fsync) fail with these errors. Empty
+// codes use the real OS; default-constructed faults restore it.
+struct SyncFaults {
+    std::error_code full{}, plain{};
+};
+void injectSyncFaultsForTest(SyncFaults) noexcept;
 // Owner-only native protection for an open project, before SQLite opens and
 // until it closes. Shared leases permit existing SQLite reader/writer policy;
 // an authoritative replacement alone takes an exclusive lease. POSIX uses a

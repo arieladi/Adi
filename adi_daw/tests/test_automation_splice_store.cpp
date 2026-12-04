@@ -895,6 +895,52 @@ void faderFloorTransforms(const std::filesystem::path &directory) {
                   "stretch on a Volume lane plays the floor-aware curve at the same phase");
         });
 }
+// A curved segment falling from above the floor to silence, transformed over
+// its second part: the refit slice ends exactly on the -70 dB floor. Computed
+// as one sum, that value came out a rounding step under the floor, and the
+// slice was dropped, moving the middle of the curve by about 5.6 dB.
+void fallingSlicesToTheFloor(const std::filesystem::path &directory) {
+    constexpr std::int64_t quarter=5765760;
+    constexpr double rate=48000;
+    struct Case { const char *name; std::uint8_t curve; float tension; double top; std::int64_t begin,end; };
+    const Case cases[]={{"bezier",5,-0.5f,6.,quarter,4*quarter},{"exp",2,0.5f,0.,3*quarter,10*quarter}};
+    for(const auto &c:cases) {
+        auto store=project(directory/(std::string("falling-floor-")+c.name+".adi"));
+        auto &db=store->db();
+        db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+                "UPDATE automation_lanes SET value_domain='real',min_value=-150,max_value=6,default_value=0");
+        auto top=point(0,c.top,c.curve,1);
+        top.point.tension=c.tension;
+        stream(*store,std::vector{top,point(c.end,-150,1,2)},0,4,false,false);
+        const auto original=decoded(*store,0);
+        auto originalProgram=program(original);
+        originalProgram.laneFloor=engine::kFaderFloorDb;
+        const edit::TimeMap time(db);
+        const auto at=[&](std::int64_t tick) {
+            return static_cast<std::int64_t>(std::llround(time.seconds(tick)*rate));
+        };
+        const edit::AutomationTransform skew{c.begin,c.end,c.begin,c.end,
+            edit::AutomationValueTransform{-70.,6.,-70.,6.,-70.,0.}};
+        const auto prepared=edit::prepareAutomationTransform(*store,2,skew,rate,"Skew Automation");
+        check(prepared.ok && !prepared.requests.empty() && OpJournal(*store).commit(prepared.requests).ok,
+              "a skew over a falling curve's second part commits");
+        const auto knots=decoded(*store,0);
+        auto compiled=program(knots);
+        compiled.laneFloor=engine::kFaderFloorDb;
+        bool kept=false;
+        double worst=0;
+        for(int step=1;step<8;++step) {
+            const auto sample=at(c.begin)+(at(c.end)-at(c.begin))*step/8;
+            worst=std::max(worst,std::abs(engine::valueAt(compiled,sample)-engine::valueAt(originalProgram,sample)));
+        }
+        // The splice can also leave a boundary knot at the same time.
+        for(const auto &k:knots)
+            if(k.point.time==c.begin && k.slice)
+                kept=kept || std::min(k.slice->sourceFirst,k.slice->sourceLast)==engine::kFaderFloorDb;
+        check(kept,"the refit slice is kept and ends exactly on the floor");
+        check(worst<1e-9,"a skew that leaves both knots alone plays the falling curve unchanged");
+    }
+}
 } // namespace
 int main() {
     try {
@@ -903,6 +949,7 @@ int main() {
         exactBoundaries(temp.path());
         rangeTransforms(temp.path());
         faderFloorTransforms(temp.path());
+        fallingSlicesToTheFloor(temp.path());
         stagedSplices(temp.path());
         guards(temp.path());
         failuresAndAbsence(temp.path());

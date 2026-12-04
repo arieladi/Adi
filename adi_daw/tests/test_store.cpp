@@ -344,6 +344,21 @@ void testWalWithoutSharedIndexOnProtectedStorage() {
               protectedMessage.find("journal") != std::string::npos,
           "a protected WAL without its shared index reports the folder's journal restriction");
     check(fs::exists(wal) && !fs::exists(shm), "the protected project and its WAL are left alone");
+    {
+        // A link from a writable folder: SQLite reads the -wal beside the
+        // file the link names, so its frames still refuse a read without them.
+        const auto link = s / "Link.adi";
+        std::error_code linkError;
+        fs::create_symlink(project, link, linkError);
+        if (linkError) {
+            std::printf("  SKIP this file system refuses a symbolic link\n");
+        } else {
+            auto linked = Store::open(link, error);
+            check(!linked && std::string(toString(error)).find("folder") != std::string::npos,
+                  "a link to a protected WAL with frames is refused, not opened without them");
+            check(fs::exists(wal) && !fs::exists(shm), "the linked project and its WAL are left alone");
+        }
+    }
     const auto closedBytes = fs::file_size(closed);
     {
         // ADR-0278 d4: such a project opens read-only (the window says it is
@@ -484,6 +499,24 @@ void testWalProjectInFolderThatRefusesNewFiles() {
     }
     check(siblings(project).size() == 1 && fs::file_size(project) == bytes,
           "reading leaves no sidecar and does not change the file");
+    {
+        // A relative path names the same project.
+        struct WorkingDirectory {
+            fs::path previous = fs::current_path();
+            explicit WorkingDirectory(const fs::path& to) { fs::current_path(to); }
+            ~WorkingDirectory() {
+                std::error_code ignored;
+                fs::current_path(previous, ignored);
+            }
+            WorkingDirectory(const WorkingDirectory&) = delete;
+            WorkingDirectory& operator=(const WorkingDirectory&) = delete;
+        } here(s.dir);
+        auto relative = Store::open(fs::path("Shared") / "Song.adi", error);
+        check(relative && relative->readOnly() &&
+                  relative->db().execAndGet("SELECT name FROM project").getString() == "Saved before the copy",
+              std::string("the project opens read-only through a relative path (") + toString(error) + ")");
+        check(relative && relative->close(), "the project opened by a relative path closes");
+    }
     auto headless = Store::openForHeadlessApply(project, error);
     check(!headless && std::string(toString(error)).find("folder") != std::string::npos,
           std::string("a headless writer is still refused with the folder's reason (") + toString(error) + ")");
