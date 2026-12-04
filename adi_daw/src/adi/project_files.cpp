@@ -126,6 +126,7 @@ struct UntitledMedia {
     struct Publication {
         fs::path path;
         std::optional<media::FileIdentity> identity;
+        media::PublishedFile file{};
     };
     fs::path staged, canonicalSource, targetFolder;
     bool privateFolder;
@@ -238,12 +239,13 @@ struct UntitledMedia {
             }
             makeDirectory(destination.parent_path());
             published.push_back({destination,{}});
-            const auto result=media::publishFile(staged/move.destination,destination);
+            auto result=media::publishFile(staged/move.destination,destination);
             if(result.status!=media::PublishStatus::published){
                 published.pop_back();
                 throw std::runtime_error("publish project media: "+result.error);
             }
             published.back().identity=result.identity;
+            published.back().file=std::move(result.file);
             durable=durable && result.durabilityConfirmed;
         }
         for (const auto &directory : createdDirectories)
@@ -254,8 +256,13 @@ struct UntitledMedia {
         // This save owns the paths it published and the directories it
         // created. Exclude a file that has been replaced in the meantime.
         if(keepPublished)return;
-        for(const auto& file:published)
+        for(const auto& file:published) {
+#if defined(_WIN32)
             if(file.identity)(void)media::removePublishedFile(file.path,*file.identity);
+#else
+            if(file.file.valid())(void)media::removePublishedFile(file.path,file.file);
+#endif
+        }
         for(auto at=createdDirectories.rbegin();at!=createdDirectories.rend();++at){
             std::error_code ec;
             fs::remove(*at,ec);
@@ -559,10 +566,10 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
             if (!matches(staged)) throw std::runtime_error("hash mismatch or unreadable media: " + media::pathUtf8(source));
         }
         owned.files.push_back({target, {}});
-        const auto result = media::publishFile(staged, target, {}, media::PublishPolicy::VerifiedCopyFallback);
+        auto result = media::publishFile(staged, target, {}, media::PublishPolicy::VerifiedCopyFallback);
         if (result.status == media::PublishStatus::published) {
             owned.files.back().identity = result.identity;
-            owned.files.back().revision = result.revision;
+            owned.files.back().file = std::move(result.file);
             names.emplace(key, target);
             return target;
         }

@@ -609,27 +609,29 @@ void ownedPublicationRemoval() {
               read(linked)=="owned bytes", "a symbolic link to the expected inode and its referent survive");
     }
 }
-void revisionRollbackRejectsReusedInode() {
+void heldDescriptorRollback() {
 #if !defined(_WIN32)
-    // A deleted file's inode number can be reused on the same device. The
-    // rollback must not mistake the new file for the published one.
-    Fixture f;const auto staged=f.temp.path()/"stage",target=f.temp.path()/"published.bin";
-    write(staged,"owned bytes");
-    const auto published=media::publishFile(staged,target,{},media::PublishPolicy::AtomicOnly);
-    check(published.status==media::PublishStatus::published && published.revision.has_value(),
-          "revision fixture has the published file's revision");
-    if(!published.revision)return;
-    auto wrongSize=*published.revision;++wrongSize.size;
-    check(media::removePublishedFile(target,wrongSize)==std::errc::state_not_recoverable && read(target)=="owned bytes",
-          "rollback refuses a reused inode whose size differs");
-    auto wrongModified=*published.revision;++wrongModified.modified[1];
-    check(media::removePublishedFile(target,wrongModified)==std::errc::state_not_recoverable && read(target)=="owned bytes",
-          "rollback refuses a reused inode whose modification time differs");
-    auto wrongChanged=*published.revision;++wrongChanged.changed[1];
-    check(media::removePublishedFile(target,wrongChanged)==std::errc::state_not_recoverable && read(target)=="owned bytes",
-          "rollback refuses a reused inode whose change time differs");
-    check(!media::removePublishedFile(target,*published.revision) && !fs::exists(target),
-          "rollback removes the exact published revision");
+    // A published file is held open from publication, so its inode cannot be
+    // reused. A descriptor for another file must not remove it.
+    Fixture f;
+    const auto stagedA=f.temp.path()/"stage-a",targetA=f.temp.path()/"a.bin";
+    const auto stagedB=f.temp.path()/"stage-b",targetB=f.temp.path()/"b.bin";
+    write(stagedA,"owned bytes");
+    write(stagedB,"another file");
+    auto publishedA=media::publishFile(stagedA,targetA,{},media::PublishPolicy::AtomicOnly);
+    auto publishedB=media::publishFile(stagedB,targetB,{},media::PublishPolicy::AtomicOnly);
+    check(publishedA.status==media::PublishStatus::published && publishedA.file.valid(),
+          "publication holds the published file open");
+    check(publishedB.status==media::PublishStatus::published && publishedB.file.valid(),
+          "a second publication holds its own file open");
+    if(!publishedA.file.valid() || !publishedB.file.valid())return;
+    check(media::removePublishedFile(targetA,publishedB.file)==std::errc::state_not_recoverable &&
+          read(targetA)=="owned bytes",
+          "rollback refuses a descriptor for a different file, as a reused inode would be");
+    check(!media::removePublishedFile(targetA,publishedA.file) && !fs::exists(targetA),
+          "rollback removes the file its own descriptor pins");
+    check(!media::removePublishedFile(targetB,publishedB.file) && !fs::exists(targetB),
+          "the second publication's descriptor removes its own file");
 #endif
 }
 void documentRollbackWarning() {
@@ -657,7 +659,7 @@ void documentRollbackWarning() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); revisionRollbackRejectsReusedInode(); documentRollbackWarning(); }
+    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); heldDescriptorRollback(); documentRollbackWarning(); }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

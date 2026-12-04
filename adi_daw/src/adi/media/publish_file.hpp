@@ -57,15 +57,14 @@ struct FileRevisionDigest {
 // is restored without overwriting a later arrival. If restoration fails, the
 // entry remains under its basename in a sibling .adi-rollback-* directory.
 // Errors require the owner to report retention. This checks identity, not contents.
+class PublishedFile;
 [[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
                                                   const FileIdentity&) noexcept;
-// Roll back by full revision: identity plus size and the modification and
-// change times captured when the file was published. POSIX needs more than
-// device and inode, because a deleted file's inode number can be reused on
-// the same device; the extra fields make a new occupant fail the check.
-// Windows compares the identity, which its file IDs already make unique.
+// POSIX: roll back the file this descriptor pins. The path's device and inode
+// are compared with fstat of the held descriptor, so a deleted file's reused
+// inode cannot make a new occupant look like the published one.
 [[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
-                                                  const FileRevision&) noexcept;
+                                                  const PublishedFile&) noexcept;
 [[nodiscard]] std::error_code syncPublishedDirectory(const std::filesystem::path&) noexcept;
 // Owner-only native protection for an open project, before SQLite opens and
 // until it closes. Shared leases permit existing SQLite reader/writer policy;
@@ -98,6 +97,39 @@ private:
                                                  bool exclusive, std::error_code&) noexcept;
     std::unique_ptr<Impl> impl_;
 };
+// An open descriptor for a published file, held from publication until its
+// rollback is decided. On POSIX the open file pins its inode, so the inode
+// number cannot be reused while this is held and an identity comparison is
+// enough; no timestamps are needed. On Windows it is empty: NTFS file IDs are
+// already unique. Move-only; closes on destruction.
+namespace detail { struct PublishedFileAccess; }
+class PublishedFile {
+public:
+    PublishedFile() noexcept = default;
+    ~PublishedFile();
+    PublishedFile(PublishedFile&& other) noexcept : handle_(other.release()) {}
+    PublishedFile& operator=(PublishedFile&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = other.release();
+        }
+        return *this;
+    }
+    PublishedFile(const PublishedFile&) = delete;
+    PublishedFile& operator=(const PublishedFile&) = delete;
+    [[nodiscard]] bool valid() const noexcept { return handle_ >= 0; }
+    void reset() noexcept;
+
+private:
+    explicit PublishedFile(std::intptr_t handle) noexcept : handle_(handle) {}
+    [[nodiscard]] std::intptr_t release() noexcept {
+        const auto result = handle_;
+        handle_ = -1;
+        return result;
+    }
+    std::intptr_t handle_ = -1;
+    friend struct detail::PublishedFileAccess;
+};
 struct PublishResult {
     PublishStatus status = PublishStatus::failed;
     bool usedFallback = false; // A publication fallback was selected.
@@ -105,9 +137,10 @@ struct PublishResult {
     std::string warning{}; // Published, but post-publication durability failed.
     std::optional<FileIdentity> identity{};
     bool durabilityConfirmed = false;
-    // The same file's size and timestamps, for rollback that must survive
-    // inode reuse on POSIX. Empty when the platform cannot supply it.
-    std::optional<FileRevision> revision{};
+    // POSIX: the published file held open for a safe rollback. Empty on
+    // Windows, and when the descriptor could not be opened (rollback then
+    // retains the file rather than risk deleting a reused inode).
+    PublishedFile file{};
 };
 enum class PublishPolicy { VerifiedCopyFallback, AtomicOnly };
 // Test support, off-callback: refuse native rename/sync, replace retry waits,

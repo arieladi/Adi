@@ -40,6 +40,13 @@
 #endif
 namespace adi::media {
 namespace fs = std::filesystem;
+namespace detail {
+struct PublishedFileAccess {
+    static PublishedFile open(const fs::path& path, std::error_code& error) noexcept;
+    static std::intptr_t handle(const PublishedFile& file) noexcept;
+    static std::optional<FileIdentity> identity(const PublishedFile& file, std::error_code& error) noexcept;
+};
+} // namespace detail
 namespace {
 #if !defined(_WIN32)
 std::error_code renameExclusiveAt(int sourceDirectory, const char* source,
@@ -367,19 +374,21 @@ std::error_code checkPublicationIdentity(int directory, const char* name, const 
     return current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
 }
 
-// Device and inode alone are not enough: after the published file is deleted,
-// the filesystem may give its inode number to a new file on the same device.
-// The captured size and timestamps tell the two apart.
-std::error_code checkPublicationRevision(int directory, const char* name, const FileRevision& expected) noexcept {
+// The descriptor was opened when the file was published and has been held
+// since, so its inode cannot have been reused. The path is the published file
+// exactly when it still names that same inode.
+std::error_code checkPublicationIdentity(int directory, const char* name, std::intptr_t held) noexcept {
     struct stat info{};
     if (::fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return nativeError();
-    std::error_code error;
-    const auto current = statRevision(info, error);
-    if (!current) return std::make_error_code(std::errc::state_not_recoverable);
-    return *current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
+    if (!S_ISREG(info.st_mode)) return std::make_error_code(std::errc::state_not_recoverable);
+    struct stat open{};
+    if (::fstat(static_cast<int>(held), &open) != 0) return nativeError();
+    const FileIdentity current{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino)};
+    const FileIdentity expected{static_cast<std::uint64_t>(open.st_dev), static_cast<std::uint64_t>(open.st_ino)};
+    return current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
 }
 
-std::error_code removePublishedPosix(const fs::path& path, const FileRevision& expected) {
+std::error_code removePublishedPosix(const fs::path& path, std::intptr_t held) {
     const auto leaf = path.filename();
     if (leaf.empty() || leaf == "." || leaf == "..") return std::make_error_code(std::errc::invalid_argument);
     const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
@@ -389,7 +398,7 @@ std::error_code removePublishedPosix(const fs::path& path, const FileRevision& e
         const auto error = nativeError();
         return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
     }
-    auto error = checkPublicationRevision(directory.value, leaf.c_str(), expected);
+    auto error = checkPublicationIdentity(directory.value, leaf.c_str(), held);
     if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
 
     RollbackDirectory stage(directory.value);
@@ -398,7 +407,7 @@ std::error_code removePublishedPosix(const fs::path& path, const FileRevision& e
     // A name swap between the first check and the rename must never delete another file.
     error = renameExclusiveAt(directory.value, leaf.c_str(), stage.descriptor(), leaf.c_str());
     if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
-    error = checkPublicationRevision(stage.descriptor(), leaf.c_str(), expected);
+    error = checkPublicationIdentity(stage.descriptor(), leaf.c_str(), held);
     if (!error) {
         if (::unlinkat(stage.descriptor(), leaf.c_str(), 0) == 0) return {};
         error = nativeError();
@@ -561,11 +570,10 @@ std::error_code classicReplace(const fs::path& source, const fs::path& target) n
 PublishResult publishedResult(const fs::path& target,const FileIdentity& identity,
                               std::error_code (*sync)(const fs::path&)=nullptr) {
     PublishResult result{PublishStatus::published,false,{}};result.identity=identity;
-    // Keep the published file's size and timestamps beside its identity: on
-    // POSIX an inode number can be reused after deletion, so rollback must
-    // compare more than device and inode.
-    std::error_code revisionError;
-    result.revision=readFileRevision(target,revisionError);
+    // Hold the published file open on POSIX: an open file's inode cannot be
+    // reused, so rollback can compare the path against this descriptor.
+    std::error_code fileError;
+    result.file=detail::PublishedFileAccess::open(target,fileError);
     try {
         const auto folder=target.has_parent_path()?target.parent_path():fs::current_path();
         const auto error=sync?sync(folder):syncFolder(folder);
@@ -627,6 +635,42 @@ std::error_code renameReplacing(const fs::path& source,const fs::path& target) n
     }catch(...){return std::make_error_code(std::errc::not_enough_memory);}
 #else
     std::error_code error;fs::rename(source,target,error);return error;
+#endif
+}
+namespace detail {
+PublishedFile PublishedFileAccess::open(const fs::path& path, std::error_code& error) noexcept {
+#if defined(_WIN32)
+    (void)path;
+    error.clear();
+    return {};
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) { error = nativeError(); return {}; }
+    error.clear();
+    return PublishedFile(fd);
+#endif
+}
+std::intptr_t PublishedFileAccess::handle(const PublishedFile& file) noexcept {
+    return file.handle_;
+}
+std::optional<FileIdentity> PublishedFileAccess::identity(const PublishedFile& file, std::error_code& error) noexcept {
+#if defined(_WIN32)
+    (void)file;
+    error = std::make_error_code(std::errc::operation_not_supported);
+    return {};
+#else
+    if (!file.valid()) { error = std::make_error_code(std::errc::invalid_argument); return {}; }
+    return identityOf(static_cast<int>(file.handle_), error);
+#endif
+}
+} // namespace detail
+PublishedFile::~PublishedFile() { reset(); }
+void PublishedFile::reset() noexcept {
+#if defined(_WIN32)
+    handle_ = -1;
+#else
+    if (handle_ >= 0) (void)::close(static_cast<int>(handle_));
+    handle_ = -1;
 #endif
 }
 std::optional<FileIdentity> readFileIdentity(const fs::path& path,std::error_code& error) noexcept {
@@ -906,19 +950,31 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
                 const auto currentStage=identityAt(source,error);
                 if(!currentStage || *currentStage!=*sourceId)
                     return {PublishStatus::failed,false,"staging file changed before retry publication"};
+#if defined(_WIN32)
                 const auto old=readFileRevision(target,error);
                 if(!old || old->identity!=*hooks.expectedTarget)
                     return {PublishStatus::failed,false,"previous copy changed before retry publication"};
                 if(hooks.validateTarget && (error=hooks.validateTarget(target)))
                     return {PublishStatus::failed,false,"destination validation: "+error.message()};
-#if defined(_WIN32)
                 const auto revalidate=[&] {
                     return hooks.validateTarget ? hooks.validateTarget(target) : std::error_code{};
                 };
                 if(!lease->removeExclusive(*old,error,revalidate))
                     return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
 #else
-                if((error=removePublishedFile(target,old->identity)))
+                // Hold the previous copy open so its inode cannot be reused
+                // between this check and the unlink. The target is never the
+                // active project (saveDestination refuses it), so this
+                // descriptor does not disturb SQLite's own record locks.
+                auto oldFile=detail::PublishedFileAccess::open(target,error);
+                if(!oldFile.valid())
+                    return {PublishStatus::failed,false,"cannot open the prior save: "+error.message()};
+                const auto oldIdentity=detail::PublishedFileAccess::identity(oldFile,error);
+                if(!oldIdentity || *oldIdentity!=*hooks.expectedTarget)
+                    return {PublishStatus::failed,false,"previous copy changed before retry publication"};
+                if(hooks.validateTarget && (error=hooks.validateTarget(target)))
+                    return {PublishStatus::failed,false,"destination validation: "+error.message()};
+                if((error=removePublishedFile(target,oldFile)))
                     return {PublishStatus::failed,false,"cannot clear the prior save: "+error.message()};
 #endif
                 lease.reset();
@@ -1029,14 +1085,16 @@ std::error_code removePublishedFile(const fs::path& path,const FileIdentity& exp
     }
 #endif
 }
-std::error_code removePublishedFile(const fs::path& path,const FileRevision& expected) noexcept {
+std::error_code removePublishedFile(const fs::path& path,const PublishedFile& file) noexcept {
     if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
 #if defined(_WIN32)
-    // NTFS file IDs are unique on the volume, so the identity is enough.
-    return removePublishedFile(path,expected.identity);
+    (void)path;
+    (void)file;
+    return std::make_error_code(std::errc::operation_not_supported);
 #else
     try {
-        return removePublishedPosix(path, expected);
+        if(!file.valid())return std::make_error_code(std::errc::state_not_recoverable);
+        return removePublishedPosix(path, detail::PublishedFileAccess::handle(file));
     } catch (...) {
         return std::make_error_code(std::errc::not_enough_memory);
     }
