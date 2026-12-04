@@ -24862,7 +24862,7 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
         editor->mouseDown(pressAt(*editor, grip, left));
         editor->mouseDrag(dragAt(*editor, grip, grip + juce::Point<float>{2.f, 0.f}, left));
         editor->mouseUp(dragAt(*editor, grip, grip + juce::Point<float>{2.f, 0.f}));
-        check(editor->crossfadeShape(true).size() >= curveIn.size() && editor->done() && head() == unchanged,
+        check(editor->crossfadeShape(true) == curveIn && editor->done() && head() == unchanged,
               "the length typed again, a minus sign and a slipped press change nothing: Done writes nothing");
     }
     // Done keeps every tab's edits (Gemini A1.1): a curve chosen on the Fade In tab is written although Done is
