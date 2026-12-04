@@ -150,3 +150,18 @@ Live's ruler behavior during transient breakpoint drags has no measurement in th
 ### Closeout
 
 The full local Linux GCC headless suite passed 388/388 in 635.67 seconds. Hosted CI passed the strict GCC, Clang and Apple Clang jobs and the aggregate gate. Step 7 passed on Linux, Windows and macOS after the macOS-only retry. Exact head `28c985979` is with Win for landing. [Headless matrix](https://github.com/arieladi/Adi/actions/runs/47204540875) · [Step 7](https://github.com/arieladi/Adi/actions/runs/47204540306/attempts/2)
+
+## Finish 2 review, 4 December
+
+### For win
+
+Reviewed Gemini section B at `45f1752e` against the original Finish 2 head `7c4c359d6`. The four review commits are published on `basics/finish2-chain` at `416eff8a3`. The automation handoff above still stands. [Review](https://github.com/arieladi/Adi/blob/45f1752e/adi_daw/collab/gemini.md) · [Finish 2 head](https://github.com/arieladi/Adi/commit/416eff8a3)
+
+| Finding | Repair commit | Result and proof |
+| --- | --- | --- |
+| B1.1 and B1.2, SC-504 | `cafd8f9f8` | Color Cab uses the shared ValueSliders and lays out the same controls in the fallback. The regression exercises a 1 px slip, fine drag, reset and fallback bounds. The Pd window run is underway. |
+| B4.1 and the validator docstring, SC-277 | `825e248c8` | The staged 1.31 schema requires a 1.31 reader. The migration seeds the same marker, and duplication copies an owner's rows without copying downstream listeners. All six validators passed at `416eff8a3`, including 9d and 9e. An independent historical binary probe passed 4/4 checks on the committed SQL. It refused document playback and headless Apply, duplicated the source and its output without duplicating its listener, and refused raw deletion of a referenced source while preserving the listener. The current Linux migration, track-delete and Undo runs are underway. |
+| B2.1, SC-277 | `7b24b75b5` | Audio To choices walk ordinary routes and track-input taps when excluding cycles. The regression stages the real SQL and covers direct and mixed cycles and a safe choice. The Pd window run is underway. |
+| B2.2, SC-505 | `416eff8a3` | Echo checks the duration before calculating a note division, preserves unit values such as 1/60 and formats multi-numerator values such as 3/16. Pd declarations clamp all three Sync controls to positive values. The fraction display was a reproducible defect. The Pd device run is underway. |
+
+Production remains at 1.24. When 1.31 is activated in the reserved order, carry the staged marker seed into the canonical schema for new projects. The staged upgrade writes the marker inside the same transaction as the routing DDL.
