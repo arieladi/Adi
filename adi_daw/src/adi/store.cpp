@@ -122,6 +122,16 @@ bool folderRejectsJournals(const fs::path& project) {
 #endif
 }
 
+// The absolute file SQLite opens, beside which it looks for -wal and -shm:
+// SQLite's unix VFS resolves symbolic links, its Windows VFS does not.
+fs::path sqliteFilePath(const fs::path& path, std::error_code& error) {
+#if defined(_WIN32)
+    return fs::absolute(path, error).lexically_normal();
+#else
+    return fs::canonical(path, error);
+#endif
+}
+
 // A project whose header says WAL but whose committed pages are all in the
 // main file: no -wal beside it, or one without a single frame (a WAL header is
 // 32 bytes). Opening it immutable then reads exactly what was saved.
@@ -791,7 +801,9 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             (code == SQLITE_CANTOPEN || code == SQLITE_IOERR || code == SQLITE_READONLY || code == SQLITE_PERM) &&
             folderRejectsJournals(openPath);
         bool immutable = false;
-        if (folderRefuses && !exclusive && walProjectWithoutFrames(openPath)) {
+        std::error_code realError;
+        const auto real = folderRefuses && !exclusive ? sqliteFilePath(openPath, realError) : fs::path{};
+        if (!real.empty() && !realError && walProjectWithoutFrames(real)) {
             // A WAL-mode project (copied while open, or left by a crash after
             // its last checkpoint) needs a -shm that this folder cannot hold,
             // even to read. All its pages are in the main file, so it opens
@@ -799,7 +811,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             // as ADR-0278 d4 rules. A -wal holding frames is refused instead:
             // reading without it would show an older song and not say so.
             try {
-                db = std::make_unique<SQLite::Database>(immutableUri(openPath),
+                db = std::make_unique<SQLite::Database>(immutableUri(real),
                                                         SQLite::OPEN_READONLY | SQLite::OPEN_URI);
                 readHeader();
                 readOnly = true;
