@@ -1070,7 +1070,9 @@ class FadeEditorPanel final : public juce::Component {
         engine::FadeShape start, shape;
         double typedLength = 0;
         bool lengthTyped = false, beats = false, chosen = false;
+        int sharing = 1; // its "Shared across clips" choice, as the chooser's id (1: the same length)
     };
+    clip_edit::FadeRelation sharingOf(std::size_t side) const noexcept; // a side's kept sharing choice
     std::array<SideEdit, 2> sideEdits_{};
     bool opened_ = false;
     void keepSide();          // the side shown into sideEdits_

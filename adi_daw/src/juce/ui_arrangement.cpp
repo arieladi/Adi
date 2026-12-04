@@ -2601,11 +2601,13 @@ void FadeEditorPanel::keepSide() {
     edit.typedLength = typedLength_;
     edit.lengthTyped = lengthTyped_;
     edit.beats = beats_;
+    edit.sharing = sharingChooser.getSelectedId();
 }
 void FadeEditorPanel::restoreSide(bool in) {
     const auto &edit = sideEdits_[in ? 0 : 1];
     shape_ = edit.shape;
     shapeChosen_ = edit.chosen;
+    sharingChooser.setSelectedId(edit.sharing, juce::dontSendNotification); // each side its own sharing
     lengthTyped_ = edit.lengthTyped;
     typedLength_ = edit.typedLength;
     if (lengthTyped_ && edit.beats != beats_) {
@@ -2757,6 +2759,15 @@ juce::Rectangle<float> FadeEditorPanel::tileArea(int index) const {
     const float tileWidth = (columnWidth - 16.f) / 3.f;
     return {columnX + static_cast<float>(index % 3) * (tileWidth + 8.f),
             curveArea().getY() + 22.f + static_cast<float>(index / 3) * 74.f, tileWidth, 64.f};
+}
+clip_edit::FadeRelation FadeEditorPanel::sharingOf(std::size_t side) const noexcept {
+    // The side shown on a fade tab is the chooser's; the other side (or both, on the Crossfade tab) as kept.
+    if (!crossfade_ && (side == 0) == in_)
+        return sharing();
+    const auto chosen = sideEdits_[side].sharing;
+    return chosen >= 1 && chosen <= static_cast<int>(kFadeSharing.size())
+               ? kFadeSharing[static_cast<std::size_t>(chosen - 1)].first
+               : clip_edit::FadeRelation::SameLength;
 }
 clip_edit::FadeRelation FadeEditorPanel::sharing() const noexcept {
     const auto chosen = sharingChooser.getSelectedId();
@@ -3145,7 +3156,8 @@ bool FadeEditorPanel::done() {
                     return fadeHandles(*clip, sideIn).peakTicks;
                 };
                 if (peak(true) + peak(false) > clip->lengthTicks) {
-                    root_.say("The fade and the crossfade would overlap on one clip: shorten the fade or the crossfade.");
+                    root_.say(cross.empty() ? "The fade in and the fade out would overlap on one clip: shorten one of them."
+                                            : "The fade and the crossfade would overlap on one clip: shorten the fade or the crossfade.");
                     return false;
                 }
             }
@@ -3154,15 +3166,13 @@ bool FadeEditorPanel::done() {
 }
 std::optional<clip_edit::PreparedEdit> FadeEditorPanel::fadeSideEdits(std::string &refusal) {
     // Both fade sides as they stand: a side is written when its curve was chosen (acted on, even to the
-    // curve it had: then to the clips whose curve differs) or a length was typed for it (or, for the side
-    // shown, a sharing other than the same length chosen).
-    const auto relation = sharing();
+    // curve it had: then to the clips whose curve differs) or a length was typed for it, or a sharing other than
+    // the same length chosen for it. Each side keeps its own sharing, as its curve and its length.
+    const std::array<clip_edit::FadeRelation, 2> relation{sharingOf(0), sharingOf(1)};
     std::array<bool, 2> sendLength{}, sendShape{};
     for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {
         const auto &kept = sideEdits_[side];
-        // The sharing chosen gives a length to the fade side shown; on the Crossfade tab no fade side is shown.
-        sendLength[side] = kept.lengthTyped ||
-                           (!crossfade_ && relation != clip_edit::FadeRelation::SameLength && (side == 0) == in_);
+        sendLength[side] = kept.lengthTyped || relation[side] != clip_edit::FadeRelation::SameLength;
         sendShape[side] = kept.chosen || kept.shape != kept.start;
     }
     if (!sendLength[0] && !sendLength[1] && !sendShape[0] && !sendShape[1])
@@ -3183,13 +3193,18 @@ std::optional<clip_edit::PreparedEdit> FadeEditorPanel::fadeSideEdits(std::strin
                         differing[sideIn ? 0 : 1].push_back(id);
                 }
         }
-    const bool toPoint = relation == clip_edit::FadeRelation::ToPointer || relation == clip_edit::FadeRelation::ToNextClip;
+    const auto toPoint = [&relation](std::size_t side) {
+        return relation[side] == clip_edit::FadeRelation::ToPointer || relation[side] == clip_edit::FadeRelation::ToNextClip;
+    };
+    // A side shared with no length typed keeps the length the first clip's fade of that side has (never the
+    // crossfade's).
+    const auto *firstClip = clips_.empty() ? nullptr : fadeEditorClip(*now, clips_.front());
     const auto sideEditOf = [&](std::size_t side, bool withLength) {
         const auto &kept = sideEdits_[side];
         clip_edit::FadeSideEdit edit;
-        if (withLength && !toPoint) {
+        if (withLength && !toPoint(side)) {
             if (!kept.lengthTyped)
-                edit.length = clip_edit::TimePoint{0, lengthTicks()}; // the side shown, its sharing chosen
+                edit.length = clip_edit::TimePoint{0, firstClip ? fadeHandles(*firstClip, side == 0).peakTicks : 0};
             else if (kept.beats)
                 edit.length = clip_edit::TimePoint{0, static_cast<std::int64_t>(std::llround(kept.typedLength * static_cast<double>(textproj::kPPQ)))};
             else
@@ -3227,15 +3242,22 @@ std::optional<clip_edit::PreparedEdit> FadeEditorPanel::fadeSideEdits(std::strin
             refusal = "Select an audio clip to fade.";
             return std::nullopt;
         }
-        clip_edit::FadeChange change;
-        change.relation = relation;
-        change.pointer = clip_edit::TimePoint{0, pointer_};
-        if (sendLength[0])
-            change.in = sideEditOf(0, true);
-        if (sendLength[1])
-            change.out = sideEditOf(1, true);
-        add(clip_edit::prepareSetFades(root_.editStore(), audio, change, audio.front()));
-        if (prepared->ok)
+        // Both sides in one change where they share alike (each fitted against the other); else each side with
+        // its own sharing, the two then checked together by Done.
+        const bool together = sendLength[0] && sendLength[1] && relation[0] == relation[1];
+        for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {
+            if (!sendLength[side] || (together && side == 1) || (prepared && !prepared->ok))
+                continue;
+            clip_edit::FadeChange change;
+            change.relation = relation[side];
+            change.pointer = clip_edit::TimePoint{0, pointer_};
+            if (side == 0 || together)
+                change.in = sideEditOf(0, true);
+            if (side == 1 || together)
+                change.out = sideEditOf(1, true);
+            add(clip_edit::prepareSetFades(root_.editStore(), audio, change, audio.front()));
+        }
+        if (prepared && prepared->ok)
             root_.arrangement.startNewFadesFromChosen(prepared->requests); // a fade made where there was none
     }
     for (const std::size_t side : {std::size_t{0}, std::size_t{1}}) {

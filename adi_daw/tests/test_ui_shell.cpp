@@ -24546,6 +24546,69 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
         check(root.command(AppCommands::Undo), "Undo the fades to the pointer");
         root.frame();
     }
+    // Each fade side keeps its own "Shared across clips", as its curve and its length (Gemini 2.2). A length typed
+    // on Fade In at the same length, To the pointer chosen on Fade Out, one Done: the fades in take the length
+    // typed, the fades out start at the pointer, one step of Undo.
+    root.arrangement.showFadeEditor({earlier, later}, true, 3 * q / 2);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+        editor->lengthBox.setText("0.25", false);
+        editor->lengthBox.onReturnKey();
+        editor->setSide(false);
+        const bool outOwn = editor->sharing() == clip_edit::FadeRelation::SameLength;
+        editor->sharingChooser.setSelectedId(4, juce::sendNotificationSync); // To the pointer
+        editor->setSide(true);
+        const bool inKept = editor->sharing() == clip_edit::FadeRelation::SameLength &&
+                            editor->lengthBox.getText() == "0.25 beats";
+        editor->setSide(false);
+        check(outOwn && inKept && editor->sharing() == clip_edit::FadeRelation::ToPointer && editor->done(),
+              "each tab shows its own sharing; Done with the same length on Fade In, to the pointer on Fade Out");
+        root.frame();
+        const auto inOf = [&](std::int64_t id) { return fadeHandles(node(id), true).peakTicks; };
+        const auto outOf = [&](std::int64_t id) { return fadeHandles(node(id), false).peakTicks; };
+        const auto sharedApart = [&] {
+            return inOf(earlier) == q / 4 && inOf(later) == q / 4 && outOf(earlier) == q / 2 && outOf(later) == 3 * q / 2;
+        };
+        check(sharedApart() && root.undoTitle(false) == "Undo Change Fade" &&
+                  undoesInOne([&] { return inOf(earlier) == 0 && inOf(later) == 0 && outOf(earlier) == 0 && outOf(later) == 0; },
+                              sharedApart),
+              "the fades in at the length typed, the fades out to the pointer, both in one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the fades shared apart");
+        root.frame();
+    }
+    // ...and Graded by time chosen on Fade In stays Fade In's when Done is pressed on the Fade Out tab: the fades
+    // out, of their own lengths, are left as they are.
+    {
+        const bool outsGiven =
+            root.submitEdits({fade_edits_detail::setFades(earlier, std::nullopt, q / 4, "Fade"),
+                              fade_edits_detail::setFades(later, std::nullopt, q / 2, "Fade")});
+        root.frame();
+        root.arrangement.showFadeEditor({earlier, later}, true, 3 * q / 2);
+        editor = root.arrangement.fadeEditorPanel();
+        if (outsGiven && editor) {
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1", false);
+            editor->lengthBox.onReturnKey();
+            editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync); // Graded by time
+            editor->setSide(false);
+            check(editor->sharing() == clip_edit::FadeRelation::SameLength && editor->done(),
+                  "Graded by time on Fade In, then Done on the Fade Out tab");
+            root.frame();
+            const auto inOf = [&](std::int64_t id) { return fadeHandles(node(id), true).peakTicks; };
+            const auto outOf = [&](std::int64_t id) { return fadeHandles(node(id), false).peakTicks; };
+            check(inOf(earlier) == q / 2 && inOf(later) == q && outOf(earlier) == q / 4 && outOf(later) == q / 2,
+                  "the fades in graded by time; the fades out, never graded, as they were");
+            check(root.command(AppCommands::Undo), "Undo the graded fades in");
+            root.frame();
+        } else {
+            check(false, "give both clips a fade out, then open the editor");
+        }
+        if (outsGiven) {
+            check(root.command(AppCommands::Undo), "take the fades out back");
+            root.frame();
+        }
+    }
 
     // The Crossfade tab: both curves on one picture over the overlap, both clips' sound behind them.
     root.arrangement.showFadeEditor({earlier, later}, false);
@@ -24884,13 +24947,49 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
         check(put && editor->done() && head() == before,
               "a point added and dragged, then Escape: Done writes nothing to any clip");
     }
-    root.arrangement.showFadeEditor({earlier, later}, true);
-    editor = root.arrangement.fadeEditorPanel();
-    if (editor) {
-        const auto before = head();
-        editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync); // Graded by time
-        check(editor->showCrossfade() && editor->done() && head() == before,
-              "a sharing chosen, then Done on the Crossfade tab: no fade side takes the crossfade's length");
+    {
+        // A sharing chosen on the Fade In tab is that tab's, written by Done on any tab at the first clip's own
+        // fade-in length, never the crossfade's (C0; Gemini 2.2): Done on the Crossfade tab writes what Done on
+        // the Fade In tab writes, and no fade out.
+        const auto fadesNow = [&] {
+            return std::array{fadeHandles(node(earlier), true), fadeHandles(node(later), true),
+                              fadeHandles(node(earlier), false), fadeHandles(node(later), false)};
+        };
+        const auto fadesBefore = fadesNow();
+        const auto onFadeIn = head();
+        root.arrangement.showFadeEditor({earlier, later}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        bool doneOnFadeIn = false;
+        if (editor) {
+            editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync); // Graded by time
+            doneOnFadeIn = editor->done();
+        }
+        root.frame();
+        const auto stepsOnFadeIn = head() - onFadeIn;
+        const auto gradedOnFadeIn = fadesNow();
+        if (stepsOnFadeIn > 0) {
+            check(root.command(AppCommands::Undo), "take the graded fades in back");
+            root.frame();
+        }
+        const auto onCrossfade = head();
+        root.arrangement.showFadeEditor({earlier, later}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        bool doneOnCrossfade = false;
+        if (editor) {
+            editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync);
+            doneOnCrossfade = editor->showCrossfade() && editor->done();
+        }
+        root.frame();
+        const auto gradedOnCrossfade = fadesNow();
+        check(doneOnFadeIn && doneOnCrossfade && (gradedOnCrossfade != fadesBefore) == (stepsOnFadeIn > 0) &&
+                  head() - onCrossfade == stepsOnFadeIn && stepsOnFadeIn <= 1 && gradedOnCrossfade == gradedOnFadeIn &&
+                  gradedOnCrossfade[2] == fadesBefore[2] && gradedOnCrossfade[3] == fadesBefore[3],
+              "a sharing chosen on Fade In, then Done on the Crossfade tab: the fades in shared as from the Fade In "
+              "tab, at their own length, no fade out touched");
+        if (head() != onCrossfade) {
+            check(root.command(AppCommands::Undo), "take them back again");
+            root.frame();
+        }
     }
     root.arrangement.showFadeEditor({earlier, later}, true);
     editor = root.arrangement.fadeEditorPanel();
