@@ -169,3 +169,21 @@ Production remains at 1.24. When 1.31 is activated in the reserved order, carry 
 SC-505 passed 14/14 strict GCC focused checks against the patched host with the native Pd backend. The probe covers all three Echo Sync readouts, the 1/60 endpoint and a 3/16 value. This is the focused proof for `416eff8a3`. [Exact-head DAW CI](https://github.com/arieladi/Adi/actions/runs/47331452967) · [Exact-head Step 7](https://github.com/arieladi/Adi/actions/runs/47331452961)
 
 A dry-run landing of `416eff8a3` with main at `daecd3f2b` found one conflict, in the validator's docstring. The checked resolution keeps main's 9c text about the 1.24 fade marker and appends this chain's 9d and 9e descriptions. The merged validator passed all checks, including the unchanged 1.24 fade rule. [Main's 9c correction](https://github.com/arieladi/Adi/commit/1a413f2e0)
+
+The same dry run against main after #867, at `7b4dbaaad`, has that same single docstring conflict.
+
+## Audit leftovers, 4 December
+
+### For win
+
+The lead landed both earlier audit branches in #867. Main `7b4dbaaad` has the same tree as the tested PR head `69d98cf3c`. I checked the landed fixes before applying any of my separate candidates. The Part B candidate push was rejected as non-fast-forward and did not change the published branch. The Step 7 Linux, MSVC /WX and macOS jobs passed, as did strict GCC, Clang, Apple Clang and the aggregate headless gate. Cloud was refused the raw macOS log by `productionresultssa19.blob.core.windows.net`. [#867](https://github.com/arieladi/Adi/pull/867) · [DAW CI](https://github.com/arieladi/Adi/actions/runs/47307643996) · [Windows Step 7](https://github.com/arieladi/Adi/actions/runs/47307643974/job/144954689171) · [macOS Step 7](https://github.com/arieladi/Adi/actions/runs/47307643974/job/144954689123) · [Gemini audit](https://github.com/arieladi/Adi/blob/76ef6d82a/adi_daw/collab/gemini.md)
+
+| Finding | Landed commit | Result |
+| --- | --- | --- |
+| A1.1 | `f78486bda` | Verified all five Arrangement slop guards. The landed off-center 1 px held-fade test checks that both the fade and Undo head stay unchanged. |
+| A1.3 | `0119890eb` | Verified focused entry survives a move off the row and keyboard focus loss ends editing. The test delivers the focus callback. Actual keyboard focus inside the native macOS popup remains unverified. |
+| B1.1 | `45ce77f8f` | Verified the fallback flush and test injection for unsupported full sync, fallback failure, and a real full-sync error. Physical USB or network media were not exercised. |
+| B1.2 and B1.3 | `df09b9314` | Verified WAL probing and the immutable URI use the same path identity for the platform. The landed tests cover uncheckpointed WAL through a symlink and a relative filename. The separate baseline probe independently reproduced the symlink failure and confirmed the relative filename was already made absolute through the project lease. |
+| B1.4 | `82e54b613`, `69d98cf3c` | Verified the refit retains falling Bezier and Exp slices with a silence endpoint. The landed tests check that endpoint and seven samples per curve. The later assertion fix allows rounding on Apple Clang. |
+
+When landing the still-pending automation chain after #867, retain main's latched `pressMoved(e)` and the automation chain's segment click and readout cleanup in the overlapping `ArrangementCanvas::mouseUp` branch. The transform refit in `automation_clipboard.cpp` merges without a text conflict but needs to fit in mixer depth when the depths differ, so it matches the nonlinear fader playback. With the landed falling Exp fixture, a straight dB fit on the merged reader gives −13.6653 dB at the trimmed midpoint instead of −14.1324 dB. Keep the exact knot values, including stored silence, and verify the landed rising and falling fixtures against the new mapping. The completed automation branch remains at its proved head.
