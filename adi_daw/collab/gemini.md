@@ -4,6 +4,885 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-04 — DF-C13 investigation & verified test patch: parallel-load test failures on `origin/main` (`daecd3f2b`)
+
+*Scope & baseline (read-only on product/test code; patch tested in a separate scratch worktree and reset cleanly afterwards):*
+- **Baseline:** `origin/main` `daecd3f2b34c12da38a321aa9d1e33b3e6a91b26` (`daecd3f2b`; PR `#867` had not landed on `origin/main` as of this run). Reference record: `adi_daw/docs/DEFERRED.md` (`DF-C13`) on `origin/win/records-1204` (`0e6166f13c`).
+- **Environment:** Ubuntu 24.04 VM (2 vCPUs, 8 GB RAM), GCC 13.3.0, CMake 3.28.3, Ninja, Debug (`-DADI_WERROR=ON`), Python 3.12.16.
+- **Suites investigated (all 5 from `DF-C13`):**
+  1. `adi_audiogridder_transport_tests`
+  2. `adi_remote_session_tests`
+  3. `adi_remote_tcp_playback_tests`
+  4. `adi_native_plugin_transport_tests`
+  5. `adi_scan_cache_tests`
+- **Sibling fixture callers also checked for zero regressions:** `adi_native_plugin_host_tests`, `adi_plugin_server_discovery_tests`, `adi_plugin_server_catalogue_tests`.
+
+---
+
+### 1. Every fixed-time wait in the five tests and the code they drive (`daecd3f2b`)
+
+#### 1.1 `adi_audiogridder_transport_tests`
+
+| File and line (`daecd3f2b`) | Wait / timeout | Role & failure mechanism under load |
+|---|---|---|
+| `tests/audiogridder_fixture.py:75` | `sock.settimeout(3)` in shared `listener()` | Listening socket `accept()` timeout (3 s) shared across **all 4 network suites**. If child process launch / setup takes > 3 s, `accept()` times out in the server thread; worse, `self.master` is not closed until `__exit__`. |
+| `tests/audiogridder_fixture.py:107` | `self.thread.join(5)` | Server thread teardown wait in `Fixture.__exit__`. |
+| `tests/audiogridder_fixture.py:123, 138, 139` | `master.settimeout(3)`, `commands.settimeout(3)`, `audio.settimeout(3)` | Per-socket read/write deadlines (3 s) on all fixture TCP sockets. |
+| `tests/audiogridder_fixture.py:199, 253` | `self.stop.wait(2)` | In `state-deadline` (`:199`) and `timeout` (`:253`) modes, holds the server open only 2 s waiting for the client to time out and exit; if the client takes > 2 s, the server closes the socket early and turns a timeout test into a disconnect failure. |
+| `tests/audiogridder_fixture.py:273` | `subprocess.run(..., timeout=2)` | `duplicate-binding` mode. **Direct cause of the director's Mac 2 s timeout** (`child timed out after 2 s`): `fork/exec` + dyld under `ctest -j6` exceeds 2 s. |
+| `tests/audiogridder_fixture.py:278` | `subprocess.run(..., timeout=8)` | Per-mode child deadline for all 18 networked modes. |
+| `tests/test_audiogridder_transport.cpp:33` | `AudioGridderEndpoint{"127.0.0.1", port, 2s, 150ms}` | `setupTimeout = 2 s` and `blockTimeout = 150 ms` applied to **every** mode (not only `"timeout"`!). Under load, a single normal PCM block (`pcm`, `params-unbound`, etc.) easily exceeds `150 ms` and fails with `"TCP operation timed out"`. |
+| `tests/test_audiogridder_transport.cpp:52` | `endpoint.blockTimeout = 1500ms` | Override only for `state-deadline` mode. |
+| `tests/test_audiogridder_transport.cpp:74, 103, 119` | `Clock::now() + 1s` | Control deadlines for `readParameters`, `fetchState`, and `restoreState` + `fetchState`. |
+| `tests/test_audiogridder_transport.cpp:114, 116` | `restoreState(update, start + 150ms)` and `< 750ms` check | `state-deadline` mode arms a 150 ms deadline covering SET + GET + warm-up block and asserts elapsed `< 750 ms`. Under load, SET + GET alone can exceed 150 ms before warm-up starts, or thread wakeup after timeout can exceed 750 ms. |
+| `tests/test_audiogridder_transport.cpp:145` | `Clock::now() - start < 1s` | Upper-bound assertion in `"timeout"` mode; fails if the OS wakes the timed-out thread > 1 s after `start`. |
+| `src/juce/audiogridder_transport.hpp:20-21` | `setupTimeout{5000}`, `blockTimeout{1000}` | Product defaults (overridden by test above). |
+| `src/juce/audiogridder_transport.cpp:224, 480, 502, 515, 632, 760` | Hard caps `setupTimeout <= 60s`, `blockTimeout <= 10s`; per-op deadlines | Enforces `poll`/`WSAPoll` deadlines via `src/juce/net_plugin_socket.hpp:176-192`. |
+
+#### 1.2 `adi_remote_session_tests`
+
+| File and line (`daecd3f2b`) | Wait / timeout | Role & failure mechanism under load |
+|---|---|---|
+| `tests/audiogridder_fixture.py:75, 107, 123, 138, 139` | `listener()` `settimeout(3)`, `join(5)`, socket `settimeout(3)` | **Direct cause of the director's Mac verbatim failure** (`Catalogue runtime could not be loaded for the render. ... TCP operation timed out`). `Fixture.__enter__` starts `self.master.accept()` with a **3 s timeout**, then `test_remote_session.cpp:210-291` runs 5 local SQLite/WAV/CLAP operations before connecting to `self.master`. When local prep takes > 3 s, `accept()` times out and the server thread exits, **leaving `self.master` open in the kernel listen backlog until `__exit__`**. The client's `connect()` succeeds into the orphaned backlog and hangs until `setupTimeout = 5 s` expires with `"TCP operation timed out"`. |
+| `tests/run_remote_session.py:16, 39` | `subprocess.run(..., timeout=15)` | 15 s cap on `automation`, `render`, and `disconnect` steps; `render` does both local and remote renders plus SQLite/WAV work. |
+| `tests/run_remote_session.py:24-33` | **Missing readiness wait** on `host` child (`Popen([executable, "host", ...])`) | Starts `Fixture` and `render` before `host` has finished `dlopen` + CLAP `prepare()`. First remote audio block stalls behind `host` startup and can trip the client's `blockTimeout` (1 s). |
+| `tests/run_remote_session.py:45, 50` | `host.wait(timeout=5)` | Shutdown/kill wait on `host` child. |
+| `tests/test_remote_session.cpp:305` | `makeAudioGridderProcessor({address.host, address.port}, ...)` | Uses product defaults (`setupTimeout = 5 s`, `blockTimeout = 1 s`). |
+| `src/juce/audiogridder_transport.hpp:20-21`, `src/juce/audiogridder_transport.cpp:502, 515`, `src/juce/net_plugin_socket.hpp:176-192` | `5 s` setup / `1 s` block TCP deadlines | Driven by `render` / `disconnect` steps. |
+
+#### 1.3 `adi_remote_tcp_playback_tests`
+
+| File and line (`daecd3f2b`) | Wait / timeout | Role & failure mechanism under load |
+|---|---|---|
+| `tests/audiogridder_fixture.py:75, 107, 123, 138, 139` | `settimeout(3)` on `listener`/`master`/`commands`/`audio`, `join(5)` | Inherited via `LiveFixture(Fixture)`. If `player` takes > 3 s to connect or answer while stalled/contended, server dies mid-session. |
+| `tests/test_remote_tcp_playback.py:31` | `self.release.wait(10)` | Server thread waits up to 10 s for the driver to release the intentional stall. |
+| `tests/test_remote_tcp_playback.py:49` | `event.wait(5)` in `require_event` | Waits 5 s for `peer.stalled` or `peer.disconnected`. |
+| `tests/test_remote_tcp_playback.py:69` | `messages.get(timeout=8)` | **Direct cause of the director's Mac failure** (`no message within 8 s, _queue.Empty`): waiting for the C++ driver to print each barrier command (`"arm stall"`, `"release stall"`, `"arm disconnect"`, `"wait for disconnect"`). Uncaught `_queue.Empty` omits which barrier stalled and whether `player` exited. |
+| `tests/test_remote_tcp_playback.py:75, 76, 84` | `player.wait(timeout=8)`, `messages.get(timeout=2)`, `reader.join(timeout=5)` | Teardown/summary waits. |
+| `tests/test_remote_tcp_playback.cpp:70` | `{"127.0.0.1", port, 5s, 10s}` | `setupTimeout = 5 s`, `blockTimeout = 10 s`. |
+| `tests/test_remote_tcp_playback.cpp:120, 125` | `driveUntil`: `limit = now + 5s`, `sleep_for(1ms)` | Polls audio callbacks up to 5 s waiting for aligned output / drop / recovery; under heavy load 5 s is too short and exits with `"the TCP peer produced no aligned audio"` or `"the TCP peer failed to recover after the stalled reply"`. |
+| `tests/test_remote_tcp_playback.cpp:148, 151` | `processingIssue` poll: `limit = now + 5s`, `sleep_for(1ms)` | Waits up to 5 s for `remote.processingIssue()` after peer disconnect. |
+| `CMakeLists.txt:1282` | `set_tests_properties(adi_remote_tcp_playback_tests PROPERTIES TIMEOUT 40)` | Hard CTest kill at 40 s (under heavy load, patched runs reached `61.27 s`). |
+| `src/juce/remote_device.cpp:27, 34, 205-208, 226-227, 269` | `kControlTimeout = 500 ms`; worker idle sleep `50 us` | Driven during `RemoteDevice::prepare` / worker loop (see §4). |
+
+#### 1.4 `adi_native_plugin_transport_tests`
+
+| File and line (`daecd3f2b`) | Wait / timeout | Role & failure mechanism under load |
+|---|---|---|
+| `tests/audiogridder_fixture.py:75` | `listener()` `settimeout(3)` | Imported by `native_plugin_fixture.py:10`; 3 s `accept()` deadline. |
+| `tests/native_plugin_fixture.py:57` | `peer.settimeout(3)` | 3 s per-socket timeout. |
+| `tests/native_plugin_fixture.py:110` | `finished.wait(2)` | In `"deadline"` mode, holds peer open only 2 s after sending header; races client timeout. |
+| `tests/native_plugin_fixture.py:129, 132` | `subprocess.run(..., timeout=8)`, `worker.join(5)` | Per-mode child deadline (8 s) and worker thread join (5 s). |
+| `tests/native_plugin_fixture.py:141, 142` | `subprocess.run(..., timeout=2)` | `loopback` and `embedded-null` modes. **Direct cause of the director's Mac 2 s timeout** (`child timed out after 2 s`). |
+| `tests/test_native_plugin_transport.cpp:37` | `{{endpoint, port}, 2s, 150ms}` | `setupTimeout = 2 s`, `blockTimeout = 150 ms` applied to **every** mode (not only `"deadline"`!). Under load, normal modes like `latency` exceed 150 ms and fail with `"TCP operation timed out"` instead of `"latency"`. |
+| `tests/test_native_plugin_transport.cpp:55, 69, 73, 83, 88, 91` | `Clock::now() + 1s` | Control deadlines for `readParameters`, `setParameter`, `restoreState`, `fetchState`. |
+| `tests/test_native_plugin_transport.cpp:129` | `Clock::now() - start < 1s` | Upper-bound assertion in `"deadline"` mode. |
+| `src/juce/native_plugin_transport.hpp:12-13`, `src/juce/native_plugin_transport.cpp:143, 195-196, 208` | `setupTimeout{5000}`, `blockTimeout{1000}`, hard caps `60 s` / `10 s` | Product transport defaults & bounds. |
+
+#### 1.5 `adi_scan_cache_tests`
+
+| File and line (`daecd3f2b`) | Wait / timeout | Role & failure mechanism under load |
+|---|---|---|
+| `tests/test_scan_cache.cpp:129, 138` | `parallel-gate`: `deadline = now + 4s`, `sleep_for(10ms)` | Four worker children spin up to 4 s waiting for all 4 `peer-*.clap.launches` markers. If worker #4 takes > 4 s to spawn, earlier peers exit 65 (`Rejected`). |
+| `tests/test_scan_cache.cpp:150` | `hang`: `sleep_for(10s)` | Child sleeps 10 s without signalling readiness; if test/cancel takes > 10 s under load, child wakes and returns a valid packet instead of hanging. |
+| `tests/test_scan_cache.cpp:281` (`refreshStrikes`) & `:301` (`rescanLiftsBlocks`) | `f.config.process.timeout = 500ms` | Reuses a single `500 ms` scanner for `"crash"`, `"hang"`, **and** the `"healthy"` recovery probe. Under load, `"crash"` or `"healthy"` can spuriously time out at 500 ms, or `"hang"` can be killed before line 122 (`marker << "launch\n"`), making `launches(path) < 2`. |
+| `tests/test_scan_cache.cpp:672` (`strikesAndAbandonment`) | `f.config.process.timeout = 500ms` (`shortScan`) | Same `500 ms` launch-vs-kill race on `"hang"` before line 122 writes `"launch\n"`. |
+| `tests/test_scan_cache.cpp:682-683` (`strikesAndAbandonment`) | `timeout = 3s`; `std::thread([&]{ sleep_for(250ms); cancel = true; })` | **Direct cause of the build PC 4 Dec failure** (`"cancellation reaps the child without a cached result or crash strike"`). Blindly fires `cancel = true` after 250 ms without waiting for the child to launch and write `marker << "launch\n"` (`:122`). If `CreateProcessW` / `fork+exec` + startup takes > 250 ms, `scan_process.cpp` cancels before the child writes `"launch\n"`, so `launches(cancelled) == 0 != 1`. Also races `timeout = 3 s` if startup exceeds 3 s. |
+| `tests/test_scan_cache.cpp:811` (`waitsForRegistryWriter`) | `result.wait_for(100ms) == timeout` | Intentionally verifies that `PluginRegistry` blocks while `competing` holds `BEGIN IMMEDIATE`. Vulnerable only if OS stalls the main thread > `2000 ms` (SQLite busy timeout in `plugin_registry.cpp:170`) before `write.commit()`. |
+| `src/adi/scan_process.hpp:20`, `src/adi/scan_process.cpp:34-35, 174, 215-216, 326-328, 335, 367-368` | Default `timeout = 30 s` (max `300 s`), `2 ms` poll sleep, ~1 s macOS descendant sweep | Product child-process supervisor (generous default; see §4). |
+| `src/adi/plugin_registry.cpp:170`, `src/adi/scan_catalogue.cpp:46`, `src/adi/scan_prune.cpp:220, 242` | `setBusyTimeout(2000)` | SQLite lock wait = 2 s (see §4). |
+
+---
+
+### 2. Reproduction under load on this machine (unmodified `daecd3f2b`)
+
+Load harness: compiled busy-loop CPU hogs (`cpu_hog`, `N` processes) plus `M` concurrent `ThreadPoolExecutor` test workers on 2 vCPUs. Every suite passed solo first (`0 hogs, 1 worker, 1 run`: `audiogridder 2.41 s`, `remote_session 2.92 s`, `tcp_playback 0.31 s`, `native_plugin 0.50 s`, `scan_cache 101.02 s` unstripped / `32.27 s` debug-stripped).
+
+| Load profile | Suite | Unmodified (`daecd3f2b`) result | Wall time | Observed failure(s) |
+|---|---|---|---|---|
+| `16 hogs, 8 workers, 10 runs` | All 4 network suites | `0/10` each | `3.20–7.54 s` | Passed, but latency jumped 3–10× into the danger zone. |
+| `64 hogs, 12 workers, 10 runs` | `adi_remote_session_tests` | **`9/10` FAILED** | `20.32–24.12 s` | Orphaned-backlog timeout (see verbatim capture below). |
+| `64 hogs, 12 workers, 10 runs` | Other 3 network suites | `0/10` each | `13.11–19.64 s` | — |
+| `80 hogs, 12 workers` (diagnostic capture) | `adi_remote_session_tests` | **FAILED** | — | **Verbatim (matches Mac word-for-word):** `Catalogue runtime could not be loaded for the render. server #7: Fixture: Catalogue runtime [clap] uid org.adi.catalogue.runtime: server plug-in VST3-12ab: TCP operation timed out` |
+| `160 hogs, 12 workers, 5 runs` | `adi_remote_session_tests` | **`5/5` FAILED** | `42.47–46.84 s` | `TCP operation timed out` (orphaned listen socket after 3 s `accept()` timeout). |
+| `160 hogs, 12 workers, 5 runs` | `adi_remote_tcp_playback_tests` | **`1/5` FAILED** | `30.72 s` | `"the TCP peer produced no aligned audio"` (`driveUntil` 5 s timeout) -> driver exited early -> Python `expected driver command 'arm stall', received None`. |
+| `160 hogs, 12 workers, 5 runs` | `adi_audiogridder_transport_tests`, `adi_native_plugin_transport_tests` | `0/5` each | `23–36 s` | — |
+| `240 hogs, 10 workers, 5 runs` | `adi_audiogridder_transport_tests` | **`2/5` FAILED** | `34.77–59.03 s` | Modes `'pcm'` and `'params-unbound'` exited 1 (`150 ms` `blockTimeout` tripped on normal blocks). |
+| `240 hogs, 10 workers, 5 runs` | `adi_remote_tcp_playback_tests` | **`2/5` FAILED** | `36.02–41.77 s` | `"the TCP peer failed to recover after the stalled reply"` (`driveUntil` 5 s timeout) and `"the TCP peer produced no aligned audio"`. |
+| `240 hogs, 10 workers, 5 runs` | `adi_native_plugin_transport_tests` | **`1/5` FAILED** | `43.42–50.94 s` | Mode `'latency'` exited 1 (`150 ms` `blockTimeout` tripped before latency check). |
+| `4 hogs, 2 workers, 2 runs` (unstripped 172 MB Debug) | `adi_scan_cache_tests` | `0/2` | `319.18–320.76 s` | Did not trip the 250 ms race on Linux (`fork+exec` of a page-cached ELF is ~5 ms; `-O0` BLAKE3 hashing of the 172 MB binary ~25× dominates wall time). |
+| `32 hogs, 2 workers, 2 runs` (stripped 25 MB Debug) | `adi_scan_cache_tests` | `0/2` | `267.00–267.58 s` | Still `< 250 ms` for Linux `fork+exec` at 16× oversubscription (unlike Windows `CreateProcessW` + AV or >80× load), though the `sleep_for(250ms)` race at `test_scan_cache.cpp:683` vs `:122` is provably deterministic whenever child startup exceeds 250 ms. |
+
+---
+
+### 3. Event-driven replacements & exact proposed patch
+
+#### What event each wait should wait for instead (with generous deadlock guards)
+
+1. **`tests/audiogridder_fixture.py` (`listener`, `accept_until`, `Fixture`, `run_mode`):**
+   - Replace bare `accept()` with `accept_until(sock, stop, label, timeout=30.0)` polling in `100 ms` slices so shutdown (`stop.is_set()`) wakes the server thread promptly (`PeerStopped`) while an actual connection is waited on up to a 30 s (or 60 s for `run_remote_session.py`) deadlock guard naming the exact mode/socket.
+   - Always close `self.master` in `Fixture.run()`'s `finally` block (as well as `__exit__`) so an aborted/timed-out server never leaves an orphaned listen backlog for clients to connect into and hang.
+   - Raise `stop.wait(2)` -> `stop.wait(30)` (with explicit `TimeoutError` if the client never finishes), `join(5)` -> `join(30)`, `io_timeout=30.0`, and `subprocess.run` child timeout `2 s / 8 s` -> `30 s` via `run_mode(...)` naming the timed-out mode.
+2. **`tests/test_audiogridder_transport.cpp`:**
+   - Keep `setupTimeout = 30 s` and `blockTimeout = 10 s` for all non-timeout modes; arm a short `blockTimeout` (`250 ms`) **only** for `mode == "timeout"`.
+   - Raise normal control deadlines `1 s` -> `10 s`.
+   - In `state-deadline`, use `start + 1s` against `blockTimeout = 10s` (with upper-bound guard `< 6s`) — still proves `settleState` obeys the caller's deadline rather than `blockTimeout`, without failing when SET + GET takes > 150 ms under load. Raise `"timeout"` upper-bound guard `< 1s` -> `< 5s`.
+3. **`tests/run_remote_session.py` & `tests/test_remote_session.cpp`:**
+   - Add an explicit `"READY\n"` handshake: `hostFixture` (`test_remote_session.cpp`) writes and flushes `"READY\n"` to `stdout` right after `instance->prepare(...)`, and `run_remote_session.py` waits for `"READY\n"` via portable daemon-thread `wait_for_ready(host, timeout=30.0)` before opening `Fixture` or starting `render`.
+   - Pass `io_timeout=60.0` to `Fixture`, `timeout=60.0` to `run_step(...)`, `30 s` to `host.wait(...)`, and `{address.host, address.port, 30s, 10s}` to `makeAudioGridderProcessor(...)`.
+4. **`tests/test_remote_tcp_playback.py`, `tests/test_remote_tcp_playback.cpp`, `CMakeLists.txt`:**
+   - Pass `io_timeout=30.0` to `LiveFixture`; raise `release.wait(10)` -> `30 s`, `require_event` `5 s` -> `30 s`, `messages.get(8)` -> `30 s` (catching `queue.Empty` and naming the expected barrier command plus `player.poll()`), `player.wait(8)` -> `30 s`, `messages.get(2)` -> `15 s`, `reader.join(5)` -> `15 s`.
+   - Raise C++ `setupTimeout` `5 s` -> `30 s` and `driveUntil` / `processingIssue` deadlock guards `5 s` -> `30 s`.
+   - Raise CTest `TIMEOUT 40` -> `TIMEOUT 120` in `CMakeLists.txt:1282`.
+5. **`tests/native_plugin_fixture.py` & `tests/test_native_plugin_transport.cpp`:**
+   - Use `accept_until` + `finally: server.close()` in `native_plugin_fixture.py`, `peer.settimeout(30)`, `finished.wait(30)` (with named `TimeoutError`), `worker.join(30)`, and `run_mode(..., timeout=30.0)` (replacing both `2 s` and `8 s` subprocess timeouts).
+   - In `test_native_plugin_transport.cpp`, use `30 s` `setupTimeout` and `10 s` `blockTimeout` everywhere except `mode == "deadline"` (`250 ms`, upper bound `< 5s`), and `10 s` control deadlines.
+6. **`tests/test_scan_cache.cpp`:**
+   - Replace the `250 ms` blind sleep in `strikesAndAbandonment` cancellation (`:683`) with waiting for an explicit child-readiness file (`cancel.clap.ready`, written by `hang` mode right after `marker << "launch\n"` is flushed and closed), paired with an early-exit `probeDone` flag, a `30 s` deadlock guard, `process.timeout = 30 s`, and an explicit `check(sawReady, "cancellation child signalled ready before cancel fired")`.
+   - Raise `hang` sleep `10 s` -> `60 s` and `parallel-gate` deadlock guard `4 s` -> `30 s`.
+   - In `refreshStrikes` and `rescanLiftsBlocks`, keep the default `30 s` timeout for `"crash"` and `"healthy"` probes and use a dedicated `1500 ms` scanner **only** for the intentional `"hang"` strike probes (and raise `shortScan` in `strikesAndAbandonment` from `500 ms` -> `1500 ms` so child launch + `"launch\n"` marker never races the reaper).
+
+#### Exact proposed unified diff (cleanly applies to `daecd3f2b`, zero `-DADI_WERROR=ON` warnings, zero `python3 -B -W error` warnings)
+
+```diff
+diff --git a/adi_daw/CMakeLists.txt b/adi_daw/CMakeLists.txt
+index dee65ce1..f07fa326 100644
+--- a/adi_daw/CMakeLists.txt
++++ b/adi_daw/CMakeLists.txt
+@@ -1279,7 +1279,7 @@ if(Python3_Interpreter_FOUND)
+     add_test(NAME adi_remote_tcp_playback_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_remote_tcp_playback.py"
+         "$<TARGET_FILE:adi_remote_tcp_playback_tests>")
+-    set_tests_properties(adi_remote_tcp_playback_tests PROPERTIES TIMEOUT 40)
++    set_tests_properties(adi_remote_tcp_playback_tests PROPERTIES TIMEOUT 120)
+
+     add_executable(adi_native_plugin_transport_tests tests/test_native_plugin_transport.cpp)
+     target_link_libraries(adi_native_plugin_transport_tests PRIVATE adi_core adi_warnings)
+diff --git a/adi_daw/tests/audiogridder_fixture.py b/adi_daw/tests/audiogridder_fixture.py
+index 93b1ff76..c9db23cc 100644
+--- a/adi_daw/tests/audiogridder_fixture.py
++++ b/adi_daw/tests/audiogridder_fixture.py
+@@ -9,6 +9,11 @@ import struct
+ import subprocess
+ import sys
+ import threading
++import time
++
++
++class PeerStopped(Exception):
++    """Raised when a test fixture stops before an expected connection arrives."""
+
+
+ def read(sock, size):
+@@ -70,19 +75,33 @@ def gain(samples):
+     return b"".join(struct.pack("<f", value * 0.5) for (value,) in struct.iter_unpack("<f", samples))
+
+
+-def listener():
++def listener(timeout=30.0):
+     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+-    sock.settimeout(3)
++    sock.settimeout(timeout)
+     sock.bind(("127.0.0.1", 0))
+     sock.listen(4)
+     return sock
+
+
++def accept_until(sock, stop, label, timeout=30.0):
++    """Accept one connection, waking promptly on stop and naming deadlock timeouts."""
++    deadline = time.monotonic() + timeout
++    sock.settimeout(0.1)
++    while True:
++        if stop.is_set():
++            raise PeerStopped(f"{label} stopped before a connection arrived")
++        try:
++            return sock.accept()[0]
++        except socket.timeout:
++            if time.monotonic() >= deadline:
++                raise TimeoutError(f"{label} timed out waiting {timeout:g} s for a connection") from None
++
++
+ class Fixture:
+     """One session with one independently checked v13 stream."""
+
+     def __init__(self, *, mode="pcm", process_pcm=gain, expect_note=True, latency=7,
+-                 expected_token="VST3-12ab", expected_frames=64, fail_after=None):
++                 expected_token="VST3-12ab", expected_frames=64, fail_after=None, io_timeout=30.0):
+         self.mode = mode
+         self.process_pcm = process_pcm
+         self.expect_note = expect_note
+@@ -90,13 +109,14 @@ class Fixture:
+         self.expected_token = expected_token
+         self.expected_frames = expected_frames
+         self.fail_after = fail_after
++        self.io_timeout = io_timeout
+         self.stop = threading.Event()
+         self.error = None
+         self.blocks = 0
+         self.warmups = 0
+
+     def __enter__(self):
+-        self.master = listener()
++        self.master = listener(self.io_timeout)
+         self.port = self.master.getsockname()[1]
+         self.thread = threading.Thread(target=self.run, daemon=True)
+         self.thread.start()
+@@ -104,23 +124,28 @@ class Fixture:
+
+     def __exit__(self, exc_type, _exc, _tb):
+         self.stop.set()
+-        self.thread.join(5)
++        self.thread.join(30)
+         self.master.close()
+         if exc_type is None:
+             if self.thread.is_alive():
+-                raise RuntimeError("stock v13 fixture thread did not exit")
++                raise RuntimeError("stock v13 fixture thread did not exit within 30 s")
+             if self.error is not None:
+                 raise self.error
+
+     def run(self):
+         try:
+             self.session()
++        except PeerStopped:
++            pass
+         except Exception as error:
+             self.error = error
++        finally:
++            self.master.close()
+
+     def session(self):
+-        with self.master.accept()[0] as master, listener() as worker:
+-            master.settimeout(3)
++        with accept_until(self.master, self.stop, f"stock v13 master ({self.mode})", self.io_timeout) as master, \
++                listener(self.io_timeout) as worker:
++            master.settimeout(self.io_timeout)
+             request = read(master, 64)
+             format_fields = struct.unpack_from("<iiiidi?", request)
+             assert format_fields == (13, 2, 2, 0, 48000.0, self.expected_frames, False), format_fields
+@@ -133,10 +158,12 @@ class Fixture:
+                 return
+             with ExitStack() as stack:
+                 commands, _, audio, _ = (
+-                    stack.enter_context(worker.accept()[0]) for _ in range(4)
++                    stack.enter_context(accept_until(
++                        worker, self.stop, f"stock v13 worker #{index} ({self.mode})", self.io_timeout))
++                    for index in range(4)
+                 )
+-                commands.settimeout(3)
+-                audio.settimeout(3)
++                commands.settimeout(self.io_timeout)
++                audio.settimeout(self.io_timeout)
+                 audio.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                 # A MessagePack map of the unsolicited catalogue. The caller of
+                 # the native transport already chose its server token.
+@@ -196,7 +223,8 @@ class Fixture:
+         assert struct.unpack_from("<q", position, 96)[0] == 0, "warm-up carries transport"
+         self.warmups += 1
+         if self.mode == "state-deadline":
+-            self.stop.wait(2)
++            if not self.stop.wait(30):
++                raise TimeoutError("client did not finish state-deadline mode within 30 s")
+             return
+         # A nonzero warm-up reply must stay outside the user's timeline.
+         audio.sendall(struct.pack("<4i", 2, self.expected_frames, 0, self.latency) +
+@@ -250,7 +278,8 @@ class Fixture:
+             self.blocks += 1
+             if self.mode == "timeout":
+                 audio.sendall(struct.pack("<i", channels))
+-                self.stop.wait(2)
++                if not self.stop.wait(30):
++                    raise TimeoutError("client did not finish timeout mode within 30 s")
+                 return
+             if self.mode == "shape":
+                 audio.sendall(struct.pack("<4i", channels, frames + 1, 0, self.latency))
+@@ -269,13 +298,20 @@ class Fixture:
+             audio.sendall(response[7:])
+
+
++def run_mode(binary, port, mode, timeout=30.0):
++    try:
++        subprocess.run([binary, str(port), mode], check=True, timeout=timeout)
++    except subprocess.TimeoutExpired as exc:
++        raise TimeoutError(f"audiogridder transport mode {mode!r} timed out after {timeout:g} s") from exc
++
++
+ def main():
+-    subprocess.run([sys.argv[1], "1", "duplicate-binding"], check=True, timeout=2)
++    run_mode(sys.argv[1], 1, "duplicate-binding")
+     for mode in ("pcm", "version", "control", "unknown", "shape", "latency", "nonfinite", "timeout", "disconnect",
+                  "state", "initial-state", "state-deadline", "bad-state", "catalogue", "bad-catalogue",
+                  "params", "bad-param-reply", "params-unbound"):
+         with Fixture(mode=mode, fail_after=0 if mode == "disconnect" else None) as server:
+-            subprocess.run([sys.argv[1], str(server.port), mode], check=True, timeout=8)
++            run_mode(sys.argv[1], server.port, mode)
+         expected_blocks = 0 if mode in ("version", "control", "unknown", "disconnect", "bad-state", "state-deadline",
+                                         "catalogue", "bad-catalogue") else 1
+         assert server.blocks == expected_blocks, (mode, server.blocks)
+diff --git a/adi_daw/tests/native_plugin_fixture.py b/adi_daw/tests/native_plugin_fixture.py
+index c238cccd..3232e5c2 100644
+--- a/adi_daw/tests/native_plugin_fixture.py
++++ b/adi_daw/tests/native_plugin_fixture.py
+@@ -7,7 +7,7 @@ import subprocess
+ import sys
+ import threading
+
+-from audiogridder_fixture import listener, read
++from audiogridder_fixture import PeerStopped, accept_until, listener, read
+
+
+ ENVELOPE = struct.Struct("<4sHHII")
+@@ -53,8 +53,8 @@ def process(block, sequence):
+
+
+ def session(server, mode, finished):
+-    with server.accept()[0] as peer:
+-        peer.settimeout(3)
++    with accept_until(server, finished, f"native peer ({mode})", 30.0) as peer:
++        peer.settimeout(30)
+         command, hello = receive(peer)
+         rate, channels, frames, flags, id_bytes = struct.unpack_from("<dIIII", hello)
+         assert (command, rate, channels, frames, flags, id_bytes) == (1, 48000, 2, 64, 1, 22)
+@@ -107,11 +107,19 @@ def session(server, mode, finished):
+                         result + response_event)
+             if mode == "deadline":
+                 peer.sendall(ENVELOPE.pack(b"ADPS", 1, 4, len(response), 0))
+-                finished.wait(2)
++                if not finished.wait(30):
++                    raise TimeoutError("native client did not finish deadline mode within 30 s")
+                 return
+             send(peer, 4, response)
+
+
++def run_mode(binary, port, mode, timeout=30.0):
++    try:
++        subprocess.run([binary, str(port), mode], check=True, timeout=timeout)
++    except subprocess.TimeoutExpired as exc:
++        raise TimeoutError(f"native plug-in transport mode {mode!r} timed out after {timeout:g} s") from exc
++
++
+ def check_case(binary, mode):
+     with listener() as server:
+         errors = []
+@@ -120,26 +128,30 @@ def check_case(binary, mode):
+         def serve():
+             try:
+                 session(server, mode, finished)
++            except PeerStopped:
++                pass
+             except Exception as error:
+                 errors.append(error)
++            finally:
++                server.close()
+
+         worker = threading.Thread(target=serve, daemon=True)
+         worker.start()
+         try:
+-            subprocess.run([binary, str(server.getsockname()[1]), mode], check=True, timeout=8)
++            run_mode(binary, server.getsockname()[1], mode)
+         finally:
+             finished.set()
+-            worker.join(5)
++            worker.join(30)
+             if worker.is_alive():
+-                raise RuntimeError("native test peer did not exit")
++                raise RuntimeError(f"native test peer ({mode}) did not exit within 30 s")
+             if errors:
+                 raise errors[0]
+
+
+ def main():
+     binary = sys.argv[1]
+-    subprocess.run([binary, "1", "loopback"], check=True, timeout=2)
+-    subprocess.run([binary, "1", "embedded-null"], check=True, timeout=2)
++    run_mode(binary, 1, "loopback")
++    run_mode(binary, 1, "embedded-null")
+     for mode in ("pcm", "version", "refused", "state-failure", "sequence", "latency", "deadline",
+                  "parameters", "parameters-corrupt", "parameters-refused", "parameters-bad-set"):
+         check_case(binary, mode)
+diff --git a/adi_daw/tests/run_remote_session.py b/adi_daw/tests/run_remote_session.py
+index 1f0b8c15..8a3de60d 100644
+--- a/adi_daw/tests/run_remote_session.py
++++ b/adi_daw/tests/run_remote_session.py
+@@ -7,13 +7,36 @@ import shutil
+ import subprocess
+ import sys
+ import tempfile
++import threading
+
+ from audiogridder_fixture import Fixture
+
+
++def wait_for_ready(host, timeout=30.0):
++    token = []
++
++    def reader():
++        token.append(host.stdout.read(6))
++
++    thread = threading.Thread(target=reader, daemon=True)
++    thread.start()
++    thread.join(timeout)
++    if thread.is_alive():
++        raise TimeoutError(f"fixture CLAP host did not signal ready within {timeout:g} s")
++    if not token or token[0] != b"READY\n":
++        raise RuntimeError(f"fixture CLAP host failed before ready (exit={host.poll()}, got={token!r})")
++
++
++def run_step(command, label, timeout=60.0):
++    try:
++        subprocess.run(command, check=True, timeout=timeout)
++    except subprocess.TimeoutExpired as exc:
++        raise TimeoutError(f"remote session step {label!r} timed out after {timeout:g} s") from exc
++
++
+ def main():
+     executable, plugin = sys.argv[1:]
+-    subprocess.run([executable, "automation"], check=True, timeout=15)
++    run_step([executable, "automation"], "automation")
+     with tempfile.TemporaryDirectory(prefix="adi-remote-session-") as directory:
+         copy = Path(directory) / Path(plugin).name
+         binary = copy
+@@ -24,6 +47,8 @@ def main():
+         with subprocess.Popen([executable, "host", str(copy)], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE) as host:
+             try:
++                wait_for_ready(host)
++
+                 def process(samples):
+                     host.stdin.write(samples)
+                     host.stdin.flush()
+@@ -34,20 +59,19 @@ def main():
+
+                 for mode, fail_after in (("render", None), ("disconnect", 7)):
+                     with Fixture(process_pcm=process, expect_note=False, latency=0,
+-                                 fail_after=fail_after) as server:
+-                        subprocess.run([executable, mode, str(copy), str(server.port)],
+-                                       check=True, timeout=15)
++                                 fail_after=fail_after, io_timeout=60.0) as server:
++                        run_step([executable, mode, str(copy), str(server.port)], mode)
+                     if fail_after is None and server.blocks < 10:
+                         raise RuntimeError("the fixture played too few blocks for the comparison")
+                     if fail_after is not None and server.blocks != fail_after:
+                         raise RuntimeError("the fixture did not produce the requested disconnect")
+                 host.stdin.close()
+-                if host.wait(timeout=5) != 0:
++                if host.wait(timeout=30) != 0:
+                     raise RuntimeError("the fixture CLAP process did not exit successfully")
+             finally:
+                 if host.poll() is None:
+                     host.kill()
+-                    host.wait(timeout=5)
++                    host.wait(timeout=30)
+
+
+ if __name__ == "__main__":
+diff --git a/adi_daw/tests/test_audiogridder_transport.cpp b/adi_daw/tests/test_audiogridder_transport.cpp
+index 5205222b..17d06844 100644
+--- a/adi_daw/tests/test_audiogridder_transport.cpp
++++ b/adi_daw/tests/test_audiogridder_transport.cpp
+@@ -30,8 +30,11 @@ int main(int argc, char** argv) {
+         return 2;
+
+     using namespace std::chrono_literals;
+-    adi::device::AudioGridderEndpoint endpoint{"127.0.0.1", port, 2s, 150ms};
+     const std::string_view mode(argv[2]);
++    // Generous ceilings guard against hangs; only the timeout modes intentionally
++    // arm short deadlines so a loaded machine does not trip unrelated checks.
++    adi::device::AudioGridderEndpoint endpoint{
++        "127.0.0.1", port, 30s, mode == "timeout" ? 250ms : 10s};
+     if (mode == "catalogue" || mode == "bad-catalogue") {
+         std::vector<adi::device::AudioGridderCatalogueEntry> entries{{"original", "Cached row", "vst3", false}};
+         std::string error;
+@@ -49,7 +52,6 @@ int main(int argc, char** argv) {
+         return check(exact, "stock catalogue did not preserve two eligible metadata rows") ? 0 : 1;
+     }
+     const auto initialState = mode == "initial-state" ? "4..nx+G." : "";
+-    if (mode == "state-deadline") endpoint.blockTimeout = 1500ms;
+     adi::device::AudioGridderPlugin plugin{mode == "unknown" ? "VST3-400" : "VST3-12ab", "Stereo", initialState};
+     if (mode == "params" || mode == "bad-param-reply")
+         plugin.parameterBindings = {{1, "440"}, {2, "441"}, {4, "442"}};
+@@ -71,7 +73,7 @@ int main(int argc, char** argv) {
+         return 1;
+
+     if (mode == "params" || mode == "bad-param-reply" || mode == "params-unbound") {
+-        const auto deadline = std::chrono::steady_clock::now() + 1s;
++        const auto deadline = std::chrono::steady_clock::now() + 10s;
+         std::vector<adi::device::RemoteParameter> controls(1);
+         controls[0].descriptor.id = "cached";
+         const bool read = processor->readParameters(controls, deadline, error);
+@@ -100,7 +102,7 @@ int main(int argc, char** argv) {
+     }
+
+     if (mode == "state" || mode == "bad-state" || mode == "state-deadline") {
+-        const auto deadline = std::chrono::steady_clock::now() + 1s;
++        const auto deadline = std::chrono::steady_clock::now() + 10s;
+         std::vector<std::uint8_t> state;
+         const bool fetched = processor->fetchState(state, deadline, error);
+         if (mode == "bad-state")
+@@ -111,12 +113,14 @@ int main(int argc, char** argv) {
+         const std::vector<std::uint8_t> update{4, 128, 11, 222, 3};
+         if (mode == "state-deadline") {
+             const auto start = std::chrono::steady_clock::now();
+-            const auto result = processor->restoreState(update, start + 150ms, error);
++            // blockTimeout is 10 s; a 1 s state deadline still proves settleState
++            // honors the caller's deadline while leaving room for SET+GET under load.
++            const auto result = processor->restoreState(update, start + 1s, error);
+             return check(!result && error.find("timed out") != std::string::npos &&
+-                         std::chrono::steady_clock::now() - start < 750ms,
++                         std::chrono::steady_clock::now() - start < 6s,
+                          "stock warm-up exceeded the original state deadline") ? 0 : 1;
+         }
+-        const auto next = std::chrono::steady_clock::now() + 1s;
++        const auto next = std::chrono::steady_clock::now() + 10s;
+         if (!check(processor->restoreState(update, next, error) && processor->fetchState(state, next, error) &&
+                    state == update, "restored stock state did not round-trip")) return 1;
+         std::puts("stock v13 loopback fixture: restored and captured five exact state bytes");
+@@ -142,7 +146,7 @@ int main(int argc, char** argv) {
+     const bool exchanged = processor->exchange(block, output, error);
+     if (mode == "timeout")
+         return check(!exchanged && error.find("timed out") != std::string::npos &&
+-                     std::chrono::steady_clock::now() - start < 1s, error.c_str()) ? 0 : 1;
++                     std::chrono::steady_clock::now() - start < 5s, error.c_str()) ? 0 : 1;
+     if (mode == "disconnect")
+         return check(!exchanged && error.find("closed the connection") != std::string::npos, error.c_str()) ? 0 : 1;
+     if (mode == "shape" || mode == "latency" || mode == "nonfinite")
+diff --git a/adi_daw/tests/test_native_plugin_transport.cpp b/adi_daw/tests/test_native_plugin_transport.cpp
+index c28123d3..eb2692a4 100644
+--- a/adi_daw/tests/test_native_plugin_transport.cpp
++++ b/adi_daw/tests/test_native_plugin_transport.cpp
+@@ -34,8 +34,10 @@ int main(int argc, char** argv) {
+
+     std::string endpoint = mode == "loopback" ? "192.0.2.1" : "127.0.0.1";
+     if (mode == "embedded-null") endpoint.append("\0.example", 9);
+-    adi::device::NativePluginProcessor transport({{endpoint, port}, 2s, 150ms},
+-                                               {"org.adi.native-fixture"});
++    // Generous ceilings guard against hangs; only deadline mode arms a short block timeout.
++    adi::device::NativePluginProcessor transport(
++        {{endpoint, port}, 30s, mode == "deadline" ? 250ms : 10s},
++        {"org.adi.native-fixture"});
+     std::int32_t latency = 0;
+     std::string error;
+     const bool prepared = transport.prepare(48000, 2, 64, true, latency, error);
+@@ -52,7 +54,7 @@ int main(int argc, char** argv) {
+     if (mode.starts_with("parameter")) {
+         std::vector<RemoteParameter> parameters(1);
+         parameters.front().selector = 3;
+-        const bool read = transport.readParameters(parameters, Clock::now() + 1s, error);
++        const bool read = transport.readParameters(parameters, Clock::now() + 10s, error);
+         if (mode == "parameters-corrupt") {
+             return check(!read && parameters.size() == 1 && parameters.front().selector == 3,
+                          "a duplicate selector leaves the caller's manifest intact") ? 0 : 1;
+@@ -66,11 +68,11 @@ int main(int argc, char** argv) {
+                    parameters.front().current.normalized == .25,
+                    "native parameter bounds and stable CLAP ID")) return 1;
+         double applied = -1;
+-        const bool set = transport.setParameter(1500, .625, applied, Clock::now() + 1s, error);
++        const bool set = transport.setParameter(1500, .625, applied, Clock::now() + 10s, error);
+         if (mode == "parameters-refused") {
+             if (!check(!set && applied == -1 && error.find("refused") != std::string::npos,
+                        "refused parameter writes leave the current value intact")) return 1;
+-            return check(transport.readParameters(parameters, Clock::now() + 1s, error),
++            return check(transport.readParameters(parameters, Clock::now() + 10s, error),
+                          "an ordinary control refusal leaves the connection usable") ? 0 : 1;
+         }
+         if (mode == "parameters-bad-set") {
+@@ -80,15 +82,15 @@ int main(int argc, char** argv) {
+         return check(set && applied == .5, "the owner receives the hosted plug-in's applied value") ? 0 : 1;
+     }
+     std::vector<RemoteParameter> legacy(1);
+-    if (!check(transport.readParameters(legacy, Clock::now() + 1s, error) && legacy.empty(),
++    if (!check(transport.readParameters(legacy, Clock::now() + 10s, error) && legacy.empty(),
+                "a peer without parameter support needs no extra command")) return 1;
+
+     const std::vector<std::uint8_t> saved{0, 255, 42, 0};
+     if (mode == "pcm" || mode == "state-failure") {
+-        if (!check(transport.supportsState() && transport.restoreState(saved, Clock::now() + 1s, error),
++        if (!check(transport.supportsState() && transport.restoreState(saved, Clock::now() + 10s, error),
+                    error.c_str())) return 1;
+         std::vector<std::uint8_t> read{17, 19};
+-        const bool fetched = transport.fetchState(read, Clock::now() + 1s, error);
++        const bool fetched = transport.fetchState(read, Clock::now() + 10s, error);
+         if (mode == "state-failure") {
+             if (!check(!fetched && read == std::vector<std::uint8_t>({17, 19}),
+                        "failed state read changed cached bytes")) return 1;
+@@ -126,7 +128,7 @@ int main(int argc, char** argv) {
+     const bool processed = transport.exchangeWithEvents(block, output, replyEvents, error);
+     if (mode == "sequence" || mode == "latency" || mode == "deadline") {
+         const bool explained = mode == "deadline" ? error.find("timed out") != std::string::npos &&
+-                                                     Clock::now() - start < 1s
++                                                     Clock::now() - start < 5s
+                                                   : error.find(mode) != std::string::npos;
+         return check(!processed && explained && output[3] == -10 && replyEvents.empty(),
+                      error.c_str()) ? 0 : 1;
+diff --git a/adi_daw/tests/test_remote_session.cpp b/adi_daw/tests/test_remote_session.cpp
+index bf9b0c6c..10357c2d 100644
+--- a/adi_daw/tests/test_remote_session.cpp
++++ b/adi_daw/tests/test_remote_session.cpp
+@@ -68,6 +68,9 @@ int hostFixture(const std::string& path) {
+     auto instance = loadFixture(host, path, error);
+     require(instance != nullptr, error);
+     instance->prepare(sampleRate, blockSize);
++    constexpr std::string_view ready = "READY\n";
++    require(std::fwrite(ready.data(), 1, ready.size(), stdout) == ready.size() && std::fflush(stdout) == 0,
++            "fixture could not signal readiness");
+     std::array<float, 2 * blockSize> input{}, output{};
+     std::array<const float*, 2> in{input.data(), input.data() + blockSize};
+     std::array<float*, 2> out{output.data(), output.data() + blockSize};
+@@ -299,10 +302,11 @@ int testRender(const std::string& path, std::uint16_t port, bool expectDisconnec
+                 identity.format != "clap" || identity.uid != fixtureId) return {};
+             return net::PluginServerBinding{"fixture-connection", "fixture-server",
+                 [](const net::PluginServerAddress& address) {
++                    using namespace std::chrono_literals;
+                     // The v13 loopback fixture maps this token to the test CLAP child.
+                     device::AudioGridderPlugin plugin;
+                     plugin.serverToken = "VST3-12ab";
+-                    return device::makeAudioGridderProcessor({address.host, address.port}, std::move(plugin));
++                    return device::makeAudioGridderProcessor({address.host, address.port, 30s, 10s}, std::move(plugin));
+                 }};
+         },
+         [&](const Store&, const net::PluginHostingScope& scope) -> net::PluginHostingLease {
+diff --git a/adi_daw/tests/test_remote_tcp_playback.cpp b/adi_daw/tests/test_remote_tcp_playback.cpp
+index ff7e1ca4..3d843984 100644
+--- a/adi_daw/tests/test_remote_tcp_playback.cpp
++++ b/adi_daw/tests/test_remote_tcp_playback.cpp
+@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
+     if (parsed.ec != std::errc{} || parsed.ptr != end || port == 0) return 2;
+
+     auto processor = device::makeAudioGridderProcessor(
+-        {"127.0.0.1", port, 5s, 10s}, {"VST3-12ab", "Stereo"});
++        {"127.0.0.1", port, 30s, 10s}, {"VST3-12ab", "Stereo"});
+     device::RemoteDevice remote({"vst3", "tcp-test", "TCP Fixture Gain", "ADI", "1"},
+                                 2, std::move(processor));
+     device::DeviceNode wet(remote);
+@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
+         return Block::Invalid;
+     };
+     const auto driveUntil = [&](Block target) {
+-        const auto limit = std::chrono::steady_clock::now() + 5s;
++        const auto limit = std::chrono::steady_clock::now() + 30s;
+         while (std::chrono::steady_clock::now() < limit) {
+             const auto result = callback();
+             if (result == target) return true;
+@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
+         callback() == Block::Invalid ||
+         !barrier("wait for disconnect")) return 1;
+
+-    const auto limit = std::chrono::steady_clock::now() + 5s;
++    const auto limit = std::chrono::steady_clock::now() + 30s;
+     while (remote.processingIssue().empty() && std::chrono::steady_clock::now() < limit) {
+         if (callback() == Block::Invalid) return 1;
+         std::this_thread::sleep_for(1ms);
+diff --git a/adi_daw/tests/test_remote_tcp_playback.py b/adi_daw/tests/test_remote_tcp_playback.py
+index c67f606e..31b9ba80 100644
+--- a/adi_daw/tests/test_remote_tcp_playback.py
++++ b/adi_daw/tests/test_remote_tcp_playback.py
+@@ -2,7 +2,7 @@
+ # SPDX-License-Identifier: GPL-3.0-or-later
+ """Drive a v13 loopback peer through a stall, recovery and disconnect."""
+
+-from queue import Queue
++from queue import Empty, Queue
+ import subprocess
+ import sys
+ from threading import Event, Thread
+@@ -16,7 +16,7 @@ class PeerDisconnect(Exception):
+
+ class LiveFixture(Fixture):
+     def __init__(self):
+-        super().__init__(process_pcm=self.process_live_pcm, expect_note=False, latency=0)
++        super().__init__(process_pcm=self.process_live_pcm, expect_note=False, latency=0, io_timeout=30.0)
+         self.stall_armed = Event()
+         self.stalled = Event()
+         self.release = Event()
+@@ -28,8 +28,8 @@ class LiveFixture(Fixture):
+             raise PeerDisconnect
+         if self.stall_armed.is_set() and not self.stalled.is_set():
+             self.stalled.set()
+-            if not self.release.wait(10):
+-                raise TimeoutError("TCP playback driver did not release the stalled reply")
++            if not self.release.wait(30):
++                raise TimeoutError("TCP playback driver did not release the stalled reply within 30 s")
+         return gain(pcm)
+
+     def session(self):
+@@ -46,8 +46,8 @@ def copy_messages(stream, messages):
+
+
+ def require_event(event, name):
+-    if not event.wait(5):
+-        raise TimeoutError(f"TCP fixture never reached {name}")
++    if not event.wait(30):
++        raise TimeoutError(f"TCP fixture never reached {name} within 30 s")
+
+
+ def main():
+@@ -66,14 +66,22 @@ def main():
+                     ("wait for disconnect", lambda: require_event(peer.disconnected, "the disconnect")),
+                 )
+                 for expected, action in commands:
+-                    actual = messages.get(timeout=8)
++                    try:
++                        actual = messages.get(timeout=30)
++                    except Empty as exc:
++                        raise TimeoutError(
++                            f"TCP playback driver did not send {expected!r} within 30 s (exit={player.poll()})"
++                        ) from exc
+                     if actual != expected:
+                         raise RuntimeError(f"expected driver command {expected!r}, received {actual!r}")
+                     action()
+                     player.stdin.write("ok\n")
+                     player.stdin.flush()
+-                status = player.wait(timeout=8)
+-                line = messages.get(timeout=2)
++                status = player.wait(timeout=30)
++                try:
++                    line = messages.get(timeout=15)
++                except Empty as exc:
++                    raise TimeoutError("TCP playback driver exited without printing its summary line within 15 s") from exc
+                 if status or line is None:
+                     raise RuntimeError(f"live TCP graph driver exited {status}")
+                 print(line)
+@@ -81,7 +89,7 @@ def main():
+                 peer.release.set()
+                 if player.poll() is None:
+                     player.kill()
+-                reader.join(timeout=5)
++                reader.join(timeout=15)
+
+
+ if __name__ == "__main__":
+diff --git a/adi_daw/tests/test_scan_cache.cpp b/adi_daw/tests/test_scan_cache.cpp
+index ce03741f..e0eef551 100644
+--- a/adi_daw/tests/test_scan_cache.cpp
++++ b/adi_daw/tests/test_scan_cache.cpp
+@@ -126,7 +126,7 @@ int helper(const std::vector<std::string>& args) {
+     const auto response=native(utf8(path)+".reply");
+     const auto version=content(fs::exists(response)?response:module);
+     if (version == "parallel-gate") {
+-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+         for (;;) {
+             unsigned arrivals = 0;
+             for (unsigned peer = 0; peer < 4; ++peer) {
+@@ -147,7 +147,7 @@ int helper(const std::vector<std::string>& args) {
+         return 75;
+     }
+     if(version=="unsupported")return 78;
+-    if(version=="hang")std::this_thread::sleep_for(std::chrono::seconds(10));
++    if(version=="hang"){write(native(utf8(path)+".ready"),"ready");std::this_thread::sleep_for(std::chrono::seconds(60));}
+     if(version=="crash" || (version=="flaky" && launches(path)==1)) {
+ #if defined(_WIN32)
+         TerminateProcess(GetCurrentProcess(),0xC0000005UL);
+@@ -278,11 +278,14 @@ void refreshSafety(const fs::path& self) {
+           registry->scanBlocks(f.error)->front().state==ScanBlockState::Pending,"failed refresh publication rolls back packet replacement and preserves its pending owner");
+ }
+ void refreshStrikes(const fs::path& self) {
+-    Fixture f(self);f.config.cacheMode=ScanCacheMode::Refresh;f.config.process.timeout=std::chrono::milliseconds(500);
++    Fixture f(self);f.config.cacheMode=ScanCacheMode::Refresh;
+     auto refresh=f.scanner();auto registry=f.registry();
++    auto hangConfig=f.config;hangConfig.process.timeout=std::chrono::milliseconds(1500);
++    auto hangRefresh=Scanner::open(hangConfig,f.error);if(!hangRefresh)throw std::runtime_error(f.error);
+     for(const auto* reason:{"crash","hang"}) {
++        auto& active=std::string(reason)=="hang"?*hangRefresh:*refresh;
+         const auto path=f.candidate((std::string(reason)+".clap").c_str(),reason);
+-        const auto first=refresh->probe("clap",path),second=refresh->probe("clap",path),third=refresh->probe("clap",path);
++        const auto first=active.probe("clap",path),second=active.probe("clap",path),third=active.probe("clap",path);
+         check(first.failureStrikes==1 && second.failureStrikes==2 && third.state==State::Quarantined && third.failureCacheHit && launches(path)==2,
+               "explicit refresh does not bypass two crash/timeout strikes");
+         fs::last_write_time(path,fs::last_write_time(path)+std::chrono::seconds(3));write(native(utf8(path)+".reply"),"healthy");
+@@ -298,10 +301,13 @@ void refreshStrikes(const fs::path& self) {
+ // SC-319: the user's Rescan lifts every Blocked row, so a plug-in that crashed or timed out twice
+ // is probed by a fresh child; a Pending row (a scan another owner is running) stays.
+ void rescanLiftsBlocks(const fs::path& self) {
+-    Fixture f(self);f.config.process.timeout=std::chrono::milliseconds(500);
++    Fixture f(self);
+     auto scanner=f.scanner();auto registry=f.registry();
++    auto hangConfig=f.config;hangConfig.process.timeout=std::chrono::milliseconds(1500);
++    auto hangScanner=Scanner::open(hangConfig,f.error);if(!hangScanner)throw std::runtime_error(f.error);
+     const auto crash=f.candidate("lift-crash.clap","crash"),hang=f.candidate("lift-hang.clap","hang");
+-    for(const auto& path:{crash,hang}){scanner->probe("clap",path);scanner->probe("clap",path);}
++    scanner->probe("clap",crash);scanner->probe("clap",crash);
++    hangScanner->probe("clap",hang);hangScanner->probe("clap",hang);
+     check(scanner->probe("clap",crash).state==State::Quarantined && scanner->probe("clap",hang).state==State::Quarantined &&
+           launches(crash)==2 && launches(hang)==2,"two crashes and two timeouts block both");
+     const auto pending=registry->beginScan("clap",utf8(f.temp.path()/"another-owner-scanning.clap"),10,f.error);
+@@ -669,7 +675,7 @@ void strikesAndAbandonment(const fs::path& self) {
+     const auto flaky=f.candidate("flaky.clap","flaky");scanner->probe("clap",flaky);
+     check(scanner->probe("clap",flaky).state==State::Ready && scanner->probe("clap",flaky).cacheHit && launches(flaky)==2,
+         "successful second same-stamp attempt clears first strike and caches metadata");
+-    f.config.process.timeout=std::chrono::milliseconds(500);auto shortScan=f.scanner();
++    f.config.process.timeout=std::chrono::milliseconds(1500);auto shortScan=f.scanner();
+     const auto hang=f.candidate("hang.clap","hang");
+     const auto timeout1=shortScan->probe("clap",hang),timeout2=shortScan->probe("clap",hang),timeout3=shortScan->probe("clap",hang);
+     check(timeout1.failureStrikes==1 && timeout2.failureStrikes==2 && timeout3.failureCacheHit && launches(hang)==2,
+@@ -678,12 +684,23 @@ void strikesAndAbandonment(const fs::path& self) {
+     check(scanner->probe("clap",unavailable).state==State::Unavailable &&
+         scanner->probe("clap",unavailable).state==State::Unavailable && launches(unavailable)==2,
+         "unsupported helper capability is not a cached candidate failure or strike");
+-    const auto cancelled=f.candidate("cancel.clap","hang");std::atomic<bool> cancel{false};
+-    f.config.process.cancel=&cancel;f.config.process.timeout=std::chrono::seconds(3);auto cancellable=f.scanner();
+-    std::thread cancellation([&]{std::this_thread::sleep_for(std::chrono::milliseconds(250));cancel=true;});
+-    const auto result=cancellable->probe("clap",cancelled);cancellation.join();
++    const auto cancelled=f.candidate("cancel.clap","hang");
++    const auto cancelReady=native(utf8(cancelled)+".ready");
++    std::atomic<bool> cancel{false},probeDone{false},sawReady{false};
++    f.config.process.cancel=&cancel;f.config.process.timeout=std::chrono::seconds(30);auto cancellable=f.scanner();
++    std::thread cancellation([&]{
++        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
++        while(!probeDone.load(std::memory_order_relaxed)) {
++            if(fs::exists(cancelReady)){sawReady.store(true,std::memory_order_relaxed);cancel.store(true,std::memory_order_relaxed);return;}
++            if(std::chrono::steady_clock::now()>=deadline){cancel.store(true,std::memory_order_relaxed);return;}
++            std::this_thread::sleep_for(std::chrono::milliseconds(5));
++        }
++    });
++    const auto result=cancellable->probe("clap",cancelled);
++    probeDone.store(true,std::memory_order_relaxed);cancellation.join();
+     SQLite::Database db(utf8(f.config.registry),SQLite::OPEN_READWRITE);
+     SQLite::Statement failed(db,"SELECT count(*) FROM plugin_scan_failures WHERE path=?");failed.bind(1,utf8(fs::canonical(cancelled)));failed.executeStep();
++    check(sawReady.load(std::memory_order_relaxed),"cancellation child signalled ready before cancel fired");
+     check(result.state==State::Cancelled && result.failureStrikes==0 && launches(cancelled)==1 && failed.getColumn(0).getInt()==0,
+         "cancellation reaps the child without a cached result or crash strike");
+     const auto coldBusy=f.candidate("busy-cold.clap","healthy");
+```
+
+---
+
+### 4. Product-code timeouts affecting real users on loaded machines (separate call-out)
+
+The patch above is strictly test-only (`adi_daw/tests/*` and `CMakeLists.txt:1282`). Auditing the product code driven by these suites surfaced **three real product-code timeouts** that can bite users on loaded machines or busy LANs:
+
+1. **`src/juce/remote_device.cpp:27, 34, 205-208, 226-227` — hardcoded `kControlTimeout = 500 ms`:**
+   - Used for **all** remote control RPCs: `saveState`, `loadState`, `prepare` (`requestState` + `refreshParameters` + `applyParameter`), and `setParam`.
+   - On a loaded machine or LAN/Wi-Fi, `AudioGridderProcessor::restoreState` performs SET + GET + a full warm-up DSP block, `readParameters` loops sequentially over parameters, and any control RPC queued behind an in-flight `exchange()` block (`blockTimeout = 1000 ms`) can wait > 500 ms before I/O even starts — failing with `"the server did not answer the control request within 500 ms"` (`:206`) or `"the control request expired before I/O started"` (`:227`).
+   - *Note:* `tests/test_remote_device.cpp:406` explicitly pins `"500 ms"` in its assertion for withheld `saveState`, so changing `kControlTimeout` (e.g. separating interactive `setParam` from state/prepare RPCs, or making it configurable) requires updating that test and deciding the intended UX budget.
+2. **`src/juce/audiogridder_transport.hpp:20-21`, `src/juce/native_plugin_transport.hpp:12-13`, `src/juce/audiogridder_transport.cpp:473, 502, 515` — `setupTimeout = 5000 ms` and `blockTimeout = 1000 ms` (including offline renders):**
+   - `setupTimeout = 5 s` covers 5 TCP handshakes plus remote plug-in instantiation, preset/sample loading, and warm-up; heavy VST3/CLAP sample libraries easily exceed 5 s on a loaded remote host.
+   - `AudioGridderProcessor::prepare` (`audiogridder_transport.cpp:473`) ignores its `bool` (`offline`) parameter, so **offline exports and freezes** still abort if any single remote block takes > 1 s on a loaded machine (hard cap is `10 s` at `:480` and `native_plugin_transport.cpp:196`).
+3. **`src/adi/plugin_registry.cpp:170` (plus `src/adi/scan_catalogue.cpp:46`, `src/adi/scan_prune.cpp:220, 242`) — `setBusyTimeout(2000)`:**
+   - Only `2 s` across up to 4 concurrent scan workers (`kMaximumProbeWorkers = 4`) plus ADI/ADiJ sharing the registry SQLite DB — whereas `store.cpp:321` and `library/index.cpp:339` already use `5000 ms`. Under heavy disk/CPU load, a 2 s lock contention aborts scan admission or fails `waitsForRegistryWriter` (`test_scan_cache.cpp:811`).
+4. **Checked and adequate (no user-facing problem found):** `src/adi/scan_process.hpp:20` (`timeout = 30 s`, max `300 s`), `src/adi/scan_process.cpp:216, 368` (`2 ms` poll), `src/adi/scan_process.cpp:326-328` (~1 s macOS descendant sweep guard), `src/juce/remote_device.cpp:269` (`50 us` worker poll).
+
+---
+
+### 5. Patched verification under the exact same load (before vs. after)
+
+- **Build:** Compiled cleanly on GCC 13.3.0 with `-Wall -Wextra -Wpedantic -Wswitch-enum -Wshadow -Werror` (`-DADI_WERROR=ON`, zero warnings).
+- **Solo & sibling check (`ctest` + `python3 -B -W error`):** 6/6 passed (`adi_audiogridder_transport_tests` `3.16 s`, `adi_remote_session_tests` `1.54 s`, `adi_remote_tcp_playback_tests` `0.45 s`, `adi_native_plugin_transport_tests` `0.76 s`, `adi_native_plugin_host_tests` `0.41 s`, `adi_plugin_server_discovery_tests` `0.74 s`), zero Python warnings under `-B -W error`, and `adi_scan_cache_tests` passed solo (`147 checks, 0 failures`, `31.39 s` stripped vs `32.27 s` unmodified).
+
+| Load profile | Suite | Before (`daecd3f2b`) | After (patched) | After wall time |
+|---|---|---|---|---|
+| `64 hogs, 12 workers, 10 runs` | `adi_remote_session_tests` | **`9/10` FAILED** (`20.32–24.12 s`) | **`0/10` failed** | `19.86–24.44 s` |
+| `160 hogs, 12 workers, 5 runs` | `adi_remote_session_tests` | **`5/5` FAILED** (`42.47–46.84 s`) | **`0/5` failed** | `48.04–51.56 s` |
+| `160 hogs, 12 workers, 5 runs` | `adi_remote_tcp_playback_tests` | **`1/5` FAILED** (`30.72 s`) | **`0/5` failed** | `22.79–29.78 s` |
+| `160 hogs, 12 workers, 5 runs` | `adi_audiogridder_transport_tests` | `0/5` failed | **`0/5` failed** | `37.57–39.16 s` |
+| `160 hogs, 12 workers, 5 runs` | `adi_native_plugin_transport_tests` | `0/5` failed | **`0/5` failed** | `30.55–32.98 s` |
+| `240 hogs, 10 workers, 5 runs` | `adi_audiogridder_transport_tests` | **`2/5` FAILED** (`34.77–59.03 s`) | **`0/5` failed** | `56.08–57.53 s` |
+| `240 hogs, 10 workers, 5 runs` | `adi_remote_tcp_playback_tests` | **`2/5` FAILED** (`36.02–41.77 s`) | **`0/5` failed** | `34.74–61.27 s` |
+| `240 hogs, 10 workers, 5 runs` | `adi_native_plugin_transport_tests` | **`1/5` FAILED** (`43.42–50.94 s`) | **`0/5` failed** | `44.40–48.28 s` |
+| `32 hogs, 2 workers, 2 runs` (stripped) | `adi_scan_cache_tests` | `0/2` failed (`267.00–267.58 s`, 146 checks) | **`0/2` failed** (147 checks incl. ready-before-cancel) | `282.71–289.66 s` |
+
+---
+
 ## 2026-12-04 — Pre-landing adversarial review (read-only): `basics/review-fixes-window` (`3d86359b5`) and `basics/review-fixes-engine` (`e07cc74d5`) against `origin/main` (`daecd3f2b`)
 
 *Reviewed heads (read-only):*
