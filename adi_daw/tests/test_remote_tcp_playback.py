@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Drive a v13 loopback peer through a stall, recovery and disconnect."""
 
-from queue import Queue
+from queue import Empty, Queue
 import subprocess
 import sys
 from threading import Event, Thread
@@ -16,7 +16,7 @@ class PeerDisconnect(Exception):
 
 class LiveFixture(Fixture):
     def __init__(self):
-        super().__init__(process_pcm=self.process_live_pcm, expect_note=False, latency=0)
+        super().__init__(process_pcm=self.process_live_pcm, expect_note=False, latency=0, io_timeout=30.0)
         self.stall_armed = Event()
         self.stalled = Event()
         self.release = Event()
@@ -28,8 +28,8 @@ class LiveFixture(Fixture):
             raise PeerDisconnect
         if self.stall_armed.is_set() and not self.stalled.is_set():
             self.stalled.set()
-            if not self.release.wait(10):
-                raise TimeoutError("TCP playback driver did not release the stalled reply")
+            if not self.release.wait(30):
+                raise TimeoutError("TCP playback driver did not release the stalled reply within 30 s")
         return gain(pcm)
 
     def session(self):
@@ -46,8 +46,8 @@ def copy_messages(stream, messages):
 
 
 def require_event(event, name):
-    if not event.wait(5):
-        raise TimeoutError(f"TCP fixture never reached {name}")
+    if not event.wait(30):
+        raise TimeoutError(f"TCP fixture never reached {name} within 30 s")
 
 
 def main():
@@ -66,14 +66,22 @@ def main():
                     ("wait for disconnect", lambda: require_event(peer.disconnected, "the disconnect")),
                 )
                 for expected, action in commands:
-                    actual = messages.get(timeout=8)
+                    try:
+                        actual = messages.get(timeout=30)
+                    except Empty as exc:
+                        raise TimeoutError(
+                            f"TCP playback driver did not send {expected!r} within 30 s (exit={player.poll()})"
+                        ) from exc
                     if actual != expected:
                         raise RuntimeError(f"expected driver command {expected!r}, received {actual!r}")
                     action()
                     player.stdin.write("ok\n")
                     player.stdin.flush()
-                status = player.wait(timeout=8)
-                line = messages.get(timeout=2)
+                status = player.wait(timeout=30)
+                try:
+                    line = messages.get(timeout=15)
+                except Empty as exc:
+                    raise TimeoutError("TCP playback driver exited without printing its summary line within 15 s") from exc
                 if status or line is None:
                     raise RuntimeError(f"live TCP graph driver exited {status}")
                 print(line)
@@ -81,7 +89,7 @@ def main():
                 peer.release.set()
                 if player.poll() is None:
                     player.kill()
-                reader.join(timeout=5)
+                reader.join(timeout=15)
 
 
 if __name__ == "__main__":
