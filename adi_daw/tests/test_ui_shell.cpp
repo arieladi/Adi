@@ -23064,8 +23064,8 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         // has no looped preview of an unsaved fade), so the editor has no such switch.
         bool hearIt = false;
         for (auto *child : editor->getChildren())
-            if (auto *button = dynamic_cast<juce::Button *>(child))
-                hearIt = hearIt || button->getButtonText().containsIgnoreCase("Hear it");
+            if (auto *control = dynamic_cast<juce::Button *>(child))
+                hearIt = hearIt || control->getButtonText().containsIgnoreCase("Hear it");
         check(!hearIt, "the fade editor shows no \"Hear it\" switch, which would do nothing");
     }
     if (editor) {
