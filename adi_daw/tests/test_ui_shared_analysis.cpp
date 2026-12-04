@@ -2641,7 +2641,7 @@ void compactSpectrogramPeakReadout() {
     for (const double f0 : {55., 65.4, 82.4, 110., 146.8, 220., 440.}) {
         std::array<double, 15> parts{};
         for (std::size_t h = 0; h < parts.size(); ++h) parts[h] = f0 * static_cast<double>(h + 1);
-        int readings = 0;
+        int sawReadings = 0;
         double worstSaw = 0.;
         for (const double phase : {0., 1., 2.}) {
             fill([&](double n) {
@@ -2652,12 +2652,12 @@ void compactSpectrogramPeakReadout() {
             });
             for (std::size_t h = 0; h < 6; ++h)
                 if (const auto reading = readAt(parts[h])) {
-                    ++readings;
+                    ++sawReadings;
                     worstSaw = std::max(worstSaw, offAll(reading, parts));
                 }
         }
-        std::printf("  a %.1f Hz saw: %d of 18 partial pointers read, worst %.2f c off a partial\n", f0, readings, worstSaw);
-        check(worstSaw <= 5. && (f0 < 200. || readings >= 12), "a saw's partials read within 5 c, and from 220 Hz up they read");
+        std::printf("  a %.1f Hz saw: %d of 18 partial pointers read, worst %.2f c off a partial\n", f0, sawReadings, worstSaw);
+        check(worstSaw <= 5. && (f0 < 200. || sawReadings >= 12), "a saw's partials read within 5 c, and from 220 Hz up they read");
     }
     // Major triads, the notes at -10 dBFS each at four phases against each other: every reading is a note within
     // 5 c; A5's notes (2.4 to 4.7 bins apart) read; A4's (2.2 to 2.4 bins) read at least half the time; A3 and C4
@@ -2669,19 +2669,19 @@ void compactSpectrogramPeakReadout() {
     };
     for (const Triad triad : {Triad{"A5", 880., 10}, Triad{"A4", 440., 4}, Triad{"A3", 220., 0}, Triad{"C4", 261.63, 0}}) {
         const std::array notes{triad.root, semitones(triad.root, 4), semitones(triad.root, 7)};
-        int readings = 0;
+        int triadReadings = 0;
         double worstNote = 0.;
         for (const double phase : {0., 1., 2., 3.}) {
             const auto a = sineAt(notes[0], .3, .2), b = sineAt(notes[1], .3, .2 + phase), c = sineAt(notes[2], .3, .2 + 2. * phase);
             fill([&](double n) { return a(n) + b(n) + c(n); });
             for (const double note : notes)
                 if (const auto reading = readAt(note)) {
-                    ++readings;
+                    ++triadReadings;
                     worstNote = std::max(worstNote, offAll(reading, notes));
                 }
         }
-        std::printf("  the %s triad: %d of 12 note pointers read, worst %.2f c off a note\n", triad.name, readings, worstNote);
-        check(worstNote <= 5. && readings >= triad.least, "a major triad reads its notes within 5 c, where the window parts them");
+        std::printf("  the %s triad: %d of 12 note pointers read, worst %.2f c off a note\n", triad.name, triadReadings, worstNote);
+        check(worstNote <= 5. && triadReadings >= triad.least, "a major triad reads its notes within 5 c, where the window parts them");
     }
 }
 
