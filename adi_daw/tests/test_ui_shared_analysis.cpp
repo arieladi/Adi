@@ -2659,6 +2659,18 @@ void compactSpectrogramPeakReadout() {
         std::printf("  a %.1f Hz saw: %d of 18 partial pointers read, worst %.2f c off a partial\n", f0, sawReadings, worstSaw);
         check(worstSaw <= 5. && (f0 < 200. || sawReadings >= 12), "a saw's partials read within 5 c, and from 220 Hz up they read");
     }
+    // Each note has a distinct local maximum on this frame. Even at the edges of the
+    // cluster, the reading must be the pointed note.
+    const std::array aMajor{440., semitones(440., 4), semitones(440., 7)};
+    const auto root = sineAt(aMajor[0], .3, 0.), thirdNote = sineAt(aMajor[1], .3, 0.),
+               fifth = sineAt(aMajor[2], .3, 0.);
+    fill([&](double n) { return root(n) + thirdNote(n) + fifth(n); });
+    for (const auto note : aMajor) {
+        const auto reading = readAt(note);
+        check(reading && centsFrom(reading->first, note) <= 1.,
+              "an A4 major triad reads the note at each of its three pointers");
+    }
+
     // Major triads, the notes at -10 dBFS each at four phases against each other: every reading is a note within
     // 5 c; A5's notes (2.4 to 4.7 bins apart) read; A4's (2.2 to 2.4 bins) read at least half the time; A3 and C4
     // (1.1 to 1.5 bins) are within the window's resolution.

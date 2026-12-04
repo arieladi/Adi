@@ -758,14 +758,22 @@ std::optional<SpectralPeak> spectralPeakNear(std::span<const float> bins, double
         if (!prominent(nu, peakDb, true, true)) return std::nullopt;
         return SpectralPeak{nu, static_cast<float>(peakDb)};
     };
-    // The tone at k fitted together with the nearest tone each side.
+    // Fit a cluster on either side of the target, including both neighbours when k is at its edge.
     const auto amongOthers = [&](std::size_t k, std::size_t below, std::size_t above) -> std::optional<SpectralPeak> {
         std::array<std::size_t, kMaxTones> at{};
-        std::size_t tones = 0, target = 0;
-        if (below != 0) at[tones++] = below;
-        target = tones;
+        std::size_t tones = 0;
+        if (below != 0) {
+            const auto next = above == 0 ? neighbour(below, false) : 0;
+            if (next != 0) at[tones++] = next;
+            at[tones++] = below;
+        }
+        const auto target = tones;
         at[tones++] = k;
-        if (above != 0) at[tones++] = above;
+        if (above != 0) {
+            at[tones++] = above;
+            const auto next = below == 0 ? neighbour(above, true) : 0;
+            if (next != 0) at[tones++] = next;
+        }
         if (at[0] <= kFirstCleanBin) return std::nullopt; // a tone that low is in DC's lobe
         const auto first = std::max(kFirstCleanBin, at[0] - kFitReach);
         const auto count = std::min(half, at[tones - 1] + kFitReach) - first + 1;
