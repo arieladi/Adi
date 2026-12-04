@@ -43,6 +43,27 @@ Without the UI running, I cannot verify whether the live mappings actually go st
 
 ---
 
+## Item 3: b73a643a1 - POSIX rollback file identification
+
+**Claim:** The POSIX rollback identifies files by inode alone, and inodes are reused. Should compare inode plus device plus size and modification time, or content.
+
+**Verification:** CLAIM IS WRONG. Code inspection shows:
+
+1. `checkPublicationIdentity()` at line 357 constructs FileIdentity with BOTH device and inode:
+   ```cpp
+   const FileIdentity current{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino)};
+   ```
+
+2. `identityAt()` (called by `readFileIdentity()`) also uses both device and inode for POSIX systems.
+
+3. The `FileIdentity` struct uses: `volume` (st_dev) and `file` (st_ino), which together uniquely identify a file on POSIX.
+
+**Conclusion:** The POSIX rollback CORRECTLY uses device+inode, not inode alone. No fix needed. The commit b73a643a1 itself implemented the POSIX rollback with correct identification from the start.
+
+**Note:** There was a related inode-reuse issue in commit a91419d2f ("Release a removed file's POSIX lease before its inode can be reused"), but that was about lease timing, not FileIdentity comparison.
+
+---
+
 ## For win
 
 (Questions and items to be parked here)
