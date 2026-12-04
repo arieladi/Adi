@@ -24965,9 +24965,10 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
             doneOnFadeIn = editor->done();
         }
         root.frame();
-        const auto stepsOnFadeIn = head() - onFadeIn;
+        const bool wroteOnFadeIn = head() != onFadeIn;
+        const auto titleOnFadeIn = root.undoTitle(false);
         const auto gradedOnFadeIn = fadesNow();
-        if (stepsOnFadeIn > 0) {
+        if (wroteOnFadeIn) {
             check(root.command(AppCommands::Undo), "take the graded fades in back");
             root.frame();
         }
@@ -24983,11 +24984,12 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
         root.frame();
         const auto gradedOnCrossfade = fadesNow();
         // What the two Dones write is the Fade In tab's sharing at the first clip's own fade-in length (whatever
-        // the clips' fades then make of it); the claim is that both tabs write the same. The journal counts ops
-        // (one for each clip written), not steps of Undo.
+        // the clips' fades then make of it); the claim is that both tabs write the same. (The journal's head after
+        // an Undo and a new edit says nothing of how many ops were written: Undo's history branches.)
         check(doneOnFadeIn == doneOnCrossfade,
               "a sharing chosen on Fade In: Done on the Crossfade tab answers as Done on the Fade In tab");
-        check(head() - onCrossfade == stepsOnFadeIn, "...writing as many ops");
+        check((head() != onCrossfade) == wroteOnFadeIn && (!wroteOnFadeIn || root.undoTitle(false) == titleOnFadeIn),
+              "...writing the same step of Undo");
         check(gradedOnCrossfade == gradedOnFadeIn, "...and the same fades");
         if (head() != onCrossfade) {
             check(root.command(AppCommands::Undo), "take them back again");
