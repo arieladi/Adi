@@ -367,6 +367,49 @@ std::error_code checkPublicationIdentity(int directory, const char* name, const 
     return current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
 }
 
+// Device and inode alone are not enough: after the published file is deleted,
+// the filesystem may give its inode number to a new file on the same device.
+// The captured size and timestamps tell the two apart.
+std::error_code checkPublicationRevision(int directory, const char* name, const FileRevision& expected) noexcept {
+    struct stat info{};
+    if (::fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return nativeError();
+    std::error_code error;
+    const auto current = statRevision(info, error);
+    if (!current) return std::make_error_code(std::errc::state_not_recoverable);
+    return *current == expected ? std::error_code{} : std::make_error_code(std::errc::state_not_recoverable);
+}
+
+std::error_code removePublishedPosix(const fs::path& path, const FileRevision& expected) {
+    const auto leaf = path.filename();
+    if (leaf.empty() || leaf == "." || leaf == "..") return std::make_error_code(std::errc::invalid_argument);
+    const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    NativeOwner directory;
+    directory.value = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory.value == invalidFile) {
+        const auto error = nativeError();
+        return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+    }
+    auto error = checkPublicationRevision(directory.value, leaf.c_str(), expected);
+    if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+
+    RollbackDirectory stage(directory.value);
+    if (const auto stageError = stage.create()) return stageError;
+    // Capture the actual directory entry, then compare inside the private directory.
+    // A name swap between the first check and the rename must never delete another file.
+    error = renameExclusiveAt(directory.value, leaf.c_str(), stage.descriptor(), leaf.c_str());
+    if (error) return error == std::errc::no_such_file_or_directory ? std::error_code{} : error;
+    error = checkPublicationRevision(stage.descriptor(), leaf.c_str(), expected);
+    if (!error) {
+        if (::unlinkat(stage.descriptor(), leaf.c_str(), 0) == 0) return {};
+        error = nativeError();
+    }
+
+    // A concurrent arrival at the old name wins. Leave the captured entry in the
+    // sibling rollback directory if there is no safe way to restore its old name.
+    const auto restoreError = renameExclusiveAt(stage.descriptor(), leaf.c_str(), directory.value, leaf.c_str());
+    return restoreError ? restoreError : error;
+}
+
 std::error_code removePublishedPosix(const fs::path& path, const FileIdentity& expected) {
     const auto leaf = path.filename();
     if (leaf.empty() || leaf == "." || leaf == "..") return std::make_error_code(std::errc::invalid_argument);
@@ -518,6 +561,11 @@ std::error_code classicReplace(const fs::path& source, const fs::path& target) n
 PublishResult publishedResult(const fs::path& target,const FileIdentity& identity,
                               std::error_code (*sync)(const fs::path&)=nullptr) {
     PublishResult result{PublishStatus::published,false,{}};result.identity=identity;
+    // Keep the published file's size and timestamps beside its identity: on
+    // POSIX an inode number can be reused after deletion, so rollback must
+    // compare more than device and inode.
+    std::error_code revisionError;
+    result.revision=readFileRevision(target,revisionError);
     try {
         const auto folder=target.has_parent_path()?target.parent_path():fs::current_path();
         const auto error=sync?sync(folder):syncFolder(folder);
@@ -973,6 +1021,19 @@ std::error_code removePublishedFile(const fs::path& path,const FileIdentity& exp
     if(!SetFileInformationByHandle(file.value,FileDispositionInfo,&disposition,sizeof(disposition)))return nativeError();
     if(!CloseHandle(file.value))return nativeError();
     file.value=invalidFile;return {};
+#else
+    try {
+        return removePublishedPosix(path, expected);
+    } catch (...) {
+        return std::make_error_code(std::errc::not_enough_memory);
+    }
+#endif
+}
+std::error_code removePublishedFile(const fs::path& path,const FileRevision& expected) noexcept {
+    if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
+#if defined(_WIN32)
+    // NTFS file IDs are unique on the volume, so the identity is enough.
+    return removePublishedFile(path,expected.identity);
 #else
     try {
         return removePublishedPosix(path, expected);

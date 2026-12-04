@@ -609,6 +609,29 @@ void ownedPublicationRemoval() {
               read(linked)=="owned bytes", "a symbolic link to the expected inode and its referent survive");
     }
 }
+void revisionRollbackRejectsReusedInode() {
+#if !defined(_WIN32)
+    // A deleted file's inode number can be reused on the same device. The
+    // rollback must not mistake the new file for the published one.
+    Fixture f;const auto staged=f.temp.path()/"stage",target=f.temp.path()/"published.bin";
+    write(staged,"owned bytes");
+    const auto published=media::publishFile(staged,target,{},media::PublishPolicy::AtomicOnly);
+    check(published.status==media::PublishStatus::published && published.revision.has_value(),
+          "revision fixture has the published file's revision");
+    if(!published.revision)return;
+    auto wrongSize=*published.revision;++wrongSize.size;
+    check(media::removePublishedFile(target,wrongSize)==std::errc::state_not_recoverable && read(target)=="owned bytes",
+          "rollback refuses a reused inode whose size differs");
+    auto wrongModified=*published.revision;++wrongModified.modified[1];
+    check(media::removePublishedFile(target,wrongModified)==std::errc::state_not_recoverable && read(target)=="owned bytes",
+          "rollback refuses a reused inode whose modification time differs");
+    auto wrongChanged=*published.revision;++wrongChanged.changed[1];
+    check(media::removePublishedFile(target,wrongChanged)==std::errc::state_not_recoverable && read(target)=="owned bytes",
+          "rollback refuses a reused inode whose change time differs");
+    check(!media::removePublishedFile(target,*published.revision) && !fs::exists(target),
+          "rollback removes the exact published revision");
+#endif
+}
 void documentRollbackWarning() {
     Fixture f;f.add("source.bin","document-owned bytes",10);
     f.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main')");
@@ -634,7 +657,7 @@ void documentRollbackWarning() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); }
+    try { publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); revisionRollbackRejectsReusedInode(); documentRollbackWarning(); }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

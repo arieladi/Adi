@@ -59,6 +59,13 @@ struct FileRevisionDigest {
 // Errors require the owner to report retention. This checks identity, not contents.
 [[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
                                                   const FileIdentity&) noexcept;
+// Roll back by full revision: identity plus size and the modification and
+// change times captured when the file was published. POSIX needs more than
+// device and inode, because a deleted file's inode number can be reused on
+// the same device; the extra fields make a new occupant fail the check.
+// Windows compares the identity, which its file IDs already make unique.
+[[nodiscard]] std::error_code removePublishedFile(const std::filesystem::path&,
+                                                  const FileRevision&) noexcept;
 [[nodiscard]] std::error_code syncPublishedDirectory(const std::filesystem::path&) noexcept;
 // Owner-only native protection for an open project, before SQLite opens and
 // until it closes. Shared leases permit existing SQLite reader/writer policy;
@@ -98,6 +105,9 @@ struct PublishResult {
     std::string warning{}; // Published, but post-publication durability failed.
     std::optional<FileIdentity> identity{};
     bool durabilityConfirmed = false;
+    // The same file's size and timestamps, for rollback that must survive
+    // inode reuse on POSIX. Empty when the platform cannot supply it.
+    std::optional<FileRevision> revision{};
 };
 enum class PublishPolicy { VerifiedCopyFallback, AtomicOnly };
 // Test support, off-callback: refuse native rename/sync, replace retry waits,

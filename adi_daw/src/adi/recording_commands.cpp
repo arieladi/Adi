@@ -2050,6 +2050,7 @@ bool publishStagedTake(RecordingEdit& edit,std::stop_token stop) {
                                                       media::PublishPolicy::AtomicOnly);
             if (published.status == media::PublishStatus::published) {
                 rollback->files.back().identity = published.identity;
+                rollback->files.back().revision = published.revision;
                 const auto proof = fileStamp(asset.target);
                 // Renaming the closed stage can legitimately update ctime.
                 if (published.identity != proof.identity || !asset.stageProof ||
@@ -2281,6 +2282,7 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
                                                       media::PublishPolicy::AtomicOnly);
             if(published.status==media::PublishStatus::published) {
                 rollback->files.back().identity=published.identity;
+                rollback->files.back().revision=published.revision;
                 continue;
             }
             rollback->files.pop_back();

@@ -562,6 +562,7 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
         const auto result = media::publishFile(staged, target, {}, media::PublishPolicy::VerifiedCopyFallback);
         if (result.status == media::PublishStatus::published) {
             owned.files.back().identity = result.identity;
+            owned.files.back().revision = result.revision;
             names.emplace(key, target);
             return target;
         }

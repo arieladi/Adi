@@ -71,7 +71,7 @@ fs::path publish(const fs::path& staged, const fs::path& folder, const std::stri
         const auto target = folder / "audio" / pathFromUtf8(i == 0 ? name : std::to_string(id) + "-" + std::to_string(i) + "-" + name);
         owned.files.push_back({target,{}});
         const auto result = publishFile(staged, target, {}, PublishPolicy::VerifiedCopyFallback);
-        if (result.status == PublishStatus::published) {owned.files.back().identity=result.identity;return target;}
+        if (result.status == PublishStatus::published) {owned.files.back().identity=result.identity;owned.files.back().revision=result.revision;return target;}
         owned.files.pop_back();
         if (result.status != PublishStatus::exists) throw std::runtime_error("publish media: " + pathUtf8(target) + ": " + result.error);
     }
