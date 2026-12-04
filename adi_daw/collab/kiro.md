@@ -95,6 +95,21 @@ Without the UI running, I cannot verify whether the live mappings actually go st
 
 ---
 
+## Item 5: test_foreground_export_exclusion.cpp lines 245-284
+
+**Claim:** The test passes whichever way the code behaves. Make it fail when the exclusion is broken.
+
+**Verification:** CLAIM IS CORRECT. The test has weak assertions:
+- Lines 247-254: `if (admitted) {...} else {...}` - both branches pass
+- Lines 263-271: Similar pattern with `if (recording)` and nested `if (admitted)`
+- The test accepts both success and failure paths without asserting which should occur
+
+**Fix needed:** YES. The test should assert the expected behavior deterministically.
+
+**Status:** Requires code fix - parked for later (needs careful understanding of what the correct behavior should be in each case).
+
+---
+
 ## For win
 
 (Questions and items to be parked here)
