@@ -871,7 +871,7 @@ void faderFloorTransforms(const std::filesystem::path &directory) {
                 if(k.slice)bounded=bounded && k.slice->sourceFirst<=6 && k.slice->sourceLast<=6;
             check(bounded,"a value transform on a Volume lane never fits a slice above the lane");
             check(close(engine::valueAt(compiled,at(quarter)-1),knot,0.01) &&
-                      engine::valueAt(compiled,at(quarter))==knot,
+                      close(engine::valueAt(compiled,at(quarter)),knot,1e-9), // Apple clang fuses multiply-adds: equal to rounding
                   "the transformed curve reaches its knot without a jump");
             check(close(engine::valueAt(compiled,at(quarter/2)),engine::valueAt(originalProgram,at(quarter/2)),1e-9),
                   "a transform that leaves both knots alone plays the floor-aware bend unchanged");
