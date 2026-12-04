@@ -24971,6 +24971,7 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
             check(root.command(AppCommands::Undo), "take the graded fades in back");
             root.frame();
         }
+        check(fadesNow() == fadesBefore, "one Undo takes back what Done on the Fade In tab wrote");
         const auto onCrossfade = head();
         root.arrangement.showFadeEditor({earlier, later}, true);
         editor = root.arrangement.fadeEditorPanel();
@@ -24981,8 +24982,9 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
         }
         root.frame();
         const auto gradedOnCrossfade = fadesNow();
+        // The journal counts ops (one for each clip written), not steps of Undo.
         check(doneOnFadeIn && doneOnCrossfade && (gradedOnCrossfade != fadesBefore) == (stepsOnFadeIn > 0) &&
-                  head() - onCrossfade == stepsOnFadeIn && stepsOnFadeIn <= 1 && gradedOnCrossfade == gradedOnFadeIn &&
+                  head() - onCrossfade == stepsOnFadeIn && gradedOnCrossfade == gradedOnFadeIn &&
                   gradedOnCrossfade[2] == fadesBefore[2] && gradedOnCrossfade[3] == fadesBefore[3],
               "a sharing chosen on Fade In, then Done on the Crossfade tab: the fades in shared as from the Fade In "
               "tab, at their own length, no fade out touched");
