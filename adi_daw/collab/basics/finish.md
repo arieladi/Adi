@@ -241,3 +241,5 @@ For A1.8 the final PFFFT benchmark measured per-thread CPU time over 256 calls p
 A1.2 SampleTile `e30ae7e96` is ready. PR requested at `8d7f5ebac`. The local strict GCC Pd-enabled shell passed all 6,866 checks in 90.54 seconds, including the Pd-only OneShot fixture for zero parameter events on a click and a one-pixel slip, and exactly one Begin and End on a real drag.
 
 The strict GCC Pd-enabled window spectrum suite passed all 628 checks at `a6dffbe02`, including the low-frequency offset and three-tone pointer regressions. The Step 7 Windows and Linux jobs are building and macOS is queued.
+
+The local Pd-enabled shell passed 7,139/7,139 in 101.18 seconds on combined tree `e2fa7830a` from `a6dffbe02` and `f72394906`, with strict GCC. The run includes the numbered fade choice, one-pixel slip and subsequent real drag in the multi-clip fixture. Both macOS jobs have obtained runners. The separate Windows, macOS and Linux Step 7 jobs still need to report their final results.
