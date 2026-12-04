@@ -230,6 +230,7 @@ void ParameterControl::present(const panel::Record &r, double defaultNormalized,
 }
 void ParameterControl::mouseDown(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
+        pressMoved_ = false;
         if (auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent())) {
             panel->parameterReorder_.reset();
             if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && name.getBounds().contains(e.getPosition())) {
@@ -247,10 +248,15 @@ void ParameterControl::mouseDown(const juce::MouseEvent &e) {
     } else if (e.mods.isLeftButtonDown() && isEnabled() && record && !record->missing)
         strip.root.followDeviceAutomation(device, parameter);
 }
+void ParameterControl::mouseDrag(const juce::MouseEvent &e) {
+    if (e.eventComponent == this)
+        pressMoved_ = pressMoved_ || movedPastSlop(e);
+}
 void ParameterControl::mouseUp(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
         if (auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent())) {
-            const bool click = !movedPastSlop(e);
+            // A press that moved past the shared threshold and came back is still a drag, not a click.
+            const bool click = !pressMoved_ && !movedPastSlop(e);
             panel->endParameterReorder(parameter, e.getEventRelativeTo(panel).getPosition(), click,
                                        click && name.getBounds().contains(e.getPosition()));
         }

@@ -46,6 +46,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     bool returnToDefault();
     // The parameter's automation commands, from the control or its labels.
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     juce::PopupMenu menuItems();
@@ -64,6 +65,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
                         juce::String readout = {}, std::function<void()> choose = {});
 
   private:
+    bool pressMoved_ = false; // a press on the control has moved past the shared drag threshold
     bool gesture(engine::ParamEventKind, double);
     bool setOnce(double);
     void openValueEntry(juce::juce_wchar);
