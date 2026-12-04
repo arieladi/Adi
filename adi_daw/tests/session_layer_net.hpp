@@ -10,6 +10,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -48,9 +49,17 @@ public:
         if (failed_) throw std::runtime_error("the session-layer authorizer could not record a touch");
         return touched_;
     }
+    /// The exact accesses of one phase, e.g. "read session_state key" or
+    /// "delete session_state". A phase that only runs the Arm cleanup can be
+    /// excused for that statement alone instead of for the whole table.
+    [[nodiscard]] std::set<std::string> touches(const std::string& phase) const {
+        if (failed_) throw std::runtime_error("the session-layer authorizer could not record a touch");
+        const auto found = detailed_.find(phase);
+        return found == detailed_.end() ? std::set<std::string>{} : found->second;
+    }
 
 private:
-    static int callback(void* self, int action, const char* first, const char*, const char*,
+    static int callback(void* self, int action, const char* first, const char* second, const char*,
                         const char*) noexcept {
         auto& net = *static_cast<SessionLayerNet*>(self);
         if (!net.armed_ || !first) return SQLITE_OK;
@@ -59,6 +68,7 @@ private:
             return SQLITE_OK;
         const std::string_view table(first);
         if (table == "session_state" || table == "ui_view" || table == "window_state") {
+            std::string detail;
             if (action == SQLITE_READ) {
                 ++net.reads_;
                 if (net.access_ == Access::writesOnly) return SQLITE_OK;
@@ -66,11 +76,17 @@ private:
                     --net.excused_;
                     return SQLITE_OK;
                 }
+                detail = "read " + std::string(first) + " " + (second ? second : "");
             } else {
                 net.excused_ = 0; // excused reads only lead
+                const char* verb = action == SQLITE_INSERT ? "insert " :
+                                   action == SQLITE_UPDATE ? "update " : "delete ";
+                detail = verb + std::string(first);
+                if (action == SQLITE_UPDATE && second) detail += std::string(" ") + second;
             }
             try {
                 net.touched_.insert(net.current_ + " -> " + first);
+                net.detailed_[net.current_].insert(std::move(detail));
             } catch (...) {
                 net.failed_ = true;
                 return SQLITE_DENY;
@@ -86,6 +102,7 @@ private:
     bool armed_ = false;
     bool failed_ = false;
     std::set<std::string> touched_;
+    std::map<std::string, std::set<std::string>> detailed_;
 };
 
 } // namespace adi::test
