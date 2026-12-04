@@ -110,6 +110,22 @@ Without the UI running, I cannot verify whether the live mappings actually go st
 
 ---
 
+## Summary
+
+**Completed verification (no fixes needed):**
+- Item 1: Sub-tick loop passes correctly use time_base=1 ✓
+- Item 3: POSIX rollback correctly uses device+inode ✓  
+- Item 4: Skipped input message is correctly reachable ✓
+
+**Needs further work:**
+- Item 2: MIDI mappings after undo - requires UI testing
+- Item 5: Weak test assertions - requires code fix
+- Item 6-8: Not yet investigated
+
+**For win:** Items 2, 5, 6, 7, 8 need attention. Items 1, 3, 4 verified as correct with no fixes needed.
+
+---
+
 ## For win
 
 (Questions and items to be parked here)
