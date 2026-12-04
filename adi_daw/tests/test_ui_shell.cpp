@@ -22177,10 +22177,10 @@ void panelFocusAndOverflow(AppCommands &commands, const std::filesystem::path &d
     const juce::Point<int> overflowPoint{8, bottom - 10};
     for (std::int64_t track = 2; track <= 5; ++track)
         geometry.resizeTrack(track, 220);
-    check(geometry.tracksHeight(root.reader()) > bottom && renderedPixel(canvas, overflowPoint) == look::frame,
-          "SC-91: a badge appears immediately above the pinned foot while tracks continue below");
-    geometry.scrollY = geometry.tracksHeight(root.reader()) - bottom;
-    check(renderedPixel(canvas, overflowPoint) != look::frame, "SC-91: the badge disappears at the last track");
+    // The director, 4 December: no "more tracks below" arrow over the lanes; as in Live, the scroll
+    // bar shows that more tracks lie below.
+    check(geometry.tracksHeight(root.reader()) > bottom && renderedPixel(canvas, overflowPoint) != look::frame,
+          "no arrow badge above the pinned foot while tracks continue below");
 }
 void arrangementClipColour(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
