@@ -26963,6 +26963,56 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     check(root.setTrackAudioOutput(4, 1) && output(4) == 1 && !output(5) &&
               root.current()->findTrack(9)->parent == 8,
           "SC-261: choosing an unselected track changes only that track and keeps the grouped return");
+
+    const auto stripFor = [&](std::int64_t trackId) -> MixerStrip * {
+        const auto &strips = root.mixer.strips();
+        const auto found = std::ranges::find_if(strips, [trackId](const auto &strip) {
+            return strip->track() == trackId;
+        });
+        return found != strips.end() ? found->get() : nullptr;
+    };
+    const auto hasSource = [&](const juce::PopupMenu &menu, std::int64_t sourceId) {
+        const auto *source = root.reader().findTrack(sourceId);
+        if (!source)
+            return false;
+        const auto name = juce::String::fromUTF8(source->name.c_str());
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (item.getItem().subMenu && item.getItem().text == name)
+                return true;
+        return false;
+    };
+    auto *feederBefore = stripFor(10);
+    check(feederBefore && !hasSource(feederBefore->audioInputMenu(), 4),
+          "SC-277: schema 1.24 offers no track Audio From sources");
+
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Track Audio From schema");
+    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    db.exec(sql);
+    // Track 10 feeds track 5 through Audio To. Add a monitor tap from track 5 to track 4.
+    const bool tapped = root.setTrackAudioInput(4, rows::TrackAudioInput{5, engine::Tap::PostMixer});
+    check(tapped, "SC-277: the staged project taps a track that already receives an Audio To route");
+    if (tapped) {
+        root.frame();
+        const auto outputChoices = root.audioOutputChoices(4);
+        check(std::ranges::find(outputChoices, 5) == outputChoices.end() &&
+                  std::ranges::find(outputChoices, 10) == outputChoices.end() &&
+                  std::ranges::find(outputChoices, 1) != outputChoices.end(),
+              "SC-277: Audio To omits direct and indirect monitor feedback and still offers Main");
+        if (auto *feeder = stripFor(10)) {
+            const auto menu = feeder->audioInputMenu();
+            check(!hasSource(menu, 4) && !hasSource(menu, 5) && hasSource(menu, 9),
+                  "SC-277: Audio From omits downstream tracks and offers an unrelated source");
+        } else {
+            check(false, "SC-277: the Audio From menu is available on the feeder's mixer strip");
+        }
+        const auto journalHead = OpJournal(document->store()).headSeq();
+        const bool outputRefused = !root.setTrackAudioOutput(4, 10);
+        const bool inputRefused = !root.setTrackAudioInput(10, rows::TrackAudioInput{4, engine::Tap::PostMixer});
+        check(outputRefused && inputRefused && OpJournal(document->store()).headSeq() == journalHead,
+              "SC-277: stale Audio To and Audio From actions that would cause feedback write no Undo entry");
+    }
     document->release();
 }
 

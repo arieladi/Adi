@@ -1140,9 +1140,10 @@ juce::PopupMenu MixerStrip::audioInputMenu(bool tapOnly) {
         if (safe)
             safe->panel_.root.setAudioInput(id, kResamplingInput);
     });
-    if (hasTrackAudioInputStorage(panel_.root.editStore())) {
+    const auto trackChoices = panel_.root.trackAudioInputChoices(track_);
+    if (!trackChoices.empty()) {
         for (const auto &source : panel_.root.reader().tracks()) {
-            if (!source || source->id == track_ || !supportsTrackAudioInputSource(source->kind)) continue;
+            if (!source || !std::ranges::binary_search(trackChoices, source->id)) continue;
             menu.addSubMenu(juce::String::fromUTF8(source->name.c_str()), taps(source->id), true, nullptr,
                             track->audioInput && track->audioInput->sourceTrack == source->id);
         }

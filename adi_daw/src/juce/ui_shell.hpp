@@ -1013,6 +1013,7 @@ class AdiRootComponent final : public juce::Component,
     // An empty mode restores each affected track's own default.
     bool setMonitor(std::int64_t id, std::optional<Monitor> mode);
     std::vector<std::int64_t> audioOutputChoices(std::int64_t track) const;
+    std::vector<std::int64_t> trackAudioInputChoices(std::int64_t track) const;
     bool setTrackAudioOutput(std::int64_t track, std::int64_t destination);
     bool setTrackAudioOutputMode(std::int64_t track, rows::TrackAudioOutputMode);
     bool setTrackAudioInput(std::int64_t track, rows::TrackAudioInput);
