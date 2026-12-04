@@ -2951,6 +2951,7 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
             return;
         }
         dragging_ = hit;
+        pointAtPress_ = curve[*hit];
         return;
     }
     if (hit || std::abs(e.position.y - lineY(e.position.x)) > 5.f)
@@ -2978,11 +2979,13 @@ void FadeEditorPanel::mouseDown(const juce::MouseEvent &e) {
         curve[*dragging_].tension = tensionFrom_ + step;
         bendSign_ = (valueAt(at) - plain) * step >= 0. ? 1. : -1.;
         curve[*dragging_].tension = tensionFrom_;
+        pointAtPress_ = curve[*dragging_];
         return;
     }
     const auto index = after - curve.begin();
     curve.insert(after, {at, std::clamp(valueAt(at), 0., 1.), curve[static_cast<std::size_t>(index) - 1].tension});
     dragging_ = static_cast<std::size_t>(index);
+    pointAtPress_ = curve[*dragging_];
     shapeChanged();
 }
 void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
@@ -3020,8 +3023,24 @@ void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
         point.position = std::clamp(positionAt(e.position.x), low, high);
         point.gain = std::clamp(1. - static_cast<double>((e.position.y - area.getY() - 8.f) / (area.getHeight() - 16.f)), 0., 1.);
     }
-    if (point != before)
-        shapeChanged(); // only a real change marks the curve (and a crossfade) as touched
+    // Back where it was pressed, or within rounding of where the point was (the screen's float y gives the gain
+    // back only to about 1e-9): the point exactly as it was.
+    const auto alike = [](double one, double other) { return std::abs(one - other) < 1e-6; };
+    if (e.position.getDistanceFrom(e.mouseDownPosition) < .5f ||
+        (alike(point.position, pointAtPress_.position) && alike(point.gain, pointAtPress_.gain) &&
+         alike(point.tension, pointAtPress_.tension)))
+        point = pointAtPress_;
+    if (point == before)
+        return;
+    // Only a real change marks the curve chosen (or the crossfade touched): a drag that ends where it began
+    // leaves the mark as it was at the press.
+    markShapeChanged();
+    if (crossfade_)
+        crossTouched_ = touchedAtPress_ || curve != shapeAtPress_ ||
+                        (outInHand_ ? crossIn_ : crossOut_) != otherAtPress_;
+    else
+        shapeChosen_ = chosenAtPress_ || curve != shapeAtPress_;
+    syncBend();
 }
 void FadeEditorPanel::mouseUp(const juce::MouseEvent &) {
     dragging_.reset();

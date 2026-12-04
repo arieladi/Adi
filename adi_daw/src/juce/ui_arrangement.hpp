@@ -1101,6 +1101,7 @@ class FadeEditorPanel final : public juce::Component {
     std::optional<std::int64_t> slidingFrom_;
     float slideX_ = 0;
     engine::FadeShape shapeAtPress_, otherAtPress_;
+    engine::FadeShapePoint pointAtPress_{}; // the point in hand as the press left it (added, if the press added it)
     bool touchedAtPress_ = false, chosenAtPress_ = false;
     bool pastSlop_ = false; // the press has moved past the shared drag threshold (latched until the next press)
     double tensionFrom_ = 0, bendSign_ = 1;

@@ -25059,6 +25059,46 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
             }
             check(editor->done() && smoothAsItWas(), "Mirror off and on again, then Done: nothing written");
         }
+        // A drag that ends where it began changes nothing and marks nothing chosen (Gemini 2.1): a point of the
+        // crossfade, and of one clip's own fade in, dragged away and back to where it was pressed (the screen's
+        // float y would give its level back only to about 1e-9); an Alt-bend up and back on a clip with no fade
+        // in, which Done would otherwise refuse as a curve chosen for no fade.
+        const auto awayAndBack = [&](juce::Point<float> grip, juce::ModifierKeys mods) {
+            editor->mouseDown(pressAt(*editor, grip, mods));
+            editor->mouseDrag(dragAt(*editor, grip, grip + juce::Point<float>{12.f, -30.f}, mods));
+            const auto away = editor->shape();
+            editor->mouseDrag(dragAt(*editor, grip, grip, mods));
+            editor->mouseUp(dragAt(*editor, grip, grip));
+            return away;
+        };
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            const auto curveIn = editor->crossfadeShape(true);
+            const auto away = awayAndBack(editor->crossfadePoint(true, curveIn[3]), left);
+            check(away != curveIn && editor->crossfadeShape(true) == curveIn && editor->done() && smoothAsItWas(),
+                  "a crossfade point dragged away and back: the curve as it was, Done writes nothing");
+        }
+        root.arrangement.showFadeEditor({smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            const auto curveIn = editor->shape();
+            const auto away = curveIn.size() > 4 ? awayAndBack(editor->pointOnScreen(curveIn[4]), left) : curveIn;
+            check(curveIn.size() > 4 && away != curveIn && editor->shape() == curveIn && editor->done() && smoothAsItWas(),
+                  "one clip's fade-in point dragged away and back: the curve as it was, Done writes nothing");
+        }
+        root.arrangement.showFadeEditor({smoothFirst}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            const auto curveIn = editor->shape();
+            const auto area = editor->curveArea();
+            // Off any point the curve may have (a curve of points has one at the middle): a stretch to bend.
+            const float middleX = area.getX() + area.getWidth() * .45f;
+            const auto away = awayAndBack({middleX, editor->lineY(middleX)}, left.withFlags(juce::ModifierKeys::altModifier));
+            check(fadeHandles(node(smoothFirst), true).peakTicks == 0 && away != curveIn && editor->shape() == curveIn &&
+                      editor->done() && smoothAsItWas(),
+                  "an Alt-bend up and back on a clip with no fade in: nothing chosen, Done closes and writes nothing");
+        }
     } else {
         check(false, "place the smooth pair");
     }
