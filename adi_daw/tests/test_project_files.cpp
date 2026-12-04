@@ -14,6 +14,7 @@
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 #include <array>
 #include <algorithm>
 #include <chrono>
@@ -577,14 +578,16 @@ void backupWhileEditsAreWritten() {
         const auto plain = fixture.target("plain-copy", "Plain.adi");
         std::ifstream in(fixture.source, std::ios::binary);
         std::ofstream(plain, std::ios::binary) << in.rdbuf();
-        // Even the fixture's project row, or its tables, may still be in the write-ahead file only: no row,
-        // no table or no readable database is a miss too.
-        bool missed = true;
+        // Even the fixture's project row, or its tables, may still be in the write-ahead file only: no row
+        // or no project table is a miss too. Any other SQLite failure is a real one.
+        bool missed = false;
         try {
             SQLite::Database copy(media::pathUtf8(plain), SQLite::OPEN_READWRITE);
             SQLite::Statement name(copy, "SELECT name FROM project");
             missed = !name.executeStep() || name.getColumn(0).getString() != "Before the backup";
-        } catch (const SQLite::Exception&) {
+        } catch (const SQLite::Exception& error) {
+            missed = error.getErrorCode() == SQLITE_ERROR &&
+                     std::string_view(error.what()).find("no such table: project") != std::string_view::npos;
         }
         check(missed, "backup while editing: a plain copy of the open project's file misses the newest edit");
     }
