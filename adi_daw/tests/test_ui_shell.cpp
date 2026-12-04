@@ -24340,10 +24340,20 @@ void clipVolumeCurveManyClips(AppCommands &commands, const std::filesystem::path
         check(handle.has_value(), "the first clip's fade-in square is shown");
         if (handle) {
             const auto before = head();
+            const auto slip = handle->translated(1.f, 0.f);
+            canvas.mouseDown(pressAt(canvas, *handle, left));
+            canvas.mouseDrag(dragAt(canvas, *handle, slip, left, 400));
+            const auto statusBefore = root.error();
+            check(canvas.keyPressed(juce::KeyPress('5')) && !canvas.fadeDragChooser() && root.error() == statusBefore,
+                  "key 5 on a held fade handle before the drag threshold starts no preview");
+            canvas.mouseUp(dragAt(canvas, *handle, slip, {}, 400));
+            root.frame();
+            check(head() == before && noFades(), "a numbered fade choice with a one-pixel slip writes no Undo step");
+
             const juce::Point<float> to{static_cast<float>(lanes.x(half)), handle->y};
             canvas.mouseDown(pressAt(canvas, *handle, left));
+            check(canvas.keyPressed(juce::KeyPress('5')), "key 5 remembers To the next clip before the drag starts");
             canvas.mouseDrag(dragAt(canvas, *handle, to, left));
-            check(canvas.keyPressed(juce::KeyPress('5')), "key 5 picks To the next clip");
             const auto chooser = canvas.fadeDragChooser();
             check(chooser && chooser->relation == FadeRelation::ToNextClip && chooser->picked && chooser->count == 2 &&
                       chooser->text.contains("Fade in") && root.error() == "2 clips will change",

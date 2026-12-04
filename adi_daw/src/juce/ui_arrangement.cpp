@@ -7963,7 +7963,7 @@ clip_edit::FadeRelation ArrangementCanvas::heldFadeRelation() const noexcept {
     return fadeDragPicked_.value_or(clip_edit::fadeDragRelation(fadeDragShift_, shiftFadeRelation_));
 }
 void ArrangementCanvas::planHeldFadeDrag() {
-    if (!fadeDrag_ || fadeDragCancelled_)
+    if (!fadeDrag_ || fadeDragCancelled_ || !fadeDragMoved_)
         return;
     const auto at = fadeDragAtTick_;
     const bool leftward = juce::roundToInt(fadeDragPointer_.x) < fadeFromX_;
