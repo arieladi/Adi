@@ -15,11 +15,47 @@ namespace adi::ui {
 namespace {
 using G = BarItem::Glyph;
 enum class VolumeTarget { Metronome, Cue };
+// The level row's typed field. While it has the keyboard itself (a click into it gives it that), Return keeps
+// the value and Escape leaves it; losing the keyboard leaves it too, keeping the old value, as a value
+// slider's typed entry does. JUCE's own onReturnKey and onFocusLost arrive later as posted messages; these
+// act at once, as the row's own keys do.
+class LevelEntry final : public juce::TextEditor {
+  public:
+    std::function<void()> onKeep, onLeave;
+    bool keyPressed(const juce::KeyPress &key) override {
+        if (key == juce::KeyPress::returnKey || key == juce::KeyPress::escapeKey) {
+            if (const auto act = key == juce::KeyPress::returnKey ? onKeep : onLeave)
+                act();
+            return true;
+        }
+        return juce::TextEditor::keyPressed(key);
+    }
+    void focusGained(FocusChangeType cause) override {
+        juce::TextEditor::focusGained(cause);
+        keys_ = true;
+    }
+    void focusLost(FocusChangeType cause) override {
+        keys_ = false;
+        juce::TextEditor::focusLost(cause);
+        if (isVisible() && onLeave)
+            onLeave();
+    }
+    void visibilityChanged() override {
+        juce::TextEditor::visibilityChanged();
+        if (!isVisible())
+            keys_ = false; // a hidden field holds no keys, and opens again without them
+    }
+    // The field has the keyboard itself (a click into it gave it that).
+    bool holdsKeys() const noexcept { return keys_; }
+
+  private:
+    bool keys_ = false;
+};
 // A level row of the Metronome menu: the Metronome level or Cue Volume. Its value is dragged, stepped or typed
 // in the row itself, as Live does; the menu stays open and no other window opens. The menu's window takes no
 // keyboard focus, so it hands the row the keys while the row is highlighted, and the row passes them on to
 // its own field while a value is being typed.
-class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
+class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, private juce::Timer {
   public:
     MetronomeVolumeRow(AdiRootComponent &root, VolumeTarget target, double level)
         : CustomComponent(false), shown_(level), steps_(target == VolumeTarget::Metronome) {
@@ -68,6 +104,8 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
         entry_.setJustification(juce::Justification::centred);
         entry_.setIndents(4, 2);
         entry_.setFont(look::font(look::fontBody));
+        entry_.onKeep = [this] { finishEntry(); };
+        entry_.onLeave = [this] { leaveEntry(); };
         addAndMakeVisible(label_);
         addAndMakeVisible(slider_);
         addChildComponent(entry_);
@@ -87,7 +125,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
             if (code == juce::KeyPress::returnKey)
                 finishEntry();
             else if (code == juce::KeyPress::escapeKey)
-                entry_.setVisible(false);
+                leaveEntry();
             else
                 (void)entry_.keyPressed(key);
             return true;
@@ -115,6 +153,24 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
             entry_.selectAll();
         else
             entry_.moveCaretToEnd();
+        // The menu moves its highlight to another row as the pointer goes there, and then hands that row
+        // the keys: the field leaves, as it does on losing the keyboard, rather than staying open here. A
+        // field that has the keyboard itself keeps it, and stays, until it loses the keyboard.
+        highlightSeen_ = isItemHighlighted();
+        startTimer(50);
+    }
+    void leaveEntry() {
+        stopTimer();
+        entry_.setVisible(false);
+    }
+    void timerCallback() override {
+        if (!entry_.isVisible()) {
+            stopTimer();
+        } else if (isItemHighlighted()) {
+            highlightSeen_ = true;
+        } else if (highlightSeen_ && !entry_.holdsKeys()) {
+            leaveEntry();
+        }
     }
     void finishEntry() {
         auto input = entry_.getText().trim();
@@ -130,13 +186,14 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent {
             entry_.selectAll();
             return;
         }
-        entry_.setVisible(false);
+        leaveEntry();
         slider_.setValue(value, juce::dontSendNotification);
         shown_ = slider_.getValue();
     }
     juce::Label label_;
     ValueSlider slider_;
-    juce::TextEditor entry_;
+    LevelEntry entry_;
+    bool highlightSeen_ = false; // the row has been highlighted since its field opened
     std::function<bool(double, bool)> write_;
     double floor_ = 0., ceiling_ = 0.;
     double shown_;

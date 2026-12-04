@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_clip_controller.hpp"
 #include "ui_clipview.hpp"
+#include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
 #include "adi/controller_lanes.hpp"
@@ -366,6 +367,7 @@ void ClipControllerEditor::mouseDown(const juce::MouseEvent& e) {
     focusIfShowing(*this);
     cancelGesture();
     pressed_ = e.position;
+    pressMoved_ = false;
     const auto* point = pointAt(pressed_);
     selected_ = point ? point->id : 0;
     if (e.mods.isPopupMenu()) {
@@ -391,7 +393,9 @@ void ClipControllerEditor::mouseDown(const juce::MouseEvent& e) {
     repaint();
 }
 void ClipControllerEditor::mouseDrag(const juce::MouseEvent& e) {
-    if (gesture_) {
+    // A point follows the pointer once it has really moved: a click on one with a slip of a pixel moves nothing.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (gesture_ && pressMoved_) {
         gesture_ = at(*gesture_, e);
         repaint();
     }
@@ -399,7 +403,7 @@ void ClipControllerEditor::mouseDrag(const juce::MouseEvent& e) {
 void ClipControllerEditor::mouseUp(const juce::MouseEvent& e) {
     if (!gesture_ || !clip_)
         return;
-    const bool moved = e.position != pressed_;
+    const bool moved = pressMoved_ || movedPastSlop(e);
     auto point = moved ? at(*gesture_, e) : *gesture_;
     const auto head = gestureHead_;
     cancelGesture();

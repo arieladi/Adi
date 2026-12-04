@@ -49,6 +49,7 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
   private:
     ArrangementView &view;
     juce::Point<float> last;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
 };
 // The title bar's own editor for Rename: Enter commits, Esc cancels, Tab commits
 // and moves on to the next track's title (Shift+Tab, the previous), as Live.
@@ -133,6 +134,10 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     BracePart brace_ = BracePart::None;
     std::int64_t braceGrab_ = 0;
     LoopRange braceFrom_, braceTo_;
+    // The press has moved past the shared drag threshold (movedPastSlop): a locator, the brace or a
+    // marker moves only then, and a press that never did is a click, however long it was held.
+    bool pressMoved_ = false;
+    bool pressMoved(const juce::MouseEvent &e) noexcept { return pressMoved_ = pressMoved_ || movedPastSlop(e); }
 };
 // The beat-time ruler (Live 12 manual 6.1): bars-beats-sixteenths; drag sideways
 // scrolls, vertically zooms; a double-click zooms to the selection, or out to the
@@ -154,6 +159,7 @@ class TimelineRuler final : public juce::Component, public juce::SettableTooltip
     std::int64_t tempoPosition(const juce::MouseEvent &) const;
     ArrangementView &view;
     juce::Point<float> last;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::int64_t tempoEditing_ = 0;
     bool tempoMenuPressed_ = false;
 };
@@ -259,6 +265,7 @@ class TrackHeaderList final : public juce::Component,
     // without a drag (Live keeps the selection for the drag).
     std::int64_t moveId_ = 0;
     bool moving_ = false, movingReturn_ = false;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::int64_t selectOnUp_ = 0;
     // Whether the press was on a fold switch, which does all it does on the press: its release keeps
     // what the Status Bar says.
@@ -505,6 +512,10 @@ class ArrangementCanvas final : public juce::Component,
     bool curvePress_ = false;
     bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
     bool clipMoveStarted_ = false; // a clip press has moved past the drag threshold: the clips follow
+    // The press has moved past the shared drag threshold (movedPastSlop) at some point: from then on it is
+    // a drag, and a press that never did is a click, however long it was held.
+    bool pressMoved_ = false;
+    bool pressMoved(const juce::MouseEvent &e) noexcept { return pressMoved_ = pressMoved_ || movedPastSlop(e); }
     // The point the last click on the line added, while nothing has been committed since: the second
     // click of a double-click there takes it back instead of deleting it as a second step.
     struct CurveAdd {
@@ -1375,5 +1386,6 @@ class ArrangementView final : public juce::Component {
     [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
     std::optional<float> elapsedTimeRulerDragX_;
+    bool elapsedTimeRulerMoved_ = false; // past the shared drag threshold (movedPastSlop)
 };
 } // namespace adi::ui

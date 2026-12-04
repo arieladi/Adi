@@ -483,7 +483,8 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                 ? std::optional<engine::CurveSlice>(sliceAt(envelope,i)) : std::nullopt;
             incoming.push_back({point,slice});
         }
-        if(transformValues)
+        if(transformValues) {
+            const auto playedFloor=automation::laneFloor(*lane);
             for(std::size_t i=0;i+1<incoming.size();++i) {
                 auto& outgoing=incoming[i];
                 if(!outgoing.slice)continue;
@@ -496,11 +497,37 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                     continue;
                 }
                 // Preserve the normalized bend over the retained source domain,
-                // fitting its two values to the transformed adjacent knots.
-                const auto difference=(incoming[i+1].point.value-outgoing.point.value)/(last-first);
-                slice.sourceFirst=outgoing.point.value-difference*first;
-                slice.sourceLast=slice.sourceFirst+difference;
+                // fitting its two values to the transformed adjacent knots as
+                // every reader plays them (SPEC §6.3.3): between a knot on a
+                // fader's floor and one above it, the segment runs from the floor.
+                auto from=outgoing.point.value,to=incoming[i+1].point.value;
+                if((from>playedFloor)!=(to>playedFloor)) {
+                    from=std::max(from,playedFloor);
+                    to=std::max(to,playedFloor);
+                }
+                const auto difference=(to-from)/(last-first);
+                // Each source value from its own knot, so a slice ending at the
+                // segment's end (last==1) or starting at its start (first==0)
+                // keeps that knot's value exactly, the floor included.
+                auto sourceFirst=from-difference*first;
+                auto sourceLast=to+difference*(1-last);
+                // Readers lift a source value under the floor to the floor when
+                // the other is above it. Only a pair that the lift leaves alone
+                // (to rounding) plays the fitted line; otherwise the segment
+                // keeps its shape between the two knots without a slice.
+                if((sourceFirst>playedFloor)!=(sourceLast>playedFloor)) {
+                    auto& lower=sourceFirst<sourceLast?sourceFirst:sourceLast;
+                    const auto tolerance=1e-9*std::max({1.,std::abs(from),std::abs(to)});
+                    if(!(std::abs(lower-playedFloor)<=tolerance)) {
+                        outgoing.slice.reset();
+                        continue;
+                    }
+                    lower=playedFloor;
+                }
+                slice.sourceFirst=sourceFirst;
+                slice.sourceLast=sourceLast;
             }
+        }
 
         const auto begin=std::min(sourceBegin,destinationBegin);
         const auto end=std::max(sourceEnd,destinationEnd);

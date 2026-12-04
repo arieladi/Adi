@@ -53,6 +53,7 @@ private:
     std::optional<controllers::Point> gesture_;
     std::optional<std::int64_t> gestureHead_;
     juce::Point<float> pressed_;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
 };
 
 } // namespace adi::ui

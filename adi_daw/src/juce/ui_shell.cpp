@@ -1633,7 +1633,7 @@ void StatusBar::mouseDrag(const juce::MouseEvent &e) {
     if (e.eventComponent != &clipToggle || !root_.state().clipView)
         return;
     const auto at = e.getPosition();
-    if (!selectorDragged_ && at.getDistanceFrom(selectorLast_) < 3)
+    if (!selectorDragged_ && !movedPastSlop(e))
         return;
     selectorDragged_ = true;
     const double width = std::max(1, secondField().reduced(5, 4).getWidth());
@@ -2680,7 +2680,7 @@ void AdiRootComponent::mouseDown(const juce::MouseEvent &e) {
 }
 void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(infoPressed_, false) && infoArea_.contains(e.getPosition()) &&
-        !e.mouseWasDraggedSinceMouseDown() && (state_.mixView || setMixView(true, state_.mixViewDetached)))
+        !movedPastSlop(e) && (state_.mixView || setMixView(true, state_.mixViewDetached)))
         chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
 }
 void AdiRootComponent::paintOverChildren(juce::Graphics &g) {

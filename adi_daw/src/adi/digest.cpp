@@ -7,6 +7,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <set>
 
@@ -98,12 +99,12 @@ std::uint64_t fnv1a(const std::string& s) {
     return h;
 }
 
-}  // namespace
+std::atomic<std::uint64_t> snapshotDigests{0};
 
-std::vector<std::string> digestedTables(const Store& s) {
+std::vector<std::string> listTables(SQLite::Database& db, bool strict) {
     std::vector<std::string> out;
     try {
-        SQLite::Statement st(const_cast<SQLite::Database&>(s.db()),
+        SQLite::Statement st(db,
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name");
         while (st.executeStep()) {
@@ -111,20 +112,22 @@ std::vector<std::string> digestedTables(const Store& s) {
             if (!kExcluded.count(n)) out.push_back(n);
         }
     } catch (const std::exception&) {
+        if (strict) throw;
+        out.clear();
     }
     return out;
 }
 
-Digest digestProject(const Store& s) {
+// Strict: a table that cannot be read throws instead of being left out.
+Digest digestTables(SQLite::Database& db, bool strict) {
     Digest d;
-    auto& db = const_cast<SQLite::Database&>(s.db());
-
-    for (const auto& table : digestedTables(s)) {
+    for (const auto& table : listTables(db, strict)) {
         std::vector<std::string> columns;
         try {
             SQLite::Statement ti(db, "PRAGMA table_info(\"" + table + "\")");
             while (ti.executeStep()) columns.push_back(ti.getColumn(1).getString());
         } catch (const std::exception&) {
+            if (strict) throw;
             continue;
         }
         if (columns.empty()) continue;
@@ -149,6 +152,7 @@ Digest digestProject(const Store& s) {
                 rows.push_back(std::move(row));
             }
         } catch (const std::exception&) {
+            if (strict) throw;
             continue;
         }
 
@@ -171,6 +175,44 @@ Digest digestProject(const Store& s) {
     std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(fnv1a(d.text)));
     d.fingerprint = buf;
     return d;
+}
+
+}  // namespace
+
+std::vector<std::string> digestedTables(const Store& s) {
+    return listTables(const_cast<SQLite::Database&>(s.db()), false);
+}
+
+Digest digestProject(const Store& s) {
+    return digestTables(const_cast<SQLite::Database&>(s.db()), false);
+}
+
+ProjectSnapshotDigest digestProjectSnapshot(const Store& s) {
+    auto& db = const_cast<SQLite::Database&>(s.db());
+    snapshotDigests.fetch_add(1, std::memory_order_relaxed);
+    // A savepoint outside a transaction is a deferred BEGIN; inside one it
+    // nests. Its first read pins one snapshot for the version and every table.
+    db.exec("SAVEPOINT adi_digest_snapshot");
+    try {
+        (void)db.execAndGet("SELECT count(*) FROM sqlite_master").getInt64(); // start the read transaction
+        ProjectSnapshotDigest out;
+        out.dataVersion = db.execAndGet("PRAGMA main.data_version").getInt64();
+        out.digest = digestTables(db, true);
+        db.exec("RELEASE adi_digest_snapshot");
+        return out;
+    } catch (...) {
+        try {
+            db.exec("ROLLBACK TO adi_digest_snapshot");
+            db.exec("RELEASE adi_digest_snapshot");
+        } catch (...) {
+            // The original failure is the one to report.
+        }
+        throw;
+    }
+}
+
+std::uint64_t projectSnapshotDigestsTaken() noexcept {
+    return snapshotDigests.load(std::memory_order_relaxed);
 }
 
 }  // namespace adi
