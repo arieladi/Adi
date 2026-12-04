@@ -165,3 +165,5 @@ Reviewed Gemini section B at `45f1752e` against the original Finish 2 head `7c4c
 | B2.2, SC-505 | `416eff8a3` | Echo checks the duration before calculating a note division, preserves unit values such as 1/60 and formats multi-numerator values such as 3/16. Pd declarations clamp all three Sync controls to positive values. The fraction display was a reproducible defect. The Pd device run is underway. |
 
 Production remains at 1.24. When 1.31 is activated in the reserved order, carry the staged marker seed into the canonical schema for new projects. The staged upgrade writes the marker inside the same transaction as the routing DDL.
+
+SC-505 passed 14/14 strict GCC focused checks against the patched host with the native Pd backend. The probe covers all three Echo Sync readouts, the 1/60 endpoint and a 3/16 value. This is the focused proof for `416eff8a3`. [Exact-head DAW CI](https://github.com/arieladi/Adi/actions/runs/47331452967) · [Exact-head Step 7](https://github.com/arieladi/Adi/actions/runs/47331452961)
