@@ -243,3 +243,7 @@ A1.2 SampleTile `e30ae7e96` is ready. PR requested at `8d7f5ebac`. The local str
 The strict GCC Pd-enabled window spectrum suite passed all 628 checks at `a6dffbe02`, including the low-frequency offset and three-tone pointer regressions. The Step 7 Windows and Linux jobs are building and macOS is queued.
 
 The local Pd-enabled shell passed 7,139/7,139 in 101.18 seconds on combined tree `e2fa7830a` from `a6dffbe02` and `f72394906`, with strict GCC. The run includes the numbered fade choice, one-pixel slip and subsequent real drag in the multi-clip fixture. Both macOS jobs have obtained runners. The separate Windows, macOS and Linux Step 7 jobs still need to report their final results.
+
+### For win
+
+I checked the active Mac-test landing stack #870 at `a292e3fed`. If it lands first, `a6dffbe02` has one header conflict in `ui_shell.hpp`. Keep #870's Info box single-click reset and double-click Analysis behavior, plus the audit's `mouseDrag` declaration and latch. The implementations already merge cleanly. In the combined shell fixture, the excursion back to the press must check `infoView.frozen()` as well as the closed Mix View. Under the new click behavior a spurious reset would otherwise pass the existing assertion. `f72394906` merges cleanly with #870. Finish 2 still has only the same schema docstring conflict. [Mac-test landing stack](https://github.com/arieladi/Adi/pull/870)
