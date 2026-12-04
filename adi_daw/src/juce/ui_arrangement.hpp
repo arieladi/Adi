@@ -1373,6 +1373,17 @@ class ArrangementView final : public juce::Component {
     // folded groups leave out; a group that is gone gives way to the whole project. A new
     // generation with the same rows allocates nothing.
     void applyView();
+    // Auto-zoom's lane, as Bitwig 6 does it: an automation lane chosen by a click on its header or
+    // in it is drawn at the zoom size instead of its track; choosing a track lets it go. The command
+    // is AppCommands::AutoZoom (Shift+Z), which turns Auto-zoom on and off.
+    void selectAutomationLane(std::int64_t track, const AutomationTarget &target);
+    void clearLaneZoom();
+    std::optional<std::pair<std::int64_t, AutomationTarget>> zoomedLane() const { return zoomLane_; }
+    // An automation lane's height as drawn: the zoom size while Auto-zoom enlarges it, else its own.
+    int laneHeight(std::int64_t track, const AutomationTarget &target, int height) const;
+    // Puts the zoomed lane's track and what its zoom adds into the geometry, after a choice or a
+    // change of lanes; a lane that is gone or not shown gives the zoom back to the selected track.
+    void syncLaneZoom();
     // Folding a group hides its children. Folding an ordinary track collapses its row.
     void toggleFold(std::int64_t track);
     // Alt+U (§42.16): every track unfolded.
@@ -1414,6 +1425,7 @@ class ArrangementView final : public juce::Component {
     ValueSlider waveformZoom_;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
+    std::optional<std::pair<std::int64_t, AutomationTarget>> zoomLane_;
     void refreshTree();
     TrackRows trackRows_;
     // What the chosen view and the folded groups leave out, from the tree as it is.

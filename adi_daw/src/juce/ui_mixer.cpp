@@ -2607,9 +2607,9 @@ void MixerPanel::paintOverChildren(juce::Graphics &g) {
     g.setColour(look::separator);
     g.fillRect(0, bottom, 2, getHeight() - bottom);
 }
-TrackHeightButton::TrackHeightButton() : juce::Button("Use Large Track Height") {
-    setTitle("Use Large Track Height");
-    setTooltip("Use Large Track Height: every track at its own height; off, at half of it.");
+TrackHeightButton::TrackHeightButton() : juce::Button("Auto-zoom") {
+    setTitle("Auto-zoom");
+    setTooltip("Auto-zoom (Shift+Z): the selected track or automation lane at the zoom size; resize it to set the size.");
     setClickingTogglesState(false);
     // A view command, reached from the keyboard through the View menu: it takes no focus.
     setWantsKeyboardFocus(false);

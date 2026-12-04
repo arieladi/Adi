@@ -119,6 +119,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         FixedGrid,
         WrapTabNavigation,
         LargeTracks,
+        // Auto-zoom, as Bitwig 6 does it (Shift+Z): the command the strip's button calls.
+        AutoZoom = LargeTracks,
         GroupTracks,
         UngroupTracks,
         ToggleMixView,

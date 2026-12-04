@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/store.hpp"
+#include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/density.hpp"
 #include "adi/ui/midi_input_feed.hpp"
 #include "adi/ui/midi_ports.hpp"
@@ -616,6 +617,13 @@ int main() {
         check(views.save("stack", stack, error) && views.load("stack").mixStackSearch == "Bass" &&
                   views.load("stack").mixStackBaseHeight == 140 && !views.load("other").mixStackBaseHeight,
               "Stack search and row size persist per project window");
+        // A window saved before Auto-zoom, with Bitwig 5's Use Large Track Height off in its place.
+        store->db().exec(R"(INSERT INTO ui_view(scope_kind,scope_id,key,value) VALUES('project',NULL,'shell.old-tracks',
+            '{"version":1,"zoom":1.5,"deviceHeight":196,"docked":true,"panels":[{"id":0,"width":300,"collapsed":false},
+             {"id":1,"width":200,"collapsed":false}],"largeTracks":false}'))");
+        const auto oldTracks = views.load("old-tracks");
+        check(oldTracks.zoom == 1.5 && !oldTracks.autoZoom && oldTracks.zoomHeight == ArrangementGeometry::kDefaultZoomHeight,
+              "a window saved with Use Large Track Height loads whole, Auto-zoom off at the default zoom size");
         store->db().exec(R"(INSERT INTO ui_view(scope_kind,scope_id,key,value) VALUES('project',NULL,'shell.old-stack',
             '{"version":1,"zoom":1.5,"deviceHeight":196,"docked":true,"panels":[{"id":0,"width":300,"collapsed":false},
              {"id":1,"width":200,"collapsed":false}],"mixview.stack.baseHeight":18446744073709551615,
@@ -654,7 +662,8 @@ int main() {
     state.mixerSends = false;
     state.trackOptions = true;
     state.mixerTrackOptions = true;
-    state.largeTracks = false;
+    state.autoZoom = true;
+    state.zoomHeight = 300;
     state.viewGroup = 42;
     state.foldedGroups = {7, 13};
     state.mixView = true;
@@ -707,8 +716,9 @@ int main() {
               !views.load("other").mixerTrackOptions,
           "whether the Track Delay shows is kept per window, the track controls' and the Mixer View's apart, hidden "
           "until shown (Live's Track Options, manual 18.7)");
-    check(!restored.largeTracks && views.load("other").largeTracks,
-          "Use Large Track Height is kept per window, on until switched off");
+    check(restored.autoZoom && restored.zoomHeight == 300 && !views.load("other").autoZoom &&
+              views.load("other").zoomHeight == ArrangementGeometry::kDefaultZoomHeight,
+          "Auto-zoom and its zoom size are kept per window, off until switched on");
     check(restored.viewGroup == 42 && views.load("other").viewGroup == 0,
           "the project view's group is kept per window, the whole project until one is chosen");
     check(restored.foldedGroups == std::set<std::int64_t>{7, 13} && views.load("other").foldedGroups.empty(),

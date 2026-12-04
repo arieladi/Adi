@@ -1489,6 +1489,40 @@ void ArrangementView::chooseView(std::int64_t group) {
     geometry.scrollY = 0;
     changed();
 }
+void ArrangementView::selectAutomationLane(std::int64_t track, const AutomationTarget &target) {
+    geometry.selection.track = track;
+    geometry.selection.toTrack = 0;
+    zoomLane_.emplace(track, target);
+    syncLaneZoom();
+    changed();
+}
+void ArrangementView::clearLaneZoom() {
+    if (!zoomLane_)
+        return;
+    zoomLane_.reset();
+    syncLaneZoom();
+}
+int ArrangementView::laneHeight(std::int64_t track, const AutomationTarget &target, int height) const {
+    return geometry.autoZoom && geometry.zoomedLaneTrack == track && zoomLane_ && zoomLane_->first == track &&
+                   zoomLane_->second == target
+               ? geometry.zoomHeight
+               : height;
+}
+void ArrangementView::syncLaneZoom() {
+    geometry.zoomedLaneTrack = 0;
+    geometry.zoomedLaneExtra = 0;
+    // Another track chosen since (by the keyboard, say): the zoom is the track's again.
+    if (zoomLane_ && zoomLane_->first != geometry.selection.track)
+        zoomLane_.reset();
+    if (!zoomLane_ || !geometry.autoZoom || !root.automationLanesExpanded(zoomLane_->first))
+        return;
+    for (const auto &lane : root.additionalAutomationLanes(zoomLane_->first))
+        if (lane.target == zoomLane_->second) {
+            geometry.zoomedLaneTrack = zoomLane_->first;
+            geometry.zoomedLaneExtra = geometry.zoomHeight - lane.height;
+            return;
+        }
+}
 void ArrangementView::toggleFold(std::int64_t track) {
     if (!tree_.isGroup(track)) {
         if (reader().findTrack(track) == nullptr)
@@ -1689,6 +1723,7 @@ void ArrangementView::paint(juce::Graphics &g) {
     }
 }
 void ArrangementView::frame(bool modelChanged) noexcept {
+    syncLaneZoom();
     const int x = static_cast<int>(geometry.drawableX(root.timelineTick()));
     // Live draws the playhead only while it plays.
     playhead.setVisible(root.playing() && x >= 0 && x < canvas.getWidth());
@@ -1782,7 +1817,8 @@ void ArrangementView::changed() {
     state.laneHeight = geometry.height;
     state.laneHeights = geometry.heights;
     state.foldedTracks = geometry.foldedTracks;
-    state.largeTracks = geometry.largeTracks;
+    state.autoZoom = geometry.autoZoom;
+    state.zoomHeight = geometry.zoomHeight;
     state.gridSnap = geometry.grid.snap;
     state.gridFixed = geometry.grid.fixed;
     state.gridTriplet = geometry.grid.triplet;
@@ -1865,9 +1901,10 @@ bool ArrangementView::command(int id) {
             geometry.grid.fixedQuarters = geometry.plainGridQuarters();
         geometry.grid.fixed = !geometry.grid.fixed;
         break;
-    case AppCommands::LargeTracks:
-        // Bitwig's Use Large Track Height: every track at its own height, or at half of it.
-        geometry.largeTracks = !geometry.largeTracks;
+    case AppCommands::AutoZoom:
+        // Auto-zoom, as Bitwig 6 does it: the selected track or automation lane at the zoom size.
+        geometry.autoZoom = !geometry.autoZoom;
+        syncLaneZoom();
         break;
     case AppCommands::GrowTracks:
     case AppCommands::ShrinkTracks:
@@ -1911,6 +1948,8 @@ void ArrangementView::locate() { root.locate(playStart(), true); }
 void ArrangementView::select(int x, int y, bool snapToGrid, SelectionPurpose purpose) {
     if (purpose == SelectionPurpose::Edit)
         canvas.clearAutomationSelection();
+    if (purpose != SelectionPurpose::ContextMenu)
+        clearLaneZoom();
     if (const auto *t = geometry.trackAt(reader(), y)) {
         const auto at = geometry.tick(x);
         // The clip under the mouse is hit where it is; the insert marker snaps (§6.10).
@@ -3924,7 +3963,7 @@ const engine::AutomationLaneNode *ArrangementView::automationLaneAt(int y) const
         return root.automationOverlayShown(id) ? envelopeOf(*current, root.automationTarget(id)).lane : nullptr;
     if (root.automationLanesExpanded(id))
         for (const auto &lane : root.additionalAutomationLanes(id)) {
-            top += lane.height;
+            top += laneHeight(id, lane.target, lane.height);
             if (y < top)
                 return envelopeOf(*current, lane.target).lane;
         }
@@ -4865,7 +4904,7 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         if (stackHeight > h) {
             int laneTop = y + h;
             for (const auto &lane : view.root.additionalAutomationLanes(t->id)) {
-                const int laneHeight = lane.height;
+                const int laneHeight = view.laneHeight(t->id, lane.target, lane.height);
                 if (laneTop < getHeight() && laneTop + laneHeight > 0) {
                     g.setColour(look::separator);
                     g.fillRect(0, laneTop, getWidth(), laneHeight);
@@ -5218,7 +5257,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         const int height = view.geometry.heightFor(track);
         if (int laneTop = top + height; e.y >= laneTop) {
             for (const auto &lane : view.root.additionalAutomationLanes(track)) {
-                const int laneHeight = lane.height;
+                const int laneHeight = view.laneHeight(track, lane.target, lane.height);
                 if (e.y < laneTop + laneHeight) {
                     if (popup) {
                         const auto current = view.root.current();
@@ -5239,6 +5278,8 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                         laneButtonPressed_ = true;
                         const auto target = lane.target;
                         view.root.removeAutomationLane(track, target);
+                    } else if (!repeated) {
+                        view.selectAutomationLane(track, lane.target);
                     }
                     return;
                 }
@@ -5296,6 +5337,8 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     }
     if (auto *t = view.geometry.trackAt(view.reader(), e.y)) {
         focusIfShowing(*this);
+        if (!popup)
+            view.clearLaneZoom();
         auto &sel = view.geometry.selection;
         if (popup && sel.clip == 0 && sel.pickedClips.empty() && sel.start == sel.end &&
             view.geometry.inSelection(view.reader(), t->id)) {
@@ -5778,9 +5821,7 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                 if (c->id == moving_) {
                     juce::Graphics::ScopedSaveState keep(g);
                     g.reduceClipRegion(0, top, getWidth(), bottom - top);
-                    const int newHeight = geo.largeTracks ? geo.height
-                                                          : std::max(ArrangementGeometry::kMinTrackHeight, geo.height / 2);
-                    drawClipOn(*source.track, view.colourFor(source.position), *c, top, newHeight, false);
+                    drawClipOn(*source.track, view.colourFor(source.position), *c, top, geo.height, false);
                 }
             break;
         }
@@ -5809,8 +5850,9 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
             juce::Graphics::ScopedSaveState clip(g);
             g.reduceClipRegion(0, below, getWidth(), visibleBottom - below);
             for (const auto &lane : view.root.additionalAutomationLanes(t->id)) {
-                lanes(below, lane.height - 2, false);
-                below += lane.height;
+                const int laneHeight = view.laneHeight(t->id, lane.target, lane.height);
+                lanes(below, laneHeight - 2, false);
+                below += laneHeight;
                 g.setColour(look::separator);
                 g.fillRect(0, below - 2, getWidth(), 2);
             }
@@ -6063,8 +6105,9 @@ std::vector<ArrangementCanvas::LaneBody> ArrangementCanvas::laneBodies() const {
         if (geo.stackHeightFor(id) > h) {
             int below = top + h;
             for (const auto &lane : view.root.additionalAutomationLanes(id)) {
-                addBody(below + 2, below + lane.height - 3, lane.target);
-                below += lane.height;
+                const int laneHeight = view.laneHeight(id, lane.target, lane.height);
+                addBody(below + 2, below + laneHeight - 3, lane.target);
+                below += laneHeight;
             }
         }
         top += geo.rowHeight(*row.track);
@@ -7176,6 +7219,12 @@ bool ArrangementCanvas::automationSelectionDown(const juce::MouseEvent &e) {
         sel.marked = true;
     }
     rememberAutomationSelection(bodies,static_cast<std::size_t>(body-bodies.begin()),!extending);
+    if (!extending && !e.mods.isPopupMenu()) {
+        if (body->top >= static_cast<float>(view.geometry.rowTop(view.reader(), track) + view.geometry.heightFor(track)))
+            view.selectAutomationLane(track, body->target);
+        else
+            view.clearLaneZoom(); // the envelope over the track's clips: the track is chosen
+    }
     if (!extending && !e.mods.isPopupMenu())
         view.locate();
     view.changed();

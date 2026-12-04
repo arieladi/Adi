@@ -202,7 +202,9 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.mixerSends = j.value("mixerSends", true);
         state.trackOptions = j.value("trackOptions", false);
         state.mixerTrackOptions = j.value("mixerTrackOptions", false);
-        state.largeTracks = j.value("largeTracks", true);
+        state.autoZoom = j.value("autoZoom", false);
+        state.zoomHeight = std::clamp(j.value("zoomHeight", ArrangementGeometry::kDefaultZoomHeight),
+                                      ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
         state.viewGroup = j.value("viewGroup", std::int64_t{0});
         state.gridSnap = j.value("gridSnap", true);
         state.gridFixed = j.value("gridFixed", false);
@@ -334,7 +336,8 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
                             {"mixerSends", state.mixerSends},
                             {"trackOptions", state.trackOptions},
                             {"mixerTrackOptions", state.mixerTrackOptions},
-                            {"largeTracks", state.largeTracks},
+                            {"autoZoom", state.autoZoom},
+                            {"zoomHeight", state.zoomHeight},
                             {"viewGroup", state.viewGroup},
                             {"gridSnap", state.gridSnap},
                             {"gridFixed", state.gridFixed},
