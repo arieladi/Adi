@@ -88,7 +88,11 @@ IDs and different fractional tuning at known offsets, then compare the
 received events and generated audio to the local CLAP host. [ADI's local CLAP event mapping][adi-clap]
 
 Stock v13 processes a request on arrival and has no offline render-mode field.
-ADI can wait for an ordered reply on the offline render thread. This alone
+ADI can wait for an ordered reply on the offline render thread. An offline
+preparation waits up to 60 s for a block rather than the realtime block
+timeout (1 s by default), so an export or freeze on a loaded server is not
+aborted by one slow block; the ceiling only ends a server that stopped
+answering with its connection open. This alone
 cannot promise the plug-in's format-specific offline mode or quality. The fork
 will need to negotiate offline preparation and format-specific render mode.
 [Handshake fields][handshake] · [Audio framing][audio-frame] · [Server processing][audio-worker]

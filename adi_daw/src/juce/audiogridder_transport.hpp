@@ -18,8 +18,15 @@ struct AudioGridderEndpoint {
     std::string address;
     std::uint16_t port = 0;
     std::chrono::milliseconds setupTimeout{5000};
+    /// The realtime block deadline. An offline preparation (export, freeze)
+    /// waits up to kAudioGridderOfflineBlockTimeout instead.
     std::chrono::milliseconds blockTimeout{1000};
 };
+
+/// An offline render has no realtime deadline, so a slow block on a loaded
+/// server is waited for. This ceiling only ends a render whose server stopped
+/// answering while its connection stayed open.
+inline constexpr std::chrono::milliseconds kAudioGridderOfflineBlockTimeout{60000};
 
 struct AudioGridderParameterBinding {
     std::int32_t serverIndex = -1;

@@ -31,10 +31,12 @@ int main(int argc, char** argv) {
 
     using namespace std::chrono_literals;
     const std::string_view mode(argv[2]);
-    // Generous ceilings guard against hangs. Only the timeout mode arms a short block
-    // timeout, so a loaded machine does not trip unrelated checks.
+    // Generous ceilings guard against hangs. Only the modes about the block timeout arm
+    // a short one, so a loaded machine does not trip unrelated checks. In offline-slow
+    // the fixture holds its reply four times that long: an offline render waits for it.
+    const bool shortBlock = mode == "timeout" || mode == "offline-slow";
     adi::device::AudioGridderEndpoint endpoint{
-        "127.0.0.1", port, 30s, mode == "timeout" ? 250ms : 10s};
+        "127.0.0.1", port, 30s, shortBlock ? 250ms : 10s};
     if (mode == "catalogue" || mode == "bad-catalogue") {
         std::vector<adi::device::AudioGridderCatalogueEntry> entries{{"original", "Cached row", "vst3", false}};
         std::string error;
@@ -59,7 +61,7 @@ int main(int argc, char** argv) {
     auto processor = adi::device::makeAudioGridderProcessor(endpoint, std::move(plugin));
     std::string error;
     std::int32_t latency = 0;
-    const bool prepared = processor->prepare(48000, 2, 64, false, latency, error);
+    const bool prepared = processor->prepare(48000, 2, 64, mode == "offline-slow", latency, error);
     if (mode == "duplicate-binding")
         return check(!prepared && error.find("invalid trusted stock parameter binding") != std::string::npos,
                      error.c_str()) ? 0 : 1;

@@ -288,6 +288,10 @@ class Fixture:
             if self.mode == "latency":
                 audio.sendall(struct.pack("<4i", channels, frames, 0, self.latency + 1))
                 return
+            if self.mode == "offline-slow":
+                # Four times the client's 250 ms realtime block timeout; an
+                # offline preparation must wait for this reply.
+                time.sleep(1.0)
             result = self.process_pcm(pcm)
             assert len(result) == len(pcm)
             if self.mode == "nonfinite":
@@ -310,7 +314,7 @@ def main():
     run_mode(sys.argv[1], 1, "duplicate-binding")
     for mode in ("pcm", "version", "control", "unknown", "shape", "latency", "nonfinite", "timeout", "disconnect",
                  "state", "initial-state", "state-deadline", "bad-state", "catalogue", "bad-catalogue",
-                 "params", "bad-param-reply", "params-unbound"):
+                 "params", "bad-param-reply", "params-unbound", "offline-slow"):
         with Fixture(mode=mode, fail_after=0 if mode == "disconnect" else None) as server:
             run_mode(sys.argv[1], server.port, mode)
         expected_blocks = 0 if mode in ("version", "control", "unknown", "disconnect", "bad-state", "state-deadline",
