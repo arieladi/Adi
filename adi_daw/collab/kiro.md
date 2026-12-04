@@ -25,6 +25,24 @@ check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_cli
 
 ---
 
+## Item 2: e3cc7d153 - MIDI mappings after Undo of Delete Clip
+
+**Claim:** After Undo of Delete Clip, nothing visibly refreshes the live MIDI mappings.
+
+**Investigation:** Commit e3cc7d153 added code to capture/restore `controller_maps` rows with `target_kind='clip'` during clip delete/undo (`clip_image.cpp`). The database state is correctly handled.
+
+**Question for win:** The claim suggests runtime state doesn't refresh. This requires testing with:
+1. Create a clip with a MIDI CC mapping to one of its parameters
+2. Delete the clip
+3. Undo the deletion
+4. Test if the MIDI CC still controls the parameter
+
+Without the UI running, I cannot verify whether the live mappings actually go stale. The database restoration is correct, but there may be a missing refresh call to reload the mapping state in the engine/UI after undo.
+
+**Status:** Needs UI testing to confirm whether fix is required. Parked for win.
+
+---
+
 ## For win
 
 (Questions and items to be parked here)
