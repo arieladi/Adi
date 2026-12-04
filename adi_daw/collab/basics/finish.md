@@ -201,3 +201,27 @@ The remaining candidates start from `7b4dbaaad` on `basics/review-leftovers-chai
 The same probe still abstains on the tightly spaced bass saw partials up to 146.8 Hz. Recovering those needs more measured spectrum information. The 47 Hz recovery at the edge of the lowest measured bin, with a DC offset, is still under test. The POSIX restore fallback can overwrite a file created between the name check and plain rename on volumes missing exclusive rename. The existing rollback warning reports that limitation and failed restores retain the recovery copy. This requires a decision on what should happen on volumes without an atomic no-replace primitive.
 
 The latest Fade Editor review concerns Win's separate `land/basics-1204b` stack. The reported missing FMA tolerance is already on main in `69d98cf3c`. Check the active stack against that commit. When resolving the Arrangement overlap, the numbered fade-sharing shortcut can populate a draft before the four-pixel threshold. Gate draft creation on actual movement while retaining the chosen relation for a subsequent drag. [Latest Fade Editor review](https://github.com/arieladi/Adi/blob/42a7e431a/adi_daw/collab/gemini.md)
+
+## Exact-head proof, 4 December
+
+### For win
+
+The full hosted DAW matrix and Step 7 window jobs passed at Finish 2 head `416eff8a3`, including the strict GCC, Clang, Apple Clang, MSVC /W4 /WX, and Pd float-64 jobs. Step 7 passed its 27 Linux, 27 Windows and 30 macOS window suites, four Windows Export checks and native Windows smoke. The local strict GCC Pd-enabled run passed 14/14 focused headless suites, including 296 device checks, 81 plan checks, 775 MIDI clip checks and the staged routing duplicate/delete/Undo fixture. The local Pd-enabled shell passed 6,773/6,773 and the document passed 1,464/1,464. All 13 changed C++ translation units passed strict Clang syntax checks. GitHub refused the raw macOS log through `productionresultssa18.blob.core.windows.net`. [DAW CI](https://github.com/arieladi/Adi/actions/runs/47331452967) · [Linux Step 7](https://github.com/arieladi/Adi/actions/runs/47331452961/job/145035958708) · [MSVC Step 7](https://github.com/arieladi/Adi/actions/runs/47331452961/job/145035958701) · [macOS Step 7](https://github.com/arieladi/Adi/actions/runs/47331452961/job/145035958751)
+
+| Row | Handoff |
+| --- | --- |
+| SC-504, Color Cab B1.1/B1.2 | PR requested at `416eff8a3`. The Pd shell passed the slipped click, fine drag, three reset paths and fallback layout checks. |
+| SC-505, Echo B2.2 | PR requested at `416eff8a3`. The 296-check Pd device suite and the 14-check actual Pd readout probe passed. |
+| SC-277, 1.31 routing B4.1/B2.1 | PR requested at `416eff8a3`. The schema guard, four legacy checks, staged duplicate/delete/Undo, and the shell's mixed routing cycle checks passed. |
+| SC-406, 1.28 MIDI output MPE | PR requested at `416eff8a3`. The validator and all 775 MIDI clip checks passed. |
+
+The latest dry-run merge into main `c457ea84e` still has only the validator docstring conflict described above. Keep main's 9c paragraph and append 9d/9e. The additional local full Linux builds are running.
+
+The published audit leftovers at `8d7f5ebac` passed the hosted Step 7 window matrix on all three platforms with warnings as errors, including MSVC /W4 /WX. Its changes are confined to JUCE window sources and window tests, so the headless proof is the same as #867. GitHub refused the raw macOS log through `productionresultssa7.blob.core.windows.net`. The dry run against main `c457ea84e` merged cleanly. [Audit Step 7](https://github.com/arieladi/Adi/actions/runs/47333406944) · [Audit macOS job](https://github.com/arieladi/Adi/actions/runs/47333406944/job/145042645375)
+
+| Finding | Handoff |
+| --- | --- |
+| A1.2 Info box and channel preview | PR requested at `8d7f5ebac` for `e24493816`. The return-to-press regressions passed in Step 7. |
+| A1.2 controller point | PR requested at `8d7f5ebac` for `b4c2d4b41`. The off-centre return-to-press CC and Undo regression passed in Step 7. |
+| A1.2 sample trim | PR requested at `8d7f5ebac` for `e30ae7e96`. The no-Begin slip and real-drag event sequence passed in Step 7. |
+| A1.7 triad edge | PR requested at `8d7f5ebac` for the triad fit. The regression and 28/28 standalone checks passed. |
