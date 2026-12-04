@@ -321,8 +321,14 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
         if (!copyError)
             fs::last_write_time(backup, writeTime, copyError);
         // The old file goes to the Trash next: its copy must be on disk first.
-        if (!copyError)
-            copyError = media::syncPublishedFile(backup);
+        // A volume that cannot flush at all keeps the copy, with a warning.
+        if (!copyError) {
+            const auto flushed = media::syncPublishedFile(backup);
+            if (flushed && media::syncUnsupported(flushed))
+                recoveryUnflushed_ = true;
+            else
+                copyError = flushed;
+        }
         if (!copyError)
             (void)media::syncPublishedDirectory(recoveryDirectory); // best effort, as for every publication
         if (copyError)
@@ -365,6 +371,9 @@ std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& en
     const auto recoveryDirectory = stage_ / "recovery";
     fs::create_directory(recoveryDirectory);
     std::string warnings;
+    if (recoveryUnflushed_)
+        appendWarning(warnings, "This volume cannot flush files to disk, so the former export's private copy "
+                                "was kept without that guarantee.");
     for (auto& entry : entries) {
         checkCancellation(stop);
         const auto source = entry.result.output;

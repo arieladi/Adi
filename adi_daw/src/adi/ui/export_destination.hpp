@@ -65,6 +65,8 @@ private:
     std::vector<std::filesystem::path> jobDirectories_;
     std::vector<Publication> published_;
     bool readyToCommit_ = false, settled_ = false;
+    bool recoveryUnflushed_ = false; // the volume could not flush the private copy
+
 };
 
 } // namespace adi::ui

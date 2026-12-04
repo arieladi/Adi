@@ -350,6 +350,81 @@ void restoreWithoutExclusiveRename(bool arrival) {
     }
 }
 
+struct InjectedSyncFaults {
+    explicit InjectedSyncFaults(adi::media::SyncFaults faults) { adi::media::injectSyncFaultsForTest(faults); }
+    ~InjectedSyncFaults() { adi::media::injectSyncFaultsForTest({}); }
+    InjectedSyncFaults(const InjectedSyncFaults&) = delete;
+    InjectedSyncFaults& operator=(const InjectedSyncFaults&) = delete;
+};
+
+// macOS refuses F_FULLFSYNC on SMB, NFS, FUSE and many FAT32/exFAT volumes,
+// the volumes without hard links. The flush falls back to fsync; a volume
+// that cannot flush at all still exports, with a warning; a failed flush
+// still refuses the replacement.
+void flushOnVolumesWithoutFullSync() {
+    const auto unsupported = std::make_error_code(std::errc::not_supported);
+    {
+        adi::test::TempDirectory tmp("export_destination", "flush-publish");
+        const auto source = tmp.path() / "staged";
+        write(source, "bytes");
+        InjectedSyncFaults faults({unsupported, unsupported});
+        const auto published = adi::media::publishFile(source, tmp.path() / "out", {}, adi::media::PublishPolicy::AtomicOnly);
+        check(published.status == adi::media::PublishStatus::published && !published.durabilityConfirmed &&
+                  published.warning.find("cannot flush") != std::string::npos && contents(tmp.path() / "out") == "bytes",
+              "a volume that cannot flush still publishes, and the result says so");
+    }
+    adi::ui::ExportDestinationHooks noLinks;
+    noLinks.createRecoveryLink = refuseHardLink;
+    struct Case {
+        const char* name;
+        adi::media::SyncFaults faults;
+        bool refuses, warns, cancel;
+    };
+    const Case cases[] = {
+        {"flush-fallback", {unsupported, {}}, false, false, false},
+        {"flush-none", {unsupported, unsupported}, false, true, false},
+        {"flush-none-cancel", {unsupported, unsupported}, false, false, true},
+        {"flush-failed", {std::make_error_code(std::errc::io_error), {}}, true, false, false},
+    };
+    for (const auto& c : cases) {
+        adi::test::TempDirectory tmp("export_destination", c.name);
+        const auto target = tmp.path() / "Song.wav";
+        const auto trash = tmp.path() / "trash.wav";
+        write(target, "former export");
+        const auto approved = confirmExportDestination(target);
+        std::vector jobs{exactJob(target)};
+        InjectedSyncFaults faults(c.faults);
+        ExportDestinationTransaction delivery(tmp.path(), noLinks);
+        const bool refusedReplacement = refused([&] {
+            delivery.prepare(jobs, approved, [&](const fs::path& path, const adi::media::FileRevision&) {
+                fs::rename(path, trash);
+                return true;
+            });
+        });
+        if (c.refuses) {
+            check(refusedReplacement && contents(target) == "former export" && !fs::exists(trash),
+                  "a flush that fails on a write error still refuses the replacement before the Trash");
+            continue;
+        }
+        check(!refusedReplacement && !fs::exists(target),
+              "a volume without F_FULLFSYNC still takes the replacement to the Trash");
+        if (refusedReplacement)
+            continue;
+        if (c.cancel) {
+            (void)delivery.rollback();
+            check(contents(target) == "former export" && !hasStage(tmp.path()),
+                  "on a volume that cannot flush, Cancel restores the former export");
+            continue;
+        }
+        auto files = std::vector{staged(jobs.front(), "Song.wav", "new export")};
+        const auto warning = delivery.publish(files);
+        check(delivery.commit() && contents(target) == "new export" && contents(trash) == "former export",
+              "on a volume without F_FULLFSYNC the export replaces the former file");
+        check((warning.find("cannot flush") != std::string::npos) == c.warns,
+              c.warns ? "a volume that cannot flush at all is reported" : "the fsync fallback needs no warning");
+    }
+}
+
 void replacementWithoutHardLinks() {
     // exFAT, FAT32 and many SMB shares refuse hard links. Replacing an export
     // there still works, and a cancelled export still brings the old one back.
@@ -834,6 +909,7 @@ int main(int argc, char** argv) {
     successfulReplacement();
     cancelledReplacementPreservesIdentity();
     replacementWithoutHardLinks();
+    flushOnVolumesWithoutFullSync();
     completionFormattingFailure();
     completionBeforeCommit();
     refuseSymlinkReplacement();
