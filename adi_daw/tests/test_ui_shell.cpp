@@ -21380,6 +21380,19 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
               clips()[1]->fadeInTicks == 0 &&
               document->ops().nextUndo() && document->ops().nextUndo()->label == "Change Fade",
           "the fade in is a quarter of a bar, one undo step, the other clip untouched");
+    if (const auto handle = canvas.fadeHandlePoint(Handle{first, 4, true, false})) {
+        // A click on the handle a little off its centre, with a slip of a pixel and held past JUCE's 300 ms
+        // drag time, is a click: the fade stays and nothing is written.
+        const auto journal = OpJournal(document->store()).headSeq();
+        const auto fadeBefore = clips()[0]->fadeInTicks;
+        const juce::Point<float> off{handle->x + 2.f, handle->y}, slip{handle->x + 3.f, handle->y + 1.f};
+        canvas.mouseDown(pressAt(canvas, off));
+        canvas.mouseDrag(dragAt(canvas, off, slip, {}, 400));
+        canvas.mouseUp(dragAt(canvas, off, slip, {}, 400));
+        root.frame();
+        check(OpJournal(document->store()).headSeq() == journal && clips()[0]->fadeInTicks == fadeBefore,
+              "a slipped, held click on a fade handle changes nothing and writes no step");
+    }
     // The render shows the fade: the body under the fade is darker at the clip's start.
     {
         juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
