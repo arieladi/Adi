@@ -51,7 +51,7 @@
 28978 Snap to Grid: Cmd+4
 28979 Fixed Grid: Cmd+5
 28980 Wrap Tab Navigation: 
-28981 Use Large Track Height: 
+28981 Auto-zoom: Shift+Z
 28982 Group Tracks: Cmd+G
 28983 Ungroup Tracks: Cmd+Shift+G
 28984 Mix View: F4

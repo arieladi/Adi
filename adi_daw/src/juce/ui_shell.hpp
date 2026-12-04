@@ -119,6 +119,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         FixedGrid,
         WrapTabNavigation,
         LargeTracks,
+        // Auto-zoom, as Bitwig 6 does it (Shift+Z): the command the button over the track names calls.
+        AutoZoom = LargeTracks,
         GroupTracks,
         UngroupTracks,
         ToggleMixView,
@@ -456,6 +458,14 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     // click that shows or hides the view. The part of the clip the editor shows is framed in it.
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    // Live's Device View Selector: the selected track's name, before the Mixer View Control. A click
+    // shows or hides the Device View, as the corner button beside it does.
+    juce::Rectangle<int> deviceSelector() const noexcept { return {getWidth() - 162, 8, 76, 22}; }
+    // A click on a selector or its corner button. In the docked Mix View it leads back to the
+    // Arrangement with the view clicked shown (the director's Mac test of 4 December); in the
+    // Arrangement it shows or hides that view, and Alt shows both.
+    void chooseDetailView(bool clip, const juce::ModifierKeys &);
     void setExportProgress(std::optional<int> percent);
     const juce::String &exportProgressText() const noexcept { return exportProgressText_; }
     void finishExport(std::string message, std::filesystem::path output = {});
@@ -488,6 +498,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::String cueOutputProblem_;
     juce::Point<int> selectorLast_;
     bool selectorDragged_ = false;
+    bool devicePressed_ = false;
     std::optional<int> exportPercent_;
     juce::String exportProgressText_;
     std::filesystem::path exportedFile_;
@@ -508,9 +519,10 @@ class BrowserResizer final : public juce::Component {
     };
     std::optional<Drag> drag_;
 };
-// The Browser's round button, which stays when the Browser is hidden: Live 11's column of round
-// buttons keeps it at the window's edge, so the Browser always has a control on screen that shows
-// it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the Browser's own, in its place.
+// The Browser's round button, which stays when the Browser is hidden, so the Browser always has a
+// control on screen that shows it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the
+// Browser's own, in its place: the top row's corner under the Control Bar, over the Arrangement,
+// which takes the window's width (the director's Mac test of 4 December: no column is kept for it).
 class BrowserShowButton final : public juce::Button {
   public:
     explicit BrowserShowButton(AdiRootComponent &);
@@ -536,7 +548,11 @@ class AdiRootComponent final : public juce::Component,
     void resized() override;
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
+    // On the Info box (the director's Mac test of 4 December): a click starts its picture again
+    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
+    void resetInfoAnalyser();
     bool keyPressed(const juce::KeyPress &) override;
     // The ★ Reference's key comes up: a hold ends (ADR-0209 d9). A latching key comes up: a hold
     // of 500 ms or more goes back (Live 42.25).
@@ -932,9 +948,6 @@ class AdiRootComponent final : public juce::Component,
     static constexpr auto kNoReferenceTrack = "No Reference track is assigned.";
     static constexpr auto kReferencePlaybackUnavailable = "Reference playback needs an audio engine connection in this window.";
     MixerViewResizer mixerViewResizer{*this};
-    // Live's strip down the arrangement's outer edge: the view switches and the track height.
-    SideStrip strip;
-    juce::Rectangle<int> stripArea() const noexcept { return stripArea_; }
     juce::Rectangle<int> mixerViewArea() const noexcept { return mixerViewArea_; }
     // Drag the Mixer View's top edge: taller strips, never past one track row.
     void resizeMixerView(int height);
@@ -1204,6 +1217,11 @@ class AdiRootComponent final : public juce::Component,
     // Shows the Clip View if it is hidden: a double-click on a clip (manual 8).
     bool showClipView();
     bool setDetailViews(bool showClip, bool showDevices);
+    // A double-click on the edge between the Arrangement and the detail views (the director's Mac
+    // test of 4 December): the Clip View and the Device View close; with both closed, they open again
+    // as they were before they closed, each at its own height (the Device View alone when nothing
+    // was open before in this window).
+    bool toggleDetailRow();
     // Live's Insert Empty MIDI Clip(s) (Ctrl/Cmd+Shift+M): an empty MIDI clip from `start` to `end`
     // on each MIDI track of `tracks`, one undo step; the first is selected.
     bool insertMidiClips(const std::vector<std::int64_t> &tracks, std::int64_t start, std::int64_t end);
@@ -1253,6 +1271,16 @@ class AdiRootComponent final : public juce::Component,
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
     bool edited(const SubmitResult &);
     bool focusView(int);
+    // The panel mark (SC-91) shows only after the keyboard moved the focus: Tab, Esc, the Navigate
+    // menu's focus commands and their keys. Any mouse press in the window hides it until the keyboard
+    // moves the focus again, as the track titles' frame (the director, 4 December).
+    bool keyboardMovedFocus();
+    bool keyboardFocusMark_ = false;
+    struct FocusMarkClicks final : juce::MouseListener {
+        explicit FocusMarkClicks(AdiRootComponent &r) : root(r) {}
+        void mouseDown(const juce::MouseEvent &) override;
+        AdiRootComponent &root;
+    } focusMarkClicks_{*this};
     bool fail(std::string message);
     bool toggle(Panel);
     engine::ProjectView &view_;
@@ -1267,6 +1295,8 @@ class AdiRootComponent final : public juce::Component,
     WindowState state_;
     DirtySet dirty_;
     int clipViewRestore_ = 0;
+    // The detail views open when the last of them closed: what toggleDetailRow opens again.
+    bool restoreClip_ = false, restoreDevices_ = true;
     std::optional<SnapshotReader> reader_;
     std::uint64_t generation_ = 0;
     bool pluginWindowsShown_ = true;
@@ -1322,7 +1352,7 @@ class AdiRootComponent final : public juce::Component,
     };
     std::optional<HistoryControlState> historyControlState_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
-        mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_;
+        mixerViewArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
     int shownPanelWidth(const PanelGeometry &) const noexcept;
     std::string error_;

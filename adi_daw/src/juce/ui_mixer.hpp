@@ -448,27 +448,6 @@ class MixerPanel final : public juce::Component {
     std::optional<TitleDrop> trackDrop_;
     std::vector<std::unique_ptr<MixerStrip>> strips_;
 };
-// Bitwig's Use Large Track Height (Master Reference 10, Figure 33; the director, 28 October
-// 2026): its icon of two columns of bars, lit while every track shows at its own height.
-class TrackHeightButton final : public juce::Button {
-  public:
-    TrackHeightButton();
-    void paintButton(juce::Graphics &, bool over, bool down) override;
-};
-// The strip down the Arrangement's outer edge holds the track height control. Flipped, it moves to
-// the window's left edge so the track controls meet the lanes (the director, 28 October 2026).
-class SideStrip final : public juce::Component {
-  public:
-    SideStrip();
-    void paint(juce::Graphics &) override;
-    void resized() override;
-    // Where its head begins: under the bar over the track names.
-    void setHead(int y);
-    TrackHeightButton tracks;
-
-  private:
-    int head_ = 0;
-};
 // The Mixer View's top edge: drag it up for taller strips.
 class MixerViewResizer final : public juce::Component {
   public:

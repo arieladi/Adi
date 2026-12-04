@@ -170,7 +170,10 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.noteLaneHeight = std::clamp(j.value("noteLaneHeight", 56), 50, 2000);
         state.noteSpelling = std::clamp(j.value("noteSpelling", 0), 0, 4);
         state.clipPanelsFolded = j.value("clipPanelsFolded", false);
-        state.clipPanelsArrangement = std::clamp(j.value("clipPanelsArrangement", 0), 0, 2);
+        // Kept under a new name since the stacked column became the default (the director's Mac test of
+        // 4 December): every window saved before held the old default, side by side at this height, so
+        // the old name is not read and each window starts stacked once.
+        state.clipPanelsArrangement = std::clamp(j.value("clipPanels", 2), 0, 2);
         state.quantizeValue = std::clamp(j.value("quantizeValue", 0), 0, 9);
         state.quantizeAmount = std::clamp(j.value("quantizeAmount", 100), 0, 100);
         state.quantizeSwing = std::clamp(j.value("quantizeSwing", 0), 0, 100);
@@ -202,7 +205,9 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         state.mixerSends = j.value("mixerSends", true);
         state.trackOptions = j.value("trackOptions", false);
         state.mixerTrackOptions = j.value("mixerTrackOptions", false);
-        state.largeTracks = j.value("largeTracks", true);
+        state.autoZoom = j.value("autoZoom", false);
+        state.zoomHeight = std::clamp(j.value("zoomHeight", ArrangementGeometry::kDefaultZoomHeight),
+                                      ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
         state.viewGroup = j.value("viewGroup", std::int64_t{0});
         state.gridSnap = j.value("gridSnap", true);
         state.gridFixed = j.value("gridFixed", false);
@@ -310,7 +315,7 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
                             {"noteLaneHeight", state.noteLaneHeight},
                             {"noteSpelling", state.noteSpelling},
                             {"clipPanelsFolded", state.clipPanelsFolded},
-                            {"clipPanelsArrangement", state.clipPanelsArrangement},
+                            {"clipPanels", state.clipPanelsArrangement},
                             {"quantizeValue", state.quantizeValue},
                             {"quantizeAmount", state.quantizeAmount},
                             {"quantizeSwing", state.quantizeSwing},
@@ -334,7 +339,8 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
                             {"mixerSends", state.mixerSends},
                             {"trackOptions", state.trackOptions},
                             {"mixerTrackOptions", state.mixerTrackOptions},
-                            {"largeTracks", state.largeTracks},
+                            {"autoZoom", state.autoZoom},
+                            {"zoomHeight", state.zoomHeight},
                             {"viewGroup", state.viewGroup},
                             {"gridSnap", state.gridSnap},
                             {"gridFixed", state.gridFixed},

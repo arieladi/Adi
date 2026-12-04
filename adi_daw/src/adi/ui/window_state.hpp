@@ -55,7 +55,9 @@ struct WindowState {
     int noteLaneHeight = 56; // the Velocity lane, as its divider left it
     int noteSpelling = 0;    // sharps, flats, both, auto, numbers (manual 10.6)
     bool clipPanelsFolded = false; // the Clip View's panels folded to a strip (manual 8.1.1)
-    int clipPanelsArrangement = 0; // by the view's height, side by side, stacked (manual 8.1.2)
+    // By the view's height, side by side, stacked (manual 8.1.2): stacked in one left column until
+    // changed (the director's Mac test of 4 December).
+    int clipPanelsArrangement = 2;
     int quantizeValue = 0, quantizeAmount = 100, quantizeSwing = 0;
     bool quantizeStarts = true, quantizeEnds = false;
     bool aiChatOpen = false; // legacy state from before removal of the Browser's AI tab (SC-110)
@@ -115,8 +117,11 @@ struct WindowState {
     // controls' (the D selector, the Arrangement Track Controls submenu) and the Mixer View's own
     // (the Mixer Controls submenu and the Mixer View Control's menu), apart as In/Out and Sends are.
     bool trackOptions = false, mixerTrackOptions = false;
-    // Bitwig's Use Large Track Height (Master Reference 10): off, every track at half height.
-    bool largeTracks = true;
+    // Auto-zoom, as Bitwig 6 does it (Shift+Z): the selected track or automation lane at the zoom
+    // size, which resizing the zoomed one sets. Off until switched on. A state saved before it, with
+    // Bitwig 5's Use Large Track Height in its place, loads with Auto-zoom off.
+    bool autoZoom = false;
+    int zoomHeight = 176;
     // Bitwig's project view (Master Reference 10, ADR-0112 d2): the group this window shows,
     // with everything inside it and Main; 0 for the whole project.
     std::int64_t viewGroup = 0;
