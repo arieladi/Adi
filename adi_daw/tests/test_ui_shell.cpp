@@ -23284,6 +23284,18 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             check(root.command(AppCommands::Undo), "take both back");
             root.frame();
         }
+        // The Curve slider moved and brought back (the review of 4 December, 3): on a curve of many points each
+        // move bends the curve its gesture started from, so back at 0 the curve is that one exactly and Done
+        // writes nothing (no Change Fade Shape for a rounding drift).
+        editor = reopen();
+        if (editor) {
+            const auto beforeBend = head();
+            const auto startCurve = editor->shape();
+            for (const double bendTo : {37., -53., 11., 0.})
+                editor->bendSlider.setValue(bendTo, juce::sendNotificationSync);
+            check(startCurve.size() > 2 && editor->shape() == startCurve && editor->done() && head() == beforeBend,
+                  "the Curve slider moved and back to 0 gives the curve back exactly, and Done writes nothing");
+        }
         editor = reopen();
         if (editor) {
             const auto panelArea = editor->curveArea();

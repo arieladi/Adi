@@ -2342,19 +2342,30 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     sharingChooser.setSelectedId(1, juce::dontSendNotification);
     addAndMakeVisible(sharingChooser);
     // The Curve slider bends the whole curve in hand, right louder: a curve of two points by its one
-    // stretch's bend, any other by raising or lowering every point between its fixed ends alike.
+    // stretch's bend, any other by raising or lowering every point between its fixed ends alike. Each move
+    // bends the curve the slider's gesture started from, so the slider back at its start gives that curve back
+    // exactly, and a curve given back is not chosen by it.
     bendSlider.onValueChange = [this] {
         auto &curve = held();
         const double wanted = bendSlider.getValue();
-        if (curve.size() == 2) {
-            curve.front().tension = std::clamp(-wanted / 100., -1., 1.);
-        } else {
-            const double power = std::pow(2., -(wanted - bend_) / 40.);
-            for (std::size_t i = 1; i + 1 < curve.size(); ++i)
-                curve[i].gain = std::clamp(std::pow(curve[i].gain, power), 0., 1.);
+        if (!bendStart_)
+            bendStart_ = BendStart{curve, bend_, shapeChosen_};
+        const auto &start = *bendStart_;
+        curve = start.shape;
+        if (wanted != start.value) {
+            if (curve.size() == 2) {
+                curve.front().tension = std::clamp(-wanted / 100., -1., 1.);
+            } else {
+                const double power = std::pow(2., -(wanted - start.value) / 40.);
+                for (std::size_t i = 1; i + 1 < curve.size(); ++i)
+                    curve[i].gain = std::clamp(std::pow(curve[i].gain, power), 0., 1.);
+            }
         }
         bend_ = wanted;
-        shapeChanged();
+        markShapeChanged();
+        if (!crossfade_)
+            shapeChosen_ = start.chosen || curve != start.shape;
+        repaint();
     };
     bendSlider.setInputSettingsSource([this]() -> const settings::AppSettings & { return root_.commandSettings(); });
     addAndMakeVisible(bendSlider);
@@ -2650,6 +2661,10 @@ void FadeEditorPanel::setShape(engine::FadeShape points) {
     shapeChanged();
 }
 void FadeEditorPanel::shapeChanged() {
+    markShapeChanged();
+    syncBend();
+}
+void FadeEditorPanel::markShapeChanged() {
     // A fade side's curve acted on is chosen: Done gives it to every selected clip whose curve differs.
     if (!crossfade_)
         shapeChosen_ = true;
@@ -2659,10 +2674,11 @@ void FadeEditorPanel::shapeChanged() {
         if (mirrorSwitch.getToggleState())
             (outInHand_ ? crossIn_ : crossOut_) = held();
     }
-    syncBend();
 }
 void FadeEditorPanel::syncBend() {
-    // The slider shows the bend: a two-point curve's own, else what the slider last gave it.
+    // The slider shows the bend: a two-point curve's own, else what the slider last gave it. The curve was
+    // changed otherwise than by the slider, or another taken in hand: the slider's next move starts from it.
+    bendStart_.reset();
     const auto &curve = shape();
     if (curve.size() == 2)
         bend_ = std::round(-curve.front().tension * 100.);

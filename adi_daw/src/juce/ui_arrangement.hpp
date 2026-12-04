@@ -1106,6 +1106,15 @@ class FadeEditorPanel final : public juce::Component {
     double tensionFrom_ = 0, bendSign_ = 1;
     float fromY_ = 0;
     double bend_ = 0; // the Curve slider's value
+    // The Curve slider's gesture: the curve in hand, the slider's value and the side's chosen mark when it
+    // started. Each move bends that curve afresh; any other change to the curve ends the gesture (syncBend).
+    struct BendStart {
+        engine::FadeShape shape;
+        double value = 0;
+        bool chosen = false;
+    };
+    std::optional<BendStart> bendStart_;
+    void markShapeChanged(); // a curve acted on: the side chosen, or the crossfade touched and mirrored
     engine::FadeShape startingShape(bool in) const;
     engine::FadeShape clipShape(const engine::ClipNode *, bool in) const; // the curve a clip's side plays, as points
     engine::FadeShape &held() noexcept;
