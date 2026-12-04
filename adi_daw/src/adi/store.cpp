@@ -365,6 +365,16 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                 db.exec("DROP TABLE temp.adi_project_upgrade");
                 for (const auto& sql : adjuncts) db.exec(sql);
             }
+            if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
+                // Match the staged schema's project marker on existing files.
+                SQLite::Statement marker(db,
+                    "INSERT INTO extensions(ns,key,criticality,min_reader) "
+                    "VALUES('org.adidaw.track-routing','audio_routes','essential',?) "
+                    "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                    "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+                marker.bind(1, kTrackRoutingSchemaUserVersion);
+                marker.exec();
+            }
         }
         // Bookkeeping, then the version LAST: until this statement runs, the
         // file still says what it was, and a failure above rolls back to that.
@@ -857,6 +867,12 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.track-routing" && key == "audio_routes" &&
+                readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db_->execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
+                                "AND name IN ('track_inputs','track_outputs')").getInt() == 2)
                 continue;
             const char* fadeTable = nullptr;
             if (ns == "org.adidaw.clip-volume" && key == "envelopes")

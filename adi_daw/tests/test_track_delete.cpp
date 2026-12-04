@@ -267,6 +267,11 @@ void audioInputFollowsReceiverLifecycle() {
     check(static_cast<bool>(schema), "open staged track audio input schema");
     if (!schema) return;
     store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    const auto olderProblem = store->essentialExtensionProblem(kSessionSchemaUserVersion);
+    check(olderProblem.find("org.adidaw.track-routing/audio_routes") != std::string::npos &&
+              olderProblem.find("minimum reader 1.31") != std::string::npos &&
+              store->essentialExtensionProblem(kPlaybackSchemaUserVersion).empty(),
+          "the essential routing marker blocks older playback and is understood by staged playback");
     check(hasTrackAudioInputStorage(*store) && !write(12, {TrackAudioInput{12, Tap::PreFx}}) &&
               !write(12, {TrackAudioInput{90, Tap::PreFx}}) && !write(22, internal),
           "the audio route rejects self-routing, Main as a source, and a MIDI receiver");
@@ -281,6 +286,9 @@ void audioInputFollowsReceiverLifecycle() {
     };
     check(input(12) == internal && input(13) == externalSource && input(20) == externalReceiver,
           "project the saved source IDs and all three audio taps");
+    check(store->db().execAndGet("SELECT on_delete FROM pragma_foreign_key_list('track_inputs') "
+                                "WHERE \"from\"='source_track_id'").getString() == "NO ACTION",
+          "older generic copies do not walk a source reference as ownership");
     check(write(12, std::nullopt) && !input(12) && History(*store).undo().ok && input(12) == internal,
           "one Undo restores the cleared audio input and its tap");
 

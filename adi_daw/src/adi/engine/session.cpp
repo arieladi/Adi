@@ -2275,7 +2275,7 @@ bool Session::readPlayback(const Store &store) {
         std::optional<SQLite::Transaction> read;
         if (sqlite3_get_autocommit(db.getHandle()) != 0)
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
-        if (auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
+        if (auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         model_ = rows::readModel(store);
         manualTrackArms_ = readManualTrackArms(db);

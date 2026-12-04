@@ -57,6 +57,9 @@ inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the next minor after the fades (ADR-0278); switched on when its seat lands it
 inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
+// Playback understands staged Session and routing tables when a test installs their DDL.
+inline constexpr int kPlaybackSchemaUserVersion =
+    kUserVersion < kTrackRoutingSchemaUserVersion ? kTrackRoutingSchemaUserVersion : kUserVersion;
 inline constexpr int kFadeSchemaUserVersion = 1024; // the first format that stores the fade system (ADR-0272, ADR-0278); its marker triggers leave min_reader at 0
 
 enum class StoreError {

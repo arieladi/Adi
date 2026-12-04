@@ -215,6 +215,8 @@ public:
             if(kind.empty())continue;
             const auto& id=removed.before.at(idColumn);
             if(kind=="track" || kind=="device")matching("routing","(src_kind=? AND src_id=?) OR (dst_kind=? AND dst_id=?)",Payload::array({kind,id,kind,id}));
+            if (kind == "track" && !sourceRead)
+                matching("track_inputs", "source_track_id=?", Payload::array({id}));
             matching("automation_lanes","owner_kind=? AND owner_id=?",Payload::array({kind,id}));
             if(kind=="clip" && !sourceRead)
                 matching("extensions","scope_kind='clip' AND scope_id=? AND ns=? AND key=? AND criticality='advisory' "

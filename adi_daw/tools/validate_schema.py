@@ -47,6 +47,10 @@ Checks, in order:
   9c. Schema 1.24 adds only the fade tables and their marker triggers over the
      frozen 1.23, keeps their ownership rules, and stamps its markers with the
      minimum reader, so an older build names what it cannot read.
+  9d. Reserved MIDI output 1.28 adds optional fields to the existing
+     routing.channel_map BLOB, with no DDL.
+  9e. Reserved track routing 1.31 adds two owned tables, a source index and
+     an essential 1.31 reader marker while leaving the released minor intact.
 """
 
 from __future__ import annotations
@@ -1000,16 +1004,31 @@ def main() -> int:
                 fail("the reserved track-routing step must only add its two tables and source index")
             if staged_routing.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION:
                 fail("staged track routing rewrote the production version")
+            marker_query = ("SELECT criticality, min_reader, scope_kind, scope_id FROM extensions "
+                            "WHERE ns='org.adidaw.track-routing' AND key='audio_routes'")
+            if (current.execute(marker_query).fetchall() or
+                    staged_routing.execute(marker_query).fetchall() != [("essential", 1031, "project", None)]):
+                fail("1.31 must reserve its essential project marker for the staged schema")
             staged_routing.executescript("""
                 INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
                 INSERT INTO track_inputs VALUES (1, 2, 'post_fx');
                 INSERT INTO track_outputs VALUES (1, 'sends_only'), (2, 'no_output');
+            """)
+            try:
+                with staged_routing:
+                    staged_routing.execute("DELETE FROM tracks WHERE id=2")
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                fail("a source is a reference and must not own the listener's input row")
+            staged_routing.executescript("""
+                DELETE FROM track_inputs WHERE source_track_id=2;
                 DELETE FROM tracks WHERE id=2;
             """)
             if (staged_routing.execute("SELECT * FROM track_inputs").fetchall() or
                     staged_routing.execute("SELECT * FROM track_outputs").fetchall() != [(1, "sends_only")] or
                     staged_routing.execute("PRAGMA foreign_key_check").fetchall()):
-                fail("deleting a source track must clear its input links and own output mode")
+                fail("the captured deletion must clear the source's listeners and own output mode")
             for sql in (
                 "INSERT INTO track_inputs VALUES (1, 1, 'pre_fx')",
                 "INSERT INTO track_inputs VALUES (1, 99, 'post_mixer')",
@@ -1026,7 +1045,7 @@ def main() -> int:
         finally:
             staged_routing.close()
         if fail.count == before_routing:  # type: ignore[attr-defined]
-            ok("1.31 DDL is additive and inactive at the production minor, with owned route rows")
+            ok("1.31 is staged with owned route rows, non-owning input sources and an essential marker")
 
     n = fail.count  # type: ignore[attr-defined]
     print()
