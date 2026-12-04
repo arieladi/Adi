@@ -42,17 +42,19 @@
 
 **First verdict (corrected by win):** I said device+inode was enough. That was wrong: the concern is reuse on the SAME device. After the published file is deleted, a new file can be given the same inode number on that device, so a dev+inode check can accept the new file as the old one and delete it.
 
-**Verification:** `checkPublicationIdentity()` compared only `st_dev` and `st_ino`. `FileRevision` (identity + size + mtime + ctime) already existed and is what `readFileRevision()` captures. The rollback stored only `FileIdentity` from `PublishResult`.
+**First fix (rejected by gemini):** I added size + mtime + ctime (`FileRevision`) to the comparison. Gemini found two problems: (a) `PublishedRollback::File::revision` had no default member initializer, so `-Wmissing-field-initializers` fires at the aggregate-init sites under gcc/clang `-Werror`; (b) renaming the file into `.adi-rollback-*` updates `st_ctime` on Linux and macOS, so the second check always fails and the file is moved back. ctime is also unusable in general (rename, chmod, xattrs, hard links, FAT/exFAT), and size+mtime can collide within a clock tick.
 
-**Fix:**
-- `PublishResult` now also carries the `FileRevision` captured at publication (`publishedResult()`).
-- New `removePublishedFile(path, const FileRevision&)` overload. On POSIX it compares identity + size + modification time + change time (`checkPublicationRevision`), so a reused inode with different size/times is refused. On Windows it uses the existing identity path (NTFS file IDs are unique).
-- `PublishedRollback::File` stores the revision and uses it when available, falling back to identity.
-- Updated `collect_export.cpp`, `project_files.cpp`, `recording_commands.cpp` (both publication sites) to carry the revision.
+**Final fix (gemini's design):** Hold an open descriptor to the published file from publication until rollback is decided; an open file's inode cannot be reused, so comparing the path's `st_dev`/`st_ino` with `fstat` of the held descriptor is exact and needs no timestamps.
+- New move-only `PublishedFile` (POSIX fd; empty on Windows, where NTFS file IDs are already unique). `PublishResult` carries it; the extra `readFileRevision` on every publish is gone.
+- `PublishedRollback::File` holds `{path, identity, file}` with default member initializers (fixes `-Wmissing-field-initializers`); POSIX rollback uses the held descriptor and retains the file if no descriptor is available.
+- `removePublishedFile(path, const PublishedFile&)` compares `fstatat` of the path with `fstat` of the held descriptor, both before and after the rename into the private rollback directory.
+- `replaceFile`'s `RetryOwnCopy` path (publish_file.cpp ~921) now opens and holds the previous copy, compares its `fstat` identity to `expectedTarget`, and removes it through the same descriptor rule.
+- `UntitledMedia` (project_files.cpp) carries the descriptor for its published media too.
+- The old `FileRevision` overload and the ctime/size/mtime comparison are removed.
 
-**Test:** `tests/test_collect_export.cpp:revisionRollbackRejectsReusedInode()` (POSIX only) - publishes a file, then checks that a revision with the same identity but a different size, mtime or ctime is refused with `state_not_recoverable` and the file survives, while the exact revision is removed. This test fails to compile/pass without the fix.
+**Test:** `tests/test_collect_export.cpp:heldDescriptorRollback()` (POSIX only): publishes two files, checks that a descriptor for one file cannot remove the other (the reused-inode case), and that each file's own descriptor removes it. This test fails without the fix (the old code had no descriptor to compare).
 
-**Test result:** `adi_collect_export_tests`: PASS -- 159 checks, 0 failure(s) (Windows; the POSIX-only revision test is compiled out here and will run on the POSIX CI legs).
+**Test result:** Windows: `adi_collect_export_tests` PASS -- 159 checks, 0 failure(s) (the POSIX-only test compiles out). POSIX: pending CI run (see below).
 
 ---
 
@@ -60,11 +62,13 @@
 
 **Claim:** The "skipped N ms of input" message is probably unreachable.
 
-**Verification:** CLAIM IS WRONG. The message IS reachable:
-- `audio_recording.cpp`: when `begun && position==nextTimeline && io.streamTimeSamples>nextStream`, `skippedInput` is set (the device clock moved on while the song stayed).
-- `project_document.cpp`: `if (r.skippedInputFrames != 0)` returns the "the audio device skipped N of input" message.
+**First verdict (corrected by gemini):** I said it was reachable from the `prepareCapture` discontinuity check. That is true only for synthetic direct callers. In the real app, later commits d80b7beb and 8465b3b1 route every stream-clock skip in `DeviceCore::process` (skippedFrames, measured xruns, oversized blocks) through `dropFrames` -> `Session::processDropout` -> `RenderBlock::processDropout`, which calls `captureDropout` and `transport.advance` together. The transport and the stream clock therefore stay consistent, `prepareCapture` sees no discontinuity, and the skip is preserved as a gap in the take (ADR-0271's intent) rather than stopping the take. The `skippedInputFrames` message was dead in the app.
 
-**Conclusion:** Correctly implemented. No fix needed.
+**Fix:** Removed the dead machinery: `Job::skippedInput`, the `skippedInput` assignment in `prepareCapture`, `AudioRecordingResult::skippedInputFrames`, the `poll()` copy, the "the audio device skipped N of input, so the take was stopped there" branch in `recordingFailure`, and the `skippedInputFrames` term in `landTake`'s `reportedLoss`. The generic `Discontinuity` message remains for a real clock/transport mismatch.
+
+**Test:** No test asserted the message. `test_audio_recording.cpp:loopDiscontinuities` case 2 (`++io.streamTimeSamples`) is the synthetic direct caller; it still passes because a stream-clock jump without the matching transport advance is still refused as `Discontinuity` (a valid contract for direct callers). It is not a test of the removed message, so it stays.
+
+**Test result:** `adi_audio_recording_tests` 244 checks, 0 failures; `adi_device_tests` PASS -- 60 checks, 0 failure(s).
 
 ---
 
@@ -131,17 +135,17 @@ Both branches passed, so a regression that wrongly admitted the export would not
 
 **Verified correct, no fix needed:**
 - Item 1: Sub-tick loop passes correctly use time_base=1
-- Item 4: Skipped input message is correctly reachable
 - Item 8: No Freeze retry exists or is decided (note only)
 
 **Fixed:**
 - Item 2: test now checks the live binding API, not only the row (no product fix needed; mappings do not go stale)
-- Item 3: POSIX rollback now compares size and timestamps, not just device+inode
+- Item 3: POSIX rollback holds the published file open and compares the path against that descriptor, so a reused inode cannot be deleted
+- Item 4: removed the dead "skipped N ms of input" message and its fields; real device skips are recorded as gaps by the DeviceCore dropout path
 - Item 5: test now asserts the exclusion deterministically
 - Item 6: test excuses only the Arm cleanup statement, not whole phases
 - Item 7: plain-copy premise passes only on the missing-table failure
 
-**ctest summary (Windows, MSVC Debug):**
+**ctest summary (Windows, MSVC Debug, ADI_WERROR=ON):**
 ```
 100% tests passed, 0 tests failed out of 5
 Total Test time (real) = 139.34 sec
@@ -152,9 +156,16 @@ Total Test time (real) = 139.34 sec
 - `adi_foreground_export_exclusion_tests` (item 5): Passed, 28 checks, 0 failures
 - `adi_undo_sequence_tests` (item 6): Passed, 6617 checks, 0 failures
 
-Note: item 3's new revision test is POSIX-only (`#if !defined(_WIN32)`); it compiles out on Windows and will run on the POSIX CI legs.
+Additional Windows runs for this revision:
+- `adi_audio_recording_tests` (item 4): 244 checks, 0 failures
+- `adi_recording_commands_tests` (item 3): 416 checks, 0 failures
+- `adi_device_tests` (item 4): PASS -- 60 checks, 0 failure(s)
+
+Note: item 3's descriptor test is POSIX-only (`#if !defined(_WIN32)`); it compiles out on Windows and runs on the POSIX CI legs.
 
 ## For win
 
 - Item 8: commit cd27b97ed's message says "Freeze retries" but no retry exists or is decided (ADR-0270 d4: one heavy job at a time; the test re-invokes Freeze manually after the export). No code change made.
 - Item 2: the app's MIDI Map Mode is not wired yet (`ui_controlbar.cpp` says so), so there is no live mapping cache to go stale; the test now uses `readControllerBindings`, the API a future dispatcher will use.
+- Item 3: the descriptor is held for media published through `PublishedRollback` (collect/extract, recording) and for `replaceFile`'s retry path. One path still uses identity only: the `originalMedia` cleanup in `project_files.cpp` (~1703), which removes source media from the app-created Untitled folder after a Save As. Those files are not published by this save, and `CopyState` (which carries their identities across save attempts) is copied, so holding descriptors there would need shared descriptor ownership; the folder is app-private and the cleanup is best-effort. Say if you want that changed too.
+- Item 4: the synthetic stream-gap case in `test_audio_recording.cpp:loopDiscontinuities` remains, because it still proves a stream-clock jump without the matching transport advance is refused as `Discontinuity`; only the dead message was removed.
