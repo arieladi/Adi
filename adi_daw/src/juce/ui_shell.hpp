@@ -1204,6 +1204,11 @@ class AdiRootComponent final : public juce::Component,
     // Shows the Clip View if it is hidden: a double-click on a clip (manual 8).
     bool showClipView();
     bool setDetailViews(bool showClip, bool showDevices);
+    // A double-click on the edge between the Arrangement and the detail views (the director's Mac
+    // test of 4 December): the Clip View and the Device View close; with both closed, they open again
+    // as they were before they closed, each at its own height (the Device View alone when nothing
+    // was open before in this window).
+    bool toggleDetailRow();
     // Live's Insert Empty MIDI Clip(s) (Ctrl/Cmd+Shift+M): an empty MIDI clip from `start` to `end`
     // on each MIDI track of `tracks`, one undo step; the first is selected.
     bool insertMidiClips(const std::vector<std::int64_t> &tracks, std::int64_t start, std::int64_t end);
@@ -1267,6 +1272,8 @@ class AdiRootComponent final : public juce::Component,
     WindowState state_;
     DirtySet dirty_;
     int clipViewRestore_ = 0;
+    // The detail views open when the last of them closed: what toggleDetailRow opens again.
+    bool restoreClip_ = false, restoreDevices_ = true;
     std::optional<SnapshotReader> reader_;
     std::uint64_t generation_ = 0;
     bool pluginWindowsShown_ = true;

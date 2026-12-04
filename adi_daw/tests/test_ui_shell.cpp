@@ -11784,19 +11784,63 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     check(root.clipArea().getHeight() == before + 60 && root.state().clipViewHeight == before + 60 &&
               ViewStateStore(*store).load("clip-view").clipViewHeight == before + 60,
           "dragging its top edge up grows it, and the height is kept");
+    // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
+    // Let go short of the window's foot it stays at its floor; at the very bottom of the window (Live,
+    // manual 8), past the Device View below it, it closes.
+    const int grown = before + 60;
+    const float aboveFoot = static_cast<float>(root.status.getY() - ClipViewResizer::kCloseReach - 20 - resizer.getY());
     resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
-    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, 600.f}));
+    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, aboveFoot}));
+    resizer.mouseUp(pressAt(resizer, {100.f, aboveFoot}));
+    check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor && root.state().docked,
+          "let go above the window's foot it stays open at its floor");
+    root.resizeClipView(grown);
+    const float atFoot = static_cast<float>(root.status.getY() - resizer.getY() + 2);
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, atFoot}));
     check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor,
-          "dragged down it stops at its floor while the mouse is held");
-    resizer.mouseUp(pressAt(resizer, {100.f, 600.f}));
+          "dragged to the window's foot it stops at its floor while the mouse is held");
+    resizer.mouseUp(pressAt(resizer, {100.f, atFoot}));
     check(!root.state().clipView && root.clipArea().isEmpty() && root.deviceArea() == deviceAlone &&
-              !ViewStateStore(*store).load("clip-view").clipView,
-          "let go at the foot it closes, and the Device View is as it was");
+              !ViewStateStore(*store).load("clip-view").clipView && root.state().clipViewHeight == grown &&
+              ViewStateStore(*store).load("clip-view").clipViewHeight == grown,
+          "let go at the foot it closes, the Device View as it was, and the height it had before the drag is kept");
 
-    // The Status Bar's selector and the command open it again.
+    // The Status Bar's selector and the command open it again, at that height.
     root.status.clipToggle.clicked({});
-    check(root.state().clipView && ViewStateStore(*store).load("clip-view").clipView, "the Clip View Selector opens it, and that is kept");
-    check(root.command(AppCommands::ToggleClipView) && !root.state().clipView, "and the command hides it");
+    check(root.state().clipView && ViewStateStore(*store).load("clip-view").clipView && root.clipArea().getHeight() == grown,
+          "the Clip View Selector opens it at the height it had, and that is kept");
+
+    // A double-click on the edge closes the detail views; the edge stays at the Arrangement's foot, and a
+    // double-click there opens them again, each at its height (the director's Mac test of 4 December).
+    const auto clipOpen = root.clipArea(), devicesOpen = root.deviceArea();
+    resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}));
+    check(!root.state().clipView && !root.state().docked && root.clipArea().isEmpty() && root.deviceArea().isEmpty() &&
+              resizer.isVisible() && resizer.getY() > root.arrangement.getBottom() - 3 && resizer.getBottom() <= root.status.getY() &&
+              !ViewStateStore(*store).load("clip-view").docked,
+          "a double-click on the edge closes the Clip View and the Device View; the edge stays under the Arrangement");
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -200.f}));
+    resizer.mouseUp(pressAt(resizer, {100.f, -200.f}));
+    check(!root.state().clipView && !root.state().docked, "closed, the edge is no handle to drag");
+    resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}));
+    check(root.state().clipView && root.state().docked && root.clipArea() == clipOpen && root.deviceArea() == devicesOpen,
+          "a double-click there opens both again, each at the height it had");
+    // The Device View alone: its edge is the one under the Arrangement, and does the same.
+    check(root.command(AppCommands::ToggleClipView) && !root.state().clipView, "and the command hides the Clip View");
+    root.dockResizer.mouseDoubleClick(pressAt(root.dockResizer, {100.f, 3.f}));
+    check(!root.state().docked && root.deviceArea().isEmpty() && root.clipResizer.isVisible(),
+          "with the Device View alone, a double-click on its edge closes it");
+    resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}));
+    check(!root.state().clipView && root.deviceArea() == deviceAlone, "and a double-click opens the Device View alone again");
+    const float deviceFoot = static_cast<float>(root.status.getY() - root.dockResizer.getY() + 2);
+    const int deviceStored = root.state().deviceHeight;
+    root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}));
+    root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, deviceFoot}));
+    root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, deviceFoot}));
+    check(!root.state().docked && root.state().deviceHeight == deviceStored,
+          "dragged to the window's foot the Device View closes, its height kept");
+    check(root.command(AppCommands::ToggleDeviceView) && root.deviceArea() == deviceAlone, "and Ctrl/Cmd+Alt+4 opens it as it was");
 }
 void detailViewSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

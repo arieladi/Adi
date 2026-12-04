@@ -2580,9 +2580,16 @@ void AdiRootComponent::resized() {
     dockResizer.setBounds(deviceArea_.getX(), deviceArea_.getY() - 3, deviceArea_.getWidth(), 6);
     dockResizer.toFront(false);
     clipView.setVisible(!clipArea_.isEmpty());
-    clipResizer.setVisible(!clipArea_.isEmpty());
     clipView.setBounds(clipArea_.reduced(look::border));
-    clipResizer.setBounds(clipArea_.getX(), clipArea_.getY() - 3, clipArea_.getWidth(), 6);
+    // With the Clip View and the Device View both closed, the edge stays in the gap at the
+    // Arrangement's foot, where a double-click opens them again; it is no handle to drag there.
+    const bool detailClosed = !state_.clipView && !state_.docked;
+    clipResizer.setVisible(!clipArea_.isEmpty() || detailClosed);
+    clipResizer.setMouseCursor(detailClosed ? juce::MouseCursor::NormalCursor : juce::MouseCursor::UpDownResizeCursor);
+    if (detailClosed)
+        clipResizer.setBounds(detailX, bottom - gap / 2 - 3, detailWidth, 6);
+    else
+        clipResizer.setBounds(clipArea_.getX(), clipArea_.getY() - 3, clipArea_.getWidth(), 6);
     clipResizer.toFront(false);
     status.clipToggle.setToggleState(state_.clipView, juce::dontSendNotification);
     dirty_.mark(DirtySet::All);
@@ -6957,11 +6964,20 @@ bool AdiRootComponent::setDetailViews(bool showClip, bool showDevices) {
         state_.docked = previousDevices;
         return fail(error_);
     }
+    if ((previousClip || previousDevices) && !showClip && !showDevices) {
+        restoreClip_ = previousClip;
+        restoreDevices_ = previousDevices;
+    }
     if (afterEdit)
         afterEdit();
     error_.clear();
     resized();
     return true;
+}
+bool AdiRootComponent::toggleDetailRow() {
+    if (state_.clipView || state_.docked)
+        return setDetailViews(false, false);
+    return setDetailViews(restoreClip_, restoreDevices_);
 }
 bool AdiRootComponent::fullScreen() const {
     const auto *window = dynamic_cast<const juce::ResizableWindow *>(getTopLevelComponent());

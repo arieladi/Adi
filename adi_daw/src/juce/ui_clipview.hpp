@@ -944,18 +944,23 @@ class ClipViewPanel final : public juce::Component,
     } editor_{*this};
 };
 
-// The Clip View's top edge: dragging it grows the view, and dragging it to the window's foot
-// closes it (manual 8).
+// The Clip View's top edge: dragging it grows the view, and dragging it to the very bottom of the
+// window closes it when the mouse is let go (manual 8), its height kept for when it opens again.
+// A double-click on it closes the detail views, and with both closed it stays at the Arrangement's
+// foot, where a double-click opens them again as they were (the director's Mac test of 4 December).
 class ClipViewResizer final : public juce::Component {
   public:
     explicit ClipViewResizer(AdiRootComponent &);
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
+    // How near the Status Bar the mouse must come for a drag to close the view: the window's foot.
+    static constexpr int kCloseReach = 24;
 
   private:
     AdiRootComponent &root;
-    int start = 0;
-    bool closing = false;
+    int start = 0, stored = 0;
+    bool closing = false, held = false;
 };
 } // namespace adi::ui

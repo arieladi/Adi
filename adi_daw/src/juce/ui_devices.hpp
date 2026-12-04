@@ -606,16 +606,22 @@ class DeviceChainStrip final : public juce::Component,
     std::uint64_t frameEpoch_ = 0;
     friend class DevicePanelView;
 };
-// The strip's top edge: drag it up to grow the strip (ADR-0184), never below its floor.
+// The strip's top edge: drag it up to grow the strip (ADR-0184), never below its floor. Dragged to
+// the very bottom of the window it closes the Device View when the mouse is let go, its height kept,
+// as Live's detail view closes (manual 8). With the Clip View closed it is the edge between the
+// Arrangement and the detail views, and a double-click closes them (the director's Mac test of
+// 4 December; ClipViewResizer opens them again).
 class DockResizer final : public juce::Component {
   public:
     explicit DockResizer(AdiRootComponent &);
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
 
   private:
     AdiRootComponent &root;
     int start = 0;
+    bool closing = false;
 };
 } // namespace adi::ui

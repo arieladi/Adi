@@ -3945,9 +3945,25 @@ DockResizer::DockResizer(AdiRootComponent &r) : root(r) {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
     setTitle("Device View height");
 }
-void DockResizer::mouseDown(const juce::MouseEvent &) { start = root.state().deviceHeight; }
+void DockResizer::mouseDown(const juce::MouseEvent &) {
+    start = root.state().deviceHeight;
+    closing = false;
+}
 void DockResizer::mouseDrag(const juce::MouseEvent &e) {
+    closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - ClipViewResizer::kCloseReach;
     root.resizeDevices(start - e.getDistanceFromDragStartY());
 }
-void DockResizer::mouseUp(const juce::MouseEvent &) { root.persist(); }
+void DockResizer::mouseUp(const juce::MouseEvent &) {
+    if (std::exchange(closing, false) && root.state().docked) {
+        root.state().setDeviceHeight(start);
+        root.setDetailViews(root.state().clipView, false);
+    } else {
+        root.persist();
+    }
+}
+void DockResizer::mouseDoubleClick(const juce::MouseEvent &) {
+    closing = false;
+    if (!root.state().clipView)
+        root.toggleDetailRow();
+}
 } // namespace adi::ui
