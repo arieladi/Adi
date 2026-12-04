@@ -48,6 +48,7 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
   private:
     ArrangementView &view;
     juce::Point<float> last;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
 };
 // The title bar's own editor for Rename: Enter commits, Esc cancels, Tab commits
 // and moves on to the next track's title (Shift+Tab, the previous), as Live.
@@ -157,6 +158,7 @@ class TimelineRuler final : public juce::Component, public juce::SettableTooltip
     std::int64_t tempoPosition(const juce::MouseEvent &) const;
     ArrangementView &view;
     juce::Point<float> last;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::int64_t tempoEditing_ = 0;
     bool tempoMenuPressed_ = false;
 };
@@ -262,6 +264,7 @@ class TrackHeaderList final : public juce::Component,
     // without a drag (Live keeps the selection for the drag).
     std::int64_t moveId_ = 0;
     bool moving_ = false, movingReturn_ = false;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::int64_t selectOnUp_ = 0;
     // Whether the press was on a fold switch, which does all it does on the press: its release keeps
     // what the Status Bar says.
@@ -1138,5 +1141,6 @@ class ArrangementView final : public juce::Component {
     [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
     std::optional<float> elapsedTimeRulerDragX_;
+    bool elapsedTimeRulerMoved_ = false; // past the shared drag threshold (movedPastSlop)
 };
 } // namespace adi::ui

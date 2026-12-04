@@ -313,8 +313,15 @@ void ArrangementOverview::paint(juce::Graphics &g) {
     g.setColour(look::overviewFrame);
     g.drawRect(outline(), look::heavyLine);
 }
-void ArrangementOverview::mouseDown(const juce::MouseEvent &e) { last = e.position; }
+void ArrangementOverview::mouseDown(const juce::MouseEvent &e) {
+    last = e.position;
+    pressMoved_ = false;
+}
 void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
+    // Nothing pans or zooms until the pointer has really moved: a slip on a double-click's first click does not.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (!pressMoved_)
+        return;
     const auto d = e.position - last;
     last = e.position;
     view.followPaused = true; // a sideways scroll
@@ -1603,6 +1610,7 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
     elapsedTimeRulerDragX_.reset();
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && elapsedTimeRulerBounds().contains(e.getPosition())) {
         elapsedTimeRulerDragX_ = e.position.x;
+        elapsedTimeRulerMoved_ = false;
         return;
     }
     // The window's rule for a control that cannot act yet: a click says what it waits for.
@@ -1618,7 +1626,8 @@ void ArrangementView::mouseDown(const juce::MouseEvent &e) {
     }
 }
 void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
-    if (elapsedTimeRulerDragX_ && *elapsedTimeRulerDragX_ != e.position.x) {
+    elapsedTimeRulerMoved_ = elapsedTimeRulerMoved_ || movedPastSlop(e);
+    if (elapsedTimeRulerDragX_ && elapsedTimeRulerMoved_ && *elapsedTimeRulerDragX_ != e.position.x) {
         geometry.pan(*elapsedTimeRulerDragX_ - e.position.x);
         elapsedTimeRulerDragX_ = e.position.x;
         followPaused = true;
@@ -3345,10 +3354,14 @@ void TimelineRuler::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     last = e.position;
+    pressMoved_ = false;
     view.followPaused = true; // a click on the beat-time ruler pauses Follow (§6.2)
 }
 void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     if (tempoMenuPressed_) return;
+    // Nothing pans or zooms until the pointer has really moved: a slip on a double-click's first click does not.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (!pressMoved_) return;
     auto d = e.position - last;
     view.geometry.pan(-d.x);
     if (d.y != 0.f && view.root.commands().zoomInRuler())
@@ -3865,6 +3878,7 @@ bool TrackHeaderList::focusSelected() {
 }
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
+    pressMoved_ = false;
     if (keyboardFocus_) {
         keyboardFocus_ = false;
         repaint();
@@ -4243,10 +4257,12 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
     view.root.showDeviceView();
 }
 void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
-    if (resizeId) {
+    // A resize or a move starts only once the pointer has moved past the shared drag threshold.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (resizeId && pressMoved_) {
         const int dy = e.getDistanceFromDragStartY();
         view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
-    } else if (moveId_ != 0 && (moving_ || std::abs(e.getDistanceFromDragStartY()) > 4)) {
+    } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
         moving_ = true;
@@ -8023,7 +8039,9 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (fadeDrag_) {
-        if (fadeDragCancelled_) return;
+        // A fade changes only once the pointer has really moved: a click on a handle, with a slip of a pixel or
+        // held, writes nothing (and the first click of a double-click leaves the fade as it was).
+        if (fadeDragCancelled_ || !pressMoved(e)) return;
         const auto at = std::max<std::int64_t>(0, view.geometry.tick(e.x));
         // A peak's square follows the mouse along the clip; a curve's diamond, up and down.
         if (fadeDrag_->curve) {
