@@ -2385,11 +2385,9 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     // A press on the empty grid becomes a band only once the pointer has really moved: a click with a
     // slip of a pixel makes no time selection. (A note follows the mouse from the first pixel, as its
     // magnetic snapping needs.)
-    if (drag_ == Drag::Band) {
-        pastSlop_ = pastSlop_ || movedPastSlop(e);
-        if (!pastSlop_)
-            return;
-    }
+    pastSlop_ = pastSlop_ || movedPastSlop(e);
+    if (drag_ == Drag::Band && !pastSlop_)
+        return;
     to_ = e.getPosition();
 #if JUCE_MAC
     copying_ = drag_ == Drag::Move && e.mods.isAltDown();
@@ -2397,7 +2395,7 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     copying_ = drag_ == Drag::Move && e.mods.isCtrlDown();
 #endif
     const auto area = notesArea();
-    if (e.mouseWasDraggedSinceMouseDown())
+    if (pastSlop_) // a press held still at the edge does not scroll
         scrollDrag(area);
     const auto previousTicks = dragTicks_;
     const bool draggingNotes = drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End;
@@ -3601,6 +3599,7 @@ std::int64_t SampleEditor::tickAt(int x, const juce::ModifierKeys &mods) const n
     return std::clamp(raw - lo <= hi - raw ? lo : hi, std::int64_t{0}, sourceEnd_);
 }
 void SampleEditor::mouseDown(const juce::MouseEvent &e) {
+    pressMoved_ = false;
     const auto *clip = panel.details();
     if (!clip)
         return;
@@ -3696,10 +3695,14 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     const auto *clip = panel.details();
     if (drag_ == Drag::None || !clip || clip->id != gestureClip_)
         return;
+    // Nothing moves until the pointer has really moved: a click on a marker with a slip of a pixel writes nothing.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (!pressMoved_)
+        return;
     panel.root.arrangement.followPaused = true;
     if (drag_ == Drag::SourceRange) {
         const auto end = tickAt(e.x, e.mods);
-        if (std::abs(e.x - last_.x) >= 3 && end != downTick_)
+        if (end != downTick_)
             sourceRange_ = std::pair{std::min(downTick_, end), std::max(downTick_, end)};
         else
             sourceRange_.reset();

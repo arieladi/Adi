@@ -250,10 +250,9 @@ void ParameterControl::mouseDown(const juce::MouseEvent &e) {
 void ParameterControl::mouseUp(const juce::MouseEvent &e) {
     if (e.eventComponent == this) {
         if (auto *panel = dynamic_cast<DevicePanelView *>(getParentComponent())) {
-            const bool labelClick = name.getBounds().contains(e.getPosition()) &&
-                                    !e.source.hasMovedSignificantlySincePressed();
-            panel->endParameterReorder(parameter, e.getEventRelativeTo(panel).getPosition(),
-                                       e.getDistanceFromDragStart(), labelClick);
+            const bool click = !movedPastSlop(e);
+            panel->endParameterReorder(parameter, e.getEventRelativeTo(panel).getPosition(), click,
+                                       click && name.getBounds().contains(e.getPosition()));
         }
     }
 }
@@ -550,6 +549,7 @@ juce::Rectangle<int> SampleTile::waveformBounds() const noexcept {
     return getLocalBounds().reduced(6, 0).withTrimmedTop(35).withTrimmedBottom(20);
 }
 void SampleTile::mouseDown(const juce::MouseEvent &event) {
+    trimMoved_ = false;
     if (!event.mods.isLeftButtonDown()) return;
     focusIfShowing(*this);
     const auto waveform = waveformBounds();
@@ -568,7 +568,9 @@ void SampleTile::mouseDown(const juce::MouseEvent &event) {
         trimDrag_ = std::move(drag);
 }
 void SampleTile::mouseDrag(const juce::MouseEvent &event) {
-    if (!trimDrag_ || !cardTrimGesture || !cardPlayback_) return;
+    // The trim follows the pointer once it has really moved: a click on a marker changes nothing.
+    trimMoved_ = trimMoved_ || movedPastSlop(event);
+    if (!trimDrag_ || !cardTrimGesture || !cardPlayback_ || !trimMoved_) return;
     const auto drag = *trimDrag_;
     const double width = static_cast<double>(std::max(1, waveformBounds().getWidth() - 1));
     const double normalized = std::clamp(drag.initial + static_cast<double>(event.x - drag.origin) / width, 0., 1.);
@@ -2272,6 +2274,7 @@ void DevicePanelView::focusOfChildComponentChanged(FocusChangeType) {
 }
 void DevicePanelView::mouseDown(const juce::MouseEvent &e) {
     parameterReorder_.reset();
+    pressMoved_ = false;
     if (!e.mods.isPopupMenu() && e.mods.isLeftButtonDown()) {
         // JUCE measures double clicks from the presses. Cancel the pending single
         // on the second press, even if its release comes after the timeout.
@@ -2339,7 +2342,7 @@ void DevicePanelView::mouseUp(const juce::MouseEvent &event) {
     const SafePointer<DevicePanelView> safe(this);
     endBuiltinGraph();
     if (!safe) return;
-    if (std::exchange(selectOnRelease_, false) && !startedDeviceDrag_ && event.getDistanceFromDragStart() < 4)
+    if (std::exchange(selectOnRelease_, false) && !startedDeviceDrag_ && !pressMoved_ && !movedPastSlop(event))
         strip.selectTitle(*this, false);
     releaseEqHandle();
 }
@@ -2347,10 +2350,11 @@ void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
     if (e.eventComponent == &enabled) return;
     if (dragBuiltinGraph(e.position)) return;
     if (eqPreview_ && eqPreview_->edit) { dragEqHandle(e.position); return; }
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
     const auto pressed = e.getMouseDownPosition();
     const bool panelTitle = e.eventComponent == this && !foldSwitchHit().contains(pressed) &&
                             (pressed.y < kTitleHeight || strip.folded(id));
-    if (dragTarget_ || startedDeviceDrag_ || e.getDistanceFromDragStart() < 4 || !e.mods.isLeftButtonDown() ||
+    if (dragTarget_ || startedDeviceDrag_ || !pressMoved_ || !e.mods.isLeftButtonDown() ||
         !(e.eventComponent == &title || panelTitle)) return;
     auto *container = juce::DragAndDropContainer::findParentDragContainerFor(this);
     if (!container) return;
@@ -2453,10 +2457,9 @@ bool DevicePanelView::beginParameterReorder(const std::string &parameter) {
                                          menuEpoch, controlsEpoch};
     return true;
 }
-void DevicePanelView::endParameterReorder(const std::string &parameter, juce::Point<int> position, int distance,
+void DevicePanelView::endParameterReorder(const std::string &parameter, juce::Point<int> position, bool click,
                                           bool labelClick) {
     auto drag = std::exchange(parameterReorder_, std::nullopt);
-    const bool click = distance < 4;
     if (!drag || (click && !labelClick) || drag->parameter != parameter || !configureSession_ || !configuring ||
         menuInteraction_ || menuEpoch_ != drag->menuEpoch || controlsEpoch_ != drag->controlsEpoch ||
         strip.folded(id) || !reallyContains(position, true))

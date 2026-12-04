@@ -13434,8 +13434,17 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     if (points.size() != 3)
         return;
     const auto selected = editor.pointPosition(points[1]);
-    editor.mouseDown(pressAt(editor, selected));
-    editor.mouseUp(pressAt(editor, selected));
+    {
+        // A click on a breakpoint with a slip of a pixel, held, selects it and moves nothing: no step.
+        const auto beforeSlip = OpJournal(document->store()).headSeq();
+        const juce::Point<float> slip{selected.x + 1.f, selected.y + 1.f};
+        editor.mouseDown(pressAt(editor, selected));
+        editor.mouseDrag(dragAt(editor, selected, slip, {}, 400));
+        editor.mouseUp(dragAt(editor, selected, slip, {}, 400));
+        root.frame();
+        check(OpJournal(document->store()).headSeq() == beforeSlip && current(mod.id) == points,
+              "a slipped, held click on a controller breakpoint writes nothing");
+    }
     check(editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && current(mod.id).size() == 2,
           "Delete removes the selected breakpoint");
     root.frame();
@@ -33619,13 +33628,14 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
     nav.infoMode.setSelectedId(2, juce::sendNotificationSync);
     mix.analysis.setMode(SharedSpectrumView::Mode::Phase);
     const auto previewCentre = nav.preview.getLocalBounds().getCentre().toFloat();
+    // A click on the preview, even with a slip of two pixels and held past JUCE's 300 ms drag time.
     nav.mouseDown(pressAt(nav.preview, previewCentre, juce::ModifierKeys::leftButtonModifier));
-    nav.mouseUp(pressAt(nav.preview, previewCentre));
+    nav.mouseUp(dragAt(nav.preview, previewCentre, previewCentre.translated(2.f, 1.f), {}, 400));
     root.frame();
     check(mix.tab() == MixViewPanel::Tab::Analysis && mix.analysis.isVisible() &&
               mix.analysis.detail.mode() == SharedSpectrumView::Mode::Phase &&
               nav.preview.mode() == SharedSpectrumView::Mode::Spectrum,
-          "Info opens the functional Analysers page and keeps an independent preview mode");
+          "Info opens the functional Analysers page (a slipped, held click too) and keeps an independent preview mode");
     auto &detail = mix.analysis.detail;
     mix.analysis.setMode(SharedSpectrumView::Mode::Spectrogram);
     detail.paletteBox.setSelectedId(static_cast<int>(palettes::find("viridis")) + 1, juce::sendNotificationSync);

@@ -172,6 +172,7 @@ class SampleTile final : public juce::Component,
     std::optional<CardPlayback> cardPlayback_;
     struct TrimDrag { std::string parameter; double initial; int origin; };
     std::optional<TrimDrag> trimDrag_;
+    bool trimMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
     WaveformCache *waveformsSeen_ = nullptr;
@@ -323,7 +324,7 @@ class DevicePanelView final : public juce::Component,
     void queueConfigureTouch(const DevicePanelData &);
     void applyConfigureTouches();
     bool beginParameterReorder(const std::string &parameter);
-    void endParameterReorder(const std::string &parameter, juce::Point<int> position, int distance, bool labelClick);
+    void endParameterReorder(const std::string &parameter, juce::Point<int> position, bool click, bool labelClick);
     bool panelTargetCurrent(const DevicePanelData &);
     void chooseLastTouch(const DevicePanelData &, bool showAutomation);
     bool canHotSwap() const;
@@ -377,6 +378,7 @@ class DevicePanelView final : public juce::Component,
     std::vector<DevicePanelData> draggedDevices_;
     bool selectOnRelease_ = false;
     bool startedDeviceDrag_ = false;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     bool foldSwitchClick_ = false;
     std::uint64_t dragEpoch_ = 0;
     std::string editingParameter_;

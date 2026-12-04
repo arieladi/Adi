@@ -479,6 +479,7 @@ class SampleEditor final : public juce::Component {
     std::int64_t gestureClip_ = 0;
     Drag drag_ = Drag::None;
     juce::Point<int> last_;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::optional<std::int64_t> insert_;
     std::optional<std::pair<std::int64_t, std::int64_t>> sourceRange_;
     std::optional<std::int64_t> wheelZoomAnchor() const noexcept;
