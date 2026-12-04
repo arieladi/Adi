@@ -64,6 +64,37 @@ Without the UI running, I cannot verify whether the live mappings actually go st
 
 ---
 
+## Item 4: cb04359ac - "skipped N ms of input" message reachability
+
+**Claim:** The "skipped N ms of input" message is probably unreachable.
+
+**Verification:** CLAIM IS WRONG. The message IS reachable. Code analysis:
+
+1. **When input is skipped** (`audio_recording.cpp` lines ~546-549):
+   ```cpp
+   // The song went on where it was but the device's clock moved on: input was skipped.
+   if(begun && position==nextTimeline && io.streamTimeSamples>nextStream)
+       skippedInput=static_cast<std::uint64_t>(io.streamTimeSamples-nextStream);
+   ```
+
+2. **Condition for skipped input:**
+   - Recording has started (`begun==true`)
+   - Song position unchanged (`position==nextTimeline`)  
+   - Device stream clock advanced (`io.streamTimeSamples>nextStream`)
+   
+   This occurs when audio callbacks are refused/skipped by the system.
+
+3. **Message displayed** (`project_document.cpp` lines ~3798-3800):
+   ```cpp
+   if (r.skippedInputFrames != 0)
+       return "the audio device skipped " + recordedLength(r.skippedInputFrames, r.sampleRate) +
+              " of input, so the take was stopped there";
+   ```
+
+**Conclusion:** The message is correctly reachable when input is genuinely skipped. Commit cb04359ac properly implemented this feature. No fix needed.
+
+---
+
 ## For win
 
 (Questions and items to be parked here)
