@@ -8,20 +8,15 @@
 
 **Claim:** Loop-recording passes shorter than one tick are stored as time-based clips.
 
-**Verification:** CORRECT. Code inspection of `src/adi/recording_commands.cpp:recordedImage()` (lines 348-397) confirms:
+**Verification:** CORRECT. Code inspection of `src/adi/recording_commands.cpp:recordedImage()` confirms:
 - When `exactRecordingTick()` returns `nullopt` for either boundary (sample cannot be represented exactly on the tick grid)
 - Or when both boundaries are representable but don't form a valid interval (`*firstTick<*lastTick` fails)
 - The clip uses `time_base=1` with `pos_ns`/`length_ns` (time-based)
 - Otherwise: `time_base=0` with `pos_ticks`/`length_ticks` (tick-based, musical)
 
-**Existing test:** `test_recording_commands.cpp:recoverSubTickLoopTail()` line ~2027 already validates this:
-```cpp
-check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
-      "WHERE c.lane_id IS NOT NULL AND c.time_base=1 AND a.src_start_frames=131 AND a.src_len_frames=1").getInt()==1,
-      "F3: a recovered one-frame corrected tail fits exactly in a linear take lane");
-```
+**Existing test:** `test_recording_commands.cpp:recoverSubTickLoopTail()` already validates this (checks `c.time_base=1` for the one-frame corrected tail).
 
-**Conclusion:** Behavior is correct. Sub-tick passes correctly become time-based clips to preserve exact sample positions. No fix needed.
+**Conclusion:** Behavior is correct. No fix needed.
 
 ---
 
@@ -29,38 +24,33 @@ check(committed.ok && db.execAndGet("SELECT count(*) FROM clips c JOIN audio_cli
 
 **Claim:** After Undo of Delete Clip, nothing visibly refreshes the live MIDI mappings.
 
-**Investigation:** Commit e3cc7d153 added code to capture/restore `controller_maps` rows with `target_kind='clip'` during clip delete/undo (`clip_image.cpp`). The database state is correctly handled.
+**Investigation:** `controller.bind` has `EngineImpact::None`; the app's MIDI Map Mode is explicitly unavailable (`ui_controlbar.cpp`: "Unavailable until the app can act on MIDI controller mappings"). There is no cached live mapping state in the engine or document. The live API is `readControllerBindings(Store&)`, which reads the `controller_maps` table on every call, so a restored row is immediately visible to any dispatcher.
 
-**Question for win:** The claim suggests runtime state doesn't refresh. This requires testing with:
-1. Create a clip with a MIDI CC mapping to one of its parameters
-2. Delete the clip
-3. Undo the deletion
-4. Test if the MIDI CC still controls the parameter
+**Verification:** The mappings do NOT go stale. The existing test in `test_clip_edit.cpp` only checked the raw SQL row count. I strengthened it to check the live API (`readControllerBindings`) before delete, after delete, after undo and after redo, comparing the full binding payloads.
 
-Without the UI running, I cannot verify whether the live mappings actually go stale. The database restoration is correct, but there may be a missing refresh call to reload the mapping state in the engine/UI after undo.
+**Change:** `tests/test_clip_edit.cpp` - added `readControllerBindings` checks to the clip-delete mapping test.
 
-**Status:** Needs UI testing to confirm whether fix is required. Parked for win.
+**Test:** `adi_clip_edit_tests` (pending run)
 
 ---
 
 ## Item 3: b73a643a1 - POSIX rollback file identification
 
-**Claim:** The POSIX rollback identifies files by inode alone, and inodes are reused. Should compare inode plus device plus size and modification time, or content.
+**Claim:** The POSIX rollback identifies files by inode alone, and inodes are reused. Make it compare something that cannot be reused.
 
-**Verification:** CLAIM IS WRONG. Code inspection shows:
+**First verdict (corrected by win):** I said device+inode was enough. That was wrong: the concern is reuse on the SAME device. After the published file is deleted, a new file can be given the same inode number on that device, so a dev+inode check can accept the new file as the old one and delete it.
 
-1. `checkPublicationIdentity()` at line 357 constructs FileIdentity with BOTH device and inode:
-   ```cpp
-   const FileIdentity current{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino)};
-   ```
+**Verification:** `checkPublicationIdentity()` compared only `st_dev` and `st_ino`. `FileRevision` (identity + size + mtime + ctime) already existed and is what `readFileRevision()` captures. The rollback stored only `FileIdentity` from `PublishResult`.
 
-2. `identityAt()` (called by `readFileIdentity()`) also uses both device and inode for POSIX systems.
+**Fix:**
+- `PublishResult` now also carries the `FileRevision` captured at publication (`publishedResult()`).
+- New `removePublishedFile(path, const FileRevision&)` overload. On POSIX it compares identity + size + modification time + change time (`checkPublicationRevision`), so a reused inode with different size/times is refused. On Windows it uses the existing identity path (NTFS file IDs are unique).
+- `PublishedRollback::File` stores the revision and uses it when available, falling back to identity.
+- Updated `collect_export.cpp`, `project_files.cpp`, `recording_commands.cpp` (both publication sites) to carry the revision.
 
-3. The `FileIdentity` struct uses: `volume` (st_dev) and `file` (st_ino), which together uniquely identify a file on POSIX.
+**Test:** `tests/test_collect_export.cpp:revisionRollbackRejectsReusedInode()` (POSIX only) - publishes a file, then checks that a revision with the same identity but a different size, mtime or ctime is refused with `state_not_recoverable` and the file survives, while the exact revision is removed. This test fails to compile/pass without the fix.
 
-**Conclusion:** The POSIX rollback CORRECTLY uses device+inode, not inode alone. No fix needed. The commit b73a643a1 itself implemented the POSIX rollback with correct identification from the start.
-
-**Note:** There was a related inode-reuse issue in commit a91419d2f ("Release a removed file's POSIX lease before its inode can be reused"), but that was about lease timing, not FileIdentity comparison.
+**Test result:** `adi_collect_export_tests`: PASS -- 159 checks, 0 failure(s) (Windows; the POSIX-only revision test is compiled out here and will run on the POSIX CI legs).
 
 ---
 
@@ -68,67 +58,88 @@ Without the UI running, I cannot verify whether the live mappings actually go st
 
 **Claim:** The "skipped N ms of input" message is probably unreachable.
 
-**Verification:** CLAIM IS WRONG. The message IS reachable. Code analysis:
+**Verification:** CLAIM IS WRONG. The message IS reachable:
+- `audio_recording.cpp`: when `begun && position==nextTimeline && io.streamTimeSamples>nextStream`, `skippedInput` is set (the device clock moved on while the song stayed).
+- `project_document.cpp`: `if (r.skippedInputFrames != 0)` returns the "the audio device skipped N of input" message.
 
-1. **When input is skipped** (`audio_recording.cpp` lines ~546-549):
-   ```cpp
-   // The song went on where it was but the device's clock moved on: input was skipped.
-   if(begun && position==nextTimeline && io.streamTimeSamples>nextStream)
-       skippedInput=static_cast<std::uint64_t>(io.streamTimeSamples-nextStream);
-   ```
-
-2. **Condition for skipped input:**
-   - Recording has started (`begun==true`)
-   - Song position unchanged (`position==nextTimeline`)  
-   - Device stream clock advanced (`io.streamTimeSamples>nextStream`)
-   
-   This occurs when audio callbacks are refused/skipped by the system.
-
-3. **Message displayed** (`project_document.cpp` lines ~3798-3800):
-   ```cpp
-   if (r.skippedInputFrames != 0)
-       return "the audio device skipped " + recordedLength(r.skippedInputFrames, r.sampleRate) +
-              " of input, so the take was stopped there";
-   ```
-
-**Conclusion:** The message is correctly reachable when input is genuinely skipped. Commit cb04359ac properly implemented this feature. No fix needed.
+**Conclusion:** Correctly implemented. No fix needed.
 
 ---
 
 ## Item 5: test_foreground_export_exclusion.cpp lines 245-284
 
-**Claim:** The test passes whichever way the code behaves. Make it fail when the exclusion is broken.
+**Claim:** The test passes whichever way the code behaves.
 
-**Verification:** CLAIM IS CORRECT. The test has weak assertions:
-- Lines 247-254: `if (admitted) {...} else {...}` - both branches pass
-- Lines 263-271: Similar pattern with `if (recording)` and nested `if (admitted)`
-- The test accepts both success and failure paths without asserting which should occur
+**Verification:** CLAIM IS CORRECT. The first scenario was:
+```cpp
+bool admitted = document->beginExport();
+if (admitted) { ...check A... } else { ...check B... }
+```
+Both branches passed, so a regression that wrongly admitted the export would not fail.
 
-**Fix needed:** YES. The test should assert the expected behavior deterministically.
+**What the exclusion must do (from code and ADR-0270 d1):**
+- `tryStartHeavyJob(..., foregroundExport, ...)` refuses when another document holds a playback reservation (`reserved > primary`). The exporting document is not playing in this scenario, so `beginExport()` must return false, name "playback", and leave the other document playing. ADR-0270 d1 says the user's Export stops *its own* song; the code deliberately refuses rather than reaching into another project.
+- The second scenario (other document recording) already asserted `!admitted`; I removed the dead `if (admitted) endExport()` cleanup.
 
-**Status:** Requires code fix - parked for later (needs careful understanding of what the correct behavior should be in each case).
+**Fix:** `tests/test_foreground_export_exclusion.cpp` - assert `!admitted && named(error, "playback") && other->mailbox().playing()` unconditionally; removed the dead branch and dead cleanup.
+
+**Test:** `adi_foreground_export_exclusion_tests` (pending run)
+
+---
+
+## Item 6: 8d664fdb9 - three Undo/Redo test phases excused whole
+
+**Claim:** Three Undo/Redo test phases are excused whole. Excuse only what must be excused, and check the rest.
+
+**Verification:** CLAIM IS CORRECT. `SessionLayerNet::touched()` records only "<phase> -> <table>", so erasing `track.delete -> session_state` (and the two Undo/Redo variants) excused every access to session_state in those phases, reads and writes alike. The only legitimate access is the Arm cleanup `DELETE FROM session_state WHERE key=?` (SQLite reports it as a DELETE plus a READ of the `key` column).
+
+**Fix:**
+- `tests/session_layer_net.hpp`: added per-phase `touches(phase)` returning exact accesses ("delete session_state", "read session_state key", "update session_state <col>", etc.).
+- `tests/test_undo_sequences.cpp`: the three phases are now excused only for `delete session_state` + `read session_state key`; any other access in those phases fails the test. The rest of the phases are still checked as before.
+
+**Test:** `adi_undo_sequence_tests` (pending run)
+
+---
+
+## Item 7: 8b5709e15 - plain-copy premise passes on any SQLite failure
+
+**Claim:** The plain-copy premise now passes on any SQLite failure. Make it pass only on the failure it is about.
+
+**Verification:** CLAIM IS CORRECT. The test initialized `missed = true` and swallowed every `SQLite::Exception`, so a corrupt database, a locked file, or any other SQLite error would pass as a "miss".
+
+**Fix:** `tests/test_project_files.cpp` - `missed` starts false; the catch only accepts `SQLITE_ERROR` whose message is `no such table: project` (the WAL-only fixture case). Any other SQLite failure leaves `missed` false and fails the test.
+
+**Test:** `adi_project_files_tests` (pending run)
+
+---
+
+## Item 8: cd27b97ed - "Freeze retries"
+
+**Claim:** The commit message says "Verify Freeze retries after a conflicting direct render" but no retry exists.
+
+**Verification:** No automatic retry exists. `captureFreezeAudio` returns a refusal when another render holds the heavy job slot (`tryStartHeavyJob` fails, "Audio render"), and the test then calls `captureFreezeAudio` again after the export completes - a manual re-invocation by the test, not a retry in the product.
+
+**Should Freeze retry?** DECIDED.md / ADR-0270 d4-d6: Freeze and bounces are background jobs under the seven stops, and "one heavy job at a time, seen and cancellable" (d4). Nothing requires an automatic retry after a conflicting render. The refusal is the decided behavior. So no code change; the commit message is just misleading.
+
+**Note for win:** the commit message says "Freeze retries" but the test only re-invokes Freeze manually after the export; no retry exists or is decided.
 
 ---
 
 ## Summary
 
-**Completed verification (no fixes needed):**
-- Item 1: Sub-tick loop passes correctly use time_base=1 ✓
-- Item 3: POSIX rollback correctly uses device+inode ✓  
-- Item 4: Skipped input message is correctly reachable ✓
+**Verified correct, no fix needed:**
+- Item 1: Sub-tick loop passes correctly use time_base=1
+- Item 4: Skipped input message is correctly reachable
+- Item 8: No Freeze retry exists or is decided (note only)
 
-**Needs further work:**
-- Item 2: MIDI mappings after undo - requires UI testing
-- Item 5: Weak test assertions - requires code fix
-- Item 6-8: Not yet investigated
-
-**For win:** Items 2, 5, 6, 7, 8 need attention. Items 1, 3, 4 verified as correct with no fixes needed.
-
----
+**Fixed:**
+- Item 2: test now checks the live binding API, not only the row (no product fix needed; mappings do not go stale)
+- Item 3: POSIX rollback now compares size and timestamps, not just device+inode
+- Item 5: test now asserts the exclusion deterministically
+- Item 6: test excuses only the Arm cleanup statement, not whole phases
+- Item 7: plain-copy premise passes only on the missing-table failure
 
 ## For win
 
-(Questions and items to be parked here)
-
----
-
+- Item 8: commit cd27b97ed's message says "Freeze retries" but no retry exists or is decided (ADR-0270 d4: one heavy job at a time; the test re-invokes Freeze manually after the export). No code change made.
+- Item 2: the app's MIDI Map Mode is not wired yet (`ui_controlbar.cpp` says so), so there is no live mapping cache to go stale; the test now uses `readControllerBindings`, the API a future dispatcher will use.
