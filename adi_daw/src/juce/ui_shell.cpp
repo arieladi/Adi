@@ -658,7 +658,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Previous Neighbor", "Full Screen",
                                   "Overview", "In/Out", "Narrow Grid", "Widen Grid",
                                   "Triplet Grid", "Snap to Grid", "Fixed Grid",
-                                  "Wrap Tab Navigation", "Use Large Track Height",
+                                  "Wrap Tab Navigation", "Auto-zoom",
                                   "Group Tracks", "Ungroup Tracks", "Mix View", "Mix View in a Window",
                                   "Reference Track", "Play Reference", "Select All", "Insert Return Track",
                                   "Return Tracks", "Sends", "Mixer In/Out", "Solo Selected Tracks",
@@ -1180,8 +1180,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case WrapTabNavigation: // §41.1.1: the Navigate menu's too, and Display & Input's
         info.setTicked(wrapTab_);
         break;
-    case LargeTracks: // Bitwig's (Master Reference 10): the strip's button and the View menu
-        info.setTicked(active_ != nullptr && active_->state().largeTracks);
+    case AutoZoom: // Bitwig 6's Auto-zoom: the strip's button and the View menu
+        info.addDefaultKeypress('z', shift);
+        info.setTicked(active_ != nullptr && active_->state().autoZoom);
         break;
     case Follow:
         // §6.2: the control bar's switch and the Options menu's command. The manual gives
@@ -1913,7 +1914,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     arrangement.geometry.height = state_.laneHeight;
     arrangement.geometry.heights = state_.laneHeights;
     arrangement.geometry.foldedTracks = state_.foldedTracks;
-    arrangement.geometry.largeTracks = state_.largeTracks;
+    arrangement.geometry.autoZoom = state_.autoZoom;
+    arrangement.geometry.zoomHeight = state_.zoomHeight;
     arrangement.geometry.grid = {state_.gridSnap, state_.gridFixed, state_.gridTriplet, state_.gridNarrow,
                                  state_.gridFixedQuarters};
     clipView.applyState(state_);
@@ -2547,7 +2549,7 @@ void AdiRootComponent::resized() {
                                mixerViewArea_.getWidth(), 6);
     status.mixerToggle.setToggleState(state_.mixerView, juce::dontSendNotification);
     namesBar.flip.setToggleState(!browserLeft, juce::dontSendNotification);
-    strip.tracks.setToggleState(state_.largeTracks, juce::dontSendNotification);
+    strip.tracks.setToggleState(state_.autoZoom, juce::dontSendNotification);
     namesBar.inOut.setToggleState(state_.inOut, juce::dontSendNotification);
     namesBar.sends.setToggleState(state_.sends, juce::dontSendNotification);
     namesBar.mixer.setToggleState(state_.trackMixer, juce::dontSendNotification);
@@ -7151,7 +7153,7 @@ bool AdiRootComponent::command(int id) {
     }
     if (id == AppCommands::LargeTracks) {
         const bool done = arrangement.command(id);
-        strip.tracks.setToggleState(state_.largeTracks, juce::dontSendNotification);
+        strip.tracks.setToggleState(state_.autoZoom, juce::dontSendNotification);
         return done;
     }
     // No action carries the presented frame into an edit: OpSubmitter resolves
@@ -7225,9 +7227,7 @@ bool AdiRootComponent::command(int id) {
             setRecordPending(false);
         }
         if (fromMarker) {
-            const auto &sel = arrangement.geometry.selection;
-            const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
-            auto tick = timeSelection ? std::min(sel.start, sel.end) : sel.insert;
+            auto tick = arrangement.playStart(); // a selected clip's start, a time selection's, or the marker
             if (const auto current = view_.current())
                 tick = current->transport.songStartTicks.value_or(tick);
             locate(tick);

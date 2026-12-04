@@ -367,6 +367,18 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    // The top of a clip that picks it as a clip and drags it, from the top of its lane: its bar, or
+    // about the top 18% of the clip as drawn when that is more (the director, 4 December: "15-20% of
+    // the top"), always leaving at least kClipTimeBody pixels below for a time selection. In
+    // Automation Mode the body is the envelope's, and on a clip showing its volume curve the
+    // curve's, so there only the bar is.
+    static constexpr int kClipGrabPercent = 18, kClipTimeBody = 12;
+    static constexpr int clipGrabHeight(int laneHeight) noexcept {
+        const int drawn = laneHeight - 4;
+        const int share = (drawn * kClipGrabPercent + 50) / 100;
+        return share > kClipBarHeight ? std::max(kClipBarHeight, std::min(share, drawn - kClipTimeBody)) : kClipBarHeight;
+    }
+    int clipGrabHeightFor(int laneHeight) const noexcept;
     // The width of the outline round a clip selected as a clip (the fades sheet's 1.4).
     static constexpr float kPickedOutline = 1.4f;
     bool canToggleSelectedClipVolumeCurve() const;
@@ -1213,6 +1225,11 @@ class ArrangementView final : public juce::Component {
     void placeInsertMarker(std::int64_t tick, bool fromInsertMarker = false);
     // Update the selection and viewport for a command that already sends its own transport seek.
     void showInsertMarkerAt(std::int64_t tick);
+    // Where Play starts, as Live's "Arrangement playback begins from the insert marker" and "at the
+    // insert marker or active time selection" (Live 12 manual 6.3, 6.6): the start of the clips
+    // selected as clips, the earliest of several; else the start of a time selection; else the
+    // insert marker. locate() puts the transport's marker there (taken only while stopped).
+    std::int64_t playStart() const;
     void locate();
     // Live's right-click menu for the track area and the headers.
     // The lanes' or a header's menu at `where`. `lane`: in Automation Mode, the envelope under the click, whose
@@ -1356,6 +1373,17 @@ class ArrangementView final : public juce::Component {
     // folded groups leave out; a group that is gone gives way to the whole project. A new
     // generation with the same rows allocates nothing.
     void applyView();
+    // Auto-zoom's lane, as Bitwig 6 does it: an automation lane chosen by a click on its header or
+    // in it is drawn at the zoom size instead of its track; choosing a track lets it go. The command
+    // is AppCommands::AutoZoom (Shift+Z), which turns Auto-zoom on and off.
+    void selectAutomationLane(std::int64_t track, const AutomationTarget &target);
+    void clearLaneZoom();
+    std::optional<std::pair<std::int64_t, AutomationTarget>> zoomedLane() const { return zoomLane_; }
+    // An automation lane's height as drawn: the zoom size while Auto-zoom enlarges it, else its own.
+    int laneHeight(std::int64_t track, const AutomationTarget &target, int height) const;
+    // Puts the zoomed lane's track and what its zoom adds into the geometry, after a choice or a
+    // change of lanes; a lane that is gone or not shown gives the zoom back to the selected track.
+    void syncLaneZoom();
     // Folding a group hides its children. Folding an ordinary track collapses its row.
     void toggleFold(std::int64_t track);
     // Alt+U (§42.16): every track unfolded.
@@ -1397,6 +1425,7 @@ class ArrangementView final : public juce::Component {
     ValueSlider waveformZoom_;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
+    std::optional<std::pair<std::int64_t, AutomationTarget>> zoomLane_;
     void refreshTree();
     TrackRows trackRows_;
     // What the chosen view and the folded groups leave out, from the tree as it is.

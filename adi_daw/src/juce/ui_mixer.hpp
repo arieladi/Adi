@@ -448,8 +448,8 @@ class MixerPanel final : public juce::Component {
     std::optional<TitleDrop> trackDrop_;
     std::vector<std::unique_ptr<MixerStrip>> strips_;
 };
-// Bitwig's Use Large Track Height (Master Reference 10, Figure 33; the director, 28 October
-// 2026): its icon of two columns of bars, lit while every track shows at its own height.
+// Auto-zoom, as Bitwig 6 does it (AppCommands::AutoZoom, Shift+Z), on the button that was Bitwig 5's
+// Use Large Track Height (the director, 28 October and 4 December 2026): lit while Auto-zoom is on.
 class TrackHeightButton final : public juce::Button {
   public:
     TrackHeightButton();

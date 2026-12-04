@@ -115,10 +115,20 @@ struct ArrangementGeometry {
     std::map<std::int64_t, int> automationLaneHeights;
     // Folded ordinary tracks keep their row and their expanded height.
     std::set<std::int64_t> foldedTracks;
-    // Bitwig's Use Large Track Height (Master Reference 10, Figure 33): off, every track shows
-    // at half its height, never below the smallest. The heights kept are the large ones.
-    bool largeTracks = true;
     static constexpr int kMinTrackHeight = 24, kMaxTrackHeight = 512;
+    // Auto-zoom, as Bitwig 6 does it (Shift+Z): while on, the selected track, or the selected
+    // automation lane, is drawn at the zoom size and every other at its own height. Resizing the
+    // zoomed one sets the zoom size, which the next selection then takes. A view setting, kept per
+    // window, so no step of Undo. The size until one is set is twice a new track's.
+    static constexpr int kDefaultZoomHeight = 176;
+    bool autoZoom = false;
+    int zoomHeight = kDefaultZoomHeight;
+    // The track whose selected automation lane is zoomed instead of the track itself (0: none), and
+    // what the zoom adds to that track's lanes; the view keeps both (ArrangementView::syncLaneZoom).
+    std::int64_t zoomedLaneTrack = 0;
+    int zoomedLaneExtra = 0;
+    // The track drawn at the zoom size: the selected one, unless a lane of a track is zoomed.
+    std::int64_t zoomedTrack() const noexcept { return autoZoom && zoomedLaneTrack == 0 ? selection.track : 0; }
     // The project view (Master Reference 10, ADR-0112 d2): the tracks a view leaves out, sorted.
     // They take no room, so every walk down the rows passes over them; their heights are kept.
     std::vector<std::int64_t> hidden;
@@ -197,19 +207,22 @@ struct ArrangementGeometry {
             return 0;
         if (foldedTracks.contains(id))
             return kMinTrackHeight;
+        if (id != 0 && id == zoomedTrack())
+            return zoomHeight;
         const auto i = heights.find(id);
-        const int h = i == heights.end() ? height : i->second;
-        return largeTracks ? h : std::max(kMinTrackHeight, h / 2);
+        return i == heights.end() ? height : i->second;
     }
     int stackHeightFor(std::int64_t id) const noexcept {
         const int base = heightFor(id);
         if (base == 0 || automationLaneHeights.empty() || foldedTracks.contains(id))
             return base;
         const auto it = automationLaneHeights.find(id);
-        return it == automationLaneHeights.end() ? base : base + std::max(0, it->second);
+        if (it == automationLaneHeights.end())
+            return base;
+        return base + std::max(0, it->second) + (id == zoomedLaneTrack && autoZoom ? zoomedLaneExtra : 0);
     }
-    // `next` is a height as shown; while the tracks are small it is kept at twice that, so
-    // the track comes back at the size it was given.
+    // `next` is a height as shown. The track auto-zoom enlarges takes it as the zoom size, which
+    // its own height and every other track's keep out of.
     void resizeTrack(std::int64_t id, int next, bool all = false) {
         if (!all && foldedTracks.contains(id)) {
             if (next <= kMinTrackHeight)
@@ -217,8 +230,10 @@ struct ArrangementGeometry {
             foldedTracks.erase(id);
         }
         next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
-        if (!largeTracks)
-            next = std::min(kMaxTrackHeight, next * 2);
+        if (!all && id != 0 && id == zoomedTrack()) {
+            zoomHeight = next;
+            return;
+        }
         if (all) {
             height = next;
             heights.clear();

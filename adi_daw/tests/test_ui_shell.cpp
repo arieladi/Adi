@@ -1268,7 +1268,6 @@ void anchoredTrackResize(AppCommands &commands, const std::filesystem::path &dir
     const auto rows = geometry.rows(root->reader());
     const auto main = rows[rows.size() - 1].track->id;
     const auto ret = rows[rows.size() - 2].track->id;
-    geometry.largeTracks = true;
     geometry.resizeTrack(main, 40);
     geometry.resizeTrack(ret, 40);
     root->arrangement.changed();
@@ -6376,7 +6375,8 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     geo.grid.snap = geo.grid.fixed = true;
     geo.grid.fixedQuarters = 1.;
     const auto leftButton = juce::ModifierKeys::leftButtonModifier;
-    const auto bodyY = static_cast<float>(laneTop(root, 2) + ArrangementCanvas::kClipBarHeight + 4);
+    // Below the top of the clip that picks it (clipGrabHeight).
+    const auto bodyY = static_cast<float>(laneTop(root, 2) + 1 + ArrangementCanvas::clipGrabHeight(geo.heightFor(2)) + 3);
     const juce::Point<float> marker{static_cast<float>(geo.x(bar) + 1), bodyY};
     // SC-475: a click in the clip body places the marker without selecting the clip.
     check(!commands.splitAllWithNoSelection(), "SC-475: Split all at the cursor is off by default");
@@ -20213,6 +20213,318 @@ void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::p
               selection.track == 2 && lanes.x(selection.insert) == 0 && root.state().timelineLeft == 0,
           "SC-75: pressing Stop while stopped returns both the transport and the visible marker to 1.1.1");
 }
+// The director's Mac test of 4 December: the top of a clip, about 18% of its height, picks it as a
+// clip and drags it; below, a click places the insert marker. The cursor agrees with the hit.
+void clipGrabArea(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "clip-grab-area.adi", true, {}, error);
+    check(document != nullptr, "a new project for the clip grab area");
+    if (!document)
+        return;
+    const auto bar = textproj::kWhole;
+    {
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", 1}, {"track", 2}, {"kind", "midi"}, {"name", "Tall"}, {"pos", bar}, {"length", 4 * bar}};
+        clip.label = "Insert MIDI Clip";
+        check(document->ops().submit(std::move(clip)).ok && document->synchronise(), "a clip of four bars on 1 MIDI");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "clip-grab-area");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geo = root.arrangement.geometry;
+    auto &sel = geo.selection;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 30;
+    geo.left = 0;
+    geo.grid.snap = false;
+    geo.resizeTrack(2, 300);
+    root.frame();
+    check(ArrangementCanvas::clipGrabHeight(300) == 53 && ArrangementCanvas::clipGrabHeight(88) == 15 &&
+              ArrangementCanvas::clipGrabHeight(40) == ArrangementCanvas::kClipBarHeight &&
+              ArrangementCanvas::clipGrabHeight(24) == ArrangementCanvas::kClipBarHeight,
+          "the grab area is 18% of a clip as drawn, never less than its bar");
+    const int top = laneTop(root, 2), drawn = geo.heightFor(2) - 4;
+    check(geo.heightFor(2) == 300 && top >= 0 && top + 300 <= canvas.getHeight(), "1 MIDI is 300 pixels tall and on screen");
+    const auto middle = static_cast<float>(geo.x(3 * bar));
+    const auto at = [&](int percent) { return static_cast<float>(top + 1 + drawn * percent / 100); };
+    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+    canvas.mouseDown(pressAt(canvas, {middle, at(15)}, leftButton));
+    canvas.mouseUp(pressAt(canvas, {middle, at(15)}));
+    check(sel.clip == 1 && sel.start == bar && sel.end == 5 * bar, "a click at 15% of the clip's height selects the clip");
+    canvas.mouseDown(pressAt(canvas, {middle, at(40)}, leftButton));
+    canvas.mouseUp(pressAt(canvas, {middle, at(40)}));
+    check(sel.clip == 0 && sel.marked && sel.start == sel.end && sel.insert == geo.tick(juce::roundToInt(middle)),
+          "a click at 40% places the insert marker and leaves the clip");
+    // A drag from the top moves the clip, one step of Undo.
+    canvas.mouseDown(pressAt(canvas, {middle, at(15)}, leftButton));
+    canvas.mouseDrag(dragAt(canvas, {middle, at(15)}, {static_cast<float>(geo.x(4 * bar)), at(15)}, leftButton));
+    canvas.mouseUp(dragAt(canvas, {middle, at(15)}, {static_cast<float>(geo.x(4 * bar)), at(15)}));
+    root.frame();
+    const auto *moved = root.reader().findTrack(2);
+    check(moved != nullptr && moved->clips.size() == 1 && moved->clips.front()->posTicks == 2 * bar &&
+              document->ops().nextUndo() && document->ops().nextUndo()->label == "Move Clip",
+          "a drag from the top of the clip moves it by a bar, one step");
+    // The resize cursor at the clip's right edge: in the grab area, not below it.
+    const auto edge = static_cast<float>(geo.x(6 * bar) - 2);
+    canvas.mouseMove(pressAt(canvas, {edge, at(15)}));
+    const bool resizeAtTop = canvas.getMouseCursor() == juce::MouseCursor::LeftRightResizeCursor;
+    canvas.mouseMove(pressAt(canvas, {edge, at(40)}));
+    check(resizeAtTop && canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
+          "the edge's resize cursor shows in the grab area and not below it");
+}
+// SC-508 (the director's "A, as Live"): Play starts at the insert marker or the start of the
+// selection (Live 12 manual 6.3, 6.6): a clip selected as a clip, at its start; several, at the
+// earliest; a time selection, at its start however it was dragged; a click in a clip's body, there.
+void playFromSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "play-from-selection.adi", true, {}, error);
+    check(document != nullptr, "a new project for playing from the selection");
+    if (!document)
+        return;
+    const auto bar = textproj::kWhole;
+    {
+        std::vector<OpRequest> make(2);
+        make[0].opType = "clip.create";
+        make[0].payload = {{"id", 1}, {"track", 2}, {"kind", "midi"}, {"name", "One"}, {"pos", bar}, {"length", 4 * bar}};
+        make[1].opType = "clip.create";
+        make[1].payload = {{"id", 2}, {"track", 3}, {"kind", "midi"}, {"name", "Two"}, {"pos", 3 * bar}, {"length", 2 * bar}};
+        check(document->ops().submit(std::move(make)).ok && document->synchronise(), "a clip on 1 MIDI and one on 2 MIDI");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "play-from-selection");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.state().follow = false;
+    auto &geo = root.arrangement.geometry;
+    auto &sel = geo.selection;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 30;
+    geo.left = 0;
+    geo.grid.snap = false;
+    root.frame();
+    engine::Transport driver;
+    auto &mailbox = document->mailbox();
+    mailbox.setSampleRate(48000);
+    mailbox.drain(driver);
+    const auto samplesAt = [&](std::int64_t tick) {
+        return static_cast<std::int64_t>(document->view().current()->tempo->ticksToSeconds(tick) * 48000);
+    };
+    // Play, then where it started; Stop once leaves it stopped for the next case.
+    const auto playsFrom = [&](std::int64_t tick) {
+        mailbox.drain(driver);
+        const bool ready = root.command(AppCommands::PlayStop);
+        mailbox.drain(driver);
+        const auto from = driver.position();
+        const bool playing = driver.playing();
+        root.transport.stop.onClick();
+        mailbox.drain(driver);
+        root.frame();
+        return ready && playing && std::llabs(from - samplesAt(tick)) <= 1;
+    };
+    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+    const auto click = [&](juce::Point<float> at, juce::ModifierKeys mods = juce::ModifierKeys::leftButtonModifier) {
+        canvas.mouseDown(pressAt(canvas, at, mods));
+        canvas.mouseUp(pressAt(canvas, at, mods.withoutMouseButtons()));
+        root.frame();
+    };
+    const auto top = [&](std::int64_t track) { return static_cast<float>(laneTop(root, track) + 4); };
+    const auto body = [&](std::int64_t track) { return static_cast<float>(laneTop(root, track) + geo.heightFor(track) / 2); };
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
+    // A clip picked by its top, clicked in its middle: Play starts at the clip's start.
+    click({x(3 * bar), top(2)});
+    check(sel.clip == 1 && playsFrom(bar), "SC-508: a clip selected as a clip plays from its start, not where it was clicked");
+    // A click in the body: there.
+    const auto inside = 2 * bar + bar / 2;
+    click({x(inside), body(2)});
+    check(sel.clip == 0 && sel.insert == geo.tick(juce::roundToInt(x(inside))) && playsFrom(sel.insert),
+          "SC-508: a click in a clip's body plays from the click");
+    // A time selection dragged from right to left: its start.
+    canvas.mouseDown(pressAt(canvas, {x(4 * bar), body(2)}, leftButton));
+    canvas.mouseDrag(dragAt(canvas, {x(4 * bar), body(2)}, {x(2 * bar), body(2)}, leftButton));
+    canvas.mouseUp(dragAt(canvas, {x(4 * bar), body(2)}, {x(2 * bar), body(2)}));
+    root.frame();
+    const auto [from, to] = std::minmax(sel.start, sel.end);
+    check(sel.clip == 0 && from == geo.tick(juce::roundToInt(x(2 * bar))) && to == geo.tick(juce::roundToInt(x(4 * bar))) &&
+              playsFrom(from),
+          "SC-508: a time selection dragged leftwards plays from its start");
+    // Several clips: the earliest start, whichever was picked first.
+    click({x(4 * bar), top(3)});
+    check(sel.clip == 2 && playsFrom(3 * bar), "the clip on 2 MIDI plays from its start");
+    click({x(2 * bar), top(2)}, juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::leftButtonModifier));
+    check(geo.clipSelected(1) && geo.clipSelected(2) && playsFrom(bar),
+          "SC-508: several selected clips play from the earliest start");
+    // A clip chosen without the mouse (its accessible press) too.
+    root.arrangement.selectClip(3, 2);
+    check(sel.clip == 2 && playsFrom(3 * bar), "a clip chosen by its accessible press plays from its start");
+}
+// The director's Mac test of 4 December: a folded group's overview of what it holds fills its row,
+// however tall the row is made, as a track's clips grow with its height.
+void groupOverviewScales(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "group-overview.adi", true, {}, error);
+    check(document != nullptr, "a new project for the group overview");
+    if (!document)
+        return;
+    const auto bar = textproj::kWhole;
+    {
+        std::vector<OpRequest> make(4);
+        make[0].opType = "track.create";
+        make[0].payload = {{"id", 20}, {"kind", "group"}, {"name", "Group"}, {"index", 0}};
+        make[1].opType = "track.create";
+        make[1].payload = {{"id", 21}, {"kind", "midi"}, {"name", "Held One"}, {"index", 0}, {"parent", 20}};
+        make[2].opType = "track.create";
+        make[2].payload = {{"id", 22}, {"kind", "midi"}, {"name", "Held Two"}, {"index", 1}, {"parent", 20}};
+        make[3].opType = "clip.create";
+        make[3].payload = {{"id", 1}, {"track", 21}, {"kind", "midi"}, {"name", "Held"}, {"pos", 0}, {"length", 4 * bar}};
+        check(document->ops().submit(std::move(make)).ok && document->synchronise(),
+              "a group holding two MIDI tracks, a clip on the first");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "group-overview");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 30;
+    geo.left = 0;
+    root.frame();
+    const auto position = geo.rows(root.reader()).find(20);
+    check(position < geo.rows(root.reader()).size(), "the group has a row");
+    {
+        auto &headers = root.arrangement.headers;
+        const auto at = headers.foldSwitch(0, laneTop(root, 20)).getCentre();
+        headers.mouseDown(pressAt(headers, at));
+        headers.mouseUp(pressAt(headers, at));
+        root.mark(DirtySet::All);
+        root.frame();
+    }
+    check(root.state().foldedGroups.contains(20) && geo.heightFor(21) == 0, "the group is folded");
+    const auto overview = root.arrangement.colourFor(position).brighter(0.2f);
+    const auto paintedAt = [&](int height, float fraction) {
+        geo.resizeTrack(20, height);
+        root.mark(DirtySet::All);
+        root.frame();
+        juce::Image image(juce::Image::ARGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            canvas.paintEntireComponent(g, true);
+        }
+        const int y = laneTop(root, 20) + static_cast<int>(static_cast<float>(height) * fraction);
+        return image.getPixelAt(static_cast<int>(geo.x(bar)) + 2, y);
+    };
+    // Two rows share the lane: the first, Held One's, fills nearly the top half; Held Two has no clip.
+    check(paintedAt(40, 0.4f) == overview && paintedAt(40, 0.75f) != overview,
+          "at 40 pixels the overview's first row reaches 40% of the row, the second row empty");
+    check(paintedAt(200, 0.1f) == overview && paintedAt(200, 0.4f) == overview && paintedAt(200, 0.75f) != overview,
+          "at 200 pixels it still fills the top half of the row: it grows with the row");
+}
+// Auto-zoom, as Bitwig 6 does it (the director's "3a" of 4 December): Shift+Z; the selected track,
+// or the selected automation lane, at the zoom size, the others at their own; resizing the zoomed
+// one sets the zoom size the next selection takes; the headers show what their height holds.
+void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "auto-zoom.adi", true, {}, error);
+    check(document != nullptr, "a new project for Auto-zoom");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "auto-zoom");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    commands.activate(root);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    auto &headers = root.arrangement.headers;
+    geo.left = 0;
+    geo.scale = 30;
+    geo.selection.track = 2;
+    root.frame();
+    const auto *keys = commands.manager.getKeyMappings();
+    check(keys->findCommandForKeyPress(juce::KeyPress('Z', juce::ModifierKeys::shiftModifier, 0)) == AppCommands::AutoZoom &&
+              !geo.autoZoom && !root.state().autoZoom,
+          "Shift+Z is Auto-zoom, off in a new window");
+    geo.resizeTrack(3, 40);
+    root.arrangement.changed();
+    const int normal = geo.heightFor(2);
+    const auto recordQuantize = [&](std::int64_t track) {
+        return headers.quantizeBox(0, laneTop(root, track), geo.heightFor(track), true);
+    };
+    check(normal == geo.height && geo.heightFor(3) == 40 && recordQuantize(3).isEmpty(),
+          "1 MIDI at its own height; 2 MIDI made short, too short for its Rec-Q chooser");
+    check(root.command(AppCommands::AutoZoom), "Shift+Z's command");
+    root.frame();
+    check(geo.autoZoom && root.state().autoZoom && geo.heightFor(2) == ArrangementGeometry::kDefaultZoomHeight &&
+              geo.heightFor(3) == 40 && geo.heightFor(4) == normal,
+          "on, the selected track takes the zoom size; the others keep their own");
+    // A click in 2 MIDI's lane chooses it: it takes the zoom size, 1 MIDI goes back to its own, and
+    // 2 MIDI's header, short before, now has room for its Rec-Q chooser.
+    const auto x = static_cast<float>(geo.x(textproj::kWhole));
+    canvas.mouseDown(pressAt(canvas, {x, static_cast<float>(laneTop(root, 3) + 20)}, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseUp(pressAt(canvas, {x, static_cast<float>(laneTop(root, 3) + 20)}));
+    root.frame();
+    check(geo.selection.track == 3 && geo.heightFor(3) == ArrangementGeometry::kDefaultZoomHeight &&
+              geo.heightFor(2) == normal && !recordQuantize(3).isEmpty(),
+          "another track chosen takes the zoom size, the first goes back, and its header shows its Rec-Q chooser");
+    // Resizing the zoomed track sets the zoom size, not its own height; the next track chosen takes it.
+    root.arrangement.dragTrackHeight(3, 240, false);
+    root.arrangement.changed();
+    check(geo.heightFor(3) == 240 && geo.zoomHeight == 240 && root.state().zoomHeight == 240,
+          "resizing the zoomed track sets the zoom size, kept with the window");
+    canvas.mouseDown(pressAt(canvas, {x, static_cast<float>(laneTop(root, 2) + 40)}, juce::ModifierKeys::leftButtonModifier));
+    canvas.mouseUp(pressAt(canvas, {x, static_cast<float>(laneTop(root, 2) + 40)}));
+    root.frame();
+    check(geo.selection.track == 2 && geo.heightFor(2) == 240 && geo.heightFor(3) == 40,
+          "the next track chosen takes the new zoom size; the last keeps its own short height");
+    check(root.command(AppCommands::AutoZoom), "Shift+Z again");
+    root.frame();
+    check(!geo.autoZoom && geo.heightFor(2) == normal && geo.heightFor(3) == 40 && geo.zoomHeight == 240,
+          "off, every track at its own height; the zoom size stays for next time");
+
+    // The lane case: an automation lane chosen by its header; Shift+Z enlarges the lane, not its track.
+    constexpr std::int64_t track = 2;
+    const auto pan = panTarget(track);
+    root.showAutomation(track, pan);
+    const bool lane = root.addAutomationPoint(track, pan, textproj::kWhole, .5, true) && root.addAutomationLane(track, pan);
+    root.showAutomation(track, volumeTarget(track));
+    root.frame();
+    const auto panBody = [&]() -> std::optional<ArrangementCanvas::LaneBody> {
+        for (const auto &body : canvas.laneBodies())
+            if (body.track->id == track && body.target == pan)
+                return body;
+        return std::nullopt;
+    };
+    const auto before = panBody();
+    check(lane && root.automationMode() && before.has_value(), "Pan has its own automation lane under 1 MIDI");
+    if (!before)
+        return;
+    const int ownLane = juce::roundToInt(before->scaleBottom - before->top) + 5;
+    const juce::Point<float> laneHeader{static_cast<float>(headers.getWidth() / 3), (before->top + before->bottom) / 2};
+    headers.mouseDown(pressAt(headers, laneHeader, juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(pressAt(headers, laneHeader));
+    root.frame();
+    const auto chosen = root.arrangement.zoomedLane();
+    check(chosen && chosen->first == track && chosen->second == pan && geo.selection.track == track,
+          "a click on the Pan lane's header chooses that lane");
+    check(root.command(AppCommands::AutoZoom), "Shift+Z with the lane chosen");
+    root.frame();
+    const auto zoomed = panBody();
+    check(zoomed && juce::roundToInt(zoomed->scaleBottom - zoomed->top) + 5 == 240 && geo.heightFor(track) == normal &&
+              geo.stackHeightFor(track) == normal + 240,
+          "Auto-zoom enlarges the chosen lane to the zoom size and leaves its track at its own height");
+    // Choosing the track again, by its header, gives the zoom back to the track.
+    const juce::Point<float> trackHeader{static_cast<float>(headers.getWidth() / 2), static_cast<float>(laneTop(root, track) + 8)};
+    headers.mouseDown(pressAt(headers, trackHeader, juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(pressAt(headers, trackHeader));
+    root.frame();
+    const auto back = panBody();
+    check(!root.arrangement.zoomedLane() && geo.selection.track == track && geo.heightFor(track) == 240 && back &&
+              juce::roundToInt(back->scaleBottom - back->top) + 5 == ownLane,
+          "a click on the track's header gives the zoom back to the track, the lane at its own height");
+    check(root.command(AppCommands::AutoZoom), "Auto-zoom off");
+    root.frame();
+}
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
 // locator; Previous and Next, to the arrangement's start or end past the first or the last; a click
 // jumps, a double-click while stopped plays; Ctrl/Cmd+R renames, Edit Info Text, the arrows move it,
@@ -21969,10 +22281,10 @@ void panelFocusAndOverflow(AppCommands &commands, const std::filesystem::path &d
     const juce::Point<int> overflowPoint{8, bottom - 10};
     for (std::int64_t track = 2; track <= 5; ++track)
         geometry.resizeTrack(track, 220);
-    check(geometry.tracksHeight(root.reader()) > bottom && renderedPixel(canvas, overflowPoint) == look::frame,
-          "SC-91: a badge appears immediately above the pinned foot while tracks continue below");
-    geometry.scrollY = geometry.tracksHeight(root.reader()) - bottom;
-    check(renderedPixel(canvas, overflowPoint) != look::frame, "SC-91: the badge disappears at the last track");
+    // The director, 4 December: no "more tracks below" arrow over the lanes; as in Live, the scroll
+    // bar shows that more tracks lie below.
+    check(geometry.tracksHeight(root.reader()) > bottom && renderedPixel(canvas, overflowPoint) != look::frame,
+          "no arrow badge above the pinned foot while tracks continue below");
 }
 void arrangementClipColour(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -39952,19 +40264,18 @@ int main(int argc, char **argv) {
               "and swaps them again");
     }
     {
-        // Bitwig's Use Large Track Height (the director, 2026-10-28): the strip's button halves
-        // every track, and the track controls' rows with them; a track resized while they are
-        // small keeps that size when they grow again.
+        // Auto-zoom, as Bitwig 6 does it (the director's "3a" of 4 December), on the strip's button
+        // that was Bitwig 5's Use Large Track Height: the selected track at the zoom size, the
+        // others at their own; the track controls' rows with them.
         auto &lanes = a.arrangement.geometry;
         const auto rows = laneOrder(a);
         const std::int64_t first = rows.empty() ? 0 : rows.front();
         const int full = lanes.heightFor(first);
         auto ticked = [&commands, &a] {
             commands.activate(a);
-            juce::ApplicationCommandInfo info(AppCommands::LargeTracks);
-            commands.getCommandInfo(AppCommands::LargeTracks, info);
-            return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0 &&
-                   info.shortName == "Use Large Track Height";
+            juce::ApplicationCommandInfo info(AppCommands::AutoZoom);
+            commands.getCommandInfo(AppCommands::AutoZoom, info);
+            return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0 && info.shortName == "Auto-zoom";
         };
         auto rowsFollow = [&a, &lanes] {
             for (const auto &row : a.mixer.strips())
@@ -39973,9 +40284,9 @@ int main(int argc, char **argv) {
             return true;
         };
         const auto at = a.strip.tracks.getBounds() + a.strip.getPosition();
-        check(first != 0 && a.state().largeTracks && a.strip.tracks.getToggleState() && ticked() &&
+        check(first != 0 && !a.state().autoZoom && !a.strip.tracks.getToggleState() && !ticked() &&
                   at.getY() >= a.namesBar.getBottom() && a.stripArea().contains(at),
-              "large tracks by default: the button lit on the strip under the bar, the View menu ticked");
+              "Auto-zoom off by default: the button unlit on the strip under the bar, the View menu not ticked");
         const auto stripBounds = a.strip.getLocalBounds();
         juce::Image side(juce::Image::ARGB, stripBounds.getWidth(), stripBounds.getHeight(), true,
                         juce::SoftwareImageType{});
@@ -39991,19 +40302,38 @@ int main(int argc, char **argv) {
                     clear = clear && side.getPixelAt(x, y) == look::band;
         check(clear && a.strip.getNumChildComponents() == 1,
               "SC-356: no painted Arrangement and Session buttons or invisible hit targets on the side strip");
+        // A shown, unfolded track chosen by a click on its header, and another shown one.
+        std::int64_t chosen = 0, other = 0;
+        for (const auto id : rows)
+            if (chosen == 0 && lanes.heightFor(id) > 0 && !lanes.foldedTracks.contains(id) &&
+                lanes.rowTop(a.reader(), id) >= 0)
+                chosen = id;
+        {
+            auto &names = a.arrangement.headers;
+            const juce::Point<float> header{static_cast<float>(names.getWidth() / 2),
+                                            static_cast<float>(lanes.rowTop(a.reader(), chosen) + 8)};
+            names.mouseDown(pressAt(names, header, juce::ModifierKeys::leftButtonModifier));
+            names.mouseUp(pressAt(names, header));
+            a.frame();
+        }
+        for (const auto id : rows)
+            if (other == 0 && id != chosen && lanes.heightFor(id) > 0)
+                other = id;
+        const int chosenFull = lanes.heightFor(chosen), otherFull = lanes.heightFor(other);
         a.strip.tracks.onClick();
         a.frame();
-        check(!a.state().largeTracks && !a.strip.tracks.getToggleState() && !ticked() &&
-                  lanes.heightFor(first) == std::max(ArrangementGeometry::kMinTrackHeight, full / 2) &&
-                  rowsFollow(),
-              "off, every track shows at half its height, the track controls' rows with it");
-        lanes.resizeTrack(first, 30);
-        a.arrangement.changed();
-        a.frame();
+        check(a.state().autoZoom && a.strip.tracks.getToggleState() && ticked(),
+              "on: the button lit, the View menu ticked");
+        check(chosen != 0 && lanes.selection.track == chosen, "the track clicked is the selected one");
+        check(lanes.heightFor(chosen) == ArrangementGeometry::kDefaultZoomHeight &&
+                  (other == 0 || lanes.heightFor(other) == otherFull),
+              "on, the selected track takes the zoom size and any other keeps its own");
+        check(rowsFollow(), "the track controls' rows follow the zoomed track");
         a.strip.tracks.onClick();
         a.frame();
-        check(a.state().largeTracks && lanes.heightFor(first) == 60 && rowsFollow(),
-              "a track resized to 30 while small comes back at 60");
+        check(!a.state().autoZoom && !a.strip.tracks.getToggleState() && !ticked() &&
+                  lanes.heightFor(chosen) == chosenFull && lanes.heightFor(first) == full && rowsFollow(),
+              "off again, the selected track is back at its own height");
         lanes.resizeTrack(first, full);
         a.arrangement.changed();
         a.frame();
@@ -43813,6 +44143,10 @@ int main(int argc, char **argv) {
     trace("loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
     trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
+    trace("clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
+    trace("playFromSelection", [&] { playFromSelection(commands, temp.path()); });
+    trace("groupOverviewScales", [&] { groupOverviewScales(commands, temp.path()); });
+    trace("autoZoomTracks", [&] { autoZoomTracks(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });
     trace("redoShortcut", [&] { redoShortcut(temp.path()); });

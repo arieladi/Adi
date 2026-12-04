@@ -115,8 +115,11 @@ struct WindowState {
     // controls' (the D selector, the Arrangement Track Controls submenu) and the Mixer View's own
     // (the Mixer Controls submenu and the Mixer View Control's menu), apart as In/Out and Sends are.
     bool trackOptions = false, mixerTrackOptions = false;
-    // Bitwig's Use Large Track Height (Master Reference 10): off, every track at half height.
-    bool largeTracks = true;
+    // Auto-zoom, as Bitwig 6 does it (Shift+Z): the selected track or automation lane at the zoom
+    // size, which resizing the zoomed one sets. Off until switched on. A state saved before it, with
+    // Bitwig 5's Use Large Track Height in its place, loads with Auto-zoom off.
+    bool autoZoom = false;
+    int zoomHeight = 176;
     // Bitwig's project view (Master Reference 10, ADR-0112 d2): the group this window shows,
     // with everything inside it and Main; 0 for the whole project.
     std::int64_t viewGroup = 0;
