@@ -1885,9 +1885,8 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addChildComponent(clipView);
     addChildComponent(clipResizer);
     addAndMakeVisible(mixer);
-    addAndMakeVisible(strip);
     addAndMakeVisible(namesBar);
-    strip.tracks.onClick = [this] { command(AppCommands::LargeTracks); };
+    namesBar.autoZoom.onClick = [this] { command(AppCommands::LargeTracks); };
     // The bar over the track names (the Arrangement sheet): Flip Sides; the track row's sections, which
     // repeat the View menu's toggles as Live's selectors do (manual 18.1); H and W; Automation Mode
     // and Lock Envelopes.
@@ -2400,10 +2399,10 @@ void AdiRootComponent::resized() {
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
     if (fullMix) {
         for (auto *child : std::initializer_list<juce::Component*>{
-                 &arrangement, &arrangement.overview, &namesBar, &mixer, &strip, &browser, &browserResizer,
+                 &arrangement, &arrangement.overview, &namesBar, &mixer, &browser, &browserResizer,
                  &browserShow, &mixerView, &mixerViewResizer, &clipView, &clipResizer, &devices, &dockResizer, &infoSpectrum})
             child->setVisible(false);
-        browserArea_ = mixerArea_ = mixerViewArea_ = stripArea_ = {};
+        browserArea_ = mixerArea_ = mixerViewArea_ = {};
         clipArea_ = deviceArea_ = infoArea_ = {};
         infoSpectrum.setBounds({});
         if (mixViewPanel.getParentComponent() == this) {
@@ -2438,17 +2437,11 @@ void AdiRootComponent::resized() {
     const auto &slots = state_.panels.slots();
     const bool browserLeft = slots[0].panel == Panel::Browser;
     const bool browserHidden = slots[browserLeft ? 0 : 1].collapsed;
-    // Hidden, the Browser keeps its column of round buttons beside the arrangement, so the button that
-    // shows it again stays on screen (Live 11's column). The detail row below keeps the full width.
-    const int browserStrip = BrowserPanel::kStripWidth + gap;
     // Without In/Out, the track controls are narrower by its column, as Live's (§42.1); the
-    // stored width is kept for when it comes back.
-    const auto sideWidth = [&](const PanelGeometry &p) {
-        return p.panel == Panel::Browser && p.collapsed ? browserStrip : shownPanelWidth(p);
-    };
-    const auto sideMinimum = [&](const PanelGeometry &p) {
-        return p.panel == Panel::Browser && p.collapsed ? browserStrip : p.collapsed ? 0 : p.minWidth;
-    };
+    // stored width is kept for when it comes back. Hidden, the Browser keeps no column: its round
+    // button stands over the Arrangement's corner (the director's Mac test of 4 December).
+    const auto sideWidth = [&](const PanelGeometry &p) { return shownPanelWidth(p); };
+    const auto sideMinimum = [&](const PanelGeometry &p) { return p.collapsed ? 0 : p.minWidth; };
     int left = sideWidth(slots[0]);
     int right = sideWidth(slots[1]);
     const int leftMin = sideMinimum(slots[0]);
@@ -2469,11 +2462,15 @@ void AdiRootComponent::resized() {
     browserArea_ = !browserHidden && bw > gap
                        ? juce::Rectangle<int>(browserLeft ? gap : w - right, top, bw - gap, body)
                        : juce::Rectangle<int>{};
-    // Where the Browser's round button stands when it is shown (BrowserPanel::hideButtonArea), it
-    // stands while the Browser is hidden.
-    browserShow.setBounds(browserHidden ? BrowserPanel::hideButtonArea() + juce::Point<int>(browserLeft ? gap : w - right, top)
+    // Where the Browser's round button stands when it is shown (BrowserPanel::hideButtonArea), at the
+    // top row's corner under the Control Bar, it stands while the Browser is hidden; on the right, at
+    // the window's right edge.
+    const auto showButton = BrowserPanel::hideButtonArea();
+    browserShow.setBounds(browserHidden ? showButton + juce::Point<int>(browserLeft ? gap : w - gap - showButton.getWidth(), top)
                                         : juce::Rectangle<int>{});
     browserShow.setVisible(browserHidden);
+    if (browserHidden)
+        browserShow.toFront(false); // over the Arrangement's corner
     infoArea_ = {};
     if (infoShown_ && !browserArea_.isEmpty()) {
         // Keep the Browser's search and preview bars usable in a short window.
@@ -2499,21 +2496,15 @@ void AdiRootComponent::resized() {
     // director's ruling of 28 October 2026 on ADR-0080): the controls sit in a gap the
     // arrangement leaves between its names and its lanes.
     const int mw = browserLeft ? right : left;
-    // Live's strip down the outer edge is part of the panel's width: right of the track
-    // controls, or, flipped, at the window's left edge, so the controls meet the lanes (the
-    // director, 28 October 2026).
-    const int sw = std::min(mw, MixerPanel::kRightStrip);
+    // The track controls take the panel's whole width: the strip that ran down its outer edge, empty
+    // but for Auto-zoom, is gone, and Auto-zoom stands beside H and W on the bar over the track
+    // names (the director's Mac test of 4 December).
     const int namesW =
         browserLeft ? 0 : ArrangementView::headerWidth(std::max(0, w - right - gap - gap - mw));
-    mixerArea_ = mw > sw ? juce::Rectangle<int>(browserLeft ? w - right - gap : gap + sw + namesW, top,
-                                                mw - sw, mid)
-                         : juce::Rectangle<int>();
-    stripArea_ = sw > 0 ? juce::Rectangle<int>(browserLeft ? w - right - gap + mw - sw : gap, top, sw, mid)
+    mixerArea_ = mw > 0 ? juce::Rectangle<int>(browserLeft ? w - right - gap : gap + namesW, top, mw, mid)
                         : juce::Rectangle<int>();
     mixer.setVisible(!mixerArea_.isEmpty());
     mixer.setBounds(mixerArea_);
-    strip.setVisible(!stripArea_.isEmpty());
-    strip.setBounds(stripArea_);
     browser.setVisible(!browserArea_.isEmpty());
     browser.setBounds(browserArea_);
     const int browserEdge = browserLeft ? browserArea_.getRight() : browserArea_.getX();
@@ -2523,13 +2514,13 @@ void AdiRootComponent::resized() {
     rightWidth_ = right;
     // The arrangement fills what the side panels leave, between the browser's gap and
     // the mixer's columns.
-    const int centreX = browserLeft ? left + gap : gap + sw;
+    const int centreX = browserLeft ? left + gap : gap;
     const int centreW = std::max(0, w - right - gap - centreX);
     // Where the lanes' column starts: the arrangement's left edge, or past the names and the
     // track controls when swapped.
-    const int lanesX = browserLeft ? centreX : centreX + namesW + mw - sw;
+    const int lanesX = browserLeft ? centreX : centreX + namesW + mw;
     const int lanesW = std::max(0, centreX + centreW - lanesX);
-    arrangement.setNamesFirst(!browserLeft, mw - sw);
+    arrangement.setNamesFirst(!browserLeft, mw);
     // Live's Mixer View sits at the foot of the arrangement, its full width (§18.1); swapped,
     // under the lanes.
     const int mvh = state_.mixerView
@@ -2547,30 +2538,33 @@ void AdiRootComponent::resized() {
                                mixerViewArea_.getWidth(), 6);
     status.mixerToggle.setToggleState(state_.mixerView, juce::dontSendNotification);
     namesBar.flip.setToggleState(!browserLeft, juce::dontSendNotification);
-    strip.tracks.setToggleState(state_.largeTracks, juce::dontSendNotification);
+    namesBar.autoZoom.setToggleState(state_.largeTracks, juce::dontSendNotification);
     namesBar.inOut.setToggleState(state_.inOut, juce::dontSendNotification);
     namesBar.sends.setToggleState(state_.sends, juce::dontSendNotification);
     namesBar.mixer.setToggleState(state_.trackMixer, juce::dontSendNotification);
     namesBar.returns.setToggleState(!state_.hideReturns, juce::dontSendNotification);
     namesBar.delay.setToggleState(state_.trackOptions, juce::dontSendNotification);
     arrangement.setBounds(centreX, top, centreW, mid - mixerViewArea_.getHeight());
-    // The bar over the track names, their controls and the strip, level with the beat ruler (the
-    // Arrangement sheet); the strip's head under it.
+    // The bar over the track names and their controls, level with the beat ruler (the Arrangement
+    // sheet).
     {
         const auto names = arrangement.headers.getBounds() + arrangement.getPosition();
         auto span = names.getHorizontalRange();
-        for (const auto &r : {mixerArea_, stripArea_})
-            if (!r.isEmpty())
-                span = span.getUnionWith(r.getHorizontalRange());
+        if (!mixerArea_.isEmpty())
+            span = span.getUnionWith(mixerArea_.getHorizontalRange());
         const int barY = top + arrangement.overviewHeight();
         // The sheet's row, 26 high: it ends above Set, which stands at the ruler's foot.
         namesBar.setBounds(span.getStart(), barY, span.getLength(), ArrangementView::kRulerHeight - 3);
-        strip.setHead(arrangement.overviewHeight() + ArrangementView::kRulerHeight);
     }
     namesBar.setVisible(namesBar.getWidth() > 0);
-    // The Overview runs from the lanes' left edge to Live's H and W buttons.
-    const int overviewX = lanesX + ArrangementView::kLeftMargin;
-    const int overviewRight = arrangement.getX() + arrangement.canvas.getRight() - 4;
+    // The Overview runs from the lanes' left edge to Live's H and W buttons, beside the Browser's
+    // round button when the hidden Browser leaves it over the Arrangement's corner.
+    int overviewX = lanesX + ArrangementView::kLeftMargin;
+    int overviewRight = arrangement.getX() + arrangement.canvas.getRight() - 4;
+    if (browserHidden && browserLeft)
+        overviewX = std::max(overviewX, browserShow.getRight() + ArrangementView::kLeftMargin);
+    else if (browserHidden)
+        overviewRight = std::min(overviewRight, browserShow.getX() - ArrangementView::kLeftMargin);
     arrangement.overview.setBounds(overviewX, top + 4, std::max(0, overviewRight - overviewX),
                                    ArrangementView::kOverviewHeight - 4);
     arrangement.overview.setVisible(state_.overview);
@@ -7167,7 +7161,7 @@ bool AdiRootComponent::command(int id) {
     }
     if (id == AppCommands::LargeTracks) {
         const bool done = arrangement.command(id);
-        strip.tracks.setToggleState(state_.largeTracks, juce::dontSendNotification);
+        namesBar.autoZoom.setToggleState(state_.largeTracks, juce::dontSendNotification);
         return done;
     }
     // No action carries the presented frame into an edit: OpSubmitter resolves

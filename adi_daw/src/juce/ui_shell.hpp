@@ -508,9 +508,10 @@ class BrowserResizer final : public juce::Component {
     };
     std::optional<Drag> drag_;
 };
-// The Browser's round button, which stays when the Browser is hidden: Live 11's column of round
-// buttons keeps it at the window's edge, so the Browser always has a control on screen that shows
-// it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the Browser's own, in its place.
+// The Browser's round button, which stays when the Browser is hidden, so the Browser always has a
+// control on screen that shows it again, as Ctrl/Cmd+Alt+B and the View menu do. Drawn as the
+// Browser's own, in its place: the top row's corner under the Control Bar, over the Arrangement,
+// which takes the window's width (the director's Mac test of 4 December: no column is kept for it).
 class BrowserShowButton final : public juce::Button {
   public:
     explicit BrowserShowButton(AdiRootComponent &);
@@ -932,9 +933,6 @@ class AdiRootComponent final : public juce::Component,
     static constexpr auto kNoReferenceTrack = "No Reference track is assigned.";
     static constexpr auto kReferencePlaybackUnavailable = "Reference playback needs an audio engine connection in this window.";
     MixerViewResizer mixerViewResizer{*this};
-    // Live's strip down the arrangement's outer edge: the view switches and the track height.
-    SideStrip strip;
-    juce::Rectangle<int> stripArea() const noexcept { return stripArea_; }
     juce::Rectangle<int> mixerViewArea() const noexcept { return mixerViewArea_; }
     // Drag the Mixer View's top edge: taller strips, never past one track row.
     void resizeMixerView(int height);
@@ -1329,7 +1327,7 @@ class AdiRootComponent final : public juce::Component,
     };
     std::optional<HistoryControlState> historyControlState_;
     juce::Rectangle<int> clipArea_, deviceArea_, infoArea_, browserArea_, mixerArea_,
-        mixerViewArea_, stripArea_, mixViewArea_, mixViewDock_;
+        mixerViewArea_, mixViewArea_, mixViewDock_;
     int leftWidth_ = 0, rightWidth_ = 0;
     int shownPanelWidth(const PanelGeometry &) const noexcept;
     std::string error_;

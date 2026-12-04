@@ -297,8 +297,6 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             const auto m = root.mixer.getBounds();
             g.fillRect(m.getRight() - 44, m.getY() + 3, 42, 17);
         }
-        if (root.strip.isVisible())
-            g.fillRect(root.stripArea());
         int chainEnd = root.devices.getX();
         for (const auto &device : root.devices.panels) {
             const auto b = root.getLocalArea(device.get(), device->getLocalBounds());
@@ -565,7 +563,7 @@ void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool wr
     // The capture's mouse rests on the beat-time ruler.
     root.hover(&root.arrangement.ruler);
     check(root.arrangement.headers.getWidth() == ArrangementView::kHeaderWidth &&
-              root.mixer.getWidth() + root.strip.getWidth() == MixerPanel::kFullWidth &&
+              root.mixer.getWidth() == MixerPanel::kFullWidth &&
               root.devices.panels.size() == 2,
           "the parity scene has Live's columns and the fourth track's two devices");
     reference(root, "live-parity", write);
@@ -11897,7 +11895,9 @@ void clickControl(juce::Component &control, juce::Point<int> at) {
 }
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
-// Ctrl/Cmd+Alt+B each show it again, on either side of the window.
+// Ctrl/Cmd+Alt+B each show it again, on either side of the window. His test of 4 December: no column
+// is kept for it; the button stands in the top row's corner over the Arrangement, which takes the
+// window's width.
 void browserShowControl(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "browser-show.adi", true, {}, error);
@@ -11923,14 +11923,17 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
             for (int x = b.getX(); x < b.getRight(); ++x)
                 everyPixel = everyPixel && root.getComponentAt(x, y) == &root.browserShow;
         return root.browserShow.isVisible() && b == expected && b.getWidth() >= 19 && b.getHeight() >= 19 &&
-               root.getLocalBounds().contains(b) && !b.intersects(root.arrangement.getBounds()) && everyPixel;
+               root.getLocalBounds().contains(b) && b.getY() == root.arrangement.getY() &&
+               !b.intersects(root.arrangement.overview.getBounds()) && everyPixel;
     };
     check(shown() && !open.isEmpty(), "the Browser starts open, its show control put away");
     const auto ownButton = BrowserPanel::hideButtonArea();
     clickControl(root.browser, ownButton.getCentre());
     const auto leftSpot = ownButton + open.getPosition();
-    check(hidden() && reachable(leftSpot) && root.arrangement.getX() >= leftSpot.getRight(),
-          "closed by its round button, the Browser leaves that button where it stood, beside the arrangement");
+    check(hidden() && reachable(leftSpot) && root.arrangement.getX() == look::gap && leftSpot.getX() == look::gap &&
+              root.arrangement.overview.getX() >= leftSpot.getRight(),
+          "closed by its round button, the Browser leaves that button where it stood, over the Arrangement's corner; "
+          "the Arrangement starts at the window's left edge, the Overview beside the button");
     check(root.clipArea().isEmpty() && root.deviceArea().getX() == look::gap,
           "and the detail row below keeps the window's full width");
     clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
@@ -11954,11 +11957,11 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
     check(root.command(AppCommands::SwapPanels), "the Browser to the window's right side");
     const auto right = root.browserArea();
     check(root.command(AppCommands::ToggleBrowser) && hidden(), "hide it there");
-    // The open Browser's button stands at its inner edge; hidden, its column is the strip at the edge.
-    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - BrowserPanel::kStripWidth - look::gap, right.getY());
-    check(reachable(rightSpot) && rightSpot.getRight() <= root.getWidth() - look::gap &&
-              root.arrangement.getRight() <= rightSpot.getX(),
-          "on the right the button stays at the window's right edge, beside the arrangement");
+    // Hidden on the right, the button stands in the top row's right corner, over the Arrangement.
+    const auto rightSpot = ownButton + juce::Point<int>(root.getWidth() - look::gap - ownButton.getWidth(), right.getY());
+    check(reachable(rightSpot) && rightSpot.getRight() == root.getWidth() - look::gap &&
+              root.arrangement.getRight() == root.getWidth() - look::gap && root.arrangement.overview.getRight() <= rightSpot.getX(),
+          "on the right the button stays at the window's right edge, over the Arrangement, which reaches that edge");
     clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
     check(root.browserArea() == right && root.browser.isVisible() && !root.browserShow.isVisible(),
           "and opens the Browser there");
@@ -36222,7 +36225,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     check(root.state().mixView && panel.isVisible() && !root.arrangement.isVisible() && !root.mixer.isVisible() &&
               panel.getBounds() == workspaceBody,
           "docked Mix View uses the full area between the Control Bar and Status Bar");
-    check(!root.browser.isVisible() && !root.strip.isVisible() && !root.devices.isVisible() &&
+    check(!root.browser.isVisible() && !root.devices.isVisible() &&
               !root.arrangement.overview.isVisible() && !root.clipView.isVisible() && !root.dockResizer.isVisible() &&
               !root.infoSpectrum.isVisible() && root.transport.isVisible() && root.status.isVisible(),
           "Arrangement panels and their hit targets leave the workspace");
@@ -39940,26 +39943,24 @@ int main(int argc, char **argv) {
     reference(a, "root-swapped", write);
     {
         // The director's layout C (2026-10-28): names, track controls, lanes; the browser on the
-        // right; Live's strip at the window's left edge, so the track controls meet the lanes.
-        // Live's sides: lanes, names, track controls, the strip at the right edge.
+        // right; the track controls meet the lanes. Live's sides: lanes, names, track controls. No strip
+        // at either edge (the director's Mac test of 4 December).
         const auto at = a.arrangement.getPosition();
         const auto namesC = a.arrangement.headers.getBounds() + at;
         const auto lanesC = a.arrangement.canvas.getBounds() + at;
         check(a.arrangement.namesFirst() && a.namesBar.flip.getToggleState() &&
-                  a.stripArea().getX() == look::gap && a.stripArea().getRight() <= namesC.getX() &&
-                  namesC.getRight() <= a.mixerArea().getX() &&
+                  namesC.getX() == look::gap && namesC.getRight() <= a.mixerArea().getX() &&
                   lanesC.getX() - a.mixerArea().getRight() <= ArrangementView::kLeftMargin &&
                   lanesC.getRight() <= a.browserArea().getX() &&
                   a.arrangement.ruler.getX() + at.x == lanesC.getX(),
-              "flipped: the strip at the left edge, the names, the track controls against the lanes");
+              "flipped: the names at the left edge, the track controls against the lanes");
         // The Arrangement sheet's place for the flip (DF-W25): first on the bar over the track names,
-        // which spans the names, their controls and the strip, level with the beat ruler.
+        // which spans the names and their controls, level with the beat ruler.
         auto onTheBar = [&a] {
             const auto bar = a.namesBar.getBounds();
             const auto names = a.arrangement.headers.getBounds() + a.arrangement.getPosition();
             const auto r = a.namesBar.flip.getBounds() + bar.getPosition();
-            return a.namesBar.isVisible() && bar.getX() <= std::min(names.getX(), a.stripArea().getX()) &&
-                   bar.getRight() >= std::max(a.mixerArea().getRight(), a.stripArea().getRight()) &&
+            return a.namesBar.isVisible() && bar.getX() <= names.getX() && bar.getRight() >= a.mixerArea().getRight() &&
                    bar.getY() == a.arrangement.ruler.getY() + a.arrangement.getY() && r.getX() < names.getRight() &&
                    bar.contains(r) && a.namesBar.flip.getTooltip() == "Flip sides";
         };
@@ -39974,15 +39975,13 @@ int main(int argc, char **argv) {
                   a.browserArea().getRight() <= lanesL.getX() &&
                   lanesL.getRight() <= namesL.getX() &&
                   namesL.getRight() <= a.mixerArea().getX() &&
-                  a.mixerArea().getRight() == a.stripArea().getX() && onTheBar(),
-              "the arrows put Live's sides back: lanes, names, track controls, the strip at the edge");
-        // With the track controls hidden, the strip goes with them and the arrangement takes
-        // their place, up to the window's edge.
+                  a.mixerArea().getRight() == a.getWidth() - look::gap && onTheBar(),
+              "the arrows put Live's sides back: lanes, names, track controls at the edge, no strip beside them");
+        // With the track controls hidden, the arrangement takes their place, up to the window's edge.
         a.command(AppCommands::ToggleMixer);
         a.frame();
-        check(!a.mixer.isVisible() && !a.strip.isVisible() &&
-                  a.arrangement.getRight() == a.getWidth() - look::gap,
-              "hidden track controls take the strip with them; the arrangement reaches the edge");
+        check(!a.mixer.isVisible() && a.arrangement.getRight() == a.getWidth() - look::gap,
+              "with the track controls hidden the arrangement reaches the edge");
         // The bar over the names alone keeps Flip and Show, Show wide enough to read, and leaves out
         // what does not fit, every part it keeps inside it.
         {
@@ -40005,9 +40004,10 @@ int main(int argc, char **argv) {
               "and swaps them again");
     }
     {
-        // Bitwig's Use Large Track Height (the director, 2026-10-28): the strip's button halves
-        // every track, and the track controls' rows with them; a track resized while they are
-        // small keeps that size when they grow again.
+        // Bitwig's Use Large Track Height (the director, 2026-10-28): its button halves every track, and
+        // the track controls' rows with them; a track resized while they are small keeps that size when
+        // they grow again. The button stands beside H and W on the bar over the track names, where the
+        // strip down the window's edge held it before (the director's Mac test of 4 December).
         auto &lanes = a.arrangement.geometry;
         const auto rows = laneOrder(a);
         const std::int64_t first = rows.empty() ? 0 : rows.front();
@@ -40025,35 +40025,38 @@ int main(int argc, char **argv) {
                     return false;
             return true;
         };
-        const auto at = a.strip.tracks.getBounds() + a.strip.getPosition();
-        check(first != 0 && a.state().largeTracks && a.strip.tracks.getToggleState() && ticked() &&
-                  at.getY() >= a.namesBar.getBottom() && a.stripArea().contains(at),
-              "large tracks by default: the button lit on the strip under the bar, the View menu ticked");
-        const auto stripBounds = a.strip.getLocalBounds();
-        juce::Image side(juce::Image::ARGB, stripBounds.getWidth(), stripBounds.getHeight(), true,
-                        juce::SoftwareImageType{});
+        auto &zoom = a.namesBar.autoZoom;
+        const auto at = zoom.getBounds() + a.namesBar.getPosition();
+        check(first != 0 && a.state().largeTracks && zoom.getToggleState() && ticked() && zoom.isVisible() &&
+                  zoom.cell && zoom.getX() == a.namesBar.width.getRight() && zoom.getY() == a.namesBar.width.getY() &&
+                  zoom.getHeight() == a.namesBar.width.getHeight() && a.namesBar.getBounds().contains(at) &&
+                  zoom.getTooltip() == "Auto-zoom (Shift+Z)",
+              "large tracks by default: the button lit beside H and W on the bar over the names, as they are, the View menu ticked");
+        // No strip down the window's edge: flipped as the window stands here, the track names start at its
+        // frame and the track controls meet them; on Live's sides the controls reach the frame.
         {
-            juce::Graphics g(side);
-            a.strip.paintEntireComponent(g, false);
+            const bool flipped = a.state().panels.slots()[0].panel == Panel::Mixer;
+            const auto names = a.arrangement.headers.getBounds() + a.arrangement.getPosition();
+            check(flipped && names.getX() == look::gap && a.mixer.getBounds() == a.mixerArea() &&
+                      names.getRight() <= a.mixerArea().getX(),
+                  "no column is drawn at the window's edge beside the track names and their controls");
+            a.namesBar.flip.onClick();
+            a.frame();
+            check(a.mixer.getBounds() == a.mixerArea() && a.mixerArea().getRight() == a.getWidth() - look::gap,
+                  "on Live's sides the track controls reach the window's right edge, with no column beside them");
+            a.namesBar.flip.onClick();
+            a.frame();
         }
-        const auto oldSwitches = juce::Rectangle<int>(4, a.strip.tracks.getY() - 44, 19, 41);
-        bool clear = stripBounds.contains(oldSwitches);
-        if (clear)
-            for (int y = oldSwitches.getY(); y < oldSwitches.getBottom(); ++y)
-                for (int x = oldSwitches.getX(); x < oldSwitches.getRight(); ++x)
-                    clear = clear && side.getPixelAt(x, y) == look::band;
-        check(clear && a.strip.getNumChildComponents() == 1,
-              "SC-356: no painted Arrangement and Session buttons or invisible hit targets on the side strip");
-        a.strip.tracks.onClick();
+        zoom.onClick();
         a.frame();
-        check(!a.state().largeTracks && !a.strip.tracks.getToggleState() && !ticked() &&
+        check(!a.state().largeTracks && !zoom.getToggleState() && !ticked() &&
                   lanes.heightFor(first) == std::max(ArrangementGeometry::kMinTrackHeight, full / 2) &&
                   rowsFollow(),
               "off, every track shows at half its height, the track controls' rows with it");
         lanes.resizeTrack(first, 30);
         a.arrangement.changed();
         a.frame();
-        a.strip.tracks.onClick();
+        zoom.onClick();
         a.frame();
         check(a.state().largeTracks && lanes.heightFor(first) == 60 && rowsFollow(),
               "a track resized to 30 while small comes back at 60");
