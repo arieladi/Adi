@@ -6376,7 +6376,8 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     geo.grid.snap = geo.grid.fixed = true;
     geo.grid.fixedQuarters = 1.;
     const auto leftButton = juce::ModifierKeys::leftButtonModifier;
-    const auto bodyY = static_cast<float>(laneTop(root, 2) + ArrangementCanvas::kClipBarHeight + 4);
+    // Below the top of the clip that picks it (clipGrabHeight).
+    const auto bodyY = static_cast<float>(laneTop(root, 2) + 1 + ArrangementCanvas::clipGrabHeight(geo.heightFor(2)) + 3);
     const juce::Point<float> marker{static_cast<float>(geo.x(bar) + 1), bodyY};
     // SC-475: a click in the clip body places the marker without selecting the clip.
     check(!commands.splitAllWithNoSelection(), "SC-475: Split all at the cursor is off by default");
@@ -20212,6 +20213,67 @@ void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::p
               driver.position() == 0 && selection.insert == 0 && selection.start == selection.end &&
               selection.track == 2 && lanes.x(selection.insert) == 0 && root.state().timelineLeft == 0,
           "SC-75: pressing Stop while stopped returns both the transport and the visible marker to 1.1.1");
+}
+// The director's Mac test of 4 December: the top of a clip, about 18% of its height, picks it as a
+// clip and drags it; below, a click places the insert marker. The cursor agrees with the hit.
+void clipGrabArea(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "clip-grab-area.adi", true, {}, error);
+    check(document != nullptr, "a new project for the clip grab area");
+    if (!document)
+        return;
+    const auto bar = textproj::kWhole;
+    {
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", 1}, {"track", 2}, {"kind", "midi"}, {"name", "Tall"}, {"pos", bar}, {"length", 4 * bar}};
+        clip.label = "Insert MIDI Clip";
+        check(document->ops().submit(std::move(clip)).ok && document->synchronise(), "a clip of four bars on 1 MIDI");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "clip-grab-area");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geo = root.arrangement.geometry;
+    auto &sel = geo.selection;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 30;
+    geo.left = 0;
+    geo.grid.snap = false;
+    geo.resizeTrack(2, 300);
+    root.frame();
+    check(ArrangementCanvas::clipGrabHeight(300) == 53 && ArrangementCanvas::clipGrabHeight(88) == 15 &&
+              ArrangementCanvas::clipGrabHeight(40) == ArrangementCanvas::kClipBarHeight &&
+              ArrangementCanvas::clipGrabHeight(24) == ArrangementCanvas::kClipBarHeight,
+          "the grab area is 18% of a clip as drawn, never less than its bar");
+    const int top = laneTop(root, 2), drawn = geo.heightFor(2) - 4;
+    check(geo.heightFor(2) == 300 && top >= 0 && top + 300 <= canvas.getHeight(), "1 MIDI is 300 pixels tall and on screen");
+    const auto middle = static_cast<float>(geo.x(3 * bar));
+    const auto at = [&](int percent) { return static_cast<float>(top + 1 + drawn * percent / 100); };
+    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+    canvas.mouseDown(pressAt(canvas, {middle, at(15)}, leftButton));
+    canvas.mouseUp(pressAt(canvas, {middle, at(15)}));
+    check(sel.clip == 1 && sel.start == bar && sel.end == 5 * bar, "a click at 15% of the clip's height selects the clip");
+    canvas.mouseDown(pressAt(canvas, {middle, at(40)}, leftButton));
+    canvas.mouseUp(pressAt(canvas, {middle, at(40)}));
+    check(sel.clip == 0 && sel.marked && sel.start == sel.end && sel.insert == geo.tick(juce::roundToInt(middle)),
+          "a click at 40% places the insert marker and leaves the clip");
+    // A drag from the top moves the clip, one step of Undo.
+    canvas.mouseDown(pressAt(canvas, {middle, at(15)}, leftButton));
+    canvas.mouseDrag(dragAt(canvas, {middle, at(15)}, {static_cast<float>(geo.x(4 * bar)), at(15)}, leftButton));
+    canvas.mouseUp(dragAt(canvas, {middle, at(15)}, {static_cast<float>(geo.x(4 * bar)), at(15)}));
+    root.frame();
+    const auto *moved = root.reader().findTrack(2);
+    check(moved != nullptr && moved->clips.size() == 1 && moved->clips.front()->posTicks == 2 * bar &&
+              document->ops().nextUndo() && document->ops().nextUndo()->label == "Move Clip",
+          "a drag from the top of the clip moves it by a bar, one step");
+    // The resize cursor at the clip's right edge: in the grab area, not below it.
+    const auto edge = static_cast<float>(geo.x(6 * bar) - 2);
+    canvas.mouseMove(pressAt(canvas, {edge, at(15)}));
+    const bool resizeAtTop = canvas.getMouseCursor() == juce::MouseCursor::LeftRightResizeCursor;
+    canvas.mouseMove(pressAt(canvas, {edge, at(40)}));
+    check(resizeAtTop && canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
+          "the edge's resize cursor shows in the grab area and not below it");
 }
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
 // locator; Previous and Next, to the arrangement's start or end past the first or the last; a click
@@ -43813,6 +43875,7 @@ int main(int argc, char **argv) {
     trace("loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
     trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
+    trace("clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });
     trace("redoShortcut", [&] { redoShortcut(temp.path()); });

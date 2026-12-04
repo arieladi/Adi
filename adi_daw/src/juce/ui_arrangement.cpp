@@ -9874,7 +9874,8 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             view.changed();
             return;
         }
-        // The clip's title bar moves it; either edge of the bar changes its length (§6.7).
+        // The clip's title bar, or the top of a tall clip (clipGrabHeight), moves it; either edge
+        // there changes its length (§6.7).
         std::int64_t track = 0;
         auto edge = ResizeEdge::None;
         const auto *barClip = barAt(e.x, e.y, track, edge);
@@ -9992,6 +9993,9 @@ std::int64_t ArrangementCanvas::movingTargetOf(std::int64_t clip) const noexcept
             return target;
     return 0;
 }
+int ArrangementCanvas::clipGrabHeightFor(int laneHeight) const noexcept {
+    return view.root.automationMode() ? kClipBarHeight : clipGrabHeight(laneHeight);
+}
 const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &track, ResizeEdge &edge) const {
     const auto &geo = view.geometry;
     const auto rows = geo.rows(view.reader());
@@ -10005,12 +10009,15 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
             top = footY;
         const auto *t = row.track;
         const bool covered = inFoot && row.position < foot;
-        if (!covered && geo.shown(t->id) && y >= top + 1 && y < top + 1 + kClipBarHeight) {
+        if (!covered && geo.shown(t->id) && y >= top + 1 && y < top + 1 + clipGrabHeightFor(geo.heightFor(t->id))) {
             const engine::ClipNode *outside = nullptr;
             for (const auto &c : t->clips) {
                 const int left = static_cast<int>(geo.drawableX(c->posTicks));
                 const int right = static_cast<int>(geo.drawableX(c->posTicks + c->lengthTicks));
                 if (x >= left && x < right) {
+                    // A clip showing its volume curve gives its body to the curve: only its bar.
+                    if (y >= top + 1 + kClipBarHeight && clipVolumeCurveVisible(c->id))
+                        return nullptr;
                     const auto fromLeft = x - left, fromRight = right - x;
                     edge = ResizeEdge::None;
                     if (fromLeft < kClipEdge && fromLeft < fromRight)

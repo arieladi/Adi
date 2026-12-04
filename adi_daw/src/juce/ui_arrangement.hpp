@@ -367,6 +367,18 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    // The top of a clip that picks it as a clip and drags it, from the top of its lane: its bar, or
+    // about the top 18% of the clip as drawn when that is more (the director, 4 December: "15-20% of
+    // the top"), always leaving at least kClipTimeBody pixels below for a time selection. In
+    // Automation Mode the body is the envelope's, and on a clip showing its volume curve the
+    // curve's, so there only the bar is.
+    static constexpr int kClipGrabPercent = 18, kClipTimeBody = 12;
+    static constexpr int clipGrabHeight(int laneHeight) noexcept {
+        const int drawn = laneHeight - 4;
+        const int share = (drawn * kClipGrabPercent + 50) / 100;
+        return share > kClipBarHeight ? std::max(kClipBarHeight, std::min(share, drawn - kClipTimeBody)) : kClipBarHeight;
+    }
+    int clipGrabHeightFor(int laneHeight) const noexcept;
     // The width of the outline round a clip selected as a clip (the fades sheet's 1.4).
     static constexpr float kPickedOutline = 1.4f;
     bool canToggleSelectedClipVolumeCurve() const;
