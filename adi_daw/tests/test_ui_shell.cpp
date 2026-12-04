@@ -23104,9 +23104,16 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     if (editor) {
         const auto area = editor->curveArea().toNearestInt();
         check(editor->getHeight() == FadeEditorPanel::kHeight && editor->fadeInTab.getY() == FadeEditorPanel::kTabsTop &&
-                  blank(*editor, {230, 2, 480, 40}) && blank(*editor, {16, area.getBottom() + 4, 1000, 22}) &&
+                  blank(*editor, {320, 2, 380, 40}) && blank(*editor, {16, area.getBottom() + 4, 1000, 22}) &&
                   editor->cancel.getY() < area.getBottom() + 60,
               "the fade editor starts at its tabs, with no sheet title or instructions, and no room left for them");
+        // No control that does nothing: the sheet's "Hear it while you change it" has no sound to play (the engine
+        // has no looped preview of an unsaved fade), so the editor has no such switch.
+        bool hearIt = false;
+        for (auto *child : editor->getChildren())
+            if (auto *control = dynamic_cast<juce::Button *>(child))
+                hearIt = hearIt || control->getButtonText().containsIgnoreCase("Hear it");
+        check(!hearIt, "the fade editor shows no \"Hear it\" switch, which would do nothing");
     }
     if (editor) {
         const auto start = head();
@@ -23208,6 +23215,330 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             const auto back = current()->manualFadeShapes;
             check(back && (*back)[0] == chosen && (*back)[1].empty(), "one Undo takes both sides back");
         }
+
+        // Sheet fades-1, 3, finished: the sheet's panel, Length in its unit, the Curve slider, Escape, the
+        // sound behind the curve, the presets and the fade new fades start from, Cancel.
+        const auto undoesInOne = [&](auto &&undoneCheck, auto &&redoneCheck) {
+            const bool wentBack = root.command(AppCommands::Undo);
+            root.frame();
+            const bool wasUndone = undoneCheck();
+            const bool cameAgain = root.command(AppCommands::Redo);
+            root.frame();
+            return wentBack && wasUndone && cameAgain && redoneCheck();
+        };
+        const auto reopen = [&] {
+            root.arrangement.showFadeEditor({clip}, true);
+            return root.arrangement.fadeEditorPanel();
+        };
+        const auto inPeak = [&] { return fadeHandles(*current(), true).peakTicks; };
+        editor = reopen();
+        check(editor && editor->getWidth() == 1096 && editor->getHeight() == FadeEditorPanel::kHeight &&
+                  editor->fadeInTab.getY() == FadeEditorPanel::kTabsTop,
+              "the fade editor is the sheet's panel without the sheet's notes: 1096 wide, starting at its tabs");
+        if (editor) {
+            check(editor->lengthBox.getText().endsWith(" ms") && editor->lengthTicks() == inPeak() &&
+                      editor->lengthUnit.getText() == "ms" && editor->sharingChooser.getText() == "Same length" &&
+                      !editor->crossfadeAvailable() &&
+                      !editor->crossfadeTab.isEnabled() && !editor->showCrossfade(),
+                  "Length shows the fade in ms, shared at the same length; one clip has no crossfade");
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            check(editor->lengthBox.getText() == "0.5 beats", "the unit chooser says the same length in beats");
+            const auto beforeLength = head();
+            editor->lengthBox.setText("1", false);
+            editor->lengthBox.onReturnKey();
+            check(editor->lengthBox.getText() == "1 beat" && editor->lengthTicks() == textproj::kPPQ && head() == beforeLength,
+                  "a length typed waits for Done");
+            check(editor->done(), "Done writes the length");
+            root.frame();
+            const auto shaped = current()->manualFadeShapes;
+            check(inPeak() == textproj::kPPQ && shaped && (*shaped)[0] == chosen &&
+                      root.undoTitle(false) == "Undo Change Fade" &&
+                      undoesInOne([&] { return inPeak() == duration / 4; }, [&] { return inPeak() == textproj::kPPQ; }),
+                  "the fade takes the length and keeps its points, one step of Undo");
+        }
+        // Each side keeps its typed length too: a length on the Fade In tab and a curve on the Fade Out tab,
+        // written together by one Done, one op for the clip, one step of Undo.
+        editor = reopen();
+        if (editor) {
+            const auto before = head();
+            const auto outShape = [&] {
+                const auto shapes = current()->manualFadeShapes;
+                return shapes ? (*shapes)[1] : engine::FadeShape{};
+            };
+            const auto outBefore = outShape();
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1.25", false);
+            editor->lengthBox.onReturnKey();
+            editor->setSide(false);
+            editor->setShape(FadeEditorPanel::preset(2));
+            editor->setSide(true);
+            check(editor->lengthBox.getText() == "1.25 beats" && editor->lengthTicks() == textproj::kPPQ * 5 / 4 && head() == before,
+                  "the Fade In tab keeps its typed length while the Fade Out tab is edited, nothing written");
+            check(editor->done(), "Done writes the length on one side and the curve on the other");
+            root.frame();
+            check(head() == before + 1 && inPeak() == textproj::kPPQ * 5 / 4 && outShape() == FadeEditorPanel::preset(2) &&
+                      root.undoTitle(false) == "Undo Change Fade" &&
+                      undoesInOne([&] { return inPeak() == textproj::kPPQ && outShape() == outBefore; },
+                                  [&] { return inPeak() == textproj::kPPQ * 5 / 4 && outShape() == FadeEditorPanel::preset(2); }),
+                  "a length typed on one side and a curve drawn on the other are written together, one step of Undo");
+            check(root.command(AppCommands::Undo), "take both back");
+            root.frame();
+        }
+        // The Curve slider moved and brought back (the review of 4 December, 3): on a curve of many points each
+        // move bends the curve its gesture started from, so back at 0 the curve is that one exactly and Done
+        // writes nothing (no Change Fade Shape for a rounding drift).
+        editor = reopen();
+        if (editor) {
+            const auto beforeBend = head();
+            const auto startCurve = editor->shape();
+            for (const double bendTo : {37., -53., 11., 0.})
+                editor->bendSlider.setValue(bendTo, juce::sendNotificationSync);
+            check(startCurve.size() > 2 && editor->shape() == startCurve && editor->done() && head() == beforeBend,
+                  "the Curve slider moved and back to 0 gives the curve back exactly, and Done writes nothing");
+        }
+        editor = reopen();
+        if (editor) {
+            const auto panelArea = editor->curveArea();
+            const float middleX = panelArea.getX() + panelArea.getWidth() * .5f;
+            const float flatY = editor->lineY(middleX);
+            const auto curvePoints = editor->shape();
+            editor->bendSlider.setValue(60., juce::sendNotificationSync);
+            bool raised = editor->shape().size() == curvePoints.size();
+            for (std::size_t i = 1; raised && i + 1 < curvePoints.size(); ++i)
+                raised = editor->shape()[i].gain > curvePoints[i].gain && editor->shape()[i].position == curvePoints[i].position;
+            check(editor->lineY(middleX) < flatY - 20.f && raised && editor->shape().front() == curvePoints.front() &&
+                      editor->shape().back() == curvePoints.back() && juce::roundToInt(editor->bendSlider.getValue()) == 60,
+                  "the Curve slider bends the whole curve, louder to the right, its ends fixed");
+            // The shared value control (ADR-0278 d11, d13): its reset (Delete, a double-click, Ctrl/Cmd+click) takes
+            // the bend back to 0 and the curve with it.
+            check(std::is_base_of_v<ValueSlider, FadeBendSlider> && editor->bendSlider.resetValue() &&
+                      juce::roundToInt(editor->bendSlider.getValue()) == 0 && std::abs(editor->lineY(middleX) - flatY) < 1.f,
+                  "the Curve slider is the shared value control: its reset straightens the curve again");
+            editor->bendSlider.setValue(60., juce::sendNotificationSync);
+            const auto bent = editor->shape();
+            const auto grip = editor->pointOnScreen(bent[1]);
+            const juce::Point<float> away{grip.x + 30.f, grip.y + 40.f};
+            editor->mouseDown(pressAt(*editor, grip, left));
+            editor->mouseDrag(dragAt(*editor, grip, away, left));
+            const bool movedPoint = editor->shape() != bent;
+            check(movedPoint && editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && editor->shape() == bent,
+                  "Escape puts back the point in hand");
+            editor->mouseDrag(dragAt(*editor, grip, {away.x + 20.f, away.y}, left));
+            editor->mouseUp(dragAt(*editor, grip, away));
+            check(editor->shape() == bent && !editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                  "the rest of that drag moves nothing, and Escape with nothing in hand is left to the call-out");
+            // The clip's sound behind the curve, as it will be heard: quiet where the fade in begins.
+            const auto early = editor->soundAt(panelArea.getX() + panelArea.getWidth() * .05f);
+            const auto late = editor->soundAt(panelArea.getX() + panelArea.getWidth() * .95f);
+            check(early && late && *late > .02f && *late > *early * 3.f,
+                  "the clip's own sound is drawn behind the curve as it will be heard");
+            const auto paintEditor = [&] {
+                juce::Image image(juce::Image::RGB, editor->getWidth(), editor->getHeight(), true, juce::SoftwareImageType{});
+                juce::Graphics g(image);
+                editor->paintEntireComponent(g, true);
+                return image;
+            };
+            const auto withSound = paintEditor();
+            root.arrangement.waveforms = nullptr;
+            const auto silent = paintEditor();
+            const bool noPeaks = !editor->soundAt(panelArea.getX() + panelArea.getWidth() * .95f);
+            root.arrangement.waveforms = &document->waveforms();
+            int soundPixels = 0;
+            for (int y = juce::roundToInt(panelArea.getY()) + 4; y < juce::roundToInt(panelArea.getBottom()) - 4; ++y)
+                for (int x = juce::roundToInt(panelArea.getX()) + 4; x < juce::roundToInt(panelArea.getRight()) - 4; ++x)
+                    if (withSound.getPixelAt(x, y) != silent.getPixelAt(x, y))
+                        ++soundPixels;
+            check(noPeaks && soundPixels > 2000, "the sound is painted behind the curve where the clip's peaks are known");
+            check(editor->done(), "Done writes the bent curve");
+            root.frame();
+            const auto bentShapes = current()->manualFadeShapes;
+            check(bentShapes && (*bentShapes)[0] == bent && root.undoTitle(false) == "Undo Change Fade Shape" &&
+                      undoesInOne([&] { return current()->manualFadeShapes && (*current()->manualFadeShapes)[0] == chosen; },
+                                  [&] { return current()->manualFadeShapes && (*current()->manualFadeShapes)[0] == bent; }),
+                  "the bend is written to the clip, one step of Undo");
+        }
+        // Presets: kept as the Export page's are, a JSON text of the app's data, never in the song.
+        FadePresets presets;
+        int saves = 0;
+        root.fadePresets = &presets;
+        root.onFadePresetsChanged = [&] { ++saves; };
+        editor = reopen();
+        if (editor) {
+            const auto unchanged = head();
+            check(editor->presetChooser.isEnabled() && editor->presetChooser.getNumItems() == 0 && editor->savePreset.isEnabled(),
+                  "the presets' chooser starts empty");
+            editor->setShape(FadeEditorPanel::preset(4));
+            editor->presetChooser.setText("Vocal breath out", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            const auto *savedFade = presets.find("Vocal breath out");
+            check(saves == 1 && savedFade && savedFade->shape == FadeEditorPanel::preset(4) && savedFade->unit == "ms" &&
+                      savedFade->length > 0. &&
+                      editor->presetChooser.getNumItems() == 1,
+                  "Save keeps the fade, its curve and length, under the name typed in the chooser");
+            editor->setShape(FadeEditorPanel::preset(0));
+            editor->presetChooser.setSelectedId(0, juce::dontSendNotification);
+            editor->presetChooser.setSelectedId(1, juce::sendNotificationSync);
+            check(editor->shape() == FadeEditorPanel::preset(4), "choosing a saved fade puts its curve back");
+            FadePresets reread;
+            reread.load(presets.dump());
+            check(reread.names() == presets.names() && reread.find("Vocal breath out") &&
+                      *reread.find("Vocal breath out") == *presets.find("Vocal breath out"),
+                  "the presets come back from their file's text as they were saved");
+            editor->makeStart.onClick();
+            check(saves == 2 && presets.start() && presets.start()->shape == FadeEditorPanel::preset(4),
+                  "Make this the fade new fades start from keeps it");
+            editor->presetChooser.setText("Vocal breath out", juce::dontSendNotification);
+            editor->deletePreset.onClick();
+            check(saves == 3 && !presets.find("Vocal breath out") && editor->presetChooser.getNumItems() == 0 &&
+                      head() == unchanged,
+                  "Delete removes the saved fade; presets write nothing to the song");
+            // A name already kept is asked about first: Save turns to Replace, and only a second press replaces.
+            editor->setShape(FadeEditorPanel::preset(2));
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            const int savedOnce = saves;
+            editor->setShape(FadeEditorPanel::preset(5));
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            check(saves == savedOnce && presets.find("Soft in") && presets.find("Soft in")->shape == FadeEditorPanel::preset(2) &&
+                      editor->savePreset.getButtonText() == "Replace",
+                  "saving under a name already kept replaces nothing yet: Save turns to Replace");
+            editor->savePreset.onClick();
+            check(saves == savedOnce + 1 && presets.find("Soft in")->shape == FadeEditorPanel::preset(5) &&
+                      editor->savePreset.getButtonText() == "Save",
+                  "a second press replaces the kept fade, and Replace is Save again");
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->savePreset.onClick();
+            editor->presetChooser.setText("Another name", juce::sendNotificationSync);
+            check(editor->savePreset.getButtonText() == "Save" && saves == savedOnce + 1,
+                  "another name withdraws the question about the taken one");
+            editor->presetChooser.setText("Soft in", juce::dontSendNotification);
+            editor->deletePreset.onClick();
+            // A presets file this build cannot read (another version's, or broken) is never written over.
+            FadePresets fromLater, broken, none;
+            fromLater.load(R"({"version":99,"presets":{"Keep me":{"shape":[]}}})");
+            broken.load("{ not json");
+            none.load("");
+            check(fromLater.unreadable() && broken.unreadable() && !none.unreadable(),
+                  "a newer version's or a broken presets file is marked unreadable; no file at all is not");
+            {
+                // A file with one fade this build cannot read (a unit it does not know) is unreadable as a whole:
+                // a save would drop that fade.
+                auto file = nlohmann::json::parse(presets.dump());
+                file["presets"]["Good"] = FadePresets::toJson({FadeEditorPanel::preset(3), 0., "ms"});
+                file["presets"]["Bars"] = FadePresets::toJson({FadeEditorPanel::preset(3), 2., "ms"});
+                file["presets"]["Bars"]["unit"] = "bars";
+                FadePresets partly;
+                partly.load(file.dump());
+                check(partly.unreadable() && partly.names().empty(),
+                      "a presets file with one fade this build cannot read is unreadable as a whole");
+            }
+            {
+                // A fade whose curve is saved as an object of points, not a list, is no fade this build reads
+                // (Gemini 4.1): read as one, a save would write the curve back as a list and drop its keys.
+                auto file = nlohmann::json::parse(presets.dump());
+                file["presets"]["Good"] = FadePresets::toJson({FadeEditorPanel::preset(3), 0., "ms"});
+                auto keyed = FadePresets::toJson({FadeEditorPanel::preset(0), 0., "ms"});
+                keyed["shape"] = {{"a", keyed["shape"][0]}, {"b", keyed["shape"][1]}};
+                file["presets"]["Keyed"] = keyed;
+                FadePresets keyedFile;
+                keyedFile.load(file.dump());
+                check(!FadePresets::fromJson(keyed) && keyed["shape"].is_object() && keyedFile.unreadable() &&
+                          keyedFile.names().empty(),
+                      "a fade whose curve is an object, not a list of points, makes the presets file unreadable");
+            }
+            root.fadePresets = &fromLater;
+            editor = reopen();
+            if (editor) {
+                const int before = saves;
+                editor->presetChooser.setText("New one", juce::dontSendNotification);
+                editor->savePreset.onClick();
+                editor->makeStart.onClick();
+                editor->presetChooser.setText("Keep me", juce::dontSendNotification);
+                editor->deletePreset.onClick();
+                check(saves == before && fromLater.names().empty() && !fromLater.start() && fromLater.unreadable(),
+                      "with an unreadable presets file, Save, Delete and Make this... change nothing and write nothing");
+            }
+            root.fadePresets = &presets;
+            editor = reopen();
+            if (!editor)
+                return;
+            int closed = 0;
+            editor->onClose = [&] { ++closed; };
+            editor->cancel.onClick();
+            check(closed == 1 && head() == unchanged && current()->manualFadeShapes &&
+                      (*current()->manualFadeShapes)[0] != FadeEditorPanel::preset(4),
+                  "Cancel closes the editor and writes nothing");
+        }
+        // A fade made where the clip had none starts from the chosen fade, in the drag's own step of Undo.
+        // (The fade out given above for the two sides taken off first.)
+        check(document->ops().submit(fade_edits_detail::setFades(clip, std::nullopt, 0, "No fade out")).ok &&
+                  document->synchronise(),
+              "take the clip's fade out off again");
+        root.arrangement.selectClip(4, clip);
+        root.frame();
+        const auto outHandle = canvas.fadeHandlePoint(ArrangementCanvas::FadeHandle{clip, 4, false, false});
+        check(outHandle.has_value() && fadeHandles(*current(), false).peakTicks == 0, "the clip has no fade out yet");
+        if (outHandle) {
+            const juce::Point<float> inward{outHandle->x - 60.f, outHandle->y};
+            canvas.mouseDown(pressAt(canvas, *outHandle, left));
+            canvas.mouseDrag(dragAt(canvas, *outHandle, inward, left));
+            canvas.mouseUp(dragAt(canvas, *outHandle, inward));
+            root.frame();
+            const auto made = current()->manualFadeShapes;
+            check(fadeHandles(*current(), false).peakTicks > 0 && made && (*made)[1] == FadeEditorPanel::preset(4) &&
+                      root.undoTitle(false) == "Undo Change Fade" &&
+                      undoesInOne([&] { return fadeHandles(*current(), false).peakTicks == 0; },
+                                  [&] {
+                                      const auto again = current()->manualFadeShapes;
+                                      return again && (*again)[1] == FadeEditorPanel::preset(4);
+                                  }),
+                  "a new fade out takes the curve new fades start from, one step of Undo");
+        }
+        // Every other way of making a fade where there was none takes it too: the clip menu's Fade In (5 ms)
+        // and the fade editor's own Done.
+        check(root.commitEdit(clip_edit::prepareRemoveFades(root.editStore(), std::vector<std::int64_t>{clip},
+                                                            clip_edit::FadeEdge::In)),
+              "remove the clip's fade in");
+        root.arrangement.selectClip(4, clip);
+        root.frame();
+        check(inPeak() == 0, "the clip has no fade in now");
+        const auto clipMenu = root.arrangement.contextMenuItems(false);
+        std::function<void()> shortFadeIn;
+        for (juce::PopupMenu::MenuItemIterator it(clipMenu, true); it.next();)
+            if (it.getItem().text == "Fade In (5 ms)")
+                shortFadeIn = it.getItem().action;
+        check(static_cast<bool>(shortFadeIn), "the clip menu offers Fade In (5 ms)");
+        if (shortFadeIn) {
+            shortFadeIn();
+            root.frame();
+            const auto menuMade = current()->manualFadeShapes;
+            check(inPeak() > 0 && menuMade && (*menuMade)[0] == FadeEditorPanel::preset(4) &&
+                      undoesInOne([&] { return inPeak() == 0; },
+                                  [&] {
+                                      const auto again = current()->manualFadeShapes;
+                                      return inPeak() > 0 && again && (*again)[0] == FadeEditorPanel::preset(4);
+                                  }),
+                  "the clip menu's new fade in takes the curve new fades start from, one step of Undo");
+            check(root.command(AppCommands::Undo), "Undo the menu's fade in");
+            root.frame();
+        }
+        editor = reopen();
+        if (editor) {
+            check(inPeak() == 0 && editor->shape() == FadeEditorPanel::preset(4),
+                  "on a side with no fade the editor starts from the fade new fades start from");
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1", false);
+            editor->lengthBox.onReturnKey();
+            check(editor->done(), "Done makes the fade in");
+            root.frame();
+            const auto editorMade = current()->manualFadeShapes;
+            check(inPeak() == textproj::kPPQ && editorMade && (*editorMade)[0] == FadeEditorPanel::preset(4) &&
+                      undoesInOne([&] { return inPeak() == 0; }, [&] { return inPeak() == textproj::kPPQ; }),
+                  "the editor's new fade in takes the curve new fades start from, one step of Undo");
+        }
+        root.fadePresets = nullptr;
+        root.onFadePresetsChanged = {};
         // Several clips: the shape chosen goes to every clip whose own shape differs from it, even when the
         // first clip, where the editor starts, already has it; one step of Undo, nothing to a clip that has it.
         auto reused = imported;
@@ -23261,6 +23592,1627 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             }
         }
     }
+    commands.detach(root);
+}
+
+// Sheet fades-3, 2 (ADR-0273 d9): shaping part of the clip's volume curve. A drag box over points picks them
+// and the handles appear around them; a time selection across the clip is a stretch of time with one handle;
+// Shift while selecting snaps it from one detected hit to the next. Each handle drag is one step of Undo.
+void clipVolumeCurveShaping(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "volume-curve-shaping.adi", true, {}, error);
+    check(document != nullptr, "a project for shaping part of the clip volume curve");
+    if (!document)
+        return;
+    auto &store = document->store();
+    const auto wav = dir / "curve-shaping-source.wav";
+    {
+        std::vector<float> samples(96000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 96000);
+    }
+    AudioImport imported;
+    const bool importedSource = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(importedSource, "read a source for the curve shaping fixture");
+    if (!importedSource)
+        return;
+    auto edit = dropAudio(*document->view().current(), 4, 0, "Shaping source", imported);
+    const bool placed = edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    check(placed, "place the two-second audio clip in the Arrangement");
+    if (!placed)
+        return;
+    const auto *track = document->view().current()->findTrack(4);
+    if (!track || track->clips.size() != 1 || !track->clips.front()->audio) {
+        check(false, "the shaping fixture has one audio clip");
+        return;
+    }
+    const auto clip = track->clips.front()->id;
+    const clip_volume::Envelope authored{{0, 0},      {16000, -3}, {28000, -12}, {40000, -4},
+                                         {52000, -9}, {64000, -2}, {80000, -6},  {95999, 0}};
+    const bool saved = document->ops().submit(clip_volume::set(clip, authored)).ok && document->synchronise();
+    check(saved, "save a curve of eight points");
+    if (!saved)
+        return;
+    // The detected hits the Sample Editor shows, at a half, one and one and a half seconds.
+    WaveformCache hitCache(
+        [](std::optional<std::int64_t>, const std::string &, std::stop_token) -> media::PeakResult {
+            return {media::PeakProblem::invalidSource, {}, {}};
+        },
+        [](std::int64_t, const std::string &, std::stop_token) { return std::vector<std::uint64_t>{24000, 48000, 72000}; });
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "volume curve shaping");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &hitCache;
+    root.setSize(1440, 900);
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 70;
+    lanes.left = 0;
+    lanes.heights[4] = 180;
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    commands.activate(root);
+    const auto current = [&] { return root.reader().findTrack(4)->clips.front(); };
+    const auto curveNow = [&] {
+        const auto stored = current()->volumeCurve;
+        return stored ? *stored : clip_volume::Envelope{};
+    };
+    root.arrangement.selectClip(4, clip);
+    check(canvas.toggleSelectedClipVolumeCurve() && canvas.clipVolumeCurveVisible(clip), "show the clip's line");
+    root.frame();
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    const int row = laneTop(root, 4);
+    const float bodyTop = static_cast<float>(row + 1 + ArrangementCanvas::kClipBarHeight);
+    const float bodyBottom = static_cast<float>(row + lanes.heightFor(4) - 3);
+    const auto dots = canvas.volumeCurvePointsOnScreen(clip);
+    check(dots.size() == authored.size() && !canvas.volumeCurveShapingBox(), "eight dots and no handles before a pick");
+    if (dots.size() != authored.size()) {
+        commands.detach(root);
+        return;
+    }
+
+    // A drag box over the middle four points picks them; nothing is written, and no time stays selected.
+    const auto unpicked = head();
+    {
+        const juce::Point<float> boxFrom{(dots[1].x + dots[2].x) / 2.f, bodyTop + 2.f};
+        const juce::Point<float> boxTo{(dots[5].x + dots[6].x) / 2.f, bodyBottom - 2.f};
+        canvas.mouseDown(pressAt(canvas, boxFrom, left));
+        canvas.mouseDrag(dragAt(canvas, boxFrom, (boxFrom + boxTo) / 2.f, left));
+        canvas.mouseDrag(dragAt(canvas, boxFrom, boxTo, left));
+        canvas.mouseUp(dragAt(canvas, boxFrom, boxTo));
+        root.frame();
+    }
+    const auto box = canvas.volumeCurveShapingBox();
+    const auto &picked = lanes.selection;
+    check(canvas.volumeCurvePickCount() == 4 && box && head() == unpicked && picked.start == picked.end &&
+              box->getX() < dots[2].x && box->getX() > dots[1].x && box->getRight() > dots[5].x && box->getRight() < dots[6].x,
+          "a drag box over points picks them, the box standing around the first to the last, nothing written");
+    using Handle = ArrangementCanvas::VolumeCurveHandle;
+    for (const auto handle : {Handle::TiltLeft, Handle::MoveAll, Handle::Scale, Handle::TiltRight, Handle::ScaleMiddle,
+                              Handle::StretchTime})
+        check(canvas.volumeCurveHandlePoint(handle).has_value(), "each of the sheet's six handles stands on the box");
+    check(!canvas.volumeCurveHandlePoint(Handle::RangeLevel), "points picked have no stretch-of-time handle");
+
+    // The box while the handle is held, at the end of the drag, before the release.
+    std::optional<juce::Rectangle<float>> boxInHand;
+    const auto dragHandle = [&](Handle handle, juce::Point<float> by, juce::ModifierKeys held = {}) {
+        const auto at = canvas.volumeCurveHandlePoint(handle);
+        if (!at)
+            return false;
+        const auto pressMods = left.withFlags(held.getRawFlags());
+        canvas.mouseDown(pressAt(canvas, *at, pressMods));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + by * .5f, pressMods));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + by, pressMods));
+        boxInHand = canvas.volumeCurveShapingBox();
+        canvas.mouseUp(dragAt(canvas, *at, *at + by, held));
+        root.frame();
+        return true;
+    };
+    // Undo's history branches: one step is one Undo taking it back and one Redo bringing it again.
+    const auto oneStep = [&](const clip_volume::Envelope &was, const clip_volume::Envelope &now) {
+        const bool back = root.command(AppCommands::Undo);
+        root.frame();
+        const bool undone = curveNow() == was;
+        const bool again = root.command(AppCommands::Redo);
+        root.frame();
+        return back && undone && again && curveNow() == now;
+    };
+    const auto unchangedOutside = [](const clip_volume::Envelope &a, const clip_volume::Envelope &b) {
+        return a.size() == b.size() && a[0] == b[0] && a[1] == b[1] && a[6] == b[6] && a[7] == b[7];
+    };
+    const auto closeLevel = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+
+    // Move all: every point picked by the same amount.
+    auto was = curveNow();
+    check(dragHandle(Handle::MoveAll, {0.f, -10.f}), "drag Move all up");
+    auto now = curveNow();
+    {
+        const double moved = now[2].db - was[2].db;
+        check(moved > .5 && closeLevel(now[3].db - was[3].db, moved) && closeLevel(now[4].db - was[4].db, moved) &&
+                  closeLevel(now[5].db - was[5].db, moved) && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Move Volume Points" && oneStep(was, now),
+              "Move all raises every point picked by the same amount and no other, one step of Undo");
+    }
+
+    // Scale: louder parts move more than quiet ones, around the quietest point picked.
+    was = curveNow();
+    check(dragHandle(Handle::Scale, {0.f, -15.f}), "drag Scale up");
+    now = curveNow();
+    {
+        // Index 2 is the quietest picked, index 5 the loudest.
+        const double factor = (now[5].db - now[2].db) / (was[5].db - was[2].db);
+        check(now[2].db == was[2].db && factor > 1.05 && closeLevel((now[3].db - now[2].db) / (was[3].db - was[2].db), factor) &&
+                  closeLevel((now[4].db - now[2].db) / (was[4].db - was[2].db), factor) &&
+                  now[5].db - was[5].db > now[3].db - was[3].db && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Scale Volume Points" && oneStep(was, now),
+              "Scale spreads the levels away from the quietest point picked, the loudest moving most, one step of Undo");
+    }
+
+    // Tilt left and tilt right: one side raised, the other held.
+    was = curveNow();
+    check(dragHandle(Handle::TiltLeft, {0.f, -10.f}), "drag Tilt left up");
+    now = curveNow();
+    check(now[2].db > was[2].db + .5 && now[5].db == was[5].db && now[3].db - was[3].db > now[4].db - was[4].db &&
+              now[4].db > was[4].db && unchangedOutside(was, now) && root.undoTitle(false) == "Undo Tilt Volume Points" &&
+              oneStep(was, now),
+          "Tilt left raises the left side, less towards the right, the right end held, one step of Undo");
+    was = curveNow();
+    check(dragHandle(Handle::TiltRight, {0.f, 10.f}), "drag Tilt right down");
+    now = curveNow();
+    check(now[5].db < was[5].db - .5 && now[2].db == was[2].db && was[4].db - now[4].db > was[3].db - now[3].db &&
+              unchangedOutside(was, now) && root.undoTitle(false) == "Undo Tilt Volume Points" && oneStep(was, now),
+          "Tilt right lowers the right side, the left end held, one step of Undo");
+
+    // With Alt on a corner: squeeze or spread one side only.
+    was = curveNow();
+    const double meanWas = (was[2].db + was[3].db + was[4].db + was[5].db) / 4.;
+    check(dragHandle(Handle::TiltLeft, {0.f, -20.f}, juce::ModifierKeys::altModifier), "Alt and drag the left corner up");
+    now = curveNow();
+    // The far end is held (its weight is 0): compared within rounding, as a compiler that fuses a multiply-add may
+    // land a hair off the level kept.
+    check(std::abs(now[2].db - meanWas) > std::abs(was[2].db - meanWas) + .1 && std::abs(now[5].db - was[5].db) < 1e-9 &&
+              unchangedOutside(was, now) && root.undoTitle(false) == "Undo Spread Volume Points" && oneStep(was, now),
+          "Alt on a corner spreads that side only, the other end held, one step of Undo");
+
+    // Scale around the middle: towards the average level.
+    was = curveNow();
+    const double meanBefore = (was[2].db + was[3].db + was[4].db + was[5].db) / 4.;
+    check(dragHandle(Handle::ScaleMiddle, {0.f, 20.f}), "drag Scale around the middle down");
+    now = curveNow();
+    {
+        const double meanAfter = (now[2].db + now[3].db + now[4].db + now[5].db) / 4.;
+        const double factor = (now[2].db - meanBefore) / (was[2].db - meanBefore);
+        check(closeLevel(meanAfter, meanBefore) && factor > 0. && factor < .95 &&
+                  closeLevel((now[5].db - meanBefore) / (was[5].db - meanBefore), factor) && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Scale Volume Points Around the Middle" && oneStep(was, now),
+              "Scale around the middle draws every point towards the average, which stays, one step of Undo");
+    }
+
+    // Stretch in time: the same shape over a longer stretch, its first point held.
+    was = curveNow();
+    const auto boxBeforeStretch = canvas.volumeCurveShapingBox();
+    check(dragHandle(Handle::StretchTime, {15.f, 0.f}), "drag Stretch in time to the right");
+    now = curveNow();
+    check(boxBeforeStretch && boxInHand && boxInHand->getX() == boxBeforeStretch->getX() &&
+              boxInHand->getRight() > boxBeforeStretch->getRight() + 10.f,
+          "while Stretch in time is held the box stays drawn, following the points it stretches");
+    {
+        const double scale = (now[5].sourceFrame - now[2].sourceFrame) / (was[5].sourceFrame - was[2].sourceFrame);
+        check(now.size() == was.size() && now[2].sourceFrame == was[2].sourceFrame && scale > 1.1 &&
+                  closeLevel((now[3].sourceFrame - now[2].sourceFrame) / (was[3].sourceFrame - was[2].sourceFrame), scale) &&
+                  now[3].db == was[3].db && now[5].db == was[5].db && unchangedOutside(was, now) &&
+                  root.undoTitle(false) == "Undo Stretch Volume Points" && oneStep(was, now),
+              "Stretch in time spreads the points picked over a longer stretch, their levels kept, one step of Undo");
+        check(canvas.volumeCurvePickCount() == 4 && canvas.volumeCurveShapingBox(),
+              "the points stay picked where the stretch left them");
+    }
+
+    // A handle dragged away and back to where it was pressed changes nothing and writes nothing (Gemini 2.3): a
+    // factor of one, or a stretch of one, gives the curve back bit for bit.
+    {
+        struct Back {
+            Handle handle;
+            juce::Point<float> by;
+            juce::ModifierKeys held;
+            const char *name;
+        };
+        const auto alt = juce::ModifierKeys(juce::ModifierKeys::altModifier);
+        for (const auto &back : {Back{Handle::MoveAll, {0.f, -20.f}, {}, "Move all"}, Back{Handle::Scale, {0.f, -20.f}, {}, "Scale"},
+                                 Back{Handle::ScaleMiddle, {0.f, 20.f}, {}, "Scale around the middle"},
+                                 Back{Handle::TiltLeft, {0.f, -20.f}, {}, "Tilt left"},
+                                 Back{Handle::TiltLeft, {0.f, -20.f}, alt, "Alt and Tilt left"},
+                                 Back{Handle::TiltRight, {0.f, 20.f}, alt, "Alt and Tilt right"},
+                                 Back{Handle::StretchTime, {20.f, 0.f}, {}, "Stretch in time"}}) {
+            const auto curveBefore = curveNow();
+            const auto headBefore = head();
+            const auto at = canvas.volumeCurveHandlePoint(back.handle);
+            if (!at) {
+                check(false, back.name);
+                continue;
+            }
+            const auto pressMods = left.withFlags(back.held.getRawFlags());
+            const auto pointsBefore = canvas.volumeCurvePointsOnScreen(clip);
+            canvas.mouseDown(pressAt(canvas, *at, pressMods));
+            canvas.mouseDrag(dragAt(canvas, *at, *at + back.by * .5f, pressMods));
+            canvas.mouseDrag(dragAt(canvas, *at, *at + back.by, pressMods));
+            const bool movedAway = canvas.volumeCurvePointsOnScreen(clip) != pointsBefore;
+            canvas.mouseDrag(dragAt(canvas, *at, *at + back.by * .5f, pressMods));
+            canvas.mouseDrag(dragAt(canvas, *at, *at, pressMods));
+            canvas.mouseUp(dragAt(canvas, *at, *at, back.held));
+            root.frame();
+            check(movedAway && head() == headBefore && curveNow() == curveBefore,
+                  (std::string(back.name) + " dragged away and back to where it was pressed: nothing written").c_str());
+        }
+    }
+
+    // Escape cancels a handle drag in hand: nothing is written.
+    was = curveNow();
+    const auto beforeEscape = head();
+    if (const auto at = canvas.volumeCurveHandlePoint(Handle::MoveAll)) {
+        canvas.mouseDown(pressAt(canvas, *at, left));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -20.f}, left));
+        check(canvas.volumeCurveShaping() && curveNow() == was &&
+                  canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Escape takes the handle drag in hand");
+        canvas.mouseUp(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -20.f}));
+        root.frame();
+    }
+    check(head() == beforeEscape && curveNow() == was && !canvas.volumeCurveShaping(), "after Escape nothing is written");
+    // A press on a handle that slips by a pixel or two is a click: within the shared drag threshold nothing
+    // moves and nothing is written.
+    if (const auto at = canvas.volumeCurveHandlePoint(Handle::MoveAll)) {
+        canvas.mouseDown(pressAt(canvas, *at, left));
+        canvas.mouseDrag(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -2.f}, left));
+        const auto onScreen = canvas.volumeCurvePointsOnScreen(clip);
+        canvas.mouseDrag(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -3.f}, left));
+        const bool still = canvas.volumeCurvePointsOnScreen(clip) == onScreen;
+        canvas.mouseUp(dragAt(canvas, *at, *at + juce::Point<float>{0.f, -2.f}));
+        root.frame();
+        check(still && head() == beforeEscape && curveNow() == was,
+              "a handle pressed with a two-pixel slip moves nothing and writes nothing");
+    }
+
+    // A stretch of time: a drag across the clip with no point in its box selects time, with one handle at its top.
+    const auto tickToFrame = [](std::int64_t tick) {
+        return static_cast<double>(tick) / static_cast<double>(textproj::kPPQ) * .5 * 48000.;
+    };
+    {
+        const juce::Point<float> rangeFrom{static_cast<float>(lanes.x(textproj::kPPQ * 5 / 2)) + 3.f, bodyTop + 3.f};
+        const juce::Point<float> rangeTo{static_cast<float>(lanes.x(textproj::kPPQ * 7 / 2)) - 3.f, bodyTop + 5.f};
+        canvas.mouseDown(pressAt(canvas, rangeFrom, left));
+        canvas.mouseDrag(dragAt(canvas, rangeFrom, rangeTo, left));
+        canvas.mouseUp(dragAt(canvas, rangeFrom, rangeTo));
+        root.frame();
+    }
+    const auto [rangeBegin, rangeEnd] = std::minmax(lanes.selection.start, lanes.selection.end);
+    check(canvas.volumeCurvePickCount() == 0 && rangeBegin < rangeEnd && canvas.volumeCurveHandlePoint(Handle::RangeLevel) &&
+              !canvas.volumeCurveHandlePoint(Handle::MoveAll),
+          "a drag over no point selects time across the clip, and its one handle stands at its top");
+    was = curveNow();
+    check(dragHandle(Handle::RangeLevel, {0.f, -15.f}), "drag the stretch's handle up");
+    now = curveNow();
+    {
+        const double low = tickToFrame(rangeBegin), high = tickToFrame(rangeEnd), ramp = 480.;
+        const double raised = clip_volume::decibels(now, (low + high) / 2.) - clip_volume::decibels(was, (low + high) / 2.);
+        check(raised > .5 && closeLevel(clip_volume::decibels(now, low + 10.) - clip_volume::decibels(was, low + 10.), raised) &&
+                  closeLevel(clip_volume::decibels(now, high - 10.) - clip_volume::decibels(was, high - 10.), raised) &&
+                  closeLevel(clip_volume::decibels(now, low - ramp - 200.), clip_volume::decibels(was, low - ramp - 200.)) &&
+                  closeLevel(clip_volume::decibels(now, high + ramp + 200.), clip_volume::decibels(was, high + ramp + 200.)) &&
+                  clip_volume::decibels(now, low - ramp / 2.) > clip_volume::decibels(was, low - ramp / 2.) &&
+                  clip_volume::decibels(now, low - ramp / 2.) < clip_volume::decibels(was, low - ramp / 2.) + raised &&
+                  now.front() == was.front() && now.back() == was.back() &&
+                  root.undoTitle(false) == "Undo Raise Volume Range" && oneStep(was, now),
+              "the stretch goes up, with a short ramp at each side and the rest held, one step of Undo");
+    }
+
+    // Shift held while selecting: from one detected hit to the next.
+    hitCache.transients(*current()->audio);
+    for (int i = 0; i < 2000 && !hitCache.transients(*current()->audio); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(hitCache.transients(*current()->audio) != nullptr, "the clip's detected hits are ready");
+    const auto beat = textproj::kPPQ;
+    const auto tolerance = static_cast<std::int64_t>(2. * static_cast<double>(beat) / lanes.scale);
+    const auto nearTick = [&](std::int64_t tick, std::int64_t want) { return std::abs(tick - want) <= tolerance; };
+    const auto shift = left.withFlags(juce::ModifierKeys::shiftModifier);
+    {
+        const juce::Point<float> hitFrom{static_cast<float>(lanes.x(beat * 3 / 2)), bodyTop + 3.f};
+        const juce::Point<float> shortly{hitFrom.x + 10.f, bodyTop + 4.f};
+        canvas.mouseDown(pressAt(canvas, hitFrom, left));
+        canvas.mouseDrag(dragAt(canvas, hitFrom, shortly, shift));
+        const auto &snapped = lanes.selection;
+        check(nearTick(snapped.start, beat) && nearTick(snapped.end, 2 * beat),
+              "with Shift a short drag selects from the hit before the press to the next one");
+        const juce::Point<float> further{static_cast<float>(lanes.x(beat * 5 / 2)), bodyTop + 4.f};
+        canvas.mouseDrag(dragAt(canvas, hitFrom, further, shift));
+        check(nearTick(snapped.start, beat) && nearTick(snapped.end, 3 * beat), "and on to the hit after the pointer");
+        canvas.mouseUp(dragAt(canvas, hitFrom, further, juce::ModifierKeys::shiftModifier));
+        root.frame();
+        check(canvas.volumeCurvePickCount() == 0 && canvas.volumeCurveHandlePoint(Handle::RangeLevel),
+              "the stretch from hit to hit has its handle");
+        const juce::Point<float> backwards{static_cast<float>(lanes.x(beat)) + 4.f, bodyTop + 4.f};
+        canvas.mouseDown(pressAt(canvas, hitFrom, left));
+        canvas.mouseDrag(dragAt(canvas, hitFrom, backwards, shift));
+        check(nearTick(snapped.start, 2 * beat) && nearTick(snapped.end, beat), "a drag to the left snaps the same way");
+        canvas.mouseUp(dragAt(canvas, hitFrom, backwards, juce::ModifierKeys::shiftModifier));
+        root.frame();
+        // Away from the handle of the stretch just made, which stands over the middle of it.
+        lanes.grid.snap = false;
+        const auto plainWrites = head();
+        const juce::Point<float> plainFrom{static_cast<float>(lanes.x(beat * 5 / 4)), bodyTop + 3.f};
+        const juce::Point<float> plainTo{plainFrom.x + 10.f, bodyTop + 4.f};
+        canvas.mouseDown(pressAt(canvas, plainFrom, left));
+        canvas.mouseDrag(dragAt(canvas, plainFrom, plainTo, left));
+        canvas.mouseUp(dragAt(canvas, plainFrom, plainTo));
+        root.frame();
+        check(head() == plainWrites && !nearTick(std::min(snapped.start, snapped.end), beat) &&
+                  !nearTick(std::max(snapped.start, snapped.end), 2 * beat),
+              "without Shift the selection does not snap to the hits");
+    }
+
+    // A drag that leaves the clip is the ordinary time selection, even where the part of it over the clip
+    // boxes a point: up onto the track above, or on past the clip's end.
+    {
+        // The eight points as authored again: the stretch's ramps above added points.
+        check(document->ops().submit(clip_volume::set(clip, authored)).ok && document->synchronise(),
+              "put the eight authored points back");
+        root.frame();
+        const auto shownDots = canvas.volumeCurvePointsOnScreen(clip);
+        if (shownDots.size() == authored.size()) {
+            const auto picksBefore = head();
+            // Below the point at -2 dB, between it and the one before: dragged up and right onto track 3.
+            const float pressX = (shownDots[4].x + shownDots[5].x) / 2.f;
+            const juce::Point<float> upFrom{pressX, std::max(shownDots[5].y + 4.f, bodyTop + 12.f)};
+            const juce::Point<float> upTo{shownDots[5].x + 10.f, static_cast<float>(laneTop(root, 3) + 10)};
+            canvas.mouseDown(pressAt(canvas, upFrom, left));
+            canvas.mouseDrag(dragAt(canvas, upFrom, {upFrom.x + 4.f, bodyTop + 2.f}, left));
+            canvas.mouseDrag(dragAt(canvas, upFrom, upTo, left));
+            canvas.mouseUp(dragAt(canvas, upFrom, upTo));
+            root.frame();
+            const auto &across = lanes.selection;
+            check(canvas.volumeCurvePickCount() == 0 && across.start != across.end && across.track == 4 &&
+                      across.toTrack == 3 && head() == picksBefore,
+                  "a drag from the clip onto another track keeps its time selection across both, no point picked");
+            // From inside the body on past the clip's end, on its own track.
+            const float clipRight = static_cast<float>(lanes.x(4 * beat));
+            const juce::Point<float> pastFrom{(shownDots[5].x + shownDots[6].x) / 2.f, bodyTop + 3.f};
+            const juce::Point<float> pastTo{clipRight + 40.f, bodyBottom - 3.f};
+            canvas.mouseDown(pressAt(canvas, pastFrom, left));
+            canvas.mouseDrag(dragAt(canvas, pastFrom, {pastFrom.x + 4.f, pastFrom.y + 20.f}, left));
+            canvas.mouseDrag(dragAt(canvas, pastFrom, pastTo, left));
+            canvas.mouseUp(dragAt(canvas, pastFrom, pastTo));
+            root.frame();
+            const auto &past = lanes.selection;
+            check(canvas.volumeCurvePickCount() == 0 && std::max(past.start, past.end) > 4 * beat &&
+                      past.start != past.end && head() == picksBefore,
+                  "a drag on past the clip's end keeps its time selection, no point picked");
+            // The same box kept inside the body picks the point.
+            const juce::Point<float> keptTo{shownDots[6].x + 6.f, bodyBottom - 3.f};
+            canvas.mouseDown(pressAt(canvas, pastFrom, left));
+            canvas.mouseDrag(dragAt(canvas, pastFrom, keptTo, left));
+            canvas.mouseUp(dragAt(canvas, pastFrom, keptTo));
+            root.frame();
+            check(canvas.volumeCurvePickCount() >= 1 && lanes.selection.start == lanes.selection.end,
+                  "the same box kept inside the clip picks its points");
+        } else {
+            check(false, "the eight dots are drawn for the drags that leave the clip");
+        }
+    }
+    commands.detach(root);
+}
+
+// Sheet fades-1, 3: the fade editor across two clips, "Shared across clips", and its Crossfade tab
+// (ADR-0273 d7): never longer than the overlap, never made where clips only touch.
+// Sheet fades-3, 3 and sheet fades-1, 2: the clip volume curve on several selected clips, a curve copied onto
+// other clips, and the chooser beside the pointer while a fade is dragged across a selection.
+void clipVolumeCurveManyClips(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "volume-curve-many.adi", true, {}, error);
+    check(document != nullptr, "a project for the volume curve on several clips");
+    if (!document)
+        return;
+    auto &store = document->store();
+    const auto wav = dir / "curve-many-source.wav";
+    {
+        std::vector<float> samples(48000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 48000);
+    }
+    AudioImport imported;
+    const bool sourceRead = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(sourceRead, "read a source for the several-clips fixture");
+    if (!sourceRead)
+        return;
+    // Three clips on track 4: one second (two beats at 120 BPM) at 0 and at three beats, and one of half a
+    // second at six beats.
+    constexpr auto q = textproj::kPPQ;
+    const auto place = [&](std::int64_t at, const char *name, bool withMedia) {
+        auto copy = imported;
+        if (!withMedia)
+            copy.media = OpRequest{};
+        auto edit = dropAudio(*document->view().current(), 4, at, name, std::move(copy));
+        return edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    };
+    const auto clipsNow = [&] {
+        std::vector<const engine::ClipNode *> out;
+        if (const auto *t = document->view().current()->findTrack(4))
+            for (const auto &c : t->clips)
+                out.push_back(c.get());
+        std::ranges::sort(out, {}, &engine::ClipNode::posTicks);
+        return out;
+    };
+    const bool placed = place(0, "First", true) && place(3 * q, "Second", false) && place(6 * q, "Third", false);
+    check(placed && clipsNow().size() == 3, "place three audio clips");
+    if (!placed || clipsNow().size() != 3)
+        return;
+    const auto first = clipsNow()[0]->id, second = clipsNow()[1]->id, third = clipsNow()[2]->id;
+    {
+        OpRequest shorten;
+        shorten.opType = "clip.resize";
+        shorten.payload = {{"id", third}, {"pos", 6 * q}, {"length", q}};
+        shorten.label = "Resize Clip";
+        const bool shortened = document->ops().submit(std::move(shorten)).ok && document->synchronise();
+        check(shortened && clipsNow()[2]->lengthTicks == q && clipsNow()[0]->lengthTicks == 2 * q,
+              "the third clip is half the length of the others");
+    }
+    const clip_volume::Envelope firstCurve{{0, -6}, {47999, -6}};
+    const clip_volume::Envelope secondCurve{{0, 0}, {24000, -12}, {47999, 0}};
+    const bool curvesSaved = document->ops().submit(clip_volume::set(first, firstCurve)).ok &&
+                             document->ops().submit(clip_volume::set(second, secondCurve)).ok && document->synchronise();
+    check(curvesSaved, "two of the clips carry a curve, the third none");
+    if (!curvesSaved)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "volume curve on several clips");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &document->waveforms();
+    root.setSize(1440, 900);
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 70;
+    lanes.left = 0;
+    lanes.heights[4] = 120;
+    root.frame();
+    auto &canvas = root.arrangement.canvas;
+    commands.activate(root);
+    const auto node = [&](std::int64_t id) -> const engine::ClipNode & {
+        for (const auto *c : clipsNow())
+            if (c->id == id)
+                return *c;
+        return *clipsNow().front();
+    };
+    const auto curveOf = [&](std::int64_t id) {
+        const auto &stored = node(id).volumeCurve;
+        return stored ? *stored : clip_volume::Envelope{};
+    };
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    // One step of Undo: one Undo takes it all back, one Redo brings it all again.
+    const auto oneStep = [&](auto &&undone, auto &&redone) {
+        const bool back = root.command(AppCommands::Undo);
+        root.frame();
+        const bool wasUndone = undone();
+        const bool again = root.command(AppCommands::Redo);
+        root.frame();
+        return back && wasUndone && again && redone();
+    };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    const auto shiftLeft = left.withFlags(juce::ModifierKeys::shiftModifier);
+    auto &sel = lanes.selection;
+    const auto selectAll = [&] {
+        root.arrangement.selectClip(4, first);
+        sel.pickedClips = {second, third};
+        root.frame();
+    };
+    root.arrangement.selectClip(4, first);
+    check(canvas.toggleSelectedClipVolumeCurve() && canvas.clipVolumeCurveVisible(first) &&
+              !canvas.clipVolumeCurveVisible(second),
+          "the first clip's line is shown");
+    selectAll();
+
+    // (a) Moving the line on one moves it on all, by the same amount.
+    const float midX = static_cast<float>(lanes.x(q));
+    const auto lineY = canvas.volumeCurveLineY(first, midX);
+    check(lineY.has_value(), "the first clip's line has a height under the pointer");
+    if (lineY) {
+        const auto before = head();
+        const juce::Point<float> on{midX, *lineY}, up{midX, *lineY - 14.f};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseDrag(dragAt(canvas, on, up, left));
+        const auto moving = canvas.volumeCurveLineMoveClips();
+        check(moving.size() == 3 && canvas.volumeCurvePointsOnScreen(first).size() == 2 &&
+                  canvas.volumeCurveLineY(first, midX).value_or(*lineY) < *lineY - 10.f,
+              "a drag from the line holds the three selected clips' lines, and the point the press added goes");
+        canvas.mouseUp(dragAt(canvas, on, up));
+        root.frame();
+        const auto movedFirst = curveOf(first), movedSecond = curveOf(second), movedThird = curveOf(third);
+        const double moveDb = movedFirst.size() == 2 ? movedFirst[0].db - firstCurve[0].db : 0.;
+        bool same = movedFirst.size() == 2 && movedSecond.size() == 3 && movedThird.size() == 1 && moveDb > .5;
+        for (std::size_t i = 0; same && i < 3; ++i)
+            same = std::abs(movedSecond[i].db - secondCurve[i].db - moveDb) < 1e-9 &&
+                   movedSecond[i].sourceFrame == secondCurve[i].sourceFrame;
+        check(same && std::abs(movedFirst[1].db - firstCurve[1].db - moveDb) < 1e-9 &&
+                  std::abs(movedThird[0].db - moveDb) < 1e-9 && head() != before &&
+                  root.undoTitle(false) == "Undo Move Volume Curve",
+              "the line moves on every selected clip by the same number of dB, a clip with none gaining a level");
+        check(oneStep([&] { return curveOf(first) == firstCurve && curveOf(second) == secondCurve && curveOf(third).empty(); },
+                      [&] { return curveOf(first) == movedFirst && curveOf(second) == movedSecond && curveOf(third) == movedThird; }),
+              "one Undo takes the three lines back and one Redo brings them again");
+        check(root.command(AppCommands::Undo), "undo the move");
+        root.frame();
+
+        // With Shift, graded across them in time: the held clip, the earliest, takes the whole move.
+        canvas.mouseDown(pressAt(canvas, on, shiftLeft));
+        canvas.mouseDrag(dragAt(canvas, on, up, shiftLeft));
+        canvas.mouseUp(dragAt(canvas, on, up, juce::ModifierKeys::shiftModifier));
+        root.frame();
+        const auto gradedFirst = curveOf(first), gradedSecond = curveOf(second), gradedThird = curveOf(third);
+        const double firstMove = gradedFirst.empty() ? 0. : gradedFirst[0].db - firstCurve[0].db;
+        const double secondMove = gradedSecond.size() == 3 ? gradedSecond[1].db - secondCurve[1].db : 0.;
+        const double thirdMove = gradedThird.size() == 1 ? gradedThird[0].db : 0.;
+        check(firstMove > .5 && std::abs(secondMove - firstMove * 2. / 3.) < 1e-6 &&
+                  std::abs(thirdMove - firstMove / 3.) < 1e-6,
+              "with Shift the move is graded by the clips' place in time, as a Graded fade is");
+        check(oneStep([&] { return curveOf(first) == firstCurve && curveOf(second) == secondCurve && curveOf(third).empty(); },
+                      [&] { return curveOf(first) == gradedFirst && curveOf(second) == gradedSecond && curveOf(third) == gradedThird; }),
+              "the graded move is one step of Undo for the three clips");
+        check(root.command(AppCommands::Undo), "undo the graded move");
+        root.frame();
+
+        // A click on the line whose pointer slips by two pixels is still a click: it adds a point to that clip
+        // alone, as a click does, and moves no line.
+        const auto beforeSlip = head();
+        const juce::Point<float> slipped{midX, *lineY - 2.f};
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseDrag(dragAt(canvas, on, slipped, left));
+        const bool noLineMove = canvas.volumeCurveLineMoveClips().empty();
+        canvas.mouseUp(dragAt(canvas, on, slipped));
+        root.frame();
+        check(noLineMove && head() != beforeSlip && curveOf(first).size() == firstCurve.size() + 1 &&
+                  curveOf(second) == secondCurve && curveOf(third).empty() && root.undoTitle(false) == "Undo Add Volume Point",
+              "a click on the line with a two-pixel slip adds one point to that clip and moves no line");
+        // The point sits on the line where it was clicked (Gemini A6.2): the first clip's line is flat at its
+        // level, so every point of it, the added one too, is at that level.
+        const auto slippedCurve = curveOf(first);
+        bool onTheLine = slippedCurve.size() == firstCurve.size() + 1;
+        for (const auto &point : slippedCurve)
+            onTheLine = onTheLine && std::abs(point.db - firstCurve[0].db) < 1e-6;
+        check(onTheLine, "the point the slipped click added sits at the line's dB");
+        check(root.command(AppCommands::Undo), "undo the point");
+        root.frame();
+
+        // Escape cancels the move in hand.
+        const auto beforeEscape = head();
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseDrag(dragAt(canvas, on, up, left));
+        check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && canvas.volumeCurveLineMoveClips().empty(),
+              "Escape takes the line move in hand");
+        canvas.mouseUp(dragAt(canvas, on, up));
+        root.frame();
+        check(head() == beforeEscape && curveOf(first) == firstCurve && curveOf(second) == secondCurve && curveOf(third).empty(),
+              "after Escape nothing is written");
+
+        // A click with no drag still adds a point, to the one clip.
+        canvas.mouseDown(pressAt(canvas, on, left));
+        canvas.mouseUp(pressAt(canvas, on));
+        root.frame();
+        check(curveOf(first).size() == 3 && curveOf(second) == secondCurve && curveOf(third).empty() &&
+                  root.undoTitle(false) == "Undo Add Volume Point",
+              "a click on the line with several clips selected adds a point to that clip only");
+        check(root.command(AppCommands::Undo), "undo the point");
+        root.frame();
+    }
+
+    // (a) Copy a curve onto other clips: laid from each clip's start, or fitted; ADI says what fell off.
+    const clip_volume::Envelope shaped{{0, -6}, {12000, 0}, {36000, -3}, {47999, -6}};
+    check(document->ops().submit(clip_volume::set(first, shaped)).ok && document->synchronise(), "shape the first clip's curve");
+    root.frame();
+    const auto namedItem = [](const juce::PopupMenu &items, const char *text) -> const juce::PopupMenu::Item * {
+        for (juce::PopupMenu::MenuItemIterator entries(items); entries.next();)
+            if (entries.getItem().text == text)
+                return &entries.getItem();
+        return nullptr;
+    };
+    root.arrangement.selectClip(4, first);
+    {
+        const auto menu = root.arrangement.contextMenuItems(false);
+        const auto *curveMenu = namedItem(menu, "Volume Curve");
+        const auto *copyItem = curveMenu && curveMenu->subMenu ? namedItem(*curveMenu->subMenu, "Copy Volume Curve") : nullptr;
+        check(copyItem && copyItem->isEnabled && namedItem(*curveMenu->subMenu, "Paste Volume Curve") &&
+                  !namedItem(*curveMenu->subMenu, "Paste Volume Curve")->isEnabled &&
+                  namedItem(*curveMenu->subMenu, "Paste Volume Curve, Fit to Clip"),
+              "the clip's menu holds Copy Volume Curve, and Paste waits for a copy");
+    }
+    check(root.arrangement.copyClipVolumeCurve(first) && root.arrangement.hasCopiedClipVolumeCurve(), "copy the first clip's curve");
+    const std::vector<std::int64_t> targets{second, third};
+    const auto pastedHead = head();
+    check(root.arrangement.pasteClipVolumeCurve(targets, clip_volume::CopyMode::FromStart) && head() != pastedHead &&
+              root.undoTitle(false) == "Undo Paste Volume Curve",
+          "paste onto two clips, one step");
+    {
+        const auto laidSecond = curveOf(second), laidThird = curveOf(third);
+        // Every copied point, where it was (a knot may close the clip's last frame).
+        bool sameOnSecond = laidSecond.size() >= shaped.size();
+        for (const auto &point : shaped)
+            sameOnSecond = sameOnSecond && std::ranges::any_of(laidSecond, [&](const clip_volume::Point &laid) {
+                               return std::abs(laid.sourceFrame - point.sourceFrame) < 2. && std::abs(laid.db - point.db) < 1e-6;
+                           });
+        check(sameOnSecond, "a clip as long as the copied one takes the whole curve, from its start");
+        check(laidThird.size() >= 2 && laidThird.back().sourceFrame <= 24001. &&
+                  std::abs(clip_volume::decibels(laidThird, 12000) - 0.) < 1e-6 &&
+                  root.error() == "2 points of the volume curve fell off the end of 1 clip.",
+              "a clip half as long takes the curve from its start, and ADI says two points fell off its end");
+        check(oneStep([&] { return curveOf(second) == secondCurve && curveOf(third).empty(); },
+                      [&] { return curveOf(second) == laidSecond && curveOf(third) == laidThird; }),
+              "the paste onto two clips is one step of Undo");
+    }
+    check(root.command(AppCommands::Undo), "undo the paste");
+    root.frame();
+    const std::vector<std::int64_t> shortOne{third};
+    check(root.arrangement.pasteClipVolumeCurve(shortOne, clip_volume::CopyMode::FitToClip) &&
+              root.undoTitle(false) == "Undo Paste Volume Curve, Fit to Clip",
+          "Fit to Clip pastes");
+    {
+        const auto fitted = curveOf(third);
+        bool everyPoint = true;
+        for (const auto &point : shaped)
+            everyPoint = everyPoint && std::ranges::any_of(fitted, [&](const clip_volume::Point &laid) {
+                             return std::abs(laid.sourceFrame - point.sourceFrame / 2.) < 2. && std::abs(laid.db - point.db) < 1e-6;
+                         });
+        check(everyPoint && fitted.back().sourceFrame <= 24001. && root.error().empty(),
+              "Fit to Clip lays the whole curve over the shorter clip, every point kept");
+    }
+    check(root.command(AppCommands::Undo), "undo the fitted paste");
+    root.frame();
+
+    // (b) Sheet fades-1, 2: a fade dragged across the selection, the chooser beside the pointer.
+    using Handle = ArrangementCanvas::FadeHandle;
+    using clip_edit::FadeRelation;
+    selectAll();
+    const auto tickStep = std::max<std::int64_t>(1, lanes.tick(1.) - lanes.tick(0.));
+    const auto closeTicks = [&](std::int64_t a, std::int64_t b) { return std::abs(a - b) <= 2 * tickStep; };
+    const auto outOf = [&](std::int64_t id) { return node(id).fadeOutTicks; };
+    const auto inOf = [&](std::int64_t id) { return node(id).fadeInTicks; };
+    const auto noFades = [&] {
+        return outOf(first) == 0 && outOf(second) == 0 && outOf(third) == 0 && inOf(first) == 0 && inOf(second) == 0 &&
+               inOf(third) == 0;
+    };
+    check(noFades(), "no clip has a fade yet");
+    // Drag the first clip's fade out to half a beat, with this key pressed while the button is held.
+    const auto dragOut = [&](juce::ModifierKeys mods, std::optional<int> key, auto &&during) {
+        const auto handle = canvas.fadeHandlePoint(Handle{first, 4, false, false});
+        if (!handle)
+            return false;
+        const juce::Point<float> to{static_cast<float>(lanes.x(2 * q - q / 2)), handle->y};
+        canvas.mouseDown(pressAt(canvas, *handle, left.withFlags(mods.getRawFlags())));
+        canvas.mouseDrag(dragAt(canvas, *handle, to, left.withFlags(mods.getRawFlags())));
+        if (key)
+            canvas.keyPressed(juce::KeyPress(*key));
+        during();
+        canvas.mouseUp(dragAt(canvas, *handle, to, mods));
+        root.frame();
+        return true;
+    };
+    std::optional<ArrangementCanvas::FadeDragChooser> seen;
+    const auto peek = [&] { seen = canvas.fadeDragChooser(); };
+    const auto shared = [&](const char *what, juce::ModifierKeys mods, std::optional<int> key, FadeRelation relation,
+                            std::size_t count, auto &&lengths) {
+        seen.reset();
+        const auto before = head();
+        const bool dragged = dragOut(mods, key, peek);
+        check(dragged && seen && seen->relation == relation && seen->count == count && !seen->list.isEmpty() &&
+                  seen->text.contains("Fade out") &&
+                  seen->text.endsWith(juce::String(juce::CharPointer_UTF8("\xc3\x97")) + juce::String(static_cast<int>(count))),
+              (std::string(what) + ": the chooser beside the pointer shows the relation and the tag counts the clips").c_str());
+        const auto after = std::array{outOf(first), outOf(second), outOf(third)};
+        check(head() != before && lengths(after) && root.undoTitle(false) == "Undo Change Fade",
+              (std::string(what) + ": the fades as the relation shares them, one step").c_str());
+        check(oneStep([&] { return noFades(); },
+                      [&] { return std::array{outOf(first), outOf(second), outOf(third)} == after; }),
+              (std::string(what) + ": one Undo takes back every clip's fade, one Redo brings them again").c_str());
+        check(root.command(AppCommands::Undo), "undo the fades");
+        root.frame();
+    };
+    const auto half = q / 2;
+    shared("a plain drag", {}, std::nullopt, FadeRelation::SameLength, 3, [&](const auto &out) {
+        return closeTicks(out[0], half) && out[1] == out[0] && out[2] == out[0];
+    });
+    shared("Shift", juce::ModifierKeys(juce::ModifierKeys::shiftModifier), std::nullopt, FadeRelation::Graded, 3,
+           [&](const auto &out) { return closeTicks(out[0], half) && out[0] > out[1] && out[1] > out[2] && out[2] > 0; });
+    shared("key 2", {}, '2', FadeRelation::Graded, 3,
+           [&](const auto &out) { return closeTicks(out[0], half) && out[0] > out[1] && out[1] > out[2] && out[2] > 0; });
+    shared("key 3", {}, '3', FadeRelation::SameShare, 3, [&](const auto &out) {
+        return closeTicks(out[0], half) && out[1] == out[0] && closeTicks(out[2], half / 2);
+    });
+    shared("key 4", {}, '4', FadeRelation::ToPointer, 3, [&](const auto &out) {
+        return closeTicks(out[0], half) && out[1] == 2 * q && out[2] == q;
+    });
+    shared("key 1 over Shift", juce::ModifierKeys(juce::ModifierKeys::shiftModifier), '1', FadeRelation::SameLength, 3,
+           [&](const auto &out) { return closeTicks(out[0], half) && out[1] == out[0] && out[2] == out[0]; });
+    canvas.setShiftFadeRelation(FadeRelation::ToPointer);
+    shared("Shift set to the pointer", juce::ModifierKeys(juce::ModifierKeys::shiftModifier), std::nullopt,
+           FadeRelation::ToPointer, 3, [&](const auto &out) { return closeTicks(out[0], half) && out[1] == 2 * q && out[2] == q; });
+    canvas.setShiftFadeRelation(FadeRelation::Graded);
+    // To the next clip, on the fade in: each runs to the start of the clip after it; the last has none.
+    {
+        const auto handle = canvas.fadeHandlePoint(Handle{first, 4, true, false});
+        check(handle.has_value(), "the first clip's fade-in square is shown");
+        if (handle) {
+            const auto before = head();
+            const juce::Point<float> to{static_cast<float>(lanes.x(half)), handle->y};
+            canvas.mouseDown(pressAt(canvas, *handle, left));
+            canvas.mouseDrag(dragAt(canvas, *handle, to, left));
+            check(canvas.keyPressed(juce::KeyPress('5')), "key 5 picks To the next clip");
+            const auto chooser = canvas.fadeDragChooser();
+            check(chooser && chooser->relation == FadeRelation::ToNextClip && chooser->picked && chooser->count == 2 &&
+                      chooser->text.contains("Fade in") && root.error() == "2 clips will change",
+                  "To the next clip: the tag and the Status Bar count the two clips with a clip after them");
+            canvas.mouseUp(dragAt(canvas, *handle, to));
+            root.frame();
+            check(head() != before && inOf(first) == 2 * q && inOf(second) == 2 * q && inOf(third) == 0,
+                  "each fade in runs as far as the next clip allows; the last clip, with none after it, keeps none");
+            check(oneStep([&] { return noFades(); },
+                          [&] { return inOf(first) == 2 * q && inOf(second) == 2 * q && inOf(third) == 0; }),
+                  "To the next clip is one step of Undo across the clips");
+            check(root.command(AppCommands::Undo), "undo the fades in");
+            root.frame();
+        }
+    }
+    // Escape cancels, and a cancelled drag writes nothing.
+    {
+        const auto before = head();
+        bool cancelled = false;
+        dragOut({}, std::nullopt, [&] {
+            cancelled = canvas.fadeDragChooser().has_value() &&
+                        canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !canvas.fadeDragChooser() &&
+                        !canvas.fadeDragging();
+        });
+        check(cancelled && head() == before && noFades(), "Escape cancels the fade drag and its chooser; nothing is written");
+    }
+    // While dragging, every clip that will change shows its fade.
+    {
+        bool allShown = false;
+        dragOut({}, std::nullopt, [&] {
+            const auto secondPeak = canvas.fadeHandlePoint(Handle{second, 4, false, false});
+            const auto thirdPeak = canvas.fadeHandlePoint(Handle{third, 4, false, false});
+            allShown = secondPeak && thirdPeak && canvas.fadeDragChooser().has_value() &&
+                       std::abs(secondPeak->x - static_cast<float>(lanes.x(5 * q - half))) < 4.f &&
+                       std::abs(thirdPeak->x - static_cast<float>(lanes.x(7 * q - half))) < 4.f;
+            canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        });
+        check(allShown, "while the drag is held every clip that will change shows its fade");
+    }
+    // One clip alone drags as Live's: no tag and no chooser.
+    root.arrangement.selectClip(4, first);
+    root.frame();
+    {
+        bool none = false;
+        dragOut({}, std::nullopt, [&] {
+            none = canvas.fadeDragging().has_value() && !canvas.fadeDragChooser();
+            canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        });
+        check(none, "with one clip selected no chooser is shown beside the pointer");
+    }
+    // A curve bent on several clips: the tag counts them; there is no relation to choose.
+    selectAll();
+    check(root.submitEdits({fade_edits_detail::setFades(first, std::nullopt, half, "Change Fade"),
+                            fade_edits_detail::setFades(second, std::nullopt, half, "Change Fade"),
+                            fade_edits_detail::setFades(third, std::nullopt, half, "Change Fade")}),
+          "give the three clips a fade out");
+    root.frame();
+    {
+        const auto diamond = canvas.fadeHandlePoint(Handle{first, 4, false, true});
+        check(diamond.has_value(), "the first clip's fade-out curve diamond is shown");
+        if (diamond) {
+            const auto down = diamond->translated(0.f, 20.f);
+            canvas.mouseDown(pressAt(canvas, *diamond, left));
+            canvas.mouseDrag(dragAt(canvas, *diamond, down, left));
+            const auto chooser = canvas.fadeDragChooser();
+            check(chooser && chooser->list.isEmpty() && chooser->text.contains("curve"),
+                  "a curve drag on several clips shows the tag alone");
+            canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+            canvas.mouseUp(dragAt(canvas, *diamond, down));
+            root.frame();
+        }
+    }
+    // The fade editor's "Shared across clips" offers the same five relations, in the same order and names.
+    selectAll();
+    root.arrangement.showFadeEditor({first, second, third}, false);
+    if (auto *editor = root.arrangement.fadeEditorPanel()) {
+        const auto &chooserBox = editor->sharingChooser;
+        check(chooserBox.getNumItems() == 5 && chooserBox.getItemText(0) == "Same length" &&
+                  chooserBox.getItemText(1) == "Graded by time" && chooserBox.getItemText(2) == "Same share of each clip" &&
+                  chooserBox.getItemText(3) == "To the pointer" && chooserBox.getItemText(4) == "To the next clip",
+              "the fade editor's Shared across clips lists the pointer's chooser's relations");
+    } else {
+        check(false, "the fade editor is held for the test");
+    }
+}
+void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "crossfade-editor.adi", true, {}, error);
+    check(document != nullptr, "a project for the fade editor's crossfades");
+    if (!document)
+        return;
+    auto &store = document->store();
+    const auto wav = dir / "crossfade-source.wav";
+    {
+        std::vector<float> samples(48000);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            samples[i] = .3f * static_cast<float>(std::sin(static_cast<double>(i) * .0576));
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), 48000);
+    }
+    AudioImport imported;
+    const bool sourceRead = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, imported);
+    check(sourceRead, "read a source for the crossfade fixture");
+    if (!sourceRead)
+        return;
+    // Three clips of one second (two beats at 120 BPM) on track 4: the second starts a beat into the first,
+    // the third where the second ends.
+    constexpr auto q = textproj::kPPQ;
+    const auto place = [&](std::int64_t at, const char *name, bool withMedia) {
+        auto copy = imported;
+        if (!withMedia)
+            copy.media = OpRequest{};
+        auto edit = dropAudio(*document->view().current(), 4, at, name, std::move(copy));
+        return edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    };
+    const bool placed = place(0, "Earlier", true) && place(q, "Later", false);
+    check(placed, "place two overlapping audio clips");
+    if (!placed)
+        return;
+    const auto clipsNow = [&] {
+        std::vector<const engine::ClipNode *> out;
+        if (const auto *t = document->view().current()->findTrack(4))
+            for (const auto &c : t->clips)
+                out.push_back(c.get());
+        std::ranges::sort(out, {}, &engine::ClipNode::posTicks);
+        return out;
+    };
+    const bool touchingPlaced = clipsNow().size() == 2 &&
+                                place(clipsNow()[1]->posTicks + clipsNow()[1]->lengthTicks, "Touching", false);
+    check(touchingPlaced && clipsNow().size() == 3 && clipsNow()[0]->lengthTicks == 2 * q && clipsNow()[1]->posTicks == q,
+          "the fixture: two clips overlapping by a beat, a third touching the second");
+    if (!touchingPlaced || clipsNow().size() != 3)
+        return;
+    const auto earlier = clipsNow()[0]->id, later = clipsNow()[1]->id, touching = clipsNow()[2]->id;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "crossfade editor");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.arrangement.waveforms = &document->waveforms();
+    root.setSize(1440, 900);
+    root.arrangement.geometry.scale = 70;
+    root.arrangement.geometry.left = 0;
+    root.frame();
+    commands.activate(root);
+    auto &waveforms = document->waveforms();
+    (void)waveforms.peaks(*clipsNow()[0]->audio);
+    for (int i = 0; i < 2000 && !(waveforms.idle() && waveforms.builds() > 0); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    root.frame();
+    const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
+    const auto node = [&](std::int64_t id) -> const engine::ClipNode & {
+        for (const auto *c : clipsNow())
+            if (c->id == id)
+                return *c;
+        return *clipsNow().front();
+    };
+    const auto undoesInOne = [&](auto &&undoneCheck, auto &&redoneCheck) {
+        const bool wentBack = root.command(AppCommands::Undo);
+        root.frame();
+        const bool wasUndone = undoneCheck();
+        const bool cameAgain = root.command(AppCommands::Redo);
+        root.frame();
+        return wentBack && wasUndone && cameAgain && redoneCheck();
+    };
+    const auto left = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+
+    // Shared across clips: graded by time, then to the pointer; each Done one step of Undo for both clips.
+    root.arrangement.showFadeEditor({earlier, later}, true, 3 * q / 2);
+    auto *editor = root.arrangement.fadeEditorPanel();
+    check(editor && editor->clipCount() == 2 && editor->sharingChooser.getNumItems() == 5 &&
+              editor->sharingChooser.getItemText(1) == "Graded by time" &&
+              editor->sharingChooser.getItemText(2) == "Same share of each clip" &&
+              editor->sharingChooser.getItemText(3) == "To the pointer" && editor->sharingChooser.getItemText(4) == "To the next clip",
+          "Shared across clips offers the five relations of Set Fades");
+    if (editor) {
+        editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+        editor->lengthBox.setText("1", false);
+        editor->lengthBox.onReturnKey();
+        editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync);
+        check(editor->sharing() == clip_edit::FadeRelation::Graded && editor->done(), "Done with the fades graded by time");
+        root.frame();
+        const auto inOf = [&](std::int64_t id) { return fadeHandles(node(id), true).peakTicks; };
+        check(inOf(earlier) == q / 2 && inOf(later) == q && root.undoTitle(false) == "Undo Change Fade" &&
+                  undoesInOne([&] { return inOf(earlier) == 0 && inOf(later) == 0; },
+                              [&] { return inOf(earlier) == q / 2 && inOf(later) == q; }),
+              "graded by time: the earlier clip the smaller fade, both in one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the graded fades");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({earlier, later}, false, 3 * q / 2);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        editor->sharingChooser.setSelectedId(4, juce::sendNotificationSync);
+        check(editor->done(), "Done with the fades out to the pointer");
+        root.frame();
+        const auto outOf = [&](std::int64_t id) { return fadeHandles(node(id), false).peakTicks; };
+        check(outOf(earlier) == q / 2 && outOf(later) == 3 * q / 2 &&
+                  undoesInOne([&] { return outOf(earlier) == 0 && outOf(later) == 0; },
+                              [&] { return outOf(earlier) == q / 2 && outOf(later) == 3 * q / 2; }),
+              "to the pointer: every fade out starts where the pointer is, one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the fades to the pointer");
+        root.frame();
+    }
+    // Each fade side keeps its own "Shared across clips", as its curve and its length (Gemini 2.2). A length typed
+    // on Fade In at the same length, To the pointer chosen on Fade Out, one Done: the fades in take the length
+    // typed, the fades out start at the pointer, one step of Undo.
+    root.arrangement.showFadeEditor({earlier, later}, true, 3 * q / 2);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+        editor->lengthBox.setText("0.25", false);
+        editor->lengthBox.onReturnKey();
+        editor->setSide(false);
+        const bool outOwn = editor->sharing() == clip_edit::FadeRelation::SameLength;
+        editor->sharingChooser.setSelectedId(4, juce::sendNotificationSync); // To the pointer
+        editor->setSide(true);
+        const bool inKept = editor->sharing() == clip_edit::FadeRelation::SameLength &&
+                            editor->lengthBox.getText() == "0.25 beats";
+        editor->setSide(false);
+        check(outOwn && inKept && editor->sharing() == clip_edit::FadeRelation::ToPointer && editor->done(),
+              "each tab shows its own sharing; Done with the same length on Fade In, to the pointer on Fade Out");
+        root.frame();
+        const auto inOf = [&](std::int64_t id) { return fadeHandles(node(id), true).peakTicks; };
+        const auto outOf = [&](std::int64_t id) { return fadeHandles(node(id), false).peakTicks; };
+        const auto sharedApart = [&] {
+            return inOf(earlier) == q / 4 && inOf(later) == q / 4 && outOf(earlier) == q / 2 && outOf(later) == 3 * q / 2;
+        };
+        check(sharedApart() && root.undoTitle(false) == "Undo Change Fade" &&
+                  undoesInOne([&] { return inOf(earlier) == 0 && inOf(later) == 0 && outOf(earlier) == 0 && outOf(later) == 0; },
+                              sharedApart),
+              "the fades in at the length typed, the fades out to the pointer, both in one step of Undo");
+        check(root.command(AppCommands::Undo), "Undo the fades shared apart");
+        root.frame();
+    }
+    // ...and Graded by time chosen on Fade In stays Fade In's when Done is pressed on the Fade Out tab: the fades
+    // out, of their own lengths, are left as they are.
+    {
+        const bool outsGiven =
+            root.submitEdits({fade_edits_detail::setFades(earlier, std::nullopt, q / 4, "Fade"),
+                              fade_edits_detail::setFades(later, std::nullopt, q / 2, "Fade")});
+        root.frame();
+        root.arrangement.showFadeEditor({earlier, later}, true, 3 * q / 2);
+        editor = root.arrangement.fadeEditorPanel();
+        if (outsGiven && editor) {
+            editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+            editor->lengthBox.setText("1", false);
+            editor->lengthBox.onReturnKey();
+            editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync); // Graded by time
+            editor->setSide(false);
+            check(editor->sharing() == clip_edit::FadeRelation::SameLength && editor->done(),
+                  "Graded by time on Fade In, then Done on the Fade Out tab");
+            root.frame();
+            const auto inOf = [&](std::int64_t id) { return fadeHandles(node(id), true).peakTicks; };
+            const auto outOf = [&](std::int64_t id) { return fadeHandles(node(id), false).peakTicks; };
+            check(inOf(earlier) == q / 2 && inOf(later) == q && outOf(earlier) == q / 4 && outOf(later) == q / 2,
+                  "the fades in graded by time; the fades out, never graded, as they were");
+            check(root.command(AppCommands::Undo), "Undo the graded fades in");
+            root.frame();
+        } else {
+            check(false, "give both clips a fade out, then open the editor");
+        }
+        if (outsGiven) {
+            check(root.command(AppCommands::Undo), "take the fades out back");
+            root.frame();
+        }
+    }
+
+    // The Crossfade tab: both curves on one picture over the overlap, both clips' sound behind them.
+    root.arrangement.showFadeEditor({earlier, later}, false);
+    editor = root.arrangement.fadeEditorPanel();
+    check(editor && editor->crossfadeAvailable() && editor->crossfadeTab.isEnabled() && editor->showCrossfade() &&
+              editor->onCrossfade() && !editor->sharingChooser.isEnabled(),
+          "two overlapping clips open the Crossfade tab");
+    if (editor) {
+        const auto window = editor->crossfadeWindow();
+        check(window.begin == q && window.end == 2 * q && editor->crossfadeRamp(true).begin == q &&
+                  editor->crossfadeRamp(true).end == 2 * q && editor->crossfadeRamp(false).begin == q &&
+                  editor->crossfadeRamp(false).end == 2 * q && editor->crossfadeCut() == 3 * q / 2 &&
+                  editor->lengthBox.getText() == "500 ms",
+              "the crossfade fills the overlap and the two meet in its middle");
+        check(editor->equalPowerSwitch.getToggleState() && !editor->linkSwitch.getToggleState() &&
+                  editor->mirrorSwitch.getToggleState() && editor->slideSwitch.getToggleState() &&
+                  editor->crossfadeShape(true) == FadeEditorPanel::crossfadeLaw(true) &&
+                  editor->crossfadeShape(false) == editor->crossfadeShape(true),
+              "equal power, lengths unlinked, mirrored, the cut slid: the sheet's switches");
+        // The sheet's Crossfade strip was its note on this tab: the four switches stand on the tab itself, under
+        // its picture, and only there.
+        const auto curveBottom = juce::roundToInt(editor->curveArea().getBottom());
+        bool onTab = true;
+        for (auto *crossSwitch : {&editor->equalPowerSwitch, &editor->linkSwitch, &editor->mirrorSwitch, &editor->slideSwitch})
+            onTab = onTab && crossSwitch->isVisible() && crossSwitch->getY() > curveBottom &&
+                    crossSwitch->getBottom() < editor->cancel.getY() && crossSwitch->getRight() <= juce::roundToInt(editor->curveArea().getRight());
+        check(onTab && editor->getHeight() == FadeEditorPanel::kHeight,
+              "the crossfade switches stand under the Crossfade tab's picture, inside the panel");
+        editor->setSide(true);
+        bool hidden = true;
+        for (auto *crossSwitch : {&editor->equalPowerSwitch, &editor->linkSwitch, &editor->mirrorSwitch, &editor->slideSwitch})
+            hidden = hidden && !crossSwitch->isVisible();
+        check(hidden && editor->showCrossfade(), "the Fade In tab shows none of them; back on the Crossfade tab");
+        const auto area = editor->curveArea();
+        const auto at = [&](float u) { return area.getX() + area.getWidth() * u; };
+        const auto inEarly = editor->soundAt(at(.05f), true), inLate = editor->soundAt(at(.95f), true);
+        const auto outEarly = editor->soundAt(at(.05f), false), outLate = editor->soundAt(at(.95f), false);
+        check(inEarly && inLate && outEarly && outLate && *inLate > *inEarly + .1f && *outEarly > *outLate + .1f,
+              "the two clips' sound behind the curves: the later rising, the earlier falling");
+        check(editor->crossfadeLineY(true, at(.1f)) > editor->crossfadeLineY(false, at(.1f)) + 50.f &&
+                  editor->crossfadeLineY(true, at(.9f)) < editor->crossfadeLineY(false, at(.9f)) - 50.f,
+              "the fade in rises across the picture as the fade out falls");
+        check(editor->done(), "Done makes the crossfade");
+        root.frame();
+        const auto outHandles = fadeHandles(node(earlier), false), inHandles = fadeHandles(node(later), true);
+        check(outHandles.peakTicks == q && outHandles.zeroTicks == 0 && inHandles.peakTicks == q && inHandles.zeroTicks == 0 &&
+                  node(earlier).fadeOutCurve == 3 && node(later).fadeInCurve == 3 &&
+                  root.undoTitle(false) == "Undo Change Crossfade" &&
+                  undoesInOne([&] { return fadeHandles(node(earlier), false).peakTicks == 0 &&
+                                           fadeHandles(node(later), true).peakTicks == 0; },
+                              [&] { return fadeHandles(node(earlier), false).peakTicks == q &&
+                                           fadeHandles(node(later), true).peakTicks == q; }),
+              "the earlier fades out as the later fades in over the overlap, equal power, one step of Undo");
+    }
+    // Shorter, linked, and slid: the cut moves inside the overlap; Escape puts a slide back.
+    const auto made = head();
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        check(editor->done() && head() == made, "Done on the crossfade as it is writes nothing");
+        editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+        editor->linkSwitch.onClick();
+        editor->lengthBox.setText("250", false);
+        editor->lengthBox.onReturnKey();
+        check(editor->crossfadeRamp(true).end - editor->crossfadeRamp(true).begin == q / 2 &&
+                  editor->crossfadeRamp(false).end - editor->crossfadeRamp(false).begin == q / 2 &&
+                  editor->lengthBox.getText() == "250 ms",
+              "linked, a length typed sets both curves");
+        const auto area = editor->curveArea();
+        const juce::Point<float> grab{area.getX() + area.getWidth() * .05f, area.getCentreY()};
+        const juce::Point<float> slid{grab.x + area.getWidth() * .1f, grab.y};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, slid, left));
+        check(std::abs(editor->crossfadeCut() - (3 * q / 2 + q / 10)) <= q / 100 &&
+                  editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && editor->crossfadeCut() == 3 * q / 2,
+              "a drag across the picture slides the cut; Escape puts it back");
+        editor->mouseUp(dragAt(*editor, grab, slid));
+        const juce::Point<float> farther{grab.x + area.getWidth() * .9f, grab.y};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, farther, left));
+        editor->mouseUp(dragAt(*editor, grab, farther));
+        check(editor->crossfadeCut() == 2 * q - q / 4 && editor->crossfadeRamp(true).end == 2 * q,
+              "the cut stops where the crossfade reaches the end of the overlap");
+        editor->mouseDown(pressAt(*editor, farther, left));
+        editor->mouseDrag(dragAt(*editor, farther, slid, left));
+        editor->mouseUp(dragAt(*editor, farther, slid));
+        const auto cut = editor->crossfadeCut();
+        check(editor->done(), "Done writes the shorter crossfade, slid");
+        root.frame();
+        const auto outHandles = fadeHandles(node(earlier), false), inHandles = fadeHandles(node(later), true);
+        const auto closeTo = [](std::int64_t one, std::int64_t other) { return std::abs(one - other) <= 2; };
+        check(closeTo(2 * q - outHandles.peakTicks, cut - q / 4) && closeTo(2 * q - outHandles.zeroTicks, cut + q / 4) &&
+                  closeTo(q + inHandles.zeroTicks, cut - q / 4) && closeTo(q + inHandles.peakTicks, cut + q / 4) &&
+                  cut < 3 * q / 2 &&
+                  undoesInOne([&] { return fadeHandles(node(later), true).peakTicks == q; },
+                              [&] { return fadeHandles(node(later), true).peakTicks == q / 2; }),
+              "both ramps sit around the cut where it was slid, one step of Undo");
+    }
+    // Equal gain, mirrored: one curve drawn, the other follows; then each alone.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        editor->equalPowerSwitch.setToggleState(false, juce::dontSendNotification);
+        editor->equalPowerSwitch.onClick();
+        check(editor->crossfadeShape(true) == FadeEditorPanel::crossfadeLaw(false) &&
+                  editor->crossfadeShape(false) == FadeEditorPanel::crossfadeLaw(false),
+              "equal gain: both curves straight");
+        const auto inRamp = editor->crossfadeRamp(true);
+        const auto window = editor->crossfadeWindow();
+        const auto area = editor->curveArea();
+        const float x = area.getX() + area.getWidth() * static_cast<float>(inRamp.begin + (inRamp.end - inRamp.begin) / 4 - window.begin) /
+                                          static_cast<float>(window.end - window.begin);
+        const juce::Point<float> onIn{x, editor->crossfadeLineY(true, x)};
+        editor->mouseDown(pressAt(*editor, onIn, left));
+        editor->mouseDrag(dragAt(*editor, onIn, {onIn.x, onIn.y + 30.f}, left));
+        editor->mouseUp(dragAt(*editor, onIn, {onIn.x, onIn.y + 30.f}));
+        check(editor->crossfadeShape(true).size() == 3 && editor->crossfadeShape(false) == editor->crossfadeShape(true),
+              "mirrored: a point added to the fade in is the fade out's too");
+        const auto mirrored = editor->crossfadeShape(true);
+        editor->mirrorSwitch.setToggleState(false, juce::dontSendNotification);
+        editor->mirrorSwitch.onClick();
+        const auto outRamp = editor->crossfadeRamp(false);
+        const float outX = area.getX() + area.getWidth() * static_cast<float>(outRamp.begin + (outRamp.end - outRamp.begin) / 4 - window.begin) /
+                                             static_cast<float>(window.end - window.begin);
+        const juce::Point<float> onOut{outX, editor->crossfadeLineY(false, outX)};
+        editor->mouseDown(pressAt(*editor, onOut, left));
+        editor->mouseUp(pressAt(*editor, onOut, left));
+        check(editor->shape() == editor->crossfadeShape(false) && editor->crossfadeShape(false).size() == 4 &&
+                  editor->crossfadeShape(true) == mirrored,
+              "not mirrored: a point added to the fade out leaves the fade in as it is");
+        check(editor->done(), "Done writes both curves");
+        root.frame();
+        const auto inShape = node(later).manualFadeShapes, outShape = node(earlier).manualFadeShapes;
+        check(inShape && outShape && (*inShape)[0] == mirrored && (*outShape)[1] == editor->crossfadeShape(false) &&
+                  node(later).fadeInCurve == 1 && node(earlier).fadeOutCurve == 1 &&
+                  undoesInOne([&] { return node(later).fadeInCurve == 3 && node(earlier).fadeOutCurve == 3; },
+                              [&] { return node(later).fadeInCurve == 1 && node(earlier).fadeOutCurve == 1; }),
+              "equal gain and both curves written to the two clips, one step of Undo");
+    }
+    // Never longer than the overlap.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        editor->lengthBox.setText("5000", false);
+        editor->lengthBox.onReturnKey();
+        const auto window = editor->crossfadeWindow();
+        check(editor->crossfadeRamp(true).begin == window.begin && editor->crossfadeRamp(true).end == window.end &&
+                  editor->lengthBox.getText() == "500 ms",
+              "a crossfade typed longer than the overlap fills the overlap and no more");
+    }
+    // Leaving the Length box as it was types no length: two fade ins of different lengths stay as they are.
+    check(root.submitEdits({fade_edits_detail::setFades(earlier, q / 4, std::nullopt, "Fade")}), "a short fade in on the earlier clip");
+    root.frame();
+    const auto laterIn = fadeHandles(node(later), true);
+    const auto beforeFocus = head();
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto shown = editor->lengthBox.getText();
+        editor->lengthBox.onFocusLost();
+        check(editor->lengthBox.getText() == shown && editor->done() && head() == beforeFocus &&
+                  fadeHandles(node(earlier), true).peakTicks == q / 4 && fadeHandles(node(later), true) == laterIn,
+              "entering and leaving the Length box types nothing: Done writes nothing");
+        check(editor->showCrossfade(), "the Crossfade tab");
+        editor->lengthBox.onFocusLost();
+        check(editor->done() && head() == beforeFocus, "nor on the Crossfade tab: Done on the crossfade as it is writes nothing");
+    }
+    // A crossfade whose fade out is centred elsewhere than its fade in: each ramp is drawn and kept where it is.
+    check(root.submitEdits({fade_edits_detail::setFades(earlier, std::nullopt, 3 * q / 4, "Fade", std::nullopt, std::nullopt,
+                                                        std::nullopt, std::int64_t{0}),
+                            fade_edits_detail::setFades(later, q, std::nullopt, "Fade", std::nullopt, std::nullopt,
+                                                        std::int64_t{0})}),
+          "the earlier clip's fade out over the last three quarters of the overlap, the later's fade in over all of it");
+    root.frame();
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        check(editor->crossfadeRamp(true).begin == q && editor->crossfadeRamp(true).end == 2 * q &&
+                  editor->crossfadeRamp(false).begin == 5 * q / 4 && editor->crossfadeRamp(false).end == 2 * q,
+              "each ramp of the crossfade is drawn where the clips have it");
+        const auto beforeSlide = head();
+        const auto area = editor->curveArea();
+        const juce::Point<float> grab{area.getCentreX(), area.getBottom() - 10.f};
+        const juce::Point<float> slid{grab.x + area.getWidth() * .1f, grab.y};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, slid, left));
+        check(editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "Escape puts back the slide");
+        editor->mouseUp(dragAt(*editor, grab, slid));
+        check(editor->done() && head() == beforeSlide, "a slide put back with Escape leaves nothing for Done to write");
+        const bool wasPower = editor->equalPowerSwitch.getToggleState();
+        const auto oldCurve = node(later).fadeInCurve;
+        editor->equalPowerSwitch.setToggleState(!wasPower, juce::dontSendNotification);
+        editor->equalPowerSwitch.onClick();
+        check(editor->done(), "Done with the other law");
+        root.frame();
+        const auto newCurve = wasPower ? 1 : 3;
+        const auto placedAsBefore = [&] {
+            const auto outSide = fadeHandles(node(earlier), false), inSide = fadeHandles(node(later), true);
+            return outSide.peakTicks == 3 * q / 4 && outSide.zeroTicks == 0 && inSide.peakTicks == q && inSide.zeroTicks == 0;
+        };
+        check(placedAsBefore() && node(later).fadeInCurve == newCurve && node(earlier).fadeOutCurve == newCurve &&
+                  undoesInOne([&] { return placedAsBefore() && node(later).fadeInCurve == oldCurve; },
+                              [&] { return placedAsBefore() && node(later).fadeInCurve == newCurve; }),
+              "a new law leaves both ramps where they were, one step of Undo");
+    }
+    // A click on a curve's flat stretch, outside its ramp, adds no point there.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+        editor->linkSwitch.onClick();
+        editor->lengthBox.setText("250", false);
+        editor->lengthBox.onReturnKey();
+        const auto window = editor->crossfadeWindow();
+        const auto inRamp = editor->crossfadeRamp(true);
+        const auto area = editor->curveArea();
+        const float flatX = area.getX() + area.getWidth() * static_cast<float>(inRamp.begin - window.begin) /
+                                               static_cast<float>(2 * (window.end - window.begin));
+        const auto before = editor->crossfadeShape(true);
+        const juce::Point<float> onFlat{flatX, editor->crossfadeLineY(true, flatX)};
+        editor->mouseDown(pressAt(*editor, onFlat, left));
+        editor->mouseUp(pressAt(*editor, onFlat, left));
+        const auto &after = editor->crossfadeShape(true);
+        bool increasing = true;
+        for (std::size_t i = 1; i < after.size(); ++i)
+            increasing = increasing && after[i].position > after[i - 1].position;
+        check(inRamp.begin - window.begin >= q / 8 && editor->crossfadeLineY(true, flatX) > area.getBottom() - 12.f &&
+                  after == before && increasing,
+              "a click on the flat stretch before the fade in's ramp adds no point");
+        check(editor->done(), "Done takes the curves as they are");
+        root.frame();
+    }
+    // Done writes nothing when nothing changed (Gemini A3.1): the length the crossfade has, typed again; a
+    // minus sign, which is no length; a press on a curve's point that slips by two pixels (the shared drag
+    // threshold). The crossfade is touched by none of them.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        const auto unchanged = head();
+        const auto shown = editor->lengthBox.getText();
+        editor->lengthBox.setText(shown.upToFirstOccurrenceOf(" ", false, false), false);
+        editor->lengthBox.onReturnKey();
+        const auto inRampBefore = editor->crossfadeRamp(true);
+        editor->lengthBox.setText("-100", false);
+        editor->lengthBox.onReturnKey();
+        check(editor->lengthBox.getText() == shown && editor->crossfadeRamp(true).begin == inRampBefore.begin &&
+                  editor->crossfadeRamp(true).end == inRampBefore.end,
+              "a minus sign is no length: the crossfade keeps its own");
+        const auto curveIn = editor->crossfadeShape(true);
+        const auto grip = editor->crossfadePoint(true, curveIn[curveIn.size() / 2]);
+        editor->mouseDown(pressAt(*editor, grip, left));
+        editor->mouseDrag(dragAt(*editor, grip, grip + juce::Point<float>{2.f, 0.f}, left));
+        editor->mouseUp(dragAt(*editor, grip, grip + juce::Point<float>{2.f, 0.f}));
+        check(editor->crossfadeShape(true) == curveIn && editor->done() && head() == unchanged,
+              "the length typed again, a minus sign and a slipped press change nothing: Done writes nothing");
+    }
+    // Done keeps every tab's edits (Gemini A1.1): a curve chosen on the Fade In tab is written although Done is
+    // pressed on the Crossfade tab, and the crossfade, untouched, is not.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        const auto earlierOut = fadeHandles(node(earlier), false);
+        const auto earlierOutCurve = node(earlier).fadeOutCurve;
+        editor->setShape(FadeEditorPanel::preset(2));
+        check(editor->showCrossfade() && editor->done(), "a Fade In curve chosen, then Done on the Crossfade tab");
+        root.frame();
+        const auto shapes = node(later).manualFadeShapes;
+        const auto earlierShapes = node(earlier).manualFadeShapes;
+        check(head() == before + 2 && shapes && (*shapes)[0] == FadeEditorPanel::preset(2) && earlierShapes &&
+                  (*earlierShapes)[0] == FadeEditorPanel::preset(2) &&
+                  fadeHandles(node(earlier), false).peakTicks == earlierOut.peakTicks &&
+                  node(earlier).fadeOutCurve == earlierOutCurve && root.undoTitle(false) == "Undo Change Fade Shape",
+              "the Fade In tab's curve is written to both clips' fades in, one op each; the untouched crossfade is not");
+        check(root.command(AppCommands::Undo), "take the curve back");
+        root.frame();
+    }
+    // ...and the Crossfade tab's edits are written although Done is pressed on the Fade In tab.
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        const auto before = head();
+        const bool wasPower = editor->equalPowerSwitch.getToggleState();
+        editor->equalPowerSwitch.setToggleState(!wasPower, juce::dontSendNotification);
+        editor->equalPowerSwitch.onClick();
+        editor->setSide(true);
+        check(editor->done(), "the law changed on the Crossfade tab, then Done on the Fade In tab");
+        root.frame();
+        const auto law = wasPower ? 1 : 3;
+        check(head() > before && node(earlier).fadeOutCurve == law && node(later).fadeInCurve == law &&
+                  root.undoTitle(false) == "Undo Change Crossfade",
+              "the Crossfade tab's edit is written from the Fade In tab");
+        check(root.command(AppCommands::Undo), "take the law back");
+        root.frame();
+        check(node(earlier).fadeOutCurve != law && node(later).fadeInCurve != law, "one Undo takes the crossfade back");
+    }
+    // A curve chosen is given to every selected clip whose curve differs, even when it is the one the first
+    // clip already plays, and to none whose curve is already that one (Gemini A1.1).
+    {
+        auto fadeIn = fade_edits_detail::setFades(touching, q / 4, std::nullopt, "Fade");
+        fadeIn.payload["in"]["shape"] = clip_fade_shapes::payload(FadeEditorPanel::preset(1));
+        check(document->ops().submit(std::move(fadeIn)).ok && document->synchronise(),
+              "give the touching clip a fade in on the Equal power tile's curve");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({touching, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        check(editor->shape() == FadeEditorPanel::preset(1), "the editor shows the first clip's curve");
+        editor->mouseDown(pressAt(*editor, editor->tileArea(1).getCentre(), left));
+        editor->mouseUp(pressAt(*editor, editor->tileArea(1).getCentre(), left));
+        check(editor->done(), "Done after choosing the curve the first clip already has");
+        root.frame();
+        const auto laterShapes = node(later).manualFadeShapes;
+        check(head() == before + 1 && laterShapes && (*laterShapes)[0] == FadeEditorPanel::preset(1),
+              "the other clip, whose curve differed, takes it; the first, already equal, is written nothing (one op)");
+        check(root.command(AppCommands::Undo), "take it back");
+        root.frame();
+    }
+    // The review of 4 December: Escape takes back a curve's "chosen" mark with the drag (C1); on the Crossfade
+    // tab the sharing chosen gives no fade side a length (C0); an untouched crossfade that differs from the
+    // editor's own reading of it is not rewritten (C2); the crossfade's sides win over a fade tab's edit of the
+    // same side (C3); a fade and a crossfade that would overlap on one clip are refused (C4); a slide dragged
+    // back to its start writes nothing (C5).
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        const auto area = editor->curveArea();
+        const juce::Point<float> onLine{area.getX() + area.getWidth() * .5f, editor->lineY(area.getX() + area.getWidth() * .5f)};
+        editor->mouseDown(pressAt(*editor, onLine, left));
+        editor->mouseDrag(dragAt(*editor, onLine, onLine + juce::Point<float>{20.f, 30.f}, left));
+        const bool put = editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        editor->mouseUp(dragAt(*editor, onLine, onLine + juce::Point<float>{20.f, 30.f}));
+        check(put && editor->done() && head() == before,
+              "a point added and dragged, then Escape: Done writes nothing to any clip");
+    }
+    {
+        // A sharing chosen on the Fade In tab is that tab's, written by Done on any tab at the first clip's own
+        // fade-in length, never the crossfade's (C0; Gemini 2.2): Done on the Crossfade tab writes what Done on
+        // the Fade In tab writes, and no fade out.
+        const auto fadesNow = [&] {
+            return std::array{fadeHandles(node(earlier), true), fadeHandles(node(later), true),
+                              fadeHandles(node(earlier), false), fadeHandles(node(later), false)};
+        };
+        const auto fadesBefore = fadesNow();
+        const auto onFadeIn = head();
+        root.arrangement.showFadeEditor({earlier, later}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        bool doneOnFadeIn = false;
+        if (editor) {
+            editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync); // Graded by time
+            doneOnFadeIn = editor->done();
+        }
+        root.frame();
+        const bool wroteOnFadeIn = head() != onFadeIn;
+        const auto titleOnFadeIn = root.undoTitle(false);
+        const auto gradedOnFadeIn = fadesNow();
+        if (wroteOnFadeIn) {
+            check(root.command(AppCommands::Undo), "take the graded fades in back");
+            root.frame();
+        }
+        check(fadesNow() == fadesBefore, "one Undo takes back what Done on the Fade In tab wrote");
+        const auto onCrossfade = head();
+        root.arrangement.showFadeEditor({earlier, later}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        bool doneOnCrossfade = false;
+        if (editor) {
+            editor->sharingChooser.setSelectedId(2, juce::sendNotificationSync);
+            doneOnCrossfade = editor->showCrossfade() && editor->done();
+        }
+        root.frame();
+        const auto gradedOnCrossfade = fadesNow();
+        // What the two Dones write is the Fade In tab's sharing at the first clip's own fade-in length (whatever
+        // the clips' fades then make of it); the claim is that both tabs write the same. (The journal's head after
+        // an Undo and a new edit says nothing of how many ops were written: Undo's history branches.)
+        check(doneOnFadeIn == doneOnCrossfade,
+              "a sharing chosen on Fade In: Done on the Crossfade tab answers as Done on the Fade In tab");
+        check((head() != onCrossfade) == wroteOnFadeIn && (!wroteOnFadeIn || root.undoTitle(false) == titleOnFadeIn),
+              "...writing the same step of Undo");
+        check(gradedOnCrossfade == gradedOnFadeIn, "...and the same fades");
+        if (head() != onCrossfade) {
+            check(root.command(AppCommands::Undo), "take them back again");
+            root.frame();
+        }
+    }
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor && editor->showCrossfade()) {
+        const auto before = head();
+        const auto start = editor->crossfadeCut();
+        const auto area = editor->curveArea();
+        // Pressed away from both curves (Slide the cut is on): the slide moves the cut, then comes back.
+        const juce::Point<float> grab{area.getX() + 6.f, area.getCentreY()};
+        editor->mouseDown(pressAt(*editor, grab, left));
+        editor->mouseDrag(dragAt(*editor, grab, grab + juce::Point<float>{60.f, 0.f}, left));
+        const bool slid = editor->crossfadeCut() != start;
+        editor->mouseDrag(dragAt(*editor, grab, grab, left));
+        editor->mouseUp(dragAt(*editor, grab, grab));
+        check(slid && editor->crossfadeCut() == start && editor->done() && head() == before,
+              "a slide dragged away and back to its start puts the cut back, and Done writes nothing");
+    }
+    {
+        // The earlier clip's half of the crossfade on equal gain, the later's on equal power: the editor reads
+        // one law, and an untouched Done leaves both as they are.
+        auto out = fade_edits_detail::setFades(earlier, std::nullopt, std::nullopt, "Law");
+        out.payload["out"] = {{"curve", 1}};
+        check(document->ops().submit(std::move(out)).ok && document->synchronise(), "put the earlier clip's fade out on equal gain");
+        root.frame();
+        root.arrangement.showFadeEditor({earlier, later}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        const auto before = head();
+        check(editor && editor->showCrossfade() && editor->done() && head() == before && node(earlier).fadeOutCurve == 1,
+              "an untouched crossfade unlike the editor's reading of it is not rewritten");
+        check(root.command(AppCommands::Undo), "take the equal gain back");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({earlier, later}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        const auto earlierOut = node(earlier).manualFadeShapes ? (*node(earlier).manualFadeShapes)[1] : engine::FadeShape{};
+        editor->setSide(false);
+        editor->setShape(FadeEditorPanel::preset(5)); // a Fade Out curve for the earlier clip's crossfade side
+        check(editor->showCrossfade(), "on to the Crossfade tab");
+        editor->mirrorSwitch.setToggleState(false, juce::dontSendNotification);
+        editor->mirrorSwitch.onClick();
+        editor->setShape(FadeEditorPanel::preset(4));
+        check(editor->done(), "Done with a Fade Out curve and a crossfade edit");
+        root.frame();
+        const auto earlierNow = node(earlier).manualFadeShapes ? (*node(earlier).manualFadeShapes)[1] : engine::FadeShape{};
+        check(head() > before && earlierNow != FadeEditorPanel::preset(5) && earlierNow == earlierOut,
+              "the crossfade's side is the crossfade's: the Fade Out tab's curve does not replace it");
+        check(root.command(AppCommands::Undo), "take the crossfade edit back");
+        root.frame();
+    }
+    root.arrangement.showFadeEditor({earlier, later}, false);
+    editor = root.arrangement.fadeEditorPanel();
+    if (editor) {
+        const auto before = head();
+        editor->lengthUnit.setSelectedId(2, juce::sendNotificationSync);
+        editor->lengthBox.setText("1.25", false);
+        editor->lengthBox.onReturnKey();
+        check(editor->showCrossfade(), "on to the Crossfade tab");
+        editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+        editor->linkSwitch.onClick();
+        editor->lengthBox.setText("1", false);
+        editor->lengthBox.onReturnKey();
+        check(!editor->done() && head() == before,
+              "a fade out and a crossfade that would overlap on the later clip are refused, nothing written");
+    }
+    // The room is the engine's: a crossfade never reaches past where a clip's audio ends.
+    const auto placeLong = [&](std::int64_t at, std::int64_t length, const char *name) {
+        auto copy = imported;
+        copy.media = OpRequest{};
+        auto edit = dropAudio(*document->view().current(), 4, at, name, std::move(copy));
+        for (auto &op : edit.ops)
+            if (op.opType == "clip.create")
+                op.payload["length"] = length;
+        return edit.refusal.empty() && document->ops().submit(std::move(edit.ops)).ok && document->synchronise();
+    };
+    const bool longPlaced = placeLong(8 * q, 4 * q, "Long") && placeLong(9 * q, 2 * q, "After");
+    check(longPlaced && clipsNow().size() == 5 && clipsNow()[3]->lengthTicks == 4 * q,
+          "a clip placed twice as long as its audio, and one starting a beat into it");
+    if (longPlaced && clipsNow().size() == 5) {
+        root.frame();
+        const auto longer = clipsNow()[3]->id, after = clipsNow()[4]->id;
+        root.arrangement.showFadeEditor({longer, after}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            const auto window = editor->crossfadeWindow();
+            check(window.begin == 9 * q && std::abs(window.end - 10 * q) <= 2,
+                  "the overlap left to crossfade ends where the long clip's audio ends");
+            check(editor->done(), "Done makes the crossfade");
+            root.frame();
+            const auto outSide = fadeHandles(node(longer), false), inSide = fadeHandles(node(after), true);
+            check(12 * q - outSide.zeroTicks <= 10 * q + 2 && 12 * q - outSide.peakTicks == 9 * q && inSide.zeroTicks == 0 &&
+                      std::abs(inSide.peakTicks - q) <= 2,
+                  "the crossfade ends where the audio does, not past it");
+        }
+    }
+    // Two overlapping clips with no crossfade yet: a Fade In curve chosen, then Done on the Crossfade tab,
+    // writes the fades in and makes no crossfade nobody asked for (Gemini A1.1).
+    if (place(30 * q, "First of a pair", false) && place(31 * q, "Second of a pair", false)) {
+        const auto pairFirst = clipsNow()[clipsNow().size() - 2]->id, pairSecond = clipsNow().back()->id;
+        for (const auto id : {pairFirst, pairSecond})
+            check(document->ops().submit(fade_edits_detail::setFades(id, q / 4, std::nullopt, "Fade")).ok &&
+                      document->synchronise(),
+                  "a short fade in on each clip of the new pair");
+        root.frame();
+        root.arrangement.showFadeEditor({pairFirst, pairSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            const auto before = head();
+            editor->setShape(FadeEditorPanel::preset(2));
+            check(editor->showCrossfade() && editor->crossfadeAvailable() && editor->done(),
+                  "a Fade In curve, then Done on the Crossfade tab of a pair with no crossfade");
+            root.frame();
+            const auto firstShapes = node(pairFirst).manualFadeShapes, secondShapes = node(pairSecond).manualFadeShapes;
+            check(head() == before + 2 && fadeHandles(node(pairFirst), false).peakTicks == 0 &&
+                      fadeHandles(node(pairSecond), true).peakTicks == q / 4 && firstShapes && secondShapes &&
+                      (*firstShapes)[0] == FadeEditorPanel::preset(2) && (*secondShapes)[0] == FadeEditorPanel::preset(2),
+                  "the two fades in take the curve, and no crossfade is made");
+        }
+    }
+    // A switch clicked that changes nothing writes nothing (the review of 4 December, 1): a pair whose fades lie
+    // inside the overlap on the Arrangement's own curve (4), which the editor reads as equal power. Link lengths
+    // with the lengths already equal, Equal power off and on again, Mirror off and on again: Done, no step.
+    if (place(40 * q, "First of a smooth pair", false) && place(41 * q, "Second of a smooth pair", false)) {
+        const auto smoothFirst = clipsNow()[clipsNow().size() - 2]->id, smoothSecond = clipsNow().back()->id;
+        auto fadeOut = fade_edits_detail::setFades(smoothFirst, std::nullopt, q / 2, "Fade");
+        fadeOut.payload["out"]["curve"] = 4;
+        auto fadeIn = fade_edits_detail::setFades(smoothSecond, q / 2, std::nullopt, "Fade");
+        fadeIn.payload["in"]["curve"] = 4;
+        const bool smoothFaded = root.submitEdits({std::move(fadeOut), std::move(fadeIn)});
+        root.frame();
+        check(smoothFaded && node(smoothFirst).fadeOutCurve == 4 && node(smoothSecond).fadeInCurve == 4,
+              "the smooth pair: half a beat of fade out and of fade in on curve 4, both inside the overlap");
+        const auto unchanged = head();
+        const auto smoothAsItWas = [&] {
+            return head() == unchanged && node(smoothFirst).fadeOutCurve == 4 && node(smoothSecond).fadeInCurve == 4 &&
+                   fadeHandles(node(smoothFirst), false).peakTicks == q / 2 &&
+                   fadeHandles(node(smoothSecond), true).peakTicks == q / 2;
+        };
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            check(editor->equalPowerSwitch.getToggleState() &&
+                      editor->crossfadeRamp(true).end - editor->crossfadeRamp(true).begin == q / 2 &&
+                      editor->crossfadeRamp(false).end - editor->crossfadeRamp(false).begin == q / 2,
+                  "the editor reads the smooth pair's crossfade: equal power, both ramps half a beat");
+            editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+            editor->linkSwitch.onClick();
+            check(editor->done() && smoothAsItWas(), "Link lengths with the lengths already equal, then Done: nothing written");
+        }
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            for (const bool power : {false, true}) {
+                editor->equalPowerSwitch.setToggleState(power, juce::dontSendNotification);
+                editor->equalPowerSwitch.onClick();
+            }
+            check(editor->done() && smoothAsItWas(), "Equal power off and on again, then Done: nothing written");
+        }
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            for (const bool mirrored : {false, true}) {
+                editor->mirrorSwitch.setToggleState(mirrored, juce::dontSendNotification);
+                editor->mirrorSwitch.onClick();
+            }
+            check(editor->done() && smoothAsItWas(), "Mirror off and on again, then Done: nothing written");
+        }
+        // A drag that ends where it began changes nothing and marks nothing chosen (Gemini 2.1): a point of the
+        // crossfade, and of one clip's own fade in, dragged away and back to where it was pressed (the screen's
+        // float y would give its level back only to about 1e-9); an Alt-bend up and back on a clip with no fade
+        // in, which Done would otherwise refuse as a curve chosen for no fade.
+        const auto awayAndBack = [&](juce::Point<float> grip, juce::ModifierKeys mods) {
+            editor->mouseDown(pressAt(*editor, grip, mods));
+            editor->mouseDrag(dragAt(*editor, grip, grip + juce::Point<float>{12.f, -30.f}, mods));
+            const auto away = editor->shape();
+            editor->mouseDrag(dragAt(*editor, grip, grip, mods));
+            editor->mouseUp(dragAt(*editor, grip, grip));
+            return away;
+        };
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            const auto curveIn = editor->crossfadeShape(true);
+            const auto away = awayAndBack(editor->crossfadePoint(true, curveIn[3]), left);
+            check(away != curveIn && editor->crossfadeShape(true) == curveIn && editor->done() && smoothAsItWas(),
+                  "a crossfade point dragged away and back: the curve as it was, Done writes nothing");
+        }
+        root.arrangement.showFadeEditor({smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            const auto curveIn = editor->shape();
+            const auto away = curveIn.size() > 4 ? awayAndBack(editor->pointOnScreen(curveIn[4]), left) : curveIn;
+            check(curveIn.size() > 4 && away != curveIn && editor->shape() == curveIn && editor->done() && smoothAsItWas(),
+                  "one clip's fade-in point dragged away and back: the curve as it was, Done writes nothing");
+        }
+        root.arrangement.showFadeEditor({smoothFirst}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            const auto curveIn = editor->shape();
+            const auto area = editor->curveArea();
+            // Off any point the curve may have (a curve of points has one at the middle): a stretch to bend.
+            const float middleX = area.getX() + area.getWidth() * .45f;
+            const auto away = awayAndBack({middleX, editor->lineY(middleX)}, left.withFlags(juce::ModifierKeys::altModifier));
+            check(fadeHandles(node(smoothFirst), true).peakTicks == 0 && away != curveIn && editor->shape() == curveIn &&
+                      editor->done() && smoothAsItWas(),
+                  "an Alt-bend up and back on a clip with no fade in: nothing chosen, Done closes and writes nothing");
+        }
+    } else {
+        check(false, "place the smooth pair");
+    }
+    // Clips that only touch: the tab says so, and Done makes nothing.
+    const auto beforeTouching = head();
+    root.arrangement.showFadeEditor({later, touching}, true);
+    editor = root.arrangement.fadeEditorPanel();
+    check(editor && !editor->crossfadeAvailable() && editor->crossfadeOnlyTouches() && editor->showCrossfade() &&
+              !editor->done() && head() == beforeTouching,
+          "clips that only touch are never crossfaded");
     commands.detach(root);
 }
 
@@ -41846,6 +43798,9 @@ int main(int argc, char **argv) {
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
     trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
+    trace("clipVolumeCurveShaping", [&] { clipVolumeCurveShaping(commands, temp.path()); });
+    trace("clipVolumeCurveManyClips", [&] { clipVolumeCurveManyClips(commands, temp.path()); });
+    trace("fadeEditorCrossfades", [&] { fadeEditorCrossfades(commands, temp.path()); });
     trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
     trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });
