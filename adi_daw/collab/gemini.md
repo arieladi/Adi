@@ -4,6 +4,94 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-04 — Pre-landing adversarial review (read-only): `land/basics-1204b` (`2ed0d944c`) against `origin/land/basics-1204a` (`69d98cf3c`)
+
+*Reviewed heads (read-only on code):*
+- **Target (`origin/land/basics-1204b`):** `2ed0d944c4a6af3d4dea9909b19dfbfec283c327` (`2ed0d944c`, 10 files vs `origin/land/basics-1204a`, +4523 / -191; merges `basics/fades-finish-chain` `071242149` with `72a34a58` from `land/basics-1204a`, plus `win`'s `b559ad416`, `1ddef9ab9`, `2ed0d944c`).
+- **Baseline (`origin/land/basics-1204a`):** `69d98cf3ca67d8b3257e1820bee9593a9eba82a7` (`69d98cf3c`, 1 commit ahead of the `72a34a58` parent merged by `8bc76e36`).
+- **Design sheets checked:** `adi_daw/collab/window/design/proposals/fades-1.html` and `fades-3.html`.
+
+*Build & test check (Ubuntu 24.04, GCC 13.3.0, Clang 14.0.6, Ninja, Debug, `-DADI_WERROR=ON`, headless):*
+- **Validators:** All **6/6 Python validators passed** (`validate_ci.py`, `validate_ops.py`, `validate_parity.py`, `validate_pd.py`, `validate_schema.py`, `validate_starter_drums.py`).
+- **Headless suites compiled & run on `2ed0d944c` (`-DADI_WERROR=ON`, zero warnings):** **6/6 passed** (`adi_store_tests` `4.30 s`, `adi_tracked_render_queue_tests` `1.98 s`, `adi_automation_splice_store_tests` `10.75 s`, `adi_export_destination_tests` `0.55 s`, `adi_ui_document_tests` `101.74 s`, `adi_clip_envelopes_tests` `0.21 s`).
+- **Non-JUCE headers (`fade_presets.hpp`, `fade_edits.hpp`, `waveform.hpp`):** Compiled cleanly under both `g++` and `clang++` (`-std=c++20 -Wall -Wextra -Wpedantic -Wswitch-enum -Wshadow -Werror`, zero warnings), plus adversarial `FadePresets::load()` JSON probe executed live.
+- **Could not build:** JUCE window targets (`adi_app`, `adi_ui_shell_tests`, `adi_ui_shared_analysis_tests`) because this Linux VM lacks `libasound2-dev`/`libxrandr-dev`/`libgl-dev`; `src/juce/*` and `tests/test_ui_shell.cpp` were audited by static inspection (including MSVC `/W4 /WX` and Apple clang FMA checks).
+
+---
+
+### 1. Previous Section A findings & `#867` Arrangement merge integrity (`8bc76e36`)
+
+**Confirmed fixed from previous Section A (`cf195cd94`):**
+- **A1.1** (`Done` keeps all tabs' edits and gives a chosen curve to every clip that differs): fixed in `ba74e33c` (`src/juce/ui_arrangement.cpp:2580-2634, 3053-3244`).
+- **A1.2** (`movedPastSlop` on `fadeDrag_`, `dragCurve` `Kind::Point`/`Kind::Bend`, and `FadeEditorPanel::mouseDrag`): fixed (`src/juce/ui_arrangement.cpp:2991-2993, 8702, 8721, 10148`).
+- **A1.3** (fade presets unreadable/partly unreadable/newer-version protection + taken-name asking): fixed in `9b5521c7` (`src/adi/ui/fade_presets.hpp:56-105`, `src/juce/ui_main.cpp:1060-1101`, `src/juce/ui_arrangement.cpp:2375-2420, 2869-2883`).
+- **A2.1** (`"Hear it while you change it"` dead switch removed): fixed in `5681c5dc` + `07124214` (zero `hearSwitch` references remain; anti-sheet-note blank band restored to `1000` wide at `tests/test_ui_shell.cpp:23060`).
+- **A2.2** (`FadeBendSlider` is now `ValueSlider` with `enableValueEdits(0., 1.)` and `setInputSettingsSource`): fixed in `611e78ab` (`src/juce/ui_arrangement.hpp:968`, `src/juce/ui_arrangement.cpp:2258-2265, 2370`).
+- **A3.1** (Crossfade `Done` no-op writes for re-typed length, minus sign, slipped press, unchanged switches): fixed in `ba74e33c` + `b559ad41` (`src/juce/ui_arrangement.cpp:2552-2556, 2821-2851, 3066-3068`).
+- **A6.2** (`1ddef9ab` checks slipped-click volume point sits at line dB within `1e-6`): fixed (`tests/test_ui_shell.cpp:24121-24127`).
+
+**Confirmed `#867` Arrangement slop fixes all survived `8bc76e36`:**
+- Checked every hunk of `daecd3f2b..origin/land/basics-1204a` in `ui_arrangement.cpp/.hpp`: `ArrangementOverview` (`:319-324`), `ScrubArea` (`:557` + `pressMoved(e)` on locators, brace, markers), `ArrangementView` (`:1614, 1630`), `TimelineRuler` (`:4567, 4573`), `TrackHeaderList` (`:5091, 5471`), and `ArrangementCanvas` (`dragCurve` `Kind::Point` `:8702` & `Kind::Bend` `:8721`, `takeGesture_` `:10097`, `automationTransformDrag_` `:10107`, `automationCurveDrag_` `:10113`, `automationDrag_` `:10126`, `automationAddDrag_` `:10131`, `pointDrag_` `:10137`, `fadeDrag_` `:10148`, `draggingTimeRange_` `:10173`, `resizing_` `:10189`, `clipMoveStarted_` `:10221`, and all `mouseUp` checks `:10345-10439`) are intact.
+
+| # | Merge / slop defect | File and line (`2ed0d944c`) | Scenario & proving test |
+|---|---|---|---|
+| 1.1 | **`land/basics-1204b` merged `72a34a58` before `origin/land/basics-1204a`'s `69d98cf3`, so it is missing the Apple-clang FMA fix in `test_automation_splice_store.cpp:874`.** | `tests/test_automation_splice_store.cpp:874` | `git diff origin/land/basics-1204a..origin/land/basics-1204b` shows `close(engine::valueAt(compiled,at(quarter)),knot,1e-9)` reverted to exact `engine::valueAt(compiled,at(quarter))==knot`. Re-merging `origin/land/basics-1204a` (`69d98cf3`) restores it before macOS CI runs on `land/basics-1204b`. |
+| 1.2 | **Minor slop-rule holdout: `finishCurveBox` still uses `!e.mouseWasDraggedSinceMouseDown()`.** | `src/juce/ui_arrangement.cpp:9267` | The sole remaining `mouseWasDraggedSinceMouseDown()` in `ui_arrangement.cpp`. A stationary 300 ms hold is blocked in practice by `area.getHeight() < kCurveShapeMinBox` (`:9281`), so low risk, but switching `:9267` to `!pressMoved(e)` keeps the single slop rule consistent. |
+
+---
+
+### 2. Undo (one Undo step per `Done`, zero when unchanged: every tab, one clip & several, switches, slider moves & back, drags back to start)
+
+**Confirmed clean:**
+- `b559ad41` (`crossRead_` / `crossfadeState()`): `Link lengths` on equal lengths, `Equal power` off and on again (including curve-4 Arrangement fades), `Mirror` off and on again, re-typing the shown length, typing `"-100"`, a 2 px slipped press, and sliding the cut away and back to `slideX_` (`:3005`) all leave `OpJournal::headSeq()` unchanged.
+- `2ed0d944` (`bendStart_`): moving `bendSlider` out and back to its starting value (on both 2-point and many-point curves, 1 clip or several, Fade In/Out and Crossfade) restores `start.shape` bit-for-bit, restores `shapeChosen_ = start.chosen`, and writes nothing on `Done`.
+- Combined multi-tab `Done` (Fade In + Fade Out + Crossfade) submits one `PreparedEdit` / one `submitEdits` batch = 1 Undo step (and `commitEdit` returns `true` with no write if `prepared.requests.empty()`).
+
+**Confirmed defects:**
+
+| # | Undo / no-op defect | File and line (`2ed0d944c`) | Scenario & smallest proving test |
+|---|---|---|---|
+| 2.1 | **Fade Editor drags back to start (interior point drag on any tab, and Alt-bend on Fade In/Out) still write spurious Undo steps (or refuse to close).** | `src/juce/ui_arrangement.cpp:2730-2754, 2988-3025, 3147, 3233-3238` | **(a) Interior point drag back to start (1 clip OR several; Fade In, Fade Out, AND Crossfade):** Press an interior point at `p0 = pointOnScreen(curve[1])` (e.g., `Equal power` `preset(1)` where `curve[1].gain = sin(pi/16) = 0.19509032201612825`), drag away 30 px, drag right back to `p0`, release, and click `Done`. Because `gainY` (`:2743`) rounds `double -> float` (`308.74164f`) and `mouseDrag` (`:3021`) converts back `float -> double` (`0.19509032368659973`), `point.gain` is off by `~1.67e-9` from `shapeAtPress_[1].gain`. `clipShape != kept.shape` and `crossfadeState() != crossRead_` are both `true`, so even on **one clip** (and on curve-4 Arrangement crossfades, rewriting both sides to curve 3 + manual shape!), `Done` writes a `Change Fade Shape` / `Change Crossfade` Undo step. **(b) Alt-bend (or float-exact point drag) back to start on Fade In/Out:** Alt-drag a stretch up 30 px then back to `e.position.y == fromY_`. `point.tension` returns bit-for-bit to `tensionFrom_`, but `:3023-3024` calls `shapeChanged()`, which **leaves `shapeChosen_ = true`** instead of restoring `shapeChosen_ = chosenAtPress_ || curve != shapeAtPress_` (unlike `slidingFrom_` at `:3005` and `bendSlider` at `:2367`). On **several clips** where another clip's curve differs (Clip A `Linear`, Clip B `Equal power`), `Done` overwrites Clip B and writes a `Change Fade Shape` Undo step; on **1 clip with no fade yet**, `Done` refuses (`"The selected clips have no fade in to shape."`, `:3237`) instead of closing cleanly. **Test:** In `test_ui_shell.cpp`, open `FadeEditorPanel` on a clip with `preset(1)` (or on a curve-4 crossfade pair), drag `pointOnScreen(shape[1])` +30 px then back to `pointOnScreen(shape[1])`, release, call `done()` -> `head()` increments by 1; or on `{Linear, Equal power}` clips, Alt-drag the Fade In line up 30 px and back to `fromY_`, release, call `done()` -> `head()` increments by 1 and overwrites Clip B. |
+| 2.2 | **`Shared across clips` (`sharingChooser`) is not stored per side, causing silent cross-tab misapplication when switching Fade In ↔ Fade Out.** | `src/juce/ui_arrangement.cpp:3140-3148, 3171-3173, 3211-3218` | **(a)** Select 2 clips, open on **Fade In**, type `"200 ms"` (`Same length`), switch to **Fade Out** and pick **`To the pointer`** (or **`Graded by time`**), click `Done`. `fadeSideEdits()` uses one `relation = sharing()` (`:3140, 3212`) for **both** sides; for `To the pointer`, `!toPoint` (`:3171`) silently drops Fade In's typed `"200 ms"` and turns Fade In into `To the pointer` too. **(b)** Select 2 clips, open on **Fade In**, pick `Graded by time` (without typing a length), switch to **Fade Out** to inspect it, click `Done`. `sendLength[side]` (`:3146`) checks `(side == 0) == in_`, so **`Fade Out` is rewritten with `Graded by time` while `Fade In` is untouched!** **Test:** Open `FadeEditorPanel({earlier, later}, true, 3*q/2)`, type `"200"` on Fade In, call `setSide(false)`, select `To the pointer`, call `done()` -> `earlier`/`later` Fade In length is ignored and set to `pointer` instead of `200 ms`. |
+| 2.3 | **Arrangement curve-shaping handles (`Scale`, `ScaleMiddle`, `Alt+TiltLeft/Right`, `StretchTime`) dragged out and back to start write spurious Undo steps.** | `src/juce/ui_arrangement.cpp:9094-9153, 9217` | In `shapedVolumeCurve`: (a) dragging `Scale`, `ScaleMiddle`, or `Alt+TiltLeft/Right` away 20 px and back to `rise == 0.f` evaluates `quietest + (db - quietest) * 1.0` (`:9097`) or `mean + (db - mean) * 1.0` (`:9108, 9115`), which drifts by 1 ULP whenever `|db - anchor| > |db|` (verified: `x = 0.2345678901, mean = -2.994475311375` gives `+1.11e-16`), making `drag->points != drag->before` at `:9217` and writing a no-op Undo step. (b) Dragging `StretchTime` right 20 px and back to `drag.distance.x == 0.f` (`scale == 1.0`) unconditionally runs `stretched.back().curveSlice.reset()` (`:9145-9146`) and evaluates `frameLeft + (sourceFrame - frameLeft) * 1.0` (`:9136`), writing a no-op `Stretch Volume Points` Undo step whenever the last point has a `curveSlice` or drifts 1 ULP. Guarding `rise == 0.f` (and `scale == 1.` for `StretchTime`) by returning `unshaped` closes all four. **Test:** In `test_ui_shell.cpp:clipVolumeCurveShaping`, drag `ScaleMiddle` by `{0, -20}` then back to `{0, 0}`, release -> `head()` increments by 1 with visually identical levels. |
+
+*(Minor UX note: on a >2-point curve, moving `bendSlider` on Fade In, switching to Fade Out, and switching back to Fade In resets `bendSlider` to `0` and clears `bendStart_` at `showTab()` `:2648-2649` while keeping the bent curve, so the user cannot move the slider back to `0` to undo the bend.)*
+
+---
+
+### 3. Visible elements vs. `fades-1.html`, `fades-3.html`, and Live 12
+
+- **Clean — zero uncalled-for visible elements and zero sheet annotations painted.**
+  - Verified `FadeEditorPanel::paint` (`:3416-3543`), `FadeBendSlider::paint` (`:2266-2278`), `paintFadeDragChooser` (`:8004-8041`), and `paintCurveShaping` (`:9360-9400`) line by line against `fades-1.html` and `fades-3.html`.
+  - `"Hear it while you change it"` is gone (`5681c5dc`); no orange addition dots, no grey explanatory sentences, no sheet titles or instruction captions appear anywhere in the product.
+
+---
+
+### 4. Presets safety & taken-name prompt
+
+**Confirmed held:**
+- Corrupt JSON, missing/non-integer/newer `version != 1`, non-object `presets`, any single unreadable preset entry (unknown unit, negative/non-finite length, `< 2` points, empty name, boolean numbers), invalid `start`, or an existing unreadable (`chmod 000`) file all mark `unreadable_ = true` and clear in-memory `presets_`/`start_` (`fade_presets.hpp:56-98`, `ui_main.cpp:1060-1069`). Both `FadeEditorPanel::presetsWritable()` (`ui_arrangement.cpp:2869-2877`) and `AdiApplication::saveFadePresets()` (`ui_main.cpp:1073-1077`) refuse to overwrite and report `kUnreadableRefusal`. Write/rename errors remove `fade-presets.json.new` (`ui_main.cpp:1087-1100`).
+- Saving under an existing name turns `Save` into `Replace` (`replacing_ = name`), prints the Status Bar confirmation prompt, only overwrites on the second press, and withdraws back to `Save` when another name is entered or `fillPresets()` runs (`ui_arrangement.cpp:2375-2405, 2878-2883`).
+
+| # | Minor presets gap | File and line (`2ed0d944c`) | Scenario & proving test |
+|---|---|---|---|
+| 4.1 | **`FadePresets::fromJson` does not check `saved.at("shape").is_array()` (unlike `clip_fade_shapes::parse`).** | `src/adi/ui/fade_presets.hpp:38-41` | Verified live against `fade_presets.hpp` with `g++ -std=c++20`: loading `{"version":1,"presets":{"obj":{"shape":{"a":{"position":0,"gain":0,"tension":0},"b":{"position":1,"gain":1,"tension":0}},"length":100,"unit":"ms"}}}` returned `unreadable=0, names=1` because `nlohmann::json` range-`for` iterates an object's values without throwing. Next Save would rewrite `"shape"` as an array and drop object keys. Calling `clip_fade_shapes::parse(saved.at("shape"))` directly fixes this and also enforces exact 3-field numeric point objects. |
+
+---
+
+### 5. Hollow / weakened tests & cross-compiler safety (MSVC `/W4 /WX`, Apple clang FMA, GCC `-Werror`)
+
+- **GCC `-Werror` & Clang `-Werror`:** Clean across all 6 headless suites built (`-DADI_WERROR=ON`) and both `g++` and `clang++` syntax/compile checks of `fade_presets.hpp`, `fade_edits.hpp`, `waveform.hpp`.
+- **MSVC `/W4 /WX` (static audit):** `07124214` fixed the `button` shadowing (`C4456`); static scan of `origin/land/basics-1204a..origin/land/basics-1204b` in `src/juce/*` and `tests/test_ui_shell.cpp` found no new shadowing (`C4456-C4459`) or narrowing (`C4244/C4267`) warnings.
+
+| # | Test / FMA defect | File and line (`2ed0d944c`) | Scenario & why it fails / weakens coverage |
+|---|---|---|---|
+| 5.1 | **Exact floating `==` in `test_automation_splice_store.cpp:874` (missing `69d98cf3`).** | `tests/test_automation_splice_store.cpp:874` | `land/basics-1204b` merged `72a34a58` before `69d98cf3` landed on `origin/land/basics-1204a`, so `engine::valueAt(compiled,at(quarter))==knot` is still exact on `2ed0d944c` and vulnerable to Apple clang FMA (see 1.1). |
+| 5.2 | **Exact floating `==` after `mean + (x - mean) * 1.0` in `clipVolumeCurveShaping` (Apple clang FMA & IEEE-754 ULP hazard).** | `tests/test_ui_shell.cpp:23759`; `src/juce/ui_arrangement.cpp:9108` | `test_ui_shell.cpp:23759` asserts exact `now[5].db == was[5].db` after `Alt + TiltLeft`. At `ui_arrangement.cpp:9108`, `weight == 0.0` still evaluates `mean + (unshaped[i].db - mean) * (1. + (contrast - 1.) * 0.)`, which is **not** bit-exact to `unshaped[5].db` whenever `|db - mean| > |db|` (verified: `1.11e-16` mismatch) and is fused by Apple clang FMA. Fix: guard `if (weight == 0.) continue;` (or skip the formula when `weight == 0.` / `contrast == 1.`) in `ui_arrangement.cpp:9108`, or use `closeLevel(now[5].db, was[5].db)` in the test. |
+| 5.3 | **Weakened assertion & coverage gaps for no-op drags and disk preset protection.** | `tests/test_ui_shell.cpp:24748` (and missing cases near `:23297, 23446, 23760`) | (a) `:24748` checks `editor->crossfadeShape(true).size() >= curveIn.size()` after a 2 px slip instead of `editor->crossfadeShape(true) == curveIn` (relying solely on `head() == unchanged` to detect point movement/insertion). (b) No test drags a Fade Editor interior point or Alt-bend out and back to start (missed 2.1), drags `Scale`/`ScaleMiddle`/`StretchTime` out and back (missed 2.3), switches Fade In -> Fade Out after setting `sharingChooser` (missed 2.2), or exercises `AdiApplication::loadFadePresets()` / `saveFadePresets()` on disk with a `chmod 000` / corrupt file. |
+
+---
+
 ## 2026-12-04 — DF-C13 investigation & verified test patch: parallel-load test failures on `origin/main` (`daecd3f2b`)
 
 *Scope & baseline (read-only on product/test code; patch tested in a separate scratch worktree and reset cleanly afterwards):*
