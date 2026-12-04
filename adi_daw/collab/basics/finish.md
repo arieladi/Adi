@@ -167,3 +167,5 @@ Reviewed Gemini section B at `45f1752e` against the original Finish 2 head `7c4c
 Production remains at 1.24. When 1.31 is activated in the reserved order, carry the staged marker seed into the canonical schema for new projects. The staged upgrade writes the marker inside the same transaction as the routing DDL.
 
 SC-505 passed 14/14 strict GCC focused checks against the patched host with the native Pd backend. The probe covers all three Echo Sync readouts, the 1/60 endpoint and a 3/16 value. This is the focused proof for `416eff8a3`. [Exact-head DAW CI](https://github.com/arieladi/Adi/actions/runs/47331452967) · [Exact-head Step 7](https://github.com/arieladi/Adi/actions/runs/47331452961)
+
+A dry-run landing of `416eff8a3` with main at `daecd3f2b` found one conflict, in the validator's docstring. The checked resolution keeps main's 9c text about the 1.24 fade marker and appends this chain's 9d and 9e descriptions. The merged validator passed all checks, including the unchanged 1.24 fade rule. [Main's 9c correction](https://github.com/arieladi/Adi/commit/1a413f2e0)
