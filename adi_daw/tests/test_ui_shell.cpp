@@ -74,6 +74,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -33546,6 +33547,184 @@ void automationFaderTransforms(AppCommands &commands, const std::filesystem::pat
     undoGesture("one Undo restores the Volume envelope after the skew");
 }
 
+// SC-513: Insert Shape on a Volume lane makes the named shape on the fader's scale, the lane's own: each
+// point sits at the height the shape gives it between the lane's foot and top. A Pan lane is unchanged.
+void automationFaderShapes(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-fader-shapes.adi", true, {}, error);
+    check(document != nullptr, "a project for shapes on a Volume lane");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto volume = volumeTarget(track);
+    const auto pan = panTarget(track);
+    automation::LaneSpec volumeLane;
+    volumeLane.id = 35;
+    volumeLane.ownerId = track;
+    volumeLane.paramRef = volume.paramRef;
+    volumeLane.paramName = volume.paramName;
+    volumeLane.valueDomain = volume.valueDomain;
+    volumeLane.unit = volume.unit;
+    volumeLane.minValue = kAutomationSilenceDb;
+    volumeLane.maxValue = volume.maximum;
+    auto volumePoints = automation::writePoints(45, volumeLane.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 4 * bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}}}));
+    auto panPoints = automation::writePoints(46, 36, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 4 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored = document->ops().submit({automation::createLane(volumeLane),
+                                                  automation::createLane(automationLaneSpec(pan, 0, 36)),
+                                                  std::move(volumePoints), std::move(panPoints)}).ok &&
+                          document->synchronise();
+    check(authored, "a Volume line at -24 dB and a Pan line at the centre");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-fader-shapes");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const auto show = [&](const AutomationTarget &target) -> std::optional<ArrangementCanvas::LaneBody> {
+        root.showAutomation(track, target);
+        root.frame();
+        for (const auto &body : canvas.laneBodies())
+            if (body.track->id == track && body.target == target)
+                return body;
+        return std::nullopt;
+    };
+    const auto readPoints = [&](const AutomationTarget &target) -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, target) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    constexpr auto begin = 2 * bar, end = 3 * bar, span = end - begin;
+    const auto select = [&](const ArrangementCanvas::LaneBody &body) {
+        const juce::Point<float> from{x(begin), body.bottom - 6.f}, to{x(end), body.bottom - 6.f};
+        canvas.mouseDown(pressAt(canvas, from));
+        canvas.mouseDrag(dragAt(canvas, from, to));
+        canvas.mouseUp(dragAt(canvas, from, to));
+        root.frame();
+        return canvas.hasAutomationSelection() && geometry.selection.start == begin && geometry.selection.end == end;
+    };
+    const auto insert = [&](const ArrangementCanvas::LaneBody &body, const juce::String &name) {
+        std::function<void()> action;
+        root.arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *,
+                                             const juce::PopupMenu &menu) {
+            for (juce::PopupMenu::MenuItemIterator top(menu); top.next();)
+                if (top.getItem().text == "Insert Shape" && top.getItem().subMenu)
+                    for (juce::PopupMenu::MenuItemIterator shape(*top.getItem().subMenu); shape.next();)
+                        if (shape.getItem().text == name && shape.getItem().isEnabled)
+                            action = shape.getItem().action;
+        };
+        const auto popup = pressAt(canvas, {x(begin + span / 8), body.top + 4.f},
+                                   juce::ModifierKeys::rightButtonModifier);
+        canvas.mouseDown(popup);
+        canvas.mouseUp(popup);
+        root.arrangement.onContextMenu = {};
+        if (action)
+            action();
+        root.frame();
+        return static_cast<bool>(action);
+    };
+    // The last knot at a tick: a splice keeps the outside value as a guard where the shape starts.
+    const auto knot = [](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick) {
+        std::optional<double> found;
+        for (const auto &p : points)
+            if (p.time == tick)
+                found = p.value;
+        return found;
+    };
+    const auto sine = [](double phase) { return .5 - .5 * std::cos(2 * std::numbers::pi * phase); };
+    const auto heightOf = [](double value) { return engine::faderHeight(value, 6); };
+
+    const auto volumeBody = show(volume);
+    check(volumeBody.has_value(), "the Volume envelope's body is on screen");
+    if (!volumeBody)
+        return;
+    const float laneHeight = volumeBody->scaleBottom - volumeBody->top;
+    const auto yAt = [&](double height) { return volumeBody->scaleBottom - static_cast<float>(height) * laneHeight; };
+    const auto original = readPoints(volume);
+    const auto baseline = undoStep();
+    const auto undo = [&](const char *message) {
+        check(root.command(AppCommands::Undo) && undoStep() == baseline && readPoints(volume) == original, message);
+        root.frame();
+    };
+
+    // Sine: every knot at the height the sine gives it, so its middle crosses half the lane's height.
+    check(select(*volumeBody), "a time selection on the Volume lane");
+    check(insert(*volumeBody, "Sine"), "the Volume lane's menu offers Sine");
+    const auto sined = readPoints(volume);
+    bool onSine = undoStep() != baseline;
+    for (std::int64_t n = 1; n < 128; ++n) {
+        const auto value = knot(sined, begin + span / 128 * n);
+        onSine = onSine && value && std::abs(heightOf(*value) - sine(static_cast<double>(n) / 128)) < 1.e-9;
+    }
+    onSine = onSine && knot(sined, begin + span / 2) == 6.;
+    check(onSine, "each Sine knot on a Volume lane sits at the sine's height on the fader's scale");
+    const auto sineQuarter = knot(sined, begin + span / 4);
+    check(sineQuarter && std::abs(*sineQuarter - engine::faderHeightValue(.5, 6)) < 1.e-9 &&
+              canvas.automationLineAt({x(begin + span / 4), yAt(.5)}).has_value() &&
+              canvas.automationLineAt({x(begin + 3 * span / 4), yAt(.5)}).has_value(),
+          "the Sine crosses half the lane's height a quarter and three quarters of the way through");
+    undo("one Undo removes the Sine");
+
+    // Triangle: straight on the fader's scale, half way up at a quarter of the way through, as played.
+    check(select(*volumeBody) && insert(*volumeBody, "Triangle"), "Triangle inserted on the Volume lane");
+    const auto triangle = readPoints(volume);
+    const auto current = root.current();
+    const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+    const auto quarter = envelope.data
+        ? envelopeValue(*envelope.data, begin + span / 4, false, automationFloor(volume)) : std::nullopt;
+    check(undoStep() != baseline && knot(triangle, begin + span / 2) == 6. && quarter &&
+              std::abs(heightOf(*quarter) - .5) < 1.e-9 &&
+              canvas.automationLineAt({x(begin + span / 4), yAt(.5)}).has_value(),
+          "the Triangle rises straight on the fader's scale and is half way up at a quarter");
+    undo("one Undo removes the Triangle");
+
+    // ADSR: the sustain sits at its share of the height between the line it starts from and the top.
+    check(select(*volumeBody) && insert(*volumeBody, "ADSR"), "ADSR inserted on the Volume lane");
+    const auto adsr = readPoints(volume);
+    const auto sustain = knot(adsr, begin + 3 * span / 10), held = knot(adsr, begin + 8 * span / 10);
+    check(undoStep() != baseline && knot(adsr, begin + span / 10) == 6. && sustain && held && *sustain == *held &&
+              std::abs(heightOf(*sustain) - std::lerp(.5, 1., .7)) < 1.e-9 && knot(adsr, end) == -24.,
+          "the ADSR's sustain is at 0.7 of the height from the -24 dB line to the top");
+    undo("one Undo removes the ADSR");
+
+    // Pan: as before, the shape is linear in the lane's values.
+    const auto panBody = show(pan);
+    check(panBody.has_value(), "the Pan envelope's body is on screen");
+    if (!panBody)
+        return;
+    const auto panBaseline = undoStep();
+    check(select(*panBody) && insert(*panBody, "Sine"), "Sine inserted on the Pan lane");
+    const auto panSine = readPoints(pan);
+    bool linear = undoStep() != panBaseline;
+    for (std::int64_t n = 1; n < 128; ++n) {
+        const auto value = knot(panSine, begin + span / 128 * n);
+        linear = linear && value &&
+                 std::abs(*value - (pan.minimum + (pan.maximum - pan.minimum) * sine(static_cast<double>(n) / 128))) <
+                     1.e-12;
+    }
+    check(linear, "a Sine on a Pan lane keeps its values linear between the lane's ends");
+    check(root.command(AppCommands::Undo) && undoStep() == panBaseline, "one Undo removes the Pan Sine");
+}
+
 void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "automation-tempo-axis.adi", true, {}, error);
@@ -41828,6 +42007,7 @@ int main(int argc, char **argv) {
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
     trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
+    trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
     trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });

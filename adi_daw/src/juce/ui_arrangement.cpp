@@ -5438,6 +5438,15 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
     }
     spec.stepsPerCycle = static_cast<std::uint32_t>(std::clamp<std::int64_t>(end - begin, 2, spec.stepsPerCycle));
 
+    // A Volume or send lane draws and plays its values by height on the fader's scale (SC-513), so its
+    // shape is generated as heights and each height turned back into dB: the lane draws the shape the
+    // menu names. The ends of a shape keep their own values exactly.
+    const auto range = automationRange(target);
+    if (range.fader && !ramp && !adsr) {
+        spec.low = 0;
+        spec.high = 1;
+    }
+
     try {
         auto points = automation::generateShape(spec);
         if (ramp) {
@@ -5447,10 +5456,28 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
         } else if (adsr) {
             // Scale the ADSR from the line between its adjoining values to the
             // top of the displayed range, using the generator's native phases.
+            const auto beforeHeight = automationLevel(range, before), afterHeight = automationLevel(range, after);
+            const auto highHeight = automationLevel(range, high);
             for (auto &point : points) {
                 const auto fraction = static_cast<double>(point.time - begin) / static_cast<double>(end - begin);
-                point.value = std::lerp(std::lerp(before, after, fraction), high, point.value);
+                if (!range.fader)
+                    point.value = std::lerp(std::lerp(before, after, fraction), high, point.value);
+                else if (point.value >= 1)
+                    point.value = high;
+                else if (point.value <= 0 && fraction <= 0)
+                    point.value = before;
+                else if (point.value <= 0 && fraction >= 1)
+                    point.value = after;
+                else
+                    point.value = automationLevelValue(
+                        range, std::lerp(std::lerp(beforeHeight, afterHeight, fraction), highHeight, point.value));
             }
+        } else if (range.fader) {
+            const auto lowHeight = automationLevel(range, low), highHeight = automationLevel(range, high);
+            for (auto &point : points)
+                point.value = point.value <= 0 ? low
+                    : point.value >= 1 ? high
+                    : automationLevelValue(range, std::lerp(lowHeight, highHeight, point.value));
         }
 
         constexpr const char *label = "Insert Automation Shape";
