@@ -65,13 +65,15 @@ void audioDirectory(const fs::path& folder) {
     fs::create_directories(audio);
 }
 fs::path publish(const fs::path& staged, const fs::path& folder, const std::string& original,
-                 std::int64_t id, detail::PublishedRollback& owned) {
+                 std::int64_t id, detail::PublishedRollback& owned, const std::string& digest) {
     const auto name = safeName(original, id);
     for (unsigned i = 0; i < 10000; ++i) {
         const auto target = folder / "audio" / pathFromUtf8(i == 0 ? name : std::to_string(id) + "-" + std::to_string(i) + "-" + name);
         owned.files.push_back({target,{}});
-        const auto result = publishFile(staged, target, {}, PublishPolicy::VerifiedCopyFallback);
-        if (result.status == PublishStatus::published) {owned.files.back().identity=result.identity;return target;}
+        PublishHooks hooks;
+        hooks.digest = digest;
+        const auto result = publishFile(staged, target, hooks, PublishPolicy::VerifiedCopyFallback);
+        if (result.status == PublishStatus::published) {owned.files.back().identity=result.identity;owned.files.back().digest=result.digest;return target;}
         owned.files.pop_back();
         if (result.status != PublishStatus::exists) throw std::runtime_error("publish media: " + pathUtf8(target) + ": " + result.error);
     }
@@ -128,7 +130,7 @@ FileResult extractMedia(Store& store) {
             const auto staged = stage.path / pathFromUtf8(safeName(name, id));
             streamChunks(store.db(), id, staged);
             verify(staged, row.at("hash_blake3").get<std::string>());
-            const auto target = publish(staged, folder, name, id, published);
+            const auto target = publish(staged, folder, name, id, published, row.at("hash_blake3").get<std::string>());
             relocate(store.db(), id, folder, target);
             SQLite::Statement erase(store.db(), "DELETE FROM media_blobs WHERE media_id=?"); erase.bind(1, id); erase.exec();
         }

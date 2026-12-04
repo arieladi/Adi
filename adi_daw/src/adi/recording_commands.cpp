@@ -2046,10 +2046,13 @@ bool publishStagedTake(RecordingEdit& edit,std::stop_token stop) {
             if (fileStamp(asset.staged) != asset.stageProof)
                 throw std::runtime_error("recording publication staging changed");
             rollback->files.push_back({asset.target, {}});
-            const auto published = media::publishFile(asset.staged, asset.target, edit.publicationHooks,
+            auto hooks = edit.publicationHooks;
+            hooks.digest = asset.hash;
+            const auto published = media::publishFile(asset.staged, asset.target, hooks,
                                                       media::PublishPolicy::AtomicOnly);
             if (published.status == media::PublishStatus::published) {
                 rollback->files.back().identity = published.identity;
+                rollback->files.back().digest = published.digest;
                 const auto proof = fileStamp(asset.target);
                 // Renaming the closed stage can legitimately update ctime.
                 if (published.identity != proof.identity || !asset.stageProof ||
@@ -2277,10 +2280,13 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
             const auto stagedHash=media::blake3File(asset.staged);
             if(!stagedHash || stagedHash.hex!=asset.hash){error="recording publication staging changed after capture";return false;}
             rollback->files.push_back({asset.target,{}});
-            const auto published = media::publishFile(asset.staged, asset.target, hooks,
+            auto assetHooks = hooks;
+            assetHooks.digest = asset.hash;
+            const auto published = media::publishFile(asset.staged, asset.target, assetHooks,
                                                       media::PublishPolicy::AtomicOnly);
             if(published.status==media::PublishStatus::published) {
                 rollback->files.back().identity=published.identity;
+                rollback->files.back().digest=published.digest;
                 continue;
             }
             rollback->files.pop_back();
