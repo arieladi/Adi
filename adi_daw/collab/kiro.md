@@ -2,7 +2,7 @@
 
 **Chain:** Audit leftovers from PR #859 (merge 21e5aaab6)
 
-**Status: PR requested** - all eight items verified; fixes for items 2, 3, 5, 6, 7 committed on `basics/kiro-audit-859`.
+**Status: PR requested** - all eight items verified; fixes for items 2, 3, 4, 5, 6, 7 committed on `basics/kiro-audit-859`. POSIX verified by CI run 47360019661 (all jobs success, including gcc/clang strict and both JUCE legs).
 
 ---
 
@@ -54,7 +54,7 @@
 
 **Test:** `tests/test_collect_export.cpp:heldDescriptorRollback()` (POSIX only): publishes two files, checks that a descriptor for one file cannot remove the other (the reused-inode case), and that each file's own descriptor removes it. This test fails without the fix (the old code had no descriptor to compare).
 
-**Test result:** Windows: `adi_collect_export_tests` PASS -- 159 checks, 0 failure(s) (the POSIX-only test compiles out). POSIX: pending CI run (see below).
+**Test result:** Windows: `adi_collect_export_tests` PASS -- 159 checks, 0 failure(s) (the POSIX-only test compiles out). POSIX CI (run 47360019661, ubuntu x86_64 gcc): `adi_collect_export_tests` Passed (3.51 s), `adi_recording_commands_tests` Passed (9.59 s); strict gcc (ADI_WERROR=ON, hardened libstdc++): `adi_collect_export_tests` Passed (2.79 s), `adi_recording_commands_tests` Passed (9.32 s). Full run: 100% tests passed out of 388 (gcc) and 384 (strict gcc).
 
 ---
 
@@ -68,7 +68,7 @@
 
 **Test:** No test asserted the message. `test_audio_recording.cpp:loopDiscontinuities` case 2 (`++io.streamTimeSamples`) is the synthetic direct caller; it still passes because a stream-clock jump without the matching transport advance is still refused as `Discontinuity` (a valid contract for direct callers). It is not a test of the removed message, so it stays.
 
-**Test result:** `adi_audio_recording_tests` 244 checks, 0 failures; `adi_device_tests` PASS -- 60 checks, 0 failure(s).
+**Test result:** `adi_audio_recording_tests` 244 checks, 0 failures; `adi_device_tests` PASS -- 60 checks, 0 failure(s). POSIX CI (run 47360019661): `adi_audio_recording_tests` Passed (1.18 s gcc, 0.98 s strict gcc), `adi_device_tests` Passed (0.01 s gcc, 0.02 s strict gcc); both JUCE legs (windows MSVC, macOS arm64) success, so `project_document.cpp` compiles.
 
 ---
 
@@ -160,6 +160,17 @@ Additional Windows runs for this revision:
 - `adi_audio_recording_tests` (item 4): 244 checks, 0 failures
 - `adi_recording_commands_tests` (item 3): 416 checks, 0 failures
 - `adi_device_tests` (item 4): PASS -- 60 checks, 0 failure(s)
+- `adi_project_replace_tests`, `adi_plugin_admission_tests`, `adi_export_destination_tests`, `adi_warp_tests`, `adi_render_queue_tests`: all pass
+
+**POSIX CI (run 47360019661, all jobs success):**
+- `ubuntu x86_64 · gcc · libstdc++`: `100% tests passed out of 388`
+- `zero warnings + hardened libstdc++ (gcc)` (ADI_WERROR=ON): `100% tests passed out of 384`
+- `ubuntu x86_64 · clang · libstdc++`: success
+- `zero warnings + hardened libstdc++ (clang)`: success
+- `zero warnings + hardened libc++ (apple clang)`: success
+- `JUCE on · windows x86_64 · msvc`: success
+- `JUCE on · macos arm64 · apple clang`: success
+- `macos arm64+x86_64 · apple clang · libc++`: success
 
 Note: item 3's descriptor test is POSIX-only (`#if !defined(_WIN32)`); it compiles out on Windows and runs on the POSIX CI legs.
 
