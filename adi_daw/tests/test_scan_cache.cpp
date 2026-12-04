@@ -32,6 +32,12 @@ void check(bool ok,const char* label){++checks;if(!ok){++failures;std::printf("F
 std::string utf8(const fs::path& path){const auto bytes=path.u8string();return {bytes.begin(),bytes.end()};}
 fs::path native(const std::string& value){return fs::path(std::u8string(value.begin(),value.end()));}
 std::int64_t clock() noexcept{return 123;}
+// A probe whose child is meant to time out. The ceiling is the subject of those checks, so it
+// cannot wait for an event; it is long enough for a child on a loaded machine to start and write
+// its launch marker, which the checks count. The "hang" child sleeps far past it.
+constexpr std::chrono::milliseconds kHangTimeout{3000};
+// Deadlock guard for waits that end on an event (a marker, a sibling arriving).
+constexpr std::chrono::seconds kEventCeiling{30};
 fs::path marker(const fs::path& path){return native(utf8(path)+".launches");}
 fs::path binary(const fs::path& path){return fs::is_directory(path)?path/"Contents"/"test.clap":path;}
 std::size_t launches(const fs::path& path){std::ifstream in(marker(path));return static_cast<std::size_t>(std::count(std::istreambuf_iterator<char>(in),{},'\n'));}
@@ -126,7 +132,7 @@ int helper(const std::vector<std::string>& args) {
     const auto response=native(utf8(path)+".reply");
     const auto version=content(fs::exists(response)?response:module);
     if (version == "parallel-gate") {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
+        const auto deadline = std::chrono::steady_clock::now() + kEventCeiling;
         for (;;) {
             unsigned arrivals = 0;
             for (unsigned peer = 0; peer < 4; ++peer) {
@@ -147,7 +153,7 @@ int helper(const std::vector<std::string>& args) {
         return 75;
     }
     if(version=="unsupported")return 78;
-    if(version=="hang")std::this_thread::sleep_for(std::chrono::seconds(10));
+    if(version=="hang"){write(native(utf8(path)+".ready"),"ready");std::this_thread::sleep_for(std::chrono::seconds(60));}
     if(version=="crash" || (version=="flaky" && launches(path)==1)) {
 #if defined(_WIN32)
         TerminateProcess(GetCurrentProcess(),0xC0000005UL);
@@ -278,11 +284,14 @@ void refreshSafety(const fs::path& self) {
           registry->scanBlocks(f.error)->front().state==ScanBlockState::Pending,"failed refresh publication rolls back packet replacement and preserves its pending owner");
 }
 void refreshStrikes(const fs::path& self) {
-    Fixture f(self);f.config.cacheMode=ScanCacheMode::Refresh;f.config.process.timeout=std::chrono::milliseconds(500);
+    Fixture f(self);f.config.cacheMode=ScanCacheMode::Refresh;
     auto refresh=f.scanner();auto registry=f.registry();
+    auto hangConfig=f.config;hangConfig.process.timeout=kHangTimeout;
+    auto hangRefresh=Scanner::open(hangConfig,f.error);if(!hangRefresh)throw std::runtime_error(f.error);
     for(const auto* reason:{"crash","hang"}) {
+        auto& active=std::string(reason)=="hang"?*hangRefresh:*refresh;
         const auto path=f.candidate((std::string(reason)+".clap").c_str(),reason);
-        const auto first=refresh->probe("clap",path),second=refresh->probe("clap",path),third=refresh->probe("clap",path);
+        const auto first=active.probe("clap",path),second=active.probe("clap",path),third=active.probe("clap",path);
         check(first.failureStrikes==1 && second.failureStrikes==2 && third.state==State::Quarantined && third.failureCacheHit && launches(path)==2,
               "explicit refresh does not bypass two crash/timeout strikes");
         fs::last_write_time(path,fs::last_write_time(path)+std::chrono::seconds(3));write(native(utf8(path)+".reply"),"healthy");
@@ -298,10 +307,13 @@ void refreshStrikes(const fs::path& self) {
 // SC-319: the user's Rescan lifts every Blocked row, so a plug-in that crashed or timed out twice
 // is probed by a fresh child; a Pending row (a scan another owner is running) stays.
 void rescanLiftsBlocks(const fs::path& self) {
-    Fixture f(self);f.config.process.timeout=std::chrono::milliseconds(500);
+    Fixture f(self);
     auto scanner=f.scanner();auto registry=f.registry();
+    auto hangConfig=f.config;hangConfig.process.timeout=kHangTimeout;
+    auto hangScanner=Scanner::open(hangConfig,f.error);if(!hangScanner)throw std::runtime_error(f.error);
     const auto crash=f.candidate("lift-crash.clap","crash"),hang=f.candidate("lift-hang.clap","hang");
-    for(const auto& path:{crash,hang}){scanner->probe("clap",path);scanner->probe("clap",path);}
+    scanner->probe("clap",crash);scanner->probe("clap",crash);
+    hangScanner->probe("clap",hang);hangScanner->probe("clap",hang);
     check(scanner->probe("clap",crash).state==State::Quarantined && scanner->probe("clap",hang).state==State::Quarantined &&
           launches(crash)==2 && launches(hang)==2,"two crashes and two timeouts block both");
     const auto pending=registry->beginScan("clap",utf8(f.temp.path()/"another-owner-scanning.clap"),10,f.error);
@@ -669,7 +681,7 @@ void strikesAndAbandonment(const fs::path& self) {
     const auto flaky=f.candidate("flaky.clap","flaky");scanner->probe("clap",flaky);
     check(scanner->probe("clap",flaky).state==State::Ready && scanner->probe("clap",flaky).cacheHit && launches(flaky)==2,
         "successful second same-stamp attempt clears first strike and caches metadata");
-    f.config.process.timeout=std::chrono::milliseconds(500);auto shortScan=f.scanner();
+    f.config.process.timeout=kHangTimeout;auto shortScan=f.scanner();
     const auto hang=f.candidate("hang.clap","hang");
     const auto timeout1=shortScan->probe("clap",hang),timeout2=shortScan->probe("clap",hang),timeout3=shortScan->probe("clap",hang);
     check(timeout1.failureStrikes==1 && timeout2.failureStrikes==2 && timeout3.failureCacheHit && launches(hang)==2,
@@ -678,12 +690,23 @@ void strikesAndAbandonment(const fs::path& self) {
     check(scanner->probe("clap",unavailable).state==State::Unavailable &&
         scanner->probe("clap",unavailable).state==State::Unavailable && launches(unavailable)==2,
         "unsupported helper capability is not a cached candidate failure or strike");
-    const auto cancelled=f.candidate("cancel.clap","hang");std::atomic<bool> cancel{false};
-    f.config.process.cancel=&cancel;f.config.process.timeout=std::chrono::seconds(3);auto cancellable=f.scanner();
-    std::thread cancellation([&]{std::this_thread::sleep_for(std::chrono::milliseconds(250));cancel=true;});
-    const auto result=cancellable->probe("clap",cancelled);cancellation.join();
+    const auto cancelled=f.candidate("cancel.clap","hang");
+    const auto cancelReady=native(utf8(cancelled)+".ready");
+    std::atomic<bool> cancel{false},probeDone{false},sawReady{false};
+    f.config.process.cancel=&cancel;f.config.process.timeout=kEventCeiling;auto cancellable=f.scanner();
+    std::thread cancellation([&]{
+        const auto deadline=std::chrono::steady_clock::now()+kEventCeiling;
+        while(!probeDone.load(std::memory_order_relaxed)) {
+            if(fs::exists(cancelReady)){sawReady.store(true,std::memory_order_relaxed);cancel.store(true,std::memory_order_relaxed);return;}
+            if(std::chrono::steady_clock::now()>=deadline){cancel.store(true,std::memory_order_relaxed);return;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+    const auto result=cancellable->probe("clap",cancelled);
+    probeDone.store(true,std::memory_order_relaxed);cancellation.join();
     SQLite::Database db(utf8(f.config.registry),SQLite::OPEN_READWRITE);
     SQLite::Statement failed(db,"SELECT count(*) FROM plugin_scan_failures WHERE path=?");failed.bind(1,utf8(fs::canonical(cancelled)));failed.executeStep();
+    check(sawReady.load(std::memory_order_relaxed),"cancellation child signalled ready before cancel fired");
     check(result.state==State::Cancelled && result.failureStrikes==0 && launches(cancelled)==1 && failed.getColumn(0).getInt()==0,
         "cancellation reaps the child without a cached result or crash strike");
     const auto coldBusy=f.candidate("busy-cold.clap","healthy");
