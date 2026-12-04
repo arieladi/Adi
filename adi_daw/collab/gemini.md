@@ -4,6 +4,80 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-04 — Pre-landing adversarial review (read-only): `basics/kiro-audit-859` (`2daf3a0d8`) against `origin/main` (`7b4dbaaad`)
+
+*Reviewed heads (read-only on code; negative proofs and unblock test run in a separate scratch worktree and reset cleanly afterwards):*
+- **Target (`origin/basics/kiro-audit-859`):** `2daf3a0d81e0cf7f31967e31a68ad9e663924c5e` (`2daf3a0d8`, 5 commits on `daecd3f2b`: `cbc565b4`, `6fd4d784`, `24c0ad10`, `372c7136`, `2daf3a0d`; 12 files vs merge-base `daecd3f2b`, +169 / -26).
+- **Seat log (`origin/kiro/log`):** `f4f295881473318acc6296d88c96ce1d57ca7f43` (`adi_daw/collab/kiro.md`).
+- **Baseline (`origin/main`):** `7b4dbaaade846d532ce31ba1f0d9daa1bf717cde` (`7b4dbaaad`). Clean textual merge (`git merge-tree --write-tree` exits `0`, tree `0e3d1ae2`).
+- **Verdict:** **DO NOT LAND as-is.** Fails to compile on GCC/Clang `-DADI_WERROR=ON` (4 `-Werror=missing-field-initializers` errors) AND **breaks every POSIX rollback in the product** (4 test failures across `adi_collect_export_tests` and `adi_recording_commands_tests` once unblocked, including Kiro's own new POSIX test), because `removePublishedPosix(path, FileRevision)` checks `st_ctime` *after* `renameExclusiveAt`, which itself updates `st_ctime` on Linux and macOS. Items 2, 5, 6, 7 are solid; Item 4's "no fix needed" verdict is wrong about real-app reachability.
+
+*Build & test check (Ubuntu 24.04, GCC 13.3.0, Clang 14.0.6, Ninja, Debug, `-DADI_WERROR=ON`, headless):*
+- **Validators:** All **6/6 Python validators passed** (`validate_ci.py`, `validate_ops.py`, `validate_parity.py`, `validate_pd.py`, `validate_schema.py`, `validate_starter_drums.py`).
+- **Unmodified `2daf3a0d8` build (`-DADI_WERROR=ON`):** **FAILED TO COMPILE** with **4 `-Werror=missing-field-initializers` errors** in `src/adi/project_files.cpp:561`, `src/adi/recording_commands.cpp:2048, 2280`, and `src/adi/media/collect_export.cpp:72`.
+- **With local 1-line unblock (`std::optional<FileRevision> revision{};` at `published_rollback.hpp:15`), 7 headless suites run:**
+  - `adi_project_files_tests`: **PASS** (`16.22 s`)
+  - `adi_clip_edit_tests`: **PASS** (`15.98 s`)
+  - `adi_export_destination_tests`: **PASS** (`0.22 s`)
+  - `adi_foreground_export_exclusion_tests`: **PASS** (`1.15 s`)
+  - `adi_undo_sequence_tests`: **PASS** (`24.26 s`)
+  - `adi_collect_export_tests`: **FAIL (`167 checks, 3 failure(s)`, `7.06 s`)** — `FAIL SQL failure after copying removes only the files published by collection`, `FAIL failed extraction removes first newly published file`, `FAIL rollback removes the exact published revision`
+  - `adi_recording_commands_tests`: **FAIL (`416 checks, 1 failure`, `15.53 s`)** — `FAIL late SQL failure removes the owned publication and preserves the exact private take`
+
+---
+
+### 1. Each fix & live negative-proof checks (do tests fail without their fix?)
+
+| Item | Commit | Verdict | Live negative-proof result |
+|---|---|---|---|
+| **Item 2** (`readControllerBindings` after Delete Clip / Undo / Redo) | `cbc565b4` (`tests/test_clip_edit.cpp:1413-1432`) | **Good (test-only strengthening).** Verified `src/juce/ui_controlbar.cpp:585` (`MIDI Map Mode` disabled: `"Unavailable until the app can act on MIDI controller mappings."`) and `src/adi/controller_maps.cpp:129` (`readControllerBindings` queries `controller_maps` directly; zero live cache in engine/document). | Disabled `controller_maps` restore/delete in `src/adi/clip_image.cpp:87, 116` -> `adi_clip_edit_tests` **FAILED (599 checks, 4 failures)** including `FAIL the live bindings no longer dispatch the deleted clip's mapping` and `FAIL Redo of Delete Clip removes the live binding again`. |
+| **Item 3** (`FileRevision` POSIX rollback) | `6fd4d784` (`publish_file.hpp/.cpp`, `published_rollback.hpp`, `collect_export.cpp`, `project_files.cpp`, `recording_commands.cpp`, `test_collect_export.cpp`) | **BROKEN — does not compile under `-Werror` and breaks POSIX rollback.** See §2 and §5. | Fails on Linux **even with the fix applied** (4 failures across `adi_collect_export_tests` and `adi_recording_commands_tests`). |
+| **Item 5** (`test_foreground_export_exclusion.cpp`) | `24c0ad10` (`tests/test_foreground_export_exclusion.cpp:245-261`) | **Good.** Removed the dual-passing `if (admitted) { ... } else { ... }` branch and dead `if (admitted) document->endExport()`. Now unconditionally asserts `!admitted && named(document->error(), "playback") && other->mailbox().playing()`, matching `ProjectDocument::beginExport()` (`src/adi/ui/project_document.cpp:1561`) and ADR-0270 d1. | Unconditional `!admitted` fails deterministically if `beginExport()` wrongly admits export while another document plays. |
+| **Item 6** (`SessionLayerNet` per-phase exact touches) | `372c7136` (`tests/session_layer_net.hpp:55-105`, `tests/test_undo_sequences.cpp:347-356`) | **Good (with minor authorizer caveat in §4).** Excuses only `"delete session_state"` and `"read session_state key"` in the 3 Arm-cleanup phases instead of the whole `session_state` table. | Injected a stray `SELECT value FROM session_state LIMIT 1` before `removeArm` at `src/adi/track_image.cpp:626` -> `adi_undo_sequence_tests` **FAILED (6617 checks, 3 failures)** naming `Undo of track.create: read session_state value`, `track.delete: read session_state value`, `Redo of track.delete: read session_state value` (before `372c7136`, all 3 passed silently). |
+| **Item 7** (plain-copy premise SQLite catch) | `2daf3a0d` (`tests/test_project_files.cpp:583-592`) | **Good.** `missed` starts `false`; catch accepts only `SQLITE_ERROR` containing `"no such table: project"`. | Wrote `"not a sqlite database"` to `plain` at `tests/test_project_files.cpp:580` (`SQLITE_NOTADB`) -> `adi_project_files_tests` **FAILED (236 checks, 1 failure)**: `FAIL: backup while editing: a plain copy of the open project's file misses the newest edit` (before `2daf3a0d`, it passed silently). |
+
+---
+
+### 2. Deep audit of Item 3 (`6fd4d784` — POSIX `FileRevision` rollback)
+
+| # | Defect | File and line (`2daf3a0d8`) | Scenario & proof |
+|---|---|---|---|
+| **3.1** | **BLOCKER: `removePublishedPosix(path, FileRevision)` breaks EVERY real POSIX rollback because `renameExclusiveAt` itself updates `st_ctime` before the second `checkPublicationRevision` check.** | `src/adi/media/publish_file.cpp:374-410` | Sequence in `removePublishedPosix`: (1) `:392` `checkPublicationRevision(directory, leaf, expected)` passes; (2) `:399` `renameExclusiveAt(directory, leaf, stage, leaf)` moves the file into `.adi-rollback-*` — on **Linux (ext4/tmpfs/xfs/btrfs)** and **macOS (APFS/HFS+)**, `renameat2` / `renamex_np` / `linkat+unlinkat` **updates `st_ctime`** of the moved inode to the current kernel clock (verified live on this VM: `ctime_ns` jumped `+15.57 ms` across `os.rename`, while `mtime_ns` stayed identical — and `recording_commands.cpp:2055` already documents *"Renaming the closed stage can legitimately update ctime"*); (3) `:401` `checkPublicationRevision(stage, leaf, expected)` compares the post-rename `st_ctime` against pre-rename `expected.changed` -> **returns `state_not_recoverable`**; (4) `:409` renames the file **back** to `directory`, leaving the failed publication behind on disk! Kiro only ran on Windows (`#if !defined(_WIN32)` compiled out the test); on Linux this fails **3 checks in `adi_collect_export_tests`** (including Kiro's own `revisionRollbackRejectsReusedInode`) and **1 check in `adi_recording_commands_tests`**. |
+| **3.2** | **TOCTOU in `publishedResult()`: captures `result.revision` by path without even verifying `result.revision->identity == identity`.** | `src/adi/media/publish_file.cpp:563-568` | `publishedResult` already receives the true `identity`, then calls `readFileRevision(target, revisionError)` by path. If another file swaps into `target` in that window, `result.revision` records the **replacement file's** identity, size, and timestamps, causing rollback to delete the replacement file. |
+| **3.3** | **Can rollback STILL remove a file it did not publish (reused inode + same size + same coarse timestamp)?** | `src/adi/media/publish_file.cpp:236-253, 374-380` | **YES.** `FileRevision` (identity + size + mtime + ctime) is a heuristic, not an un-reusable identifier: on filesystems with coarse timestamps — **FAT32** (2 s mtime, no independent ctime), **exFAT** (10 ms / 2 s), **HFS+** (1 s), **ext3** (1 s), **NFSv2/v3** (1 s), and even **Linux ext4/tmpfs/xfs** (`CLOCK_REALTIME_COARSE`, ~1–4 ms tick on standard `CONFIG_HZ=250` kernels) — deleting the published file and creating a new file of the **same size** (e.g., fixed-size header or same-length clip) in the same timestamp tick with a reused inode matches `dev`, `ino`, `size`, `mtime`, AND `ctime` and is deleted. Only a content digest (e.g. BLAKE3) or inode generation (`st_gen` where available) / held fd prevents same-tick same-size collisions. |
+| **3.4** | **Does `ctime` help on every platform it claims?** | `src/adi/media/publish_file.cpp:236-253, 374-410`; `src/adi/media/publish_file.hpp:62-66` | **NO.** (a) Comparing `ctime` after `renameExclusiveAt` breaks valid rollbacks on both Linux and macOS (3.1). (b) On FAT32/exFAT mounted on POSIX, there is no independent POSIX inode `ctime` (synthesized from mtime/birthtime). (c) Even before the rename, benign metadata touches on POSIX (Spotlight/Finder xattrs, `chmod`, backup tools, hard-link count changes) bump `st_ctime` without touching file content, causing valid rollbacks to fail if exact `ctime` equality is required. |
+| **3.5** | **Windows behavior & overstatement, plus missed POSIX callers.** | `src/adi/media/publish_file.cpp:568, 921, 1034-1036`; `src/adi/media/publish_file.hpp:66` | **On Windows:** `removePublishedFile(path, FileRevision)` delegates straight to `removePublishedFile(path, expected.identity)` (`:1036`), so removal semantics do not change — **except** `publishedResult()` (`:568`) now performs an extra `readFileRevision(target)` (`CreateFileW` + 3 handle queries) on every Windows publication even though Windows rollback ignores `size`/`modified`/`changed`. Furthermore, the comment *"NTFS file IDs are unique"* (`:1035`, `.hpp:66`) ignores **FAT32/exFAT/SMB** on Windows, where `windowsIdentityOf` (`:218-221`) falls back to `WindowsLegacy64` (`nFileIndexHigh/Low`), which **is** reused on deletion+recreation (and even NTFS 64-bit FileIds wrap their 16-bit sequence number after 65,536 reuses). **Missed POSIX caller:** `replaceFile` at `publish_file.cpp:909, 921` already captures `old = readFileRevision(target, error)` yet still calls `removePublishedFile(target, old->identity)`. |
+
+---
+
+### 3. Verdicts on Items 1, 4, and 8 ("no fix needed")
+
+| Item | Kiro's verdict | Verification against code |
+|---|---|---|
+| **Item 1** (`ad23a12f8` — sub-tick loop passes stored as `time_base=1`) | No fix needed | **RIGHT.** Verified `src/adi/recording_commands.cpp:286-293, 350-388, 1840-1855`: `prepareLoopCommit` leaves `piece.placementTicks` unset; `recordedImage` checks `exactRecordingTick(tempo, piece.begin, rate)` and `exactRecordingTick(tempo, piece.end, rate)` and requires `*firstTick < *lastTick` (`:357`), falling back to `time_base = 1` (`pos_ns`/`length_ns`, `:365-374`) using tick-exact nanosecond boundaries where one end lies on a tick so neighboring musical clips meet seamlessly. |
+| **Item 4** (`cb04359ac` — `"skipped N ms of input"` message reachability) | No fix needed (*"CLAIM IS WRONG. The message IS reachable"*) | **WRONG for the real app.** Kiro checked only the downstream `if (begun && position == nextTimeline && io.streamTimeSamples > nextStream)` at `src/adi/engine/audio_recording.cpp:610-611` and `src/adi/ui/project_document.cpp:4499-4500`, without tracing the upstream audio driver. Commit `cb04359ac` (28 Nov) originally relied on refused/oversized callbacks advancing `streamTime_` without calling the processor. Subsequent commits `d80b7beb` and `8465b3b1` routed **every** stream-clock jump in `DeviceCore` (`timing.skippedFrames > 0` at `src/juce/device_core.cpp:147-149`, measured xrun jump at `:158-161`, and oversized callback `frames > granted_` at `:176-180`) through `DeviceCore::dropFrames()` (`:115-122`) -> `proc_->processDropout(streamTime_, frames)` -> `LiveMidiProcessor::processDropout` (`src/juce/ui_main.cpp:167-170`) -> `ProjectDocument::processDropout` (`src/adi/ui/project_document.cpp:4135-4143`) -> `Session::RenderBlock::processDropout` (`src/adi/engine/session.cpp:4447-4474`), which calls `captureDropout(...)` AND `transport.advance(count)`, advancing **both** `nextTimeline` and `nextStream` together without triggering `Discontinuity`. Thus in the real app, `skippedInputFrames` is now **unreachable** (only reachable by synthetic direct callers of `AudioInputRecorder` like `tests/test_audio_recording.cpp:1387` that bump `io.streamTimeSamples` without calling `processDropout`). Keeping the defensive branch is harmless, but Kiro's claim that the audit was wrong is itself wrong. |
+| **Item 8** (`cd27b97ed` — `"Freeze retries"`) | No fix needed (commit message misleading) | **RIGHT.** Verified `git show cd27b97ed` (`tests/test_export_while_playing.cpp:540-575`): `captureFreezeAudio` refuses with `"Audio render"` while an export holds the heavy-job slot (`:558-560`), and the test manually calls `captureFreezeAudio` again after the export finishes (`:569`). No automatic retry exists or is called for by ADR-0270 d4 (`docs/DECIDED.md:156, 160`: one heavy job at a time). |
+
+---
+
+### 4. Weakened tests or assertions that pass either way
+
+- **No existing tests were weakened** by Items 2, 5, 6, or 7 (each tightened its assertions).
+- **Item 3 test (`tests/test_collect_export.cpp:614-633`):** `revisionRollbackRejectsReusedInode()` only mutates an in-memory `FileRevision` struct (`++wrongSize.size`, `++wrongModified.modified[1]`, `++wrongChanged.changed[1]`) against the untouched original file; it never tests actual delete + recreate (and fails on Linux at `:631` because of Defect 3.1).
+- **Item 6 note (`tests/test_undo_sequences.cpp:347-355` + `tests/session_layer_net.hpp:55-90`):** Because `detailed_` is a `std::set` and SQLite's authorizer never exposes bound parameter values, excusing `"delete session_state"` and `"read session_state key"` catches any `INSERT`, `UPDATE`, `SELECT value`, or touch of `ui_view`/`window_state`, but would still not catch a second stray `DELETE FROM session_state WHERE key=?` or an unfiltered `DELETE FROM session_state` (an inherent SQLite-authorizer limit; adding a canary row assertion in `session_state` would close that too). Also, if a phase name in `armCleanup[]` ever drifted, `net.touches(phase)` silently returns `{}` and passes `touches.empty()`.
+
+---
+
+### 5. Compile safety (MSVC `/W4 /WX`, Apple clang / FMA, GCC `-Werror`)
+
+| Compiler | Result | Details |
+|---|---|---|
+| **GCC `-Werror` (`-DADI_WERROR=ON`) & Apple clang (`-Wextra -Werror`)** | **FAIL (4 errors)** | `PublishedRollback::File` (`src/adi/media/published_rollback.hpp:10-16`) added `std::optional<FileRevision> revision;` with no default member initializer `{}`, leaving 4 two-element aggregate initializers (`{target, {}}`) failing `-Werror=missing-field-initializers`: `src/adi/project_files.cpp:561`, `src/adi/recording_commands.cpp:2048`, `src/adi/recording_commands.cpp:2280`, and `src/adi/media/collect_export.cpp:72`. Adding `{}` to `revision` at `published_rollback.hpp:15` (or 3-element initializers) fixes all 4. |
+| **Apple clang FMA / exact `double ==`** | **Clean** | Zero floating-point math or float `==` comparisons added in `origin/main...origin/basics/kiro-audit-859`. |
+| **MSVC `/W4 /WX`** | **Clean** | Kiro built on MSVC Debug; static scan of all 12 files shows no `/W4` narrowing, shadowing, or signed/unsigned issues. |
+
+---
+
 ## 2026-12-04 — Pre-landing adversarial review (read-only): `land/basics-1204b` (`2ed0d944c`) against `origin/land/basics-1204a` (`69d98cf3c`)
 
 *Reviewed heads (read-only on code):*
