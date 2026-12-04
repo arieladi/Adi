@@ -20360,6 +20360,67 @@ void playFromSelection(AppCommands &commands, const std::filesystem::path &dir) 
     root.arrangement.selectClip(3, 2);
     check(sel.clip == 2 && playsFrom(3 * bar), "a clip chosen by its accessible press plays from its start");
 }
+// The director's Mac test of 4 December: a folded group's overview of what it holds fills its row,
+// however tall the row is made, as a track's clips grow with its height.
+void groupOverviewScales(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "group-overview.adi", true, {}, error);
+    check(document != nullptr, "a new project for the group overview");
+    if (!document)
+        return;
+    const auto bar = textproj::kWhole;
+    {
+        std::vector<OpRequest> make(4);
+        make[0].opType = "track.create";
+        make[0].payload = {{"id", 20}, {"kind", "group"}, {"name", "Group"}, {"index", 0}};
+        make[1].opType = "track.create";
+        make[1].payload = {{"id", 21}, {"kind", "midi"}, {"name", "Held One"}, {"index", 0}, {"parent", 20}};
+        make[2].opType = "track.create";
+        make[2].payload = {{"id", 22}, {"kind", "midi"}, {"name", "Held Two"}, {"index", 1}, {"parent", 20}};
+        make[3].opType = "clip.create";
+        make[3].payload = {{"id", 1}, {"track", 21}, {"kind", "midi"}, {"name", "Held"}, {"pos", 0}, {"length", 4 * bar}};
+        check(document->ops().submit(std::move(make)).ok && document->synchronise(),
+              "a group holding two MIDI tracks, a clip on the first");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "group-overview");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 30;
+    geo.left = 0;
+    root.frame();
+    const auto position = geo.rows(root.reader()).find(20);
+    check(position < geo.rows(root.reader()).size(), "the group has a row");
+    {
+        auto &headers = root.arrangement.headers;
+        const auto at = headers.foldSwitch(0, laneTop(root, 20)).getCentre();
+        headers.mouseDown(pressAt(headers, at));
+        headers.mouseUp(pressAt(headers, at));
+        root.mark(DirtySet::All);
+        root.frame();
+    }
+    check(root.state().foldedGroups.contains(20) && geo.heightFor(21) == 0, "the group is folded");
+    const auto overview = root.arrangement.colourFor(position).brighter(0.2f);
+    const auto paintedAt = [&](int height, float fraction) {
+        geo.resizeTrack(20, height);
+        root.mark(DirtySet::All);
+        root.frame();
+        juce::Image image(juce::Image::ARGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            canvas.paintEntireComponent(g, true);
+        }
+        const int y = laneTop(root, 20) + static_cast<int>(static_cast<float>(height) * fraction);
+        return image.getPixelAt(static_cast<int>(geo.x(bar)) + 2, y);
+    };
+    // Two rows share the lane: the first, Held One's, fills nearly the top half; Held Two has no clip.
+    check(paintedAt(40, 0.4f) == overview && paintedAt(40, 0.75f) != overview,
+          "at 40 pixels the overview's first row reaches 40% of the row, the second row empty");
+    check(paintedAt(200, 0.1f) == overview && paintedAt(200, 0.4f) == overview && paintedAt(200, 0.75f) != overview,
+          "at 200 pixels it still fills the top half of the row: it grows with the row");
+}
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
 // locator; Previous and Next, to the arrangement's start or end past the first or the last; a click
 // jumps, a double-click while stopped plays; Ctrl/Cmd+R renames, Edit Info Text, the arrows move it,
@@ -43962,6 +44023,7 @@ int main(int argc, char **argv) {
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
     trace("clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
     trace("playFromSelection", [&] { playFromSelection(commands, temp.path()); });
+    trace("groupOverviewScales", [&] { groupOverviewScales(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });
     trace("redoShortcut", [&] { redoShortcut(temp.path()); });

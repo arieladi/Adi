@@ -9638,7 +9638,8 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
 void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y, int h, juce::Colour colour) const {
     // Live's group track (manual 18.3, its figure of a folded group): a darker lane, and in it an
     // overview of the clips of every track the group holds, at any depth, a thin row each, in
-    // the group's colour. Folded or not.
+    // the group's colour. Folded or not. The rows share the lane's height, so a taller group row
+    // shows a taller overview, as a track's clips grow with its height (the director, 4 December).
     const auto &geo = view.geometry;
     const auto rows = geo.rows(view.reader());
     g.setColour(look::ink.withAlpha(0.16f));
@@ -9650,7 +9651,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
             ++held;
     if (held == 0)
         return;
-    const float pitch = std::min(8.f, static_cast<float>(h - 6) / static_cast<float>(held));
+    const float pitch = static_cast<float>(h - 6) / static_cast<float>(held);
     const float bar = pitch >= 4.f ? pitch - 2.f : std::max(1.f, pitch);
     float top = static_cast<float>(y) + 3.f;
     g.setColour(colour.brighter(0.2f));
