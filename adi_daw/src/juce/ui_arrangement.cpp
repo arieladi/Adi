@@ -9075,6 +9075,10 @@ clip_volume::Envelope ArrangementCanvas::shapedVolumeCurve(const CurveShapeDrag 
         if (p.sourceFrame == frame.frameRight)
             rightLevel = p.db;
     }
+    // A handle dragged back to where it was pressed gives the curve as it was, bit for bit: a factor of one still
+    // rounds (anchor + (level - anchor) * 1 is not always the level), and a drag that changes nothing writes nothing.
+    if (drag.handle == Handle::StretchTime ? drag.distance.x == 0.f : rise == 0.f)
+        return unshaped;
     const double mean = sum / static_cast<double>(frame.picked.size());
     const double width = frame.frameRight - frame.frameLeft; // negative where the clip plays its audio reversed
     const auto along = [&](double at) { return width == 0. ? .5 : std::clamp((at - frame.frameLeft) / width, 0., 1.); };
@@ -9105,6 +9109,8 @@ clip_volume::Envelope ArrangementCanvas::shapedVolumeCurve(const CurveShapeDrag 
         for (const auto i : frame.picked) {
             const double t = along(unshaped[i].sourceFrame);
             const double weight = width == 0. ? 1. : leftSide ? 1. - t : t;
+            if (weight == 0.)
+                continue; // the end held stays exactly where it is
             shaped[i].db = clampCurveDb(drag.sideOnly ? mean + (unshaped[i].db - mean) * (1. + (contrast - 1.) * weight)
                                                       : unshaped[i].db + delta * weight);
         }
@@ -9203,6 +9209,10 @@ void ArrangementCanvas::dragCurveShaping(const juce::MouseEvent &e) {
     const bool sideways = drag.handle == VolumeCurveHandle::StretchTime;
     // Shift: finer, as on the automation transform's handles.
     drag.distance += motion * (!sideways && e.mods.isShiftDown() ? kCurveShapeFineScale : 1.f);
+    // Back where it was pressed: exactly no distance, whatever the sum of the steps there rounded to.
+    for (float *axis : {&drag.distance.x, &drag.distance.y})
+        if (std::abs(*axis) < 1e-3f)
+            *axis = 0.f;
     drag.sideOnly = e.mods.isAltDown() &&
                     (drag.handle == VolumeCurveHandle::TiltLeft || drag.handle == VolumeCurveHandle::TiltRight);
     std::vector<double> after;

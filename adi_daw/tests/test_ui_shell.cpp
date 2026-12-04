@@ -23770,7 +23770,9 @@ void clipVolumeCurveShaping(AppCommands &commands, const std::filesystem::path &
     const double meanWas = (was[2].db + was[3].db + was[4].db + was[5].db) / 4.;
     check(dragHandle(Handle::TiltLeft, {0.f, -20.f}, juce::ModifierKeys::altModifier), "Alt and drag the left corner up");
     now = curveNow();
-    check(std::abs(now[2].db - meanWas) > std::abs(was[2].db - meanWas) + .1 && now[5].db == was[5].db &&
+    // The far end is held (its weight is 0): compared within rounding, as a compiler that fuses a multiply-add may
+    // land a hair off the level kept.
+    check(std::abs(now[2].db - meanWas) > std::abs(was[2].db - meanWas) + .1 && std::abs(now[5].db - was[5].db) < 1e-9 &&
               unchangedOutside(was, now) && root.undoTitle(false) == "Undo Spread Volume Points" && oneStep(was, now),
           "Alt on a corner spreads that side only, the other end held, one step of Undo");
 
@@ -23805,6 +23807,44 @@ void clipVolumeCurveShaping(AppCommands &commands, const std::filesystem::path &
               "Stretch in time spreads the points picked over a longer stretch, their levels kept, one step of Undo");
         check(canvas.volumeCurvePickCount() == 4 && canvas.volumeCurveShapingBox(),
               "the points stay picked where the stretch left them");
+    }
+
+    // A handle dragged away and back to where it was pressed changes nothing and writes nothing (Gemini 2.3): a
+    // factor of one, or a stretch of one, gives the curve back bit for bit.
+    {
+        struct Back {
+            Handle handle;
+            juce::Point<float> by;
+            juce::ModifierKeys held;
+            const char *name;
+        };
+        const auto alt = juce::ModifierKeys(juce::ModifierKeys::altModifier);
+        for (const auto &back : {Back{Handle::MoveAll, {0.f, -20.f}, {}, "Move all"}, Back{Handle::Scale, {0.f, -20.f}, {}, "Scale"},
+                                 Back{Handle::ScaleMiddle, {0.f, 20.f}, {}, "Scale around the middle"},
+                                 Back{Handle::TiltLeft, {0.f, -20.f}, {}, "Tilt left"},
+                                 Back{Handle::TiltLeft, {0.f, -20.f}, alt, "Alt and Tilt left"},
+                                 Back{Handle::TiltRight, {0.f, 20.f}, alt, "Alt and Tilt right"},
+                                 Back{Handle::StretchTime, {20.f, 0.f}, {}, "Stretch in time"}}) {
+            const auto curveBefore = curveNow();
+            const auto headBefore = head();
+            const auto at = canvas.volumeCurveHandlePoint(back.handle);
+            if (!at) {
+                check(false, back.name);
+                continue;
+            }
+            const auto pressMods = left.withFlags(back.held.getRawFlags());
+            const auto pointsBefore = canvas.volumeCurvePointsOnScreen(clip);
+            canvas.mouseDown(pressAt(canvas, *at, pressMods));
+            canvas.mouseDrag(dragAt(canvas, *at, *at + back.by * .5f, pressMods));
+            canvas.mouseDrag(dragAt(canvas, *at, *at + back.by, pressMods));
+            const bool movedAway = canvas.volumeCurvePointsOnScreen(clip) != pointsBefore;
+            canvas.mouseDrag(dragAt(canvas, *at, *at + back.by * .5f, pressMods));
+            canvas.mouseDrag(dragAt(canvas, *at, *at, pressMods));
+            canvas.mouseUp(dragAt(canvas, *at, *at, back.held));
+            root.frame();
+            check(movedAway && head() == headBefore && curveNow() == curveBefore,
+                  (std::string(back.name) + " dragged away and back to where it was pressed: nothing written").c_str());
+        }
     }
 
     // Escape cancels a handle drag in hand: nothing is written.
