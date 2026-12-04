@@ -449,26 +449,44 @@ std::ptrdiff_t readDigestChunk(void* context, std::span<char> buffer) noexcept {
     return bytes;
 #endif
 }
+thread_local SyncFaults injectedSyncFaults{};
+// fsync, or FlushFileBuffers on Windows.
+std::error_code plainFlush(NativeFile file) noexcept {
+#if defined(_WIN32)
+    if(!FlushFileBuffers(file))return nativeError();
+#else
+    int result;
+    do {result=::fsync(file);}while(result!=0 && errno==EINTR);
+    if(result!=0)return nativeError();
+#endif
+    return {};
+}
+// To the medium itself: F_FULLFSYNC on macOS, where fsync stops at the drive's cache.
+std::error_code fullFlush(NativeFile file) noexcept {
+#if defined(__APPLE__)
+    int result;
+    do {result=::fcntl(file,F_FULLFSYNC);}while(result!=0 && errno==EINTR);
+    if(result!=0)return nativeError();
+    return {};
+#else
+    return plainFlush(file);
+#endif
+}
 std::error_code syncStaged(const fs::path& path) noexcept {
     NativeOwner file;
 #if defined(_WIN32)
     file.value=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,
         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(file.value==invalidFile)return nativeError();
-    if(!FlushFileBuffers(file.value))return nativeError();
 #else
     file.value=::open(path.c_str(),O_RDONLY|O_CLOEXEC);
+#endif
     if(file.value==invalidFile)return nativeError();
-#if defined(__APPLE__)
-    int result;
-    do {result=::fcntl(file.value,F_FULLFSYNC);}while(result!=0 && errno==EINTR);
-#else
-    int result;
-    do {result=::fsync(file.value);}while(result!=0 && errno==EINTR);
-#endif
-    if(result!=0)return nativeError();
-#endif
-    return {};
+    const auto faults=injectedSyncFaults;
+    const auto full=faults.full?faults.full:fullFlush(file.value);
+    if(!full || !syncUnsupported(full))return full;
+    // SMB, NFS, FUSE and many FAT32/exFAT volumes refuse F_FULLFSYNC on
+    // macOS. Fall back to fsync, as SQLite's own unixSync does.
+    return faults.plain?faults.plain:plainFlush(file.value);
 }
 std::error_code syncFolder(const fs::path& path) noexcept {
     NativeOwner directory;
@@ -509,6 +527,20 @@ std::error_code classicReplace(const fs::path& source, const fs::path& target) n
 #if defined(_WIN32)
     if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
     return {static_cast<int>(GetLastError()), std::system_category()};
+#else
+    std::error_code error;
+    fs::rename(source, target, error);
+    return error;
+#endif
+}
+// After the caller saw the target absent. Windows' plain rename still refuses
+// an existing name; a POSIX rename would replace one arriving in the window.
+std::error_code renameChecked(const fs::path& source, const fs::path& target) noexcept {
+#if defined(_WIN32)
+    if (MoveFileExW(source.c_str(), target.c_str(), 0)) return {};
+    const auto error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return std::make_error_code(std::errc::file_exists);
+    return {static_cast<int>(error), std::system_category()};
 #else
     std::error_code error;
     fs::rename(source, target, error);
@@ -954,6 +986,24 @@ std::error_code syncPublishedDirectory(const fs::path& path) noexcept {
     if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
     return syncFolder(path);
 }
+std::error_code syncPublishedFile(const fs::path& path) noexcept {
+    if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
+    return syncStaged(path);
+}
+bool syncUnsupported(const std::error_code& error) noexcept {
+    if(error==std::errc::not_supported || error==std::errc::operation_not_supported ||
+       error==std::errc::invalid_argument || error==std::errc::inappropriate_io_control_operation ||
+       error==std::errc::function_not_supported)return true;
+#if defined(_WIN32)
+    return error.category()==std::system_category() &&
+        (error.value()==ERROR_INVALID_FUNCTION || error.value()==ERROR_NOT_SUPPORTED);
+#else
+    return false;
+#endif
+}
+void injectSyncFaultsForTest(SyncFaults faults) noexcept {
+    injectedSyncFaults=faults;
+}
 std::error_code removePublishedFile(const fs::path& path,const FileIdentity& expected) noexcept {
     if(audio::onAudioThread)return std::make_error_code(std::errc::operation_not_permitted);
 #if defined(_WIN32)
@@ -1048,6 +1098,13 @@ PublicationReceipt::Result PublicationReceipt::publish(const fs::path& source, c
     do {
         error = syncStaged(source);
     } while (error && retry(error));
+    // A volume that cannot flush at all still takes the delivery; it is
+    // reported as unconfirmed durability, like a failed folder sync.
+    std::error_code unflushed;
+    if (error && syncUnsupported(error)) {
+        unflushed = error;
+        error.clear();
+    }
     if (error)
         return {error, {}};
     do {
@@ -1090,7 +1147,7 @@ PublicationReceipt::Result PublicationReceipt::publish(const fs::path& source, c
     } catch (...) {
         error = std::make_error_code(std::errc::io_error);
     }
-    return {{}, error};
+    return {{}, error ? error : unflushed};
 }
 
 std::error_code PublicationReceipt::inspect() const noexcept {
@@ -1192,7 +1249,17 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             synced=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
         }while(synced && !hooks.stop.stop_requested() && retry(synced));
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
-        if(synced)return {PublishStatus::failed,false,"sync staging file: "+synced.message()};
+        if(synced && !syncUnsupported(synced))return {PublishStatus::failed,false,"sync staging file: "+synced.message()};
+        // A volume that cannot flush at all (neither F_FULLFSYNC nor fsync)
+        // still takes the file; the result says it may not be on disk yet.
+        const auto unflushed=[unsupported=synced](PublishResult result) {
+            if(!unsupported)return result;
+            std::string warning="file published; this volume cannot flush it to disk: "+unsupported.message();
+            if(!result.warning.empty())warning+="\n"+result.warning;
+            result.warning=std::move(warning);
+            result.durabilityConfirmed=false;
+            return result;
+        };
         std::error_code error;
         do {
             if (beforeRename) {
@@ -1206,9 +1273,29 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
             error=hooks.rename?hooks.rename(source,target):renameExclusive(source,target);
         }while(error && !hooks.stop.stop_requested() && retry(error));
-        if (!error) return publishedResult(target,*identity,hooks.syncDirectory);
+        if (!error) return unflushed(publishedResult(target,*identity,hooks.syncDirectory));
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if (error == std::errc::file_exists) return {PublishStatus::exists, false, error.message()};
+        if(policy==PublishPolicy::CheckedRenameFallback) {
+            if(!unsupportedRename(error))return {PublishStatus::failed,false,"exclusive rename: "+error.message()};
+            // exFAT, FAT32 and some SMB or FUSE volumes have no exclusive
+            // rename. Check the name is still free right before a plain one.
+            if(!sameStage())return {PublishStatus::failed,false,"staging file changed before checked rename"};
+            std::error_code occupiedError;
+            const auto occupied=fs::symlink_status(target,occupiedError);
+            if(occupied.type()!=fs::file_type::not_found) {
+                if(occupied.type()==fs::file_type::none)
+                    return {PublishStatus::failed,true,"inspect destination: "+occupiedError.message()};
+                return {PublishStatus::exists,true,"destination exists"};
+            }
+            if(hooks.stop.stop_requested())return {PublishStatus::cancelled,true,{}};
+            const auto plain=renameChecked(source,target);
+            if(plain==std::errc::file_exists)return {PublishStatus::exists,true,plain.message()};
+            if(plain)return {PublishStatus::failed,true,"checked rename: "+plain.message()};
+            auto result=unflushed(publishedResult(target,*identity,hooks.syncDirectory));
+            result.usedFallback=true;
+            return result;
+        }
         if(policy==PublishPolicy::AtomicOnly)return {PublishStatus::failed,false,"atomic publication: "+error.message()};
         if(!sameStage())return {PublishStatus::failed,false,"staging file changed before copy fallback"};
         copying = true;

@@ -1597,7 +1597,7 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
         if (drag.generation != panel_.root.committedGeneration()) {
             titleDrag_.reset();
             panel_.previewTrackDrop(std::nullopt);
-        } else if (drag.moving || std::abs(at.x - drag.startX) > 4) {
+        } else if (drag.moving || movedPastSlop(e)) {
             if (!drag.moving)
                 focusIfShowing(panel_);
             drag.moving = true;
@@ -1608,7 +1608,8 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
         }
         return;
     }
-    if (resizeFrom_ < 0)
+    resizeMoved_ = resizeMoved_ || movedPastSlop(e);
+    if (resizeFrom_ < 0 || !resizeMoved_)
         return;
     auto &view = panel_.root.arrangement;
     const int dy = e.getDistanceFromDragStartY();
@@ -1669,6 +1670,7 @@ void MixerStrip::selectTitle(std::int64_t track) {
     selection.picked.clear();
 }
 void MixerStrip::mouseDown(const juce::MouseEvent &e) {
+    resizeMoved_ = false;
     if (std::exchange(titleDrag_, std::nullopt))
         panel_.previewTrackDrop(std::nullopt);
     if (const auto edge = splitLine(e); edge && !e.mods.isPopupMenu()) {

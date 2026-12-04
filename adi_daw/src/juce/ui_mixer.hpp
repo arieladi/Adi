@@ -327,6 +327,7 @@ class MixerStrip final : public juce::Component,
     void beginLive(gesture::ScalarKind, std::int64_t id, gesture::ScalarControlDomain, const std::string &label);
     bool endLive();
     int resizeFrom_ = -1; // the track's height when its split line was pressed; -1 while not resizing
+    bool resizeMoved_ = false; // that press has moved past the shared drag threshold (movedPastSlop)
     bool resizeFromTop_ = false;
     struct TitleDrag {
         std::int64_t source;

@@ -13434,8 +13434,17 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     if (points.size() != 3)
         return;
     const auto selected = editor.pointPosition(points[1]);
-    editor.mouseDown(pressAt(editor, selected));
-    editor.mouseUp(pressAt(editor, selected));
+    {
+        // A click on a breakpoint with a slip of a pixel, held, selects it and moves nothing: no step.
+        const auto beforeSlip = OpJournal(document->store()).headSeq();
+        const juce::Point<float> slip{selected.x + 1.f, selected.y + 1.f};
+        editor.mouseDown(pressAt(editor, selected));
+        editor.mouseDrag(dragAt(editor, selected, slip, {}, 400));
+        editor.mouseUp(dragAt(editor, selected, slip, {}, 400));
+        root.frame();
+        check(OpJournal(document->store()).headSeq() == beforeSlip && current(mod.id) == points,
+              "a slipped, held click on a controller breakpoint writes nothing");
+    }
     check(editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && current(mod.id).size() == 2,
           "Delete removes the selected breakpoint");
     root.frame();
@@ -18658,6 +18667,17 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
           "CT-04: one click chooses the whole audio pass and restores the comp audition");
     check(root->command(AppCommands::Undo) && head() == original && initial(),
           "CT-04: one Undo restores the comp and leaves both take sources");
+    {
+        // The same click with a slip of two pixels, held past JUCE's 300 ms drag time: still a click.
+        const juce::Point<float> slip{earlier.x + 2.f, earlier.y + 1.f};
+        canvas.mouseDown(pressAt(canvas, earlier, left));
+        canvas.mouseDrag(dragAt(canvas, earlier, slip, left, 400));
+        canvas.mouseUp(dragAt(canvas, earlier, slip, {}, 400));
+        check(head() != original && oneEdit() && hasComp("Earlier", passFrames, 0, bar),
+              "CT-04: a click with a two-pixel slip, held, still chooses the whole audio pass");
+        check(root->command(AppCommands::Undo) && head() == original && initial(),
+              "CT-04: one Undo restores the comp after the slipped click");
+    }
 
     const auto from = point(bar / 4, laneY(1, 1));
     const auto to = point(3 * bar / 4, laneY(1, 1));
@@ -21369,6 +21389,19 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
               clips()[1]->fadeInTicks == 0 &&
               document->ops().nextUndo() && document->ops().nextUndo()->label == "Change Fade",
           "the fade in is a quarter of a bar, one undo step, the other clip untouched");
+    if (const auto handle = canvas.fadeHandlePoint(Handle{first, 4, true, false})) {
+        // A click on the handle a little off its centre, with a slip of a pixel and held past JUCE's 300 ms
+        // drag time, is a click: the fade stays and nothing is written.
+        const auto journal = OpJournal(document->store()).headSeq();
+        const auto fadeBefore = clips()[0]->fadeInTicks;
+        const juce::Point<float> off{handle->x + 2.f, handle->y}, slip{handle->x + 3.f, handle->y + 1.f};
+        canvas.mouseDown(pressAt(canvas, off));
+        canvas.mouseDrag(dragAt(canvas, off, slip, {}, 400));
+        canvas.mouseUp(dragAt(canvas, off, slip, {}, 400));
+        root.frame();
+        check(OpJournal(document->store()).headSeq() == journal && clips()[0]->fadeInTicks == fadeBefore,
+              "a slipped, held click on a fade handle changes nothing and writes no step");
+    }
     // The render shows the fade: the body under the fade is darker at the clip's start.
     {
         juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
@@ -21748,9 +21781,13 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 static_cast<std::uint64_t>(node->audio->sourceLengthFrames)).markers;
         };
         const auto before = markers();
-        const auto eventAt = [&](std::int64_t tick) {
-            return pressAt(sample, {static_cast<float>(sample.time.x(tick)), static_cast<float>(sample.waveArea().getY() - 4)},
-                           juce::ModifierKeys::leftButtonModifier);
+        const auto pointAt = [&](std::int64_t tick) {
+            return juce::Point<float>{static_cast<float>(sample.time.x(tick)), static_cast<float>(sample.waveArea().getY() - 4)};
+        };
+        const auto eventAt = [&](std::int64_t tick) { return pressAt(sample, pointAt(tick), juce::ModifierKeys::leftButtonModifier); };
+        // The mouse at `tick` in a drag pressed at `from`, as JUCE reports it (the press's position kept).
+        const auto dragEvent = [&](std::int64_t from, std::int64_t tick) {
+            return dragAt(sample, pointAt(from), pointAt(tick), juce::ModifierKeys::leftButtonModifier);
         };
         sample.mouseDoubleClick(eventAt(textproj::kPPQ));
         root.frame();
@@ -21760,8 +21797,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         if (added.size() == 3) {
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
-            sample.mouseDrag(eventAt(betweenGridLines));
-            sample.mouseUp(eventAt(betweenGridLines));
+            sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));
+            sample.mouseUp(dragEvent(added[1].tick, betweenGridLines));
             root.frame();
             const auto moved = markers();
             check(moved.size() == 3 && moved[1].sourceFrame == added[1].sourceFrame && moved[1].tick > added[1].tick,
@@ -21806,8 +21843,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             check(pinned.size() == 4, "two interior markers set up the Warp From Here suffix edit");
             if (pinned.size() == 4) {
                 sample.mouseDown(eventAt(pinned[2].tick));
-                sample.mouseDrag(eventAt(3 * beat + beat / 2));
-                sample.mouseUp(eventAt(3 * beat + beat / 2));
+                sample.mouseDrag(dragEvent(pinned[2].tick, 3 * beat + beat / 2));
+                sample.mouseUp(dragEvent(pinned[2].tick, 3 * beat + beat / 2));
                 root.frame();
                 const auto oldMap = markers();
                 sample.time.grid.snap = true;
@@ -22739,6 +22776,16 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         const auto dots = canvas.volumeCurvePointsOnScreen(clip);
         check(dots.size() == 3, "three dots before the double-click");
         if (dots.size() == 3) {
+            // The double-click's first click slips two pixels and is held: it moves nothing, so the
+            // double-click stays one step of Undo, the delete.
+            const auto unslipped = curveNow();
+            const juce::Point<float> slip{dots[1].x + 2.f, dots[1].y + 1.f};
+            canvas.mouseDown(pressAt(canvas, dots[1], left));
+            canvas.mouseDrag(dragAt(canvas, dots[1], slip, left, 400));
+            canvas.mouseUp(dragAt(canvas, dots[1], slip, {}, 400));
+            root.frame();
+            check(head() == before + 3 && curveNow() == unslipped,
+                  "a click on a point with a slip of two pixels, held, moves nothing and writes nothing");
             const auto now = juce::Time::getCurrentTime();
             const juce::MouseEvent twice{juce::Desktop::getInstance().getMainMouseSource(), dots[1], left, 1.f, 0.f, 0.f,
                                          0.f, 0.f, &canvas, &canvas, now, dots[1], now, 2, false};
@@ -23081,6 +23128,16 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         editor->mouseUp(dragAt(*editor, added, lower));
         check(editor->shape().size() == 3 && editor->shape()[1].position > .5 && editor->shape()[1].gain < .45,
               "a drag moves the point later and lower");
+        {
+            // A click on the point with a slip of two pixels, held: it stays where it is.
+            const auto shapeBefore = editor->shape();
+            const auto dot = editor->pointOnScreen(shapeBefore[1]);
+            const juce::Point<float> slip{dot.x + 2.f, dot.y + 1.f};
+            editor->mouseDown(pressAt(*editor, dot, left));
+            editor->mouseDrag(dragAt(*editor, dot, slip, left, 400));
+            editor->mouseUp(dragAt(*editor, dot, slip, {}, 400));
+            check(editor->shape() == shapeBefore, "a click on a point with a two-pixel slip, held, moves nothing");
+        }
         click(editor->pointOnScreen(editor->shape()[1]), left, 2);
         check(editor->shape().size() == 2, "a double-click removes it");
         click(at(.5f), left);
@@ -23150,6 +23207,58 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             root.frame();
             const auto back = current()->manualFadeShapes;
             check(back && (*back)[0] == chosen && (*back)[1].empty(), "one Undo takes both sides back");
+        }
+        // Several clips: the shape chosen goes to every clip whose own shape differs from it, even when the
+        // first clip, where the editor starts, already has it; one step of Undo, nothing to a clip that has it.
+        auto reused = imported;
+        reused.media = {}; // the pool row the first clip uses, as it is
+        auto secondDrop = dropAudio(*document->view().current(), 4, 2 * duration, "Second", std::move(reused));
+        check(secondDrop.refusal.empty() && document->ops().submit(std::move(secondDrop.ops)).ok && document->synchronise(),
+              "a second audio clip on the track");
+        root.frame();
+        std::int64_t second = 0;
+        for (const auto &c : root.reader().findTrack(4)->clips)
+            if (c->id != clip)
+                second = c->id;
+        const auto clipNode = [&](std::int64_t id) -> const engine::ClipNode * {
+            for (const auto &c : root.reader().findTrack(4)->clips)
+                if (c->id == id)
+                    return c.get();
+            return nullptr;
+        };
+        check(second != 0 && document->ops().submit(fade_edits_detail::setFades(second, duration / 4, std::nullopt, "Fade")).ok &&
+                  document->synchronise(),
+              "the second clip has a plain fade in");
+        root.frame();
+        root.arrangement.showFadeEditor({clip}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor) {
+            editor->setShape(FadeEditorPanel::preset(2));
+            check(editor->done(), "the first clip's fade in is given the third shape");
+            root.frame();
+        }
+        const auto oneShaped = head();
+        root.arrangement.showFadeEditor({clip, second}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && second != 0) {
+            check(editor->clipCount() == 2 && editor->shape() == FadeEditorPanel::preset(2),
+                  "the editor on both clips starts from the first clip's shape");
+            editor->setShape(FadeEditorPanel::preset(2));
+            check(editor->done(), "Done with the first clip's own shape chosen for both");
+            root.frame();
+            const auto *a = clipNode(clip), *b = clipNode(second);
+            const auto step = History(store).nextUndo();
+            check(head() == oneShaped + 1 && step && step->opCount == 1 && root.undoTitle(false) == "Undo Change Fade Shape" &&
+                      a && a->manualFadeShapes && (*a->manualFadeShapes)[0] == FadeEditorPanel::preset(2) &&
+                      b && b->manualFadeShapes && (*b->manualFadeShapes)[0] == FadeEditorPanel::preset(2),
+                  "the second clip takes the shape chosen, one step of Undo, and the first, which had it, is not written");
+            root.arrangement.showFadeEditor({clip, second}, true);
+            editor = root.arrangement.fadeEditorPanel();
+            if (editor) {
+                const auto both = head();
+                editor->setShape(FadeEditorPanel::preset(2));
+                check(editor->done() && head() == both, "chosen again when both clips have it, nothing is written");
+            }
         }
     }
     commands.detach(root);
@@ -24044,6 +24153,74 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                       root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 1.) &&
                       root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
                   "each step is one Undo");
+            // A click into the open field gives it the keys itself, as a real click does: Return there keeps
+            // the value, Escape there leaves it, and leaving the field keeps the old value, as a value
+            // slider's typed entry does.
+            auto *field = entryOf(row.get());
+            const auto clickInto = [&] {
+                const auto inside = field->getLocalBounds().getCentre().toFloat();
+                field->mouseDown(pressAt(*field, inside, juce::ModifierKeys::leftButtonModifier));
+                field->mouseUp(pressAt(*field, inside));
+            };
+            check(field && row->keyPressed(enter) && field->isVisible() && typeInto(*row, "-3"),
+                  "Enter opens the click level's field again and -3 is typed");
+            if (field && field->isVisible()) {
+                clickInto();
+                check(field->keyPressed(enter) && !field->isVisible() && sameLevel(stored().metronomeOptions.levelDb, -3.) &&
+                          root.undoTitle(false) == "Undo Change Metronome Level",
+                      "Return in the field clicked into keeps the typed level, one undo step, and closes it");
+                check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                      "one Undo takes the typed level back");
+            }
+            const auto unchanged = [&](const char *what) {
+                // Nothing written: the -3 step undone above is still there to redo.
+                check(field && !field->isVisible() && sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                          root.undoTitle(true) == "Redo Change Metronome Level",
+                      what);
+            };
+            if (field && row->keyPressed(enter) && typeInto(*row, "-7")) {
+                clickInto();
+                check(field->keyPressed(escape), "Escape in the field clicked into is the field's");
+                unchanged("Escape in the field clicked into closes it and keeps the old level");
+            }
+            if (field && row->keyPressed(enter) && typeInto(*row, "-9")) {
+                clickInto();
+                field->focusLost(juce::Component::focusChangedDirectly);
+                unchanged("the field losing the keyboard closes it and keeps the old level");
+            }
+            const auto pumpTimers = [&] {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+                while (std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    juce::Timer::callPendingTimersSynchronously();
+                }
+            };
+            // A field clicked into has the keyboard itself: the pointer leaving the row does not throw the typing away.
+            row->setHighlighted(true);
+            if (field && row->keyPressed(enter) && typeInto(*row, "-6")) {
+                clickInto();
+                field->focusGained(juce::Component::focusChangedByMouseClick); // what the click gives it
+                row->setHighlighted(false);
+                pumpTimers();
+                check(field->isVisible() && field->getText() == "-6",
+                      "a field that has the keyboard stays open, with its typing, when the pointer leaves the row");
+                check(field->keyPressed(enter) && !field->isVisible() && sameLevel(stored().metronomeOptions.levelDb, -6.),
+                      "and Return there keeps it");
+                check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+                      "one Undo takes it back");
+            }
+            // The menu moves its highlight to another row as the pointer goes there: the field closes too,
+            // keeping the old level, rather than staying open on a row that no longer takes the keys.
+            row->setHighlighted(true);
+            if (field && row->keyPressed(enter) && typeInto(*row, "-11")) {
+                row->setHighlighted(false);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                while (field->isVisible() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    juce::Timer::callPendingTimersSynchronously();
+                }
+                unchanged("the highlight moving to another row closes the field and keeps the old level");
+            }
         }
         auto *cueEntry = entryOf(cueRow.get());
         check(cueRow && cueRow->keyPressed(enter) && cueEntry && cueEntry->isVisible() &&
@@ -30913,10 +31090,13 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
         check(laneOf().data != nullptr && laneOf().data->points.size() == 1 &&
                   OpJournal(document->store()).headSeq() == beforeDelete,
               "pressing a breakpoint waits to distinguish a click from a drag");
-        canvas.mouseUp(press);
+        // A slip of two pixels and a press held past JUCE's 300 ms drag time: still a click.
+        const juce::Point<float> slip{movedAt.x + 2.f, movedAt.y + 1.f};
+        canvas.mouseDrag(dragAt(canvas, movedAt, slip, left, 400));
+        canvas.mouseUp(dragAt(canvas, movedAt, slip, {}, 400));
         root.frame();
         check(laneOf().lane == nullptr && root.undoTitle(false) == "Undo Delete Automation Point",
-              "one plain click deletes the last breakpoint and its lane");
+              "one plain click, even with a slip of two pixels and held, deletes the last breakpoint and its lane");
         const auto deleted = OpJournal(document->store()).headSeq();
         const auto second = juce::MouseEvent{press.source, movedAt, left, 1.f, 0.f, 0.f, 0.f, 0.f, &canvas, &canvas,
             press.eventTime, movedAt, press.eventTime, 2, false};
@@ -33473,13 +33653,14 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
     nav.infoMode.setSelectedId(2, juce::sendNotificationSync);
     mix.analysis.setMode(SharedSpectrumView::Mode::Phase);
     const auto previewCentre = nav.preview.getLocalBounds().getCentre().toFloat();
+    // A click on the preview, even with a slip of two pixels and held past JUCE's 300 ms drag time.
     nav.mouseDown(pressAt(nav.preview, previewCentre, juce::ModifierKeys::leftButtonModifier));
-    nav.mouseUp(pressAt(nav.preview, previewCentre));
+    nav.mouseUp(dragAt(nav.preview, previewCentre, previewCentre.translated(2.f, 1.f), {}, 400));
     root.frame();
     check(mix.tab() == MixViewPanel::Tab::Analysis && mix.analysis.isVisible() &&
               mix.analysis.detail.mode() == SharedSpectrumView::Mode::Phase &&
               nav.preview.mode() == SharedSpectrumView::Mode::Spectrum,
-          "Info opens the functional Analysers page and keeps an independent preview mode");
+          "Info opens the functional Analysers page (a slipped, held click too) and keeps an independent preview mode");
     auto &detail = mix.analysis.detail;
     mix.analysis.setMode(SharedSpectrumView::Mode::Spectrogram);
     detail.paletteBox.setSelectedId(static_cast<int>(palettes::find("viridis")) + 1, juce::sendNotificationSync);
@@ -38164,7 +38345,7 @@ int main(int argc, char **argv) {
                   analysis.spectrumTraceBox.getText() == "Realtime Maximum",
               "the Mix Spectrum opens Filled Spectrum with four curves and Realtime Maximum selected");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
-        a.mouseUp(dragAt(a, centre, centre));
+        a.mouseUp(dragAt(a, centre, centre.translated(20.f, 0.f)));
         check(!a.state().mixView, "dragging across the Info box does not open Analysers");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(pressAt(a, centre));
