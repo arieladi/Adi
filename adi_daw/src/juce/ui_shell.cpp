@@ -7225,9 +7225,7 @@ bool AdiRootComponent::command(int id) {
             setRecordPending(false);
         }
         if (fromMarker) {
-            const auto &sel = arrangement.geometry.selection;
-            const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
-            auto tick = timeSelection ? std::min(sel.start, sel.end) : sel.insert;
+            auto tick = arrangement.playStart(); // a selected clip's start, a time selection's, or the marker
             if (const auto current = view_.current())
                 tick = current->transport.songStartTicks.value_or(tick);
             locate(tick);
