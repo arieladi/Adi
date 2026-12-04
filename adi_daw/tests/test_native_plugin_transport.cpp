@@ -34,11 +34,16 @@ int main(int argc, char** argv) {
 
     std::string endpoint = mode == "loopback" ? "192.0.2.1" : "127.0.0.1";
     if (mode == "embedded-null") endpoint.append("\0.example", 9);
-    adi::device::NativePluginProcessor transport({{endpoint, port}, 2s, 150ms},
-                                               {"org.adi.native-fixture"});
+    // Generous ceilings guard against hangs. Only the modes about the block timeout arm a
+    // short one (250 ms): deadline proves a realtime preparation obeys it; in offline-slow
+    // the fixture holds its reply four times that long and an offline preparation waits.
+    const bool shortBlock = mode == "deadline" || mode == "offline-slow";
+    adi::device::NativePluginProcessor transport(
+        {{endpoint, port}, 30s, shortBlock ? 250ms : 10s},
+        {"org.adi.native-fixture"});
     std::int32_t latency = 0;
     std::string error;
-    const bool prepared = transport.prepare(48000, 2, 64, true, latency, error);
+    const bool prepared = transport.prepare(48000, 2, 64, mode != "deadline", latency, error);
     if (mode == "loopback" || mode == "embedded-null")
         return check(!prepared && error.find("loopback") != std::string::npos, error.c_str()) ? 0 : 1;
     if (mode == "version")
@@ -52,7 +57,7 @@ int main(int argc, char** argv) {
     if (mode.starts_with("parameter")) {
         std::vector<RemoteParameter> parameters(1);
         parameters.front().selector = 3;
-        const bool read = transport.readParameters(parameters, Clock::now() + 1s, error);
+        const bool read = transport.readParameters(parameters, Clock::now() + 10s, error);
         if (mode == "parameters-corrupt") {
             return check(!read && parameters.size() == 1 && parameters.front().selector == 3,
                          "a duplicate selector leaves the caller's manifest intact") ? 0 : 1;
@@ -66,11 +71,11 @@ int main(int argc, char** argv) {
                    parameters.front().current.normalized == .25,
                    "native parameter bounds and stable CLAP ID")) return 1;
         double applied = -1;
-        const bool set = transport.setParameter(1500, .625, applied, Clock::now() + 1s, error);
+        const bool set = transport.setParameter(1500, .625, applied, Clock::now() + 10s, error);
         if (mode == "parameters-refused") {
             if (!check(!set && applied == -1 && error.find("refused") != std::string::npos,
                        "refused parameter writes leave the current value intact")) return 1;
-            return check(transport.readParameters(parameters, Clock::now() + 1s, error),
+            return check(transport.readParameters(parameters, Clock::now() + 10s, error),
                          "an ordinary control refusal leaves the connection usable") ? 0 : 1;
         }
         if (mode == "parameters-bad-set") {
@@ -80,15 +85,15 @@ int main(int argc, char** argv) {
         return check(set && applied == .5, "the owner receives the hosted plug-in's applied value") ? 0 : 1;
     }
     std::vector<RemoteParameter> legacy(1);
-    if (!check(transport.readParameters(legacy, Clock::now() + 1s, error) && legacy.empty(),
+    if (!check(transport.readParameters(legacy, Clock::now() + 10s, error) && legacy.empty(),
                "a peer without parameter support needs no extra command")) return 1;
 
     const std::vector<std::uint8_t> saved{0, 255, 42, 0};
     if (mode == "pcm" || mode == "state-failure") {
-        if (!check(transport.supportsState() && transport.restoreState(saved, Clock::now() + 1s, error),
+        if (!check(transport.supportsState() && transport.restoreState(saved, Clock::now() + 10s, error),
                    error.c_str())) return 1;
         std::vector<std::uint8_t> read{17, 19};
-        const bool fetched = transport.fetchState(read, Clock::now() + 1s, error);
+        const bool fetched = transport.fetchState(read, Clock::now() + 10s, error);
         if (mode == "state-failure") {
             if (!check(!fetched && read == std::vector<std::uint8_t>({17, 19}),
                        "failed state read changed cached bytes")) return 1;
@@ -126,7 +131,7 @@ int main(int argc, char** argv) {
     const bool processed = transport.exchangeWithEvents(block, output, replyEvents, error);
     if (mode == "sequence" || mode == "latency" || mode == "deadline") {
         const bool explained = mode == "deadline" ? error.find("timed out") != std::string::npos &&
-                                                     Clock::now() - start < 1s
+                                                     Clock::now() - start < 5s
                                                   : error.find(mode) != std::string::npos;
         return check(!processed && explained && output[3] == -10 && replyEvents.empty(),
                      error.c_str()) ? 0 : 1;

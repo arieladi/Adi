@@ -9,6 +9,14 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+
+
+class PeerStopped(Exception):
+    """The client finished before the connection the fixture expected arrived.
+
+    Every mode expects its client to connect, so this is a failure, reported
+    when the client returns instead of after a fixed accept() timeout."""
 
 
 def read(sock, size):
@@ -70,19 +78,33 @@ def gain(samples):
     return b"".join(struct.pack("<f", value * 0.5) for (value,) in struct.iter_unpack("<f", samples))
 
 
-def listener():
+def listener(timeout=30.0):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(3)
+    sock.settimeout(timeout)
     sock.bind(("127.0.0.1", 0))
     sock.listen(4)
     return sock
+
+
+def accept_until(sock, stop, label, timeout=30.0):
+    """Accept one connection, waking promptly on stop and naming deadlock timeouts."""
+    deadline = time.monotonic() + timeout
+    sock.settimeout(0.1)
+    while True:
+        if stop.is_set():
+            raise PeerStopped(f"{label} stopped before a connection arrived")
+        try:
+            return sock.accept()[0]
+        except socket.timeout:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{label} timed out waiting {timeout:g} s for a connection") from None
 
 
 class Fixture:
     """One session with one independently checked v13 stream."""
 
     def __init__(self, *, mode="pcm", process_pcm=gain, expect_note=True, latency=7,
-                 expected_token="VST3-12ab", expected_frames=64, fail_after=None):
+                 expected_token="VST3-12ab", expected_frames=64, fail_after=None, io_timeout=30.0):
         self.mode = mode
         self.process_pcm = process_pcm
         self.expect_note = expect_note
@@ -90,13 +112,14 @@ class Fixture:
         self.expected_token = expected_token
         self.expected_frames = expected_frames
         self.fail_after = fail_after
+        self.io_timeout = io_timeout
         self.stop = threading.Event()
         self.error = None
         self.blocks = 0
         self.warmups = 0
 
     def __enter__(self):
-        self.master = listener()
+        self.master = listener(self.io_timeout)
         self.port = self.master.getsockname()[1]
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -104,11 +127,11 @@ class Fixture:
 
     def __exit__(self, exc_type, _exc, _tb):
         self.stop.set()
-        self.thread.join(5)
+        self.thread.join(30)
         self.master.close()
         if exc_type is None:
             if self.thread.is_alive():
-                raise RuntimeError("stock v13 fixture thread did not exit")
+                raise RuntimeError("stock v13 fixture thread did not exit within 30 s")
             if self.error is not None:
                 raise self.error
 
@@ -117,10 +140,13 @@ class Fixture:
             self.session()
         except Exception as error:
             self.error = error
+        finally:
+            self.master.close()
 
     def session(self):
-        with self.master.accept()[0] as master, listener() as worker:
-            master.settimeout(3)
+        with accept_until(self.master, self.stop, f"stock v13 master ({self.mode})", self.io_timeout) as master, \
+                listener(self.io_timeout) as worker:
+            master.settimeout(self.io_timeout)
             request = read(master, 64)
             format_fields = struct.unpack_from("<iiiidi?", request)
             assert format_fields == (13, 2, 2, 0, 48000.0, self.expected_frames, False), format_fields
@@ -133,10 +159,12 @@ class Fixture:
                 return
             with ExitStack() as stack:
                 commands, _, audio, _ = (
-                    stack.enter_context(worker.accept()[0]) for _ in range(4)
+                    stack.enter_context(accept_until(
+                        worker, self.stop, f"stock v13 worker #{index} ({self.mode})", self.io_timeout))
+                    for index in range(4)
                 )
-                commands.settimeout(3)
-                audio.settimeout(3)
+                commands.settimeout(self.io_timeout)
+                audio.settimeout(self.io_timeout)
                 audio.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 # A MessagePack map of the unsolicited catalogue. The caller of
                 # the native transport already chose its server token.
@@ -196,7 +224,8 @@ class Fixture:
         assert struct.unpack_from("<q", position, 96)[0] == 0, "warm-up carries transport"
         self.warmups += 1
         if self.mode == "state-deadline":
-            self.stop.wait(2)
+            if not self.stop.wait(30):
+                raise TimeoutError("client did not finish state-deadline mode within 30 s")
             return
         # A nonzero warm-up reply must stay outside the user's timeline.
         audio.sendall(struct.pack("<4i", 2, self.expected_frames, 0, self.latency) +
@@ -250,7 +279,8 @@ class Fixture:
             self.blocks += 1
             if self.mode == "timeout":
                 audio.sendall(struct.pack("<i", channels))
-                self.stop.wait(2)
+                if not self.stop.wait(30):
+                    raise TimeoutError("client did not finish timeout mode within 30 s")
                 return
             if self.mode == "shape":
                 audio.sendall(struct.pack("<4i", channels, frames + 1, 0, self.latency))
@@ -258,6 +288,10 @@ class Fixture:
             if self.mode == "latency":
                 audio.sendall(struct.pack("<4i", channels, frames, 0, self.latency + 1))
                 return
+            if self.mode == "offline-slow":
+                # Four times the client's 250 ms realtime block timeout; an
+                # offline preparation must wait for this reply.
+                time.sleep(1.0)
             result = self.process_pcm(pcm)
             assert len(result) == len(pcm)
             if self.mode == "nonfinite":
@@ -269,13 +303,20 @@ class Fixture:
             audio.sendall(response[7:])
 
 
+def run_mode(binary, port, mode, timeout=30.0):
+    try:
+        subprocess.run([binary, str(port), mode], check=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"audiogridder transport mode {mode!r} timed out after {timeout:g} s") from exc
+
+
 def main():
-    subprocess.run([sys.argv[1], "1", "duplicate-binding"], check=True, timeout=2)
+    run_mode(sys.argv[1], 1, "duplicate-binding")
     for mode in ("pcm", "version", "control", "unknown", "shape", "latency", "nonfinite", "timeout", "disconnect",
                  "state", "initial-state", "state-deadline", "bad-state", "catalogue", "bad-catalogue",
-                 "params", "bad-param-reply", "params-unbound"):
+                 "params", "bad-param-reply", "params-unbound", "offline-slow"):
         with Fixture(mode=mode, fail_after=0 if mode == "disconnect" else None) as server:
-            subprocess.run([sys.argv[1], str(server.port), mode], check=True, timeout=8)
+            run_mode(sys.argv[1], server.port, mode)
         expected_blocks = 0 if mode in ("version", "control", "unknown", "disconnect", "bad-state", "state-deadline",
                                         "catalogue", "bad-catalogue") else 1
         assert server.blocks == expected_blocks, (mode, server.blocks)

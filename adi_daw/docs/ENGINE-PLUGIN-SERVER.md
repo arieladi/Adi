@@ -88,7 +88,11 @@ IDs and different fractional tuning at known offsets, then compare the
 received events and generated audio to the local CLAP host. [ADI's local CLAP event mapping][adi-clap]
 
 Stock v13 processes a request on arrival and has no offline render-mode field.
-ADI can wait for an ordered reply on the offline render thread. This alone
+ADI can wait for an ordered reply on the offline render thread. An offline
+preparation waits up to 60 s for a block rather than the realtime block
+timeout (1 s by default), so an export or freeze on a loaded server is not
+aborted by one slow block; the ceiling only ends a server that stopped
+answering with its connection open. This alone
 cannot promise the plug-in's format-specific offline mode or quality. The fork
 will need to negotiate offline preparation and format-specific render mode.
 [Handshake fields][handshake] · [Audio framing][audio-frame] · [Server processing][audio-worker]
@@ -201,7 +205,9 @@ receipt as part of SC-430.
 
 The stock prototype covers explicit IPv4 endpoints, mono or stereo float32
 PCM, ordinary MIDI input and transport. The native loopback protocol
-negotiates activation, offline mode and state. Its typed block codec carries
+negotiates activation, offline mode and state. Its client applies the same
+60 s offline block ceiling as the stock one, and the realtime block timeout
+only to a realtime preparation. Its typed block codec carries
 sample offsets and double-precision expression with independent note and
 port identities. The client exposes decoded reply events to its caller.
 The release server will need peer authentication, encrypted transport and

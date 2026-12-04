@@ -1279,7 +1279,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME adi_remote_tcp_playback_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_remote_tcp_playback.py"
         "$<TARGET_FILE:adi_remote_tcp_playback_tests>")
-    set_tests_properties(adi_remote_tcp_playback_tests PROPERTIES TIMEOUT 40)
+    set_tests_properties(adi_remote_tcp_playback_tests PROPERTIES TIMEOUT 120)
 
     add_executable(adi_native_plugin_transport_tests tests/test_native_plugin_transport.cpp)
     target_link_libraries(adi_native_plugin_transport_tests PRIVATE adi_core adi_warnings)

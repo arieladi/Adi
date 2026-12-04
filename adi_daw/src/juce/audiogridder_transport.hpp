@@ -18,6 +18,8 @@ struct AudioGridderEndpoint {
     std::string address;
     std::uint16_t port = 0;
     std::chrono::milliseconds setupTimeout{5000};
+    /// The realtime block deadline. An offline preparation (export, freeze)
+    /// waits up to kRemoteOfflineBlockTimeout instead.
     std::chrono::milliseconds blockTimeout{1000};
 };
 

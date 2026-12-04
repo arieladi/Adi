@@ -35,6 +35,7 @@ struct Trace {
     std::atomic<bool> workerOnly{true};
     std::atomic<bool> frozen{false};
     std::atomic<bool> entered{false};
+    std::atomic<bool> controlEntered{false};
     std::atomic<int> prepared{0};
     std::atomic<bool> stateConnected{true};
     std::atomic<ParameterCatalogue> catalogue{ParameterCatalogue::Empty};
@@ -89,6 +90,7 @@ public:
 
     bool fetchState(std::vector<std::uint8_t>& bytes, StateDeadline, std::string& error) override {
         confirmThread();
+        trace_.controlEntered.store(true, std::memory_order_release);
         trace_.frozen.wait(true, std::memory_order_acquire);
         if (!trace_.stateConnected.load(std::memory_order_acquire)) {
             error = "fixture state socket disconnected";
@@ -126,6 +128,8 @@ public:
     bool setParameter(std::uint32_t selector, double proposed, double& applied,
                       StateDeadline, std::string&) override {
         confirmThread();
+        trace_.controlEntered.store(true, std::memory_order_release);
+        trace_.frozen.wait(true, std::memory_order_acquire);
         if (trace_.invalidParameterReply.load(std::memory_order_acquire)) {
             applied = std::numeric_limits<double>::quiet_NaN();
             return true;
@@ -393,22 +397,32 @@ void connectedState() {
     check(remote.saveState("chunk") == edited && remote.stateCaptureIssue().empty() && trace.workerOnly.load(),
           "a later successful worker reply clears the stale state diagnostic");
 
+    check(device::kRemoteParameterTimeout == 500ms && device::remoteStateTimeout(0) == 10s &&
+          device::remoteStateTimeout((std::size_t{1} << 20) - 1) == 10s &&
+          device::remoteStateTimeout(std::size_t{3} << 20) == 13s &&
+          device::remoteStateTimeout(std::size_t{1} << 40) == 60s,
+          "a parameter write waits 500 ms; a state call 10 s plus 1 s a whole MiB, at most 60 s");
+
+    // A loaded server answers a capture after the old 500 ms ceiling: the save waits for it.
+    trace.controlEntered.store(false, std::memory_order_release);
     trace.frozen.store(true, std::memory_order_release);
-    std::jthread watchdog([&trace](std::stop_token stop) {
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+    std::jthread slowServer([&trace] {
+        // The reply is held 1 s from the moment the worker took the request.
+        const auto guard = std::chrono::steady_clock::now() + 30s;
+        while (!trace.controlEntered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < guard)
             std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(1s);
         trace.frozen.store(false, std::memory_order_release);
         trace.frozen.notify_one();
     });
     const auto start = std::chrono::steady_clock::now();
-    check(remote.saveState("chunk").empty() && trace.frozen.load(std::memory_order_acquire) &&
-          remote.stateCaptureIssue().find("500 ms") != std::string_view::npos,
-          "save continues with stale state before a withheld worker reply arrives");
-    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
-    watchdog.request_stop();
-    watchdog.join();
-    std::printf("Withheld state capture returned in %.3f ms\n", elapsed.count());
+    const auto slowCapture = remote.saveState("chunk");
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    slowServer.join();
+    check(slowCapture == edited && remote.stateCaptureIssue().empty() && elapsed >= 1s,
+          "a state capture answered after more than 500 ms is kept instead of going stale");
+    std::printf("Slow state capture returned in %.3f ms\n",
+                std::chrono::duration<double, std::milli>(elapsed).count());
 }
 
 void parameterControls() {
@@ -458,6 +472,27 @@ void parameterControls() {
     remote.prepare(48000.0, 32);
     check(remote.getParam("gain").normalized == 0.0,
           "repreparing after explicit state recall keeps recalled values instead of older writes");
+
+    // A parameter write is interactive: with its reply withheld it gives up at its short
+    // ceiling and keeps the prior snapshot. The reply is released only after it returns.
+    trace.frozen.store(true, std::memory_order_release);
+    std::atomic<bool> returned{false};
+    std::jthread withheld([&trace, &returned] {
+        const auto guard = std::chrono::steady_clock::now() + 30s;
+        while (!returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < guard)
+            std::this_thread::sleep_for(1ms);
+        trace.frozen.store(false, std::memory_order_release);
+        trace.frozen.notify_one();
+    });
+    const auto writeStart = std::chrono::steady_clock::now();
+    const bool written = remote.setParam("gain", ParamValue::fromNormalized(0.75));
+    const auto writeElapsed = std::chrono::steady_clock::now() - writeStart;
+    returned.store(true, std::memory_order_release);
+    withheld.join();
+    check(!written && writeElapsed >= 500ms && writeElapsed < 5s && remote.getParam("gain").normalized == 0.0,
+          "a withheld parameter write gives up after 500 ms and keeps the prior snapshot");
+    std::printf("Withheld parameter write returned in %.3f ms\n",
+                std::chrono::duration<double, std::milli>(writeElapsed).count());
 
     trace.catalogue.store(ParameterCatalogue::Duplicate, std::memory_order_release);
     remote.prepare(48000.0, 40);
