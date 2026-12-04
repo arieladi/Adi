@@ -12016,6 +12016,45 @@ void browserShowControl(AppCommands &commands, const std::filesystem::path &dir)
           "and opens the Browser there");
     check(root.command(AppCommands::SwapPanels) && shown(), "swap back");
 
+    // With the Overview hidden the top row is the beat ruler, whose start holds bar 1's label: the
+    // button stands in the Control Bar's row instead, at its end, and the bar's controls leave it room
+    // (the director's Mac test of 4 December), on either side.
+    const auto linkAt = root.transport.link.getBounds();
+    const auto lastAt = root.transport.midiOutIndicator.getBounds();
+    check(root.command(AppCommands::ToggleOverview) && !root.state().overview, "hide the Overview");
+    const auto inTheBar = [&](bool left) {
+        const auto b = root.browserShow.getBounds();
+        const auto ruler = root.arrangement.ruler.getBounds() + root.arrangement.getPosition();
+        const auto barOne = ruler.withWidth(40); // the ruler's start, where bar 1's label is drawn
+        bool rulerWhole = !ruler.isEmpty();
+        for (int y = barOne.getY(); y < barOne.getBottom(); ++y)
+            for (int x = barOne.getX(); x < barOne.getRight(); ++x)
+                rulerWhole = rulerWhole && root.getComponentAt(x, y) != &root.browserShow;
+        const bool roomKept = left ? root.transport.link.getX() >= b.getRight() + look::gap
+                                   : root.transport.midiOutIndicator.getRight() <= b.getX();
+        return root.browserShow.isVisible() && b.getBottom() <= root.transport.getBottom() && b.getY() >= 0 &&
+               (left ? b.getX() == look::gap : b.getRight() == root.getWidth() - look::gap) &&
+               !b.intersects(root.arrangement.getBounds()) && !b.intersects(ruler) && rulerWhole && roomKept;
+    };
+    const auto reachableAnywhere = [&] {
+        const auto b = root.browserShow.getBounds();
+        bool every = !b.isEmpty();
+        for (int y = b.getY(); y < b.getBottom(); ++y)
+            for (int x = b.getX(); x < b.getRight(); ++x)
+                every = every && root.getComponentAt(x, y) == &root.browserShow;
+        return root.browserShow.isVisible() && every;
+    };
+    check(root.command(AppCommands::ToggleBrowser) && hidden() && inTheBar(true) && reachableAnywhere(),
+          "Overview hidden, Browser hidden on the left: the button stands in the Control Bar's row, bar 1's label whole");
+    clickControl(root.browserShow, root.browserShow.getLocalBounds().getCentre());
+    check(shown() && root.transport.link.getBounds() == linkAt, "it opens the Browser, and the Control Bar's controls go back");
+    check(root.command(AppCommands::SwapPanels) && root.command(AppCommands::ToggleBrowser) && inTheBar(false) && reachableAnywhere(),
+          "on the right, too: the button at the Control Bar's right end, the ruler whole");
+    check(root.command(AppCommands::ToggleOverview) && root.state().overview && reachable(rightSpot) &&
+              root.transport.midiOutIndicator.getBounds() == lastAt,
+          "the Overview shown again, the button goes back to the top row's corner and the bar's controls to their places");
+    check(root.command(AppCommands::ToggleBrowser) && root.command(AppCommands::SwapPanels) && shown(), "back to the start");
+
     // The Mix View fills the window: no Browser and no button over it.
     check(root.command(AppCommands::ToggleBrowser) && root.setMixView(true, false) && !root.browserShow.isVisible(),
           "the Mix View puts the show control away with the rest of the Arrangement");

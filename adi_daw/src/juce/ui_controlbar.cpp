@@ -838,13 +838,13 @@ void TransportBar::resized() {
                 width += slot.width + slot.after;
         return width;
     };
-    const int width = getWidth(), leftMargin = 8;
+    const int width = getWidth(), leftMargin = 8 + leftRoom_;
     // The segment's right edge used to sit 223 px from the window's edge.
     const int rightMargin = 223 - (widthOf(right) - 2 * segment);
     int leftGap = 20;
     const auto middleMinimum = [&] { return leftMargin + widthOf(left) + leftGap; };
     const auto middlePreferred = [&] { return std::max(middleMinimum(), width / 2 - 297); };
-    const auto middleMaximum = [&] { return width - rightMargin - widthOf(right) - look::gap - widthOf(middle); };
+    const auto middleMaximum = [&] { return width - rightRoom_ - rightMargin - widthOf(right) - look::gap - widthOf(middle); };
     const bool full = middlePreferred() <= middleMaximum();
     if (!full) {
         right[0].width = right[1].width = look::workspaceCompactSegmentWidth;
@@ -875,13 +875,20 @@ void TransportBar::resized() {
     mix.setText(full ? "Mix View" : "Mix");
     place(left, leftMargin);
     place(middle, std::min(middlePreferred(), middleMaximum()));
-    place(right, width - rightMargin - widthOf(right));
+    place(right, width - rightRoom_ - rightMargin - widthOf(right));
     if (const auto *item = editing(); item != nullptr) {
         if (item->isVisible())
             fieldEditor.setBounds(item->getBounds());
         else
             fieldEditor.setVisible(false);
     }
+}
+void TransportBar::setCornerRoom(int left, int right) {
+    if (left == leftRoom_ && right == rightRoom_)
+        return;
+    leftRoom_ = left;
+    rightRoom_ = right;
+    resized();
 }
 juce::PopupMenu TransportBar::metronomeMenu() const {
     juce::PopupMenu menu;

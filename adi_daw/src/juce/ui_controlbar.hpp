@@ -152,8 +152,15 @@ class TransportBar final : public juce::Component {
         draw{{}, BarItem::Glyph::Draw}, keyboard{{}, BarItem::Glyph::Keyboard}, key{"Key"},
         midi{"MIDI"}, cpu{{}, BarItem::Glyph::None, true, true}, indicators{"In"}, midiOutIndicator{"Out"},
         arrangementPage{"Arrangement"}, mix{"Mix View"};
+    // Room kept at the bar's left or right end for the hidden Browser's round button, which stands in
+    // the Control Bar's row while the Overview is hidden, so it never covers the beat ruler's start
+    // (the director's Mac test of 4 December). Zero otherwise.
+    void setCornerRoom(int left, int right);
+    int leftCornerRoom() const noexcept { return leftRoom_; }
+    int rightCornerRoom() const noexcept { return rightRoom_; }
 
   private:
+    int leftRoom_ = 0, rightRoom_ = 0;
     AdiRootComponent &root_;
     juce::Component *lastFocused_ = nullptr;
     void beginFieldEdit(BarValue &, const juce::String &text, std::function<bool(const std::string &)> commit);

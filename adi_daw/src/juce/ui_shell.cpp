@@ -2407,6 +2407,17 @@ int AdiRootComponent::shownPanelWidth(const PanelGeometry &panel) const noexcept
 void AdiRootComponent::resized() {
     appliedDensity_ = look::densityId();
     const int w = getWidth(), h = getHeight(), gap = look::gap;
+    const bool fullMix = state_.mixView && !state_.mixViewDetached;
+    const auto &slots = state_.panels.slots();
+    const bool browserLeft = slots[0].panel == Panel::Browser;
+    const bool browserHidden = slots[browserLeft ? 0 : 1].collapsed;
+    // With the Overview hidden the top row under the Control Bar is the beat ruler, whose start (bar 1)
+    // the hidden Browser's round button would cover: the button stands in the Control Bar's row then,
+    // at its end, and the bar keeps room for it (the director's Mac test of 4 December).
+    const bool showInBar = !fullMix && browserHidden && !state_.overview;
+    const auto showButton = BrowserPanel::hideButtonArea();
+    const int barRoom = showInBar ? showButton.getWidth() + gap : 0;
+    transport.setCornerRoom(browserLeft ? barRoom : 0, browserLeft ? 0 : barRoom);
     transport.setBounds(0, 0, w, look::controlBarHeight);
     status.setBounds(0, h - look::statusBarHeight, w, look::statusBarHeight);
     const int top = look::controlBarHeight, bottom = h - look::statusBarHeight;
@@ -2414,7 +2425,6 @@ void AdiRootComponent::resized() {
     // The docked Mix View is a workspace switch. The Arrangement retains
     // its geometry and panel preferences while the workspace is hidden.
     mixViewDock_ = {0, top, w, body};
-    const bool fullMix = state_.mixView && !state_.mixViewDetached;
     mixViewArea_ = fullMix ? mixViewDock_ : juce::Rectangle<int>{};
     transport.mix.setToggleState(state_.mixView, juce::dontSendNotification);
     transport.arrangementPage.setToggleState(!state_.mixView, juce::dontSendNotification);
@@ -2455,9 +2465,6 @@ void AdiRootComponent::resized() {
     // Widths belong to panels (ADR-0080 d2). If the window shrinks, share the
     // lost space proportionally above each panel's own minimum; the centre
     // keeps its minimum. Stored preferences survive a temporary resize.
-    const auto &slots = state_.panels.slots();
-    const bool browserLeft = slots[0].panel == Panel::Browser;
-    const bool browserHidden = slots[browserLeft ? 0 : 1].collapsed;
     // Without In/Out, the track controls are narrower by its column, as Live's (§42.1); the
     // stored width is kept for when it comes back. Hidden, the Browser keeps no column: its round
     // button stands over the Arrangement's corner (the director's Mac test of 4 December).
@@ -2485,9 +2492,10 @@ void AdiRootComponent::resized() {
                        : juce::Rectangle<int>{};
     // Where the Browser's round button stands when it is shown (BrowserPanel::hideButtonArea), at the
     // top row's corner under the Control Bar, it stands while the Browser is hidden; on the right, at
-    // the window's right edge.
-    const auto showButton = BrowserPanel::hideButtonArea();
-    browserShow.setBounds(browserHidden ? showButton + juce::Point<int>(browserLeft ? gap : w - gap - showButton.getWidth(), top)
+    // the window's right edge. With the Overview hidden, in the Control Bar's row above, level with
+    // its fields.
+    const int showY = showInBar ? (look::controlBarHeight - showButton.getHeight()) / 2 : top;
+    browserShow.setBounds(browserHidden ? showButton + juce::Point<int>(browserLeft ? gap : w - gap - showButton.getWidth(), showY)
                                         : juce::Rectangle<int>{});
     browserShow.setVisible(browserHidden);
     if (browserHidden)
