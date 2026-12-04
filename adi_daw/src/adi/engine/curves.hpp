@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string_view>
@@ -58,6 +59,15 @@ inline constexpr double kFaderFloorDb = -70.0;
 /// The mixer fader uses the meter scale and gives the bottom stop its own value.
 inline double faderLevel(double depth) noexcept {
     return depth >= 1.0 ? kFaderFloorDb : meterLevel(depth);
+}
+/// A value's height on a fader's lane (SC-513), as the lane draws it: 0 at the
+/// foot (every value at or below the meter's last mark), 1 at `top` dB.
+inline double faderHeight(double db, double top) noexcept {
+    return (1.0 - meterDepth(db)) / (1.0 - meterDepth(top));
+}
+/// The value at a height of a fader's lane: the foot, kFaderFloorDb, at 0.
+inline double faderHeightValue(double height, double top) noexcept {
+    return faderLevel(std::lerp(1.0, meterDepth(top), height));
 }
 /// A lane's floor: kFaderFloorDb for a fader's lane (a track's `volume`, a
 /// send's `gain_db`, in `real` dB), kNoFloor for every other lane.

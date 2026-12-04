@@ -821,6 +821,99 @@ void rangeTransforms(const std::filesystem::path &directory) {
           "compression fills vacated time from the transformed endpoint and preserves the curve after the old span");
     check(History(*store).undo().ok && rows(*store)==before,"one Undo restores complete old compression rows");
 }
+// SC-513: a Volume lane is drawn on the fader's scale, so Stretch and Skew move
+// its values by height on that scale, where the window's outline showed them.
+void faderHeightTransforms(const std::filesystem::path &directory) {
+    constexpr std::int64_t quarter=5765760;
+    constexpr double rate=48000,top=6;
+    auto store=project(directory/"fader-height-transform.adi");
+    auto &db=store->db();
+    db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+            "UPDATE automation_lanes SET value_domain='real',min_value=-150,max_value=6,default_value=0");
+    auto rise=point(quarter,-24,2,2);
+    rise.point.tension=0.5f;
+    const auto old=std::vector{point(0,-150,1,1),rise,point(3*quarter,0,1,3),point(4*quarter,6,1,4)};
+    stream(*store,old,0,4,false,false);
+    const auto before=rows(*store);
+    const auto played=[&](std::span<const SpliceKnot> knots) {
+        auto compiled=program(knots);
+        compiled.laneFloor=engine::kFaderFloorDb;
+        return compiled;
+    };
+    const auto originalProgram=played(decoded(*store,0));
+    const edit::TimeMap time(db);
+    const auto at=[&](std::int64_t tick) {
+        return static_cast<std::int64_t>(std::llround(time.seconds(tick)*rate));
+    };
+    const auto height=[&](double value){return engine::faderHeight(value,top);};
+    const auto originalHeight=[&](std::int64_t sample){return height(engine::valueAt(originalProgram,sample));};
+    const auto close=[](double a,double b){return std::abs(a-b)<1e-9;};
+    const auto knotAt=[](std::span<const SpliceKnot> knots,std::int64_t tick) {
+        for(const auto &knot:knots)if(knot.point.time==tick)return knot.point.value;
+        throw std::runtime_error("transformed knot missing");
+    };
+    const auto transformed=[&](const edit::AutomationTransform &transform,const char *label,auto &&verify) {
+        const auto prepared=edit::prepareAutomationTransform(*store,2,transform,rate,label);
+        check(prepared.ok && prepared.requests.size()==1,"a transform on a Volume lane prepares one edit");
+        if(!prepared.ok || prepared.requests.empty())return;
+        const auto committed=OpJournal(*store).commit(prepared.requests);
+        check(committed.ok,"a transform on a Volume lane commits");
+        if(!committed.ok)return;
+        const auto knots=decoded(*store,0);
+        verify(knots,played(knots));
+        check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the Volume lane");
+    };
+
+    // Top dragged to half the lane's height over [0, 2 quarters]: every knot
+    // keeps its place between foot and top as the lane draws it. -24 dB sits
+    // at half the height; 6 dB goes to half the height, which is -24 dB.
+    const auto halfTop=[&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &compiled) {
+        check(knotAt(knots,0)==-150,"the gesture leaves silence on the foot");
+        check(close(height(knotAt(knots,quarter)),.25) && close(knotAt(knots,quarter),-39),
+              "a -24 dB knot at half height goes to a quarter of the lane, -39 dB on the fader's scale");
+        check(close(height(knotAt(knots,2*quarter)),.5*originalHeight(at(2*quarter))),
+              "the cut at the selection's end lands at half its old height");
+        check(close(height(engine::valueAt(compiled,at(3*quarter/2))),.5*originalHeight(at(3*quarter/2))) &&
+                  close(height(engine::valueAt(compiled,at(quarter)+1)),.5*originalHeight(at(quarter)+1)) &&
+                  close(height(engine::valueAt(compiled,at(2*quarter)-1)),.5*originalHeight(at(2*quarter)-1)),
+              "the trimmed Exp rise plays at half its old height, with no step at its knots");
+        check(engine::valueAt(compiled,at(3*quarter))==0 && engine::valueAt(compiled,at(4*quarter))==6 &&
+                  close(engine::valueAt(compiled,at(5*quarter/2)),engine::valueAt(originalProgram,at(5*quarter/2))),
+              "the envelope after the selection is unchanged");
+    };
+    transformed({0,2*quarter,0,2*quarter,edit::AutomationValueTransform{-70.,top,0.,.5,0.,.5,true}},
+                "Stretch Automation",halfTop);
+    // The same edges in dB move the knots by height as well.
+    const auto halfway=engine::faderHeightValue(.5,top);
+    check(close(halfway,-24),"half the Volume lane's height is -24 dB");
+    transformed({0,2*quarter,0,2*quarter,edit::AutomationValueTransform{-70.,top,-70.,halfway,-70.,halfway}},
+                "Stretch Automation",halfTop);
+
+    // A skew: the right top corner to half the height. The top edge runs
+    // straight across the lane, so a knot's new height follows that line.
+    transformed({0,2*quarter,0,2*quarter,edit::AutomationValueTransform{-70.,top,0.,1.,0.,.5,true}},
+                "Skew Automation",[&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &compiled) {
+        check(knotAt(knots,0)==-150 && close(height(knotAt(knots,quarter)),.75*.5) &&
+                  close(height(knotAt(knots,2*quarter)),.5*originalHeight(at(2*quarter))),
+              "skew puts each knot under the line between the dragged corner and the other");
+        check(std::abs(engine::valueAt(compiled,at(quarter)+1)-knotAt(knots,quarter))<.01 &&
+                  std::abs(engine::valueAt(compiled,at(2*quarter)-1)-knotAt(knots,2*quarter))<.01,
+              "the skewed Exp rise leaves and reaches its knots without a step");
+    });
+
+    // A handle dragged above the lane lifts the values; those it would take
+    // past the top stay at the top.
+    transformed({0,2*quarter,0,2*quarter,edit::AutomationValueTransform{-70.,top,0.,2.,0.,2.,true}},
+                "Stretch Automation",[&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &) {
+        check(knotAt(knots,0)==-150 && knotAt(knots,quarter)==top,
+              "a top handle at twice the lane's height lifts -24 dB to the top and leaves silence alone");
+    });
+    // Fader heights are for a fader's lane only.
+    db.exec("UPDATE automation_lanes SET value_domain='normalized',min_value=0,max_value=1");
+    const auto refused=edit::prepareAutomationTransform(*store,2,
+        {0,2*quarter,0,2*quarter,edit::AutomationValueTransform{0.,1.,0.,.5,0.,.5,true}},rate);
+    check(!refused.ok && refused.requests.empty(),"a transform by fader height refuses a lane that is not a fader's");
+}
 } // namespace
 int main() {
     try {
@@ -828,6 +921,7 @@ int main() {
         curves(temp.path());
         exactBoundaries(temp.path());
         rangeTransforms(temp.path());
+        faderHeightTransforms(temp.path());
         stagedSplices(temp.path());
         guards(temp.path());
         failuresAndAbsence(temp.path());

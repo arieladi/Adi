@@ -165,14 +165,14 @@ inline double steppedAutomationValue(const AutomationRange &range, double value)
 // Fractions run up the visible lane, including for controls drawn inverted.
 inline double automationLevel(const AutomationRange &range, double value) {
     const double shown = steppedAutomationValue(range, std::clamp(value, range.minimum, range.maximum));
-    const double level = range.fader ? (1.0 - engine::meterDepth(shown)) / (1.0 - engine::meterDepth(range.maximum))
+    const double level = range.fader ? engine::faderHeight(shown, range.maximum)
                                      : (shown - range.minimum) / (range.maximum - range.minimum);
     return range.flipped ? 1.0 - level : level;
 }
 inline double automationLevelValue(const AutomationRange &range, double level) {
     level = std::clamp(range.flipped ? 1.0 - level : level, 0.0, 1.0);
     if (range.fader)
-        return engine::faderLevel(std::lerp(1.0, engine::meterDepth(range.maximum), level));
+        return engine::faderHeightValue(level, range.maximum);
     return steppedAutomationValue(range, std::lerp(range.minimum, range.maximum, level));
 }
 inline double writtenAutomationValue(const AutomationTarget &t, double v) {

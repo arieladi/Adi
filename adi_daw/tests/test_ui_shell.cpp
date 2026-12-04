@@ -33409,6 +33409,143 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
           "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
 }
 
+// SC-513: Stretch and Skew on a Volume lane move its points by height on the fader's scale, the lane's own,
+// so a released handle leaves each point where the outline showed it.
+void automationFaderTransforms(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-fader-transforms.adi", true, {}, error);
+    check(document != nullptr, "a project for Volume transforms");
+    if (!document)
+        return;
+
+    constexpr std::int64_t track = 2;
+    constexpr auto bar = textproj::kWhole;
+    const auto volume = volumeTarget(track);
+    automation::LaneSpec lane;
+    lane.id = 33;
+    lane.ownerId = track;
+    lane.paramRef = volume.paramRef;
+    lane.paramName = volume.paramName;
+    lane.valueDomain = volume.valueDomain;
+    lane.unit = volume.unit;
+    lane.minValue = kAutomationSilenceDb;
+    lane.maxValue = volume.maximum;
+    auto write = automation::writePoints(43, lane.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", 6.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 2 * bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool authored = document->ops().submit({automation::createLane(lane), std::move(write)}).ok &&
+                          document->synchronise();
+    check(authored, "two Volume breakpoints, +6 dB and -24 dB");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-fader-transforms");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(track, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(track, volume);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto body = std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == volume;
+    });
+    check(body != bodies.end(), "the Volume envelope's body is on screen");
+    if (body == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, volume) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto original = readPoints();
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const float laneHeight = body->scaleBottom - body->top;
+    const auto heightOf = [](double value) { return engine::faderHeight(value, 6); };
+    const auto yAt = [&](double height) { return body->scaleBottom - static_cast<float>(height) * laneHeight; };
+    check(original.size() == 2 && canvas.automationPointAt({x(bar), body->top}) &&
+              canvas.automationPointAt({x(2 * bar), yAt(.5)}),
+          "+6 dB sits at the lane's top and -24 dB halfway up, as the fader shows them");
+
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const auto press = [&](juce::Point<float> at) { canvas.mouseDown(pressAt(canvas, at, left)); };
+    const auto drag = [&](juce::Point<float> from, juce::Point<float> to) {
+        canvas.mouseDrag(dragAt(canvas, from, to, left));
+    };
+    const auto release = [&](juce::Point<float> from, juce::Point<float> to) {
+        canvas.mouseUp(dragAt(canvas, from, to, left));
+        root.frame();
+    };
+    const juce::Point<float> selectionStart{x(bar / 2), body->bottom - 6.f}, selectionEnd{x(5 * bar / 2), body->bottom - 6.f};
+    const auto select = [&] {
+        press(selectionStart);
+        drag(selectionStart, selectionEnd);
+        release(selectionStart, selectionEnd);
+        return canvas.hasAutomationSelection() && geometry.selection.start == bar / 2 &&
+               geometry.selection.end == 5 * bar / 2;
+    };
+    const auto knot = [&](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick) {
+        const auto found = std::find_if(points.begin(), points.end(), [&](const auto &p) { return p.time == tick; });
+        return found == points.end() ? std::optional<double>{} : std::optional<double>{found->value};
+    };
+    // A knot committed at `height`: drawn there (hittable at that pixel) and stored at the value the fader's
+    // scale gives that height.
+    const auto landsAt = [&](const std::vector<engine::AutomationPointNode> &points, std::int64_t tick, double height) {
+        const auto value = knot(points, tick);
+        return value && std::abs(heightOf(*value) - height) < 1.e-4 &&
+               std::abs(*value - engine::faderHeightValue(height, 6)) < .01 &&
+               canvas.automationPointAt({x(tick), yAt(height)}).has_value();
+    };
+    const auto undoGesture = [&](const char *message) {
+        const bool restored = root.command(AppCommands::Undo) && undoStep() == baseline && readPoints() == original;
+        check(restored, message);
+        root.frame();
+        return restored;
+    };
+
+    // Stretch: the Top handle down to half the lane's height.
+    check(select(), "a time selection over both Volume breakpoints");
+    const juce::Point<float> topHandle{x(3 * bar / 2), body->top}, halfway{x(3 * bar / 2), yAt(.5)};
+    press(topHandle);
+    drag(topHandle, halfway);
+    check(renderedPixel(canvas, halfway.roundToInt()) == look::ink && undoStep() == baseline,
+          "the outline's top edge follows the Top handle to half the lane's height, writing nothing yet");
+    release(topHandle, halfway);
+    const auto stretched = readPoints();
+    check(undoStep() != baseline && landsAt(stretched, bar, .5) && landsAt(stretched, 2 * bar, .25) &&
+              std::abs(*knot(stretched, bar) + 24.) < .01 && std::abs(*knot(stretched, 2 * bar) + 39.) < .01,
+          "released at half height, +6 dB lands on the handle (-24 dB) and -24 dB at a quarter (-39 dB)");
+    if (!undoGesture("one Undo restores the Volume envelope after the stretch"))
+        return;
+
+    // Skew: the top right corner down to half the lane's height. The outline's top edge runs from the top
+    // left corner to the dragged one, and each knot keeps its share of the height under that edge.
+    check(select(), "the same time selection again");
+    const juce::Point<float> corner{x(5 * bar / 2), body->top}, skewedCorner{x(5 * bar / 2), yAt(.5)};
+    press(corner);
+    drag(corner, skewedCorner);
+    check(renderedPixel(canvas, skewedCorner.roundToInt()) == look::ink && undoStep() == baseline,
+          "the dragged corner is drawn at half the lane's height, writing nothing yet");
+    release(corner, skewedCorner);
+    const auto skewed = readPoints();
+    const auto edge = [](double phase) { return 1. + (.5 - 1.) * phase; };
+    check(undoStep() != baseline && landsAt(skewed, bar, edge(.25)) && landsAt(skewed, 2 * bar, .5 * edge(.75)),
+          "released, +6 dB lands on the outline's top edge and -24 dB at half the height under it");
+    undoGesture("one Undo restores the Volume envelope after the skew");
+}
+
 void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "automation-tempo-axis.adi", true, {}, error);
@@ -41690,6 +41827,7 @@ int main(int argc, char **argv) {
     trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
+    trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
     trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
     trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });

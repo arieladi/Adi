@@ -28,9 +28,17 @@ struct AutomationRangeCopy {
 // Display value bounds before the gesture, and the new bottom/top values at
 // the left and right time edges. Equal maps at the two edges stretch vertically;
 // different maps skew. Values are in the lane's own units.
+//
+// A fader's lane (a track's Volume, a send; engine::automationFloor) is drawn
+// on the fader's scale (SC-513), so its points move by height on that scale
+// (engine::faderHeight from the foot, minimum, to maximum): a knot keeps its
+// place between the new bottom and top as the lane draws it. With
+// `faderHeights` the four edges are such heights themselves, 0 at the foot and
+// 1 at maximum, and may run past the lane as a dragged handle does.
 struct AutomationValueTransform {
     double minimum=0,maximum=1;
     double leftMinimum=0,leftMaximum=1,rightMinimum=0,rightMaximum=1;
+    bool faderHeights=false;
 };
 
 struct AutomationTransform {

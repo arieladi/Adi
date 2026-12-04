@@ -5799,9 +5799,13 @@ void ArrangementCanvas::finishAutomationTransform(const juce::MouseEvent &e) {
     edit::AutomationTransform transform{bounds->begin, bounds->end, drag.begin, drag.end, std::nullopt};
     if (drag.values != std::array<double, 4>{0.0, 1.0, 0.0, 1.0}) {
         const auto range = automationRange(bounds->target.second);
-        const auto value = [&](double fraction) { return std::lerp(range.minimum, range.maximum, fraction); };
+        // The handles move by the lane's own height; a fader's lane is drawn on the fader's scale (SC-513),
+        // so its edges go to the edit as heights on that scale.
+        const auto value = [&](double fraction) {
+            return range.fader ? fraction : std::lerp(range.minimum, range.maximum, fraction);
+        };
         transform.values = edit::AutomationValueTransform{range.minimum, range.maximum,
-            value(drag.values[0]), value(drag.values[1]), value(drag.values[2]), value(drag.values[3])};
+            value(drag.values[0]), value(drag.values[1]), value(drag.values[2]), value(drag.values[3]), range.fader};
     } else if (drag.begin == bounds->begin && drag.end == bounds->end) {
         return;
     }
