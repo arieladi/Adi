@@ -2469,9 +2469,8 @@ void compactSpectrogramPeakReadout() {
     }
     fill([](double) { return .3; });
     check(slopes && !readAt(50.), "a ramp, either way, and a DC offset alone read no peak");
-    // A DC offset beside a low sine (3.2: 55 Hz at -6 dBFS with an offset of 0.1 read 58.74 Hz): the offset's
-    // bins are left out, so the sine reads as it is; where the sine's mirror about bin 1 fits as well and
-    // nothing tells which, it reads no peak.
+    // With a DC offset of 0.1, a 55 Hz sine at -6 dBFS used to read 58.74 Hz.
+    // The joint fit uses the sidelobes to distinguish the tone from its mirror about bin 1.
     double worstOffsetCents = 0., worstOffsetLevel = 0.;
     int offsetReadings = 0;
     for (const auto &withOffset : std::array<std::pair<double, double>, 4>{{{55., .1}, {55., -.03}, {110., .1}, {82.4, -.1}}})
@@ -2490,6 +2489,20 @@ void compactSpectrogramPeakReadout() {
                 worstOffsetLevel);
     check(offsetReadings >= 20 && worstOffsetCents <= centsBound && worstOffsetLevel <= levelBound,
           "a low sine beside a DC offset reads its own frequency and level, within 0.05 cents and 0.05 dB, or no peak");
+    // This tone peaks in bin 3 even when a large DC offset prevents a peak in bin 1.
+    constexpr double thirdBinTone = 3.3 * rate / fft;
+    bool boundedDc = true;
+    for (int phase = 0; phase < 16; ++phase) {
+        const auto tone = sineAt(thirdBinTone, .5, .4 * phase);
+        fill([&](double n) { return tone(n) + .1; });
+        const auto reading = readAt(thirdBinTone);
+        boundedDc = boundedDc && reading && centsFrom(reading->first, thirdBinTone) <= centsBound;
+        for (const double offset : {.3, .75}) {
+            fill([&](double n) { return tone(n) + offset; });
+            boundedDc = boundedDc && !readAt(thirdBinTone);
+        }
+    }
+    check(boundedDc, "the bin-3 fit accepts a bounded DC offset and rejects a large offset");
     // Noise. Gaussian from the raw Mersenne Twister (Box-Muller), the same on every standard library.
     std::mt19937 noise(11);
     const auto uniform = [&] { return (static_cast<double>(noise()) + .5) / 4294967296.; };
@@ -2596,6 +2609,25 @@ void compactSpectrogramPeakReadout() {
         if (const auto reading = readAt(46.)) near46 = near46 && centsFrom(reading->first, 46.) <= 5.;
     }
     check(read47 == 16 && near46, "47 Hz reads on every phase within a cent; 46 Hz reads itself or nothing, never its mirror");
+    int read47WithOffset = 0;
+    bool noOffsetMirror = true;
+    for (int p = 0; p < 16; ++p) {
+        for (const double offset : {.1, -.25}) {
+            for (const double hz : {46., 46.8}) {
+                const auto tone = sineAt(hz, .5, .4 * p);
+                fill([&](double n) { return tone(n) + offset; });
+                noOffsetMirror = noOffsetMirror && !readAt(hz);
+            }
+            const auto tone = sineAt(47., .5, .4 * p);
+            fill([&](double n) { return tone(n) + offset; });
+            if (const auto reading = readAt(47.)) {
+                ++read47WithOffset;
+                noOffsetMirror = noOffsetMirror && centsFrom(reading->first, 47.) <= centsBound;
+            }
+        }
+    }
+    check(noOffsetMirror && read47WithOffset >= 20,
+          "a bounded DC offset does not mirror a sub-bin tone and preserves a resolved 47 Hz reading");
     // A1.5 and A1.6: a quieter tone beside 440 Hz at 0.4. Within the window's resolution it is no peak or 440 Hz
     // itself, never a pitch pulled between them (it read 189.7 c off at the quieter tone's pointer); a lobe and
     // more apart, both read, each within a cent.

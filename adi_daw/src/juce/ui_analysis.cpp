@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <complex>
 #include <limits>
 #include <numbers>
 #include <utility>
@@ -326,12 +325,10 @@ constexpr std::size_t kFloorReach = 16;
 // Below this bin a sine's negative-frequency image reaches into its main lobe: its frequency is fitted with
 // the image modelled (the two-bin estimate is 37 c off at 55 Hz), where the fit can have more than one minimum.
 constexpr std::size_t kImageFitBins = 8;
-// Bins 0 and 1 hold a DC offset's Hann lobe (and a slope's): the fits leave them out, and where a low sine's
-// lobe reaches them they must be that sine plus an offset of at most half its amplitude. Near one cycle in
-// the window a fit and its mirror about bin 1 both match: the bins with no offset choose, when one fits them
-// kClearer times better; otherwise nothing is read.
+// Bins 0 and 1 also hold a DC offset's Hann lobe. Near one cycle in the window the same tone and a
+// bounded DC component must account for those bins and the sidelobes.
 constexpr std::size_t kFirstCleanBin = 2;
-constexpr double kDcBound = .5, kClearer = .1;
+constexpr double kDcBound = .5;
 // Below one cycle in the window a sine cannot be told from a slope.
 constexpr double kLowestPeakBin = 1.;
 // A sine alone is fitted over its main lobe, its bin and two each side; the fit's squared error over the bins'
@@ -340,6 +337,9 @@ constexpr double kLowestPeakBin = 1.;
 // while barely bending the lobe, does not.
 constexpr std::size_t kFitReach = 2;
 constexpr double kOneSineFit = 1e-6, kLowSineFit = 3e-6;
+// Close to one cycle a mirror can agree almost exactly with the bins. Require stronger
+// agreement there, in particular from the sidelobes that are least alike.
+constexpr double kMirrorReach = .05, kMirrorFit = 1e-12, kSidebandRoundoff = 1e-7;
 // How far the frequency could move within that fit's own misfit (the least-squares spread from the error's
 // curvature in nu), at most.
 constexpr double kSpreadCents = 1.5;
@@ -363,15 +363,6 @@ constexpr double kToneReach = .5, kToneShrink = .6;
 constexpr std::size_t kBoundReach = 10;
 constexpr double kBoundCents = 3., kLeakMost = .1, kValleyDb = 20., kSlack = .02;
 
-std::complex<double> hannKernel(double offset, double size) noexcept {
-    const auto dirichlet = [size](double d) {
-        const auto denominator = std::sin(std::numbers::pi * d / size);
-        if (std::abs(denominator) < 1e-12) return std::complex<double>{size, 0.};
-        const auto phase = -std::numbers::pi * d * (size - 1.) / size;
-        return std::complex<double>{std::cos(phase), std::sin(phase)} * (std::sin(std::numbers::pi * d) / denominator);
-    };
-    return .5 * dirichlet(offset) - .25 * dirichlet(offset - 1.) - .25 * dirichlet(offset + 1.);
-}
 double hannLobe(double offset, double size) noexcept {
     const auto sine = std::sin(std::numbers::pi * offset);
     const auto s = [&](double x, double sign) {
@@ -383,38 +374,25 @@ double hannLobe(double offset, double size) noexcept {
     const auto im = .25 * std::sin(std::numbers::pi / size) * (above - below);
     return std::copysign(std::sqrt(re * re + im * im), re);
 }
-// hannKernel at a whole bin i less nu, given sin and cos of pi nu, with no sine or cosine per bin: the
-// kernel with its linear phase taken out is T = .5 S(d) + .25 e^{-i pi/N} S(d-1) + .25 e^{i pi/N} S(d+1),
-// S(x) = sin(pi x) / sin(pi x / N), where sin(pi (i - nu)) = -(-1)^i sin(pi nu) and the angles pi x / N
-// near a peak are small enough for their series; the phase is e^{-i pi d} e^{i pi d / N}.
-struct BinKernel {
-    std::complex<double> value; // hannKernel(i - nu)
-    double lobe;                // hannLobe(i - nu): |T| signed as T's real part
-};
-BinKernel hannAtBin(std::size_t i, double nu, double sinNu, double cosNu, double size) noexcept {
+// The signed Hann lobe at bin i minus nu, with sin(pi nu) shared across bins. Near a peak
+// the angles pi (i - nu) / N are small enough to use the series for the Dirichlet denominators.
+double hannLobeAtBin(std::size_t i, double nu, double sinNu, double size) noexcept {
     const auto smallSin = [](double y) {
         if (std::abs(y) > .5) return std::sin(y);
         const auto y2 = y * y;
         return y * (1. - y2 / 6. * (1. - y2 / 20. * (1. - y2 / 42. * (1. - y2 / 72.))));
     };
-    const auto smallCos = [](double y) {
-        if (std::abs(y) > .5) return std::cos(y);
-        const auto y2 = y * y;
-        return 1. - y2 / 2. * (1. - y2 / 12. * (1. - y2 / 30. * (1. - y2 / 56.)));
-    };
     const auto d = static_cast<double>(i) - nu;
-    const auto sign = i % 2 == 0 ? 1. : -1.;
-    const auto sinPiD = -sign * sinNu;
+    const auto sinPiD = i % 2 == 0 ? -sinNu : sinNu;
     const auto dirichlet = [&](double x, double sinPiX) {
         const auto denominator = smallSin(std::numbers::pi * x / size);
         return std::abs(denominator) < 1e-12 ? size : sinPiX / denominator;
     };
     const auto centre = dirichlet(d, sinPiD), below = dirichlet(d - 1., -sinPiD), above = dirichlet(d + 1., -sinPiD);
     const auto step = std::numbers::pi / size;
-    const std::complex<double> t{.5 * centre + .25 * std::cos(step) * (below + above), .25 * std::sin(step) * (above - below)};
-    const auto y = std::numbers::pi * d / size;
-    const auto turn = sign * std::complex<double>{cosNu, sinNu} * std::complex<double>{smallCos(y), smallSin(y)};
-    return {turn * t, std::copysign(std::abs(t), t.real())};
+    const auto real = .5 * centre + .25 * std::cos(step) * (below + above);
+    const auto imaginary = .25 * std::sin(step) * (above - below);
+    return std::copysign(std::sqrt(real * real + imaginary * imaginary), real);
 }
 double binScale(std::size_t k, std::size_t half, double size, double gain) noexcept {
     return (k == 0 || k == half ? 1. : 2.) / (size * gain) * .5;
@@ -441,89 +419,146 @@ template <class F> double goldenMinimum(F &&f, double a, double b, int iteration
     }
     return (a + b) * .5;
 }
-// One real sine, image modelled, amplitude and phase free: the residual and u = A^2.
+// The Hann window is symmetric about its centre. After removing that linear phase the cosine
+// component of a real tone is real and the sine component imaginary. With the image included
+// their two squared amplitudes enter linearly into each measured power.
 std::pair<double, double> fitRealSine(std::span<const float> bins, std::size_t first, std::size_t last, double nu,
-                                      double size, double gain) noexcept {
+                                     double size, double gain, double referencePower = 0.) noexcept {
     constexpr std::size_t capacity = 8;
-    std::array<double, capacity> own{}, powers{};
-    std::array<std::complex<double>, capacity> cross{};
+    std::array<double, capacity> cosine{}, sine{}, powers{};
     const auto half = static_cast<std::size_t>(size) / 2;
-    const auto sinNu = std::sin(std::numbers::pi * nu), cosNu = std::cos(std::numbers::pi * nu);
-    std::size_t count = 0;
-    for (auto k = first; k <= last && count < capacity; ++k, ++count) {
+    const auto sinNu = std::sin(std::numbers::pi * nu);
+    double cc = 0., ss = 0., cs = 0., cy = 0., sy = 0.;
+    const auto count = std::min(capacity, last - first + 1);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto k = first + i;
         const auto scale = binScale(k, half, size, gain);
-        const auto a = hannAtBin(k, nu, sinNu, cosNu, size).value * scale;
-        const auto b = hannAtBin(k, -nu, -sinNu, cosNu, size).value * scale;
-        own[count] = std::norm(a) + std::norm(b);
-        cross[count] = a * std::conj(b);
-        powers[count] = binPower(bins, k);
+        const auto a = hannLobeAtBin(k, nu, sinNu, size) * scale;
+        const auto b = hannLobeAtBin(k, -nu, -sinNu, size) * scale;
+        const auto measured = binPower(bins, k);
+        const auto weight = referencePower > 0. ? referencePower / std::max(measured, referencePower * 1e-5) : 1.;
+        cosine[i] = (a + b) * (a + b) * weight;
+        sine[i] = (a - b) * (a - b) * weight;
+        powers[i] = measured * weight;
+        cc += cosine[i] * cosine[i];
+        ss += sine[i] * sine[i];
+        cs += cosine[i] * sine[i];
+        cy += cosine[i] * powers[i];
+        sy += sine[i] * powers[i];
     }
-    const auto atPhase = [&](double twoPhi) {
-        const std::complex<double> turn{std::cos(twoPhi), std::sin(twoPhi)};
-        std::array<double, capacity> model{};
-        double along = 0., norm = 0.;
+    const auto score = [&](double c, double s) {
+        double error = 0.;
         for (std::size_t i = 0; i < count; ++i) {
-            model[i] = own[i] - 2. * (turn * cross[i]).real();
-            along += model[i] * powers[i];
-            norm += model[i] * model[i];
+            const auto residual = c * cosine[i] + s * sine[i] - powers[i];
+            error += residual * residual;
         }
-        const auto power = norm > 0. ? std::max(0., along / norm) : 0.;
-        double residual = 0.;
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto error = power * model[i] - powers[i];
-            residual += error * error;
-        }
-        return std::pair{std::isfinite(residual) ? residual : std::numeric_limits<double>::infinity(), power};
+        return std::pair{std::isfinite(error) ? error : std::numeric_limits<double>::infinity(), c + s};
     };
-    constexpr int steps = 16;
-    const auto step = 2. * std::numbers::pi / steps;
-    int bestStep = 0;
-    double bestResidual = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < steps; ++i)
-        if (const auto r = atPhase(step * i).first; r < bestResidual) { bestResidual = r; bestStep = i; }
-    return atPhase(goldenMinimum([&](double t) { return atPhase(t).first; }, step * (bestStep - 1), step * (bestStep + 1), 22));
+    // Test the two boundaries of the nonnegative fit. Orthogonalise the columns before
+    // solving in the interior to avoid subtracting nearly equal products for a weak image.
+    const auto cOnly = cc > 0. ? cy / cc : 0., sOnly = ss > 0. ? sy / ss : 0.;
+    auto best = std::min(score(cOnly, 0.), score(0., sOnly));
+    if (!(cc > 0.)) return best;
+    const auto projection = cs / cc;
+    double perpendicular = 0., along = 0.;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto remainder = sine[i] - projection * cosine[i];
+        perpendicular += remainder * remainder;
+        along += remainder * (powers[i] - cOnly * cosine[i]);
+    }
+    if (perpendicular > 1e-24 * ss) {
+        const auto sinPower = along / perpendicular, cosPower = cOnly - projection * sinPower;
+        if (sinPower >= 0. && cosPower >= 0.) best = std::min(best, score(cosPower, sinPower));
+    }
+    return best;
 }
-// How far bins 0 and 1 are from a sine of power u at nu plus a DC offset of at most kDcBound of its
-// amplitude, its phase free.
-double dcMismatch(std::span<const float> bins, double nu, double power, double size, double gain) noexcept {
+// Bins 0 and 1 also contain the offset. At DC a whole-frame sign flip leaves the bins unchanged,
+// so take its measured real part to be positive. Then the DC bin determines the offset for each
+// possible cosine amplitude. The bin-1 and bin-2 powers give a quadratic for that amplitude.
+std::pair<double, double> fitLowSine(std::span<const double> powers, double nu, double size, double gain) noexcept {
+    constexpr auto invalid = std::pair{std::numeric_limits<double>::infinity(), 0.};
     const auto half = static_cast<std::size_t>(size) / 2;
-    const auto amplitude = std::sqrt(power);
-    std::array<std::complex<double>, 2> plus{}, minus{};
-    std::array<double, 2> offset{}, measured{};
-    for (std::size_t j = 0; j < 2; ++j) {
-        const auto scale = binScale(j, half, size, gain);
-        plus[j] = amplitude * hannKernel(static_cast<double>(j) - nu, size) * scale;
-        minus[j] = amplitude * hannKernel(static_cast<double>(j) + nu, size) * scale;
-        offset[j] = hannKernel(static_cast<double>(j), size).real() * scale;
-        measured[j] = binPower(bins, j);
-    }
-    const auto reach = kDcBound * amplitude / std::abs(offset[0]);
-    const auto mismatch = [&](double phi, double level) {
-        const std::complex<double> turn{-std::sin(phi), std::cos(phi)};
-        double total = 0.;
-        for (std::size_t j = 0; j < 2; ++j) {
-            const auto error = std::norm(turn * plus[j] + std::conj(turn) * minus[j] + level * offset[j]) - measured[j];
-            total += error * error;
+    const auto sinNu = std::sin(std::numbers::pi * nu);
+    const auto parts = [&](std::size_t k) {
+        const auto scale = binScale(k, half, size, gain);
+        const auto a = hannLobeAtBin(k, nu, sinNu, size) * scale;
+        const auto b = hannLobeAtBin(k, -nu, -sinNu, size) * scale;
+        return std::pair{a + b, a - b};
+    };
+    const auto dc = parts(0).first;
+    const auto observed = std::sqrt(powers[0]);
+    const auto [real1, imag1] = parts(1);
+    const auto [real2, imag2] = parts(2);
+    const auto imag2Squared = imag2 * imag2;
+    const auto p2 = powers[2];
+    if (!(imag2Squared > 0.) || !(p2 > 0.)) return invalid;
+    const auto real = real1 - dc;
+    const auto ratio = imag1 * imag1 / imag2Squared;
+    const auto a = real * real - ratio * real2 * real2;
+    const auto b = 2. * real * observed;
+    const auto c = powers[0] + ratio * p2 - powers[1];
+    const auto discriminant = b * b - 4. * a * c;
+    if (!(discriminant >= 0.)) return invalid;
+    const auto q = -.5 * (b + std::copysign(std::sqrt(discriminant), b));
+    const auto score = [&](double amplitude) -> std::pair<double, double> {
+        if (!std::isfinite(amplitude)) return invalid;
+        const auto inPhase = amplitude * amplitude;
+        const auto remaining = p2 - inPhase * real2 * real2;
+        if (!(remaining >= -1e-7 * p2)) return invalid;
+        const auto quadrature = std::max(0., remaining) / imag2Squared;
+        const auto power = inPhase + quadrature;
+        if (!(power > 0.)) return invalid;
+        const auto excessOffset = std::max(0., std::abs(observed - dc * amplitude) - kDcBound * std::sqrt(power));
+        double error = excessOffset * excessOffset / power;
+        for (std::size_t k = 3; k < powers.size(); ++k) {
+            const auto [realPart, imaginaryPart] = parts(k);
+            const auto measured = powers[k];
+            const auto predicted = inPhase * realPart * realPart + quadrature * imaginaryPart * imaginaryPart;
+            const auto delta = (predicted - measured) / std::max(measured, p2 * 1e-5);
+            error += delta * delta;
         }
-        return total;
+        return {std::isfinite(error) ? error * p2 * p2 : std::numeric_limits<double>::infinity(), power};
     };
-    constexpr int levels = 24, phases = 64;
-    const auto levelStep = 2. * reach / levels, phaseStep = 2. * std::numbers::pi / phases;
-    const auto atPhase = [&](double phi) {
-        int nearest = 0;
-        double smallest = std::numeric_limits<double>::infinity();
-        for (int i = 0; i <= levels; ++i)
-            if (const auto m = mismatch(phi, -reach + levelStep * i); m < smallest) { smallest = m; nearest = i; }
-        const auto level = goldenMinimum([&](double d) { return mismatch(phi, d); },
-                                         -reach + levelStep * std::max(0, nearest - 1),
-                                         -reach + levelStep * std::min(levels, nearest + 1), 30);
-        return std::min(smallest, mismatch(phi, level));
+    if (a == 0.) return b == 0. ? invalid : score(-c / b);
+    const auto first = score(q / a);
+    const auto second = q == 0. ? invalid : score(c / q);
+    return first.first < second.first ? first : second;
+}
+
+// At three to four bins, the clean fit already determines the tone's amplitude. With the
+// DC bin taken positive, its measured value fixes the offset as a function of the cosine
+// amplitude. The bounded offset gives a range of cosine amplitudes and therefore a range of
+// powers in bin 1, with no phase or offset search.
+bool matchesDcBins(std::span<const float> bins, double nu, double power, double size, double gain,
+                   double cleanPowers, double relativeError) noexcept {
+    const auto amplitude = std::sqrt(power);
+    const auto maximumOffset = kDcBound * amplitude;
+    const auto measuredDc = binPower(bins, 0), measuredAdjacent = binPower(bins, 1);
+    const auto tolerance = kLowSineFit * (cleanPowers + measuredDc * measuredDc + measuredAdjacent * measuredAdjacent) -
+        relativeError * cleanPowers;
+    const auto half = static_cast<std::size_t>(size) / 2;
+    const auto dc = hannLobe(nu, size) * binScale(0, half, size, gain) * 2.;
+    const auto observed = std::min(std::sqrt(measuredDc), maximumOffset + amplitude * std::abs(dc));
+    const auto dcError = measuredDc - observed * observed;
+    if (dcError * dcError > tolerance) return false;
+    auto low = -amplitude, high = amplitude;
+    if (std::abs(dc) > 1e-15) {
+        const auto a = (observed - maximumOffset) / dc, b = (observed + maximumOffset) / dc;
+        low = std::clamp(std::min(a, b), low, high);
+        high = std::clamp(std::max(a, b), low, high);
+    }
+    const auto scale = binScale(1, half, size, gain);
+    const auto left = hannLobe(1. - nu, size) * scale, right = hannLobe(1. + nu, size) * scale;
+    const auto real = left + right - dc, imaginary = left - right;
+    const auto quadratic = real * real - imaginary * imaginary;
+    const auto adjacentPower = [&](double cosine) {
+        const auto shifted = observed + cosine * real;
+        return shifted * shifted + (power - cosine * cosine) * imaginary * imaginary;
     };
-    int best = 0;
-    double least = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < phases; ++i)
-        if (const auto m = atPhase(phaseStep * i); m < least) { least = m; best = i; }
-    return std::min(least, atPhase(goldenMinimum(atPhase, phaseStep * (best - 1), phaseStep * (best + 1), 30)));
+    const auto extremum = quadratic != 0. ? std::clamp(-observed * real / quadratic, low, high) : low;
+    const auto [minimum, maximum] = std::minmax({adjacentPower(low), adjacentPower(high), adjacentPower(extremum)});
+    const auto adjacentError = measuredAdjacent - std::clamp(measuredAdjacent, minimum, maximum);
+    return dcError * dcError + adjacentError * adjacentError < tolerance;
 }
 
 // A few sines side by side, images left out: |X_k|^2 = sum p_a R_a^2 + 2 sum s_ab R_a R_b, R the signed lobes,
@@ -538,10 +573,10 @@ struct ClusterFit {
 };
 Lobe clusterLobe(std::size_t first, std::size_t count, double nu, double size, double gain) noexcept {
     const auto half = static_cast<std::size_t>(size) / 2;
-    const auto sinNu = std::sin(std::numbers::pi * nu), cosNu = std::cos(std::numbers::pi * nu);
+    const auto sinNu = std::sin(std::numbers::pi * nu);
     Lobe lobe{};
     for (std::size_t i = 0; i < count; ++i)
-        lobe[i] = hannAtBin(first + i, nu, sinNu, cosNu, size).lobe * binScale(first + i, half, size, gain);
+        lobe[i] = hannLobeAtBin(first + i, nu, sinNu, size) * binScale(first + i, half, size, gain);
     return lobe;
 }
 ClusterFit fitTones(const std::array<Lobe, kMaxTones> &lobes, std::size_t tones, const Lobe &powers,
@@ -649,81 +684,76 @@ std::optional<SpectralPeak> spectralPeakNear(std::span<const float> bins, double
         double nu = 0., relative = std::numeric_limits<double>::infinity(), power = 0.;
         std::size_t fitFirst = 0, fitLast = 0;
         if (k <= kImageFitBins) {
-            // A low sine's image reaches into its lobe, and the fit can have more than one minimum: each is tried.
-            // Bins 0 and 1 hold any DC offset's lobe: they are left out of the fit and matched against the sine
-            // plus an offset of at most half its amplitude. Where two such fits match (near one cycle in the
-            // window, nu and its mirror), the fit with bins 0 and 1 as they are (no offset) tells which, or nothing.
-            struct Fitted {
-                double nu, relative, power;
-            };
-            const auto minima = [&](std::size_t first, std::size_t last, bool offset, std::array<Fitted, 4> &found) {
-                const auto own = squaredPowers(bins, first, last);
-                const auto residual = [&](double at) { return fitRealSine(bins, first, last, at, size, gain).first; };
-                constexpr int steps = 24;
-                const auto from = std::max(.5, static_cast<double>(k) - 1.), to = static_cast<double>(k) + 1.;
-                const auto step = (to - from) / steps;
+            // Bins 0 and 1 help distinguish the tone from its mirror about bin 1. Fit the same
+            // cosine component in those bins and the clean sidelobes, including a bounded offset.
+            fitFirst = std::max(kFirstCleanBin, k > kFitReach ? k - kFitReach : std::size_t{0});
+            fitLast = std::min(half, std::max(k + kFitReach, fitFirst + 4));
+            const auto own = squaredPowers(bins, fitFirst, fitLast);
+            const auto cleanFit = [&](double at) { return fitRealSine(bins, fitFirst, fitLast, at, size, gain); };
+            const auto search = [&](double from, double to, const auto &fit, double normal, double limit) {
+                constexpr std::size_t steps = 24;
+                const auto step = (to - from) / static_cast<double>(steps);
+                const auto error = [&](double at) { return fit(at).first; };
                 std::array<double, steps + 1> grid{};
-                for (std::size_t i = 0; i < grid.size(); ++i) grid[i] = residual(from + step * static_cast<double>(i));
-                std::size_t count = 0;
-                for (std::size_t i = 0; i < grid.size() && count < found.size(); ++i) {
-                    if ((i > 0 && grid[i - 1] < grid[i]) || (i + 1 < grid.size() && grid[i + 1] < grid[i])) continue;
-                    const auto at = goldenMinimum(residual, from + step * static_cast<double>(i > 0 ? i - 1 : i),
-                                                  from + step * static_cast<double>(std::min(grid.size() - 1, i + 1)), 28);
-                    const auto [error, u] = fitRealSine(bins, first, last, at, size, gain);
-                    if (!(u > 0.)) continue;
-                    auto r = error / own;
-                    if (offset && at < static_cast<double>(kFirstCleanBin) + 2.) {
-                        const auto dc = binPower(bins, 0) * binPower(bins, 0) + binPower(bins, 1) * binPower(bins, 1);
-                        r = (error + dcMismatch(bins, at, u, size, gain)) / (own + dc);
+                for (std::size_t i = 0; i < grid.size(); ++i) grid[i] = error(from + step * static_cast<double>(i));
+                for (std::size_t i = 0; i < grid.size(); ++i) {
+                    if (!std::isfinite(grid[i]) || (i > 0 && grid[i - 1] < grid[i]) ||
+                        (i + 1 < grid.size() && grid[i + 1] < grid[i])) continue;
+                    const auto left = from + step * static_cast<double>(i > 0 ? i - 1 : i);
+                    const auto right = from + step * static_cast<double>(std::min(steps, i + 1));
+                    const auto at = goldenMinimum(error, left, right, 38);
+                    const auto [residual, fittedPower] = fit(at);
+                    const auto r = residual / normal;
+                    if (r < relative && r < limit) {
+                        relative = r;
+                        power = fittedPower;
+                        nu = at;
                     }
-                    if (r < kLowSineFit) found[count++] = Fitted{at, r, u};
                 }
-                return count;
             };
-            std::array<Fitted, 4> clean{};
-            const auto first = std::max(kFirstCleanBin, k > kFitReach ? k - kFitReach : std::size_t{0});
-            const auto last = std::max(k + kFitReach, first + 4);
-            fitFirst = first;
-            fitLast = last;
-            const auto matched = minima(first, last, true, clean);
-            if (matched == 0) return std::nullopt;
-            std::optional<Fitted> chosen;
-            if (matched == 1) chosen = clean[0];
-            // Near one cycle in the window a fit and its mirror about bin 1 match those bins alike (2 - nu): the
-            // bins as they are, with no offset, tell which; failing that, there is no telling.
-            const auto plainError = [&](double at) {
-                const auto plainFirst = std::size_t{0}, plainLast = std::max(k + kFitReach, std::size_t{4});
-                return fitRealSine(bins, plainFirst, plainLast, at, size, gain).first / squaredPowers(bins, plainFirst, plainLast);
-            };
-            if (matched == 1 && std::abs(clean[0].nu - 1.) < .25) {
-                const auto reach = std::min(.02, .9 * std::abs(clean[0].nu - 1.));
-                const auto mirror = goldenMinimum([&](double at) { return fitRealSine(bins, first, last, at, size, gain).first; },
-                                                  2. - clean[0].nu - reach, 2. - clean[0].nu + reach, 30);
-                if (std::abs(mirror - clean[0].nu) > 1e-3) {
-                    const auto [error, u] = fitRealSine(bins, first, last, mirror, size, gain);
-                    const auto dc = binPower(bins, 0) * binPower(bins, 0) + binPower(bins, 1) * binPower(bins, 1);
-                    const auto r = u > 0. ? (error + dcMismatch(bins, mirror, u, size, gain)) / (squaredPowers(bins, first, last) + dc)
-                                          : std::numeric_limits<double>::infinity();
-                    if (r < kLowSineFit) clean[1] = Fitted{mirror, r, u};
-                    if (r < kLowSineFit) chosen.reset();
+            if (k <= 2) {
+                std::array<double, kFirstCleanBin + 5> powers{};
+                for (std::size_t i = 0; i < powers.size(); ++i) powers[i] = binPower(bins, i);
+                const auto fullFit = [&](double f) { return f < 3. ? fitLowSine(powers, f, size, gain) : cleanFit(f); };
+                const auto mirrorLimit = [](double f) {
+                    const auto distance = std::abs(f - 1.);
+                    // Allow for FFT roundoff as the sidelobes rise away from bin 1.
+                    return distance < kMirrorReach ? kMirrorFit + kSidebandRoundoff * distance * distance : kLowSineFit;
+                };
+                // A pure sine can be resolved using all the bins. Fit it directly before adding DC,
+                // since an extra degree of freedom makes the mirror harder to distinguish.
+                const auto pure = [&](double at) { return fitRealSine(bins, 0, fitLast, at, size, gain); };
+                const auto estimate = twoBin(k);
+                const auto at = goldenMinimum([&](double f) { return pure(f).first; }, estimate - .25, estimate + .25, 38);
+                const auto [modelError, modelPower] = pure(at);
+                const auto modelRelative = modelError / squaredPowers(bins, 0, fitLast);
+                const auto pureSidelobesAgree = [&] {
+                    if (std::abs(at - 1.) >= kMirrorReach) return true;
+                    // A raw-power fit is already close; let weak sidelobes refine it locally.
+                    const auto weighted = [&](double f) { return fitRealSine(bins, 0, fitLast, f, size, gain, powers[2]).first; };
+                    constexpr double refinement = .00025;
+                    const auto refined = goldenMinimum(weighted, at - refinement, at + refinement, 24);
+                    return weighted(refined) / own < mirrorLimit(refined);
+                };
+                const auto resolved = modelRelative < kMirrorFit && pureSidelobesAgree();
+                if (resolved) {
+                    relative = modelRelative;
+                    power = modelPower;
+                    nu = at;
+                } else {
+                    // Search across both sides of one cycle before applying the minimum frequency.
+                    for (const auto &range : {std::pair{.5, 1. - kMirrorReach}, std::pair{1. - kMirrorReach, 1.},
+                                              std::pair{1., 1. + kMirrorReach}, std::pair{1. + kMirrorReach, 2.}}) {
+                        search(range.first, range.second, fullFit, own, kLowSineFit);
+                    }
+                    if (k == 2) search(2., 3., fullFit, own, kLowSineFit);
+                    if (relative >= mirrorLimit(nu)) return std::nullopt;
                 }
+            } else {
+                search(static_cast<double>(k) - 1., static_cast<double>(k) + 1., cleanFit, own, kLowSineFit);
+                if (power > 0. && nu < static_cast<double>(kFirstCleanBin + kFitReach) &&
+                    !matchesDcBins(bins, nu, power, size, gain, own, relative)) return std::nullopt;
             }
-            if (!chosen) {
-                const auto count = matched == 1 ? std::size_t{2} : matched;
-                std::size_t best = 0;
-                std::array<double, 4> errors{};
-                for (std::size_t j = 0; j < count; ++j) errors[j] = plainError(clean[j].nu);
-                for (std::size_t j = 1; j < count; ++j)
-                    if (errors[j] < errors[best]) best = j;
-                bool clear = true;
-                for (std::size_t j = 0; j < count; ++j)
-                    if (j != best && !(errors[best] < kClearer * errors[j])) clear = false;
-                if (clear) chosen = clean[best];
-            }
-            if (!chosen) return std::nullopt; // two readings fit, and nothing tells which
-            nu = chosen->nu;
-            relative = chosen->relative;
-            power = chosen->power;
         } else {
             const auto first = k - kFitReach, last = std::min(half, k + kFitReach);
             fitFirst = first;
