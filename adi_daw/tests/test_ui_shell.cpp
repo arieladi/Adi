@@ -21781,9 +21781,13 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 static_cast<std::uint64_t>(node->audio->sourceLengthFrames)).markers;
         };
         const auto before = markers();
-        const auto eventAt = [&](std::int64_t tick) {
-            return pressAt(sample, {static_cast<float>(sample.time.x(tick)), static_cast<float>(sample.waveArea().getY() - 4)},
-                           juce::ModifierKeys::leftButtonModifier);
+        const auto pointAt = [&](std::int64_t tick) {
+            return juce::Point<float>{static_cast<float>(sample.time.x(tick)), static_cast<float>(sample.waveArea().getY() - 4)};
+        };
+        const auto eventAt = [&](std::int64_t tick) { return pressAt(sample, pointAt(tick), juce::ModifierKeys::leftButtonModifier); };
+        // The mouse at `tick` in a drag pressed at `from`, as JUCE reports it (the press's position kept).
+        const auto dragEvent = [&](std::int64_t from, std::int64_t tick) {
+            return dragAt(sample, pointAt(from), pointAt(tick), juce::ModifierKeys::leftButtonModifier);
         };
         sample.mouseDoubleClick(eventAt(textproj::kPPQ));
         root.frame();
@@ -21793,8 +21797,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         if (added.size() == 3) {
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
-            sample.mouseDrag(eventAt(betweenGridLines));
-            sample.mouseUp(eventAt(betweenGridLines));
+            sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));
+            sample.mouseUp(dragEvent(added[1].tick, betweenGridLines));
             root.frame();
             const auto moved = markers();
             check(moved.size() == 3 && moved[1].sourceFrame == added[1].sourceFrame && moved[1].tick > added[1].tick,
@@ -21839,8 +21843,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             check(pinned.size() == 4, "two interior markers set up the Warp From Here suffix edit");
             if (pinned.size() == 4) {
                 sample.mouseDown(eventAt(pinned[2].tick));
-                sample.mouseDrag(eventAt(3 * beat + beat / 2));
-                sample.mouseUp(eventAt(3 * beat + beat / 2));
+                sample.mouseDrag(dragEvent(pinned[2].tick, 3 * beat + beat / 2));
+                sample.mouseUp(dragEvent(pinned[2].tick, 3 * beat + beat / 2));
                 root.frame();
                 const auto oldMap = markers();
                 sample.time.grid.snap = true;
