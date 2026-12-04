@@ -1922,8 +1922,10 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     refreshHistoryControls();
     frame();
     juce::Desktop::getInstance().addFocusChangeListener(this);
+    addMouseListener(&focusMarkClicks_, true);
 }
 AdiRootComponent::~AdiRootComponent() {
+    removeMouseListener(&focusMarkClicks_);
     playbackProblemsWindow_.reset();
     juce::Desktop::getInstance().removeFocusChangeListener(this);
     releaseComputerMidiKeys();
@@ -2683,9 +2685,20 @@ void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
         !movedPastSlop(e) && (state_.mixView || setMixView(true, state_.mixViewDetached)))
         chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
 }
+bool AdiRootComponent::keyboardMovedFocus() {
+    if (!std::exchange(keyboardFocusMark_, true))
+        repaint();
+    return true;
+}
+void AdiRootComponent::FocusMarkClicks::mouseDown(const juce::MouseEvent &) {
+    if (std::exchange(root.keyboardFocusMark_, false))
+        root.repaint();
+}
 void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
+    // Only when the keyboard moved the focus: a click gives a panel the focus too, and then no
+    // mark shows (Live 12 draws none).
     const auto *focused = juce::Component::getCurrentlyFocusedComponent();
-    if (!focused || !isParentOf(focused))
+    if (!keyboardFocusMark_ || !focused || !isParentOf(focused))
         return;
     const auto containsFocus = [focused](const juce::Component &panel) {
         return panel.isVisible() && (&panel == focused || panel.isParentOf(focused));
@@ -2732,6 +2745,9 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
                 if ((mods.isShiftDown() ? traverser->getPreviousComponent(focused)
                                         : traverser->getNextComponent(focused)) == nullptr)
                     return true;
+    // Tab and Shift+Tab move the focus from here on (JUCE's traverser): the panel mark shows.
+    if (plainTab)
+        keyboardMovedFocus();
     return commands_.key(key, *this);
 }
 namespace {
@@ -2774,6 +2790,9 @@ void AdiRootComponent::releaseComputerMidiKeys() {
     });
 }
 void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
+    // Esc brings the keyboard to the selected track's title (the titles' own keyboard-only frame).
+    if (arrangement.headers.keyboardFocus_ && arrangement.headers.hasKeyboardFocus(false))
+        keyboardFocusMark_ = true;
     repaint();
     if (focused != nullptr && (focused == this || isParentOf(focused)) && !wantsTextInput(focused))
         return;
@@ -7724,12 +7743,13 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::FocusBrowser:
     case AppCommands::SearchBrowser:
     case AppCommands::FocusMixer:
-        return focusView(id);
+        return focusView(id) && keyboardMovedFocus();
     case AppCommands::NextNeighbor:
     case AppCommands::PreviousNeighbor:
         // From a mixer switch with the focus, in either mixer; elsewhere nothing moves.
-        return mixerView.focusNeighbour(id == AppCommands::NextNeighbor) ||
-               mixer.focusNeighbour(id == AppCommands::NextNeighbor);
+        return (mixerView.focusNeighbour(id == AppCommands::NextNeighbor) ||
+                mixer.focusNeighbour(id == AppCommands::NextNeighbor)) &&
+               keyboardMovedFocus();
     case AppCommands::ZoomIn:
     case AppCommands::ZoomOut: {
         const auto next = nextZoom(interfaceZoom_, id == AppCommands::ZoomIn);

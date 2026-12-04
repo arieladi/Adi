@@ -1248,6 +1248,16 @@ class AdiRootComponent final : public juce::Component,
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
     bool edited(const SubmitResult &);
     bool focusView(int);
+    // The panel mark (SC-91) shows only after the keyboard moved the focus: Tab, Esc, the Navigate
+    // menu's focus commands and their keys. Any mouse press in the window hides it until the keyboard
+    // moves the focus again, as the track titles' frame (the director, 4 December).
+    bool keyboardMovedFocus();
+    bool keyboardFocusMark_ = false;
+    struct FocusMarkClicks final : juce::MouseListener {
+        explicit FocusMarkClicks(AdiRootComponent &r) : root(r) {}
+        void mouseDown(const juce::MouseEvent &) override;
+        AdiRootComponent &root;
+    } focusMarkClicks_{*this};
     bool fail(std::string message);
     bool toggle(Panel);
     engine::ProjectView &view_;
