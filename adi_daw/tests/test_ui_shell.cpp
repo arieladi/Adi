@@ -24106,6 +24106,13 @@ void clipVolumeCurveManyClips(AppCommands &commands, const std::filesystem::path
         check(noLineMove && head() != beforeSlip && curveOf(first).size() == firstCurve.size() + 1 &&
                   curveOf(second) == secondCurve && curveOf(third).empty() && root.undoTitle(false) == "Undo Add Volume Point",
               "a click on the line with a two-pixel slip adds one point to that clip and moves no line");
+        // The point sits on the line where it was clicked (Gemini A6.2): the first clip's line is flat at its
+        // level, so every point of it, the added one too, is at that level.
+        const auto slippedCurve = curveOf(first);
+        bool onTheLine = slippedCurve.size() == firstCurve.size() + 1;
+        for (const auto &point : slippedCurve)
+            onTheLine = onTheLine && std::abs(point.db - firstCurve[0].db) < 1e-6;
+        check(onTheLine, "the point the slipped click added sits at the line's dB");
         check(root.command(AppCommands::Undo), "undo the point");
         root.frame();
 
