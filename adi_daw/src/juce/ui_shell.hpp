@@ -546,7 +546,11 @@ class AdiRootComponent final : public juce::Component,
     void resized() override;
     void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
+    // On the Info box (the director's Mac test of 4 December): a click starts its picture again
+    // (resetInfoAnalyser), a double-click opens the Mix View's Analysis tab.
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
+    void resetInfoAnalyser();
     bool keyPressed(const juce::KeyPress &) override;
     // The ★ Reference's key comes up: a hold ends (ADR-0209 d9). A latching key comes up: a hold
     // of 500 ms or more goes back (Live 42.25).

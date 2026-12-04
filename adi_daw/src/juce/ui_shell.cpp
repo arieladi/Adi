@@ -2701,9 +2701,22 @@ void AdiRootComponent::mouseDown(const juce::MouseEvent &e) {
         juce::Rectangle<int>(where.x, where.y, 1, 1)));
 }
 void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
-    if (std::exchange(infoPressed_, false) && infoArea_.contains(e.getPosition()) &&
-        !movedPastSlop(e) && (state_.mixView || setMixView(true, state_.mixViewDetached)))
+    // The director's Mac test of 4 December: one click on the Info box no longer opens the Mix View's
+    // Analysis tab (a double-click does); it starts the box's picture again: its history (the
+    // spectrogram's columns, the filled spectrum's held maximum, the scope's capture), the pointer's
+    // reading, and a freeze. Its renderer, scale, palette and slope are settings and stay.
+    if (std::exchange(infoPressed_, false) && infoArea_.contains(e.getPosition()) && !movedPastSlop(e) &&
+        e.getNumberOfClicks() == 1)
+        resetInfoAnalyser();
+}
+void AdiRootComponent::mouseDoubleClick(const juce::MouseEvent &e) {
+    if (infoArea_.contains(e.getPosition()) && !e.mods.isPopupMenu() &&
+        (state_.mixView || setMixView(true, state_.mixViewDetached)))
         chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
+}
+void AdiRootComponent::resetInfoAnalyser() {
+    infoSpectrum.freeze(false);
+    infoSpectrum.clear();
 }
 void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
     const auto *focused = juce::Component::getCurrentlyFocusedComponent();

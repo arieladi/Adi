@@ -40404,11 +40404,22 @@ int main(int argc, char **argv) {
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(dragAt(a, centre, centre.translated(20.f, 0.f)));
         check(!a.state().mixView, "dragging across the Info box does not open Analysers");
+        // The director's Mac test of 4 December: one click starts the box's picture again, held or
+        // frozen as it was; only a double-click opens the Analysis tab.
+        infoView.freeze(true);
+        check(infoView.frozen() && infoView.mode() == Mode::Spectrogram, "the Info box's spectrogram held");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(pressAt(a, centre));
         a.frame();
+        check(!a.state().mixView && !infoView.frozen() && infoView.mode() == Mode::Spectrogram && infoView.isVisible() &&
+                  infoView.snapshot() == nullptr && infoView.status() != SharedSpectrumView::Status::Ready,
+              "a left click on the Info box starts its picture again, its renderer kept, and opens nothing");
+        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
+        a.mouseUp(pressAt(a, centre));
+        a.mouseDoubleClick(pressAt(a, centre));
+        a.frame();
         check(a.state().mixView && a.mixViewPanel.tab() == MixViewPanel::Tab::Analysis && !infoView.isVisible(),
-              "a left click on the moved Info dock opens the Analysers page");
+              "a double-click on the moved Info dock opens the Analysers page");
         check(a.setMixView(false, false) && a.command(AppCommands::SwapPanels),
               "return to the original Arrangement after checking the relocated Info click");
         a.frame();
