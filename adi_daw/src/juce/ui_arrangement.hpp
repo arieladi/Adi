@@ -1225,6 +1225,11 @@ class ArrangementView final : public juce::Component {
     void placeInsertMarker(std::int64_t tick, bool fromInsertMarker = false);
     // Update the selection and viewport for a command that already sends its own transport seek.
     void showInsertMarkerAt(std::int64_t tick);
+    // Where Play starts, as Live's "Arrangement playback begins from the insert marker" and "at the
+    // insert marker or active time selection" (Live 12 manual 6.3, 6.6): the start of the clips
+    // selected as clips, the earliest of several; else the start of a time selection; else the
+    // insert marker. locate() puts the transport's marker there (taken only while stopped).
+    std::int64_t playStart() const;
     void locate();
     // Live's right-click menu for the track area and the headers.
     // The lanes' or a header's menu at `where`. `lane`: in Automation Mode, the envelope under the click, whose

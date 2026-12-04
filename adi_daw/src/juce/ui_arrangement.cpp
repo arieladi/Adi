@@ -1895,7 +1895,19 @@ void ArrangementView::showInsertMarkerAt(std::int64_t tick) {
     follow(tick, true); // Reveal an explicit jump even when playback Follow is off.
     changed();
 }
-void ArrangementView::locate() { root.locate(geometry.selection.insert, true); }
+std::int64_t ArrangementView::playStart() const {
+    const auto &sel = geometry.selection;
+    std::optional<std::int64_t> earliest;
+    if (sel.clip != 0 || !sel.pickedClips.empty())
+        for (const auto &t : reader().tracks())
+            for (const auto &c : t->clips)
+                if (c && geometry.clipSelected(c->id))
+                    earliest = std::min(earliest.value_or(c->posTicks), c->posTicks);
+    if (earliest)
+        return *earliest;
+    return sel.start != sel.end ? std::min(sel.start, sel.end) : sel.insert;
+}
+void ArrangementView::locate() { root.locate(playStart(), true); }
 void ArrangementView::select(int x, int y, bool snapToGrid, SelectionPurpose purpose) {
     if (purpose == SelectionPurpose::Edit)
         canvas.clearAutomationSelection();

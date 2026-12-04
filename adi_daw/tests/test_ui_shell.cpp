@@ -20275,6 +20275,91 @@ void clipGrabArea(AppCommands &commands, const std::filesystem::path &dir) {
     check(resizeAtTop && canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
           "the edge's resize cursor shows in the grab area and not below it");
 }
+// SC-508 (the director's "A, as Live"): Play starts at the insert marker or the start of the
+// selection (Live 12 manual 6.3, 6.6): a clip selected as a clip, at its start; several, at the
+// earliest; a time selection, at its start however it was dragged; a click in a clip's body, there.
+void playFromSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "play-from-selection.adi", true, {}, error);
+    check(document != nullptr, "a new project for playing from the selection");
+    if (!document)
+        return;
+    const auto bar = textproj::kWhole;
+    {
+        std::vector<OpRequest> make(2);
+        make[0].opType = "clip.create";
+        make[0].payload = {{"id", 1}, {"track", 2}, {"kind", "midi"}, {"name", "One"}, {"pos", bar}, {"length", 4 * bar}};
+        make[1].opType = "clip.create";
+        make[1].payload = {{"id", 2}, {"track", 3}, {"kind", "midi"}, {"name", "Two"}, {"pos", 3 * bar}, {"length", 2 * bar}};
+        check(document->ops().submit(std::move(make)).ok && document->synchronise(), "a clip on 1 MIDI and one on 2 MIDI");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "play-from-selection");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.state().follow = false;
+    auto &geo = root.arrangement.geometry;
+    auto &sel = geo.selection;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 30;
+    geo.left = 0;
+    geo.grid.snap = false;
+    root.frame();
+    engine::Transport driver;
+    auto &mailbox = document->mailbox();
+    mailbox.setSampleRate(48000);
+    mailbox.drain(driver);
+    const auto samplesAt = [&](std::int64_t tick) {
+        return static_cast<std::int64_t>(document->view().current()->tempo->ticksToSeconds(tick) * 48000);
+    };
+    // Play, then where it started; Stop once leaves it stopped for the next case.
+    const auto playsFrom = [&](std::int64_t tick) {
+        mailbox.drain(driver);
+        const bool ready = root.command(AppCommands::PlayStop);
+        mailbox.drain(driver);
+        const auto from = driver.position();
+        const bool playing = driver.playing();
+        root.transport.stop.onClick();
+        mailbox.drain(driver);
+        root.frame();
+        return ready && playing && std::llabs(from - samplesAt(tick)) <= 1;
+    };
+    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+    const auto click = [&](juce::Point<float> at, juce::ModifierKeys mods = juce::ModifierKeys::leftButtonModifier) {
+        canvas.mouseDown(pressAt(canvas, at, mods));
+        canvas.mouseUp(pressAt(canvas, at, mods.withoutMouseButtons()));
+        root.frame();
+    };
+    const auto top = [&](std::int64_t track) { return static_cast<float>(laneTop(root, track) + 4); };
+    const auto body = [&](std::int64_t track) { return static_cast<float>(laneTop(root, track) + geo.heightFor(track) / 2); };
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
+    // A clip picked by its top, clicked in its middle: Play starts at the clip's start.
+    click({x(3 * bar), top(2)});
+    check(sel.clip == 1 && playsFrom(bar), "SC-508: a clip selected as a clip plays from its start, not where it was clicked");
+    // A click in the body: there.
+    const auto inside = 2 * bar + bar / 2;
+    click({x(inside), body(2)});
+    check(sel.clip == 0 && sel.insert == geo.tick(juce::roundToInt(x(inside))) && playsFrom(sel.insert),
+          "SC-508: a click in a clip's body plays from the click");
+    // A time selection dragged from right to left: its start.
+    canvas.mouseDown(pressAt(canvas, {x(4 * bar), body(2)}, leftButton));
+    canvas.mouseDrag(dragAt(canvas, {x(4 * bar), body(2)}, {x(2 * bar), body(2)}, leftButton));
+    canvas.mouseUp(dragAt(canvas, {x(4 * bar), body(2)}, {x(2 * bar), body(2)}));
+    root.frame();
+    const auto [from, to] = std::minmax(sel.start, sel.end);
+    check(sel.clip == 0 && from == geo.tick(juce::roundToInt(x(2 * bar))) && to == geo.tick(juce::roundToInt(x(4 * bar))) &&
+              playsFrom(from),
+          "SC-508: a time selection dragged leftwards plays from its start");
+    // Several clips: the earliest start, whichever was picked first.
+    click({x(4 * bar), top(3)});
+    check(sel.clip == 2 && playsFrom(3 * bar), "the clip on 2 MIDI plays from its start");
+    click({x(2 * bar), top(2)}, juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::leftButtonModifier));
+    check(geo.clipSelected(1) && geo.clipSelected(2) && playsFrom(bar),
+          "SC-508: several selected clips play from the earliest start");
+    // A clip chosen without the mouse (its accessible press) too.
+    root.arrangement.selectClip(3, 2);
+    check(sel.clip == 2 && playsFrom(3 * bar), "a clip chosen by its accessible press plays from its start");
+}
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
 // locator; Previous and Next, to the arrangement's start or end past the first or the last; a click
 // jumps, a double-click while stopped plays; Ctrl/Cmd+R renames, Edit Info Text, the arrows move it,
@@ -43876,6 +43961,7 @@ int main(int argc, char **argv) {
     trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
     trace("clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
+    trace("playFromSelection", [&] { playFromSelection(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });
     trace("redoShortcut", [&] { redoShortcut(temp.path()); });
