@@ -7483,6 +7483,34 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<int> silent{wave.getX() + 3 * wave.getWidth() / 4, loud.y};
     check(renderedPixel(tile, loud) == look::value && renderedPixel(tile, silent) != look::value,
           "SC-291: the loaded waveform distinguishes the loud and silent halves of the source");
+    {
+        tile.setCardPresentation(true, SampleTile::CardPlayback{});
+        using Kind = engine::ParamEventKind;
+        std::vector<Kind> events;
+        tile.cardTrimGesture = [&](const std::string &, Kind kind, double) {
+            events.push_back(kind);
+            return true;
+        };
+        const auto bounds = tile.waveformBounds();
+        const auto handle = juce::Point<int>{bounds.getX(), bounds.getCentreY()}.toFloat();
+        const auto left = juce::ModifierKeys::leftButtonModifier;
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseUp(pressAt(tile, handle));
+        check(events.empty(), "clicking a sample trim handle emits no parameter gesture");
+        const auto slipped = handle.translated(1.f, 0.f);
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseDrag(dragAt(tile, handle, slipped, left));
+        tile.mouseUp(dragAt(tile, handle, slipped));
+        check(events.empty(), "slipping one pixel on a sample trim handle emits no parameter gesture");
+        const auto moved = handle.translated(4.f, 0.f);
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseDrag(dragAt(tile, handle, moved, left));
+        tile.mouseDrag(dragAt(tile, handle, slipped, left));
+        tile.mouseUp(dragAt(tile, handle, slipped));
+        check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Value, Kind::End},
+              "a sample trim drag begins at four pixels, tracks the return and ends once");
+        panels[0]->resized();
+    }
     const auto undone = [&] {
         const bool ok = root.command(AppCommands::Undo);
         refresh();

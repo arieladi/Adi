@@ -172,9 +172,13 @@ class SampleTile final : public juce::Component,
     bool dropPreview_ = false;
     bool cardCompact_ = false;
     std::optional<CardPlayback> cardPlayback_;
-    struct TrimDrag { std::string parameter; double initial; int origin; };
+    struct TrimDrag {
+        std::string parameter;
+        double initial;
+        int origin;
+        bool began = false;
+    };
     std::optional<TrimDrag> trimDrag_;
-    bool trimMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
     WaveformCache *waveformsSeen_ = nullptr;
