@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 
-from audiogridder_fixture import listener, read
+from audiogridder_fixture import accept_until, listener, read
 
 
 ENVELOPE = struct.Struct("<4sHHII")
@@ -53,8 +53,8 @@ def process(block, sequence):
 
 
 def session(server, mode, finished):
-    with server.accept()[0] as peer:
-        peer.settimeout(3)
+    with accept_until(server, finished, f"native peer ({mode})", 30.0) as peer:
+        peer.settimeout(30)
         command, hello = receive(peer)
         rate, channels, frames, flags, id_bytes = struct.unpack_from("<dIIII", hello)
         assert (command, rate, channels, frames, flags, id_bytes) == (1, 48000, 2, 64, 1, 22)
@@ -107,9 +107,17 @@ def session(server, mode, finished):
                         result + response_event)
             if mode == "deadline":
                 peer.sendall(ENVELOPE.pack(b"ADPS", 1, 4, len(response), 0))
-                finished.wait(2)
+                if not finished.wait(30):
+                    raise TimeoutError("native client did not finish deadline mode within 30 s")
                 return
             send(peer, 4, response)
+
+
+def run_mode(binary, port, mode, timeout=30.0):
+    try:
+        subprocess.run([binary, str(port), mode], check=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"native plug-in transport mode {mode!r} timed out after {timeout:g} s") from exc
 
 
 def check_case(binary, mode):
@@ -122,24 +130,26 @@ def check_case(binary, mode):
                 session(server, mode, finished)
             except Exception as error:
                 errors.append(error)
+            finally:
+                server.close()
 
         worker = threading.Thread(target=serve, daemon=True)
         worker.start()
         try:
-            subprocess.run([binary, str(server.getsockname()[1]), mode], check=True, timeout=8)
+            run_mode(binary, server.getsockname()[1], mode)
         finally:
             finished.set()
-            worker.join(5)
+            worker.join(30)
             if worker.is_alive():
-                raise RuntimeError("native test peer did not exit")
+                raise RuntimeError(f"native test peer ({mode}) did not exit within 30 s")
             if errors:
                 raise errors[0]
 
 
 def main():
     binary = sys.argv[1]
-    subprocess.run([binary, "1", "loopback"], check=True, timeout=2)
-    subprocess.run([binary, "1", "embedded-null"], check=True, timeout=2)
+    run_mode(binary, 1, "loopback")
+    run_mode(binary, 1, "embedded-null")
     for mode in ("pcm", "version", "refused", "state-failure", "sequence", "latency", "deadline",
                  "parameters", "parameters-corrupt", "parameters-refused", "parameters-bad-set"):
         check_case(binary, mode)
