@@ -23240,6 +23240,12 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
             check(editor->lineY(middleX) < flatY - 20.f && raised && editor->shape().front() == curvePoints.front() &&
                       editor->shape().back() == curvePoints.back() && juce::roundToInt(editor->bendSlider.getValue()) == 60,
                   "the Curve slider bends the whole curve, louder to the right, its ends fixed");
+            // The shared value control (ADR-0278 d11, d13): its reset (Delete, a double-click, Ctrl/Cmd+click) takes
+            // the bend back to 0 and the curve with it.
+            check(std::is_base_of_v<ValueSlider, FadeBendSlider> && editor->bendSlider.resetValue() &&
+                      juce::roundToInt(editor->bendSlider.getValue()) == 0 && std::abs(editor->lineY(middleX) - flatY) < 1.f,
+                  "the Curve slider is the shared value control: its reset straightens the curve again");
+            editor->bendSlider.setValue(60., juce::sendNotificationSync);
             const auto bent = editor->shape();
             const auto grip = editor->pointOnScreen(bent[1]);
             const juce::Point<float> away{grip.x + 30.f, grip.y + 40.f};

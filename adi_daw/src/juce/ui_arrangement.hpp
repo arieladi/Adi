@@ -951,8 +951,10 @@ class AutoFadesPanel final : public juce::Component {
     void commitLength(juce::TextEditor &, double AutoFadeSettings::*field);
 };
 // The Curve slider of the fade editor (sheet fades-1, 3): the bend of the whole curve, -100 to +100, drawn
-// as the sheet draws it: a dark track, lit in the accent up to a round thumb. Its number is the panel's.
-class FadeBendSlider final : public juce::Slider {
+// as the sheet draws it: a dark track, lit in the accent up to a round thumb. Its number is the panel's. The
+// shared value control (ADR-0278 d11, d13): Shift drags finer, a value can be typed, Delete, a double-click or
+// Ctrl/Cmd+click returns it to 0.
+class FadeBendSlider final : public ValueSlider {
   public:
     FadeBendSlider();
     void paint(juce::Graphics &) override;

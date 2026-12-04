@@ -2243,10 +2243,12 @@ juce::String fadeLengthText(double units, bool inBeats) {
     return text + (units == 1. ? " beat" : " beats");
 }
 } // namespace
-FadeBendSlider::FadeBendSlider() : juce::Slider(juce::Slider::LinearHorizontal, juce::Slider::NoTextBox) {
+FadeBendSlider::FadeBendSlider() {
+    setSliderStyle(juce::Slider::LinearHorizontal);
+    setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     setRange(-100., 100., 1.);
     setValue(0., juce::dontSendNotification);
-    setDoubleClickReturnValue(true, 0.);
+    enableValueEdits(0., 1.);
     setTitle("Curve");
 }
 void FadeBendSlider::paint(juce::Graphics &g) {
@@ -2342,6 +2344,7 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
         bend_ = wanted;
         shapeChanged();
     };
+    bendSlider.setInputSettingsSource([this]() -> const settings::AppSettings & { return root_.commandSettings(); });
     addAndMakeVisible(bendSlider);
     presetChooser.setTitle("Presets");
     presetChooser.setEditableText(true);
