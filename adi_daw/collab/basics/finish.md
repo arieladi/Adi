@@ -223,5 +223,7 @@ The published audit leftovers at `8d7f5ebac` passed the hosted Step 7 window mat
 | --- | --- |
 | A1.2 Info box and channel preview | PR requested at `8d7f5ebac` for `e24493816`. The return-to-press regressions passed in Step 7. |
 | A1.2 controller point | PR requested at `8d7f5ebac` for `b4c2d4b41`. The off-centre return-to-press CC and Undo regression passed in Step 7. |
-| A1.2 sample trim | PR requested at `8d7f5ebac` for `e30ae7e96`. The no-Begin slip and real-drag event sequence passed in Step 7. |
+| A1.2 sample trim | The exact-head Step 7 build passed. The sample trim fixture is inside the Pd-only OneShot test, so the local Pd-enabled exact-head shell run will supply the gesture proof needed for the PR request. |
 | A1.7 triad edge | PR requested at `8d7f5ebac` for the triad fit. The regression and 28/28 standalone checks passed. |
+
+The exact audit head `8d7f5ebac` passed all 777 checks in the local strict GCC Pd-enabled shared-analysis suite. The separate Pd-enabled shell build for the OneShot sample trim fixture is running.
