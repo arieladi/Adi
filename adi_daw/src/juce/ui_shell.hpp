@@ -456,6 +456,14 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     // click that shows or hides the view. The part of the clip the editor shows is framed in it.
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
+    void mouseUp(const juce::MouseEvent &) override;
+    // Live's Device View Selector: the selected track's name, before the Mixer View Control. A click
+    // shows or hides the Device View, as the corner button beside it does.
+    juce::Rectangle<int> deviceSelector() const noexcept { return {getWidth() - 162, 8, 76, 22}; }
+    // A click on a selector or its corner button. In the docked Mix View it leads back to the
+    // Arrangement with the view clicked shown (the director's Mac test of 4 December); in the
+    // Arrangement it shows or hides that view, and Alt shows both.
+    void chooseDetailView(bool clip, const juce::ModifierKeys &);
     void setExportProgress(std::optional<int> percent);
     const juce::String &exportProgressText() const noexcept { return exportProgressText_; }
     void finishExport(std::string message, std::filesystem::path output = {});
@@ -488,6 +496,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     juce::String cueOutputProblem_;
     juce::Point<int> selectorLast_;
     bool selectorDragged_ = false;
+    bool devicePressed_ = false;
     std::optional<int> exportPercent_;
     juce::String exportProgressText_;
     std::filesystem::path exportedFile_;

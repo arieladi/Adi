@@ -11893,6 +11893,55 @@ void clickControl(juce::Component &control, juce::Point<int> at) {
     control.mouseDown(pressAt(control, at.toFloat(), juce::ModifierKeys::leftButtonModifier));
     control.mouseUp(pressAt(control, at.toFloat()));
 }
+// The director's Mac test of 4 December: in the Mix View a click on the Status Bar's Clip View or
+// Device View selector did nothing. It leaves the Mix View for the Arrangement with that view shown;
+// in the Arrangement the selectors show and hide their views as before. The track's name is Live's
+// Device View Selector.
+void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "mix-detail.adi", true, {}, error);
+    check(document != nullptr, "a project for the Status Bar's selectors in the Mix View");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "mix-detail");
+    root.setSize(1440, 900);
+    root.frame();
+    auto &bar = root.status;
+    check(root.setDetailViews(false, false) && root.setMixView(true, false) && root.mixViewArea() == root.mixViewDock() &&
+              root.clipArea().isEmpty() && root.deviceArea().isEmpty(),
+          "the Mix View fills the window, the detail views closed");
+    bar.clipToggle.clicked({});
+    check(!root.state().mixView && root.arrangement.isVisible() && root.state().clipView && !root.clipArea().isEmpty() &&
+              !root.state().docked && root.deviceArea().isEmpty() && document->views().load("mix-detail").clipView,
+          "in the Mix View, the Clip View Selector leads back to the Arrangement with the Clip View shown");
+    bar.clipToggle.clicked({});
+    check(!root.state().mixView && !root.state().clipView && root.clipArea().isEmpty(),
+          "clicked again in the Arrangement it hides the Clip View, as before");
+
+    check(root.setMixView(true, false), "the Mix View again");
+    bar.detailToggle.clicked({});
+    check(!root.state().mixView && root.state().docked && !root.deviceArea().isEmpty() && !root.state().clipView,
+          "its corner button leads back with the Device View shown");
+    bar.detailToggle.clicked({});
+    check(!root.state().mixView && !root.state().docked && root.deviceArea().isEmpty(), "and hides it in the Arrangement");
+
+    // The selected track's name: a click shows or hides the Device View, from the Mix View too.
+    const auto name = bar.deviceSelector().getCentre();
+    check(bar.getComponentAt(name) == &bar && !bar.deviceSelector().intersects(bar.mixerToggle.getBounds()),
+          "the track's name is the bar's own field, beside the Mixer View Control");
+    check(root.setMixView(true, false), "the Mix View once more");
+    clickControl(bar, name);
+    check(!root.state().mixView && root.state().docked && !root.deviceArea().isEmpty(),
+          "a click on the track's name leads back with the Device View shown");
+    clickControl(bar, name);
+    check(!root.state().docked && root.deviceArea().isEmpty(), "and in the Arrangement hides it, as the corner button does");
+
+    // Alt shows both, from the Mix View as in the Arrangement.
+    check(root.setMixView(true, false), "the Mix View for Alt");
+    bar.clipToggle.clicked(juce::ModifierKeys(juce::ModifierKeys::altModifier));
+    check(!root.state().mixView && root.state().clipView && root.state().docked, "Alt and the selector show both views");
+}
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
 // Ctrl/Cmd+Alt+B each show it again, on either side of the window. His test of 4 December: no column
@@ -43818,6 +43867,7 @@ int main(int argc, char **argv) {
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
     trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
+    trace("mixViewDetailSelectors", [&] { mixViewDetailSelectors(commands, temp.path()); });
     trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
     trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
     trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });

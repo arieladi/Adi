@@ -1618,12 +1618,33 @@ void StatusBar::DetailButton::clicked(const juce::ModifierKeys &mods) {
     // Letting go after a drag in the Clip View selector only finishes the drag.
     if (clip_ && std::exchange(bar_.selectorDragged_, false))
         return;
+    bar_.chooseDetailView(clip_, mods);
+}
+void StatusBar::chooseDetailView(bool clip, const juce::ModifierKeys &mods) {
+    const auto &state = root_.state();
+    if (state.mixView && !state.mixViewDetached) {
+        // The docked Mix View hides the Arrangement and its detail views, so a click here did nothing:
+        // it now leaves for the Arrangement with the view clicked shown, the other as it was.
+        if (!root_.setMixView(false, false))
+            return;
+        root_.setDetailViews(clip || mods.isAltDown() || state.clipView, !clip || mods.isAltDown() || state.docked);
+        return;
+    }
     if (mods.isAltDown())
-        bar_.root_.setDetailViews(true, true);
+        root_.setDetailViews(true, true);
     else
-        bar_.root_.command(clip_ ? AppCommands::ToggleClipView : AppCommands::ToggleDeviceView);
+        root_.command(clip ? AppCommands::ToggleClipView : AppCommands::ToggleDeviceView);
+}
+void StatusBar::mouseUp(const juce::MouseEvent &e) {
+    if (e.eventComponent == this && std::exchange(devicePressed_, false) && deviceSelector().contains(e.getPosition()) &&
+        !movedPastSlop(e))
+        chooseDetailView(false, e.mods);
 }
 void StatusBar::mouseDown(const juce::MouseEvent &e) {
+    if (e.eventComponent == this) {
+        devicePressed_ = deviceSelector().contains(e.getPosition()) && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+        return;
+    }
     if (e.eventComponent != &clipToggle)
         return;
     selectorLast_ = e.getPosition();
