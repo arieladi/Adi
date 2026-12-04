@@ -24938,6 +24938,57 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
                   "the two fades in take the curve, and no crossfade is made");
         }
     }
+    // A switch clicked that changes nothing writes nothing (the review of 4 December, 1): a pair whose fades lie
+    // inside the overlap on the Arrangement's own curve (4), which the editor reads as equal power. Link lengths
+    // with the lengths already equal, Equal power off and on again, Mirror off and on again: Done, no step.
+    if (place(40 * q, "First of a smooth pair", false) && place(41 * q, "Second of a smooth pair", false)) {
+        const auto smoothFirst = clipsNow()[clipsNow().size() - 2]->id, smoothSecond = clipsNow().back()->id;
+        auto fadeOut = fade_edits_detail::setFades(smoothFirst, std::nullopt, q / 2, "Fade");
+        fadeOut.payload["out"]["curve"] = 4;
+        auto fadeIn = fade_edits_detail::setFades(smoothSecond, q / 2, std::nullopt, "Fade");
+        fadeIn.payload["in"]["curve"] = 4;
+        const bool smoothFaded = root.submitEdits({std::move(fadeOut), std::move(fadeIn)});
+        root.frame();
+        check(smoothFaded && node(smoothFirst).fadeOutCurve == 4 && node(smoothSecond).fadeInCurve == 4,
+              "the smooth pair: half a beat of fade out and of fade in on curve 4, both inside the overlap");
+        const auto unchanged = head();
+        const auto smoothAsItWas = [&] {
+            return head() == unchanged && node(smoothFirst).fadeOutCurve == 4 && node(smoothSecond).fadeInCurve == 4 &&
+                   fadeHandles(node(smoothFirst), false).peakTicks == q / 2 &&
+                   fadeHandles(node(smoothSecond), true).peakTicks == q / 2;
+        };
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            check(editor->equalPowerSwitch.getToggleState() &&
+                      editor->crossfadeRamp(true).end - editor->crossfadeRamp(true).begin == q / 2 &&
+                      editor->crossfadeRamp(false).end - editor->crossfadeRamp(false).begin == q / 2,
+                  "the editor reads the smooth pair's crossfade: equal power, both ramps half a beat");
+            editor->linkSwitch.setToggleState(true, juce::dontSendNotification);
+            editor->linkSwitch.onClick();
+            check(editor->done() && smoothAsItWas(), "Link lengths with the lengths already equal, then Done: nothing written");
+        }
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            for (const bool power : {false, true}) {
+                editor->equalPowerSwitch.setToggleState(power, juce::dontSendNotification);
+                editor->equalPowerSwitch.onClick();
+            }
+            check(editor->done() && smoothAsItWas(), "Equal power off and on again, then Done: nothing written");
+        }
+        root.arrangement.showFadeEditor({smoothFirst, smoothSecond}, true);
+        editor = root.arrangement.fadeEditorPanel();
+        if (editor && editor->showCrossfade()) {
+            for (const bool mirrored : {false, true}) {
+                editor->mirrorSwitch.setToggleState(mirrored, juce::dontSendNotification);
+                editor->mirrorSwitch.onClick();
+            }
+            check(editor->done() && smoothAsItWas(), "Mirror off and on again, then Done: nothing written");
+        }
+    } else {
+        check(false, "place the smooth pair");
+    }
     // Clips that only touch: the tab says so, and Done makes nothing.
     const auto beforeTouching = head();
     root.arrangement.showFadeEditor({later, touching}, true);

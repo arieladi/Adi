@@ -2538,6 +2538,10 @@ void FadeEditorPanel::findPairs() {
         crossIn_ = crossOut_ = crossfadeLaw(true);
     }
     clampCut();
+    crossRead_ = crossfadeState();
+}
+FadeEditorPanel::CrossfadeState FadeEditorPanel::crossfadeState() const {
+    return {inTicks_, outTicks_, cut_, outShift_, crossIn_, crossOut_, equalPowerSwitch.getToggleState()};
 }
 FadeEditorPanel::Ramp FadeEditorPanel::crossfadeWindow() const noexcept {
     return pairs_.empty() ? Ramp{} : pairs_.front().window;
@@ -3040,9 +3044,12 @@ bool FadeEditorPanel::done() {
     auto prepared = fadeSideEdits(refusal);
     // The crossfade is written when it was touched, or when Done is pressed on its own tab with nothing else
     // edited: then it makes the crossfade the tab shows (nothing, when the clips already have it). An untouched
-    // crossfade is never written beside the other tabs' edits.
+    // crossfade is never written beside the other tabs' edits. Touched means changed from what the editor read:
+    // a switch clicked that leaves the crossfade as it was (Link lengths already equal, Mirror on curves already
+    // alike, Equal power off and on again) touches nothing.
+    const bool crossChanged = crossTouched_ && crossfadeState() != crossRead_;
     const bool crossWanted =
-        crossTouched_ || (crossfade_ && !crossExisted_ && !prepared && refusal.empty() && !pairs_.empty());
+        crossChanged || (crossfade_ && !crossExisted_ && !prepared && refusal.empty() && !pairs_.empty());
     std::vector<OpRequest> cross;
     std::vector<std::pair<std::int64_t, bool>> covered;
     if (crossWanted && !crossfadeOps(cross, covered, refusal)) {

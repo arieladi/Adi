@@ -1085,6 +1085,16 @@ class FadeEditorPanel final : public juce::Component {
     std::int64_t inTicks_ = 0, outTicks_ = 0, cut_ = 0;
     // The fade out's ramp centre less the fade in's: 0 for a crossfade made here, else as the clips have it.
     std::int64_t outShift_ = 0;
+    // The crossfade as the tab stands, and as the editor read it: a touched crossfade is written only where
+    // it differs from what was read (a switch clicked to where it was changes nothing).
+    struct CrossfadeState {
+        std::int64_t inTicks = 0, outTicks = 0, cut = 0, outShift = 0;
+        engine::FadeShape in, out;
+        bool equalPower = true;
+        bool operator==(const CrossfadeState &) const = default;
+    };
+    CrossfadeState crossRead_;
+    CrossfadeState crossfadeState() const;
     // A drag in hand: a point, or a bend, or the cut slid; what Escape puts back.
     std::optional<std::size_t> dragging_;
     bool bending_ = false, dragCancelled_ = false;
