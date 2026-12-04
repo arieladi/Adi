@@ -9263,8 +9263,8 @@ void ArrangementCanvas::beginCurveBox(const juce::MouseEvent &e) {
 void ArrangementCanvas::finishCurveBox(const juce::MouseEvent &e) {
     const auto boxDrag = std::exchange(curveBoxDrag_, std::nullopt);
     repaint();
-    if (!boxDrag || boxDrag->extending || boxDrag->strayedOffClip || e.mods.isShiftDown() ||
-        !e.mouseWasDraggedSinceMouseDown())
+    // A press that never moved past the shared drag threshold is a click, not a box (a held press is no drag).
+    if (!boxDrag || boxDrag->extending || boxDrag->strayedOffClip || e.mods.isShiftDown() || !pressMoved(e))
         return;
     // A drag that reached other tracks is the ordinary time selection across them, never a box.
     if (const auto &drawnSelection = view.geometry.selection;
@@ -10076,6 +10076,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (curveBoxDrag_) {
+        (void)pressMoved(e); // latched: a box drawn out past the threshold and back is still a drag
         curveBoxDrag_->to = e.position;
         // Once the pointer leaves the clip's body (another track, past the clip's ends) the drag is the
         // ordinary time selection, and stays so when it comes back.
