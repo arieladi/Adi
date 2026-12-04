@@ -242,16 +242,11 @@ void run(const fs::path &folder) {
     Driver firstDriver, otherDriver;
 
     check(otherDriver.play(*other), "the other document is already playing audible material");
-    bool admitted = document->beginExport();
-    if (admitted) {
-        otherDriver.block(*other);
-        check(!other->mailbox().playing() && document->exportReady(),
-              "admission safely stops other playback before allowing actual export");
-        document->endExport();
-    } else {
-        check(named(document->error(), "playback") && other->mailbox().playing(),
-              "the active playback in another document is named when it blocks export");
-    }
+    // ADR-0270 d1: the user's Export stops its own song; another project's
+    // live playback is named and left running, never silently stopped.
+    const bool admitted = document->beginExport();
+    check(!admitted && named(document->error(), "playback") && other->mailbox().playing(),
+          "the active playback in another document is named when it blocks export");
     otherDriver.stop(*other);
     OpRequest arm;
     arm.opType = "track.setArm";
@@ -261,10 +256,9 @@ void run(const fs::path &folder) {
     check(recording, "the other document can record before export starts");
     if (recording) {
         otherDriver.block(*other);
-        admitted = document->beginExport();
-        check(!admitted && other->recording() && named(document->error(), "record"),
+        const bool admittedDuringRecording = document->beginExport();
+        check(!admittedDuringRecording && other->recording() && named(document->error(), "record"),
               "an ongoing recording in another document refuses foreground export without interrupting the take");
-        if (admitted) document->endExport();
         other->stopRecording();
         otherDriver.stop(*other);
         other->release();
