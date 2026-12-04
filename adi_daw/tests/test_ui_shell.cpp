@@ -22059,6 +22059,57 @@ void panelFocusMarkKeyboardOnly(AppCommands &commands, const std::filesystem::pa
           "SC-91: a click after Tab hides the mark");
     check(root.command(AppCommands::TabMovesFocus) && !commands.tabMovesFocus(), "SC-91: restore the default Tab mode");
 }
+// The director's Mac test of 4 December: a folded built-in card, selected, keeps its card look (its
+// own fill, the border lighter) and never turns into the plug-ins' blue bar.
+void foldedBuiltinCardLook(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "folded-card.adi", true, {}, error);
+    check(document != nullptr, "folded card: a project for the Device View");
+    if (!document)
+        return;
+    auto publication = std::make_shared<ParameterPublication>();
+    DevicePanelData data;
+    data.id = 51;
+    data.track = 2;
+    data.instance = 1;
+    data.available = true;
+    data.name = "Utility";
+    data.uid = "org.adidaw.builtin.utility";
+    data.format = "internal";
+    data.plugin = false;
+    publication->push_back(data);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "folded-card");
+    UiPeerRoot surface;
+    surface.setSize(1200, 720);
+    surface.addAndMakeVisible(root);
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    root.setBounds(surface.getLocalBounds());
+    root.frame();
+    root.devices.publication = [&] { return publication; };
+    root.arrangement.geometry.selection.track = data.track;
+    root.frame();
+    check(root.devices.panels.size() == 1, "folded card: the Device View shows one built-in device");
+    if (root.devices.panels.size() != 1)
+        return;
+    auto &panel = *root.devices.panels.front();
+    check(panel.enabled.getAlpha() == 0.f, "folded card: the open device is drawn as its card");
+    root.devices.fold(data.id);
+    root.frame();
+    check(root.devices.folded(data.id) && panel.getWidth() > 8 && panel.getHeight() > 40,
+          "folded card: the device folds to a bar");
+    focusIfShowing(root.arrangement.canvas);
+    const juce::Point<int> body{5, panel.getHeight() / 2}, edge{0, panel.getHeight() / 2};
+    const auto plainBody = renderedPixel(panel, body), plainEdge = renderedPixel(panel, edge);
+    focusIfShowing(panel);
+    const auto chosenBody = renderedPixel(panel, body), chosenEdge = renderedPixel(panel, edge);
+    check(panel.hasKeyboardFocus(true) && chosenBody != look::focus && plainBody != look::focus &&
+              chosenBody == plainBody,
+          "folded card: selected or not, the bar keeps the card's fill, never the blue one");
+    check(chosenEdge.getBrightness() > plainEdge.getBrightness(),
+          "folded card: the border is lighter when the card is selected");
+}
 void arrangementClipColour(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "clip-colour.adi", true, {}, error);
@@ -41929,6 +41980,7 @@ int main(int argc, char **argv) {
     trace("undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
     trace("panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
     trace("panelFocusMarkKeyboardOnly", [&] { panelFocusMarkKeyboardOnly(commands, temp.path()); });
+    trace("foldedBuiltinCardLook", [&] { foldedBuiltinCardLook(commands, temp.path()); });
     trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
     trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
     trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });

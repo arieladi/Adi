@@ -68,6 +68,7 @@ using builtin_card::Handle;
 
 const juce::Colour cardInk{0xffebeef4}, cardDim{0xffa8afbd}, cardOrange{0xffffab40}, cardBlue{0xff4dbfe3};
 const juce::Colour cardBorder{0xff3c3e46}, cardWell{0xff16171b};
+const juce::Colour cardTop{0xff2b2c31}, cardBottom{0xff1a1b20};
 juce::String cardString(std::string_view text) {
     return text.empty() ? juce::String{} : juce::String::fromUTF8(text.data(), static_cast<int>(text.size()));
 }
@@ -566,12 +567,20 @@ void paintCurve(juce::Graphics &graphics, juce::Rectangle<float> graph, std::spa
 }
 } // namespace
 
+std::optional<juce::Colour> DevicePanelView::paintFoldedBuiltinCard(juce::Graphics &graphics) {
+    if (!builtinCardView() || !data || !strip.folded(id)) return std::nullopt;
+    const auto bounds = getLocalBounds().toFloat().reduced(.5f);
+    graphics.setGradientFill(juce::ColourGradient(cardTop, bounds.getTopLeft(), cardBottom, bounds.getBottomLeft(), false));
+    graphics.fillRoundedRectangle(bounds, 6.f);
+    graphics.setColour(strip.selectionActsOn(id) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
+    graphics.drawRoundedRectangle(bounds, 6.f, 1.f);
+    return cardInk;
+}
 bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
     if (!builtinCardView() || !data || strip.folded(id)) return false;
     const auto &card = *builtinCard_;
     const auto bounds = getLocalBounds().toFloat().reduced(.5f);
-    graphics.setGradientFill(juce::ColourGradient(juce::Colour(0xff2b2c31), bounds.getTopLeft(),
-                                                  juce::Colour(0xff1a1b20), bounds.getBottomLeft(), false));
+    graphics.setGradientFill(juce::ColourGradient(cardTop, bounds.getTopLeft(), cardBottom, bounds.getBottomLeft(), false));
     graphics.fillRoundedRectangle(bounds, 6.f);
     const auto titleBounds = bounds.withHeight(static_cast<float>(kTitleHeight));
     graphics.setGradientFill(juce::ColourGradient(juce::Colour(0xff3a3c43), titleBounds.getTopLeft(),
