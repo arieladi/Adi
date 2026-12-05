@@ -222,17 +222,24 @@ struct ArrangementGeometry {
         return base + std::max(0, it->second) + (id == zoomedLaneTrack && autoZoom ? zoomedLaneExtra : 0);
     }
     // `next` is a height as shown. The track auto-zoom enlarges takes it as the zoom size, which
-    // its own height and every other track's keep out of.
+    // its own height and every other track's keep out of. With `all` every track takes it (Live 12
+    // manual 6.9: "hold Alt while resizing a single track"), the zoom size too when the track
+    // resized is the zoomed one, so its edge follows the drag. A folded zoomed track that a drag
+    // unfolds comes back at the zoom size: the drag that unfolds it never shrinks it.
     void resizeTrack(std::int64_t id, int next, bool all = false) {
+        const bool zoomed = id != 0 && id == zoomedTrack();
         if (!all && foldedTracks.contains(id)) {
             if (next <= kMinTrackHeight)
                 return; // A drag that leaves the row folded keeps its expanded height.
             foldedTracks.erase(id);
+            if (zoomed)
+                return;
         }
         next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
-        if (!all && id != 0 && id == zoomedTrack()) {
+        if (zoomed) {
             zoomHeight = next;
-            return;
+            if (!all)
+                return;
         }
         if (all) {
             height = next;

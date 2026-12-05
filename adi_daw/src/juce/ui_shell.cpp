@@ -2221,7 +2221,7 @@ void AdiRootComponent::frame() noexcept {
         arrangement.applyView();
         // A newly inserted track brought into sight above the foot, now that the rows hold it.
         if (arrangement.revealTrack != 0) {
-            arrangement.geometry.reveal(reader(), arrangement.revealTrack);
+            arrangement.reveal(arrangement.revealTrack);
             arrangement.revealTrack = 0;
         }
         // An open Undo History lists the step every edit, undo or redo made.
@@ -2296,7 +2296,7 @@ void AdiRootComponent::frame() noexcept {
     const auto selectedTrack = session_.selection().track;
     if (arrangement.isVisible()) {
         if (const auto track = std::exchange(revealInLanes_, 0); track != 0 && track == selectedTrack &&
-            arrangement.geometry.reveal(reader(), track, false))
+            arrangement.reveal(track, false))
             dirty_.mark(DirtySet::Layout);
     }
     lastDrain_ = dirty_.drain();

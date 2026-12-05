@@ -20966,6 +20966,72 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     check(!root.arrangement.zoomedLane() && geo.selection.track == track && geo.heightFor(track) == 240 && back &&
               juce::roundToInt(back->scaleBottom - back->top) + 5 == ownLane,
           "a click on the track's header gives the zoom back to the track, the lane at its own height");
+
+    // The review of PR #870, its fourth finding. A lane out of sight is chosen no longer: Automation
+    // Mode off and on again leaves the track zoomed, not the old lane.
+    const auto chooseLane = [&] {
+        headers.mouseDown(pressAt(headers, laneHeader, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, laneHeader));
+        root.frame();
+        return root.arrangement.zoomedLane().has_value();
+    };
+    check(chooseLane(), "the Pan lane chosen again");
+    check(root.command(AppCommands::AutomationMode), "Automation Mode off");
+    root.frame();
+    check(!root.arrangement.zoomedLane(), "with its lane out of sight, the lane is chosen no longer");
+    check(root.command(AppCommands::AutomationMode), "Automation Mode on again");
+    root.frame();
+    check(!root.arrangement.zoomedLane() && geo.zoomedLaneTrack == 0 && geo.heightFor(track) == 240,
+          "shown again, the lane stays at its own height and the track keeps the zoom");
+    // A track chosen by the keyboard is scrolled into sight at the zoom size it will be drawn at.
+    check(chooseLane(), "the Pan lane chosen once more");
+    geo.selection.track = 3;
+    root.arrangement.reveal(3);
+    check(!root.arrangement.zoomedLane() && geo.zoomedLaneTrack == 0 && geo.heightFor(3) == 240,
+          "revealing the next track measures it at the zoom size, the lane's zoom let go");
+    geo.selection.track = track;
+    root.arrangement.syncLaneZoom();
+    root.frame();
+    // A folded zoomed track that a drag on its split line unfolds comes back at the zoom size; the
+    // drag goes on from there, and never shrinks the zoom size to the folded height.
+    root.arrangement.toggleFold(track);
+    root.frame();
+    check(geo.heightFor(track) == ArrangementGeometry::kMinTrackHeight, "the zoomed track folded");
+    const juce::Point<float> foldedEdge{60.f, static_cast<float>(laneTop(root, track) + ArrangementGeometry::kMinTrackHeight - 2)};
+    headers.mouseDown(pressAt(headers, foldedEdge, juce::ModifierKeys::leftButtonModifier));
+    headers.mouseDrag(dragAt(headers, foldedEdge, foldedEdge.translated(0.f, 6.f), juce::ModifierKeys::leftButtonModifier));
+    check(!geo.foldedTracks.contains(track) && geo.zoomHeight == 240 && geo.heightFor(track) == 240,
+          "unfolded by the drag, it stands at the zoom size, which stays 240");
+    headers.mouseDrag(dragAt(headers, foldedEdge, foldedEdge.translated(0.f, 16.f), juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(dragAt(headers, foldedEdge, foldedEdge.translated(0.f, 16.f)));
+    root.frame();
+    check(geo.zoomHeight == 250 && geo.heightFor(track) == 250, "the rest of the drag resizes it from there");
+    root.arrangement.dragTrackHeight(track, 240, false);
+    // Alt+drag on the zoomed track's split line: every track takes the height, the zoom size too.
+    root.arrangement.dragTrackHeight(track, 100, true);
+    check(geo.zoomHeight == 100 && geo.heightFor(track) == 100 && geo.heightFor(3) == 100 && geo.heightFor(4) == 100,
+          "Alt+drag on the zoomed track gives every track its height, the zoomed one following the mouse");
+    root.arrangement.dragTrackHeight(track, 240, false);
+    root.arrangement.changed();
+    // H fits every track with the zoomed one counted; Auto-zoom stays on.
+    check(root.command(AppCommands::OptimizeHeight), "H");
+    root.frame();
+    int fitted = 0;
+    for (const auto &t : root.reader().tracks())
+        fitted += geo.heightFor(t->id);
+    check(geo.autoZoom && geo.heightFor(track) == geo.zoomHeight && geo.zoomHeight <= 240 &&
+              fitted <= root.arrangement.canvas.getHeight(),
+          "H fits every track into the lanes, the zoomed one at the zoom size counted");
+    // Undo of Insert Track gives the selection back to a track that is there, zoomed.
+    const auto zoomSize = geo.zoomHeight;
+    check(root.command(AppCommands::InsertMidiTrack) && geo.selection.track != track, "Insert MIDI Track");
+    root.frame();
+    const auto inserted = geo.selection.track;
+    check(root.command(AppCommands::Undo), "Undo Insert MIDI Track");
+    root.frame();
+    check(geo.selection.track != inserted && root.reader().findTrack(geo.selection.track) != nullptr &&
+              geo.heightFor(geo.selection.track) == zoomSize,
+          "after Undo the selection is a track that is there, at the zoom size");
     check(root.command(AppCommands::AutoZoom), "Auto-zoom off");
     root.frame();
 }

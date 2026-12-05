@@ -1544,14 +1544,26 @@ void ArrangementView::syncLaneZoom() {
     // Another track chosen since (by the keyboard, say): the zoom is the track's again.
     if (zoomLane_ && zoomLane_->first != geometry.selection.track)
         zoomLane_.reset();
-    if (!zoomLane_ || !geometry.autoZoom || !root.automationLanesExpanded(zoomLane_->first))
+    if (!zoomLane_)
         return;
-    for (const auto &lane : root.additionalAutomationLanes(zoomLane_->first))
-        if (lane.target == zoomLane_->second) {
-            geometry.zoomedLaneTrack = zoomLane_->first;
-            geometry.zoomedLaneExtra = geometry.zoomHeight - lane.height;
-            return;
-        }
+    // The lane gone from sight (Automation Mode off, its track's lanes hidden or folded, the lane
+    // removed) is chosen no longer: shown again later, it does not take the zoom back.
+    const auto &lanes = root.additionalAutomationLanes(zoomLane_->first);
+    const auto lane = std::find_if(lanes.begin(), lanes.end(),
+                                   [&](const auto &candidate) { return candidate.target == zoomLane_->second; });
+    if (!root.automationLanesExpanded(zoomLane_->first) || geometry.foldedTracks.contains(zoomLane_->first) ||
+        lane == lanes.end()) {
+        zoomLane_.reset();
+        return;
+    }
+    if (!geometry.autoZoom)
+        return;
+    geometry.zoomedLaneTrack = zoomLane_->first;
+    geometry.zoomedLaneExtra = geometry.zoomHeight - lane->height;
+}
+bool ArrangementView::reveal(std::int64_t track, bool fully) {
+    syncLaneZoom();
+    return geometry.reveal(reader(), track, fully);
 }
 void ArrangementView::toggleFold(std::int64_t track) {
     if (!tree_.isGroup(track)) {
@@ -1832,13 +1844,18 @@ bool ArrangementView::follow(std::int64_t tick, bool page) noexcept {
     geometry.left = left;
     return true;
 }
-void ArrangementView::dragTrackHeight(std::int64_t track, int height, bool all) {
+int ArrangementView::dragTrackHeight(std::int64_t track, int height, bool all) {
     geometry.resizeTrack(track, height, all);
     frame(true);
     if (root.mixer.isVisible()) {
         root.mixer.frame(true);
         root.mixer.repaint();
     }
+    // A folded zoomed track the drag unfolded stands at the zoom size, not where the mouse is.
+    if (geometry.foldedTracks.contains(track) || !geometry.shown(track))
+        return 0;
+    return geometry.heightFor(track) -
+           std::clamp(height, ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
 }
 void ArrangementView::dragZoomedLane(int height) {
     geometry.resizeZoomedLane(height);
@@ -1893,11 +1910,25 @@ bool ArrangementView::command(int id) {
         fit(false);
         return true;
     case AppCommands::OptimizeHeight: {
+        // Live's H fits "all tracks into the current height" (manual 6.1). With Auto-zoom on, the
+        // zoomed track keeps the zoom size and is counted: the others share what it leaves, and the
+        // zoom size gives way when it leaves them less than their smallest (alone, it fills them).
         int count = 0;
         for (const auto &t : reader().tracks())
             if (geometry.shown(t->id))
                 ++count;
-        geometry.resizeTrack(0, canvas.getHeight() / std::max(1, count), true);
+        const int lanes = canvas.getHeight();
+        if (const auto zoomed = geometry.zoomedTrack();
+            zoomed != 0 && geometry.shown(zoomed) && !geometry.foldedTracks.contains(zoomed) && count > 0) {
+            const int others = count - 1;
+            const int room = lanes - others * ArrangementGeometry::kMinTrackHeight;
+            geometry.zoomHeight = std::clamp(others > 0 ? std::min(geometry.zoomHeight, room) : lanes,
+                                             ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
+            if (others > 0)
+                geometry.resizeTrack(0, (lanes - geometry.zoomHeight) / others, true);
+        } else {
+            geometry.resizeTrack(0, lanes / std::max(1, count), true);
+        }
         geometry.scrollY = 0;
         break;
     }
@@ -3806,7 +3837,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
             }
             if (unfolded)
                 safe->applyView();
-            if (safe->geometry.reveal(safe->reader(), track) || unfolded)
+            if (safe->reveal(track) || unfolded)
                 safe->changed();
             if (safe && !safe->headers.beginRename(track, false))
                 safe->root.say("That track is gone.");
@@ -5220,7 +5251,7 @@ bool TrackHeaderList::focusSelected() {
         return false;
     // Esc only moves the keyboard to the selected track's title: the selection (time, clips, loop,
     // locator, meter) stays as it was (the director, 2 December).
-    view.geometry.reveal(view.reader(), selection.track);
+    view.reveal(selection.track);
     view.changed();
     keyboardFocus_ = true;
     focusIfShowing(*this);
@@ -5634,7 +5665,7 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
             view.dragZoomedLane(initialHeight + e.getDistanceFromDragStartY());
     } else if (resizeId && pressMoved_) {
         const int dy = e.getDistanceFromDragStartY();
-        view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
     } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
@@ -11672,7 +11703,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             sel.toTrack = far == sel.track ? 0 : far;
             sel.clip = 0;
             sel.pickedClips.clear();
-            view.geometry.reveal(view.reader(), far);
+            view.reveal(far);
             view.changed();
             announce(view.root.selectionText());
             return true;
@@ -11682,7 +11713,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         sel.picked.clear();
         sel.clip = 0;
         sel.pickedClips.clear();
-        view.geometry.reveal(view.reader(), sel.track);
+        view.reveal(sel.track);
         view.changed();
         return true;
     }

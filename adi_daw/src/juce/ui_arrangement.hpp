@@ -1201,7 +1201,10 @@ class ArrangementView final : public juce::Component {
     void setRecordingPreview(std::shared_ptr<const engine::AudioRecordingPreview>, std::uint64_t capturedFrames,
                              bool landing) noexcept;
     const std::optional<LiveTake> &liveTake() const noexcept { return liveTake_; }
-    void dragTrackHeight(std::int64_t track, int height, bool all);
+    // A track's split line dragged to `height` (with `all`, Alt: every track). Returns how far the
+    // track's height as shown stands from `height`: a folded zoomed track the drag unfolds comes
+    // back at the zoom size, and the drag goes on from there.
+    int dragTrackHeight(std::int64_t track, int height, bool all);
     // The zoomed automation lane's edge dragged: `height` sets the zoom size (resizeZoomedLane).
     void dragZoomedLane(int height);
     void changed();
@@ -1393,6 +1396,9 @@ class ArrangementView final : public juce::Component {
     // Puts the zoomed lane's track and what its zoom adds into the geometry, after a choice or a
     // change of lanes; a lane that is gone or not shown gives the zoom back to the selected track.
     void syncLaneZoom();
+    // Scrolls a track into sight (ArrangementGeometry::reveal) as the next frame will draw it: with
+    // Auto-zoom, at the zoom size its selection gives it. True when the scroll moved.
+    bool reveal(std::int64_t track, bool fully = true);
     // Folding a group hides its children. Folding an ordinary track collapses its row.
     void toggleFold(std::int64_t track);
     // Alt+U (§42.16): every track unfolded.
