@@ -131,6 +131,29 @@ void missingMediaReservations() {
               pathFor(10) == missingPath && pathFor(11) == presentPath,
           "media restored from history keeps the same destinations as the current rows");
 }
+void untitledCleanupUsesDigest() {
+#if !defined(_WIN32)
+    test::TempDirectory temp{"project_replace","untitled-digest"};
+    const auto source=temp.path()/"Untitled";
+    const auto target=temp.path()/"Song";
+    const auto mediaRel=fs::path("Samples")/"Recorded"/"Clip.wav";
+    fs::create_directories(source/mediaRel.parent_path());
+    fs::create_directories(target);
+    write(source/mediaRel,"original media");
+    auto active=project(source/"Untitled.adi","Source");
+    if(!media::importMedia(*active,mediaRel,10,1).ok)throw std::runtime_error("import untitled fixture");
+    const auto destination=target/"Song.adi";
+    const auto saved=active->saveUntitledAs(destination,StoreFileCollision::ReplaceConfirmed);
+    check(saved.ok,"untitled save publishes media");
+    if(!saved.ok)return;
+    std::error_code ec;
+    fs::remove(source/mediaRel,ec);
+    write(source/mediaRel,"replacement media");
+    active.reset();
+    check(read(source/mediaRel)=="replacement media",
+          "untitled cleanup keeps a source file replaced after the save");
+#endif
+}
 std::error_code fail(const fs::path&){return std::make_error_code(std::errc::io_error);}
 std::error_code refuse(const fs::path&,const fs::path&){return std::make_error_code(std::errc::permission_denied);}
 std::vector<unsigned> waits;unsigned renames=0;bool eventually=false;
@@ -439,7 +462,7 @@ int main([[maybe_unused]] int argc,char** argv){
 #if !defined(_WIN32)
 if(argc==3 && std::string(argv[1])=="--writer")return writerResult(media::pathFromUtf8(argv[2]));
 #endif
-executable=fs::absolute(argv[0]);try{stores();discardKeepsUnownedSidecars();missingMediaReservations();publication();publicationRetries();
+executable=fs::absolute(argv[0]);try{stores();discardKeepsUnownedSidecars();missingMediaReservations();untitledCleanupUsesDigest();publication();publicationRetries();
 #if !defined(_WIN32)
 processes();
 #endif
