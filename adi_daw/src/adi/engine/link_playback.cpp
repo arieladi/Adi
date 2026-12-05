@@ -87,19 +87,23 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         if(transport.looping())repairTick_=block.loopBeginTick().value_or(block.tickAtSample(transport.loopBegin()));
         else if(!repairTick_)repairTick_=block.tick();
     }
+    const auto changedIntent = [&](std::optional<double> tempo, bool reset) {
+        return pendingLinkTempo_ != frame.tempo || pending_.tempo.has_value() != tempo.has_value() ||
+            pending_.reset != reset || (!reset && repairTick_ && pending_.boundaryTick != *repairTick_);
+    };
     const auto request=[&](std::optional<double> tempo,bool reset) {
         // A slow owner must be able to finish a drift correction while audio
         // keeps running. Only a real Link tempo/mode change supersedes it.
         const bool inFlight=pending_ && prepared_.load(std::memory_order_acquire)!=pending_.serial;
-        const bool changedIntent=pendingLinkTempo_!=frame.tempo || pending_.tempo.has_value()!=tempo.has_value() || pending_.reset!=reset ||
-            (!reset && repairTick_ && pending_.boundaryTick!=*repairTick_);
+        const bool ownerPreparing=pending_ && preparing_.load(std::memory_order_acquire)==pending_.serial;
+        const bool intentChanged=changedIntent(tempo,reset);
         const auto captured=frame.capturedMicros.value_or(frame.audibleMicros);
-        if(pending_ && !inFlight && !changedIntent && !reset && tempo &&
+        if(pending_ && !inFlight && !intentChanged && !reset && tempo &&
            captured>=pending_.capturedMicros && captured-pending_.capturedMicros<250000)
             return; // bound drift-preparation churn without delaying peer tempo changes
         if(!pending_ || prepared_.load(std::memory_order_acquire)==pending_.serial ||
-           (!inFlight && !equalTempo(pending_.tempo,tempo)) || changedIntent ||
-           captured-pending_.capturedMicros>maximumAge) {
+           (!inFlight && !equalTempo(pending_.tempo,tempo)) || intentChanged ||
+           (!ownerPreparing && captured-pending_.capturedMicros>maximumAge)) {
             auto boundary=repairTick_.value_or(block.tick());
             if(reset && pendingStart_) {
                 const double late=std::max(0.0,static_cast<double>(frame.audibleMicros-launchMicros_)/1000000.0);
@@ -160,7 +164,14 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         (!repairTick_ || std::abs(block.bpmAtTick(*repairTick_)-target)<1e-8) &&
         (!pendingStart_ || block.constantExternalTempo());
     if(!clockReady)request(target,pendingStart_);
-    else if(pending_ && prepared_.load(std::memory_order_acquire)==pending_.serial){pending_={};repairTick_.reset();}
+    else if(pending_) {
+        const bool reverted = changedIntent(target,pendingStart_);
+        if(reverted) requested_.fetch_add(1,std::memory_order_acq_rel);
+        if(reverted || prepared_.load(std::memory_order_acquire)==pending_.serial) {
+            pending_={};
+            repairTick_.reset();
+        }
+    }
     if(!result.valid){silence(io);return result;}
 
     std::int32_t cursor=0;
@@ -234,15 +245,15 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
        packet.capturedMicros<-clockLimit || packet.capturedMicros>clockLimit || nowMicros<packet.capturedMicros ||
        nowMicros-packet.capturedMicros>maximumAge || requested_.load(std::memory_order_acquire)!=packet.serial ||
        prepared_.load(std::memory_order_acquire)==packet.serial)return false;
-    const auto prepareStarted=link_.clockMicros();
-    const bool realClock=std::abs(nowMicros-prepareStarted)<maximumAge;
+    preparing_.store(packet.serial,std::memory_order_release);
+    struct ClearPreparing {
+        std::atomic<std::uint64_t>& serial;
+        ~ClearPreparing() { serial.store(0,std::memory_order_release); }
+    } clearPreparing{preparing_};
     const auto guard=[&] {
-        const auto now=link_.clockMicros();
-        // Controlled captures may use a synthetic clock. The explicit caller
-        // timestamp always bounds admission; real captures also age while building.
-        return requested_.load(std::memory_order_acquire)==packet.serial &&
-            (!realClock || (now>=packet.capturedMicros && now-packet.capturedMicros<=maximumAge));
+        return requested_.load(std::memory_order_acquire)==packet.serial;
     };
+    if (!guard()) return false;
     const bool ok=packet.reset?session_.setExternalTempo(store,packet.tempo,guard,packet.boundaryTick):
         session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard);
     if(ok)prepared_.store(packet.serial,std::memory_order_release);

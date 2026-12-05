@@ -2025,36 +2025,78 @@ bool Session::rebuild() {
         // than a physical callback. Prime at a freshly published driver sample,
         // not the older packet boundary. Never copy/read the live Transport on
         // the owner. Only this unpublished candidate has a request producer.
+        using namespace std::chrono_literals;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        auto nextGuardCheck = std::chrono::steady_clock::now() + 100ms;
         std::optional<DriverClock> origin;
+        const char* invalidated = nullptr;
         bool ready = false;
+        const auto transportChanged = [&](const DriverClock& clock) {
+            if (!origin) origin = clock;
+            if (clock.revision == origin->revision && clock.playing == origin->playing) return false;
+            invalidated = "the driver transport changed while preparing external tempo source pages";
+            return true;
+        };
+        const std::function<bool()> stillCurrent = [&] {
+            DriverClock clock;
+            if (readDriverClock(clock) && transportChanged(clock)) return false;
+            const auto now = std::chrono::steady_clock::now();
+            // Scene publication guards can inspect clip and file state. Check
+            // them periodically while waiting, and again just before publish.
+            if (now >= nextGuardCheck) {
+                nextGuardCheck = now + 100ms;
+                if (externalPublishGuard_ && *externalPublishGuard_ && !(*externalPublishGuard_)()) {
+                    invalidated = "external tempo preparation became stale before its source pages were ready";
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto waitForClock = [&](DriverClock& clock) {
+            while (!readDriverClock(clock)) {
+                if (std::chrono::steady_clock::now() >= deadline || !stillCurrent()) return false;
+                std::this_thread::sleep_for(1ms);
+            }
+            return !transportChanged(clock);
+        };
         const auto prime = [&](const Transport& requested, std::chrono::milliseconds timeout) {
             if (!timing->settings.hasLoop || !timing->settings.loopEnabled)
-                return nextClips->primeAt(requested, timeout);
+                return nextClips->primeAt(requested, timeout, true, stillCurrent);
             Transport loopHead = requested;
             loopHead.locate(timing->loopBegin);
             // One request protects the union until the candidate is published;
             // two separate requests would let the worker evict the loop head.
-            return nextClips->primeAt(requested, loopHead, timeout);
+            return nextClips->primeAt(requested, loopHead, timeout, true, stillCurrent);
         };
-        for (unsigned attempt = 0; attempt < 8 && !ready; ++attempt) {
+        const auto position = [&](const DriverClock& clock) {
+            return clock.playing && primeExternalFollowDriver_ ? clock.sample : loopSample(*primeExternalAt_);
+        };
+        while (!ready && !invalidated && std::chrono::steady_clock::now() < deadline) {
             DriverClock before;
-            if (!readDriverClock(before)) continue;
-            if (!origin) origin = before;
-            if (before.revision != origin->revision || before.playing != origin->playing) break;
+            if (!waitForClock(before)) break;
+            const auto at = position(before);
             Transport requested;
-            requested.locate(before.playing && primeExternalFollowDriver_ ? before.sample : loopSample(*primeExternalAt_));
+            requested.locate(at);
             if (timing->settings.hasLoop)
                 requested.loop(timing->loopBegin, timing->loopEnd, timing->settings.loopEnabled);
             requested.play();
-            if (!prime(requested, std::chrono::milliseconds(100))) continue;
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            // Keep one request while its worker prepares the pages. Only a
+            // driver that moved out of the ready window needs another request.
+            if (remaining <= 0ms || !prime(requested, remaining)) break;
             DriverClock after;
-            if (!readDriverClock(after)) continue;
-            if (after.revision != origin->revision || after.playing != origin->playing) break;
-            requested.locate(after.playing && primeExternalFollowDriver_ ? after.sample : loopSample(*primeExternalAt_));
-            ready = prime(requested, std::chrono::milliseconds(0));
+            if (!waitForClock(after)) break;
+            const auto current = position(after);
+            requested.locate(current);
+            ready = current == at || prime(requested, 0ms);
         }
         if (!ready) {
-            error_ = "external tempo source pages could not catch the current driver position";
+            if (invalidated) error_ = invalidated;
+            else if (nextClips->readErrors() != 0)
+                error_ = "a source read failed while preparing external tempo source pages";
+            else if (std::chrono::steady_clock::now() >= deadline)
+                error_ = "external tempo source pages were not ready at the current driver position within 30 seconds";
+            else error_ = "the current driver position and loop head cannot be primed together for external tempo";
             return false;
         }
     } else {

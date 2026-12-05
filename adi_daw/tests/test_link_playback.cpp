@@ -260,8 +260,8 @@ struct Project {
         // position through an immutable playing snapshot on this owner thread.
         auto target = session.transport();
         target.play();
-        if (!session.clips()->primeAt(target, std::chrono::seconds(10)))
-            throw std::runtime_error("prime Link playback PCM");
+        if (!session.clips()->primeAt(target, std::chrono::seconds(30)))
+            throw std::runtime_error("Link playback PCM pages were not ready within the 30-second guard");
     }
     bool unchanged() const {
         return originalDigest == digestProject(*store).text &&
@@ -384,6 +384,13 @@ void preparation() {
           "serialized owner prepares the requested native performance generation");
     check(!playback.prepare(*project.store, replacement.preparation, frame.audibleMicros),
           "an already consumed preparation packet cannot be applied twice");
+    frame = captured(frame.audibleMicros + 1000, false, 110);
+    const auto temporary = render(playback, buffer, frame);
+    frame = captured(frame.audibleMicros + 1000, false, 100);
+    const auto reverted = render(playback, buffer, frame);
+    check(temporary.preparation && reverted.valid && !reverted.preparation &&
+          !playback.prepare(*project.store, temporary.preparation, frame.audibleMicros),
+          "returning to the published peer tempo retires the superseded owner packet");
     project.prime();
     frame = captured(frame.audibleMicros + 1000, true, 100);
     const auto started = render(playback, buffer, frame);
@@ -490,11 +497,20 @@ void warpedLoopFollowsPeerTempo(std::string_view mode) {
             check(static_cast<bool>(result.preparation) && result.preparation.tempo == target,
                   "peer tempo change requests an exact performed boundary");
             const auto start = std::chrono::steady_clock::now();
-            check(playback.prepare(*project.store, result.preparation, frame.audibleMicros),
-                  "peer change publishes already requested streaming source pages");
+            // The owner returns after publishing the primed generation. Keep
+            // the next callback unprimed to exercise that actual handoff.
+            const bool published = playback.prepare(*project.store, result.preparation, frame.audibleMicros);
             prepareMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            const auto publication = "peer change publishes its streaming source pages: " + project.session.error();
+            check(published, publication.c_str());
+            if (!published) return;
+            check(project.session.spec().externalTempoBpm == target,
+                  "owner publication applies the requested session tempo");
         } else {
             valid = valid && !result.preparation;
+            if (offset == change + blockSize)
+                check(result.valid && !result.preparation && project.instrument->last.bpm == target,
+                      "the first callback after publication applies the prepared tempo");
         }
         for (int channel = 0; channel < 2; ++channel)
             for (int i = 0; i < blockSize; ++i)

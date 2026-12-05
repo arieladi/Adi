@@ -41,13 +41,14 @@ public:
                                         const LinkCommand& = {})noexcept;
     // Serialized document owner; nowMicros uses the Link clock domain. Rejects
     // replaced, already consumed and older-than-two-seconds preparation packets.
+    // An admitted packet can finish while the driver still wants its intent.
     [[nodiscard]] bool prepare(const Store&,const Preparation&,std::int64_t nowMicros);
 private:
     [[nodiscard]] Result consume(Session::RenderBlock&,const AudioIo&,const LinkFrame&,
                                  double quantum,const LinkCommand&)noexcept;
     Session& session_;
     LinkSession& link_;
-    std::atomic<std::uint64_t> requested_{0},prepared_{0};
+    std::atomic<std::uint64_t> requested_{0},preparing_{0},prepared_{0};
     Preparation pending_;
     std::int64_t launchTick_=0,lastChange_=0,launchMicros_=0,stopMicros_=0;
     bool linked_=false,haveChange_=false,pendingStart_=false,pendingStop_=false,anchored_=false,pendingLocal_=false;
