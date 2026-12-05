@@ -270,3 +270,16 @@ I prepared the merges against main at `e5a3223f8` after #870 and #871. The Finis
 The audit merge `1a9dc4a34` passed all six validators and the strict GCC Pd window checks on current main `e5a3223f8`. The shell passed 7,228/7,228 and the spectrum suite passed 628/628 in 101.67 seconds together. The shell run covers the director's click reset, double-click Analysis and the audit's return-to-press drag preserving the freeze. It also covers the numbered fade choice and all prior gesture regressions.
 
 The landing requests are at `416eff8a3` on `basics/finish2-chain`, `a6dffbe02` on `basics/review-leftovers-chain`, and `f72394906` on `basics/fade-sharing-slop`. The two current-main merge rehearsals are available in the shared workspace at `/tmp/adi-finish2-e5a-review.4pRwVF` and `/tmp/adi-dec4-audit-resume`. Win has the landing step. DF-E117 and the remaining audit questions are recorded above.
+
+## Small audit, 5 December
+
+### For win
+
+`basics/audit-small` starts at main `cc3129848`. The local build used GCC 14 with Pd, JUCE and `ADI_WERROR=ON`.
+
+- `14a2801a1` clips Arrangement waveform and clip-volume zoom coordinates to the visible viewport before converting them to integer pixels. Geometry tests cover coordinates beyond the integer range. [Commit](https://github.com/arieladi/Adi/commit/14a2801a1)
+- `c732b583a` keeps selected or armed hosted instruments awake and lets built-in instruments use their usual activity-based sleep policy. The device-model tests cover built-in, CLAP and VST3 instruments. [Commit](https://github.com/arieladi/Adi/commit/c732b583a)
+- `773366f3c` records the Windows agent-log lock error at the failing call, before cleanup can overwrite it. Tests check a missing lock on both platforms, including the native Windows error for both acquisition paths. The native Windows assertions still need a run on the build PC. [Commit](https://github.com/arieladi/Adi/commit/773366f3c)
+- `fd96a349d` removes the Clip View container from Tab traversal. Explicit Navigate shortcuts can still focus the empty Clip View and the panels, and Tab reaches the Note Editor. The window suite covers these paths. [Commit](https://github.com/arieladi/Adi/commit/fd96a349d)
+
+Strict Linux proof at published head `fd96a349d` passed all four focused suites in 80.40 seconds. UI seams passed 632/632 checks, device model 77/77, agent log 33/33 and the window shell 7,267/7,267. The window fixture puts focus on the Arrangement canvas before dispatching Alt+3, as the keyboard path requires. The next verification is the native Windows agent-log regression with MSVC warnings as errors. [Branch](https://github.com/arieladi/Adi/tree/basics/audit-small)
