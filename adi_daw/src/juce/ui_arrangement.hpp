@@ -631,7 +631,7 @@ class ArrangementCanvas final : public juce::Component,
     std::string fadeDragStatus_;
     void showFadeDragCount();
     void clearFadeDragCount();
-    // The fade drag in hand planned again where the pointer last was: after it moves, or a relation is picked.
+    // Once the pointer passes the drag threshold, plan at its last position when it moves or a relation is picked.
     void planHeldFadeDrag();
     clip_edit::FadeRelation heldFadeRelation() const noexcept;
     void paintFadeDragChooser(juce::Graphics &) const;
