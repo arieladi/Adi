@@ -4,7 +4,7 @@
 
 **Status: PR requested** - all eight items verified; fixes for items 2, 3, 4, 5, 6, 7 committed on `basics/kiro-audit-859`. POSIX verified by CI run 47360019661 (all jobs success, including gcc/clang strict and both JUCE legs).
 
-**New chain: DF-E121** on `basics/kiro-df-e121` (from `origin/main`). Status: implementation and tests committed; Linux CI green on the final fix (run 47460325791), Windows/macOS/JUCE legs still running.
+**New chain: DF-E121** on `basics/kiro-df-e121` (from `origin/main`). Status: **PR requested** - implementation and tests committed; CI run 47460325791 all jobs success (Linux gcc/clang strict, macOS, Windows, both JUCE legs).
 
 ---
 
@@ -28,7 +28,7 @@
 
 **Windows results (ADI_WERROR=ON):** `adi_collect_export_tests` PASS 165 checks; `adi_recording_commands_tests` 416 checks, 0 failures; `adi_project_files_tests` PASS 232 checks; `adi_project_replace_tests` PASS 86 checks; `adi_render_queue_tests` PASS 556 checks; `adi_audio_recording_tests` 244 checks; `adi_device_tests` PASS 60 checks; `adi_export_destination_tests` 79 checks; `adi_plugin_admission_tests` 27 checks; `adi_warp_tests` 166 checks.
 
-**POSIX CI:** Run 47460325791 on the final fix: `ubuntu x86_64 · gcc · libstdc++` `100% tests passed out of 388`; `zero warnings + hardened libstdc++ (gcc)` (ADI_WERROR=ON) `100% tests passed out of 384`; `ubuntu x86_64 · clang · libstdc++`, `zero warnings + hardened libstdc++ (clang)`, `zero warnings + hardened libc++ (apple clang)`, `Pd tier`, `ubuntu arm64 · gcc` all success. Windows/macOS/JUCE legs still running at the time of writing.
+**POSIX CI:** Run 47460325791 on the final fix: all jobs success. `ubuntu x86_64 · gcc · libstdc++` `100% tests passed out of 388`; `zero warnings + hardened libstdc++ (gcc)` (ADI_WERROR=ON) `100% tests passed out of 384`; `ubuntu x86_64 · clang · libstdc++`, `zero warnings + hardened libstdc++ (clang)`, `zero warnings + hardened libc++ (apple clang)`, `Pd tier`, `ubuntu arm64 · gcc`, `windows x86_64 · msvc`, `JUCE on · windows`, `JUCE on · macos`, `macos arm64+x86_64` all success.
 
 **First CI finding (fixed):** run 47448962566 failed only `first-save retry: publish when the volume does not support replacing rename`. The retry's old target is a project file that `adoptFileSave` opens as a Store, which changes its bytes after publication, so the publication-time digest no longer matched. Fix (commit 9268e7891): `prepareFileSave` captures the retry's removal digest at preflight with `blake3FileNoBlock`, alongside `expectedTarget`; the old target is bound to its content at the moment the retry is authorized.
 
@@ -204,7 +204,8 @@ Note: item 3's descriptor test is POSIX-only (`#if !defined(_WIN32)`); it compil
 
 ## For win
 
+- DF-E121: the job asked for Linux under WSL. WSL's optional components were installed (`wsl --install --no-distribution` succeeded), but Windows says a reboot is required before WSL works, and I did not reboot the machine. I verified on Linux through CI instead (run 47460325791, all jobs success, including gcc/clang with ADI_WERROR=ON). If you want a local WSL run after the next reboot, the branch is ready.
 - Item 8: commit cd27b97ed's message says "Freeze retries" but no retry exists or is decided (ADR-0270 d4: one heavy job at a time; the test re-invokes Freeze manually after the export). No code change made.
 - Item 2: the app's MIDI Map Mode is not wired yet (`ui_controlbar.cpp` says so), so there is no live mapping cache to go stale; the test now uses `readControllerBindings`, the API a future dispatcher will use.
-- Item 3: the descriptor is held for media published through `PublishedRollback` (collect/extract, recording) and for `replaceFile`'s retry path. One path still uses identity only: the `originalMedia` cleanup in `project_files.cpp` (~1703), which removes source media from the app-created Untitled folder after a Save As. Those files are not published by this save, and `CopyState` (which carries their identities across save attempts) is copied, so holding descriptors there would need shared descriptor ownership; the folder is app-private and the cleanup is best-effort. Say if you want that changed too.
+- Item 3 (superseded by DF-E121): the held-descriptor design was replaced. DF-E121 covers media rollback and the Untitled `originalMedia` cleanup with identity + BLAKE3 and no held descriptors; `basics/kiro-audit-859` is not landing.
 - Item 4: the synthetic stream-gap case in `test_audio_recording.cpp:loopDiscontinuities` remains, because it still proves a stream-clock jump without the matching transport advance is refused as `Discontinuity`; only the dead message was removed.
