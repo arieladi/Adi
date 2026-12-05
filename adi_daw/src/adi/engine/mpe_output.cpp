@@ -62,6 +62,46 @@ std::uint16_t semitonesToBendWord(double semitones, double range) noexcept {
     return static_cast<std::uint16_t>(std::lround(semitonesToBendExact(semitones, range)));
 }
 
+std::uint8_t encodeMpeMidi1(const MpeOut& event, std::array<std::uint8_t, 3>& bytes) noexcept {
+    bytes = {};
+    if (event.channel >= 16) return 0;
+    const auto key = static_cast<std::uint8_t>(std::clamp<int>(event.key, 0, 127));
+    const auto value = [&] {
+        return static_cast<std::uint8_t>(std::lround(
+            clampUnit(std::isfinite(event.value) ? event.value : 0) * 127.0));
+    };
+    const auto status = [&](std::uint8_t family) { return static_cast<std::uint8_t>(family | event.channel); };
+    const auto low = static_cast<std::uint8_t>(event.word & 0x7f);
+    switch (event.kind) {
+        case MpeOut::Kind::NoteOn:
+            bytes = {status(0x90), key, (std::max)(std::uint8_t{1}, value())};
+            return 3;
+        case MpeOut::Kind::NoteOff:
+            bytes = {status(0x80), key, value()};
+            return 3;
+        case MpeOut::Kind::PolyPressure:
+            bytes = {status(0xa0), key, value()};
+            return 3;
+        case MpeOut::Kind::Control:
+            if (event.ctrl == kCtrlPitchBend) {
+                bytes = {status(0xe0), low, static_cast<std::uint8_t>((event.word >> 7) & 0x7f)};
+                return 3;
+            }
+            if (event.ctrl == kCtrlAfterTouch) {
+                bytes = {status(0xd0), low, 0};
+                return 2;
+            }
+            if (event.ctrl < 128) {
+                bytes = {status(0xb0), static_cast<std::uint8_t>(event.ctrl), low};
+                return 3;
+            }
+            return 0;
+        case MpeOut::Kind::Expression:
+            return 0;
+    }
+    return 0;
+}
+
 bool noteExpressionOut(const Event& in, const ExpressionCaps& caps, MpeOut& out) noexcept {
     out = MpeOut{};
     out.frame = in.frame;
@@ -162,8 +202,16 @@ void MpeRouter::configure(ExpressionRoute route, const ExpressionCaps& caps,
                           int memberChannels) noexcept {
     route_ = route;
     caps_ = caps;
-    members_ = memberChannels < 1 ? 1 : (memberChannels > 15 ? 15 : memberChannels);
+    zone_ = {false, static_cast<std::uint8_t>(std::clamp(memberChannels, 1, 15))};
+    hardwareZone_ = false;
     reset();
+}
+
+void MpeRouter::configureHardwareZone(MpeOutputZone zone) noexcept {
+    configure(ExpressionRoute::MpeMidi, ExpressionCaps{}, zone.memberCount);
+    if (zone.valid()) zone_ = zone;
+    hardwareZone_ = true;
+    mcmPending_ = false;
 }
 
 void MpeRouter::resetLiveState() noexcept {
@@ -172,7 +220,7 @@ void MpeRouter::resetLiveState() noexcept {
     lastOn_.fill(0);
     lastOff_.fill(0);
     clock_ = 0;
-    mcmPending_ = route_ == ExpressionRoute::MpeMidi;
+    mcmPending_ = route_ == ExpressionRoute::MpeMidi && !hardwareZone_;
 }
 
 void MpeRouter::reset() noexcept {
@@ -261,7 +309,8 @@ int MpeRouter::allocate() noexcept {
     // would reset the bend under it. Never-used channels have lastOff_ 0 and
     // go first, lowest number first.
     int best = -1;
-    for (int c = 1; c <= members_; ++c) {
+    for (int i = 0; i < zone_.memberCount; ++i) {
+        const auto c = zone_.memberChannel(i);
         const auto k = static_cast<std::size_t>(c);
         if (active_[k] != 0) continue;
         if (best < 0 || lastOff_[k] < lastOff_[static_cast<std::size_t>(best)]) best = c;
@@ -272,10 +321,11 @@ int MpeRouter::allocate() noexcept {
     // channel whose note began longest ago -- both notes then follow its
     // expression. Ending that note to make room would cut off something the
     // player is still holding, which changes the music; sharing only blurs it.
-    int oldest = 1;
-    for (int c = 2; c <= members_; ++c)
-        if (lastOn_[static_cast<std::size_t>(c)] < lastOn_[static_cast<std::size_t>(oldest)])
-            oldest = c;
+    auto oldest = zone_.memberChannel(0);
+    for (int i = 1; i < zone_.memberCount; ++i) {
+        const auto channel = zone_.memberChannel(i);
+        if (lastOn_[channel] < lastOn_[oldest]) oldest = channel;
+    }
     return oldest;
 }
 
@@ -321,7 +371,7 @@ void MpeRouter::sendMcm(std::int32_t frame, MpeOutList& out) noexcept {
     // the receiving end rather than assumed -- see kMpeOutBendSemitones.
     control(0, 101, 0.0, frame, 0, out);
     control(0, 100, 6.0 / 127.0, frame, 0, out);
-    control(0, 6, static_cast<double>(members_) / 127.0, frame, 0, out);
+    control(0, 6, static_cast<double>(zone_.memberCount) / 127.0, frame, 0, out);
 }
 
 void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentStart,
@@ -339,14 +389,18 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
             case EventType::NoteOff:        noteOff(events[i], out); break;
             case EventType::NoteExpression: expression(events[i], out); break;
             case EventType::Controller: {
-                if (events[i].paramId == kCtrlPitchBend) {
+                const auto& event = events[i];
+                const auto channel = hardwareZone_ ? zone_.masterChannel() : event.channel;
+                if (event.paramId == kCtrlPitchBend) {
+                    Event mapped = event;
+                    mapped.channel = channel;
                     MpeOut wheel;
-                    if (noteExpressionOut(events[i], caps_, wheel))
+                    if (noteExpressionOut(mapped, caps_, wheel))
                         out.push(wheel);
-                } else if (events[i].channel < 16 && events[i].paramId < 128 && std::isfinite(events[i].value) &&
-                    events[i].value >= 0 && events[i].value <= 1)
-                    control(events[i].channel, static_cast<std::uint16_t>(events[i].paramId), events[i].value,
-                            events[i].frame, events[i].noteId, out, true);
+                } else if (channel < 16 && event.paramId < 128 && std::isfinite(event.value) &&
+                           event.value >= 0 && event.value <= 1)
+                    control(channel, static_cast<std::uint16_t>(event.paramId), event.value,
+                            event.frame, event.noteId, out, true);
                 break;
             }
             case EventType::ParamValue:
@@ -469,18 +523,19 @@ void MpeRouter::expression(const Event& e, MpeOutList& out) noexcept {
     // the MIDI routes knew no note 0 and dropped it. Global controls use the master channel. A
     // pitch wheel can use the input channel on a raw MIDI port or when mapped to a parameter there.
     if (e.noteId == 0) {
+        const auto manager = hardwareZone_ ? zone_.masterChannel() : std::uint8_t{0};
         switch (d) {
             case ExpressionDim::Pitch: {
                 if (e.channel >= caps_.bendParam.size() || !std::isfinite(e.value)) { drop(); return; }
                 const bool preserveChannel = caps_.preservePitchWheelChannel || caps_.bendParam[e.channel] != kNoParam;
-                const auto channel = preserveChannel ? e.channel : std::uint8_t{0};
+                const auto channel = preserveChannel && !hardwareZone_ ? e.channel : manager;
                 control(channel, kCtrlPitchBend, e.value, e.frame, 0, out, true, kChannelBendSemitones);
                 return;
             }
             case ExpressionDim::Pressure:
-                control(0, kCtrlAfterTouch, e.value, e.frame, 0, out); return;
+                control(manager, kCtrlAfterTouch, e.value, e.frame, 0, out); return;
             case ExpressionDim::Timbre:
-                control(0, kCtrlTimbre, e.value, e.frame, 0, out); return;
+                control(manager, kCtrlTimbre, e.value, e.frame, 0, out); return;
             default:
                 drop(); return;
         }

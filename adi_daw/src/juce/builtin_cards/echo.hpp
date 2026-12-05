@@ -154,6 +154,17 @@ inline bool enabled(std::string_view id, const DevicePanelData &data, const Sele
     return true;
 }
 
+inline juce::String controlText(std::string_view id, const DevicePanelData &data, const Selection &) {
+    const char *unit = nullptr;
+    if (id == "32" || id == "35") unit = " dB";
+    if (id == "33" || id == "36") unit = " ms";
+    if (id == "38" || id == "39" || id == "41" || id == "42") unit = " %";
+    const auto *item = unit ? record(data, id) : nullptr;
+    if (!item || item->missing || item->text.empty()) return {};
+    const auto number = juce::String(item->text).getDoubleValue();
+    return juce::String(juce::roundToInt(number)) + unit;
+}
+
 inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, const DevicePanelData &,
                      const Selection &, const engine::Snapshot *) {
     using sample_graphics::subArea;
@@ -180,6 +191,7 @@ inline constexpr Profile echo{
     .decorate = echo_card::decorate,
     .enabled = echo_card::enabled,
     .tint = echo_card::tint,
+    .sliderText = echo_card::controlText,
     .curveSamples = echo_card::samples,
     .curveTint = echo_card::modulationBlue,
 };

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/track_audio_input.hpp"
+#include "adi/track_audio_output.hpp"
+#include "ui_mpe_menu.hpp"
 #include "ui_mixer.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "ui_controls.hpp"
@@ -1051,9 +1054,14 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
         return;
     }
     const bool resampling = audioInputIsResampling();
-    chooser(0, midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : juce::String(resampling ? "Resampling" : "Ext. In"), true);
-    chooser(1, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(resampling ? "Stereo" : audioInputLabel()),
-            midi_ || (!resampling && static_cast<bool>(panel_.root.externalAudioInputs)));
+    const auto trackInput = trackAudioInput();
+    const auto inputChannelLabel = trackInput ? trackAudioTapLabel(trackInput->tap) :
+        resampling ? "Stereo" : audioInputLabel();
+    const bool audioChannelEnabled = trackInput.has_value() ||
+        (!resampling && static_cast<bool>(panel_.root.externalAudioInputs));
+    chooser(0, midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel(), true);
+    chooser(1, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
+            midi_ || audioChannelEnabled);
     chooser(3, outputLabel(), true);
     chooser(4, "", false);
 }
@@ -1068,29 +1076,53 @@ const char *MixerStrip::audioInputLabel() const {
 }
 bool MixerStrip::audioInputIsResampling() const {
     const auto *track = panel_.root.reader().findTrack(track_);
-    return track && track->inputRef == kResamplingInput;
+    return track && !track->audioInput && track->inputRef == kResamplingInput;
+}
+std::optional<rows::TrackAudioInput> MixerStrip::trackAudioInput() const {
+    const auto *track = panel_.root.reader().findTrack(track_);
+    return track ? track->audioInput : std::nullopt;
+}
+juce::String MixerStrip::audioInputSourceLabel() const {
+    if (const auto input = trackAudioInput())
+        if (const auto *track = panel_.root.reader().findTrack(input->sourceTrack))
+            return juce::String::fromUTF8(track->name.c_str());
+    return audioInputIsResampling() ? "Resampling" : "Ext. In";
+}
+bool MixerStrip::onAudioInputChannel(juce::Point<int> at) const noexcept {
+    if (panel_.vertical())
+        return io_ > 0 && juce::Rectangle<int>(4, kMixerTop + 31, getWidth() - 10, 13).contains(at);
+    return showsInOut() && (getHeight() - 1) / 17 > 1 && juce::Rectangle<int>(5, 20, 70, 13).contains(at);
 }
 bool MixerStrip::onAudioInput(juce::Point<int> at) const noexcept {
     if (kind_ != "audio")
         return false;
-    const bool hasChannelChooser = panel_.root.externalAudioInputs && !audioInputIsResampling();
-    if (panel_.vertical()) {
-        const auto width = getWidth() - 10;
-        return io_ > 0 && (juce::Rectangle<int>(4, kMixerTop + 15, width, 13).contains(at) ||
-                           (hasChannelChooser && juce::Rectangle<int>(4, kMixerTop + 31, width, 13).contains(at)));
-    }
-    return showsInOut() && (juce::Rectangle<int>(5, 3, 70, 13).contains(at) ||
-                            (hasChannelChooser && (getHeight() - 1) / 17 > 1 &&
-                             juce::Rectangle<int>(5, 20, 70, 13).contains(at)));
+    const bool hasChannelChooser = trackAudioInput().has_value() ||
+        (panel_.root.externalAudioInputs && !audioInputIsResampling());
+    if (hasChannelChooser && onAudioInputChannel(at)) return true;
+    if (panel_.vertical())
+        return io_ > 0 && juce::Rectangle<int>(4, kMixerTop + 15, getWidth() - 10, 13).contains(at);
+    return showsInOut() && juce::Rectangle<int>(5, 3, 70, 13).contains(at);
 }
-juce::PopupMenu MixerStrip::audioInputMenu() {
+juce::PopupMenu MixerStrip::audioInputMenu(bool tapOnly) {
     juce::PopupMenu menu;
     const auto *track = panel_.root.reader().findTrack(track_);
     if (!track || track->kind != "audio")
         return menu;
-    const auto choices = panel_.root.audioInputs();
-    const auto *selected = resolveExternalAudioInput(choices, track->inputRef);
     const auto safe = SafePointer<MixerStrip>(this);
+    const auto taps = [&](std::int64_t source) {
+        juce::PopupMenu choices;
+        for (const auto mode : {engine::Tap::PreFx, engine::Tap::PostFx, engine::Tap::PostMixer}) {
+            const rows::TrackAudioInput input{source, mode};
+            choices.addItem(trackAudioTapLabel(mode), true, track->audioInput == input,
+                [safe, id = track_, input] {
+                    if (safe && safe->track_ == id) safe->panel_.root.setTrackAudioInput(id, input);
+                });
+        }
+        return choices;
+    };
+    if (tapOnly) return track->audioInput ? taps(track->audioInput->sourceTrack) : menu;
+    const auto choices = panel_.root.audioInputs();
+    const auto *selected = track->audioInput ? nullptr : resolveExternalAudioInput(choices, track->inputRef);
     for (const auto &input : choices) {
         const bool inputSelected = &input == selected;
         juce::PopupMenu::Item item(juce::String::fromUTF8(input.label.c_str()));
@@ -1104,10 +1136,18 @@ juce::PopupMenu MixerStrip::audioInputMenu() {
     }
     if (choices.empty())
         menu.addItem("No enabled inputs", false, false, [] {});
-    menu.addItem("Resampling", true, track->inputRef == kResamplingInput, [safe, id = track_] {
+    menu.addItem("Resampling", true, audioInputIsResampling(), [safe, id = track_] {
         if (safe)
             safe->panel_.root.setAudioInput(id, kResamplingInput);
     });
+    const auto trackChoices = panel_.root.trackAudioInputChoices(track_);
+    if (!trackChoices.empty()) {
+        for (const auto &source : panel_.root.reader().tracks()) {
+            if (!source || !std::ranges::binary_search(trackChoices, source->id)) continue;
+            menu.addSubMenu(juce::String::fromUTF8(source->name.c_str()), taps(source->id), true, nullptr,
+                            track->audioInput && track->audioInput->sourceTrack == source->id);
+        }
+    }
     menu.addSeparator();
     menu.addItem("Configure...", static_cast<bool>(panel_.root.configureExternalInputs), false, [safe] {
         if (safe && safe->panel_.root.configureExternalInputs)
@@ -1115,8 +1155,8 @@ juce::PopupMenu MixerStrip::audioInputMenu() {
     });
     return menu;
 }
-void MixerStrip::showAudioInputMenu() {
-    auto menu = audioInputMenu();
+void MixerStrip::showAudioInputMenu(bool tapOnly) {
+    auto menu = audioInputMenu(tapOnly);
     if (onAudioInputMenu) {
         onAudioInputMenu(std::move(menu));
         return;
@@ -1270,6 +1310,8 @@ juce::String MixerStrip::midiOutputLabel() const {
     const auto ports = panel_.root.midiTrackOutputs ? panel_.root.midiTrackOutputs() : std::vector<MidiPortListing>{};
     const auto port = std::ranges::find(ports, trackNode->midiOutput->port, &MidiPortListing::id);
     const auto name = port == ports.end() ? juce::String("Unavailable") : juce::String::fromUTF8(port->name.c_str());
+    if (const auto zone = trackNode->midiOutput->mpeZone)
+        return name + (zone->upper ? " / Upper MPE" : " / Lower MPE");
     return name + " / " + juce::String(trackNode->midiOutput->channel);
 }
 
@@ -1283,15 +1325,29 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         if (safe)
             safe->panel_.root.setTrackMidiOutput(safe->track_, {});
     });
+    const bool allowMpe = rows::midiMpeRoutingAvailable(panel_.root.editStore());
     for (const auto& port : ports) {
         juce::PopupMenu channels;
         const bool selectedPort = current && current->port == port.id;
         for (int channel = 1; channel <= 16; ++channel) {
-            channels.addItem("Channel " + juce::String(channel), true, selectedPort && current->channel == channel,
+            channels.addItem("Channel " + juce::String(channel), true,
+                selectedPort && !current->mpeZone && current->channel == channel,
                 [safe, route = rows::MidiOutput{port.id, channel}] {
                     if (safe)
                         safe->panel_.root.setTrackMidiOutput(safe->track_, route);
                 });
+        }
+        if (allowMpe) {
+            channels.addSeparator();
+            const auto zone = selectedPort ? current->mpeZone : std::nullopt;
+            const auto channel = selectedPort ? current->channel : 1;
+            channels.addSubMenu("MPE", mpeOutputZoneMenu(zone,
+                [safe, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
+                    if (safe) {
+                        route.mpeZone = next;
+                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                    }
+                }));
         }
         menu.addSubMenu(juce::String::fromUTF8(port.name.c_str()), channels, true, nullptr, selectedPort);
     }
@@ -1381,7 +1437,8 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
             if (const auto *destination = panel_.root.reader().findTrack(id)) {
                 const auto label = audioDestinationLabel(*destination);
                 const auto current = track && track->audioOutput ? *track->audioOutput : track ? track->parent : 0;
-                const bool selected = current == id || (current == 0 && destination->kind == "master");
+                const bool selected = (!track || track->audioOutputMode == rows::TrackAudioOutputMode::Normal) &&
+                    (current == id || (current == 0 && destination->kind == "master"));
                 menu.addItem(label, true, selected, [safe, source = track_, id] {
                     if (safe && safe->track_ == source)
                         safe->panel_.root.setTrackAudioOutput(source, id);
@@ -1390,6 +1447,17 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
             }
         if (!hasChoice)
             menu.addItem("No available destinations", false, false, [] {});
+        if (track && hasTrackAudioOutputStorage(panel_.root.editStore())) {
+            menu.addSeparator();
+            const auto add = [&](const char *label, rows::TrackAudioOutputMode mode) {
+                menu.addItem(label, true, track->audioOutputMode == mode, [safe, source = track_, mode] {
+                    if (safe && safe->track_ == source)
+                        safe->panel_.root.setTrackAudioOutputMode(source, mode);
+                });
+            };
+            add("Sends Only", rows::TrackAudioOutputMode::SendsOnly);
+            add("No Output", rows::TrackAudioOutputMode::NoOutput);
+        }
         break;
     }
     }
@@ -1442,9 +1510,13 @@ juce::String MixerStrip::outputLabel() const {
         return stereoOutputLabel(RoutingChooser::MainOut);
     if (!audio_)
         return midiOutputLabel();
-    if (const auto *track = panel_.root.reader().findTrack(track_); track && track->audioOutput)
-        if (const auto *target = panel_.root.reader().findTrack(*track->audioOutput))
-            return audioDestinationLabel(*target);
+    if (const auto *track = panel_.root.reader().findTrack(track_)) {
+        if (track->audioOutputMode == rows::TrackAudioOutputMode::SendsOnly) return "Sends Only";
+        if (track->audioOutputMode == rows::TrackAudioOutputMode::NoOutput) return "No Output";
+        if (track->audioOutput)
+            if (const auto *target = panel_.root.reader().findTrack(*track->audioOutput))
+                return audioDestinationLabel(*target);
+    }
     return inGroup_ ? "Group" : "Main";
 }
 void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
@@ -1476,9 +1548,14 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     }
     label(2, midi_ ? "MIDI From" : "Audio From");
     const bool resampling = audioInputIsResampling();
-    chooser(15, midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : juce::String(resampling ? "Resampling" : "Ext. In"), true);
-    chooser(31, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(resampling ? "Stereo" : audioInputLabel()),
-            midi_ || (!resampling && static_cast<bool>(panel_.root.externalAudioInputs)));
+    const auto trackInput = trackAudioInput();
+    const auto inputChannelLabel = trackInput ? trackAudioTapLabel(trackInput->tap) :
+        resampling ? "Stereo" : audioInputLabel();
+    const bool audioChannelEnabled = trackInput.has_value() ||
+        (!resampling && static_cast<bool>(panel_.root.externalAudioInputs));
+    chooser(15, midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel(), true);
+    chooser(31, midi_ ? midiInputLabel(RoutingChooser::MidiChannel) : juce::String(inputChannelLabel),
+            midi_ || audioChannelEnabled);
     label(46, "Monitor");
     label(74, audio_ ? "Audio To" : "MIDI To");
     chooser(87, outputLabel(), true);
@@ -1715,7 +1792,7 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
     }
     if (e.eventComponent == this) {
         if (onAudioInput(e.getPosition())) {
-            showAudioInputMenu();
+            showAudioInputMenu(trackAudioInput().has_value() && onAudioInputChannel(e.getPosition()));
             return;
         }
         if (const auto chooser = routingChooserAt(e.getPosition())) {

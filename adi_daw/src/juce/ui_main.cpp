@@ -2853,10 +2853,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say(document_->error());
             return ok;
         };
-        root->devices.resizeColorCab = [this](const DevicePanelData &target, std::size_t taps) {
+        root->devices.rebuildColorCab = [this](const DevicePanelData &target, dsp::ColorCabOptions options) {
             if (!document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
                 return false;
-            return startColorCabEdit(target.id, [&] { return document_->colorCabSizeJob(target.id, taps); });
+            return startColorCabEdit(target.id, [&] { return document_->colorCabDesignJob(target.id, options); });
         };
         root->devices.colorCabBuilding = [this](std::int64_t device) {
             return colorCabEdit_ && colorCabEdit_->device == device && colorCabEditCurrent(*colorCabEdit_);

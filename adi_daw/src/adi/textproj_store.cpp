@@ -756,6 +756,10 @@ static Tree buildTree(const rows::Model& m, const clip_edit::ProjectPitchEditsRe
         if (r.midiOutput) {
             a.text("midiPort", r.midiOutput->port);
             a.num("midiChannel", r.midiOutput->channel, 0);
+            if (const auto zone = r.midiOutput->mpeZone) {
+                a.text("mpeZone", zone->upper ? "upper" : "lower");
+                a.num("mpeMembers", zone->memberCount, 0);
+            }
         }
         a.flag("disabled", !r.enabled);
         if(r.kind=="sidechain" && r.dstKind=="device" && r.keyTap!="post_mixer")a.text("keyTap",r.keyTap);

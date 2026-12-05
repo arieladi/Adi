@@ -28,6 +28,26 @@ bool colorCabSizeValid(std::size_t size) noexcept {
 void requireColorCabSize(std::size_t size) {
     if (!colorCabSizeValid(size)) throw std::runtime_error("Color Cab does not support this Size.");
 }
+void requireColorCabOptions(const dsp::ColorCabOptions& options) {
+    requireColorCabSize(options.size);
+    if (!std::isfinite(options.gamma) || options.gamma < 0 || options.gamma > 1 ||
+        !std::isfinite(options.smoothingOctaves) || options.smoothingOctaves < 0 || options.smoothingOctaves > 2 ||
+        !std::isfinite(options.pitchSemitones) || std::abs(options.pitchSemitones) > 24)
+        throw std::runtime_error("Invalid Color Cab design settings.");
+}
+void saveColorCabOptions(Payload& value, const dsp::ColorCabOptions& options) {
+    requireColorCabOptions(options);
+    value["colorCabSize"] = options.size;
+    value["colorCabGamma"] = options.gamma;
+    value["colorCabSmoothingOctaves"] = options.smoothingOctaves;
+    value["colorCabPitchSemitones"] = options.pitchSemitones;
+}
+double savedOption(const Payload& value, const char* key, double fallback) {
+    const auto field = value.find(key);
+    if (field == value.end()) return fallback;
+    if (!field->is_number()) throw std::runtime_error("Invalid Color Cab design settings.");
+    return field->get<double>();
+}
 bool hashValid(const std::string& hash){return hash.size()==64 && std::all_of(hash.begin(),hash.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});}
 float sourceSample(std::span<const std::uint8_t> bytes, std::size_t sample) noexcept {
     const auto offset=sample*4;
@@ -60,9 +80,7 @@ std::vector<float> atRate(const std::vector<float>& source,double from,double to
 std::unique_ptr<PdSampleBuffer> design(const std::vector<float>& mono,double sourceRate,double rate,const BuiltinSampleInfo& info) {
     auto raw=std::make_unique<PdSampleBuffer>();raw->id=info.slot;raw->channels=1;raw->sampleRate=rate;
     raw->interleaved=atRate(mono,sourceRate,rate);raw->frames=static_cast<std::int64_t>(raw->interleaved.size());raw->blake3=info.mediaHash;
-    dsp::ColorCabOptions options;
-    options.size=info.colorCabSize;
-    return prepareColorCabSample(std::move(raw),options);
+    return prepareColorCabSample(std::move(raw),info.colorCabOptions);
 }
 void captureDesign(Payload& value,const PdColorCabSample& sample) {
     value["derived"]={{"rate",sample.design.sampleRate},{"kernel",std::vector<double>(sample.design.kernel.taps.begin(),
@@ -79,8 +97,10 @@ void validateDesign(const Payload& value) {
 }
 #endif
 }
-Payload emptyBuiltinSample(std::string_view uid,std::int32_t slot) {
-    return {{"kind","adi.builtin.sample"},{"version",1},{"uid",uid},{"slot",slot},{"empty",true}};
+Payload emptyBuiltinSample(std::string_view uid,std::int32_t slot,dsp::ColorCabOptions options) {
+    Payload value{{"kind","adi.builtin.sample"},{"version",1},{"uid",uid},{"slot",slot},{"empty",true}};
+    if (uid == colorCabUid && options != dsp::ColorCabOptions{}) saveColorCabOptions(value, options);
+    return value;
 }
 BuiltinSampleInfo inspectBuiltinSample(const Payload& value) {
     const auto& kind=value.at("kind");
@@ -96,16 +116,19 @@ BuiltinSampleInfo inspectBuiltinSample(const Payload& value) {
     info.slot=static_cast<std::int32_t>(slot);info.empty=value.at("empty").get<bool>();
     if(!info.empty){info.mediaHash=value.at("mediaHash").get<std::string>();if(!hashValid(info.mediaHash))throw std::runtime_error("invalid sample media hash");}
     if (info.uid == colorCabUid) {
-        info.colorCabSize = kColorCabDefaultSize;
+        auto& options = info.colorCabOptions;
         if (const auto size = value.find("colorCabSize"); size != value.end()) {
             if (!size->is_number_integer()) throw std::runtime_error("Invalid Color Cab Size.");
-            info.colorCabSize = size->get<std::size_t>();
-            requireColorCabSize(info.colorCabSize);
+            options.size = size->get<std::size_t>();
         } else if (const auto derived = value.find("derived"); !info.empty && derived != value.end() && derived->is_object()) {
             const auto taps = derived->find("kernel");
             if (taps != derived->end() && taps->is_array() && colorCabSizeValid(taps->size()))
-                info.colorCabSize = taps->size();
+                options.size = taps->size();
         }
+        options.gamma = savedOption(value, "colorCabGamma", options.gamma);
+        options.smoothingOctaves = savedOption(value, "colorCabSmoothingOctaves", options.smoothingOctaves);
+        options.pitchSemitones = savedOption(value, "colorCabPitchSemitones", options.pitchSemitones);
+        requireColorCabOptions(options);
     }
     return info;
 }
@@ -156,13 +179,8 @@ media::PeakResult buildBuiltinSamplePeaks(const Payload &value, std::stop_token 
     }
 }
 Payload captureBuiltinSample(std::string_view uid,std::int32_t slot,const std::filesystem::path& source,
-    const std::filesystem::path& playable,double rate,std::size_t colorCabSize) {
-    offThread();auto value=emptyBuiltinSample(uid,slot);auto info=inspectBuiltinSample(value);validRate(rate);
-    if (info.uid == colorCabUid) {
-        requireColorCabSize(colorCabSize);
-        info.colorCabSize = colorCabSize;
-        if (colorCabSize != kColorCabDefaultSize) value["colorCabSize"] = colorCabSize;
-    }
+    const std::filesystem::path& playable,double rate,dsp::ColorCabOptions options) {
+    offThread();auto value=emptyBuiltinSample(uid,slot,options);auto info=inspectBuiltinSample(value);validRate(rate);
 #if ADI_WITH_PD
     audio::WavReader reader(playable);
     if(reader.frames()==0||reader.frames()>builtinSampleMaxFrames||reader.channels()==0||reader.channels()>64)
@@ -223,12 +241,12 @@ Payload captureBuiltinSample(std::string_view uid,std::int32_t slot,const std::f
     (void)source;(void)playable;(void)info;throw std::runtime_error("built-in sample backend is disabled");
 #endif
 }
-Payload resizeColorCabSample(Payload value, std::size_t size, double rate) {
-    offThread();validRate(rate);requireColorCabSize(size);
+Payload rebuildColorCabSample(Payload value, dsp::ColorCabOptions options, double rate) {
+    offThread();validRate(rate);
     auto info=inspectBuiltinSample(value);
-    if (info.uid != colorCabUid) throw std::runtime_error("Size applies to Color Cab.");
-    info.colorCabSize=size;
-    value["colorCabSize"]=size;
+    if (info.uid != colorCabUid) throw std::runtime_error("These design settings apply to Color Cab.");
+    saveColorCabOptions(value, options);
+    info.colorCabOptions = options;
 #if ADI_WITH_PD
     if (!info.empty) {
         auto prepared=design(sourceMono(value),value.at("sourceRate").get<double>(),rate,info);
@@ -290,14 +308,16 @@ std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double
     }
     if(info.empty) {
         auto result=std::make_unique<PdColorCabSample>();result->id=info.slot;result->design.sampleRate=rate;
+        result->options=info.colorCabOptions;
         result->design.kernel.taps[0]=1;result->design.kernel.size=1;return result;
     }
     validateDesign(value);auto mono=sourceMono(value);const double sourceRate=value.at("sourceRate").get<double>();validRate(sourceRate);
     const auto& derived=value.at("derived");
     if(derived.at("rate").get<double>()!=rate ||
-       (value.contains("colorCabSize") && derived.at("kernel").size()!=info.colorCabSize))
+       (value.contains("colorCabSize") && derived.at("kernel").size()!=info.colorCabOptions.size))
         return design(mono,sourceRate,rate,info);
     auto result=std::make_unique<PdColorCabSample>();result->id=info.slot;result->blake3=info.mediaHash;result->sampleRate=rate;
+    result->options=info.colorCabOptions;
     result->design.sampleRate=rate;result->design.target=derived.at("target").get<std::vector<double>>();
     const auto taps=derived.at("kernel").get<std::vector<double>>();result->design.kernel.size=taps.size();
     std::copy(taps.begin(),taps.end(),result->design.kernel.taps.begin());return result;

@@ -148,7 +148,7 @@ class SampleTile final : public juce::Component,
     enum class State { Empty, Loaded, Missing };
     State state() const noexcept { return state_; }
     const juce::String &fileName() const noexcept { return fileName_; }
-    std::size_t colorCabSize() const noexcept;
+    dsp::ColorCabOptions colorCabOptions() const noexcept;
     juce::Rectangle<int> fileNameBounds() const noexcept;
     juce::Rectangle<int> waveformBounds() const noexcept;
     juce::TextButton clear{"Clear"};
@@ -160,6 +160,7 @@ class SampleTile final : public juce::Component,
     const std::int64_t device;
     std::int32_t slot;
     juce::String slotName;
+    juce::String displayCaption;
 
   private:
     void choose(const DeclaredSlot &);
@@ -172,9 +173,13 @@ class SampleTile final : public juce::Component,
     bool dropPreview_ = false;
     bool cardCompact_ = false;
     std::optional<CardPlayback> cardPlayback_;
-    struct TrimDrag { std::string parameter; double initial; int origin; };
+    struct TrimDrag {
+        std::string parameter;
+        double initial;
+        int origin;
+        bool began = false;
+    };
     std::optional<TrimDrag> trimDrag_;
-    bool trimMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
     WaveformCache *waveformsSeen_ = nullptr;
@@ -294,7 +299,8 @@ class DevicePanelView final : public juce::Component,
     std::string_view parameterPageUnavailableReason() const;
     // A built-in's [adi.sample] slot tile beside its controls, initially on the first slot declared.
     std::unique_ptr<SampleTile> sample;
-    juce::ComboBox *colorCabSizeControl() noexcept;
+    juce::TextButton *colorCabSizeButton(std::size_t taps) noexcept;
+    juce::Slider *colorCabDesignControl(std::size_t index) noexcept;
     const juce::Label *colorCabBuildStatus() const noexcept;
     bool sampleSlotsRead_ = false;
     static constexpr int kTileWidth = 96;
@@ -355,7 +361,9 @@ class DevicePanelView final : public juce::Component,
     std::unique_ptr<ColorCabControls> colorCab_;
     void makeColorCabControls();
     void refreshColorCabControls();
-    void placeColorCabControls(juce::Rectangle<int> size, juce::Rectangle<int> status);
+    void placeColorCabControls(juce::Rectangle<int> sizes, juce::Rectangle<int> design, juce::Rectangle<int> status);
+    void showColorCabControls(bool);
+    void submitColorCabOptions(dsp::ColorCabOptions);
     bool playbackProblemPresented_ = false;
     bool textInteraction_ = false, menuInteraction_ = false;
     std::uint64_t menuEpoch_ = 0;
@@ -559,7 +567,7 @@ class DeviceChainStrip final : public juce::Component,
     std::function<bool(std::int64_t device, std::int32_t slot, const std::string &path)> assignSample;
     std::function<bool(std::int64_t device, std::int32_t slot)> clearSample;
     // SC-484: a non-automatable design choice and the owner's worker status.
-    std::function<bool(const DevicePanelData &, std::size_t taps)> resizeColorCab;
+    std::function<bool(const DevicePanelData &, dsp::ColorCabOptions)> rebuildColorCab;
     std::function<bool(std::int64_t device)> colorCabBuilding;
     std::function<void(const std::filesystem::path &)> revealSample;
     std::vector<std::unique_ptr<DevicePanelView>> panels;

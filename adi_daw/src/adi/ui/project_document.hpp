@@ -433,11 +433,11 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::int64_t importedUtc = 0;
         double rate = 48000.0;
         std::optional<std::int64_t> head;
-        std::optional<std::size_t> colorCabSize;
+        std::optional<dsp::ColorCabOptions> colorCabOptions;
     };
     [[nodiscard]] SampleEditJob sampleEditJob(std::int64_t device, std::int32_t slot,
                                              const std::filesystem::path &file, std::int64_t nowUtc) const;
-    [[nodiscard]] SampleEditJob colorCabSizeJob(std::int64_t device, std::size_t size) const;
+    [[nodiscard]] SampleEditJob colorCabDesignJob(std::int64_t device, dsp::ColorCabOptions) const;
     // Worker only reads its own project connection. Applying the result stays on the owner thread.
     [[nodiscard]] static PreparedSampleAssignment captureSampleEdit(const SampleEditJob &);
     bool applySampleEdit(PreparedSampleAssignment, const SampleEditJob &);

@@ -18,6 +18,7 @@ struct ColorCabOptions {
     double gamma = 0.5;         // magnitude power: 0 flat, 1 original contrast
     double smoothingOctaves = 1.0 / 3; // full log-frequency averaging width
     double pitchSemitones = 0;
+    bool operator==(const ColorCabOptions&) const = default;
 };
 struct ColorCabDesign {
     ColorCabKernel kernel;

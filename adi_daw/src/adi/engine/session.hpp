@@ -788,7 +788,7 @@ private:
         [[nodiscard]] double quartersAt(std::int64_t sample) const noexcept;
         [[nodiscard]] DeviceTransport deviceAt(std::int64_t sample) const noexcept;
         [[nodiscard]] const TransportInfo* beginBlock()const noexcept override;
-        [[nodiscard]] Node* inputMonitorSource(std::int64_t track) const noexcept;
+        [[nodiscard]] Node* inputMonitorSource(std::int64_t track, bool hardware) const noexcept;
         [[nodiscard]] LaunchBlock launchBlock(std::int32_t frames) const noexcept;
     };
     void prepareSourceReadiness(TimingView&, const ClipPlayback&);

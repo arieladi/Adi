@@ -824,7 +824,7 @@ std::optional<SessionPerformanceSource> captureSessionPerformanceSource(Store& s
             throw std::runtime_error("Session capture needs a writable project owner");
         Read read(store.db());
         if (!store.db().tableExists("clip_slots")) throw std::runtime_error("Session slot storage is unavailable");
-        if (const auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
+        if (const auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         auto source = std::make_shared<SessionPerformanceSource::Data>();
         source->source = appliedSource(store);

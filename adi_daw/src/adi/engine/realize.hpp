@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -140,6 +141,7 @@ struct RealizeOptions {
     /// junction, so `inputFor` is unchanged by its presence: everything
     /// that feeds a track, from inside or upstream, meets at one node.
     SourceFn sourcesFor;
+    std::function<Node*(std::int64_t)> trackInputMonitorFor;
     EventSourceFn eventSourceFor;
     /// Owner-only immutable graph latency for stages whose authored controls
     /// belong to the candidate. Other nodes still report their live latency.
@@ -188,6 +190,8 @@ public:
     /// Where signal LEAVES this track: the last device, or the junction when
     /// there are none. Downstream edges are made FROM this.
     [[nodiscard]] NodeId outputFor(std::int64_t trackId) const noexcept;
+
+    [[nodiscard]] NodeId recordingTapFor(std::int64_t receiver, const rows::TrackAudioInput&) const noexcept;
 
     /// `kInvalidNode` for a VCA and for a track that is not in the plan.
     [[nodiscard]] bool has(std::int64_t trackId) const noexcept;
@@ -327,6 +331,11 @@ private:
     /// Only the nodes realisation itself created. Devices are owned elsewhere.
     std::vector<std::unique_ptr<Node>> owned_;
     std::unordered_map<std::int64_t, Chain> chains_;
+    struct RecordingTap {
+        rows::TrackAudioInput input;
+        NodeId node = kInvalidNode;
+    };
+    std::map<std::int64_t, RecordingTap> recordingTaps_;
     std::vector<EdgeRecord> planEdges_;
     std::vector<ChainRecord> chainEdges_;
     std::vector<Node*> loopReaders_;
