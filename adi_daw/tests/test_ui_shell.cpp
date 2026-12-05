@@ -12010,25 +12010,52 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     // Its top edge: dragged up it grows, the arrangement giving way; dragged to the foot it closes.
     auto &resizer = root.clipResizer;
     const int before = root.clipArea().getHeight();
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -57.f}));
     resizer.mouseUp(pressAt(resizer, {100.f, -57.f}));
     check(root.clipArea().getHeight() == before + 60 && root.state().clipViewHeight == before + 60 &&
               ViewStateStore(*store).load("clip-view").clipViewHeight == before + 60,
           "dragging its top edge up grows it, and the height is kept");
+    // The review of PR #870: the right button drags nothing (it closed the view), a slip under the
+    // shared slop on a click, as on a double-click's first, changes no height, and a right
+    // double-click closes nothing.
+    {
+        const float foot = static_cast<float>(root.status.getY() - resizer.getY() + 2);
+        resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::rightButtonModifier));
+        resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, foot}, juce::ModifierKeys::rightButtonModifier));
+        resizer.mouseUp(pressAt(resizer, {100.f, foot}, juce::ModifierKeys::rightButtonModifier));
+        check(root.state().clipView && root.clipArea().getHeight() == before + 60,
+              "a right-button drag to the window's foot neither resizes nor closes the Clip View");
+        resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+        resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, 4.f}, juce::ModifierKeys::leftButtonModifier));
+        resizer.mouseUp(pressAt(resizer, {100.f, 4.f}));
+        check(root.clipArea().getHeight() == before + 60 && root.state().clipViewHeight == before + 60,
+              "a click with a one-pixel slip leaves the height as it was");
+        resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::rightButtonModifier));
+        check(root.state().clipView && root.state().docked, "a right double-click on the edge closes nothing");
+        const int devices = root.state().deviceHeight;
+        root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}, juce::ModifierKeys::rightButtonModifier));
+        root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, -80.f}, juce::ModifierKeys::rightButtonModifier));
+        root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, -80.f}, juce::ModifierKeys::rightButtonModifier));
+        root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+        root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, 2.f}, juce::ModifierKeys::leftButtonModifier));
+        root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, 2.f}));
+        check(root.state().docked && root.state().deviceHeight == devices,
+              "the Device View's edge: a right-button drag and a one-pixel slip leave its height as it was");
+    }
     // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
     // Let go short of the window's foot it stays at its floor; at the very bottom of the window (Live,
     // manual 8), past the Device View below it, it closes.
     const int grown = before + 60;
     const float aboveFoot = static_cast<float>(root.status.getY() - ClipViewResizer::kCloseReach - 20 - resizer.getY());
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, aboveFoot}));
     resizer.mouseUp(pressAt(resizer, {100.f, aboveFoot}));
     check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor && root.state().docked,
           "let go above the window's foot it stays open at its floor");
     root.resizeClipView(grown);
     const float atFoot = static_cast<float>(root.status.getY() - resizer.getY() + 2);
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, atFoot}));
     check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor,
           "dragged to the window's foot it stops at its floor while the mouse is held");
@@ -12051,7 +12078,7 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
               resizer.isVisible() && resizer.getY() > root.arrangement.getBottom() - 3 && resizer.getBottom() <= root.status.getY() &&
               !ViewStateStore(*store).load("clip-view").docked,
           "a double-click on the edge closes the Clip View and the Device View; the edge stays under the Arrangement");
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -200.f}));
     resizer.mouseUp(pressAt(resizer, {100.f, -200.f}));
     check(!root.state().clipView && !root.state().docked, "closed, the edge is no handle to drag");
@@ -12067,7 +12094,7 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     check(!root.state().clipView && root.deviceArea() == deviceAlone, "and a double-click opens the Device View alone again");
     const float deviceFoot = static_cast<float>(root.status.getY() - root.dockResizer.getY() + 2);
     const int deviceStored = root.state().deviceHeight;
-    root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}));
+    root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, deviceFoot}));
     root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, deviceFoot}));
     check(!root.state().docked && root.state().deviceHeight == deviceStored,
