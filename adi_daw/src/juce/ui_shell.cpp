@@ -7191,7 +7191,7 @@ bool AdiRootComponent::focusView(int id) {
         if (!showClipView())
             return false;
         if (clipView.details() == nullptr)
-            focusIfShowing(clipView);
+            clipView.focusPanel();
         else if (clipView.midi())
             focusIfShowing(clipView.envelopesShown() ? static_cast<juce::Component &>(clipView.envelopes)
                                                      : static_cast<juce::Component &>(clipView.notes));
@@ -7202,7 +7202,7 @@ bool AdiRootComponent::focusView(int id) {
         if (!showClipView())
             return false;
         clipView.foldPanels(false);
-        focusIfShowing(clipView);
+        clipView.focusPanel();
         return true;
     case AppCommands::FocusDeviceView:
         if (!state_.docked && !command(AppCommands::ToggleDeviceView))

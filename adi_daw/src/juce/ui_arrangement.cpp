@@ -8559,8 +8559,7 @@ void ArrangementCanvas::paintClipVolumeCurve(juce::Graphics &g, const engine::Cl
     const auto points = volumeCurveOf(clip);
     const float unity = top + (bottom - top) * .35f;
     const auto bounds = g.getClipBounds();
-    const int from = std::max(bounds.getX(), static_cast<int>(std::floor(left)));
-    const int to = std::min(bounds.getRight(), static_cast<int>(std::ceil(right)));
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, bounds.getX(), bounds.getRight());
     juce::Path line;
     std::optional<double> prior;
     for (int x = from; x < to; ++x) {
@@ -8615,8 +8614,8 @@ double ArrangementCanvas::CurveView::db(float at) const {
     return gain <= 0. ? clip_volume::kMinDb : std::max(clip_volume::kMinDb, 20. * std::log10(gain));
 }
 std::optional<double> ArrangementCanvas::CurveView::frameAt(float x) const {
-    const auto column = static_cast<std::ptrdiff_t>(std::floor(x)) - from;
-    if (column < 0 || column >= static_cast<std::ptrdiff_t>(frames.size()))
+    const double column = std::floor(static_cast<double>(x)) - from;
+    if (!(column >= 0. && column < static_cast<double>(frames.size())))
         return std::nullopt;
     return frames[static_cast<std::size_t>(column)];
 }
@@ -8639,9 +8638,10 @@ std::vector<float> ArrangementCanvas::CurveView::xsOf(double frame) const {
 int ArrangementCanvas::CurveView::passAt(float x) const {
     if (wraps.empty())
         return 0;
-    const auto column = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(std::floor(x)) - from, 0,
-                                                   static_cast<std::ptrdiff_t>(wraps.size()) - 1);
-    return static_cast<int>(std::count(wraps.begin(), wraps.begin() + column + 1, true));
+    const double column = std::floor(static_cast<double>(x)) - from;
+    const auto lastColumn = static_cast<double>(wraps.size() - 1);
+    const auto at = static_cast<std::ptrdiff_t>(std::min(lastColumn, std::max(0., column)));
+    return static_cast<int>(std::count(wraps.begin(), wraps.begin() + at + 1, true));
 }
 std::vector<float> ArrangementCanvas::CurveView::xsOfSorted(std::span<const std::uint64_t> sortedFrames) const {
     std::vector<float> out;
@@ -8672,9 +8672,9 @@ std::optional<ArrangementCanvas::CurveView> ArrangementCanvas::curveView(const e
     out.top = top;
     out.bottom = bottom;
     out.unity = top + (bottom - top) * .35f;
-    out.from = std::max(0, static_cast<int>(std::floor(left)));
-    const int to = std::min(getWidth(), static_cast<int>(std::ceil(right)));
-    for (int x = out.from; x < to; ++x) {
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, getWidth());
+    out.from = from;
+    for (int x = from; x < to; ++x) {
         const auto frame = source.frameAt(view.geometry.tick(static_cast<float>(x) + .5f));
         // A loop's wrap starts a new pass, as the painted line does.
         const auto *prior = out.frames.empty() ? nullptr : &out.frames.back();
@@ -9631,8 +9631,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * view.waveformZoomScale() : 0.f;
     const auto waveColour = look::ink.withAlpha(clip.muted ? 0.4f : 0.85f);
     g.setColour(waveColour);
-    const int from = std::max(0, static_cast<int>(std::floor(left))),
-              to = std::min(getWidth(), static_cast<int>(std::ceil(right)));
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, getWidth());
     const auto curve = volumeCurveOf(clip); // a gesture's points while one is in hand: the sound as it will be
     if (!clip.loopEnabled && curve.empty()) {
         paintPeakColumns(g, *peaks, from, to, top, bottom, finest->channels, {},

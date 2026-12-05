@@ -6,6 +6,7 @@
 #endif
 #include <cstddef>
 #include <filesystem>
+#include <system_error>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -40,6 +41,7 @@ struct PrivateFileLock;
 struct PrivateFileLockAttempt {
     std::shared_ptr<PrivateFileLock> lock;
     bool busy = false;
+    std::error_code error{};
 };
 
 /// Acquire the stable sibling lock, optionally creating it. A busy lock is
@@ -49,7 +51,7 @@ struct PrivateFileLockAttempt {
 #if defined(_WIN32)
 /// Queue an exclusive acquisition on the same verified sibling lock. The
 /// deadline bounds the wait for a holder that does not release the lock.
-[[nodiscard]] std::shared_ptr<PrivateFileLock> waitForPrivateFileLock(
+[[nodiscard]] PrivateFileLockAttempt waitForPrivateFileLock(
     const std::filesystem::path&, bool create, std::chrono::milliseconds timeout);
 #endif
 

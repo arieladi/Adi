@@ -104,19 +104,27 @@ bool missing(DWORD error) {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
+std::error_code lockError(DWORD code) noexcept {
+    return {static_cast<int>(code), std::system_category()};
+}
+
 // ADI's local data parent may inherit a normal profile ACL. This leaf and its
 // files carry an explicit, inheritable DACL for the current user alone.
 class PrivateSecurity {
 public:
-    bool init() {
+    bool init(std::error_code* error = nullptr) {
         HANDLE rawToken = INVALID_HANDLE_VALUE;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return false;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return fail(error, GetLastError());
         const NativeFile token(rawToken);
         DWORD tokenSize = 0;
-        (void)GetTokenInformation(token.handle, TokenUser, nullptr, 0, &tokenSize);
-        if (tokenSize < sizeof(TOKEN_USER)) return false;
+        if (!GetTokenInformation(token.handle, TokenUser, nullptr, 0, &tokenSize)) {
+            const auto code = GetLastError();
+            if (code != ERROR_INSUFFICIENT_BUFFER) return fail(error, code);
+        }
+        if (tokenSize < sizeof(TOKEN_USER)) return fail(error, ERROR_INVALID_DATA);
         token_.resize(tokenSize);
-        if (!GetTokenInformation(token.handle, TokenUser, token_.data(), tokenSize, &tokenSize)) return false;
+        if (!GetTokenInformation(token.handle, TokenUser, token_.data(), tokenSize, &tokenSize))
+            return fail(error, GetLastError());
         user_ = reinterpret_cast<const TOKEN_USER*>(token_.data())->User.Sid;
         const DWORD aclSize = static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
                               GetLengthSid(user_);
@@ -128,7 +136,8 @@ public:
             !InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) ||
             !SetSecurityDescriptorOwner(&descriptor_, user_, FALSE) ||
             !SetSecurityDescriptorDacl(&descriptor_, TRUE, acl, FALSE) ||
-            !SetSecurityDescriptorControl(&descriptor_, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) return false;
+            !SetSecurityDescriptorControl(&descriptor_, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+            return fail(error, GetLastError());
         attributes_.nLength = static_cast<DWORD>(sizeof(SECURITY_ATTRIBUTES));
         attributes_.lpSecurityDescriptor = &descriptor_;
         return true;
@@ -136,29 +145,35 @@ public:
 
     SECURITY_ATTRIBUTES* attributes() { return &attributes_; }
 
-    bool verifies(HANDLE file, bool directory) const {
+    bool verifies(HANDLE file, bool directory, std::error_code* error = nullptr) const {
         BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(file, &info) ||
-            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        if (!GetFileInformationByHandle(file, &info)) return fail(error, GetLastError());
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
             ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory ||
-            (!directory && info.nNumberOfLinks != 1)) return false;
+            (!directory && info.nNumberOfLinks != 1)) return fail(error);
         PSID owner = nullptr;
         PACL acl = nullptr;
         struct Descriptor {
             PSECURITY_DESCRIPTOR value = nullptr;
             ~Descriptor() { if (value) LocalFree(value); }
         } desc;
-        if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                            &owner, nullptr, &acl, nullptr, &desc.value) != ERROR_SUCCESS ||
-            !owner || !EqualSid(owner, user_) || !acl || acl->AceCount != 1) return false;
+        const auto code = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                          &owner, nullptr, &acl, nullptr, &desc.value);
+        if (code != ERROR_SUCCESS) return fail(error, code);
+        if (!owner || !EqualSid(owner, user_) || !acl || acl->AceCount != 1) return fail(error);
         void* rawAce = nullptr;
-        if (!GetAce(acl, 0, &rawAce) ||
-            static_cast<const ACE_HEADER*>(rawAce)->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        if (!GetAce(acl, 0, &rawAce)) return fail(error, GetLastError());
+        if (static_cast<const ACE_HEADER*>(rawAce)->AceType != ACCESS_ALLOWED_ACE_TYPE) return fail(error);
         auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(rawAce);
-        return EqualSid(&ace->SidStart, user_) != 0;
+        return EqualSid(&ace->SidStart, user_) != 0 || fail(error);
     }
 
 private:
+    static bool fail(std::error_code* error, DWORD code = ERROR_ACCESS_DENIED) noexcept {
+        if (error) *error = lockError(code);
+        return false;
+    }
+
     std::vector<std::byte> token_, acl_;
     PSID user_ = nullptr;
     SECURITY_DESCRIPTOR descriptor_{};
@@ -259,34 +274,42 @@ bool eraseFile(const fs::path& file) {
     return DeleteFileW(file.c_str()) || missing(GetLastError());
 }
 
-bool waitForExclusiveLock(HANDLE guard, DWORD timeoutMs) {
+std::error_code waitForExclusiveLock(HANDLE guard, DWORD timeoutMs) {
     const auto handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!handle) return false;
+    if (!handle) return lockError(GetLastError());
     const NativeFile event(handle);
     OVERLAPPED range{};
     range.hEvent = event.handle;
     // Keep a single pending request in the filesystem's lock queue. A
     // releasing writer cannot win a retry race against a sleeping waiter.
-    if (LockFileEx(guard, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) return true;
-    if (GetLastError() != ERROR_IO_PENDING) return false;
+    if (LockFileEx(guard, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) return {};
+    const auto requestError = GetLastError();
+    if (requestError != ERROR_IO_PENDING) return lockError(requestError);
 
     DWORD transferred = 0;
-    if (WaitForSingleObject(event.handle, timeoutMs) == WAIT_OBJECT_0)
-        return GetOverlappedResult(guard, &range, &transferred, FALSE) != FALSE;
+    const auto wait = WaitForSingleObject(event.handle, timeoutMs);
+    if (wait == WAIT_OBJECT_0) {
+        if (GetOverlappedResult(guard, &range, &transferred, FALSE)) return {};
+        return lockError(GetLastError());
+    }
+    const auto error = lockError(wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT);
 
     // CancelIoEx may race with a grant. Drain the request before returning so
     // the OVERLAPPED and event stay alive. Closing the guard releases a late grant.
     (void)CancelIoEx(guard, &range);
     (void)GetOverlappedResult(guard, &range, &transferred, TRUE);
-    return false;
+    return error;
 }
 
 PrivateFileLockAttempt tryLock(const fs::path& file, bool create, DWORD timeoutMs = 0) {
     const auto folder = file.parent_path();
     PrivateSecurity security;
-    if (!security.init() || (create && !makeDirectory(folder, security))) return {};
+    std::error_code securityError;
+    if (!security.init(&securityError)) return {nullptr, false, securityError};
+    if (create && !makeDirectory(folder, security)) return {nullptr, false, lockError(GetLastError())};
     NativeFile directory(openDirectory(folder));
-    if (!directory || !security.verifies(directory.handle, true)) return {};
+    if (!directory) return {nullptr, false, lockError(GetLastError())};
+    if (!security.verifies(directory.handle, true, &securityError)) return {nullptr, false, securityError};
 
     auto lock = file;
     lock += ".lock";
@@ -294,13 +317,18 @@ PrivateFileLockAttempt tryLock(const fs::path& file, bool create, DWORD timeoutM
     NativeFile guard(CreateFileW(lock.c_str(), GENERIC_READ | GENERIC_WRITE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE, security.attributes(),
                                   create ? OPEN_ALWAYS : OPEN_EXISTING, flags, nullptr));
-    if (!guard || !security.verifies(guard.handle, false)) return {};
+    if (!guard) return {nullptr, false, lockError(GetLastError())};
+    if (!security.verifies(guard.handle, false, &securityError)) return {nullptr, false, securityError};
     if (timeoutMs != 0) {
-        if (!waitForExclusiveLock(guard.handle, timeoutMs)) return {};
+        if (const auto error = waitForExclusiveLock(guard.handle, timeoutMs); error)
+            return {nullptr, false, error};
     } else {
         OVERLAPPED range{};
         if (!LockFileEx(guard.handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                        0, 1, 0, &range)) return {nullptr, GetLastError() == ERROR_LOCK_VIOLATION};
+                        0, 1, 0, &range)) {
+            const auto error = GetLastError();
+            return {nullptr, error == ERROR_LOCK_VIOLATION, lockError(error)};
+        }
     }
     auto held = std::make_shared<PrivateFileLock>(directory.handle, guard.handle);
     directory.handle = guard.handle = INVALID_HANDLE_VALUE;
@@ -454,17 +482,24 @@ int openLockFile(int directory, const fs::path& name, bool create) {
 
 PrivateFileLockAttempt tryLock(const fs::path& file, bool create) {
     const auto folder = file.parent_path();
-    if (create && !makeDirectory(folder)) return {};
+    if (create && !makeDirectory(folder)) return {nullptr, false, {errno, std::generic_category()}};
     NativeFile directory(openDirectory(folder));
-    if (!directory || !verifies(directory.handle, true)) return {};
+    if (!directory) return {nullptr, false, {errno, std::generic_category()}};
+    if (!verifies(directory.handle, true))
+        return {nullptr, false, std::make_error_code(std::errc::permission_denied)};
 
     auto lock = file.filename();
     lock += ".lock";
     NativeFile guard(openLockFile(directory.handle, lock, create));
-    if (!guard || !verifies(guard.handle, false)) return {};
+    if (!guard) return {nullptr, false, {errno, std::generic_category()}};
+    if (!verifies(guard.handle, false))
+        return {nullptr, false, std::make_error_code(std::errc::permission_denied)};
     int status;
     do { status = ::flock(guard.handle, LOCK_EX | LOCK_NB); } while (status < 0 && errno == EINTR);
-    if (status != 0) return {nullptr, errno == EWOULDBLOCK || errno == EAGAIN};
+    if (status != 0) {
+        const int error = errno;
+        return {nullptr, error == EWOULDBLOCK || error == EAGAIN, {error, std::generic_category()}};
+    }
     auto held = std::make_shared<PrivateFileLock>(directory.handle, guard.handle);
     directory.handle = guard.handle = -1;
     return {std::move(held), false};
@@ -522,20 +557,26 @@ PrivateFileLockAttempt lockPrivateFile(const fs::path& file, bool create) {
     if (audio::onAudioThread) return {};
     try {
         if (usablePath(file)) return tryLock(file, create);
+        return {nullptr, false, std::make_error_code(std::errc::invalid_argument)};
+    } catch (const fs::filesystem_error& error) {
+        return {nullptr, false, error.code()};
     } catch (...) {
+        return {nullptr, false, std::make_error_code(std::errc::io_error)};
     }
-    return {};
 }
 
 #if defined(_WIN32)
-std::shared_ptr<PrivateFileLock> waitForPrivateFileLock(const fs::path& file, bool create,
-                                                       std::chrono::milliseconds timeout) {
+PrivateFileLockAttempt waitForPrivateFileLock(const fs::path& file, bool create,
+                                              std::chrono::milliseconds timeout) {
     if (audio::onAudioThread || timeout.count() <= 0 || timeout >= std::chrono::milliseconds{INFINITE}) return {};
     try {
-        if (usablePath(file)) return tryLock(file, create, static_cast<DWORD>(timeout.count())).lock;
+        if (usablePath(file)) return tryLock(file, create, static_cast<DWORD>(timeout.count()));
+        return {nullptr, false, std::make_error_code(std::errc::invalid_argument)};
+    } catch (const fs::filesystem_error& error) {
+        return {nullptr, false, error.code()};
     } catch (...) {
+        return {nullptr, false, std::make_error_code(std::errc::io_error)};
     }
-    return {};
 }
 #endif
 

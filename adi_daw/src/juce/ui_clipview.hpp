@@ -518,6 +518,7 @@ class ClipViewPanel final : public juce::Component,
     void paint(juce::Graphics &) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress &) override;
+    void focusPanel();
     void focusGained(FocusChangeType) override { repaint(); }
     void focusLost(FocusChangeType) override { repaint(); }
     void mouseDown(const juce::MouseEvent &) override;

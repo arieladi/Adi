@@ -2113,6 +2113,27 @@ void meterGrid() {
     }
 }
 
+void closeZoomClipColumns() {
+    section("Arrangement clip columns at extreme zoom");
+    using ui::ArrangementGeometry;
+    ArrangementGeometry geo;
+    geo.scale = ArrangementGeometry::kMaxScale;
+    geo.left = 450.;
+    constexpr auto q = textproj::kPPQ;
+    constexpr int width = 800;
+    const double left = geo.x(0), right = geo.x(900 * q);
+    check(left < static_cast<double>(std::numeric_limits<int>::min()) &&
+              right > static_cast<double>(std::numeric_limits<int>::max()) &&
+              ArrangementGeometry::visibleColumns(left, right, 0, width) == std::pair{0, width},
+          "a clip spanning the view still covers every column when both edges exceed the integer pixel range");
+    check(ArrangementGeometry::visibleColumns(geo.x(0), geo.x(q), 0, width) == std::pair{0, 0} &&
+              ArrangementGeometry::visibleColumns(geo.x(900 * q), geo.x(901 * q), 0, width) == std::pair{width, width},
+          "clips that are far off either edge contribute no columns");
+    check(ArrangementGeometry::visibleColumns(left, 63.25, 20, width) == std::pair{20, 64} &&
+              ArrangementGeometry::visibleColumns(31.75, right, 20, width) == std::pair{31, width},
+          "intersecting each edge keeps the floor of the first column and the ceiling of the last");
+}
+
 void positionsTyped() {
     section("Arrangement Position fields: a typed position in the project's meters (Live 12 manual 6.1)");
     const auto q = textproj::kPPQ;
@@ -2803,6 +2824,7 @@ int main() {
     referenceTapAndHold();
     momentaryLatch();
     meterGrid();
+    closeZoomClipColumns();
     positionsTyped();
     fragmentaryBars();
     tapTempo();

@@ -179,7 +179,7 @@ DeviceNode::DeviceNode(DeviceInstance& inst) : inst_(&inst),
     hosted_(inst.loaded() && (inst.identity().format == "clap" || inst.identity().format == "vst3")) {}
 
 bool DeviceNode::suspensionInhibited() const noexcept {
-    return instrumentAwake_.load(std::memory_order_relaxed) ||
+    return (hosted_ && instrumentAwake_.load(std::memory_order_relaxed)) ||
         (inst_ && (inst_->hasHostedEditor() ||
             (hosted_ && (offlineRender_.load(std::memory_order_relaxed) || inst_->hasPendingParamChanges()))));
 }

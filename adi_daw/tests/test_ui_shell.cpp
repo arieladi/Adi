@@ -15932,6 +15932,18 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
 
     auto &arrangement = root.arrangement;
     auto &selection = arrangement.geometry.selection;
+    const auto alt = juce::ModifierKeys::altModifier;
+    const auto tabbable = [&](juce::Component &control) {
+        const auto stops = root.createKeyboardFocusTraverser()->getAllComponents(&root);
+        return std::ranges::find(stops, &control) != stops.end();
+    };
+    arrangement.canvas.grabKeyboardFocus();
+    check(peer->handleKeyPress(juce::KeyPress('3', alt, 0)) && root.state().clipView &&
+              root.clipView.details() == nullptr && root.clipView.hasKeyboardFocus(false) &&
+              !tabbable(root.clipView),
+          "Alt+3 can focus an empty Clip View without making the empty panel a Tab stop");
+    check(root.command(AppCommands::ToggleClipView) && !root.state().clipView,
+          "close the empty Clip View before selecting a clip");
     std::vector<bool> headerMenus;
     arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *,
                                     const juce::PopupMenu &) { headerMenus.push_back(header); };
@@ -15953,7 +15965,6 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
 #endif
     headerMenus.clear();
 
-    const auto alt = juce::ModifierKeys::altModifier;
     check(peer->handleKeyPress(juce::KeyPress('8', alt, 0)) && root.clipView.hasKeyboardFocus(false) && root.state().clipView,
           "Alt+8 brings up Clip View and focuses its properties");
     root.frame();
@@ -15963,6 +15974,17 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
     check(peer->handleKeyPress(juce::KeyPress('p', alt | juce::ModifierKeys::shiftModifier, 0)) &&
               root.clipView.hasKeyboardFocus(false) && !root.clipView.panelsFolded(),
           "Alt+Shift+P unfolds the Clip View panels and moves focus from the editor");
+    check(!tabbable(root.clipView) && tabbable(root.clipView.notes),
+          "Tab traversal includes the Note Editor and skips its Clip View container");
+    const bool tabAlreadyEnabled = commands.tabMovesFocus();
+    if (!tabAlreadyEnabled)
+        root.command(AppCommands::TabMovesFocus);
+    auto *next = root.createKeyboardFocusTraverser()->getNextComponent(&root.clipView);
+    check(next != nullptr && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::tabKey)) &&
+              next->hasKeyboardFocus(false),
+          "Tab from explicitly focused Clip Panels reaches the next control");
+    if (!tabAlreadyEnabled)
+        root.command(AppCommands::TabMovesFocus);
 
     arrangement.canvas.grabKeyboardFocus();
     const auto insert = selection.insert;
