@@ -100,10 +100,11 @@ void explain(std::string* why, const char* reason) noexcept {
     }
 }
 
-void explainWithError(std::string* why, const char* step) noexcept {
+void explainWithError(std::string* why, const char* step, std::error_code captured = {}) noexcept {
     if (!why) return;
     try {
-        const auto error = systemError();
+        const auto error = captured ? "system error " + std::to_string(captured.value()) +
+                                          " (" + captured.message() + ")" : systemError();
         *why = std::string(step) + ": " + error;
     } catch (...) {
     }
@@ -113,9 +114,9 @@ std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& f
                                                   std::string* why = nullptr) {
     constexpr auto timeout = 10s;
 #if defined(_WIN32)
-    auto lock = detail::waitForPrivateFileLock(file, create, timeout);
-    if (!lock) explainWithError(why, "the lock was not taken within 10 s or could not be opened");
-    return lock;
+    auto tried = detail::waitForPrivateFileLock(file, create, timeout);
+    if (!tried.lock) explainWithError(why, "the lock could not be opened or taken", tried.error);
+    return std::move(tried.lock);
 #else
     // Retry only a known busy native lock while another process may be writing.
     const auto until = std::chrono::steady_clock::now() + timeout;
@@ -123,7 +124,7 @@ std::shared_ptr<detail::PrivateFileLock> lockFile(const std::filesystem::path& f
         auto tried = detail::lockPrivateFile(file, create);
         if (tried.lock) return std::move(tried.lock);
         if (!tried.busy) {
-            explainWithError(why, "the lock could not be opened or taken");
+            explainWithError(why, "the lock could not be opened or taken", tried.error);
             return {};
         }
         if (std::chrono::steady_clock::now() >= until) {
