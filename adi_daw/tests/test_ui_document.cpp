@@ -936,7 +936,10 @@ void reportedDeviceLatency(const std::filesystem::path &dir) {
 void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     struct IdleProbe final : SurfaceKnobs {
         explicit IdleProbe(engine::EventFlow flow) : SurfaceKnobs(0, flow) {}
+        // It stands in for the CLAP plug-ins the song names: only hosted plug-ins are woken (ADR-0278 d17).
+        const device::DeviceIdentity &identity() const noexcept override { return hosted; }
         std::int64_t tailSamples() const noexcept override { return 0; }
+        device::DeviceIdentity hosted{"clap", "idle.instrument", "Idle synth", "ADI", "1.0"};
         void process(const engine::NodeIo &io) noexcept override {
             ++calls;
             device::passThrough(io);

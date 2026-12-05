@@ -8544,8 +8544,8 @@ int ArrangementCanvas::CurveView::passAt(float x) const {
     if (wraps.empty())
         return 0;
     const double column = std::floor(static_cast<double>(x)) - from;
-    const auto last = static_cast<double>(wraps.size() - 1);
-    const auto at = static_cast<std::ptrdiff_t>(std::min(last, std::max(0., column)));
+    const auto lastColumn = static_cast<double>(wraps.size() - 1);
+    const auto at = static_cast<std::ptrdiff_t>(std::min(lastColumn, std::max(0., column)));
     return static_cast<int>(std::count(wraps.begin(), wraps.begin() + at + 1, true));
 }
 std::vector<float> ArrangementCanvas::CurveView::xsOfSorted(std::span<const std::uint64_t> sortedFrames) const {
