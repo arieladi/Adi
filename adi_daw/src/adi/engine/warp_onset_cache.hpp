@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -40,6 +41,9 @@ private:
 };
 
 namespace detail {
+
+inline std::mutex warpOnsetAnalysisHookMutex;
+inline std::function<void(const std::filesystem::path&)> warpOnsetAnalysisHook;
 
 // Source-domain analysis is reusable across project tempo edits and marker
 // changes. One worker owns analysis and publishes each result once.
@@ -116,6 +120,8 @@ private:
     audio::TransientResult analyze(const Work& entry, std::stop_token stop) {
         const auto& [source, first, length] = entry.key;
         if (fileRevision(source) != entry.revision) return {audio::AnalysisError::Io, {}};
+        if (const std::lock_guard lock(warpOnsetAnalysisHookMutex); warpOnsetAnalysisHook)
+            warpOnsetAnalysisHook(source);
         Playable playable(decode_, source, stop);
         audio::WavReader reader(playable.path);
         auto result = audio::detectTransients(reader, first, length, 50, stop);
@@ -182,6 +188,13 @@ private:
 };
 
 } // namespace detail
+
+// Runs only on the analysis worker before scanning a cache miss. Clearing the
+// hook waits for any active invocation to return.
+inline void setWarpOnsetAnalysisHookForTest(std::function<void(const std::filesystem::path&)> hook) {
+    const std::lock_guard lock(detail::warpOnsetAnalysisHookMutex);
+    detail::warpOnsetAnalysisHook = std::move(hook);
+}
 
 // Owner/worker only. Compressed files use the shared decode cache and its
 // release rules. A callback request refuses before constructing either cache.

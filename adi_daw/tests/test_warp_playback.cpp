@@ -7,6 +7,7 @@
 #include "adi/audio/warp_timing_cache.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/warp_onset_cache.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -23,9 +24,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <new>
 #include <numbers>
 #include <stop_token>
@@ -115,6 +118,43 @@ std::array<float,2048> hearWarpHead(Session& session) {
     {audio::CallbackScope scope;session.process(io);}
     return samples;
 }
+class BeatsOnsetAnalysisProbe {
+public:
+    explicit BeatsOnsetAnalysisProbe(const std::filesystem::path& source) {
+        setWarpOnsetAnalysisHookForTest([this, source](const std::filesystem::path& queuedSource) {
+            std::error_code error;
+            if (!std::filesystem::equivalent(source, queuedSource, error)) return;
+            std::unique_lock lock(mutex_);
+            if (++count_ == 1) {
+                // A bounded guard if a future load waits for the analysis to finish.
+                timedOut_ = !release_.wait_for(lock, std::chrono::seconds(30), [this] { return ownerReturned_; });
+            }
+        });
+    }
+    ~BeatsOnsetAnalysisProbe() {
+        ownerReturned();
+        setWarpOnsetAnalysisHookForTest({});
+    }
+    void ownerReturned() {
+        const std::lock_guard lock(mutex_);
+        ownerReturned_ = true;
+        release_.notify_one();
+    }
+    bool coldLoadReturned() {
+        const std::lock_guard lock(mutex_);
+        return count_ == 1 && !timedOut_;
+    }
+    unsigned count() {
+        const std::lock_guard lock(mutex_);
+        return count_;
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable release_;
+    unsigned count_ = 0;
+    bool ownerReturned_ = false;
+    bool timedOut_ = false;
+};
 void longWarpResponse() {
     constexpr std::uint32_t rate=48000,seconds=180,frames=rate*seconds;
     constexpr std::int64_t length=q*400; // stretch 180 source seconds to 200 at 120 BPM
@@ -163,22 +203,26 @@ void longWarpResponse() {
     };
     double coldOwner=0,coldReady=0,renameOwner=0,renameReady=0;
     std::array<float,2048> original{};
+    BeatsOnsetAnalysisProbe analysis(source);
     {
         Session session;
         const auto start=Clock::now();
         load(session);coldOwner=elapsed(start);
+        analysis.ownerReturned();
         std::stop_source cancelled;
         cancelled.request_stop();
         check(!session.clips()->waitForWarp(cancelled.get_token()),"an offline caller can cancel its Warp wait");
         original=hearWarpHead(session);coldReady=elapsed(start);
         check(std::any_of(original.begin(),original.end(),[](float sample){return std::abs(sample)>0.01f;}),
               "long warped PCM is audible after cold preparation");
+        check(analysis.coldLoadReturned(),"cold Warp load returns on the owner before the Beats onset analysis finishes");
         OpRequest rename;rename.opType="track.rename";rename.payload={{"id",2},{"name","Renamed"}};
         const auto edit=Clock::now();
         if(!OpJournal(*store).commit(rename).ok || !session.refresh(*store))throw std::runtime_error("rename in warped song");
         renameOwner=elapsed(edit);
         const auto renamed=hearWarpHead(session);renameReady=elapsed(edit);
         check(renamed==original,"unrelated rename preserves the prepared warped PCM");
+        check(analysis.count()==1,"an unrelated edit reuses the cached Beats onset analysis");
     }
     store.reset();
     const auto reopen=Clock::now();
@@ -188,11 +232,9 @@ void longWarpResponse() {
     load(reopened);const auto reopenOwner=elapsed(reopen);
     const auto reopenedPcm=hearWarpHead(reopened);const auto reopenReady=elapsed(reopen);
     check(reopenedPcm==original,"reopening the project preserves the prepared warped PCM");
+    check(analysis.count()==1,"a reopened project reuses the cached Beats onset analysis");
     std::printf("SC-194 three-minute stereo Beats, owner/first PCM ms: cold %.2f/%.2f, rename %.2f/%.2f, reopen %.2f/%.2f\n",
                 coldOwner,coldReady,renameOwner,renameReady,reopenOwner,reopenReady);
-    check(coldOwner<coldReady/2,"cold Warp load returns on the owner before the stretch finishes");
-    check(renameReady<coldReady/2,"an unrelated edit reuses the complete prepared warp");
-    check(reopenReady<coldReady/2,"a reopened project reuses the complete prepared warp");
 }
 
 void sharedBeatsOnsets() {
