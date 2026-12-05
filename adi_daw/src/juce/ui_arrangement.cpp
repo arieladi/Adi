@@ -1503,8 +1503,11 @@ void ArrangementView::chooseView(std::int64_t group) {
     changed();
 }
 void ArrangementView::selectAutomationLane(std::int64_t track, const AutomationTarget &target) {
+    // As a track's title chooses its track: the clips, the time and the tracks picked before go.
     geometry.selection.track = track;
     geometry.selection.toTrack = 0;
+    geometry.selection.picked.clear();
+    geometry.selection.clearMaterial();
     zoomLane_.emplace(track, target);
     syncLaneZoom();
     changed();
@@ -1521,20 +1524,46 @@ int ArrangementView::laneHeight(std::int64_t track, const AutomationTarget &targ
                ? geometry.zoomHeight
                : height;
 }
+std::optional<juce::Range<int>> ArrangementView::zoomedLaneSpan() const {
+    const auto track = geometry.zoomedLaneTrack;
+    if (track == 0 || !geometry.autoZoom || !zoomLane_ || zoomLane_->first != track || !geometry.shown(track) ||
+        geometry.foldedTracks.contains(track))
+        return std::nullopt;
+    int top = geometry.rowTop(reader(), track) + geometry.heightFor(track);
+    for (const auto &lane : root.additionalAutomationLanes(track)) {
+        const int height = laneHeight(track, lane.target, lane.height);
+        if (lane.target == zoomLane_->second)
+            return juce::Range<int>(top, top + height);
+        top += height;
+    }
+    return std::nullopt;
+}
 void ArrangementView::syncLaneZoom() {
     geometry.zoomedLaneTrack = 0;
     geometry.zoomedLaneExtra = 0;
     // Another track chosen since (by the keyboard, say): the zoom is the track's again.
     if (zoomLane_ && zoomLane_->first != geometry.selection.track)
         zoomLane_.reset();
-    if (!zoomLane_ || !geometry.autoZoom || !root.automationLanesExpanded(zoomLane_->first))
+    if (!zoomLane_)
         return;
-    for (const auto &lane : root.additionalAutomationLanes(zoomLane_->first))
-        if (lane.target == zoomLane_->second) {
-            geometry.zoomedLaneTrack = zoomLane_->first;
-            geometry.zoomedLaneExtra = geometry.zoomHeight - lane.height;
-            return;
-        }
+    // The lane gone from sight (Automation Mode off, its track's lanes hidden or folded, the lane
+    // removed) is chosen no longer: shown again later, it does not take the zoom back.
+    const auto &lanes = root.additionalAutomationLanes(zoomLane_->first);
+    const auto lane = std::find_if(lanes.begin(), lanes.end(),
+                                   [&](const auto &candidate) { return candidate.target == zoomLane_->second; });
+    if (!root.automationLanesExpanded(zoomLane_->first) || geometry.foldedTracks.contains(zoomLane_->first) ||
+        lane == lanes.end()) {
+        zoomLane_.reset();
+        return;
+    }
+    if (!geometry.autoZoom)
+        return;
+    geometry.zoomedLaneTrack = zoomLane_->first;
+    geometry.zoomedLaneExtra = geometry.zoomHeight - lane->height;
+}
+bool ArrangementView::reveal(std::int64_t track, bool fully) {
+    syncLaneZoom();
+    return geometry.reveal(reader(), track, fully);
 }
 void ArrangementView::toggleFold(std::int64_t track) {
     if (!tree_.isGroup(track)) {
@@ -1815,8 +1844,21 @@ bool ArrangementView::follow(std::int64_t tick, bool page) noexcept {
     geometry.left = left;
     return true;
 }
-void ArrangementView::dragTrackHeight(std::int64_t track, int height, bool all) {
+int ArrangementView::dragTrackHeight(std::int64_t track, int height, bool all) {
     geometry.resizeTrack(track, height, all);
+    frame(true);
+    if (root.mixer.isVisible()) {
+        root.mixer.frame(true);
+        root.mixer.repaint();
+    }
+    // A folded zoomed track the drag unfolded stands at the zoom size, not where the mouse is.
+    if (geometry.foldedTracks.contains(track) || !geometry.shown(track))
+        return 0;
+    return geometry.heightFor(track) -
+           std::clamp(height, ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
+}
+void ArrangementView::dragZoomedLane(int height) {
+    geometry.resizeZoomedLane(height);
     frame(true);
     if (root.mixer.isVisible()) {
         root.mixer.frame(true);
@@ -1868,11 +1910,25 @@ bool ArrangementView::command(int id) {
         fit(false);
         return true;
     case AppCommands::OptimizeHeight: {
+        // Live's H fits "all tracks into the current height" (manual 6.1). With Auto-zoom on, the
+        // zoomed track keeps the zoom size and is counted: the others share what it leaves, and the
+        // zoom size gives way when it leaves them less than their smallest (alone, it fills them).
         int count = 0;
         for (const auto &t : reader().tracks())
             if (geometry.shown(t->id))
                 ++count;
-        geometry.resizeTrack(0, canvas.getHeight() / std::max(1, count), true);
+        const int lanes = canvas.getHeight();
+        if (const auto zoomed = geometry.zoomedTrack();
+            zoomed != 0 && geometry.shown(zoomed) && !geometry.foldedTracks.contains(zoomed) && count > 0) {
+            const int others = count - 1;
+            const int room = lanes - others * ArrangementGeometry::kMinTrackHeight;
+            geometry.zoomHeight = std::clamp(others > 0 ? std::min(geometry.zoomHeight, room) : lanes,
+                                             ArrangementGeometry::kMinTrackHeight, ArrangementGeometry::kMaxTrackHeight);
+            if (others > 0)
+                geometry.resizeTrack(0, (lanes - geometry.zoomHeight) / others, true);
+        } else {
+            geometry.resizeTrack(0, lanes / std::max(1, count), true);
+        }
         geometry.scrollY = 0;
         break;
     }
@@ -1920,13 +1976,17 @@ bool ArrangementView::command(int id) {
         syncLaneZoom();
         break;
     case AppCommands::GrowTracks:
-    case AppCommands::ShrinkTracks:
+    case AppCommands::ShrinkTracks: {
         // Alt/Option + and - (§42.16): the selected track, or, with a time selection, every
         // track with selected content, as Alt+wheel. The step is provisional: Live's is to
-        // be measured.
-        geometry.wheelHeight(reader(), geometry.selection.track,
-                             id == AppCommands::GrowTracks ? kHeightStep : -kHeightStep);
+        // be measured. A zoomed automation lane chosen is what is selected: it takes the step.
+        const int step = id == AppCommands::GrowTracks ? kHeightStep : -kHeightStep;
+        if (zoomedLaneSpan() && geometry.zoomedLaneTrack == geometry.selection.track)
+            geometry.resizeZoomedLane(geometry.zoomHeight + step);
+        else
+            geometry.wheelHeight(reader(), geometry.selection.track, step);
         break;
+    }
     default:
         return false;
     }
@@ -1948,11 +2008,14 @@ void ArrangementView::showInsertMarkerAt(std::int64_t tick) {
 std::int64_t ArrangementView::playStart() const {
     const auto &sel = geometry.selection;
     std::optional<std::int64_t> earliest;
+    // Only clips in sight: one picked on a track a folded group or the project view now hides is not
+    // where Play starts.
     if (sel.clip != 0 || !sel.pickedClips.empty())
         for (const auto &t : reader().tracks())
-            for (const auto &c : t->clips)
-                if (c && geometry.clipSelected(c->id))
-                    earliest = std::min(earliest.value_or(c->posTicks), c->posTicks);
+            if (geometry.shown(t->id))
+                for (const auto &c : t->clips)
+                    if (c && geometry.clipSelected(c->id))
+                        earliest = std::min(earliest.value_or(c->posTicks), c->posTicks);
     if (earliest)
         return *earliest;
     return sel.start != sel.end ? std::min(sel.start, sel.end) : sel.insert;
@@ -2022,6 +2085,7 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
             geometry.selection.pickedClips.clear();
             geometry.selection.start = c->posTicks;
             geometry.selection.end = c->posTicks + c->lengthTicks;
+            locate(); // the stopped transport's readout follows, as a click on the clip moves it
             changed();
             return;
         }
@@ -3777,7 +3841,7 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
             }
             if (unfolded)
                 safe->applyView();
-            if (safe->geometry.reveal(safe->reader(), track) || unfolded)
+            if (safe->reveal(track) || unfolded)
                 safe->changed();
             if (safe && !safe->headers.beginRename(track, false))
                 safe->root.say("That track is gone.");
@@ -4508,6 +4572,8 @@ void ArrangementView::mouseWheelMove(const juce::MouseEvent &e, const juce::Mous
     } else if (e.mods.isAltDown()) {
         if (const auto *track = geometry.trackAt(reader(), inLanes.y))
             geometry.wheelHeight(reader(), track->id, static_cast<int>(w.deltaY * 100));
+        else if (const auto lane = zoomedLaneSpan(); lane && lane->contains(inLanes.y))
+            geometry.resizeZoomedLane(geometry.zoomHeight + static_cast<int>(w.deltaY * 100));
     } else if (e.mods.isShiftDown()) {
         const float delta = shiftedWheelDelta(w);
         geometry.pan(-static_cast<double>(delta) * 300.);
@@ -4534,6 +4600,11 @@ void ArrangementView::mouseMagnify(const juce::MouseEvent &e, float factor) {
                                            static_cast<double>(ArrangementGeometry::kMinTrackHeight),
                                            static_cast<double>(ArrangementGeometry::kMaxTrackHeight));
             geometry.resizeTrack(track->id, static_cast<int>(std::lround(height)));
+        } else if (const auto lane = zoomedLaneSpan(); lane && lane->contains(inLanes.y)) {
+            const auto height = std::clamp(static_cast<double>(geometry.zoomHeight) * factor,
+                                           static_cast<double>(ArrangementGeometry::kMinTrackHeight),
+                                           static_cast<double>(ArrangementGeometry::kMaxTrackHeight));
+            geometry.resizeZoomedLane(static_cast<int>(std::lround(height)));
         } else {
             return;
         }
@@ -5184,10 +5255,15 @@ bool TrackHeaderList::focusSelected() {
         return false;
     // Esc only moves the keyboard to the selected track's title: the selection (time, clips, loop,
     // locator, meter) stays as it was (the director, 2 December).
-    view.geometry.reveal(view.reader(), selection.track);
+    view.reveal(selection.track);
     view.changed();
     keyboardFocus_ = true;
+    // Already holding the focus from a click, the titles get no focus change to show the panel mark
+    // by: the keyboard moved it here all the same.
+    const bool hadFocus = hasKeyboardFocus(false);
     focusIfShowing(*this);
+    if (hadFocus)
+        view.root.keyboardMovedFocus();
     repaint();
     return true;
 }
@@ -5261,6 +5337,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     const bool split = at < rows.size() && onResizeEdge(e.y - top, view.geometry.heightFor(rows[at].track->id), anchored);
     foldPressed_ = false;
     resizeId = moveId_ = 0;
+    resizeLane_ = false;
     moving_ = false;
     selectOnUp_ = 0;
     if (at < rows.size()) {
@@ -5269,6 +5346,17 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         const auto depth = row.place.depth;
         const int height = view.geometry.heightFor(track);
         if (int laneTop = top + height; e.y >= laneTop) {
+            // The zoomed lane's split line resizes it, as a track's: the drag sets the zoom size.
+            if (const auto zoomed = view.zoomedLane(); zoomed && zoomed->first == track && !popup && !repeated &&
+                                                       e.mods.isLeftButtonDown())
+                if (const auto span = view.zoomedLaneSpan();
+                    span && onResizeEdge(e.y - span->getStart(), span->getLength(), false)) {
+                    focusIfShowing(*this);
+                    view.selectAutomationLane(track, zoomed->second);
+                    resizeLane_ = true;
+                    initialHeight = view.geometry.zoomHeight;
+                    return;
+                }
             for (const auto &lane : view.root.additionalAutomationLanes(track)) {
                 const int laneHeight = view.laneHeight(track, lane.target, lane.height);
                 if (e.y < laneTop + laneHeight) {
@@ -5292,6 +5380,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                         const auto target = lane.target;
                         view.root.removeAutomationLane(track, target);
                     } else if (!repeated) {
+                        focusIfShowing(*this);
                         view.selectAutomationLane(track, lane.target);
                     }
                     return;
@@ -5408,7 +5497,9 @@ void TrackHeaderList::mouseMove(const juce::MouseEvent &e) {
     const auto at = view.geometry.rowAt(view.reader(), e.y, &top);
     const bool split = at < rows.size() && onResizeEdge(e.y - top, view.geometry.heightFor(rows[at].track->id),
                                                         rows[at].place.foot());
-    setMouseCursor(split ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+    const auto lane = view.zoomedLaneSpan();
+    const bool laneSplit = lane && onResizeEdge(e.y - lane->getStart(), lane->getLength(), false);
+    setMouseCursor(split || laneSplit ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
 }
 TrackHeaderList::Drop TrackHeaderList::returnDropAt(int y) const {
     const auto &reader = view.reader();
@@ -5578,9 +5669,12 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
     // A resize or a move starts only once the pointer has moved past the shared drag threshold.
     pressMoved_ = pressMoved_ || movedPastSlop(e);
-    if (resizeId && pressMoved_) {
+    if (resizeLane_) {
+        if (pressMoved_)
+            view.dragZoomedLane(initialHeight + e.getDistanceFromDragStartY());
+    } else if (resizeId && pressMoved_) {
         const int dy = e.getDistanceFromDragStartY();
-        view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
     } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
@@ -5599,6 +5693,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     const auto dragged = moveId_;
     const bool moved = moving_;
     resizeId = moveId_ = 0;
+    resizeLane_ = false;
     moving_ = false;
     if (const auto selected = std::exchange(selectOnUp_, 0); selected != 0 && !moved) {
         view.geometry.selection.track = selected;
@@ -8464,8 +8559,7 @@ void ArrangementCanvas::paintClipVolumeCurve(juce::Graphics &g, const engine::Cl
     const auto points = volumeCurveOf(clip);
     const float unity = top + (bottom - top) * .35f;
     const auto bounds = g.getClipBounds();
-    const int from = std::max(bounds.getX(), static_cast<int>(std::floor(left)));
-    const int to = std::min(bounds.getRight(), static_cast<int>(std::ceil(right)));
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, bounds.getX(), bounds.getRight());
     juce::Path line;
     std::optional<double> prior;
     for (int x = from; x < to; ++x) {
@@ -8520,8 +8614,8 @@ double ArrangementCanvas::CurveView::db(float at) const {
     return gain <= 0. ? clip_volume::kMinDb : std::max(clip_volume::kMinDb, 20. * std::log10(gain));
 }
 std::optional<double> ArrangementCanvas::CurveView::frameAt(float x) const {
-    const auto column = static_cast<std::ptrdiff_t>(std::floor(x)) - from;
-    if (column < 0 || column >= static_cast<std::ptrdiff_t>(frames.size()))
+    const double column = std::floor(static_cast<double>(x)) - from;
+    if (!(column >= 0. && column < static_cast<double>(frames.size())))
         return std::nullopt;
     return frames[static_cast<std::size_t>(column)];
 }
@@ -8544,9 +8638,10 @@ std::vector<float> ArrangementCanvas::CurveView::xsOf(double frame) const {
 int ArrangementCanvas::CurveView::passAt(float x) const {
     if (wraps.empty())
         return 0;
-    const auto column = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(std::floor(x)) - from, 0,
-                                                   static_cast<std::ptrdiff_t>(wraps.size()) - 1);
-    return static_cast<int>(std::count(wraps.begin(), wraps.begin() + column + 1, true));
+    const double column = std::floor(static_cast<double>(x)) - from;
+    const auto lastColumn = static_cast<double>(wraps.size() - 1);
+    const auto at = static_cast<std::ptrdiff_t>(std::min(lastColumn, std::max(0., column)));
+    return static_cast<int>(std::count(wraps.begin(), wraps.begin() + at + 1, true));
 }
 std::vector<float> ArrangementCanvas::CurveView::xsOfSorted(std::span<const std::uint64_t> sortedFrames) const {
     std::vector<float> out;
@@ -8577,9 +8672,9 @@ std::optional<ArrangementCanvas::CurveView> ArrangementCanvas::curveView(const e
     out.top = top;
     out.bottom = bottom;
     out.unity = top + (bottom - top) * .35f;
-    out.from = std::max(0, static_cast<int>(std::floor(left)));
-    const int to = std::min(getWidth(), static_cast<int>(std::ceil(right)));
-    for (int x = out.from; x < to; ++x) {
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, getWidth());
+    out.from = from;
+    for (int x = from; x < to; ++x) {
         const auto frame = source.frameAt(view.geometry.tick(static_cast<float>(x) + .5f));
         // A loop's wrap starts a new pass, as the painted line does.
         const auto *prior = out.frames.empty() ? nullptr : &out.frames.back();
@@ -9536,8 +9631,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * view.waveformZoomScale() : 0.f;
     const auto waveColour = look::ink.withAlpha(clip.muted ? 0.4f : 0.85f);
     g.setColour(waveColour);
-    const int from = std::max(0, static_cast<int>(std::floor(left))),
-              to = std::min(getWidth(), static_cast<int>(std::ceil(right)));
+    const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, getWidth());
     const auto curve = volumeCurveOf(clip); // a gesture's points while one is in hand: the sound as it will be
     if (!clip.loopEnabled && curve.empty()) {
         paintPeakColumns(g, *peaks, from, to, top, bottom, finest->channels, {},
@@ -10001,6 +10095,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                         grabTicks_ = view.geometry.tick(e.x) - c->posTicks;
                         pressedAt_ = e.getPosition();
                     }
+                    view.locate(); // the readout follows the earliest clip picked, as a plain click's
                     view.changed();
                     return;
                 }
@@ -10092,7 +10187,10 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
                     track = t->id;
                     return c.get();
                 }
-                if (x >= right && x < right + kClipEdge / 2)
+                // Just past its right edge, its length; below the bar of a clip showing its curve, as
+                // inside, nothing.
+                if (x >= right && x < right + kClipEdge / 2 &&
+                    !(y >= top + 1 + kClipBarHeight && clipVolumeCurveVisible(c->id)))
                     outside = c.get();
             }
             if (outside) {
@@ -10650,6 +10748,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             // Ctrl/Cmd+click on a picked clip's bar, without a drag: it is let go.
             auto &picked = sel.pickedClips;
             picked.erase(std::remove(picked.begin(), picked.end(), toggleOnUp_), picked.end());
+            view.locate();
         }
         selectOnUp_ = false;
         toggleOnUp_ = 0;
@@ -11617,7 +11716,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
             sel.toTrack = far == sel.track ? 0 : far;
             sel.clip = 0;
             sel.pickedClips.clear();
-            view.geometry.reveal(view.reader(), far);
+            view.reveal(far);
             view.changed();
             announce(view.root.selectionText());
             return true;
@@ -11627,7 +11726,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         sel.picked.clear();
         sel.clip = 0;
         sel.pickedClips.clear();
-        view.geometry.reveal(view.reader(), sel.track);
+        view.reveal(sel.track);
         view.changed();
         return true;
     }

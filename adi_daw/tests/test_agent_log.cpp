@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -125,9 +124,8 @@ int createLockAsChild(const fs::path& directory, std::string_view startMicros) {
     }
     const auto attempt = adi::control::detail::lockPrivateFile(directory / "contended.sqlite", true);
     if (attempt.lock || attempt.busy) return 0;
-    const int error = errno;
-    std::printf("the lock could not be opened: errno %d (%s)\n", error,
-                std::generic_category().message(error).c_str());
+    std::printf("the lock could not be opened: %s error %d (%s)\n", attempt.error.category().name(),
+                attempt.error.value(), attempt.error.message().c_str());
     std::fflush(stdout);
     return 3;
 }
@@ -213,6 +211,17 @@ void testPrivateFiles() {
         if (entry.path().extension() == ".sqlite") database = entry.path();
     check(!database.empty(), "find the single log database");
     if (database.empty()) return;
+
+    const auto missingLock = directory / "missing.sqlite";
+    const auto missing = detail::lockPrivateFile(missingLock, false);
+    check(!missing.lock && !missing.busy && missing.error == std::errc::no_such_file_or_directory,
+          "a missing sibling lock returns its native open error");
+#if defined(_WIN32)
+    const auto waiting = detail::waitForPrivateFileLock(missingLock, false, std::chrono::seconds(1));
+    check(!waiting.lock && !waiting.busy && waiting.error == missing.error &&
+              waiting.error.category() == std::system_category(),
+          "the Windows lock wait preserves the same native open error");
+#endif
 
 #if !defined(_WIN32)
     const auto privateMode = [](const fs::path& path) {

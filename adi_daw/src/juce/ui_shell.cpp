@@ -1691,7 +1691,9 @@ void StatusBar::mouseDown(const juce::MouseEvent &e) {
     selectorDragged_ = false;
 }
 void StatusBar::mouseDrag(const juce::MouseEvent &e) {
-    if (e.eventComponent != &clipToggle || !root_.state().clipView)
+    // The docked Mix View hides the Clip View: there the selector is only a button back to it.
+    const auto &state = root_.state();
+    if (e.eventComponent != &clipToggle || !state.clipView || (state.mixView && !state.mixViewDetached))
         return;
     const auto at = e.getPosition();
     if (!selectorDragged_ && !movedPastSlop(e))
@@ -2221,7 +2223,7 @@ void AdiRootComponent::frame() noexcept {
         arrangement.applyView();
         // A newly inserted track brought into sight above the foot, now that the rows hold it.
         if (arrangement.revealTrack != 0) {
-            arrangement.geometry.reveal(reader(), arrangement.revealTrack);
+            arrangement.reveal(arrangement.revealTrack);
             arrangement.revealTrack = 0;
         }
         // An open Undo History lists the step every edit, undo or redo made.
@@ -2276,6 +2278,10 @@ void AdiRootComponent::frame() noexcept {
         hover(target, target ? target->getLocalPoint(nullptr, mouse.getScreenPosition().roundToInt()) : juce::Point<int>{});
     }
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
+    if (infoResetDue_ && juce::Time::getCurrentTime() >= *infoResetDue_) {
+        infoResetDue_.reset();
+        resetInfoAnalyser();
+    }
     if (infoSpectrum.isVisible()) {
         const auto &analysis = mixViewPanel.analysis;
         const auto &settings = analysis.detail;
@@ -2296,7 +2302,7 @@ void AdiRootComponent::frame() noexcept {
     const auto selectedTrack = session_.selection().track;
     if (arrangement.isVisible()) {
         if (const auto track = std::exchange(revealInLanes_, 0); track != 0 && track == selectedTrack &&
-            arrangement.geometry.reveal(reader(), track, false))
+            arrangement.reveal(track, false))
             dirty_.mark(DirtySet::Layout);
     }
     lastDrain_ = dirty_.drain();
@@ -2724,6 +2730,8 @@ void AdiRootComponent::applyInfoAnalyserMode() {
 void AdiRootComponent::mouseDown(const juce::MouseEvent &e) {
     const bool inInfo = infoArea_.contains(e.getPosition());
     infoPressed_ = inInfo && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+    if (inInfo && e.getNumberOfClicks() > 1)
+        infoResetDue_.reset(); // the second press of a double-click: its first click resets nothing
     if (!inInfo || !e.mods.isPopupMenu()) return;
     juce::PopupMenu menu;
     constexpr std::array choices{
@@ -2760,13 +2768,16 @@ void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
     // Analysis tab (a double-click does); it starts the box's picture again: its history (the
     // spectrogram's columns, the filled spectrum's held maximum, the scope's capture), the pointer's
     // reading, and a freeze. Its renderer, scale, palette and slope are settings and stay.
+    // The reset waits until a second press could no longer make this click a double-click's first.
     if (std::exchange(infoPressed_, false) && infoArea_.contains(e.getPosition()) && !movedPastSlop(e) &&
         e.getNumberOfClicks() == 1)
-        resetInfoAnalyser();
+        infoResetDue_ = e.mouseDownTime + juce::RelativeTime::milliseconds(juce::MouseEvent::getDoubleClickTimeout());
 }
 void AdiRootComponent::mouseDoubleClick(const juce::MouseEvent &e) {
-    if (infoArea_.contains(e.getPosition()) && !e.mods.isPopupMenu() &&
-        (state_.mixView || setMixView(true, state_.mixViewDetached)))
+    if (!infoArea_.contains(e.getPosition()) || e.mods.isPopupMenu())
+        return;
+    infoResetDue_.reset(); // a double-click only opens the Analysis tab
+    if (state_.mixView || setMixView(true, state_.mixViewDetached))
         chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
 }
 void AdiRootComponent::resetInfoAnalyser() {
@@ -5188,6 +5199,7 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
                     sel.pickedClips.clear();
                     sel.start = c->posTicks;
                     sel.end = c->posTicks + c->lengthTicks;
+                    arrangement.locate(); // the stopped transport's readout, as a click moves it
                     publishSelection();
                     return;
                 }
@@ -5571,8 +5583,16 @@ bool AdiRootComponent::toggleRecord(bool alternate) {
         setRecordPending(true);
         return true;
     }
-    return requestArrangementRecording(rolling ? timelineTick() : arrangement.geometry.selection.insert, rolling) ||
+    return requestArrangementRecording(rolling ? timelineTick() : playStartTick(), rolling) ||
            recordingPermissionPending_;
+}
+std::int64_t AdiRootComponent::playStartTick() const {
+    // A selected clip's start, a time selection's, or the insert marker; a song start set overrules them
+    // (Live 12 manual 6.6: Set Song Start Time Here "overrules the default behavior, which triggers
+    // playback at the insert marker or active time selection").
+    const auto tick = arrangement.playStart();
+    const auto current = view_.current();
+    return current ? current->transport.songStartTicks.value_or(tick) : tick;
 }
 bool AdiRootComponent::prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry) {
     if (!prepareRecordingInput)
@@ -7171,7 +7191,7 @@ bool AdiRootComponent::focusView(int id) {
         if (!showClipView())
             return false;
         if (clipView.details() == nullptr)
-            focusIfShowing(clipView);
+            clipView.focusPanel();
         else if (clipView.midi())
             focusIfShowing(clipView.envelopesShown() ? static_cast<juce::Component &>(clipView.envelopes)
                                                      : static_cast<juce::Component &>(clipView.notes));
@@ -7182,7 +7202,7 @@ bool AdiRootComponent::focusView(int id) {
         if (!showClipView())
             return false;
         clipView.foldPanels(false);
-        focusIfShowing(clipView);
+        clipView.focusPanel();
         return true;
     case AppCommands::FocusDeviceView:
         if (!state_.docked && !command(AppCommands::ToggleDeviceView))
@@ -7385,8 +7405,8 @@ bool AdiRootComponent::command(int id) {
                 stopRecording();
         }
         if (fromMarker && recordPending_) {
-            // The Record command starts at the normal recording point with the saved Count-In.
-            if (requestArrangementRecording(arrangement.geometry.selection.insert, false))
+            // The Record command starts where Play would, with the saved Count-In.
+            if (requestArrangementRecording(playStartTick(), false))
                 break;
             if (recordingPermissionPending_)
                 return true;
@@ -7412,12 +7432,8 @@ bool AdiRootComponent::command(int id) {
             recordStartRefused = true;
             setRecordPending(false);
         }
-        if (fromMarker) {
-            auto tick = arrangement.playStart(); // a selected clip's start, a time selection's, or the marker
-            if (const auto current = view_.current())
-                tick = current->transport.songStartTicks.value_or(tick);
-            locate(tick);
-        }
+        if (fromMarker)
+            locate(playStartTick());
         using Command = TransportMailbox::Command;
         if (!mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue))
             return fail("The transport could not accept the command.");

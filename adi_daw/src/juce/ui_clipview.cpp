@@ -4217,7 +4217,6 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
 
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
     setTitle("Clip View");
-    setWantsKeyboardFocus(true);
     setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
     labels_.reserve(24); // Holds the audio panel's labels through its first paint.
@@ -4266,6 +4265,15 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     editor_.onFocusLost = [this] { closeEditor(); };
 }
 ClipViewPanel::~ClipViewPanel() = default;
+
+void ClipViewPanel::focusPanel() {
+    // Navigate can focus the panel itself for its title menu. Tab visits the controls and editor.
+    const SafePointer<ClipViewPanel> safe(this);
+    setWantsKeyboardFocus(true);
+    focusIfShowing(*this);
+    if (safe)
+        safe->setWantsKeyboardFocus(false);
+}
 
 void ClipViewPanel::layoutValueFields() {
     for (std::size_t i = 1; i < valueFields_.size(); ++i)
@@ -7120,15 +7128,18 @@ ClipViewResizer::ClipViewResizer(AdiRootComponent &r) : root(r) {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
     setTitle("Clip View height");
 }
-void ClipViewResizer::mouseDown(const juce::MouseEvent &) {
-    // With the detail views closed this edge only answers a double-click.
-    held = root.state().clipView;
+void ClipViewResizer::mouseDown(const juce::MouseEvent &e) {
+    // With the detail views closed this edge only answers a double-click; the left button drags it.
+    held = root.state().clipView && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+    moved = closing = false;
     start = root.clipArea().getHeight();
     stored = root.state().clipViewHeight;
-    closing = false;
 }
 void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
-    if (!held)
+    // A drag begins past the shared slop: a click's slip, or the first click of a double-click,
+    // resizes nothing.
+    moved = moved || (held && movedPastSlop(e));
+    if (!moved)
         return;
     // Dragged to the very bottom of the window, past the Device View when it is open below, the view
     // closes when the mouse is let go; until then it stops at its floor.
@@ -7136,18 +7147,23 @@ void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
     root.resizeClipView(start - e.getDistanceFromDragStartY());
 }
 void ClipViewResizer::mouseUp(const juce::MouseEvent &) {
-    if (!std::exchange(held, false))
-        return;
-    if (std::exchange(closing, false) && root.state().clipView) {
-        // Opened again, it has the height it had before the drag, not its floor.
+    held = false;
+    const bool closeNow = std::exchange(closing, false);
+    if (!std::exchange(moved, false))
+        return; // a click: nothing changed, nothing to keep
+    if (closeNow && root.state().clipView) {
+        // Opened again, it has the height it had before the drag, not its floor. Refused (the window's
+        // state could not be kept), it stays open at that height.
         root.state().clipViewHeight = stored;
-        root.setDetailViews(false, root.state().docked);
+        if (!root.setDetailViews(false, root.state().docked))
+            root.resizeClipView(stored);
     } else {
         root.persist();
     }
 }
-void ClipViewResizer::mouseDoubleClick(const juce::MouseEvent &) {
-    held = closing = false;
-    root.toggleDetailRow();
+void ClipViewResizer::mouseDoubleClick(const juce::MouseEvent &e) {
+    held = closing = moved = false;
+    if (!e.mods.isPopupMenu())
+        root.toggleDetailRow();
 }
 } // namespace adi::ui

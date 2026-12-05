@@ -936,7 +936,10 @@ void reportedDeviceLatency(const std::filesystem::path &dir) {
 void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     struct IdleProbe final : SurfaceKnobs {
         explicit IdleProbe(engine::EventFlow flow) : SurfaceKnobs(0, flow) {}
+        // It stands in for the CLAP plug-ins the song names: only hosted plug-ins are woken (ADR-0278 d17).
+        const device::DeviceIdentity &identity() const noexcept override { return hosted; }
         std::int64_t tailSamples() const noexcept override { return 0; }
+        device::DeviceIdentity hosted{"clap", "idle.instrument", "Idle synth", "ADI", "1.0"};
         void process(const engine::NodeIo &io) noexcept override {
             ++calls;
             device::passThrough(io);
@@ -997,6 +1000,12 @@ void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
         io.streamTimeSamples += io.frames;
         return std::array{first->calls - was[0], second->calls - was[1], effect->calls - was[2]};
     };
+    // A hosted plug-in sleeps only after its output has been quiet for the hold (ADR-0278 d17: 30 seconds).
+    const auto settle = [&] {
+        for (int i = 0; i < 48000 * 31 / frames; ++i)
+            (void)block();
+    };
+    settle();
     check(block() == std::array{0, 0, 0}, "idle instrument: unselected and unarmed zero-tail devices sleep");
     const auto published = doc->session().graph().stats().published;
     const auto ops = OpJournal(doc->store()).count();
@@ -1014,9 +1023,12 @@ void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     check(armSecond(true) && block() == std::array{1, 1, 0},
           "idle instrument: an explicitly armed synth runs even when a different track is selected");
     selection.track = 0;
-    check(doc->sessionState().select(selection, error) && block() == std::array{0, 1, 0},
-          "idle instrument: deselection lets the unarmed synth sleep");
-    check(armSecond(false) && block() == std::array{0, 0, 0},
+    const bool deselected = doc->sessionState().select(selection, error);
+    settle();
+    check(deselected && block() == std::array{0, 1, 0}, "idle instrument: deselection lets the unarmed synth sleep");
+    const bool disarmed = armSecond(false);
+    settle();
+    check(disarmed && block() == std::array{0, 0, 0},
           "idle instrument: releasing the last protection lets both synths sleep");
     doc->sessionState().restore({{"selection", {{"track", 2}}}});
     check(block() == std::array{1, 0, 0} &&
@@ -1033,7 +1045,8 @@ void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     second = dynamic_cast<IdleProbe *>(doc->session().instanceFor(21));
     effect = dynamic_cast<IdleProbe *>(doc->session().instanceFor(22));
     io.streamTimeSamples = 0;
-    check(first && second && effect && block() == std::array{1, 0, 0},
+    // The other two are hosted and start awake until their quiet hold passes; only the selected synth is asserted.
+    check(first && second && effect && block()[0] == 1,
           "idle instrument: the restored track is awake from the first callback");
     doc->release();
 }

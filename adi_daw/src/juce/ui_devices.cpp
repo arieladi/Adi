@@ -4053,25 +4053,37 @@ DockResizer::DockResizer(AdiRootComponent &r) : root(r) {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
     setTitle("Device View height");
 }
-void DockResizer::mouseDown(const juce::MouseEvent &) {
+void DockResizer::mouseDown(const juce::MouseEvent &e) {
+    // Only the left button drags the edge (ClipViewResizer).
+    held = root.state().docked && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+    moved = closing = false;
     start = root.state().deviceHeight;
-    closing = false;
 }
 void DockResizer::mouseDrag(const juce::MouseEvent &e) {
+    // A drag begins past the shared slop, so a click or a double-click resizes nothing.
+    moved = moved || (held && movedPastSlop(e));
+    if (!moved)
+        return;
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - ClipViewResizer::kCloseReach;
     root.resizeDevices(start - e.getDistanceFromDragStartY());
 }
 void DockResizer::mouseUp(const juce::MouseEvent &) {
-    if (std::exchange(closing, false) && root.state().docked) {
+    held = false;
+    const bool closeNow = std::exchange(closing, false);
+    if (!std::exchange(moved, false))
+        return; // a click: nothing changed, nothing to keep
+    if (closeNow && root.state().docked) {
+        // Refused (the window's state could not be kept), it stays open at the height it had.
         root.state().setDeviceHeight(start);
-        root.setDetailViews(root.state().clipView, false);
+        if (!root.setDetailViews(root.state().clipView, false))
+            root.resizeDevices(start);
     } else {
         root.persist();
     }
 }
-void DockResizer::mouseDoubleClick(const juce::MouseEvent &) {
-    closing = false;
-    if (!root.state().clipView)
+void DockResizer::mouseDoubleClick(const juce::MouseEvent &e) {
+    held = closing = moved = false;
+    if (!e.mods.isPopupMenu() && !root.state().clipView)
         root.toggleDetailRow();
 }
 } // namespace adi::ui

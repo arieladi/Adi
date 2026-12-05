@@ -554,6 +554,10 @@ class AdiRootComponent final : public juce::Component,
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     void resetInfoAnalyser();
+    // The panel mark (SC-91) shows only after the keyboard moved the focus: Tab, Esc, the Navigate
+    // menu's focus commands and their keys. Any mouse press in the window hides it until the keyboard
+    // moves the focus again, as the track titles' frame (the director, 4 December).
+    bool keyboardMovedFocus();
     bool keyPressed(const juce::KeyPress &) override;
     // The ★ Reference's key comes up: a hold ends (ADR-0209 d9). A latching key comes up: a hold
     // of 500 ms or more goes back (Live 42.25).
@@ -1268,6 +1272,9 @@ class AdiRootComponent final : public juce::Component,
     void setRecordingPermissionPending(bool pending);
     bool prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry);
     bool requestArrangementRecording(std::int64_t takeStart, bool rolling);
+    // Where Play starts from stopped (ArrangementView::playStart, or a song start set), and so where
+    // a Record from stopped starts: Live's Record starts playback as Play would (manual 19.3.1).
+    std::int64_t playStartTick() const;
     bool deleteTrack();
     // Transport edits leave Follow running and re-read the session after commit (afterEdit).
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
@@ -1275,10 +1282,6 @@ class AdiRootComponent final : public juce::Component,
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
     bool edited(const SubmitResult &);
     bool focusView(int);
-    // The panel mark (SC-91) shows only after the keyboard moved the focus: Tab, Esc, the Navigate
-    // menu's focus commands and their keys. Any mouse press in the window hides it until the keyboard
-    // moves the focus again, as the track titles' frame (the director, 4 December).
-    bool keyboardMovedFocus();
     bool keyboardFocusMark_ = false;
     struct FocusMarkClicks final : juce::MouseListener {
         explicit FocusMarkClicks(AdiRootComponent &r) : root(r) {}
@@ -1340,6 +1343,9 @@ class AdiRootComponent final : public juce::Component,
     void layoutAdditionalAutomationLanes();
     bool infoShown_ = true;
     bool infoPressed_ = false;
+    // A click on the Info box resets it once no double-click can follow: the first click of a
+    // double-click, which opens the Analysis tab, leaves the box as it was (frame() runs the reset).
+    std::optional<juce::Time> infoResetDue_;
     DensityId appliedDensity_ = DensityId::Compact;
     void applyInfoAnalyserMode();
     std::int64_t position_ = 0;

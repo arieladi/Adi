@@ -222,23 +222,39 @@ struct ArrangementGeometry {
         return base + std::max(0, it->second) + (id == zoomedLaneTrack && autoZoom ? zoomedLaneExtra : 0);
     }
     // `next` is a height as shown. The track auto-zoom enlarges takes it as the zoom size, which
-    // its own height and every other track's keep out of.
+    // its own height and every other track's keep out of. With `all` every track takes it (Live 12
+    // manual 6.9: "hold Alt while resizing a single track"), the zoom size too when the track
+    // resized is the zoomed one, so its edge follows the drag. A folded zoomed track that a drag
+    // unfolds comes back at the zoom size: the drag that unfolds it never shrinks it.
     void resizeTrack(std::int64_t id, int next, bool all = false) {
+        const bool zoomed = id != 0 && id == zoomedTrack();
         if (!all && foldedTracks.contains(id)) {
             if (next <= kMinTrackHeight)
                 return; // A drag that leaves the row folded keeps its expanded height.
             foldedTracks.erase(id);
+            if (zoomed)
+                return;
         }
         next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
-        if (!all && id != 0 && id == zoomedTrack()) {
+        if (zoomed) {
             zoomHeight = next;
-            return;
+            if (!all)
+                return;
         }
         if (all) {
             height = next;
             heights.clear();
         } else if (id)
             heights[id] = next;
+    }
+    // `next` is the zoomed automation lane's height as shown: it sets the zoom size, which the next
+    // selection takes, as resizing a zoomed track does. What the zoom adds to the lane's track
+    // follows at once; ArrangementView::syncLaneZoom keeps it after.
+    void resizeZoomedLane(int next) {
+        next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
+        if (zoomedLaneTrack != 0)
+            zoomedLaneExtra += next - zoomHeight;
+        zoomHeight = next;
     }
     // Whether the selection covers a track: a time selection across tracks covers every track from
     // `selection.track` to `selection.toTrack` in the lanes' order (Live 12 manual 6.9); otherwise
@@ -470,6 +486,16 @@ struct ArrangementGeometry {
     }
     // Offscreen positions can be farther away than an integer pixel can represent.
     double drawableX(std::int64_t tick) const noexcept { return std::clamp(x(tick), -1e7, 1e7); }
+    // The integer columns a span touches inside [begin, end). Clip before narrowing
+    // because a clip can cover billions of pixels at the closest zoom.
+    static std::pair<int, int> visibleColumns(double left, double right, int begin, int end) noexcept {
+        if (std::isnan(left) || std::isnan(right) || end <= begin)
+            return {begin, begin};
+        const auto bound = [begin, end](double x) {
+            return static_cast<int>(std::clamp(x, static_cast<double>(begin), static_cast<double>(end)));
+        };
+        return {bound(std::floor(left)), bound(std::ceil(right))};
+    }
     std::int64_t tick(double pixel) const noexcept {
         return static_cast<std::int64_t>(std::clamp(left + pixel / scale, 0., 1e9) *
                                          textproj::kPPQ);

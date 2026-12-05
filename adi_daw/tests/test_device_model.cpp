@@ -355,6 +355,25 @@ void testAnInstrumentConsumesAndBypassDoesNot() {
           "a missing plugin passes notes on, because we cannot know what it was");
 }
 
+void testHostedInstrumentWake() {
+    section("ADR-0278 d17 -- selected or armed instruments");
+    struct Format {
+        const char* name;
+        bool hosted;
+    };
+    constexpr Format formats[] = {{"internal", false}, {"clap", true}, {"vst3", true}};
+    for (const auto& format : formats) {
+        FakeDevice instrument(DeviceIdentity{format.name, "test", "Instrument", "ADI", "1.0"});
+        instrument.setFlow(engine::EventFlow::Consume);
+        DeviceNode node(instrument);
+        node.setInstrumentAwake(true);
+        check(node.suspensionInhibited() == format.hosted,
+              std::string(format.name) + " follows the hosted instrument wake rule");
+        node.setInstrumentAwake(false);
+        check(!node.suspensionInhibited(), std::string(format.name) + " can suspend when the wake flag is clear");
+    }
+}
+
 void testPrepareAndReleaseReachTheDevice() {
     section("prepare and release are forwarded");
     FakeDevice d({});
@@ -534,6 +553,7 @@ int main() {
     testBypassPassesAudioThrough();
     testPassThroughHonoursTheSegmentOffset();
     testAnInstrumentConsumesAndBypassDoesNot();
+    testHostedInstrumentWake();
     testPrepareAndReleaseReachTheDevice();
     testTheWidthReachesTheDevice();
     testMissingPluginIsStillADevice();

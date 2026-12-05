@@ -1690,7 +1690,7 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
         return;
     auto &view = panel_.root.arrangement;
     const int dy = e.getDistanceFromDragStartY();
-    view.dragTrackHeight(track_, resizeFrom_ + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+    resizeFrom_ += view.dragTrackHeight(track_, resizeFrom_ + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
 }
 void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     if (const auto drag = std::exchange(titleDrag_, std::nullopt)) {

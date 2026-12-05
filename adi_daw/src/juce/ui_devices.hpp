@@ -634,6 +634,7 @@ class DockResizer final : public juce::Component {
   private:
     AdiRootComponent &root;
     int start = 0;
-    bool closing = false;
+    // held: a left press on the docked view's edge; moved: past the shared slop (movedPastSlop).
+    bool closing = false, held = false, moved = false;
 };
 } // namespace adi::ui

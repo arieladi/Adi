@@ -518,6 +518,7 @@ class ClipViewPanel final : public juce::Component,
     void paint(juce::Graphics &) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress &) override;
+    void focusPanel();
     void focusGained(FocusChangeType) override { repaint(); }
     void focusLost(FocusChangeType) override { repaint(); }
     void mouseDown(const juce::MouseEvent &) override;
@@ -964,6 +965,7 @@ class ClipViewResizer final : public juce::Component {
   private:
     AdiRootComponent &root;
     int start = 0, stored = 0;
-    bool closing = false, held = false;
+    // held: a left press on the open view's edge; moved: past the shared slop (movedPastSlop).
+    bool closing = false, held = false, moved = false;
 };
 } // namespace adi::ui

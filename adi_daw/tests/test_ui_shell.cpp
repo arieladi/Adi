@@ -12010,25 +12010,52 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     // Its top edge: dragged up it grows, the arrangement giving way; dragged to the foot it closes.
     auto &resizer = root.clipResizer;
     const int before = root.clipArea().getHeight();
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -57.f}));
     resizer.mouseUp(pressAt(resizer, {100.f, -57.f}));
     check(root.clipArea().getHeight() == before + 60 && root.state().clipViewHeight == before + 60 &&
               ViewStateStore(*store).load("clip-view").clipViewHeight == before + 60,
           "dragging its top edge up grows it, and the height is kept");
+    // The review of PR #870: the right button drags nothing (it closed the view), a slip under the
+    // shared slop on a click, as on a double-click's first, changes no height, and a right
+    // double-click closes nothing.
+    {
+        const float foot = static_cast<float>(root.status.getY() - resizer.getY() + 2);
+        resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::rightButtonModifier));
+        resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, foot}, juce::ModifierKeys::rightButtonModifier));
+        resizer.mouseUp(pressAt(resizer, {100.f, foot}, juce::ModifierKeys::rightButtonModifier));
+        check(root.state().clipView && root.clipArea().getHeight() == before + 60,
+              "a right-button drag to the window's foot neither resizes nor closes the Clip View");
+        resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+        resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, 4.f}, juce::ModifierKeys::leftButtonModifier));
+        resizer.mouseUp(pressAt(resizer, {100.f, 4.f}));
+        check(root.clipArea().getHeight() == before + 60 && root.state().clipViewHeight == before + 60,
+              "a click with a one-pixel slip leaves the height as it was");
+        resizer.mouseDoubleClick(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::rightButtonModifier));
+        check(root.state().clipView && root.state().docked, "a right double-click on the edge closes nothing");
+        const int devices = root.state().deviceHeight;
+        root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}, juce::ModifierKeys::rightButtonModifier));
+        root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, -80.f}, juce::ModifierKeys::rightButtonModifier));
+        root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, -80.f}, juce::ModifierKeys::rightButtonModifier));
+        root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+        root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, 2.f}, juce::ModifierKeys::leftButtonModifier));
+        root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, 2.f}));
+        check(root.state().docked && root.state().deviceHeight == devices,
+              "the Device View's edge: a right-button drag and a one-pixel slip leave its height as it was");
+    }
     // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
     // Let go short of the window's foot it stays at its floor; at the very bottom of the window (Live,
     // manual 8), past the Device View below it, it closes.
     const int grown = before + 60;
     const float aboveFoot = static_cast<float>(root.status.getY() - ClipViewResizer::kCloseReach - 20 - resizer.getY());
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, aboveFoot}));
     resizer.mouseUp(pressAt(resizer, {100.f, aboveFoot}));
     check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor && root.state().docked,
           "let go above the window's foot it stays open at its floor");
     root.resizeClipView(grown);
     const float atFoot = static_cast<float>(root.status.getY() - resizer.getY() + 2);
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, atFoot}));
     check(root.state().clipView && root.clipArea().getHeight() == AdiRootComponent::kClipViewFloor,
           "dragged to the window's foot it stops at its floor while the mouse is held");
@@ -12051,7 +12078,7 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
               resizer.isVisible() && resizer.getY() > root.arrangement.getBottom() - 3 && resizer.getBottom() <= root.status.getY() &&
               !ViewStateStore(*store).load("clip-view").docked,
           "a double-click on the edge closes the Clip View and the Device View; the edge stays under the Arrangement");
-    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}));
+    resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -200.f}));
     resizer.mouseUp(pressAt(resizer, {100.f, -200.f}));
     check(!root.state().clipView && !root.state().docked, "closed, the edge is no handle to drag");
@@ -12067,7 +12094,7 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     check(!root.state().clipView && root.deviceArea() == deviceAlone, "and a double-click opens the Device View alone again");
     const float deviceFoot = static_cast<float>(root.status.getY() - root.dockResizer.getY() + 2);
     const int deviceStored = root.state().deviceHeight;
-    root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}));
+    root.dockResizer.mouseDown(pressAt(root.dockResizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     root.dockResizer.mouseDrag(dragAt(root.dockResizer, {100.f, 3.f}, {100.f, deviceFoot}));
     root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, deviceFoot}));
     check(!root.state().docked && root.state().deviceHeight == deviceStored,
@@ -12175,6 +12202,18 @@ void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &
     check(root.setMixView(true, false), "the Mix View for Alt");
     bar.clipToggle.clicked(juce::ModifierKeys(juce::ModifierKeys::altModifier));
     check(!root.state().mixView && root.state().clipView && root.state().docked, "Alt and the selector show both views");
+
+    // The review of PR #870: with the Clip View open behind the docked Mix View, a drag on its selector
+    // zooms nothing hidden and does not swallow the click that leads back.
+    check(root.setMixView(true, false) && root.state().clipView, "the Mix View over an open Clip View");
+    const juce::Point<float> selector{8.f, 8.f};
+    const juce::ModifierKeys leftDown(juce::ModifierKeys::leftButtonModifier);
+    bar.mouseDown(pressAt(bar.clipToggle, selector, leftDown));
+    bar.mouseDrag(dragAt(bar.clipToggle, selector, selector.translated(20.f, 0.f), leftDown));
+    bar.mouseUp(dragAt(bar.clipToggle, selector, selector.translated(20.f, 0.f)));
+    bar.clipToggle.clicked({});
+    check(!root.state().mixView && root.state().clipView,
+          "a drag on the Clip View Selector in the docked Mix View still leads back on release");
 }
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
@@ -15893,6 +15932,18 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
 
     auto &arrangement = root.arrangement;
     auto &selection = arrangement.geometry.selection;
+    const auto alt = juce::ModifierKeys::altModifier;
+    const auto tabbable = [&](juce::Component &control) {
+        const auto stops = root.createKeyboardFocusTraverser()->getAllComponents(&root);
+        return std::ranges::find(stops, &control) != stops.end();
+    };
+    arrangement.canvas.grabKeyboardFocus();
+    check(peer->handleKeyPress(juce::KeyPress('3', alt, 0)) && root.state().clipView &&
+              root.clipView.details() == nullptr && root.clipView.hasKeyboardFocus(false) &&
+              !tabbable(root.clipView),
+          "Alt+3 can focus an empty Clip View without making the empty panel a Tab stop");
+    check(root.command(AppCommands::ToggleClipView) && !root.state().clipView,
+          "close the empty Clip View before selecting a clip");
     std::vector<bool> headerMenus;
     arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *,
                                     const juce::PopupMenu &) { headerMenus.push_back(header); };
@@ -15914,7 +15965,6 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
 #endif
     headerMenus.clear();
 
-    const auto alt = juce::ModifierKeys::altModifier;
     check(peer->handleKeyPress(juce::KeyPress('8', alt, 0)) && root.clipView.hasKeyboardFocus(false) && root.state().clipView,
           "Alt+8 brings up Clip View and focuses its properties");
     root.frame();
@@ -15924,6 +15974,17 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
     check(peer->handleKeyPress(juce::KeyPress('p', alt | juce::ModifierKeys::shiftModifier, 0)) &&
               root.clipView.hasKeyboardFocus(false) && !root.clipView.panelsFolded(),
           "Alt+Shift+P unfolds the Clip View panels and moves focus from the editor");
+    check(!tabbable(root.clipView) && tabbable(root.clipView.notes),
+          "Tab traversal includes the Note Editor and skips its Clip View container");
+    const bool tabAlreadyEnabled = commands.tabMovesFocus();
+    if (!tabAlreadyEnabled)
+        root.command(AppCommands::TabMovesFocus);
+    auto *next = root.createKeyboardFocusTraverser()->getNextComponent(&root.clipView);
+    check(next != nullptr && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::tabKey)) &&
+              next->hasKeyboardFocus(false),
+          "Tab from explicitly focused Clip Panels reaches the next control");
+    if (!tabAlreadyEnabled)
+        root.command(AppCommands::TabMovesFocus);
 
     arrangement.canvas.grabKeyboardFocus();
     const auto insert = selection.insert;
@@ -20740,10 +20801,20 @@ void playFromSelection(AppCommands &commands, const std::filesystem::path &dir) 
     click({x(4 * bar), top(3)});
     check(sel.clip == 2 && playsFrom(3 * bar), "the clip on 2 MIDI plays from its start");
     click({x(2 * bar), top(2)}, juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::leftButtonModifier));
+    // The review of PR #870: the stopped readout follows the pick at once, as a plain click moves it.
+    mailbox.drain(driver);
+    check(geo.clipSelected(1) && geo.clipSelected(2) && std::llabs(driver.position() - samplesAt(bar)) <= 1,
+          "a Ctrl/Cmd+click picking an earlier clip moves the stopped transport to its start");
+    // A clip picked on a track out of sight (a folded group, the project view) is not where Play starts.
+    geo.hidden = {2};
+    check(root.arrangement.playStart() == 3 * bar, "a picked clip on a hidden track does not set where Play starts");
+    geo.hidden.clear();
     check(geo.clipSelected(1) && geo.clipSelected(2) && playsFrom(bar),
           "SC-508: several selected clips play from the earliest start");
-    // A clip chosen without the mouse (its accessible press) too.
+    // A clip chosen without the mouse (its accessible press) too, and the readout follows it.
     root.arrangement.selectClip(3, 2);
+    mailbox.drain(driver);
+    check(std::llabs(driver.position() - samplesAt(3 * bar)) <= 1, "choosing a clip by its press moves the stopped transport");
     check(sel.clip == 2 && playsFrom(3 * bar), "a clip chosen by its accessible press plays from its start");
 }
 // The director's Mac test of 4 December: a folded group's overview of what it holds fills its row,
@@ -20828,6 +20899,12 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     geo.scale = 30;
     geo.selection.track = 2;
     root.frame();
+    // Auto-zoom, its choices and its resizes are a view's: none makes a step of Undo.
+    const auto undoHead = [&] {
+        const auto next = document->ops().nextUndo();
+        return next ? next->txnId : std::int64_t{0};
+    };
+    const auto untouched = undoHead();
     const auto *keys = commands.manager.getKeyMappings();
     check(keys->findCommandForKeyPress(juce::KeyPress('Z', juce::ModifierKeys::shiftModifier, 0)) == AppCommands::AutoZoom &&
               !geo.autoZoom && !root.state().autoZoom,
@@ -20868,6 +20945,8 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(!geo.autoZoom && geo.heightFor(2) == normal && geo.heightFor(3) == 40 && geo.zoomHeight == 240,
           "off, every track at its own height; the zoom size stays for next time");
+    check(undoHead() == untouched,
+          "Auto-zoom on and off, the tracks chosen and the zoom size resized, made no step of Undo");
 
     // The lane case: an automation lane chosen by its header; Shift+Z enlarges the lane, not its track.
     constexpr std::int64_t track = 2;
@@ -20888,18 +20967,71 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     const int ownLane = juce::roundToInt(before->scaleBottom - before->top) + 5;
     const juce::Point<float> laneHeader{static_cast<float>(headers.getWidth() / 3), (before->top + before->bottom) / 2};
+    // What was selected elsewhere goes, as a track title's click lets it go (the review of PR #870):
+    // a clip left selected on another track would stay the target of Space and Delete.
+    geo.selection.clip = 99;
+    geo.selection.pickedClips = {98};
+    geo.selection.picked = {3};
+    geo.selection.insert = geo.selection.start = textproj::kWhole;
+    geo.selection.end = 2 * textproj::kWhole;
     headers.mouseDown(pressAt(headers, laneHeader, juce::ModifierKeys::leftButtonModifier));
     headers.mouseUp(pressAt(headers, laneHeader));
     root.frame();
     const auto chosen = root.arrangement.zoomedLane();
     check(chosen && chosen->first == track && chosen->second == pan && geo.selection.track == track,
           "a click on the Pan lane's header chooses that lane");
+    check(geo.selection.clip == 0 && geo.selection.pickedClips.empty() && geo.selection.picked.empty() &&
+              geo.selection.start == geo.selection.end && geo.selection.insert == textproj::kWhole,
+          "choosing the lane lets the clips, the time and the tracks picked before go; the insert marker stays");
     check(root.command(AppCommands::AutoZoom), "Shift+Z with the lane chosen");
     root.frame();
     const auto zoomed = panBody();
     check(zoomed && juce::roundToInt(zoomed->scaleBottom - zoomed->top) + 5 == 240 && geo.heightFor(track) == normal &&
               geo.stackHeightFor(track) == normal + 240,
           "Auto-zoom enlarges the chosen lane to the zoom size and leaves its track at its own height");
+    // The zoomed lane resizes as a zoomed track does (the review of PR #870): its split line, Alt+-
+    // and Alt+wheel over it set the zoom size; the track keeps its own height. A view change: no Undo.
+    const auto laneUndo = undoHead();
+    const auto span = root.arrangement.zoomedLaneSpan();
+    check(span && span->getLength() == 240, "the zoomed lane stands at the zoom size");
+    if (!span)
+        return;
+    const juce::Point<float> laneEdge{static_cast<float>(headers.getWidth() / 3), static_cast<float>(span->getEnd() - 2)};
+    headers.mouseMove(pressAt(headers, laneEdge));
+    check(headers.getMouseCursor() == juce::MouseCursor::UpDownResizeCursor, "its split line shows the resize cursor");
+    headers.mouseDown(pressAt(headers, laneEdge, juce::ModifierKeys::leftButtonModifier));
+    headers.mouseDrag(dragAt(headers, laneEdge, laneEdge.translated(0.f, 30.f), juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(dragAt(headers, laneEdge, laneEdge.translated(0.f, 30.f)));
+    root.frame();
+    const auto dragged = panBody();
+    check(geo.zoomHeight == 270 && root.state().zoomHeight == 270 && dragged &&
+              juce::roundToInt(dragged->scaleBottom - dragged->top) + 5 == 270 && geo.heightFor(track) == normal &&
+              geo.stackHeightFor(track) == normal + 270 && root.arrangement.zoomedLane(),
+          "dragging the zoomed lane's split line sets the zoom size; its track keeps its own height");
+    check(root.command(AppCommands::ShrinkTracks), "Alt+- with the lane chosen");
+    root.frame();
+    check(geo.zoomHeight == 270 - ArrangementView::kHeightStep && geo.heightFor(track) == normal &&
+              geo.stackHeightFor(track) == normal + 270 - ArrangementView::kHeightStep,
+          "Alt+- shrinks the zoomed lane, not its track");
+    const auto shrunk = root.arrangement.zoomedLaneSpan();
+    check(shrunk.has_value(), "the lane is still zoomed");
+    if (!shrunk)
+        return;
+    const juce::Point<float> inLane{x, static_cast<float>(shrunk->getStart() + shrunk->getLength() / 2)};
+    root.arrangement.mouseWheelMove(pressAt(canvas, inLane, juce::ModifierKeys::altModifier),
+                                    juce::MouseWheelDetails{0.f, .2f, false, false, false});
+    root.frame();
+    check(geo.zoomHeight == 274 && geo.heightFor(track) == normal && geo.stackHeightFor(track) == normal + 274,
+          "Alt+wheel over the zoomed lane grows it, not its track");
+    headers.mouseDown(pressAt(headers, laneEdge.withY(static_cast<float>(shrunk->getStart() + 274 - 2)),
+                              juce::ModifierKeys::leftButtonModifier));
+    headers.mouseDrag(dragAt(headers, laneEdge.withY(static_cast<float>(shrunk->getStart() + 272)),
+                             laneEdge.withY(static_cast<float>(shrunk->getStart() + 238)), juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(dragAt(headers, laneEdge.withY(static_cast<float>(shrunk->getStart() + 272)),
+                           laneEdge.withY(static_cast<float>(shrunk->getStart() + 238))));
+    root.frame();
+    check(geo.zoomHeight == 240 && undoHead() == laneUndo,
+          "dragged back, the zoom size is 240 again, and no resize made a step of Undo");
     // Choosing the track again, by its header, gives the zoom back to the track.
     const juce::Point<float> trackHeader{static_cast<float>(headers.getWidth() / 2), static_cast<float>(laneTop(root, track) + 8)};
     headers.mouseDown(pressAt(headers, trackHeader, juce::ModifierKeys::leftButtonModifier));
@@ -20909,6 +21041,76 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     check(!root.arrangement.zoomedLane() && geo.selection.track == track && geo.heightFor(track) == 240 && back &&
               juce::roundToInt(back->scaleBottom - back->top) + 5 == ownLane,
           "a click on the track's header gives the zoom back to the track, the lane at its own height");
+
+    // The review of PR #870, its fourth finding. A lane out of sight is chosen no longer: Automation
+    // Mode off and on again leaves the track zoomed, not the old lane.
+    const auto chooseLane = [&] {
+        const auto body = panBody(); // where the lane is now, under its zoomed track
+        if (!body)
+            return false;
+        const juce::Point<float> header{laneHeader.x, (body->top + body->bottom) / 2};
+        headers.mouseDown(pressAt(headers, header, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, header));
+        root.frame();
+        return root.arrangement.zoomedLane().has_value();
+    };
+    check(chooseLane(), "the Pan lane chosen again");
+    check(root.command(AppCommands::AutomationMode), "Automation Mode off");
+    root.frame();
+    check(!root.arrangement.zoomedLane(), "with its lane out of sight, the lane is chosen no longer");
+    check(root.command(AppCommands::AutomationMode), "Automation Mode on again");
+    root.frame();
+    check(!root.arrangement.zoomedLane() && geo.zoomedLaneTrack == 0 && geo.heightFor(track) == 240,
+          "shown again, the lane stays at its own height and the track keeps the zoom");
+    // A track chosen by the keyboard is scrolled into sight at the zoom size it will be drawn at.
+    check(chooseLane(), "the Pan lane chosen once more");
+    geo.selection.track = 3;
+    root.arrangement.reveal(3);
+    check(!root.arrangement.zoomedLane() && geo.zoomedLaneTrack == 0 && geo.heightFor(3) == 240,
+          "revealing the next track measures it at the zoom size, the lane's zoom let go");
+    geo.selection.track = track;
+    root.arrangement.syncLaneZoom();
+    root.frame();
+    // A folded zoomed track that a drag on its split line unfolds comes back at the zoom size; the
+    // drag goes on from there, and never shrinks the zoom size to the folded height.
+    root.arrangement.toggleFold(track);
+    root.frame();
+    check(geo.heightFor(track) == ArrangementGeometry::kMinTrackHeight, "the zoomed track folded");
+    const juce::Point<float> foldedEdge{60.f, static_cast<float>(laneTop(root, track) + ArrangementGeometry::kMinTrackHeight - 2)};
+    headers.mouseDown(pressAt(headers, foldedEdge, juce::ModifierKeys::leftButtonModifier));
+    headers.mouseDrag(dragAt(headers, foldedEdge, foldedEdge.translated(0.f, 6.f), juce::ModifierKeys::leftButtonModifier));
+    check(!geo.foldedTracks.contains(track) && geo.zoomHeight == 240 && geo.heightFor(track) == 240,
+          "unfolded by the drag, it stands at the zoom size, which stays 240");
+    headers.mouseDrag(dragAt(headers, foldedEdge, foldedEdge.translated(0.f, 16.f), juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(dragAt(headers, foldedEdge, foldedEdge.translated(0.f, 16.f)));
+    root.frame();
+    check(geo.zoomHeight == 250 && geo.heightFor(track) == 250, "the rest of the drag resizes it from there");
+    root.arrangement.dragTrackHeight(track, 240, false);
+    // Alt+drag on the zoomed track's split line: every track takes the height, the zoom size too.
+    root.arrangement.dragTrackHeight(track, 100, true);
+    check(geo.zoomHeight == 100 && geo.heightFor(track) == 100 && geo.heightFor(3) == 100 && geo.heightFor(4) == 100,
+          "Alt+drag on the zoomed track gives every track its height, the zoomed one following the mouse");
+    root.arrangement.dragTrackHeight(track, 240, false);
+    root.arrangement.changed();
+    // H fits every track with the zoomed one counted; Auto-zoom stays on.
+    check(root.command(AppCommands::OptimizeHeight), "H");
+    root.frame();
+    int fitted = 0;
+    for (const auto &t : root.reader().tracks())
+        fitted += geo.heightFor(t->id);
+    check(geo.autoZoom && geo.heightFor(track) == geo.zoomHeight && geo.zoomHeight <= 240 &&
+              fitted <= root.arrangement.canvas.getHeight(),
+          "H fits every track into the lanes, the zoomed one at the zoom size counted");
+    // Undo of Insert Track gives the selection back to a track that is there, zoomed.
+    const auto zoomSize = geo.zoomHeight;
+    check(root.command(AppCommands::InsertMidiTrack) && geo.selection.track != track, "Insert MIDI Track");
+    root.frame();
+    const auto inserted = geo.selection.track;
+    check(root.command(AppCommands::Undo), "Undo Insert MIDI Track");
+    root.frame();
+    check(geo.selection.track != inserted && root.reader().findTrack(geo.selection.track) != nullptr &&
+              geo.heightFor(geo.selection.track) == zoomSize,
+          "after Undo the selection is a track that is there, at the zoom size");
     check(root.command(AppCommands::AutoZoom), "Auto-zoom off");
     root.frame();
 }
@@ -22737,6 +22939,16 @@ void panelFocusMarkKeyboardOnly(AppCommands &commands, const std::filesystem::pa
           "SC-91: Focus Device View draws the mark above the chain");
     clickDevice();
     check(device.hasKeyboardFocus(true) && !marked(root.devices), "SC-91: a click in the same panel hides it too");
+    // The review of PR #870: Esc while a click already gave the track titles the keyboard still moves
+    // it there by the keyboard: the mark shows.
+    auto &titles = root.arrangement.headers;
+    click(titles, {60, laneTop(root, data.track) + 10});
+    check(titles.hasKeyboardFocus(false) && !marked(root.arrangement), "SC-91: a click on a track's title draws no mark");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey)) && titles.hasKeyboardFocus(false) &&
+              marked(root.arrangement),
+          "SC-91: Esc on the titles the click focused draws the mark");
+    clickDevice();
+    check(!marked(root.arrangement), "SC-91: a click elsewhere hides it");
 
     check(root.command(AppCommands::TabMovesFocus) && commands.tabMovesFocus(), "SC-91: Tab moves the focus");
     clickSearch();
@@ -23050,6 +23262,9 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     auto &mailbox = document->mailbox();
     mailbox.setSampleRate(48000);
     engine::Transport driver;
+    // Choosing the clip moved the stopped transport to its start; the driver takes that first.
+    mailbox.drain(driver);
+    const auto chosenAt = driver.position();
     const auto scrub = [&](std::int64_t at) {
         const juce::Point<float> point{x(at), static_cast<float>(SampleEditor::kRulerHeight + 2)};
         edit.mouseDown(pressAt(edit, point, juce::ModifierKeys::leftButtonModifier));
@@ -23057,7 +23272,8 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         mailbox.drain(driver);
     };
     scrub(beat);
-    check(!driver.playing() && driver.position() == 0, "the clip scrub strip skips source material before the placed Start");
+    check(!driver.playing() && driver.position() == chosenAt,
+          "the clip scrub strip skips source material before the placed Start");
     scrub(4 * beat);
     const auto clicked = edit.time.tick(x(4 * beat));
     const auto *tempo = root.reader().tempo();
@@ -23547,6 +23763,25 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     // Sheet fades-3, 1 (ADR-0273 d9): the shown line is set on the clip, each gesture one step of Undo.
     check(root.keyPressed(visibilityKey) && canvas.clipVolumeCurveVisible(clip), "the shortcut shows the line again");
     root.frame();
+    // The review of PR #870: just past the clip's right end, below its bar, is no more the clip's than
+    // the body inside it, which the shown curve has: no length resize there.
+    {
+        // A tall row, so the point is well inside the grab height and away from the fade handles.
+        const int ownHeight = lanes.heightFor(4);
+        lanes.resizeTrack(4, 300);
+        root.frame();
+        const int top4 = laneTop(root, 4);
+        const int pastEnd = static_cast<int>(lanes.drawableX(duration)) + 1;
+        const int belowBar = top4 + 40;
+        check(belowBar < top4 + 1 + ArrangementCanvas::clipGrabHeight(lanes.heightFor(4)) &&
+                  !canvas.fadeHandleAt(pastEnd, belowBar),
+              "the point past the clip's end is in its grab height, on no fade handle");
+        canvas.mouseMove(pressAt(canvas, {static_cast<float>(pastEnd), static_cast<float>(belowBar)}));
+        check(canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
+              "past the end of a clip showing its curve, below the bar, the pointer offers no resize");
+        lanes.resizeTrack(4, ownHeight);
+        root.frame();
+    }
     const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
     const auto curveNow = [&] {
         const auto points = current()->volumeCurve;
@@ -30554,8 +30789,10 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     root.afterEdit = [&] { document->synchronise(); };
     root.readRecordStates = [&] { return document->recordStates(); };
     int starts = 0;
+    std::int64_t startedAt = -1;
     root.startRecording = [&](std::int64_t insertTick, bool playing, bool overdub) {
         ++starts;
+        startedAt = insertTick;
         const bool ok = document->startRecording(insertTick, 2, playing, 0, {}, audio::WavFormat::Float32, overdub);
         if (!ok)
             root.say(document->error());
@@ -30693,6 +30930,35 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     check(starts == 5 && !mailbox.desiredPlaying() && !record.getToggleState(),
           "Stop cancels a waiting Record even when it cannot queue a transport command");
 
+    // From stopped, Record starts where Play would (the review of PR #870): Live's Record starts
+    // playback (manual 19.3.1), which "begins from the insert marker" or a time selection (6.3, 6.6).
+    // A time selection dragged right to left leaves the insert marker at its right end.
+    const auto selectRightToLeft = [&] {
+        auto &sel = root.arrangement.geometry.selection;
+        sel.track = 4;
+        sel.toTrack = sel.clip = 0;
+        sel.picked.clear();
+        sel.pickedClips.clear();
+        sel.insert = sel.start = 7680;
+        sel.end = 3840;
+        sel.marked = true;
+        root.publishSelection();
+    };
+    selectRightToLeft();
+    check(root.arrangement.playStart() == 3840, "Play would start at the time selection's left edge");
+    check(root.keyPressed(f9) && starts == 6 && startedAt == 3840 && document->recording(),
+          "Record from stopped starts at the selection's left edge, not at the insert marker");
+    check(root.command(AppCommands::Stop), "stop that Record");
+    block();
+    check(document->settleRecording(), "settle the take from the selection's edge");
+    selectRightToLeft();
+    record.clicked(shift);
+    check(root.command(AppCommands::PlayStop) && starts == 7 && startedAt == 3840,
+          "a waiting Record started by Space starts where Play would, too");
+    check(root.command(AppCommands::Stop), "stop the waiting Record's take");
+    block();
+    check(document->settleRecording(), "settle the waiting Record's take");
+
     check(root.armTrack(4, false), "disarm the last audio track before testing refused Record starts");
     document->setAutomationArmed(false); // SC-335 allows recording automation without an armed track.
     const auto plays = [&] {
@@ -30722,7 +30988,7 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
         check(root.command(AppCommands::Stop), "stop ordinary playback after refusing capture");
         block();
     }
-    check(starts == 7, "Continue and scrub each attempted the waiting capture once");
+    check(starts == 9, "Continue and scrub each attempted the waiting capture once");
     check(settings.set("record.startPlaybackWithRecord", oldPreference, {}, why), "restore the prior preference");
     commands.reload();
     document->release();
@@ -41351,18 +41617,37 @@ int main(int argc, char **argv) {
         a.mouseDrag(dragAt(a, centre, centre.translated(4.f, 0.f), juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(dragAt(a, centre, centre));
         check(!a.state().mixView, "an Info box drag returning to its press leaves Analysers closed");
-        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
-        a.mouseUp(pressAt(a, centre));
+        // A press on the Info box `clicks` deep, pressed `heldMs` before now.
+        const auto infoClick = [&](juce::ModifierKeys mods, int clicks, int heldMs) {
+            const auto now = juce::Time::getCurrentTime();
+            return juce::MouseEvent{juce::Desktop::getInstance().getMainMouseSource(), centre, mods, 1.f, 0.f, 0.f, 0.f,
+                                    0.f, &a, &a, now, centre, now - juce::RelativeTime::milliseconds(heldMs), clicks, false};
+        };
+        const juce::ModifierKeys leftDown(juce::ModifierKeys::leftButtonModifier);
+        a.mouseDown(infoClick(leftDown, 1, 0));
+        a.mouseUp(infoClick(leftDown, 1, 0));
+        a.frame();
+        check(infoView.frozen(), "a click's reset waits while a second click could still make a double-click");
+        a.mouseDown(infoClick(leftDown, 1, 0));
+        a.mouseUp(infoClick(leftDown, 1, juce::MouseEvent::getDoubleClickTimeout() + 50));
         a.frame();
         check(!a.state().mixView && !infoView.frozen() && infoView.mode() == Mode::Spectrogram && infoView.isVisible() &&
                   infoView.snapshot() == nullptr && infoView.status() != SharedSpectrumView::Status::Ready,
               "a left click on the Info box starts its picture again, its renderer kept, and opens nothing");
-        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
-        a.mouseUp(pressAt(a, centre));
-        a.mouseDoubleClick(pressAt(a, centre));
+        // The review of PR #870: a double-click only opens the Analysis tab; its first click resets
+        // nothing.
+        infoView.freeze(true);
+        a.mouseDown(infoClick(leftDown, 1, 0));
+        a.mouseUp(infoClick(leftDown, 1, 0));
+        a.frame();
+        a.mouseDown(infoClick(leftDown, 2, 0));
+        a.mouseUp(infoClick(leftDown, 2, 0));
+        a.mouseDoubleClick(infoClick(leftDown, 2, 0));
         a.frame();
         check(a.state().mixView && a.mixViewPanel.tab() == MixViewPanel::Tab::Analysis && !infoView.isVisible(),
               "a double-click on the moved Info dock opens the Analysers page");
+        check(infoView.frozen(), "the double-click leaves the Info box's picture as it was");
+        infoView.freeze(false);
         check(a.setMixView(false, false) && a.command(AppCommands::SwapPanels),
               "return to the original Arrangement after checking the relocated Info click");
         a.frame();
@@ -42852,6 +43137,9 @@ int main(int argc, char **argv) {
                           ArrangementView::kOverviewHeight + ArrangementView::kRulerHeight &&
                       arrangement.canvas.getY() == ArrangementView::kTopHeight,
                   "the scrub area sits between the ruler and the lanes");
+            // The driver takes what the selections above queued (each moves the stopped transport), as
+            // the audio thread would have long since; the mailbox holds sixteen.
+            document->process(io);
             check(!document->mailbox().desiredPlaying(), "the transport is stopped");
             const auto scrubPoint =
                 peerRoot.getLocalPoint(&arrangement.scrub, juce::Point<int>{100, 16}).toFloat(); // under the brace
