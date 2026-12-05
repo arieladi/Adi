@@ -50,6 +50,9 @@ struct FileRevisionDigest {
 /// Read the digest and its cacheable revision through the same open file.
 /// Symlinks and storage without a reliable revision still produce an uncached digest.
 [[nodiscard]] FileRevisionDigest blake3FileWithRevision(const std::filesystem::path&, std::stop_token) noexcept;
+// BLAKE3 of a regular file, opened without blocking on POSIX (O_NONBLOCK)
+// and refusing anything that is not a regular file. Empty on failure.
+[[nodiscard]] std::optional<std::string> blake3FileNoBlock(const std::filesystem::path&) noexcept;
 // Roll back a publication by object identity on the owner thread. Missing
 // paths are already clean. Windows uses an exclusive DELETE handle. POSIX
 // atomically captures into a private sibling directory and checks the leaf

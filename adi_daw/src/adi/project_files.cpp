@@ -759,7 +759,10 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
                 throw std::runtime_error("the previous save cannot be retried here");
             state->previousCopy=previous->copy;
             state->retryTargetRevision=previous->retryTargetRevision;
-            state->retryTargetDigest=previous->copy ? previous->copy->digest : std::string{};
+            // The old target may have been opened as a project since it was
+            // published, which changes its bytes. Bind the retry's removal to
+            // the content at this preflight, as expectedTarget binds identity.
+            state->retryTargetDigest=media::blake3FileNoBlock(state->target).value_or(std::string{});
         }
         const auto* path = sqlite3_db_filename(db_->getHandle(), "main");
         if (!path || !*path) throw std::runtime_error("cannot locate the project database");

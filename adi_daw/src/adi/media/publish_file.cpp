@@ -494,22 +494,6 @@ std::optional<std::string> digestAt(int directory, const char* name) noexcept {
     return digest.hex;
 }
 #endif
-std::optional<std::string> blake3NoBlock(const fs::path& path) noexcept {
-#if defined(_WIN32)
-    const auto digest = blake3File(path);
-    if (!digest) return std::nullopt;
-    return digest.hex;
-#else
-    NativeOwner file;
-    file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (file.value == invalidFile) return std::nullopt;
-    struct stat info{};
-    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode)) return std::nullopt;
-    auto digest = detail::blake3Read(&file.value, readDigestChunk, std::stop_token{});
-    if (!digest) return std::nullopt;
-    return digest.hex;
-#endif
-}
 std::error_code syncStaged(const fs::path& path) noexcept {
     NativeOwner file;
 #if defined(_WIN32)
@@ -660,6 +644,22 @@ std::error_code renameReplacing(const fs::path& source,const fs::path& target) n
     }catch(...){return std::make_error_code(std::errc::not_enough_memory);}
 #else
     std::error_code error;fs::rename(source,target,error);return error;
+#endif
+}
+std::optional<std::string> blake3FileNoBlock(const fs::path& path) noexcept {
+#if defined(_WIN32)
+    const auto digest = blake3File(path);
+    if (!digest) return std::nullopt;
+    return digest.hex;
+#else
+    NativeOwner file;
+    file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (file.value == invalidFile) return std::nullopt;
+    struct stat info{};
+    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode)) return std::nullopt;
+    auto digest = detail::blake3Read(&file.value, readDigestChunk, std::stop_token{});
+    if (!digest) return std::nullopt;
+    return digest.hex;
 #endif
 }
 std::optional<FileIdentity> readFileIdentity(const fs::path& path,std::error_code& error) noexcept {
@@ -882,7 +882,7 @@ PublishResult replaceFile(const fs::path& selectedSource,const fs::path& selecte
         const auto sourceId=std::optional<FileIdentity>(sourceLease->identity());
         std::string digest=hooks.digest;
         if(digest.empty() && hooks.captureDigest) {
-            const auto computed=blake3NoBlock(source);
+            const auto computed=blake3FileNoBlock(source);
             if(!computed)return {PublishStatus::failed,false,"cannot hash staging file"};
             digest=*computed;
         }
@@ -1300,7 +1300,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         const auto identity=std::optional<FileIdentity>(sourceLease->identity());
         std::string digest=hooks.digest;
         if(digest.empty() && hooks.captureDigest) {
-            const auto computed=blake3NoBlock(source);
+            const auto computed=blake3FileNoBlock(source);
             if(!computed)return {PublishStatus::failed,false,"cannot hash staging file"};
             digest=*computed;
         }
