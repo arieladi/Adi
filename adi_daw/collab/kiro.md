@@ -209,3 +209,9 @@ Note: item 3's descriptor test is POSIX-only (`#if !defined(_WIN32)`); it compil
 - Item 2: the app's MIDI Map Mode is not wired yet (`ui_controlbar.cpp` says so), so there is no live mapping cache to go stale; the test now uses `readControllerBindings`, the API a future dispatcher will use.
 - Item 3 (superseded by DF-E121): the held-descriptor design was replaced. DF-E121 covers media rollback and the Untitled `originalMedia` cleanup with identity + BLAKE3 and no held descriptors; `basics/kiro-audit-859` is not landing.
 - Item 4: the synthetic stream-gap case in `test_audio_recording.cpp:loopDiscontinuities` remains, because it still proves a stream-clock jump without the matching transport advance is refused as `Discontinuity`; only the dead message was removed.
+
+### DF-E117, 5 December
+
+`basics/kiro-df-e117` starts at `cc3129848` and follows the event waits in #869. Warp `7a57c6022` observes the Beats onset worker and verifies that rename and reopen reuse the analysis, after the requested PCM is ready and matches. Link `240c28221` fixes the owner path in product code. It keeps the source page request alive until readiness, an obsolete request, a terminal refusal, or a 30-second guard. An admitted Link packet can finish if the peer still wants it. The fixture checks that the owner publishes the tempo and the first callback applies it.
+
+Strict local Linux proof at `240c28221` passed Warp 181/181 and Link 162/162 alone. One concurrent round with both suites running at once passed Warp 8/8 and Link 8/8. PR requested at `240c28221` on `basics/kiro-df-e117`. Win runs the MSVC build with `ADI_WERROR=ON`, both suites alone, and three rounds with eight copies of each suite running together on the build PC.
