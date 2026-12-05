@@ -1503,8 +1503,11 @@ void ArrangementView::chooseView(std::int64_t group) {
     changed();
 }
 void ArrangementView::selectAutomationLane(std::int64_t track, const AutomationTarget &target) {
+    // As a track's title chooses its track: the clips, the time and the tracks picked before go.
     geometry.selection.track = track;
     geometry.selection.toTrack = 0;
+    geometry.selection.picked.clear();
+    geometry.selection.clearMaterial();
     zoomLane_.emplace(track, target);
     syncLaneZoom();
     changed();
@@ -5337,6 +5340,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                         const auto target = lane.target;
                         view.root.removeAutomationLane(track, target);
                     } else if (!repeated) {
+                        focusIfShowing(*this);
                         view.selectAutomationLane(track, lane.target);
                     }
                     return;

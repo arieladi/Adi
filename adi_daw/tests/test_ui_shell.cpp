@@ -20888,12 +20888,22 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     const int ownLane = juce::roundToInt(before->scaleBottom - before->top) + 5;
     const juce::Point<float> laneHeader{static_cast<float>(headers.getWidth() / 3), (before->top + before->bottom) / 2};
+    // What was selected elsewhere goes, as a track title's click lets it go (the review of PR #870):
+    // a clip left selected on another track would stay the target of Space and Delete.
+    geo.selection.clip = 99;
+    geo.selection.pickedClips = {98};
+    geo.selection.picked = {3};
+    geo.selection.insert = geo.selection.start = textproj::kWhole;
+    geo.selection.end = 2 * textproj::kWhole;
     headers.mouseDown(pressAt(headers, laneHeader, juce::ModifierKeys::leftButtonModifier));
     headers.mouseUp(pressAt(headers, laneHeader));
     root.frame();
     const auto chosen = root.arrangement.zoomedLane();
     check(chosen && chosen->first == track && chosen->second == pan && geo.selection.track == track,
           "a click on the Pan lane's header chooses that lane");
+    check(geo.selection.clip == 0 && geo.selection.pickedClips.empty() && geo.selection.picked.empty() &&
+              geo.selection.start == geo.selection.end && geo.selection.insert == textproj::kWhole,
+          "choosing the lane lets the clips, the time and the tracks picked before go; the insert marker stays");
     check(root.command(AppCommands::AutoZoom), "Shift+Z with the lane chosen");
     root.frame();
     const auto zoomed = panBody();
