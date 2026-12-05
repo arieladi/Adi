@@ -20900,6 +20900,53 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     check(zoomed && juce::roundToInt(zoomed->scaleBottom - zoomed->top) + 5 == 240 && geo.heightFor(track) == normal &&
               geo.stackHeightFor(track) == normal + 240,
           "Auto-zoom enlarges the chosen lane to the zoom size and leaves its track at its own height");
+    // The zoomed lane resizes as a zoomed track does (the review of PR #870): its split line, Alt+-
+    // and Alt+wheel over it set the zoom size; the track keeps its own height. A view change: no Undo.
+    const auto undoHead = [&] {
+        const auto next = document->ops().nextUndo();
+        return next ? next->txnId : std::int64_t{0};
+    };
+    const auto laneUndo = undoHead();
+    const auto span = root.arrangement.zoomedLaneSpan();
+    check(span && span->getLength() == 240, "the zoomed lane stands at the zoom size");
+    if (!span)
+        return;
+    const juce::Point<float> laneEdge{static_cast<float>(headers.getWidth() / 3), static_cast<float>(span->getEnd() - 2)};
+    headers.mouseMove(pressAt(headers, laneEdge));
+    check(headers.getMouseCursor() == juce::MouseCursor::UpDownResizeCursor, "its split line shows the resize cursor");
+    headers.mouseDown(pressAt(headers, laneEdge, juce::ModifierKeys::leftButtonModifier));
+    headers.mouseDrag(dragAt(headers, laneEdge, laneEdge.translated(0.f, 30.f), juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(dragAt(headers, laneEdge, laneEdge.translated(0.f, 30.f)));
+    root.frame();
+    const auto dragged = panBody();
+    check(geo.zoomHeight == 270 && root.state().zoomHeight == 270 && dragged &&
+              juce::roundToInt(dragged->scaleBottom - dragged->top) + 5 == 270 && geo.heightFor(track) == normal &&
+              geo.stackHeightFor(track) == normal + 270 && root.arrangement.zoomedLane(),
+          "dragging the zoomed lane's split line sets the zoom size; its track keeps its own height");
+    check(root.command(AppCommands::ShrinkTracks), "Alt+- with the lane chosen");
+    root.frame();
+    check(geo.zoomHeight == 270 - ArrangementView::kHeightStep && geo.heightFor(track) == normal &&
+              geo.stackHeightFor(track) == normal + 270 - ArrangementView::kHeightStep,
+          "Alt+- shrinks the zoomed lane, not its track");
+    const auto shrunk = root.arrangement.zoomedLaneSpan();
+    check(shrunk.has_value(), "the lane is still zoomed");
+    if (!shrunk)
+        return;
+    const juce::Point<float> inLane{x, static_cast<float>(shrunk->getStart() + shrunk->getLength() / 2)};
+    root.arrangement.mouseWheelMove(pressAt(canvas, inLane, juce::ModifierKeys::altModifier),
+                                    juce::MouseWheelDetails{0.f, .2f, false, false, false});
+    root.frame();
+    check(geo.zoomHeight == 274 && geo.heightFor(track) == normal && geo.stackHeightFor(track) == normal + 274,
+          "Alt+wheel over the zoomed lane grows it, not its track");
+    headers.mouseDown(pressAt(headers, laneEdge.withY(static_cast<float>(shrunk->getStart() + 274 - 2)),
+                              juce::ModifierKeys::leftButtonModifier));
+    headers.mouseDrag(dragAt(headers, laneEdge.withY(static_cast<float>(shrunk->getStart() + 272)),
+                             laneEdge.withY(static_cast<float>(shrunk->getStart() + 238)), juce::ModifierKeys::leftButtonModifier));
+    headers.mouseUp(dragAt(headers, laneEdge.withY(static_cast<float>(shrunk->getStart() + 272)),
+                           laneEdge.withY(static_cast<float>(shrunk->getStart() + 238))));
+    root.frame();
+    check(geo.zoomHeight == 240 && undoHead() == laneUndo,
+          "dragged back, the zoom size is 240 again, and no resize made a step of Undo");
     // Choosing the track again, by its header, gives the zoom back to the track.
     const juce::Point<float> trackHeader{static_cast<float>(headers.getWidth() / 2), static_cast<float>(laneTop(root, track) + 8)};
     headers.mouseDown(pressAt(headers, trackHeader, juce::ModifierKeys::leftButtonModifier));

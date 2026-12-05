@@ -1521,6 +1521,20 @@ int ArrangementView::laneHeight(std::int64_t track, const AutomationTarget &targ
                ? geometry.zoomHeight
                : height;
 }
+std::optional<juce::Range<int>> ArrangementView::zoomedLaneSpan() const {
+    const auto track = geometry.zoomedLaneTrack;
+    if (track == 0 || !geometry.autoZoom || !zoomLane_ || zoomLane_->first != track || !geometry.shown(track) ||
+        geometry.foldedTracks.contains(track))
+        return std::nullopt;
+    int top = geometry.rowTop(reader(), track) + geometry.heightFor(track);
+    for (const auto &lane : root.additionalAutomationLanes(track)) {
+        const int height = laneHeight(track, lane.target, lane.height);
+        if (lane.target == zoomLane_->second)
+            return juce::Range<int>(top, top + height);
+        top += height;
+    }
+    return std::nullopt;
+}
 void ArrangementView::syncLaneZoom() {
     geometry.zoomedLaneTrack = 0;
     geometry.zoomedLaneExtra = 0;
@@ -1823,6 +1837,14 @@ void ArrangementView::dragTrackHeight(std::int64_t track, int height, bool all) 
         root.mixer.repaint();
     }
 }
+void ArrangementView::dragZoomedLane(int height) {
+    geometry.resizeZoomedLane(height);
+    frame(true);
+    if (root.mixer.isVisible()) {
+        root.mixer.frame(true);
+        root.mixer.repaint();
+    }
+}
 void ArrangementView::changed() {
     auto &state = root.state();
     state.timelineLeft = geometry.left;
@@ -1920,13 +1942,17 @@ bool ArrangementView::command(int id) {
         syncLaneZoom();
         break;
     case AppCommands::GrowTracks:
-    case AppCommands::ShrinkTracks:
+    case AppCommands::ShrinkTracks: {
         // Alt/Option + and - (§42.16): the selected track, or, with a time selection, every
         // track with selected content, as Alt+wheel. The step is provisional: Live's is to
-        // be measured.
-        geometry.wheelHeight(reader(), geometry.selection.track,
-                             id == AppCommands::GrowTracks ? kHeightStep : -kHeightStep);
+        // be measured. A zoomed automation lane chosen is what is selected: it takes the step.
+        const int step = id == AppCommands::GrowTracks ? kHeightStep : -kHeightStep;
+        if (zoomedLaneSpan() && geometry.zoomedLaneTrack == geometry.selection.track)
+            geometry.resizeZoomedLane(geometry.zoomHeight + step);
+        else
+            geometry.wheelHeight(reader(), geometry.selection.track, step);
         break;
+    }
     default:
         return false;
     }
@@ -4508,6 +4534,8 @@ void ArrangementView::mouseWheelMove(const juce::MouseEvent &e, const juce::Mous
     } else if (e.mods.isAltDown()) {
         if (const auto *track = geometry.trackAt(reader(), inLanes.y))
             geometry.wheelHeight(reader(), track->id, static_cast<int>(w.deltaY * 100));
+        else if (const auto lane = zoomedLaneSpan(); lane && lane->contains(inLanes.y))
+            geometry.resizeZoomedLane(geometry.zoomHeight + static_cast<int>(w.deltaY * 100));
     } else if (e.mods.isShiftDown()) {
         const float delta = shiftedWheelDelta(w);
         geometry.pan(-static_cast<double>(delta) * 300.);
@@ -4534,6 +4562,11 @@ void ArrangementView::mouseMagnify(const juce::MouseEvent &e, float factor) {
                                            static_cast<double>(ArrangementGeometry::kMinTrackHeight),
                                            static_cast<double>(ArrangementGeometry::kMaxTrackHeight));
             geometry.resizeTrack(track->id, static_cast<int>(std::lround(height)));
+        } else if (const auto lane = zoomedLaneSpan(); lane && lane->contains(inLanes.y)) {
+            const auto height = std::clamp(static_cast<double>(geometry.zoomHeight) * factor,
+                                           static_cast<double>(ArrangementGeometry::kMinTrackHeight),
+                                           static_cast<double>(ArrangementGeometry::kMaxTrackHeight));
+            geometry.resizeZoomedLane(static_cast<int>(std::lround(height)));
         } else {
             return;
         }
@@ -5261,6 +5294,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     const bool split = at < rows.size() && onResizeEdge(e.y - top, view.geometry.heightFor(rows[at].track->id), anchored);
     foldPressed_ = false;
     resizeId = moveId_ = 0;
+    resizeLane_ = false;
     moving_ = false;
     selectOnUp_ = 0;
     if (at < rows.size()) {
@@ -5269,6 +5303,17 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         const auto depth = row.place.depth;
         const int height = view.geometry.heightFor(track);
         if (int laneTop = top + height; e.y >= laneTop) {
+            // The zoomed lane's split line resizes it, as a track's: the drag sets the zoom size.
+            if (const auto zoomed = view.zoomedLane(); zoomed && zoomed->first == track && !popup && !repeated &&
+                                                       e.mods.isLeftButtonDown())
+                if (const auto span = view.zoomedLaneSpan();
+                    span && onResizeEdge(e.y - span->getStart(), span->getLength(), false)) {
+                    focusIfShowing(*this);
+                    view.selectAutomationLane(track, zoomed->second);
+                    resizeLane_ = true;
+                    initialHeight = view.geometry.zoomHeight;
+                    return;
+                }
             for (const auto &lane : view.root.additionalAutomationLanes(track)) {
                 const int laneHeight = view.laneHeight(track, lane.target, lane.height);
                 if (e.y < laneTop + laneHeight) {
@@ -5408,7 +5453,9 @@ void TrackHeaderList::mouseMove(const juce::MouseEvent &e) {
     const auto at = view.geometry.rowAt(view.reader(), e.y, &top);
     const bool split = at < rows.size() && onResizeEdge(e.y - top, view.geometry.heightFor(rows[at].track->id),
                                                         rows[at].place.foot());
-    setMouseCursor(split ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+    const auto lane = view.zoomedLaneSpan();
+    const bool laneSplit = lane && onResizeEdge(e.y - lane->getStart(), lane->getLength(), false);
+    setMouseCursor(split || laneSplit ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
 }
 TrackHeaderList::Drop TrackHeaderList::returnDropAt(int y) const {
     const auto &reader = view.reader();
@@ -5578,7 +5625,10 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
     // A resize or a move starts only once the pointer has moved past the shared drag threshold.
     pressMoved_ = pressMoved_ || movedPastSlop(e);
-    if (resizeId && pressMoved_) {
+    if (resizeLane_) {
+        if (pressMoved_)
+            view.dragZoomedLane(initialHeight + e.getDistanceFromDragStartY());
+    } else if (resizeId && pressMoved_) {
         const int dy = e.getDistanceFromDragStartY();
         view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
     } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
@@ -5599,6 +5649,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     const auto dragged = moveId_;
     const bool moved = moving_;
     resizeId = moveId_ = 0;
+    resizeLane_ = false;
     moving_ = false;
     if (const auto selected = std::exchange(selectOnUp_, 0); selected != 0 && !moved) {
         view.geometry.selection.track = selected;

@@ -260,6 +260,8 @@ class TrackHeaderList final : public juce::Component,
     std::int64_t resizeId = 0, renaming_ = 0;
     int initialHeight = 0;
     bool resizeFromTop_ = false;
+    // The press was on the zoomed automation lane's edge: a drag sets the zoom size from initialHeight.
+    bool resizeLane_ = false;
     // The track whose title was pressed, to move once the mouse has gone far enough; whether it
     // is moving; whether the press, on one of several selected tracks, selects it alone on release
     // without a drag (Live keeps the selection for the drag).
@@ -1200,6 +1202,8 @@ class ArrangementView final : public juce::Component {
                              bool landing) noexcept;
     const std::optional<LiveTake> &liveTake() const noexcept { return liveTake_; }
     void dragTrackHeight(std::int64_t track, int height, bool all);
+    // The zoomed automation lane's edge dragged: `height` sets the zoom size (resizeZoomedLane).
+    void dragZoomedLane(int height);
     void changed();
     bool command(int);
     void fit(bool selection);
@@ -1383,6 +1387,9 @@ class ArrangementView final : public juce::Component {
     std::optional<std::pair<std::int64_t, AutomationTarget>> zoomedLane() const { return zoomLane_; }
     // An automation lane's height as drawn: the zoom size while Auto-zoom enlarges it, else its own.
     int laneHeight(std::int64_t track, const AutomationTarget &target, int height) const;
+    // Where the zoomed automation lane stands down the lanes (the titles' and the canvas's y), from
+    // its top to its bottom; none while no lane is zoomed. Its bottom edge resizes it, as a track's.
+    std::optional<juce::Range<int>> zoomedLaneSpan() const;
     // Puts the zoomed lane's track and what its zoom adds into the geometry, after a choice or a
     // change of lanes; a lane that is gone or not shown gives the zoom back to the selected track.
     void syncLaneZoom();

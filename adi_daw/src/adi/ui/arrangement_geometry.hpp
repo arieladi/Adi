@@ -240,6 +240,15 @@ struct ArrangementGeometry {
         } else if (id)
             heights[id] = next;
     }
+    // `next` is the zoomed automation lane's height as shown: it sets the zoom size, which the next
+    // selection takes, as resizing a zoomed track does. What the zoom adds to the lane's track
+    // follows at once; ArrangementView::syncLaneZoom keeps it after.
+    void resizeZoomedLane(int next) {
+        next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
+        if (zoomedLaneTrack != 0)
+            zoomedLaneExtra += next - zoomHeight;
+        zoomHeight = next;
+    }
     // Whether the selection covers a track: a time selection across tracks covers every track from
     // `selection.track` to `selection.toTrack` in the lanes' order (Live 12 manual 6.9); otherwise
     // just the selected track.
