@@ -23242,7 +23242,7 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     engine::Transport driver;
     // Choosing the clip moved the stopped transport to its start; the driver takes that first.
     mailbox.drain(driver);
-    const auto parked = driver.position();
+    const auto chosenAt = driver.position();
     const auto scrub = [&](std::int64_t at) {
         const juce::Point<float> point{x(at), static_cast<float>(SampleEditor::kRulerHeight + 2)};
         edit.mouseDown(pressAt(edit, point, juce::ModifierKeys::leftButtonModifier));
@@ -23250,7 +23250,7 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         mailbox.drain(driver);
     };
     scrub(beat);
-    check(!driver.playing() && driver.position() == parked,
+    check(!driver.playing() && driver.position() == chosenAt,
           "the clip scrub strip skips source material before the placed Start");
     scrub(4 * beat);
     const auto clicked = edit.time.tick(x(4 * beat));
