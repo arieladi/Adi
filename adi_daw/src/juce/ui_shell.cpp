@@ -1691,7 +1691,9 @@ void StatusBar::mouseDown(const juce::MouseEvent &e) {
     selectorDragged_ = false;
 }
 void StatusBar::mouseDrag(const juce::MouseEvent &e) {
-    if (e.eventComponent != &clipToggle || !root_.state().clipView)
+    // The docked Mix View hides the Clip View: there the selector is only a button back to it.
+    const auto &state = root_.state();
+    if (e.eventComponent != &clipToggle || !state.clipView || (state.mixView && !state.mixViewDetached))
         return;
     const auto at = e.getPosition();
     if (!selectorDragged_ && !movedPastSlop(e))

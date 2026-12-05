@@ -5258,7 +5258,12 @@ bool TrackHeaderList::focusSelected() {
     view.reveal(selection.track);
     view.changed();
     keyboardFocus_ = true;
+    // Already holding the focus from a click, the titles get no focus change to show the panel mark
+    // by: the keyboard moved it here all the same.
+    const bool hadFocus = hasKeyboardFocus(false);
     focusIfShowing(*this);
+    if (hadFocus)
+        view.root.keyboardMovedFocus();
     repaint();
     return true;
 }

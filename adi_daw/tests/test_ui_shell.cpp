@@ -12202,6 +12202,18 @@ void mixViewDetailSelectors(AppCommands &commands, const std::filesystem::path &
     check(root.setMixView(true, false), "the Mix View for Alt");
     bar.clipToggle.clicked(juce::ModifierKeys(juce::ModifierKeys::altModifier));
     check(!root.state().mixView && root.state().clipView && root.state().docked, "Alt and the selector show both views");
+
+    // The review of PR #870: with the Clip View open behind the docked Mix View, a drag on its selector
+    // zooms nothing hidden and does not swallow the click that leads back.
+    check(root.setMixView(true, false) && root.state().clipView, "the Mix View over an open Clip View");
+    const juce::Point<float> selector{8.f, 8.f};
+    const juce::ModifierKeys leftDown(juce::ModifierKeys::leftButtonModifier);
+    bar.mouseDown(pressAt(bar.clipToggle, selector, leftDown));
+    bar.mouseDrag(dragAt(bar.clipToggle, selector, selector.translated(20.f, 0.f), leftDown));
+    bar.mouseUp(dragAt(bar.clipToggle, selector, selector.translated(20.f, 0.f)));
+    bar.clipToggle.clicked({});
+    check(!root.state().mixView && root.state().clipView,
+          "a drag on the Clip View Selector in the docked Mix View still leads back on release");
 }
 // The director's Mac test of 1 December: the Browser closed by its round button could not be opened
 // again. Hidden, it keeps that button on screen, where it stood, and the button, the View menu and
@@ -22897,6 +22909,16 @@ void panelFocusMarkKeyboardOnly(AppCommands &commands, const std::filesystem::pa
           "SC-91: Focus Device View draws the mark above the chain");
     clickDevice();
     check(device.hasKeyboardFocus(true) && !marked(root.devices), "SC-91: a click in the same panel hides it too");
+    // The review of PR #870: Esc while a click already gave the track titles the keyboard still moves
+    // it there by the keyboard: the mark shows.
+    auto &titles = root.arrangement.headers;
+    click(titles, {60, laneTop(root, data.track) + 10});
+    check(titles.hasKeyboardFocus(false) && !marked(root.arrangement), "SC-91: a click on a track's title draws no mark");
+    check(peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey)) && titles.hasKeyboardFocus(false) &&
+              marked(root.arrangement),
+          "SC-91: Esc on the titles the click focused draws the mark");
+    clickDevice();
+    check(!marked(root.arrangement), "SC-91: a click elsewhere hides it");
 
     check(root.command(AppCommands::TabMovesFocus) && commands.tabMovesFocus(), "SC-91: Tab moves the focus");
     clickSearch();
