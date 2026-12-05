@@ -1343,6 +1343,9 @@ class AdiRootComponent final : public juce::Component,
     void layoutAdditionalAutomationLanes();
     bool infoShown_ = true;
     bool infoPressed_ = false;
+    // A click on the Info box resets it once no double-click can follow: the first click of a
+    // double-click, which opens the Analysis tab, leaves the box as it was (frame() runs the reset).
+    std::optional<juce::Time> infoResetDue_;
     DensityId appliedDensity_ = DensityId::Compact;
     void applyInfoAnalyserMode();
     std::int64_t position_ = 0;

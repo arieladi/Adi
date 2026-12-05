@@ -41554,18 +41554,37 @@ int main(int argc, char **argv) {
         a.mouseDrag(dragAt(a, centre, centre.translated(4.f, 0.f), juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(dragAt(a, centre, centre));
         check(!a.state().mixView, "an Info box drag returning to its press leaves Analysers closed");
-        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
-        a.mouseUp(pressAt(a, centre));
+        // A press on the Info box `clicks` deep, pressed `heldMs` before now.
+        const auto infoClick = [&](juce::ModifierKeys mods, int clicks, int heldMs) {
+            const auto now = juce::Time::getCurrentTime();
+            return juce::MouseEvent{juce::Desktop::getInstance().getMainMouseSource(), centre, mods, 1.f, 0.f, 0.f, 0.f,
+                                    0.f, &a, &a, now, centre, now - juce::RelativeTime::milliseconds(heldMs), clicks, false};
+        };
+        const juce::ModifierKeys leftDown(juce::ModifierKeys::leftButtonModifier);
+        a.mouseDown(infoClick(leftDown, 1, 0));
+        a.mouseUp(infoClick(leftDown, 1, 0));
+        a.frame();
+        check(infoView.frozen(), "a click's reset waits while a second click could still make a double-click");
+        a.mouseDown(infoClick(leftDown, 1, 0));
+        a.mouseUp(infoClick(leftDown, 1, juce::MouseEvent::getDoubleClickTimeout() + 50));
         a.frame();
         check(!a.state().mixView && !infoView.frozen() && infoView.mode() == Mode::Spectrogram && infoView.isVisible() &&
                   infoView.snapshot() == nullptr && infoView.status() != SharedSpectrumView::Status::Ready,
               "a left click on the Info box starts its picture again, its renderer kept, and opens nothing");
-        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
-        a.mouseUp(pressAt(a, centre));
-        a.mouseDoubleClick(pressAt(a, centre));
+        // The review of PR #870: a double-click only opens the Analysis tab; its first click resets
+        // nothing.
+        infoView.freeze(true);
+        a.mouseDown(infoClick(leftDown, 1, 0));
+        a.mouseUp(infoClick(leftDown, 1, 0));
+        a.frame();
+        a.mouseDown(infoClick(leftDown, 2, 0));
+        a.mouseUp(infoClick(leftDown, 2, 0));
+        a.mouseDoubleClick(infoClick(leftDown, 2, 0));
         a.frame();
         check(a.state().mixView && a.mixViewPanel.tab() == MixViewPanel::Tab::Analysis && !infoView.isVisible(),
               "a double-click on the moved Info dock opens the Analysers page");
+        check(infoView.frozen(), "the double-click leaves the Info box's picture as it was");
+        infoView.freeze(false);
         check(a.setMixView(false, false) && a.command(AppCommands::SwapPanels),
               "return to the original Arrangement after checking the relocated Info click");
         a.frame();

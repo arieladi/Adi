@@ -2276,6 +2276,10 @@ void AdiRootComponent::frame() noexcept {
         hover(target, target ? target->getLocalPoint(nullptr, mouse.getScreenPosition().roundToInt()) : juce::Point<int>{});
     }
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
+    if (infoResetDue_ && juce::Time::getCurrentTime() >= *infoResetDue_) {
+        infoResetDue_.reset();
+        resetInfoAnalyser();
+    }
     if (infoSpectrum.isVisible()) {
         const auto &analysis = mixViewPanel.analysis;
         const auto &settings = analysis.detail;
@@ -2724,6 +2728,8 @@ void AdiRootComponent::applyInfoAnalyserMode() {
 void AdiRootComponent::mouseDown(const juce::MouseEvent &e) {
     const bool inInfo = infoArea_.contains(e.getPosition());
     infoPressed_ = inInfo && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+    if (inInfo && e.getNumberOfClicks() > 1)
+        infoResetDue_.reset(); // the second press of a double-click: its first click resets nothing
     if (!inInfo || !e.mods.isPopupMenu()) return;
     juce::PopupMenu menu;
     constexpr std::array choices{
@@ -2760,13 +2766,16 @@ void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
     // Analysis tab (a double-click does); it starts the box's picture again: its history (the
     // spectrogram's columns, the filled spectrum's held maximum, the scope's capture), the pointer's
     // reading, and a freeze. Its renderer, scale, palette and slope are settings and stay.
+    // The reset waits until a second press could no longer make this click a double-click's first.
     if (std::exchange(infoPressed_, false) && infoArea_.contains(e.getPosition()) && !movedPastSlop(e) &&
         e.getNumberOfClicks() == 1)
-        resetInfoAnalyser();
+        infoResetDue_ = e.mouseDownTime + juce::RelativeTime::milliseconds(juce::MouseEvent::getDoubleClickTimeout());
 }
 void AdiRootComponent::mouseDoubleClick(const juce::MouseEvent &e) {
-    if (infoArea_.contains(e.getPosition()) && !e.mods.isPopupMenu() &&
-        (state_.mixView || setMixView(true, state_.mixViewDetached)))
+    if (!infoArea_.contains(e.getPosition()) || e.mods.isPopupMenu())
+        return;
+    infoResetDue_.reset(); // a double-click only opens the Analysis tab
+    if (state_.mixView || setMixView(true, state_.mixViewDetached))
         chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
 }
 void AdiRootComponent::resetInfoAnalyser() {
