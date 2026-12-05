@@ -10178,7 +10178,10 @@ const engine::ClipNode *ArrangementCanvas::barAt(int x, int y, std::int64_t &tra
                     track = t->id;
                     return c.get();
                 }
-                if (x >= right && x < right + kClipEdge / 2)
+                // Just past its right edge, its length; below the bar of a clip showing its curve, as
+                // inside, nothing.
+                if (x >= right && x < right + kClipEdge / 2 &&
+                    !(y >= top + 1 + kClipBarHeight && clipVolumeCurveVisible(c->id)))
                     outside = c.get();
             }
             if (outside) {

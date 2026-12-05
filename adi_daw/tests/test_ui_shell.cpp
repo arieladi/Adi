@@ -23697,6 +23697,18 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     // Sheet fades-3, 1 (ADR-0273 d9): the shown line is set on the clip, each gesture one step of Undo.
     check(root.keyPressed(visibilityKey) && canvas.clipVolumeCurveVisible(clip), "the shortcut shows the line again");
     root.frame();
+    // The review of PR #870: just past the clip's right end, below its bar, is no more the clip's than
+    // the body inside it, which the shown curve has: no length resize there.
+    {
+        const int pastEnd = static_cast<int>(lanes.drawableX(duration)) + 1;
+        const int belowBar = row + 1 + ArrangementCanvas::kClipBarHeight + 1;
+        check(belowBar < row + 1 + ArrangementCanvas::clipGrabHeight(lanes.heightFor(4)) &&
+                  !canvas.fadeHandleAt(pastEnd, belowBar),
+              "the point past the clip's end is in its grab height, on no fade handle");
+        canvas.mouseMove(pressAt(canvas, {static_cast<float>(pastEnd), static_cast<float>(belowBar)}));
+        check(canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
+              "past the end of a clip showing its curve, below the bar, the pointer offers no resize");
+    }
     const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
     const auto curveNow = [&] {
         const auto points = current()->volumeCurve;
