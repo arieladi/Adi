@@ -20767,10 +20767,20 @@ void playFromSelection(AppCommands &commands, const std::filesystem::path &dir) 
     click({x(4 * bar), top(3)});
     check(sel.clip == 2 && playsFrom(3 * bar), "the clip on 2 MIDI plays from its start");
     click({x(2 * bar), top(2)}, juce::ModifierKeys(juce::ModifierKeys::commandModifier | juce::ModifierKeys::leftButtonModifier));
+    // The review of PR #870: the stopped readout follows the pick at once, as a plain click moves it.
+    mailbox.drain(driver);
+    check(geo.clipSelected(1) && geo.clipSelected(2) && std::llabs(driver.position() - samplesAt(bar)) <= 1,
+          "a Ctrl/Cmd+click picking an earlier clip moves the stopped transport to its start");
+    // A clip picked on a track out of sight (a folded group, the project view) is not where Play starts.
+    geo.hidden = {2};
+    check(root.arrangement.playStart() == 3 * bar, "a picked clip on a hidden track does not set where Play starts");
+    geo.hidden.clear();
     check(geo.clipSelected(1) && geo.clipSelected(2) && playsFrom(bar),
           "SC-508: several selected clips play from the earliest start");
-    // A clip chosen without the mouse (its accessible press) too.
+    // A clip chosen without the mouse (its accessible press) too, and the readout follows it.
     root.arrangement.selectClip(3, 2);
+    mailbox.drain(driver);
+    check(std::llabs(driver.position() - samplesAt(3 * bar)) <= 1, "choosing a clip by its press moves the stopped transport");
     check(sel.clip == 2 && playsFrom(3 * bar), "a clip chosen by its accessible press plays from its start");
 }
 // The director's Mac test of 4 December: a folded group's overview of what it holds fills its row,

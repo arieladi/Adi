@@ -5188,6 +5188,7 @@ void AdiRootComponent::selectClip(std::int64_t clip) {
                     sel.pickedClips.clear();
                     sel.start = c->posTicks;
                     sel.end = c->posTicks + c->lengthTicks;
+                    arrangement.locate(); // the stopped transport's readout, as a click moves it
                     publishSelection();
                     return;
                 }

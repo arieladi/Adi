@@ -2008,11 +2008,14 @@ void ArrangementView::showInsertMarkerAt(std::int64_t tick) {
 std::int64_t ArrangementView::playStart() const {
     const auto &sel = geometry.selection;
     std::optional<std::int64_t> earliest;
+    // Only clips in sight: one picked on a track a folded group or the project view now hides is not
+    // where Play starts.
     if (sel.clip != 0 || !sel.pickedClips.empty())
         for (const auto &t : reader().tracks())
-            for (const auto &c : t->clips)
-                if (c && geometry.clipSelected(c->id))
-                    earliest = std::min(earliest.value_or(c->posTicks), c->posTicks);
+            if (geometry.shown(t->id))
+                for (const auto &c : t->clips)
+                    if (c && geometry.clipSelected(c->id))
+                        earliest = std::min(earliest.value_or(c->posTicks), c->posTicks);
     if (earliest)
         return *earliest;
     return sel.start != sel.end ? std::min(sel.start, sel.end) : sel.insert;
@@ -2082,6 +2085,7 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
             geometry.selection.pickedClips.clear();
             geometry.selection.start = c->posTicks;
             geometry.selection.end = c->posTicks + c->lengthTicks;
+            locate(); // the stopped transport's readout follows, as a click on the clip moves it
             changed();
             return;
         }
@@ -10087,6 +10091,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                         grabTicks_ = view.geometry.tick(e.x) - c->posTicks;
                         pressedAt_ = e.getPosition();
                     }
+                    view.locate(); // the readout follows the earliest clip picked, as a plain click's
                     view.changed();
                     return;
                 }
@@ -10739,6 +10744,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             // Ctrl/Cmd+click on a picked clip's bar, without a drag: it is let go.
             auto &picked = sel.pickedClips;
             picked.erase(std::remove(picked.begin(), picked.end(), toggleOnUp_), picked.end());
+            view.locate();
         }
         selectOnUp_ = false;
         toggleOnUp_ = 0;
