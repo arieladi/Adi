@@ -470,6 +470,16 @@ struct ArrangementGeometry {
     }
     // Offscreen positions can be farther away than an integer pixel can represent.
     double drawableX(std::int64_t tick) const noexcept { return std::clamp(x(tick), -1e7, 1e7); }
+    // The integer columns a span touches inside [begin, end). Clip before narrowing
+    // because a clip can cover billions of pixels at the closest zoom.
+    static std::pair<int, int> visibleColumns(double left, double right, int begin, int end) noexcept {
+        if (std::isnan(left) || std::isnan(right) || end <= begin)
+            return {begin, begin};
+        const auto bound = [begin, end](double x) {
+            return static_cast<int>(std::clamp(x, static_cast<double>(begin), static_cast<double>(end)));
+        };
+        return {bound(std::floor(left)), bound(std::ceil(right))};
+    }
     std::int64_t tick(double pixel) const noexcept {
         return static_cast<std::int64_t>(std::clamp(left + pixel / scale, 0., 1e9) *
                                          textproj::kPPQ);
