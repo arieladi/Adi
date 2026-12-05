@@ -369,6 +369,12 @@ const std::vector<MigrationStep>& migrationSteps() {
                  "clip_slots_validate_insert", "clip_slots_validate_update",
                  "clips_validate_session_insert", "clips_validate_session_update",
                  "scenes_delete_clips"}});
+        // 1.28 adds optional keys to the existing channel_map. No row rewrites.
+        if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
+            released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
+            released.push_back({kTrackRoutingSchemaUserVersion % 1000,
+                {"track_inputs", "track_inputs_source", "track_outputs"}});
         return released;
     }();
     return steps;
@@ -450,6 +456,16 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                 db.exec("INSERT INTO project SELECT * FROM temp.adi_project_upgrade");
                 db.exec("DROP TABLE temp.adi_project_upgrade");
                 for (const auto& sql : adjuncts) db.exec(sql);
+            }
+            if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
+                // Match the staged schema's project marker on existing files.
+                SQLite::Statement marker(db,
+                    "INSERT INTO extensions(ns,key,criticality,min_reader) "
+                    "VALUES('org.adidaw.track-routing','audio_routes','essential',?) "
+                    "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                    "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+                marker.bind(1, kTrackRoutingSchemaUserVersion);
+                marker.exec();
             }
         }
         // Bookkeeping, then the version LAST: until this statement runs, the
@@ -980,6 +996,12 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.track-routing" && key == "audio_routes" &&
+                readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db_->execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
+                                "AND name IN ('track_inputs','track_outputs')").getInt() == 2)
                 continue;
             const char* fadeTable = nullptr;
             if (ns == "org.adidaw.clip-volume" && key == "envelopes")

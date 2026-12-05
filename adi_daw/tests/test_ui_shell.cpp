@@ -2,6 +2,7 @@
 #include "../src/juce/app_audio_page.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
+#include "../src/juce/builtin_samples.hpp"
 #include "../src/juce/device_bridge.hpp"
 #include "../src/juce/editor_host_component.hpp"
 #include "../src/juce/pd_declarations.hpp"
@@ -10,6 +11,7 @@
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_export_advanced.hpp"
 #include "../src/juce/ui_controls.hpp"
+#include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
@@ -4640,6 +4642,97 @@ void mixerSendOverflow(AppCommands &commands, const std::filesystem::path &dir) 
     wheel({12.f, 8.f}, 0.f, -1.f);
     check(leftColumn() != leftmost, "vertical wheel outside Sends still scrolls the Mixer sideways");
 }
+void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto document = ProjectDocument::open(dir / "echo-readouts.adi", true, device::withBuiltinDevices(), error);
+    check(document && document->insertBuiltin("org.adidaw.builtin.echo", 4, {}), "SC-505: a real Pd Echo");
+    if (!document) return;
+    const auto published = document->parameterFeed().current();
+    if (!published || published->empty()) return;
+    const auto deviceId = published->front().id;
+    const auto *profile = builtin_card::profileFor("org.adidaw.builtin.echo");
+    UiPeerRoot peer;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "echo-readouts");
+    peer.setSize(1600, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.setBounds(peer.getLocalBounds());
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    check(root.setDetailViews(false, true), "SC-505: open Device View");
+    root.resizeDevices(247 + 2 * look::border);
+    root.arrangement.geometry.selection.track = 4;
+    root.publishSelection();
+    const auto refresh = [&] {
+        document->tick(1000);
+        root.frame();
+    };
+    refresh();
+    refresh();
+    if (!profile || root.devices.panels.size() != 1) {
+        check(false, "SC-505: the authored Echo card is visible");
+        return;
+    }
+    const auto edit = [&](const std::string &id, double value) {
+        const auto snapshot = document->parameterFeed().current();
+        const auto *record = builtin_card::record(snapshot->front(), id);
+        return record && document->parameterGesture(deviceId, id, engine::ParamEventKind::Begin, record->playing) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
+               document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
+    };
+    auto *instance = document->session().instanceFor(deviceId);
+    if (!instance) return;
+    const auto note = instance->paramValueFromText("6", "1/60");
+    const bool edited = note.normalized && edit("10", 0.) && edit("4", 1.) && edit("6", *note.normalized);
+    check(edited, "SC-505: set one side of Echo to sync and enter a 1/60 note division");
+    refresh();
+    auto &panel = *root.devices.panels.front();
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto visible = [&](std::string_view id) {
+        const auto *item = control(id);
+        return item && item->isVisible();
+    };
+    auto data = document->parameterFeed().current();
+    const auto *division = builtin_card::record(data->front(), "6");
+    const auto *freeDelay = builtin_card::record(data->front(), "3");
+    check(visible("6") && !visible("2") && visible("3") && !visible("7") && division && division->text == "1/60" &&
+              freeDelay && freeDelay->text.ends_with(" ms"),
+          "SC-505: the card displays note fractions in Sync and milliseconds on the free side");
+    check(edit("31", 1.) && edit("34", 1.) && edit("37", 1.) && edit("40", 1.) &&
+              edit("32", .137) && edit("33", .999) && edit("35", .411) && edit("36", .923) &&
+              edit("38", .657) && edit("39", .432) && edit("41", .145) && edit("42", .789),
+          "SC-505: turn the eight enabled Character knobs");
+    for (const int height : {120, 247}) {
+        root.resizeDevices(height);
+        refresh();
+        data = document->parameterFeed().current();
+        bool independent = true;
+        juce::Rectangle<int> previous;
+        for (const auto *id : {"32", "33", "35", "36", "38", "39", "41", "42"}) {
+            const auto *item = control(id);
+            const auto text = profile->sliderText(id, data->front(), {});
+            independent = independent && item && item->isVisible() &&
+                          item->getBounds().getX() >= previous.getRight() &&
+                          !text.isEmpty() && text.length() <= 7;
+            if (item) previous = item->getBounds();
+        }
+        check(independent, "SC-505: adjacent Character readouts stay in their own compact columns");
+    }
+#else
+    (void)commands;
+    (void)dir;
+#endif
+}
+
 int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
                        const juce::File &output, bool opened) {
     const auto failCapture = [](const std::string &reason) {
@@ -7197,9 +7290,11 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     };
 #if ADI_WITH_PD
     std::optional<ProjectDocument::SampleEditJob> pending;
+    int designRequests = 0;
     root.devices.colorCabBuilding = [&](std::int64_t device) { return pending && pending->device == device; };
-    root.devices.resizeColorCab = [&](const DevicePanelData &target, std::size_t taps) {
-        pending = document->colorCabSizeJob(target.id, taps);
+    root.devices.rebuildColorCab = [&](const DevicePanelData &target, dsp::ColorCabOptions options) {
+        ++designRequests;
+        pending = document->colorCabDesignJob(target.id, options);
         return true;
     };
     const auto finishBuild = [&] {
@@ -7272,9 +7367,9 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     check(panels[0]->sample->drop(path), "a file dropped on the tile");
     refresh();
-    auto *size = panels[0]->colorCabSizeControl();
+    auto *size = panels[0]->colorCabSizeButton(256);
     const auto *buildStatus = panels[0]->colorCabBuildStatus();
-    check(size && buildStatus, "SC-484: Color Cab has a Size chooser and a build status");
+    check(size && buildStatus, "SC-484: Color Cab has Size buttons and a build status");
     if (!size || !buildStatus) return;
     check(size->isVisible() && !size->getBounds().intersects(panels[0]->sample->getBounds()) &&
               !buildStatus->getBounds().intersects(size->getBounds()) &&
@@ -7283,19 +7378,67 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
                                                   control->getBounds().intersects(buildStatus->getBounds()));
               }),
           "SC-484: Size and its build status sit clear of the tile and the controls");
-    check(size->getSelectedId() == 256 && size->getNumItems() == 5 &&
-              size->getItemText(0).contains(juce::String::fromUTF8("1× work")) &&
-              size->getItemText(4).contains(juce::String::fromUTF8("16× work")) &&
+    auto *smallest = panels[0]->colorCabSizeButton(64);
+    auto *largest = panels[0]->colorCabSizeButton(1024);
+    auto *larger = panels[0]->colorCabSizeButton(512);
+    check(size->getToggleState() && smallest && largest && larger &&
+              smallest->getTooltip().contains(juce::String::fromUTF8("1× work")) &&
+              largest->getTooltip().contains(juce::String::fromUTF8("16× work")) &&
               !panels[0]->title.getTooltip().containsIgnoreCase("latency"),
           "SC-484: Color Cab shows the size and its relative convolution work");
+    if (!larger) return;
+    const auto designControls = [&] {
+        return std::array{panels[0]->colorCabDesignControl(0), panels[0]->colorCabDesignControl(1),
+                          panels[0]->colorCabDesignControl(2)};
+    };
+    const auto controls = designControls();
+    check(std::all_of(controls.begin(), controls.end(), [&](const auto *control) {
+              return control && largest && control->isVisible() && !control->isEnabled() &&
+                     !control->getBounds().intersects(largest->getBounds()) &&
+                     !control->getBounds().intersects(panels[0]->sample->getBounds());
+          }), "SC-504: the three knobs sit clear of the tile and Size buttons and wait during a build");
     check(buildStatus->isVisible() && buildStatus->getText().contains("Building new colour") &&
               !size->isEnabled() && panels[0]->sample->state() == SampleTile::State::Empty,
           "SC-484: a pending sample build is shown before any slot or journal change");
+    const auto publication = document->parameterFeed().current();
+    if (publication) {
+        const auto found = std::ranges::find(*publication, std::int64_t{40}, &DevicePanelData::id);
+        if (found != publication->end() && !found->parameters().empty()) {
+            auto fallbackData = *found;
+            fallbackData.records = fallbackData.parameters();
+            fallbackData.cachedRecords.reset();
+            // A native parameter outside the authored card drives the generic device layout.
+            fallbackData.records.front().id = "99";
+            fallbackData.resolved.entries = {{"99", false}};
+            DevicePanelView fallback(root.devices, fallbackData);
+            constexpr int height = 196;
+            fallback.setSize(fallback.widthFor(height), height);
+            const auto *fallbackStatus = fallback.colorCabBuildStatus();
+            const auto placed = [&](const juce::Component *control) {
+                return control && control->isVisible() && !control->getBounds().isEmpty() &&
+                       fallback.getLocalBounds().contains(control->getBounds()) && fallback.sample &&
+                       !fallback.sample->getBounds().intersects(control->getBounds()) &&
+                       std::none_of(fallback.controls.begin(), fallback.controls.end(), [&](const auto &parameter) {
+                           return parameter->isVisible() && parameter->getBounds().intersects(control->getBounds());
+                       });
+            };
+            check(!fallback.foldSwitch().isEmpty() && placed(fallbackStatus) &&
+                      std::all_of(device::kColorCabSizes.begin(), device::kColorCabSizes.end(),
+                                  [&](auto taps) { return placed(fallback.colorCabSizeButton(taps)); }) &&
+                      placed(fallback.colorCabDesignControl(0)) && placed(fallback.colorCabDesignControl(1)) &&
+                      placed(fallback.colorCabDesignControl(2)),
+                  "Color Cab fallback places Size, design knobs and status beside the sample and native parameters");
+        } else {
+            check(false, "Color Cab publishes a native parameter for the fallback layout fixture");
+        }
+    } else {
+        check(false, "Color Cab has a parameter publication for the fallback layout fixture");
+    }
     check(root.command(AppCommands::ToggleDeviceView) && !root.devices.isVisible() &&
               root.command(AppCommands::ToggleDeviceView),
           "SC-484: Device View can close and reopen during a build");
     refresh();
-    size = panels[0]->colorCabSizeControl();
+    size = panels[0]->colorCabSizeButton(256);
     buildStatus = panels[0]->colorCabBuildStatus();
     check(size && buildStatus && buildStatus->isVisible() && !size->isEnabled(),
           "SC-484: reopening Device View still shows the pending build");
@@ -7312,18 +7455,81 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-484: sample Undo restores the previous slot");
     refresh();
     const auto oldHead = OpJournal(document->store()).headSeq();
-    size->setSelectedId(512, juce::sendNotificationSync);
+    larger = panels[0]->colorCabSizeButton(512);
+    if (!larger) return;
+    larger->onClick();
     refresh();
-    check(buildStatus->isVisible() && !size->isEnabled() && size->getSelectedId() == 256 &&
+    check(buildStatus->isVisible() && !size->isEnabled() && size->getToggleState() &&
               panels[0]->sample->state() == SampleTile::State::Loaded && OpJournal(document->store()).headSeq() == oldHead,
           "SC-484: the loaded colour and its Size stay current while a new Size is prepared");
     check(finishBuild(), "SC-484: the prepared Size commits");
     refresh();
-    check(!buildStatus->isVisible() && size->isEnabled() && size->getSelectedId() == 512 &&
+    check(!buildStatus->isVisible() && size->isEnabled() && larger->getToggleState() &&
               root.command(AppCommands::Undo),
           "SC-484: completion selects the new Size and Undo is available");
     refresh();
-    check(size->getSelectedId() == 256, "SC-484: Undo sets Size from the restored slot");
+    check(size->getToggleState(), "SC-484: Undo sets Size from the restored slot");
+    const auto editable = designControls();
+    check(editable[0] && editable[1] && editable[2] &&
+              editable[0]->getTitle() == "Gamma" && editable[1]->getTitle() == "Smoothing" &&
+              editable[2]->getTitle() == "Pitch", "SC-504: Gamma, Smoothing and Pitch are labelled on the card");
+    if (!editable[0]) return;
+    editable[0]->setValue(.75, juce::sendNotificationSync);
+    check(pending && pending->colorCabOptions && pending->colorCabOptions->gamma == .75 &&
+              finishBuild(), "SC-504: turning a knob queues and commits a design rebuild");
+    refresh();
+    auto *gamma = dynamic_cast<ValueSlider *>(editable[0]);
+    check(gamma && dynamic_cast<ValueSlider *>(editable[1]) && dynamic_cast<ValueSlider *>(editable[2]),
+          "the three Color Cab knobs use the shared value control");
+    if (!gamma) return;
+    gamma->setMouseDragSensitivity(100);
+    constexpr int left = juce::ModifierKeys::leftButtonModifier;
+    const auto knob = juce::Point<float>{static_cast<float>(gamma->getWidth()) * .5f, 6.f};
+    const auto headSeq = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto beforeSlip = headSeq();
+    const auto beforeRequests = designRequests;
+    const auto slip = dragAt(*gamma, knob, knob.translated(0.f, -1.f), left);
+    gamma->mouseDown(pressAt(*gamma, knob, left));
+    gamma->mouseDrag(slip);
+    gamma->mouseUp(slip);
+    check(!pending && designRequests == beforeRequests && gamma->getValue() == .75 && headSeq() == beforeSlip,
+          "a one-pixel slip before reset queues no rebuild and makes no Undo step");
+    const auto checkReset = [&](const auto &reset, const char *label) {
+        const auto beforeReset = designRequests;
+        reset();
+        const bool saved = designRequests == beforeReset + 1 && pending && pending->colorCabOptions &&
+                           pending->colorCabOptions->gamma == .5 && finishBuild();
+        refresh();
+        const bool undone = saved && gamma->getValue() == .5 && root.command(AppCommands::Undo);
+        refresh();
+        check(undone && gamma->getValue() == .75, label);
+    };
+    checkReset([&] { gamma->mouseDoubleClick(pressAt(*gamma, knob, left)); },
+               "double-click after a slipped press resets Gamma in one edit");
+    checkReset([&] { gamma->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)); },
+               "Delete resets Gamma in one edit");
+    checkReset([&] {
+        const auto press = pressAt(*gamma, knob, left | juce::ModifierKeys::commandModifier);
+        gamma->mouseDown(press);
+        gamma->mouseUp(press);
+    }, "Ctrl/Cmd-click resets Gamma in one edit");
+    check(editable[0]->getValue() == .75 && root.command(AppCommands::Undo),
+          "SC-504: the knob displays the published value and can be undone");
+    refresh();
+    check(editable[0]->getValue() == .5, "SC-504: Undo restores the displayed Gamma");
+    const auto beforeDrag = designRequests;
+    const auto fine = dragAt(*gamma, knob, knob.translated(0.f, -50.f), left | juce::ModifierKeys::shiftModifier);
+    gamma->mouseDown(pressAt(*gamma, knob, left));
+    gamma->mouseDrag(fine);
+    check(!pending && designRequests == beforeDrag && std::abs(gamma->getValue() - .55) < 1e-8,
+          "Shift fine drag moves Gamma by one tenth of normal travel and defers the rebuild");
+    gamma->mouseUp(fine);
+    const bool fineSaved = designRequests == beforeDrag + 1 && pending && pending->colorCabOptions &&
+                           std::abs(pending->colorCabOptions->gamma - .55) < 1e-8 && finishBuild();
+    refresh();
+    const bool fineUndone = fineSaved && std::abs(gamma->getValue() - .55) < 1e-8 && root.command(AppCommands::Undo);
+    refresh();
+    check(fineUndone && gamma->getValue() == .5, "releasing the fine drag rebuilds once and is undone in one step");
     std::filesystem::rename(wav, dir / "cab-impulse-moved.wav");
     document->view().refresh(document->store());
     root.frame();
@@ -29981,6 +30187,56 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     check(root.setTrackAudioOutput(4, 1) && output(4) == 1 && !output(5) &&
               root.current()->findTrack(9)->parent == 8,
           "SC-261: choosing an unselected track changes only that track and keeps the grouped return");
+
+    const auto stripFor = [&](std::int64_t trackId) -> MixerStrip * {
+        const auto &strips = root.mixer.strips();
+        const auto found = std::ranges::find_if(strips, [trackId](const auto &strip) {
+            return strip->track() == trackId;
+        });
+        return found != strips.end() ? found->get() : nullptr;
+    };
+    const auto hasSource = [&](const juce::PopupMenu &menu, std::int64_t sourceId) {
+        const auto *source = root.reader().findTrack(sourceId);
+        if (!source)
+            return false;
+        const auto name = juce::String::fromUTF8(source->name.c_str());
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (item.getItem().subMenu && item.getItem().text == name)
+                return true;
+        return false;
+    };
+    auto *feederBefore = stripFor(10);
+    check(feederBefore && !hasSource(feederBefore->audioInputMenu(), 4),
+          "SC-277: schema 1.24 offers no track Audio From sources");
+
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Track Audio From schema");
+    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    db.exec(sql);
+    // Track 10 feeds track 5 through Audio To. Add a monitor tap from track 5 to track 4.
+    const bool tapped = root.setTrackAudioInput(4, rows::TrackAudioInput{5, engine::Tap::PostMixer});
+    check(tapped, "SC-277: the staged project taps a track that already receives an Audio To route");
+    if (tapped) {
+        root.frame();
+        const auto outputChoices = root.audioOutputChoices(4);
+        check(std::ranges::find(outputChoices, 5) == outputChoices.end() &&
+                  std::ranges::find(outputChoices, 10) == outputChoices.end() &&
+                  std::ranges::find(outputChoices, 1) != outputChoices.end(),
+              "SC-277: Audio To omits direct and indirect monitor feedback and still offers Main");
+        if (auto *feeder = stripFor(10)) {
+            const auto menu = feeder->audioInputMenu();
+            check(!hasSource(menu, 4) && !hasSource(menu, 5) && hasSource(menu, 9),
+                  "SC-277: Audio From omits downstream tracks and offers an unrelated source");
+        } else {
+            check(false, "SC-277: the Audio From menu is available on the feeder's mixer strip");
+        }
+        const auto journalHead = OpJournal(document->store()).headSeq();
+        const bool outputRefused = !root.setTrackAudioOutput(4, 10);
+        const bool inputRefused = !root.setTrackAudioInput(10, rows::TrackAudioInput{4, engine::Tap::PostMixer});
+        check(outputRefused && inputRefused && OpJournal(document->store()).headSeq() == journalHead,
+              "SC-277: stale Audio To and Audio From actions that would cause feedback write no Undo entry");
+    }
     document->release();
 }
 
@@ -30110,6 +30366,132 @@ void midiOutputReleaseDebt() {
           "SC-404: the exact reopened endpoint receives every old release before the fresh note");
     check(!has(deliveredElsewhere, 0x20863e00u) && !has(deliveredElsewhere, 0x20b64000u),
           "SC-404: release debt never reaches an endpoint with a different ID");
+}
+
+void midiOutputMpeZoneDebt() {
+    constexpr std::int64_t track = 7;
+    constexpr std::uint32_t note = 0x20913c5du, sustain = 0x20b0407fu;
+    constexpr std::uint32_t stale = 0x209e405du, blocked = 0x209e415du, fresh = 0x209e425du;
+    constexpr std::uint32_t otherNote = 0x2096435du;
+    constexpr std::uint32_t lowerNull = 0x20b0657fu, upperNull = 0x20bf647fu;
+    MidiOutputFeed feed;
+    MidiPortHost::Port primary;
+    primary.id = "out:mpe-zone-debt";
+    primary.name = "Hardware Synth";
+    primary.output = true;
+    auto other = primary;
+    other.id = "out:other-mpe-synth";
+    auto ports = withMidiPortSwitch(settings::Value::object(), primary.id, "track", true, primary.name);
+    ports = withMidiPortSwitch(ports, other.id, "track", true, other.name);
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::uint32_t> first, reopened, elsewhere;
+    int primaryOpenings = 0, failedOldNull = 0, failedReopenedNull = 0;
+    bool rejectLowerNull = false, rejectNextUpperNull = false;
+    MidiPortHost host([&] { return ports; }, {primary, other}, {}, {}, [&](const auto &port) {
+        const int opening = port.id == primary.id ? ++primaryOpenings : 0;
+        return MidiPortHost::OutputConnection{
+            [&, opening](std::uint32_t word) {
+                const std::lock_guard lock(mutex);
+                if (opening != 0 && rejectLowerNull && word == lowerNull) {
+                    ++(opening == 1 ? failedOldNull : failedReopenedNull);
+                    return false;
+                }
+                if (opening == 2 && rejectNextUpperNull && word == upperNull) {
+                    rejectNextUpperNull = false;
+                    return false;
+                }
+                (opening == 0 ? elsewhere : opening == 1 ? first : reopened).push_back(word);
+                changed.notify_all();
+                return true;
+            },
+            [] { return true; }};
+    });
+    host.setOutputFeed(&feed);
+    const auto primaryKey = engine::midiPortKey(primary.id);
+    const auto otherKey = engine::midiPortKey(other.id);
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    const auto configure = [&](MidiOutputFeed::Block &block, bool upper, std::uint8_t members) {
+        block.sink.configureZone(block.sink.context, primaryKey, track, 0, upper, members);
+    };
+    const auto send = [&](MidiOutputFeed::Block &block, std::uint64_t port, std::uint32_t word) {
+        block.sink.send(block.sink.context, port, track, 0, word);
+    };
+    const auto has = [](const auto &words, auto word) { return std::ranges::find(words, word) != words.end(); };
+    const auto waitFor = [&](const auto &predicate) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(1), predicate);
+    };
+
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        configure(block, false, 3);
+        send(block, primaryKey, sustain);
+        send(block, primaryKey, note);
+    }
+    check(waitFor([&] { return has(first, note); }), "SC-406: the worker delivers the first note");
+    {
+        const std::lock_guard lock(mutex);
+        check(first == std::vector<std::uint32_t>{0x20b06500u, 0x20b06406u, 0x20b00603u,
+                                                lowerNull, 0x20b0647fu, sustain, note},
+              "SC-406: the complete Lower setup and RPN Null precede the first voice words");
+        rejectLowerNull = true;
+    }
+    {
+        MidiOutputFeed::Block obsolete(feed, 0, now(), 48000);
+        const auto oldEpoch = obsolete.sink.epoch(obsolete.sink.context);
+        configure(obsolete, true, 9);
+        send(obsolete, primaryKey, stale);
+        ports = withMidiPortSwitch(ports, primary.id, "track", false, primary.name);
+        host.refresh();
+        {
+            const std::lock_guard lock(mutex);
+            const std::array releasePrefix{0x20b04000u, 0x20813c00u, 0x20b06500u, 0x20b06406u, 0x20b00600u};
+            check(first.size() == 12 && std::equal(releasePrefix.begin(), releasePrefix.end(), first.end() - 5) &&
+                      failedOldNull == 1,
+                  "SC-406: retirement lifts the pedal and note before the old RPN fails partway through Null");
+        }
+        ports = withMidiPortSwitch(ports, primary.id, "track", true, primary.name);
+        host.refresh();
+        check(primaryOpenings == 2 && oldEpoch != feed.revision(), "SC-406: reopen the same endpoint ID in a new epoch");
+        configure(obsolete, true, 8);
+        send(obsolete, primaryKey, stale);
+    }
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        configure(block, true, 2);
+        send(block, primaryKey, blocked);
+        send(block, otherKey, otherNote);
+    }
+    check(waitFor([&] { return has(elsewhere, otherNote); }),
+          "SC-406: an ordinary route on the other endpoint continues while cleanup is blocked");
+    {
+        const std::lock_guard lock(mutex);
+        check(failedReopenedNull > 0 && !has(reopened, upperNull) && !has(reopened, blocked),
+              "SC-406: the reopened endpoint with incomplete old RPN teardown blocks new setup and notes");
+        rejectLowerNull = false;
+        rejectNextUpperNull = true;
+    }
+
+    check(waitFor([&] { return std::ranges::count(reopened, upperNull) == 2; }),
+          "SC-406: the worker clears the partial Upper setup and retries it while idle");
+    {
+        MidiOutputFeed::Block block(feed, 0, now(), 48000);
+        send(block, primaryKey, fresh);
+    }
+    check(waitFor([&] { return has(reopened, fresh); }), "SC-406: the reopened endpoint takes fresh voice traffic");
+    const std::lock_guard lock(mutex);
+    const std::array tail{0x20b06500u, 0x20b06406u, 0x20b00600u, lowerNull, 0x20b0647fu,
+                          0x20bf6500u, 0x20bf6406u, 0x20bf0602u, 0x20bf657fu,
+                          0x20bf6500u, 0x20bf6406u, 0x20bf0600u, 0x20bf657fu, upperNull,
+                          0x20bf6500u, 0x20bf6406u, 0x20bf0602u, 0x20bf657fu, upperNull, fresh};
+    check(reopened.size() >= tail.size() && std::equal(tail.rbegin(), tail.rend(), reopened.rbegin()) &&
+              !has(reopened, stale) && !has(reopened, blocked) &&
+              !has(reopened, 0x20bf0609u) && !has(reopened, 0x20bf0608u),
+          "SC-406: the exact endpoint receives the whole old transaction before the new setup and fresh note");
+    check(elsewhere == std::vector<std::uint32_t>{otherNote},
+          "SC-406: retry neither sends debt to an identically named endpoint nor resets its ordinary note");
 }
 
 // SC-257: deferred Arrangement Record is UI intent until playback begins.
@@ -44295,6 +44677,7 @@ int main(int argc, char **argv) {
     trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
     trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
     trace("midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
+    trace("midiOutputMpeZoneDebt", [&] { midiOutputMpeZoneDebt(); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
@@ -44371,6 +44754,7 @@ int main(int argc, char **argv) {
     trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
+    trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
     trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });

@@ -50,6 +50,10 @@ Checks, in order:
      still deletes tracks and edits quickly in a 1.24 song; a build without the
      fade code is still refused by the essential marker the first curve or
      shape writes, which it does not know.
+  9d. Reserved MIDI output 1.28 adds optional fields to the existing
+     routing.channel_map BLOB, with no DDL.
+  9e. Reserved track routing 1.31 adds two owned tables, a source index and
+     an essential 1.31 reader marker while leaving the released minor intact.
 """
 
 from __future__ import annotations
@@ -979,6 +983,72 @@ def main() -> int:
             ok("fade tables are additive over 1.23, ownership cascades cleanly, and the markers name no minimum reader")
     except (OSError, sqlite3.Error) as exc:
         fail(f"fade schema could not be validated: {exc}")
+
+    print("[9d] reserved MIDI output 1.28")
+    channel_map = next((column for column in current.execute("PRAGMA table_info(routing)")
+                        if column[1] == "channel_map"), None)
+    if channel_map is None or channel_map[2] != "BLOB":
+        fail("reserved MIDI MPE settings need the existing routing.channel_map BLOB")
+    elif spec_minor < 28:
+        ok("1.28 reuses the MIDI hardware route with no DDL or rewrite of older rows")
+
+    print("[9e] reserved track routing 1.31")
+    if spec_minor < 31:
+        before_routing = fail.count  # type: ignore[attr-defined]
+        staged_routing = sqlite3.connect(":memory:")
+        try:
+            staged_routing.executescript(SCHEMA.read_text(encoding="utf-8"))
+            before = objects(staged_routing)
+            ddl = SCHEMA.parent / "pending" / "track-routing-1.31.sql"
+            staged_routing.executescript(ddl.read_text(encoding="utf-8"))
+            after = objects(staged_routing)
+            wanted = {"track_inputs", "track_inputs_source", "track_outputs"}
+            if not before <= after or {row[1] for row in after - before} != wanted:
+                fail("the reserved track-routing step must only add its two tables and source index")
+            if staged_routing.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION:
+                fail("staged track routing rewrote the production version")
+            marker_query = ("SELECT criticality, min_reader, scope_kind, scope_id FROM extensions "
+                            "WHERE ns='org.adidaw.track-routing' AND key='audio_routes'")
+            if (current.execute(marker_query).fetchall() or
+                    staged_routing.execute(marker_query).fetchall() != [("essential", 1031, "project", None)]):
+                fail("1.31 must reserve its essential project marker for the staged schema")
+            staged_routing.executescript("""
+                INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
+                INSERT INTO track_inputs VALUES (1, 2, 'post_fx');
+                INSERT INTO track_outputs VALUES (1, 'sends_only'), (2, 'no_output');
+            """)
+            try:
+                with staged_routing:
+                    staged_routing.execute("DELETE FROM tracks WHERE id=2")
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                fail("a source is a reference and must not own the listener's input row")
+            staged_routing.executescript("""
+                DELETE FROM track_inputs WHERE source_track_id=2;
+                DELETE FROM tracks WHERE id=2;
+            """)
+            if (staged_routing.execute("SELECT * FROM track_inputs").fetchall() or
+                    staged_routing.execute("SELECT * FROM track_outputs").fetchall() != [(1, "sends_only")] or
+                    staged_routing.execute("PRAGMA foreign_key_check").fetchall()):
+                fail("the captured deletion must clear the source's listeners and own output mode")
+            for sql in (
+                "INSERT INTO track_inputs VALUES (1, 1, 'pre_fx')",
+                "INSERT INTO track_inputs VALUES (1, 99, 'post_mixer')",
+                "UPDATE track_outputs SET mode='unknown' WHERE track_id=1",
+            ):
+                try:
+                    with staged_routing:
+                        staged_routing.execute(sql)
+                except sqlite3.IntegrityError:
+                    continue
+                fail(f"reserved track routing accepted an invalid write: {sql}")
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"reserved track routing could not be validated: {exc}")
+        finally:
+            staged_routing.close()
+        if fail.count == before_routing:  # type: ignore[attr-defined]
+            ok("1.31 is staged with owned route rows, non-owning input sources and an essential marker")
 
     n = fail.count  # type: ignore[attr-defined]
     print()

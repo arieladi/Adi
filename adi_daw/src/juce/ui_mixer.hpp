@@ -144,7 +144,7 @@ class MixerStrip final : public juce::Component,
     std::optional<Monitor> monitorAt(juce::Point<int>) const noexcept;
     juce::PopupMenu monitorMenu();
     bool onAudioInput(juce::Point<int>) const noexcept;
-    juce::PopupMenu audioInputMenu();
+    juce::PopupMenu audioInputMenu(bool tapOnly = false);
     std::function<void(juce::PopupMenu)> onAudioInputMenu;
     // Whether the sends show, in the row and in the Mixer View: the View menu's Sends (§42.1).
     bool showsSends() const noexcept;
@@ -219,7 +219,10 @@ class MixerStrip final : public juce::Component,
     void paintInOut(juce::Graphics &, int x) const;
     const char *audioInputLabel() const;
     bool audioInputIsResampling() const;
-    void showAudioInputMenu();
+    juce::String audioInputSourceLabel() const;
+    std::optional<rows::TrackAudioInput> trackAudioInput() const;
+    bool onAudioInputChannel(juce::Point<int>) const noexcept;
+    void showAudioInputMenu(bool tapOnly);
     juce::Rectangle<int> monitorBounds() const noexcept;
     void layoutMonitor();
     class MonitorSwitch final : public juce::Component, public juce::SettableTooltipClient {

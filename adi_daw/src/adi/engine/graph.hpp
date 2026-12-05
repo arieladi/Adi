@@ -954,6 +954,8 @@ public:
     /// what makes a group a node with no device rather than a special case
     /// (ADR-0044).
     bool connect(NodeId from, NodeId to, Bus bus = Bus::Main);
+    /// Owner only. Check a proposed dependency against both audio buses.
+    [[nodiscard]] bool wouldCycle(NodeId from, NodeId to) const;
     bool connectTrackRoute(NodeId from, NodeId to, Bus bus, std::int64_t sourceTrack);
 
     /// How many nodes have been added. Lets a caller assert what it built

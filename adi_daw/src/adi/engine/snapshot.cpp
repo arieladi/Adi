@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "adi/track_audio_input.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/clip_details.hpp"
@@ -146,7 +147,7 @@ bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
         a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
-        a.midiOutput != b.midiOutput ||
+        a.midiOutput != b.midiOutput || a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
         a.clips != b.clips || a.takeClips != b.takeClips || a.takeLanes != b.takeLanes || // pointer identity: already shared
@@ -500,6 +501,28 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     } catch (const std::exception&) {
     }
 
+    std::map<std::int64_t, rows::TrackAudioInput> audioInputs;
+    std::map<std::int64_t, rows::TrackAudioOutputMode> audioOutputModes;
+    try {
+        if (db.tableExists("track_inputs")) {
+            SQLite::Statement inputs(db, "SELECT track_id,source_track_id,tap FROM track_inputs");
+            while (inputs.executeStep())
+                if (const auto tap = trackAudioTapFromKey(inputs.getColumn(2).getString()))
+                    audioInputs.emplace(inputs.getColumn(0).getInt64(),
+                                        rows::TrackAudioInput{inputs.getColumn(1).getInt64(), *tap});
+        }
+        if (db.tableExists("track_outputs")) {
+            SQLite::Statement outputs(db, "SELECT track_id,mode FROM track_outputs");
+            while (outputs.executeStep()) {
+                const auto mode = outputs.getColumn(1).getString();
+                if (mode == "sends_only" || mode == "no_output")
+                    audioOutputModes.emplace(outputs.getColumn(0).getInt64(), mode == "sends_only"
+                        ? rows::TrackAudioOutputMode::SendsOnly : rows::TrackAudioOutputMode::NoOutput);
+            }
+        }
+    } catch (const std::exception&) {
+        // A partially readable project can still show its main rows.
+    }
     std::map<std::int64_t, std::vector<TakeLaneNode>> takeLanes;
     try {
         SQLite::Statement lanes(db, "SELECT track_id,id,name,muted FROM lanes WHERE kind='take' ORDER BY track_id,ord,id");
@@ -512,6 +535,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
 
     std::map<std::int64_t, rows::MidiOutput> midiOutputs;
     try {
+        const bool allowMpe = rows::midiMpeRoutingAvailable(store);
         SQLite::Statement routes(db, "SELECT src_id,channel_map FROM routing WHERE src_kind='track' "
                                     "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' "
                                     "AND enabled<>0 AND channel_map IS NOT NULL ORDER BY id");
@@ -519,7 +543,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             const auto data = routes.getColumn(1);
             if (data.getBytes() == 0) continue;
             auto route = rows::decodeMidiOutput({static_cast<const std::byte*>(data.getBlob()),
-                                                 static_cast<std::size_t>(data.getBytes())});
+                                                 static_cast<std::size_t>(data.getBytes())}, allowMpe);
             if (route) midiOutputs.try_emplace(routes.getColumn(0).getInt64(), std::move(*route));
         }
     } catch (const std::exception&) {
@@ -567,6 +591,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 t.inputRef = st.getColumn(17).getString();
             if (const auto output = audioOutputs.find(t.id); output != audioOutputs.end())
                 t.audioOutput = output->second;
+            if (const auto input = audioInputs.find(t.id); input != audioInputs.end())
+                t.audioInput = input->second;
+            if (const auto mode = audioOutputModes.find(t.id); mode != audioOutputModes.end())
+                t.audioOutputMode = mode->second;
             if (const auto output = midiOutputs.find(t.id); output != midiOutputs.end())
                 t.midiOutput = output->second;
             if (groupRoots.contains(t.id))
@@ -739,7 +767,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 node.uid=info.uid;node.empty=info.empty;node.mediaHash=info.mediaHash;node.hasDerivedState=!info.empty && value.contains("derived");
                 if (node.hasDerivedState && info.uid == "org.adidaw.builtin.color-cab")
                     node.colorCabResponse = colorCabResponse(value);
-                node.colorCabSize=info.colorCabSize;
+                node.colorCabOptions=info.colorCabOptions;
 
             }
             if(node.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");

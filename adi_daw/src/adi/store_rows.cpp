@@ -9,6 +9,7 @@
 #include "adi/blob.hpp"
 #include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
+#include "adi/track_audio_input.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -62,7 +63,12 @@ bool query(Model& m, const SQLite::Database& db, const char* table, const char* 
 
 }  // namespace
 
-std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data) {
+bool midiMpeRoutingAvailable(const Store& store) {
+    SQLite::Statement version(store.db(), "PRAGMA user_version");
+    return version.executeStep() && version.getColumn(0).getInt() >= kMidiMpeSchemaUserVersion;
+}
+
+std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data, bool allowMpe) {
     std::string error;
     const auto mapping = decodeFromLog(data, error);
     if (!mapping || !mapping->is_object() || !mapping->contains("midiPort") ||
@@ -71,7 +77,18 @@ std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data) {
     auto port = mapping->at("midiPort").get<std::string>();
     const auto channel = mapping->at("midiChannel").get<std::int64_t>();
     if (!port.starts_with("out:") || port.size() <= 4 || channel < 1 || channel > 16) return {};
-    return MidiOutput{std::move(port), static_cast<int>(channel)};
+    MidiOutput result{std::move(port), static_cast<int>(channel)};
+    if (allowMpe && (mapping->contains("mpeZone") || mapping->contains("mpeMembers"))) {
+        const auto zone = mapping->find("mpeZone");
+        const auto count = mapping->find("mpeMembers");
+        if (zone == mapping->end() || count == mapping->end() ||
+            !zone->is_string() || !count->is_number_integer()) return {};
+        const auto& name = zone->get_ref<const std::string&>();
+        const auto members = count->get<std::int64_t>();
+        if ((name != "lower" && name != "upper") || members < 1 || members > 15) return {};
+        result.mpeZone = engine::MpeOutputZone{name == "upper", static_cast<std::uint8_t>(members)};
+    }
+    return result;
 }
 
 // --- notes ------------------------------------------------------------------
@@ -233,6 +250,35 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
 
     std::map<std::int64_t,Track*> trackById;
     for(auto& track:m.tracks)trackById.emplace(track.id,&track);
+    if (hasTrackAudioInputStorage(store))
+        query(m, db, "track_inputs", "SELECT track_id,source_track_id,tap FROM track_inputs ORDER BY track_id",
+              [&](const SQLite::Statement& st) {
+                  const auto destination = st.getColumn(0).getInt64();
+                  const auto source = st.getColumn(1).getInt64();
+                  const auto receiver = trackById.find(destination);
+                  const auto sender = trackById.find(source);
+                  const auto tap = trackAudioTapFromKey(st.getColumn(2).getString());
+                  if (receiver == trackById.end() || receiver->second->kind != "audio" ||
+                      sender == trackById.end() || !supportsTrackAudioInputSource(sender->second->kind) ||
+                      source <= 0 || destination <= 0 || source == destination || !tap) {
+                      m.problems.push_back("track_inputs#" + std::to_string(destination) + ": invalid audio input");
+                      return;
+                  }
+                  receiver->second->audioInput = TrackAudioInput{source, *tap};
+              });
+    if (db.tableExists("track_outputs"))
+        query(m, db, "track_outputs", "SELECT track_id,mode FROM track_outputs ORDER BY track_id",
+              [&](const SQLite::Statement& st) {
+                  const auto id = st.getColumn(0).getInt64();
+                  const auto track = trackById.find(id);
+                  const auto mode = st.getColumn(1).getString();
+                  if (track == trackById.end() || (mode != kTrackAudioOutputModeKeys[1] && mode != kTrackAudioOutputModeKeys[2])) {
+                      m.problems.push_back("track_outputs#" + std::to_string(id) + ": invalid track or output mode");
+                      return;
+                  }
+                  track->second->audioOutputMode = mode == kTrackAudioOutputModeKeys[1]
+                      ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::NoOutput;
+              });
     query(m,db,"track_recording_options",
         "SELECT track_id,record_enabled,record_grid,play_enabled,play_grid,play_forgiveness_ms,keep_monitoring_latency FROM track_recording_options",
         [&](const SQLite::Statement& statement) {
@@ -438,6 +484,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     if(db.tableExists("routing_key_taps"))
         query(m,db,"routing_key_taps","SELECT routing_id,tap FROM routing_key_taps",
               [&](const SQLite::Statement& st){keyTaps.emplace(st.getColumn(0).getInt64(),st.getColumn(1).getString());});
+    const bool allowMpe = midiMpeRoutingAvailable(store);
     query(m, db, "routing",
           "SELECT id, src_kind, src_id, dst_kind, dst_id, kind, ord, gain_db, "
           "       pan, pre_fader, enabled, origin, channel_map FROM routing",
@@ -459,7 +506,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   const auto data = st.getColumn(12);
                   if (data.isBlob() && data.getBytes() > 0) {
                       r.midiOutput = decodeMidiOutput({static_cast<const std::byte*>(data.getBlob()),
-                          static_cast<std::size_t>(data.getBytes())});
+                          static_cast<std::size_t>(data.getBytes())}, allowMpe);
                   }
               }
               if (const auto tap = individualTaps.find(r.id); tap != individualTaps.end())

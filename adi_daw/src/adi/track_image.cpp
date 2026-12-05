@@ -215,6 +215,8 @@ public:
             if(kind.empty())continue;
             const auto& id=removed.before.at(idColumn);
             if(kind=="track" || kind=="device")matching("routing","(src_kind=? AND src_id=?) OR (dst_kind=? AND dst_id=?)",Payload::array({kind,id,kind,id}));
+            if (kind == "track" && !sourceRead)
+                matching("track_inputs", "source_track_id=?", Payload::array({id}));
             matching("automation_lanes","owner_kind=? AND owner_id=?",Payload::array({kind,id}));
             if(kind=="clip" && !sourceRead)
                 matching("extensions","scope_kind='clip' AND scope_id=? AND ns=? AND key=? AND criticality='advisory' "
@@ -429,6 +431,10 @@ class TrackCopyImage {
                 const bool copyRoute = sidechain ? ownDestination : ownSource;
                 if (!copyRoute ||
                     !endpointExists(source, values.at("src_id")) || !endpointExists(destination, values.at("dst_id")))
+                    omitted.insert(identity);
+            } else if (row.table == "track_inputs") {
+                // The input belongs to its receiver. The deletion image also contains tracks listening to us.
+                if (!owned("tracks", values.at("track_id")) || !endpointExists("tracks", values.at("source_track_id")))
                     omitted.insert(identity);
             } else if (row.table == "frozen_renders" || row.table == "frozen_groups") {
                 // Cache fingerprints describe the original track identities.

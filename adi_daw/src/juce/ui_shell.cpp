@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/track_audio_input.hpp"
+#include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include "adi/engine/plan.hpp"
@@ -62,6 +64,43 @@ bool audioDestination(const rows::Track &track, const rows::Track &target) {
         return *track.parentId == target.id && target.kind == "group";
     return target.kind == "master" || target.kind == "audio" || target.kind == "instrument" ||
            target.kind == "group" || target.kind == "return";
+}
+
+using AudioTrackLinks = std::vector<std::vector<std::size_t>>;
+enum class AudioRouteDirection { Upstream, Downstream };
+
+AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, AudioRouteDirection direction) {
+    AudioTrackLinks links(plan.nodes.size());
+    const auto add = [&](std::size_t from, std::size_t to) {
+        if (direction == AudioRouteDirection::Upstream)
+            links[to].push_back(from);
+        else
+            links[from].push_back(to);
+    };
+    // Device keys end inside a chain and return self-sends close outside the graph order.
+    for (const auto &edge : plan.edges)
+        if (!edge.feedback && edge.keyDevice == 0)
+            add(edge.from, edge.to);
+    // Audio From monitoring creates dependencies in the realised graph.
+    for (const auto &[receiver, input] : plan.trackInputs) {
+        const auto from = plan.indexOf(input.sourceTrack), to = plan.indexOf(receiver);
+        if (from && to)
+            add(*from, *to);
+    }
+    return links;
+}
+
+std::vector<bool> reachableAudioTracks(const AudioTrackLinks &links, std::size_t start) {
+    std::vector<bool> visited(links.size(), false);
+    std::vector<std::size_t> visit{start};
+    visited[start] = true;
+    for (std::size_t at = 0; at < visit.size(); ++at)
+        for (const auto next : links[visit[at]])
+            if (!visited[next]) {
+                visited[next] = true;
+                visit.push_back(next);
+            }
+    return visited;
 }
 
 std::int64_t defaultAudioDestination(const rows::Model &model, const rows::Track &track) {
@@ -5251,12 +5290,8 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
     const auto plan = engine::planGraph(model);
     if (!plan.indexOf(id))
         return {};
-    // A destination feeding an eligible source would close a loop. Self
-    // sends on returns are outside the graph order.
-    std::vector<std::vector<std::size_t>> upstream(plan.nodes.size());
-    for (const auto &edge : plan.edges)
-        if (!edge.feedback && edge.keyDevice == 0)
-            upstream[edge.to].push_back(edge.from);
+    // A destination feeding an eligible source would close a loop.
+    const auto upstream = audioTrackLinks(plan, AudioRouteDirection::Upstream);
     std::vector<const rows::Track *> plannedTracks(plan.nodes.size());
     for (const auto &track : model.tracks)
         if (const auto node = plan.indexOf(track.id))
@@ -5266,19 +5301,10 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
         const auto start = plan.indexOf(source->id);
         if (!start)
             continue;
-        std::vector<bool> visited(plan.nodes.size(), false);
-        std::vector<std::size_t> visit{*start};
-        visited[*start] = true;
-        for (std::size_t at = 0; at < visit.size(); ++at) {
-            const auto node = visit[at];
-            if (const auto *target = plannedTracks[node]; target && audioDestination(*source, *target))
+        const auto visited = reachableAudioTracks(upstream, *start);
+        for (std::size_t node = 0; node < visited.size(); ++node)
+            if (const auto *target = plannedTracks[node]; visited[node] && target && audioDestination(*source, *target))
                 wouldCycle[node] = true;
-            for (const auto preceding : upstream[node])
-                if (!visited[preceding]) {
-                    visited[preceding] = true;
-                    visit.push_back(preceding);
-                }
-        }
     }
     std::vector<std::int64_t> choices;
     for (const auto &target : model.tracks) {
@@ -5286,6 +5312,28 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
         if (index && !wouldCycle[*index] && audioDestination(*sources.front(), target))
             choices.push_back(target.id);
     }
+    std::ranges::sort(choices);
+    return choices;
+}
+
+std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t id) const {
+    if (!hasTrackAudioInputStorage(submitter_.store()))
+        return {};
+    const auto model = rows::readModel(submitter_.store());
+    const auto track = std::ranges::find(model.tracks, id, &rows::Track::id);
+    if (track == model.tracks.end() || track->kind != "audio")
+        return {};
+    const auto plan = engine::planGraph(model);
+    const auto receiver = plan.indexOf(id);
+    if (!receiver)
+        return {};
+    // A source fed by the receiver would close a loop when it monitors that source.
+    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, AudioRouteDirection::Downstream), *receiver);
+    std::vector<std::int64_t> choices;
+    for (const auto &source : model.tracks)
+        if (const auto index = plan.indexOf(source.id);
+            index && !downstream[*index] && supportsTrackAudioInputSource(source.kind))
+            choices.push_back(source.id);
     std::ranges::sort(choices);
     return choices;
 }
@@ -5315,10 +5363,14 @@ bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::M
         }
         if (output) {
             RowIds ids(store.db());
-            prepared.requests.push_back(track_edits_detail::op("routing.connect",
-                {{"id", ids.next("routing")}, {"srcKind", "track"}, {"src", id},
-                 {"dstKind", "hw_out"}, {"dst", 0}, {"kind", "main"},
-                 {"midiPort", output->port}, {"midiChannel", output->channel}}, "MIDI To"));
+            Payload payload{{"id", ids.next("routing")}, {"srcKind", "track"}, {"src", id},
+                            {"dstKind", "hw_out"}, {"dst", 0}, {"kind", "main"},
+                            {"midiPort", output->port}, {"midiChannel", output->channel}};
+            if (output->mpeZone) {
+                payload["mpeZone"] = output->mpeZone->upper ? "upper" : "lower";
+                payload["mpeMembers"] = output->mpeZone->memberCount;
+            }
+            prepared.requests.push_back(track_edits_detail::op("routing.connect", std::move(payload), "MIDI To"));
         }
         read.commit();
     } catch (const std::exception& error) {
@@ -5356,6 +5408,9 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
                     if (route.enabled && route.kind == "main" && route.srcKind == "track" &&
                         route.srcId == source->id && route.dstKind == "track")
                         previous.push_back(&route);
+                if (source->audioOutputMode != rows::TrackAudioOutputMode::Normal)
+                    prepared.requests.push_back(track_edits_detail::op("routing.setTrackAudioOutputMode",
+                        {{"id", source->id}, {"mode", "normal"}}, "Audio To"));
                 const bool unchanged = previous.empty() ? destination == defaultDestination
                     : previous.size() == 1 && previous.front()->dstId == destination;
                 if (unchanged)
@@ -5394,6 +5449,58 @@ bool AdiRootComponent::setTrackAudioOutput(std::int64_t id, std::int64_t destina
     }
 }
 
+bool AdiRootComponent::setTrackAudioOutputMode(std::int64_t id, rows::TrackAudioOutputMode mode) {
+    auto &store = editStore();
+    try {
+        const auto head = OpJournal(store).headSeq();
+        const auto model = rows::readModel(store);
+        const auto sources = audioOutputSources(model, id);
+        std::vector<std::int64_t> ids;
+        for (const auto *source : sources) ids.push_back(source->id);
+        auto edit = prepareTrackAudioOutputMode(store, ids, mode);
+        if (!edit.ok) return fail(edit.error);
+        if (edit.requests.empty()) return true;
+        std::string error;
+        if (validateAudioRouting && !validateAudioRouting(edit.candidate, error))
+            return fail(error);
+        struct Prepared {
+            std::vector<OpRequest> requests;
+            CommitOptions options;
+        } prepared{std::move(edit.requests), {}};
+        prepared.requests.front().selBefore = session_.advisory();
+        prepared.options.expectHead = head;
+        return edited(submitter_.commitPrepared(std::move(prepared), [](Store &target, Prepared &request, Actor) {
+            return OpJournal(target).commit(request.requests, request.options);
+        }));
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
+}
+
+bool AdiRootComponent::setTrackAudioInput(std::int64_t id, rows::TrackAudioInput route) {
+    const auto current = view_.current();
+    const auto *track = current ? current->findTrack(id) : nullptr;
+    if (!track || track->kind != "audio")
+        return fail("Audio inputs are available on audio tracks.");
+    if (track->audioInput == route) return true;
+    try {
+        struct Prepared {
+            std::vector<OpRequest> requests;
+            CommitOptions options;
+        } prepared{{adi::setTrackAudioInput(id, route)}, {}};
+        prepared.requests.front().selBefore = session_.advisory();
+        prepared.options.expectHead = OpJournal(editStore()).headSeq();
+        prepared.options.beforeCommit = [&](SQLite::Database &, std::int64_t, std::string &error) {
+            return !validateAudioRouting || validateAudioRouting(rows::readModel(editStore()), error);
+        };
+        return edited(submitter_.commitPrepared(std::move(prepared), [](Store &target, Prepared &request, Actor) {
+            return OpJournal(target).commit(request.requests, request.options);
+        }));
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
+}
+
 bool AdiRootComponent::setAudioInput(std::int64_t id, std::string_view ref) {
     const auto current = view_.current();
     const auto *track = current ? current->findTrack(id) : nullptr;
@@ -5403,6 +5510,10 @@ bool AdiRootComponent::setAudioInput(std::int64_t id, std::string_view ref) {
     if (ref != kResamplingInput &&
         std::none_of(choices.begin(), choices.end(), [&](const auto &choice) { return choice.ref == ref; }))
         return fail("That external input is unavailable. Open Audio Settings to configure inputs.");
+    if (track->audioInput) {
+        return submitEdits({adi::setTrackAudioInput(id, std::nullopt),
+                            track_edits_detail::op("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From")});
+    }
     if (track->inputRef && *track->inputRef == ref)
         return true;
     return submitEdit("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From");

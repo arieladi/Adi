@@ -280,8 +280,11 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
     knob(graphics, dial.toFloat(), static_cast<float>(std::clamp(record->playing, 0., 1.)), visual.tint, hero, opacity);
     graphics.setColour(cardInk.withAlpha(opacity));
     graphics.setFont(look::font(hero ? std::clamp(static_cast<float>(dial.getHeight()) * .20f, 11.f, 18.f) : tight ? 8.5f : 10.f, true));
-    graphics.drawFittedText(readout, readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 0, 0),
-                            juce::Justification::centred, 1, .5f);
+    const auto textBounds = readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 1, 0);
+    // JUCE's fitting limits glyph compression but does not clip to the text bounds.
+    // Character readouts remain inside their own cell even at the minimum card height.
+    if (graphics.reduceClipRegion(textBounds))
+        graphics.drawFittedText(readout, textBounds, juce::Justification::centred, 1, .5f);
 }
 
 struct DevicePanelView::BuiltinCard {
@@ -429,7 +432,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
             sample->setCardPresentation(data->uid == "org.adidaw.builtin.sampler");
         }
     }
-    placeColorCabControls(place(body, builtin_card::color_cab_card::sizeChooser),
+    placeColorCabControls(place(body, builtin_card::color_cab_card::sizeButtons),
+                          place(body, builtin_card::color_cab_card::designControls),
                           place(body, builtin_card::color_cab_card::buildStatus));
     for (std::size_t selectorIndex = 0; selectorIndex < card.selectors.size(); ++selectorIndex) {
         auto &buttons = card.selectors[selectorIndex];

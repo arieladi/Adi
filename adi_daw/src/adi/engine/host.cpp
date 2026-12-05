@@ -332,6 +332,29 @@ bool GraphHost::RenderBlock::process(const AudioIo& io, std::span<const std::int
 bool GraphHost::RenderBlock::copyMainOutput(const AudioIo& io) const noexcept {
     return valid() && snapshot_->graph().graph().copyMainOutput(io);
 }
+NodeId GraphHost::RenderBlock::trackRecordingTapNode(const rows::TrackAudioInput& input,
+                                                   std::span<const std::int64_t> receivers) const noexcept {
+    if (!valid() || receivers.empty())
+        return kInvalidNode;
+    const auto& realized = snapshot_->graph();
+    const auto node = realized.recordingTapFor(receivers.front(), input);
+    if (node == kInvalidNode)
+        return kInvalidNode;
+    for (std::size_t i = 1; i < receivers.size(); ++i)
+        if (realized.recordingTapFor(receivers[i], input) != node)
+            return kInvalidNode;
+    return node;
+}
+bool GraphHost::RenderBlock::hasTrackRecordingTap(const rows::TrackAudioInput& input,
+                                                 std::span<const std::int64_t> receivers) const noexcept {
+    return trackRecordingTapNode(input, receivers) != kInvalidNode;
+}
+bool GraphHost::RenderBlock::copyTrackRecordingTap(const rows::TrackAudioInput& input,
+                                                  std::span<const std::int64_t> receivers,
+                                                  const AudioIo& io) const noexcept {
+    const auto node = trackRecordingTapNode(input, receivers);
+    return node != kInvalidNode && snapshot_->graph().graph().copyNodeOutput(node, io);
+}
 void GraphHost::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);
