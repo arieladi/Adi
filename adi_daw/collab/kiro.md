@@ -4,7 +4,7 @@
 
 **Status: PR requested** - all eight items verified; fixes for items 2, 3, 4, 5, 6, 7 committed on `basics/kiro-audit-859`. POSIX verified by CI run 47360019661 (all jobs success, including gcc/clang strict and both JUCE legs).
 
-**New chain: DF-E121** on `basics/kiro-df-e121` (from `origin/main`). Status: implementation and tests committed; POSIX CI running on the final fix (run 47460325791).
+**New chain: DF-E121** on `basics/kiro-df-e121` (from `origin/main`). Status: implementation and tests committed; Linux CI green on the final fix (run 47460325791), Windows/macOS/JUCE legs still running.
 
 ---
 
@@ -28,7 +28,9 @@
 
 **Windows results (ADI_WERROR=ON):** `adi_collect_export_tests` PASS 165 checks; `adi_recording_commands_tests` 416 checks, 0 failures; `adi_project_files_tests` PASS 232 checks; `adi_project_replace_tests` PASS 86 checks; `adi_render_queue_tests` PASS 556 checks; `adi_audio_recording_tests` 244 checks; `adi_device_tests` PASS 60 checks; `adi_export_destination_tests` 79 checks; `adi_plugin_admission_tests` 27 checks; `adi_warp_tests` 166 checks.
 
-**POSIX CI:** First run 47448962566 (gcc) passed all new tests (`adi_collect_export_tests`, `adi_project_replace_tests`, `adi_recording_commands_tests`) but failed one existing test, `first-save retry: publish when the volume does not support replacing rename`. Cause: the retry's old target is a project file that `adoptFileSave` opens as a Store, which changes its bytes after publication; the digest captured at publication no longer matched. Fix (commit 9268e7891): capture the retry's removal digest at preflight in `prepareFileSave`, alongside `expectedTarget`, using `blake3FileNoBlock`; the old target is now bound to its content at the moment the retry is authorized. Re-running CI on the fix (run 47460325791).
+**POSIX CI:** Run 47460325791 on the final fix: `ubuntu x86_64 · gcc · libstdc++` `100% tests passed out of 388`; `zero warnings + hardened libstdc++ (gcc)` (ADI_WERROR=ON) `100% tests passed out of 384`; `ubuntu x86_64 · clang · libstdc++`, `zero warnings + hardened libstdc++ (clang)`, `zero warnings + hardened libc++ (apple clang)`, `Pd tier`, `ubuntu arm64 · gcc` all success. Windows/macOS/JUCE legs still running at the time of writing.
+
+**First CI finding (fixed):** run 47448962566 failed only `first-save retry: publish when the volume does not support replacing rename`. The retry's old target is a project file that `adoptFileSave` opens as a Store, which changes its bytes after publication, so the publication-time digest no longer matched. Fix (commit 9268e7891): `prepareFileSave` captures the retry's removal digest at preflight with `blake3FileNoBlock`, alongside `expectedTarget`; the old target is bound to its content at the moment the retry is authorized.
 
 ---
 
