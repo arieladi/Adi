@@ -30611,8 +30611,10 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     root.afterEdit = [&] { document->synchronise(); };
     root.readRecordStates = [&] { return document->recordStates(); };
     int starts = 0;
+    std::int64_t startedAt = -1;
     root.startRecording = [&](std::int64_t insertTick, bool playing, bool overdub) {
         ++starts;
+        startedAt = insertTick;
         const bool ok = document->startRecording(insertTick, 2, playing, 0, {}, audio::WavFormat::Float32, overdub);
         if (!ok)
             root.say(document->error());
@@ -30750,6 +30752,35 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     check(starts == 5 && !mailbox.desiredPlaying() && !record.getToggleState(),
           "Stop cancels a waiting Record even when it cannot queue a transport command");
 
+    // From stopped, Record starts where Play would (the review of PR #870): Live's Record starts
+    // playback (manual 19.3.1), which "begins from the insert marker" or a time selection (6.3, 6.6).
+    // A time selection dragged right to left leaves the insert marker at its right end.
+    const auto selectRightToLeft = [&] {
+        auto &sel = root.arrangement.geometry.selection;
+        sel.track = 4;
+        sel.toTrack = sel.clip = 0;
+        sel.picked.clear();
+        sel.pickedClips.clear();
+        sel.insert = sel.start = 7680;
+        sel.end = 3840;
+        sel.marked = true;
+        root.publishSelection();
+    };
+    selectRightToLeft();
+    check(root.arrangement.playStart() == 3840, "Play would start at the time selection's left edge");
+    check(root.keyPressed(f9) && starts == 6 && startedAt == 3840 && document->recording(),
+          "Record from stopped starts at the selection's left edge, not at the insert marker");
+    check(root.command(AppCommands::Stop), "stop that Record");
+    block();
+    check(document->settleRecording(), "settle the take from the selection's edge");
+    selectRightToLeft();
+    record.clicked(shift);
+    check(root.command(AppCommands::PlayStop) && starts == 7 && startedAt == 3840,
+          "a waiting Record started by Space starts where Play would, too");
+    check(root.command(AppCommands::Stop), "stop the waiting Record's take");
+    block();
+    check(document->settleRecording(), "settle the waiting Record's take");
+
     check(root.armTrack(4, false), "disarm the last audio track before testing refused Record starts");
     document->setAutomationArmed(false); // SC-335 allows recording automation without an armed track.
     const auto plays = [&] {
@@ -30779,7 +30810,7 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
         check(root.command(AppCommands::Stop), "stop ordinary playback after refusing capture");
         block();
     }
-    check(starts == 7, "Continue and scrub each attempted the waiting capture once");
+    check(starts == 9, "Continue and scrub each attempted the waiting capture once");
     check(settings.set("record.startPlaybackWithRecord", oldPreference, {}, why), "restore the prior preference");
     commands.reload();
     document->release();

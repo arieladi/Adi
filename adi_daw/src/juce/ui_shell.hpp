@@ -1268,6 +1268,9 @@ class AdiRootComponent final : public juce::Component,
     void setRecordingPermissionPending(bool pending);
     bool prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry);
     bool requestArrangementRecording(std::int64_t takeStart, bool rolling);
+    // Where Play starts from stopped (ArrangementView::playStart, or a song start set), and so where
+    // a Record from stopped starts: Live's Record starts playback as Play would (manual 19.3.1).
+    std::int64_t playStartTick() const;
     bool deleteTrack();
     // Transport edits leave Follow running and re-read the session after commit (afterEdit).
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.

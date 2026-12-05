@@ -5571,8 +5571,16 @@ bool AdiRootComponent::toggleRecord(bool alternate) {
         setRecordPending(true);
         return true;
     }
-    return requestArrangementRecording(rolling ? timelineTick() : arrangement.geometry.selection.insert, rolling) ||
+    return requestArrangementRecording(rolling ? timelineTick() : playStartTick(), rolling) ||
            recordingPermissionPending_;
+}
+std::int64_t AdiRootComponent::playStartTick() const {
+    // A selected clip's start, a time selection's, or the insert marker; a song start set overrules them
+    // (Live 12 manual 6.6: Set Song Start Time Here "overrules the default behavior, which triggers
+    // playback at the insert marker or active time selection").
+    const auto tick = arrangement.playStart();
+    const auto current = view_.current();
+    return current ? current->transport.songStartTicks.value_or(tick) : tick;
 }
 bool AdiRootComponent::prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry) {
     if (!prepareRecordingInput)
@@ -7385,8 +7393,8 @@ bool AdiRootComponent::command(int id) {
                 stopRecording();
         }
         if (fromMarker && recordPending_) {
-            // The Record command starts at the normal recording point with the saved Count-In.
-            if (requestArrangementRecording(arrangement.geometry.selection.insert, false))
+            // The Record command starts where Play would, with the saved Count-In.
+            if (requestArrangementRecording(playStartTick(), false))
                 break;
             if (recordingPermissionPending_)
                 return true;
@@ -7412,12 +7420,8 @@ bool AdiRootComponent::command(int id) {
             recordStartRefused = true;
             setRecordPending(false);
         }
-        if (fromMarker) {
-            auto tick = arrangement.playStart(); // a selected clip's start, a time selection's, or the marker
-            if (const auto current = view_.current())
-                tick = current->transport.songStartTicks.value_or(tick);
-            locate(tick);
-        }
+        if (fromMarker)
+            locate(playStartTick());
         using Command = TransportMailbox::Command;
         if (!mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue))
             return fail("The transport could not accept the command.");
