@@ -21023,8 +21023,12 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     // The review of PR #870, its fourth finding. A lane out of sight is chosen no longer: Automation
     // Mode off and on again leaves the track zoomed, not the old lane.
     const auto chooseLane = [&] {
-        headers.mouseDown(pressAt(headers, laneHeader, juce::ModifierKeys::leftButtonModifier));
-        headers.mouseUp(pressAt(headers, laneHeader));
+        const auto body = panBody(); // where the lane is now, under its zoomed track
+        if (!body)
+            return false;
+        const juce::Point<float> header{laneHeader.x, (body->top + body->bottom) / 2};
+        headers.mouseDown(pressAt(headers, header, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, header));
         root.frame();
         return root.arrangement.zoomedLane().has_value();
     };
@@ -23236,6 +23240,9 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     auto &mailbox = document->mailbox();
     mailbox.setSampleRate(48000);
     engine::Transport driver;
+    // Choosing the clip moved the stopped transport to its start; the driver takes that first.
+    mailbox.drain(driver);
+    const auto parked = driver.position();
     const auto scrub = [&](std::int64_t at) {
         const juce::Point<float> point{x(at), static_cast<float>(SampleEditor::kRulerHeight + 2)};
         edit.mouseDown(pressAt(edit, point, juce::ModifierKeys::leftButtonModifier));
@@ -23243,7 +23250,8 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         mailbox.drain(driver);
     };
     scrub(beat);
-    check(!driver.playing() && driver.position() == 0, "the clip scrub strip skips source material before the placed Start");
+    check(!driver.playing() && driver.position() == parked,
+          "the clip scrub strip skips source material before the placed Start");
     scrub(4 * beat);
     const auto clicked = edit.time.tick(x(4 * beat));
     const auto *tempo = root.reader().tempo();
@@ -23736,14 +23744,21 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
     // The review of PR #870: just past the clip's right end, below its bar, is no more the clip's than
     // the body inside it, which the shown curve has: no length resize there.
     {
+        // A tall row, so the point is well inside the grab height and away from the fade handles.
+        const int ownHeight = lanes.heightFor(4);
+        lanes.resizeTrack(4, 300);
+        root.frame();
+        const int top4 = laneTop(root, 4);
         const int pastEnd = static_cast<int>(lanes.drawableX(duration)) + 1;
-        const int belowBar = row + 1 + ArrangementCanvas::kClipBarHeight + 1;
-        check(belowBar < row + 1 + ArrangementCanvas::clipGrabHeight(lanes.heightFor(4)) &&
+        const int belowBar = top4 + 40;
+        check(belowBar < top4 + 1 + ArrangementCanvas::clipGrabHeight(lanes.heightFor(4)) &&
                   !canvas.fadeHandleAt(pastEnd, belowBar),
               "the point past the clip's end is in its grab height, on no fade handle");
         canvas.mouseMove(pressAt(canvas, {static_cast<float>(pastEnd), static_cast<float>(belowBar)}));
         check(canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
               "past the end of a clip showing its curve, below the bar, the pointer offers no resize");
+        lanes.resizeTrack(4, ownHeight);
+        root.frame();
     }
     const auto head = [&] { return OpJournal(store).headSeq().value_or(0); };
     const auto curveNow = [&] {
@@ -43100,6 +43115,9 @@ int main(int argc, char **argv) {
                           ArrangementView::kOverviewHeight + ArrangementView::kRulerHeight &&
                       arrangement.canvas.getY() == ArrangementView::kTopHeight,
                   "the scrub area sits between the ruler and the lanes");
+            // The driver takes what the selections above queued (each moves the stopped transport), as
+            // the audio thread would have long since; the mailbox holds sixteen.
+            document->process(io);
             check(!document->mailbox().desiredPlaying(), "the transport is stopped");
             const auto scrubPoint =
                 peerRoot.getLocalPoint(&arrangement.scrub, juce::Point<int>{100, 16}).toFloat(); // under the brace
