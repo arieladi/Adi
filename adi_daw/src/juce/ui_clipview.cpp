@@ -4217,7 +4217,6 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
 
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
     setTitle("Clip View");
-    setWantsKeyboardFocus(true);
     setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
     labels_.reserve(24); // Holds the audio panel's labels through its first paint.
@@ -4266,6 +4265,15 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     editor_.onFocusLost = [this] { closeEditor(); };
 }
 ClipViewPanel::~ClipViewPanel() = default;
+
+void ClipViewPanel::focusPanel() {
+    // Navigate can focus the panel itself for its title menu. Tab visits the controls and editor.
+    const SafePointer<ClipViewPanel> safe(this);
+    setWantsKeyboardFocus(true);
+    focusIfShowing(*this);
+    if (safe)
+        safe->setWantsKeyboardFocus(false);
+}
 
 void ClipViewPanel::layoutValueFields() {
     for (std::size_t i = 1; i < valueFields_.size(); ++i)
