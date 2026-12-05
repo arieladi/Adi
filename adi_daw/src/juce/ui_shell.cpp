@@ -2751,6 +2751,10 @@ void AdiRootComponent::mouseDown(const juce::MouseEvent &e) {
     menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(
         juce::Rectangle<int>(where.x, where.y, 1, 1)));
 }
+void AdiRootComponent::mouseDrag(const juce::MouseEvent &e) {
+    if (infoPressed_ && movedPastSlop(e))
+        infoPressed_ = false;
+}
 void AdiRootComponent::mouseUp(const juce::MouseEvent &e) {
     // The director's Mac test of 4 December: one click on the Info box no longer opens the Mix View's
     // Analysis tab (a double-click does); it starts the box's picture again: its history (the

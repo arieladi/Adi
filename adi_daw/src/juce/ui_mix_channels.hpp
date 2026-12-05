@@ -17,6 +17,7 @@ class MixChannelBrowser final : public juce::Component, private juce::ListBoxMod
     void resized() override;
     void visibilityChanged() override { infoPressed_ = false; }
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     std::int64_t trackAt(int row) const;
     void setFocusMembers(std::vector<std::int64_t>, std::int64_t main = 0);

@@ -555,7 +555,6 @@ juce::Rectangle<int> SampleTile::waveformBounds() const noexcept {
     return getLocalBounds().reduced(6, 0).withTrimmedTop(35).withTrimmedBottom(20);
 }
 void SampleTile::mouseDown(const juce::MouseEvent &event) {
-    trimMoved_ = false;
     if (!event.mods.isLeftButtonDown()) return;
     focusIfShowing(*this);
     const auto waveform = waveformBounds();
@@ -567,21 +566,25 @@ void SampleTile::mouseDown(const juce::MouseEvent &event) {
     const double endDistance = std::abs(position - pixelSpan * cardPlayback_->end);
     if (std::min(startDistance, endDistance) > 8.) return;
     const bool start = startDistance == endDistance ? event.y < waveform.getCentreY() : startDistance < endDistance;
-    TrimDrag drag{start ? "2" : "3", start ? cardPlayback_->start : cardPlayback_->end, event.x};
-    const auto edit = cardTrimGesture;
-    const auto alive = SafePointer<SampleTile>(this);
-    if (edit(drag.parameter, engine::ParamEventKind::Begin, drag.initial) && alive)
-        trimDrag_ = std::move(drag);
+    trimDrag_ = TrimDrag{start ? "2" : "3", start ? cardPlayback_->start : cardPlayback_->end, event.x};
 }
 void SampleTile::mouseDrag(const juce::MouseEvent &event) {
-    // The trim follows the pointer once it has really moved: a click on a marker changes nothing.
-    trimMoved_ = trimMoved_ || movedPastSlop(event);
-    if (!trimDrag_ || !cardTrimGesture || !cardPlayback_ || !trimMoved_) return;
+    if (!trimDrag_ || !cardTrimGesture || !cardPlayback_) return;
     const auto drag = *trimDrag_;
-    const double width = static_cast<double>(std::max(1, waveformBounds().getWidth() - 1));
-    const double normalized = std::clamp(drag.initial + static_cast<double>(event.x - drag.origin) / width, 0., 1.);
+    if (!drag.began && !movedPastSlop(event)) return;
     const auto edit = cardTrimGesture;
     const auto alive = SafePointer<SampleTile>(this);
+    if (!drag.began) {
+        const bool accepted = edit(drag.parameter, engine::ParamEventKind::Begin, drag.initial);
+        if (!alive || !trimDrag_) return;
+        if (!accepted) {
+            trimDrag_.reset();
+            return;
+        }
+        trimDrag_->began = true;
+    }
+    const double width = static_cast<double>(std::max(1, waveformBounds().getWidth() - 1));
+    const double normalized = std::clamp(drag.initial + static_cast<double>(event.x - drag.origin) / width, 0., 1.);
     if (!edit(drag.parameter, engine::ParamEventKind::Value, normalized) && alive) trimDrag_.reset();
 }
 void SampleTile::mouseUp(const juce::MouseEvent &) {
@@ -589,7 +592,7 @@ void SampleTile::mouseUp(const juce::MouseEvent &) {
     const auto drag = std::move(*trimDrag_);
     trimDrag_.reset();
     const auto edit = cardTrimGesture;
-    if (edit) edit(drag.parameter, engine::ParamEventKind::End, drag.initial);
+    if (edit && drag.began) edit(drag.parameter, engine::ParamEventKind::End, drag.initial);
 }
 void SampleTile::paintCardPlayback(juce::Graphics &graphics) const {
     const auto waveform = waveformBounds().toFloat();

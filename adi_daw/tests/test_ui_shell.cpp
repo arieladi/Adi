@@ -7687,6 +7687,34 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<int> silent{wave.getX() + 3 * wave.getWidth() / 4, loud.y};
     check(renderedPixel(tile, loud) == look::value && renderedPixel(tile, silent) != look::value,
           "SC-291: the loaded waveform distinguishes the loud and silent halves of the source");
+    {
+        tile.setCardPresentation(true, SampleTile::CardPlayback{});
+        using Kind = engine::ParamEventKind;
+        std::vector<Kind> events;
+        tile.cardTrimGesture = [&](const std::string &, Kind kind, double) {
+            events.push_back(kind);
+            return true;
+        };
+        const auto bounds = tile.waveformBounds();
+        const auto handle = juce::Point<int>{bounds.getX(), bounds.getCentreY()}.toFloat();
+        const auto left = juce::ModifierKeys::leftButtonModifier;
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseUp(pressAt(tile, handle));
+        check(events.empty(), "clicking a sample trim handle emits no parameter gesture");
+        const auto slipped = handle.translated(1.f, 0.f);
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseDrag(dragAt(tile, handle, slipped, left));
+        tile.mouseUp(dragAt(tile, handle, slipped));
+        check(events.empty(), "slipping one pixel on a sample trim handle emits no parameter gesture");
+        const auto moved = handle.translated(4.f, 0.f);
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseDrag(dragAt(tile, handle, moved, left));
+        tile.mouseDrag(dragAt(tile, handle, slipped, left));
+        tile.mouseUp(dragAt(tile, handle, slipped));
+        check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Value, Kind::End},
+              "a sample trim drag begins at four pixels, tracks the return and ends once");
+        panels[0]->resized();
+    }
     const auto undone = [&] {
         const bool ok = root.command(AppCommands::Undo);
         refresh();
@@ -13785,6 +13813,15 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         root.frame();
         check(OpJournal(document->store()).headSeq() == beforeSlip && current(mod.id) == points,
               "a slipped, held click on a controller breakpoint writes nothing");
+    }
+    {
+        const auto beforeDrag = OpJournal(document->store()).headSeq();
+        const auto offCentre = selected.translated(2.f, 1.f);
+        editor.mouseDown(pressAt(editor, offCentre));
+        editor.mouseDrag(dragAt(editor, offCentre, offCentre.translated(12.f, 8.f)));
+        editor.mouseUp(dragAt(editor, offCentre, offCentre));
+        check(OpJournal(document->store()).headSeq() == beforeDrag && current(mod.id) == points,
+              "a controller breakpoint dragged back to an off-centre press keeps its time, value and Undo history");
     }
     check(editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && current(mod.id).size() == 2,
           "Delete removes the selected breakpoint");
@@ -36579,8 +36616,13 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
     nav.infoMode.setSelectedId(2, juce::sendNotificationSync);
     mix.analysis.setMode(SharedSpectrumView::Mode::Phase);
     const auto previewCentre = nav.preview.getLocalBounds().getCentre().toFloat();
+    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+    nav.mouseDown(pressAt(nav.preview, previewCentre, leftButton));
+    nav.mouseDrag(dragAt(nav.preview, previewCentre, previewCentre.translated(4.f, 0.f), leftButton));
+    nav.mouseUp(dragAt(nav.preview, previewCentre, previewCentre));
+    check(mix.tab() != MixViewPanel::Tab::Analysis, "a channel preview drag returning to its press leaves Analysers closed");
     // A click on the preview, even with a slip of two pixels and held past JUCE's 300 ms drag time.
-    nav.mouseDown(pressAt(nav.preview, previewCentre, juce::ModifierKeys::leftButtonModifier));
+    nav.mouseDown(pressAt(nav.preview, previewCentre, leftButton));
     nav.mouseUp(dragAt(nav.preview, previewCentre, previewCentre.translated(2.f, 1.f), {}, 400));
     root.frame();
     check(mix.tab() == MixViewPanel::Tab::Analysis && mix.analysis.isVisible() &&
@@ -41295,6 +41337,10 @@ int main(int argc, char **argv) {
         // frozen as it was; only a double-click opens the Analysis tab.
         infoView.freeze(true);
         check(infoView.frozen() && infoView.mode() == Mode::Spectrogram, "the Info box's spectrogram held");
+        a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
+        a.mouseDrag(dragAt(a, centre, centre.translated(4.f, 0.f), juce::ModifierKeys::leftButtonModifier));
+        a.mouseUp(dragAt(a, centre, centre));
+        check(!a.state().mixView, "an Info box drag returning to its press leaves Analysers closed");
         a.mouseDown(pressAt(a, centre, juce::ModifierKeys::leftButtonModifier));
         a.mouseUp(pressAt(a, centre));
         a.frame();
