@@ -624,6 +624,22 @@ int main() {
         const auto oldTracks = views.load("old-tracks");
         check(oldTracks.zoom == 1.5 && !oldTracks.autoZoom && oldTracks.zoomHeight == ArrangementGeometry::kDefaultZoomHeight,
               "a window saved with Use Large Track Height loads whole, Auto-zoom off at the default zoom size");
+        // The Clip View's panels (the review of PR #870): each arrangement round-trips, by the view's
+        // height too; a window saved under the old key, which held the old default, starts stacked once.
+        WindowState panels = stack;
+        panels.clipPanelsArrangement = 0;
+        check(views.save("clip-panels", panels, error) && views.load("clip-panels").clipPanelsArrangement == 0,
+              "the Clip View's panels by the view's height persist");
+        store->db().exec(R"(INSERT INTO ui_view(scope_kind,scope_id,key,value) VALUES('project',NULL,'shell.old-panels',
+            '{"version":1,"zoom":1.5,"deviceHeight":196,"docked":true,"panels":[{"id":0,"width":300,"collapsed":false},
+             {"id":1,"width":200,"collapsed":false}],"clipPanelsArrangement":0}'))");
+        const auto oldPanels = views.load("old-panels");
+        check(oldPanels.clipPanelsArrangement == 2 && oldPanels.docked,
+              "a window saved under the old key loads stacked, the old key not read");
+        auto chosen = oldPanels;
+        chosen.clipPanelsArrangement = 1;
+        check(views.save("old-panels", chosen, error) && views.load("old-panels").clipPanelsArrangement == 1,
+              "chosen again after that one reset, the arrangement is kept");
         store->db().exec(R"(INSERT INTO ui_view(scope_kind,scope_id,key,value) VALUES('project',NULL,'shell.old-stack',
             '{"version":1,"zoom":1.5,"deviceHeight":196,"docked":true,"panels":[{"id":0,"width":300,"collapsed":false},
              {"id":1,"width":200,"collapsed":false}],"mixview.stack.baseHeight":18446744073709551615,
@@ -687,7 +703,7 @@ int main() {
     state.highlightScale = true;
     state.noteColours = 3;
     state.noteLaneHeight = 90;
-    state.clipPanelsArrangement = 2;
+    state.clipPanelsArrangement = 1; // side by side: not the default, so the round trip shows
     state.quantizeValue = 6;
     state.quantizeAmount = 40;
     state.quantizeSwing = 15;
@@ -736,7 +752,7 @@ int main() {
     check(!restored.noteGridSnap && restored.noteGridFixed && restored.noteGridTriplet && restored.noteGridNarrow == -1 &&
               restored.noteGridFixedQuarters == 2 && restored.highlightScale && restored.noteColours == 3 && restored.quantizeValue == 6 &&
               restored.noteLaneHeight == 90 && views.load("other").noteLaneHeight == 56 &&
-              restored.clipPanelsArrangement == 2 && views.load("other").clipPanelsArrangement == 2 &&
+              restored.clipPanelsArrangement == 1 && views.load("other").clipPanelsArrangement == 2 &&
               restored.quantizeAmount == 40 && restored.quantizeSwing == 15 && !restored.quantizeStarts && restored.quantizeEnds &&
               views.load("other").noteGridSnap && views.load("other").noteGridFixed &&
               views.load("other").noteGridFixedQuarters == .25 && !views.load("other").highlightScale &&

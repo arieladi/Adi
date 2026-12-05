@@ -20877,6 +20877,12 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     geo.scale = 30;
     geo.selection.track = 2;
     root.frame();
+    // Auto-zoom, its choices and its resizes are a view's: none makes a step of Undo.
+    const auto undoHead = [&] {
+        const auto next = document->ops().nextUndo();
+        return next ? next->txnId : std::int64_t{0};
+    };
+    const auto untouched = undoHead();
     const auto *keys = commands.manager.getKeyMappings();
     check(keys->findCommandForKeyPress(juce::KeyPress('Z', juce::ModifierKeys::shiftModifier, 0)) == AppCommands::AutoZoom &&
               !geo.autoZoom && !root.state().autoZoom,
@@ -20917,6 +20923,8 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(!geo.autoZoom && geo.heightFor(2) == normal && geo.heightFor(3) == 40 && geo.zoomHeight == 240,
           "off, every track at its own height; the zoom size stays for next time");
+    check(undoHead() == untouched,
+          "Auto-zoom on and off, the tracks chosen and the zoom size resized, made no step of Undo");
 
     // The lane case: an automation lane chosen by its header; Shift+Z enlarges the lane, not its track.
     constexpr std::int64_t track = 2;
@@ -20961,10 +20969,6 @@ void autoZoomTracks(AppCommands &commands, const std::filesystem::path &dir) {
           "Auto-zoom enlarges the chosen lane to the zoom size and leaves its track at its own height");
     // The zoomed lane resizes as a zoomed track does (the review of PR #870): its split line, Alt+-
     // and Alt+wheel over it set the zoom size; the track keeps its own height. A view change: no Undo.
-    const auto undoHead = [&] {
-        const auto next = document->ops().nextUndo();
-        return next ? next->txnId : std::int64_t{0};
-    };
     const auto laneUndo = undoHead();
     const auto span = root.arrangement.zoomedLaneSpan();
     check(span && span->getLength() == 240, "the zoomed lane stands at the zoom size");
