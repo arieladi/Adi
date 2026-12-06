@@ -9,6 +9,7 @@
 #include <fstream>
 #include <new>
 #include <stdexcept>
+#include <utility>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -58,10 +59,24 @@ void check(bool good,const char* name){++checks;if(!good){++failures;std::printf
 struct Fixture {
     test::TempDirectory temp{"analysis","trim-refusals"};
     AnalysisCache cache{temp.path()/"analysed"};
-    SampleAnalysis sample{{std::string(64,'a'),48000,1,128},{{"APKS",{1,0,std::vector<std::byte>(777,std::byte{7})}}}};
+    SampleAnalysis sample;
     std::uint64_t size=0;
     fs::path path(char id)const{return cache.folder()/(std::string(64,id)+".adia");}
+#if defined(__GNUC__) && !defined(__clang__)
+    // GCC 15 otherwise infers a partially initialized SampleAnalysis through
+    // the inlined fixture constructor and warns in the caller's destructor.
+    __attribute__((noinline))
+#endif
     Fixture() {
+        sample.identity.hash.assign(64,'a');
+        sample.identity.sampleRate=48000;
+        sample.identity.channels=1;
+        sample.identity.frames=128;
+        AnalysisSection section;
+        section.version=1;
+        section.configuration=0;
+        section.bytes.assign(777,std::byte{7});
+        sample.sections.emplace("APKS",std::move(section));
         fs::create_directory(cache.folder());
         const auto old=fs::file_time_type::clock::now()-std::chrono::hours(3);
         for(char id='a';id<='c';++id) {

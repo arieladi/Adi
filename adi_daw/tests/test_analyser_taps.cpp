@@ -21,22 +21,14 @@
 using namespace adi;
 using namespace adi::engine;
 namespace { std::atomic<unsigned> allocations{0}, deallocations{0}, callbackLatencyQueries{0}; }
-void* operator new(std::size_t n) {
-    if (audio::onAudioThread) ++allocations;
-    if (auto* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if (adi::audio::onAudioThread) ++allocations;
 }
-void* operator new[](std::size_t n) { return operator new(n); }
-void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
-    try { return operator new(n); } catch (...) { return nullptr; }
+void adi::test::countReplacedDelete(void* p) noexcept {
+    if (p && adi::audio::onAudioThread) ++deallocations;
 }
-void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept { return operator new(n, t); }
-void operator delete(void* p) noexcept { if (p && audio::onAudioThread) ++deallocations; std::free(p); }
-void operator delete[](void* p) noexcept { ::operator delete(p); }
-void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
-void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
-void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 namespace {
 int checks = 0, failures = 0;

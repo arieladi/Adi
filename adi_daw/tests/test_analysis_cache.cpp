@@ -31,10 +31,15 @@
 // up, so a 107-character SQL query takes 112 bytes like four encoded bins), so a dry run
 // first finds the encoder's number: the earliest such buffer holding APKS when it is freed.
 namespace {std::atomic<unsigned> allocations{0},frees{0},sized{0},failAt{~0u},encoderAt{~0u};std::atomic<std::size_t> failSize{0};std::atomic<bool> failedAllocation{false};std::array<std::atomic<void*>,32> sizedBuffers{};}
-void* operator new(std::size_t n){if(adi::audio::onAudioThread)++allocations;const bool counted=n && n==failSize;const auto at=counted?sized++:0u;
+#if defined(__GNUC__) && !defined(__clang__)
+#define ADI_TEST_NOINLINE __attribute__((noinline))
+#else
+#define ADI_TEST_NOINLINE
+#endif
+ADI_TEST_NOINLINE void* operator new(std::size_t n){if(adi::audio::onAudioThread)++allocations;const bool counted=n && n==failSize;const auto at=counted?sized++:0u;
     if(counted && at==failAt){failedAllocation=true;throw std::bad_alloc();}void* p=std::malloc(n?n:1);if(!p)throw std::bad_alloc();if(counted && at<sizedBuffers.size())sizedBuffers[at]=p;return p;}
-void* operator new[](std::size_t n){return operator new(n);}
-void operator delete(void* p)noexcept{
+ADI_TEST_NOINLINE void* operator new[](std::size_t n){return operator new(n);}
+ADI_TEST_NOINLINE void operator delete(void* p)noexcept{
     if(p && adi::audio::onAudioThread)++frees;
     for(unsigned at=0;p && at<sizedBuffers.size();++at) {
         if(sizedBuffers[at]!=p)continue;
@@ -43,9 +48,10 @@ void operator delete(void* p)noexcept{
     }
     std::free(p);
 }
-void operator delete[](void* p)noexcept{operator delete(p);}
-void operator delete(void* p,std::size_t)noexcept{operator delete(p);}
-void operator delete[](void* p,std::size_t)noexcept{operator delete(p);}
+ADI_TEST_NOINLINE void operator delete[](void* p)noexcept{operator delete(p);}
+ADI_TEST_NOINLINE void operator delete(void* p,std::size_t)noexcept{operator delete(p);}
+ADI_TEST_NOINLINE void operator delete[](void* p,std::size_t)noexcept{operator delete(p);}
+#undef ADI_TEST_NOINLINE
 namespace {
 using namespace adi;using namespace adi::media;namespace fs=std::filesystem;
 int checks=0,failures=0;
@@ -65,7 +71,9 @@ void codec() {
     check(bytes.size()==203 && bytes[0]==std::byte{'A'} && bytes[4]==std::byte{1} && bytes[6]==std::byte{168} && bytes[72]==std::byte{0x80} && bytes[73]==std::byte{0xbb},"analysis header uses explicit little-endian bytes and a source hash");
     for(const auto length:{0u,4u,167u,202u})check(!decodeAnalysis(std::span(bytes).first(length)),"truncated analysis refuses without a partial record");
     for(const auto offset:{4u,6u,8u,72u,76u,88u,92u,96u,160u,184u}) {
-        auto bad=bytes;bad[offset]=std::byte{0xff};if(offset==72)std::fill_n(bad.begin()+72,4,std::byte{0xff});check(!decodeAnalysis(bad),"invalid version, identity, bounds, reserved data and digest refuse");
+        auto bad=bytes;bad[offset]=std::byte{0xff};
+        if(offset==72)for(std::size_t i=0;i<4;++i)bad[72+i]=std::byte{0xff};
+        check(!decodeAnalysis(bad),"invalid version, identity, bounds, reserved data and digest refuse");
     }
     auto duplicate=bytes;std::copy_n(duplicate.begin()+168,4,duplicate.begin()+186);digest(duplicate);check(!decodeAnalysis(duplicate),"duplicate sections refuse even with a valid payload digest");
     auto length=bytes;length[180]=std::byte{255};digest(length);check(!decodeAnalysis(length),"oversized section refuses after digest validation and before payload copy");
