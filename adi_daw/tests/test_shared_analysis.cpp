@@ -32,6 +32,9 @@ thread_local int failAllocationAfter = -1;
 thread_local bool observeAllocationSizes = false, refusedAllocationSize = false;
 thread_local std::size_t allocationSizeCount = 0, refuseAllocationBytes = 0;
 thread_local std::array<std::size_t,16> allocationSizes{};
+// Release compilers may otherwise remove an unused make_shared result and
+// its allocation entirely. The sink keeps the calibration markers observable.
+std::shared_ptr<void> calibrationSink;
 void check(bool ok, const char *what) {
     ++checks;
     if (!ok) { ++failures; std::printf("FAIL %s\n", what); }
@@ -2675,8 +2678,9 @@ void averagePublicationFailure() {
     std::array<std::size_t,2> sizes{};
     for(int kind=0;kind<2;++kind) {
         allocationSizeCount=0; observeAllocationSizes=true;
-        if(kind==0) {auto marker=std::make_shared<SharedAnalysis::AverageResult>(); observeAllocationSizes=false;}
-        else {auto marker=std::make_shared<std::vector<float>>(); observeAllocationSizes=false;}
+        if(kind==0) {calibrationSink=std::make_shared<SharedAnalysis::AverageResult>(); observeAllocationSizes=false;}
+        else {calibrationSink=std::make_shared<std::vector<float>>(); observeAllocationSizes=false;}
+        calibrationSink.reset();
         sizes[static_cast<std::size_t>(kind)]=allocationSizeCount?allocationSizes[0]:0;
     }
     check(sizes[0] && sizes[1] && sizes[0]!=sizes[1], "failure injection calibrates opaque standard-library sidecar and bin-owner allocation sizes");
