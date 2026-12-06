@@ -83,7 +83,7 @@ private:
 template<class UInt>
 void put(std::vector<std::byte>& bytes, UInt value) {
     for (std::size_t n = 0; n < sizeof(UInt); ++n)
-        bytes.push_back(static_cast<std::byte>((value >> (n * 8)) & 255u));
+        bytes.push_back(static_cast<std::byte>((static_cast<std::uint64_t>(value) >> (n * 8)) & 255u));
 }
 
 class SectionReader {
