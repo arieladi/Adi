@@ -65,6 +65,7 @@ than frightening.
 | [`docs/OPS.md`](docs/OPS.md) | The op vocabulary: descriptor, scopes, engine impact, inverses, CBOR encoding, first tranche. |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 282 entries. |
 | [`docs/DEFERRED.md`](docs/DEFERRED.md) | Deferred work: every postponed item until it is done; the release gate (ADR-0239). |
+| [`docs/LIVE-REFERENCE.md`](docs/LIVE-REFERENCE.md) | How Live 12 behaves: facts only, each measured in Live 12 or read in its manual. A ruling in `docs/DECIDED.md` wins over it. |
 | [`docs/SETTINGS-CATALOGUE.md`](docs/SETTINGS-CATALOGUE.md) | Every setting the Settings Reference describes, generated from it by `tools/export_settings_catalogue.py`, for the settings registry to fill from. |
 | [`docs/AWAITING.md`](docs/AWAITING.md) | Tests only the director's own hardware can run: AVX-512 on his i9 laptop, ASIO on his interface. |
 | [`drivers/`](drivers/) | OS-level pieces that are their own programs: the ADI virtual audio device for Windows, built from Microsoft's MS-PL `sysvad` sample fetched at a pinned commit by `drivers/adi-virtual-audio/build.ps1` and `.github/workflows/driver-build.yml`; our own files there are MIT (ADR-0106, 0117 to 0120). Nothing in `src/` includes it. |
