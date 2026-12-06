@@ -252,6 +252,8 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Editing and arrangement
 
+- The research check's sixteen choices: Live's way for deleting a range of automation, audio dropped on an empty MIDI track, a plug-in's saved default, the Undo History's place and its labels, Rectangular dither's width, Export's starting dither, Flatten, Create Fades on Clip Edges when switched on, take lane names, the No Output entry and new track colours; different on purpose: Shifter reports its delay, a long sample loads into OneShot looped but unwarped, the window never grows past the screen, and a feedback loop between returns is allowed one block late. ADR-0283 d1 to d16 (amends ADR-0217 d3, ADR-0268 d2, ADR-0247 d9, ADR-0211 d2). State: planned (SC-521, SC-525, SC-533 to SC-535, SC-537, SC-545, SC-564, SC-567, SC-603, SC-609, SC-619, SC-628, SC-649, SC-655, SC-662).
+
 - A clip selected as a clip is its own colour, brighter, with a thin bright outline (sheet fades-1); a time selection over a clip keeps the selection colour behind its contents. ADR-0281 d1 (his answer). State: built.
 
 - After a clip is selected Play starts as Live's does: the title bar selects the whole clip and Play starts at its start; a click inside starts there. ADR-0280 d6. State: planned (SC-508).

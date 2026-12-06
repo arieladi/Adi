@@ -22592,3 +22592,76 @@ says where it enters the order.
 | DF-E116 | the server hosts no VST2; the study still weighs the compatibility connection (d4) |
 | `collab/README.md` | ADR 0282 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0283; DF-C14 and DF-E122 used |
+
+## ADR-0283 — The sixteen choices of the research check: twelve go Live's way, four differ on purpose — `DECIDED` (2026-12-06) — **DIRECTOR'S WORD OF 6 DECEMBER ("all as recommended"); AMENDS ADR-0217 d3 FOR DELETE, ADR-0268 d2 FOR AN EMPTY MIDI TRACK, ADR-0247 d9 ON SHIFTER'S DELAY AND ADR-0211 d2's STATED PRECEDENT; CORRECTS SC-469's WORDING**
+
+**What this records.** The research check of 6 December held every known fact about Live 12 against main
+and proposed 154 rows (SC-520 to SC-673, `docs/SANITY-CHECK.md`). Sixteen of them named a place where
+ADI could reasonably keep its own way. They were put to the director in plain words, twelve with Live's
+way recommended and four with a deliberate difference. His word: "all as recommended". The rows are
+fixes of the basics (ADR-0257 d1) and are worked from the register like the others; nothing is built by
+this entry.
+
+### Decisions: Live's way
+
+1. **Deleting a range of automation with Lock Envelopes off (SC-545).** The points inside go and the
+   neighbours outside are joined by a straight line, as Live. ADR-0217 d3's guard points no longer apply
+   to Delete.
+2. **Audio dropped on an empty MIDI track (SC-567).** The track becomes an audio track, as Live. ADR-0268
+   d2's instrument from a dropped sample applies to a MIDI track that already has an instrument.
+3. **Saving a plug-in's default (SC-649).** It keeps the panel's controls only, as Live's Save as Default
+   Configuration; a new copy opens at the plug-in's own settings.
+4. **The Undo History (SC-521).** A panel at the right edge of the main window in front, closed with its
+   x, as Live; not a floating window.
+5. **Undo labels (SC-525).** Live's wording everywhere, the generic "Change Value" included.
+6. **Rectangular dither (SC-533).** Live's width, so the same export nulls against Live's.
+7. **Export's starting dither (SC-535).** Triangular, as Live 12. SC-469's wording is corrected.
+8. **Flatten (SC-534).** The separate Flatten Track command goes; Bounce Track in Place on a frozen track
+   does the job, as Live 12. The bounced clip's name and its separate tail clip follow Live.
+9. **"Create Fades on Clip Edges", when the user switches it on (SC-537).** It acts as Live's: every new
+   clip edge and split gets the 4 ms default fade, with no automatic crossfade where clips only touch
+   (ADR-0273 d7). It stays off by default.
+10. **Take lane names (SC-564).** Live's: every lane "Lane", clips named after the track.
+11. **The "No Output" entry of Audio To (SC-628).** Removed; Live has none, and the Track Activator
+    silences a track.
+12. **New track colours (SC-662).** Live's rule is read with more samples and then followed; ADR-0211
+    d2's statement that Live uses "the previous colour plus one" is wrong and is corrected then. Plus one
+    stays until the reading.
+
+### Decisions: different from Live, on purpose
+
+13. **Shifter reports its delay (SC-603).** Live's Shifter in Pitch mode plays half its Window late and
+    reports nothing: a fault of Live's that ADI does not copy (his brief of 6 December). ADI's Shifter
+    reports the half-Window delay so compensation lines the track up; changing Window changes the
+    track's delay. This replaces ADR-0247 d9's choice to keep Live's way.
+14. **A sample loaded into OneShot (SC-609).** A short sample plays once and a long one loops, as Live's
+    Simpler; a long sample is not warped on load, and Warp is one press away. His rule that a dropped
+    file arrives clean (ADR-0203 d12, ADR-0214 d1) now covers instruments as well as clips.
+15. **The window's smallest size under Zoom (SC-655).** It scales with Zoom, as Live's, but never past
+    the screen the window stands on. Live's window falls off the screen at 200 %; that is not copied.
+16. **A feedback loop between two returns (SC-619).** Allowed, with one audio block per pass. Live's
+    loop returns after one sample; matching that would cost the block engine dearly, and the difference
+    shows only in deliberate feedback patches. Recorded as ADI's difference.
+
+**His note of the same day, recorded with d13.** Shifter is one of the devices he uses most in Live, and
+ADI's is not yet close to it. That is ADR-0280 d7's work (every Live device ADI carries is measured
+against Live and cloned; SC-512, DF-E119), in the order of ADR-0280 d2.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d16 | the rows named, in `docs/SANITY-CHECK.md` |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0217 d3 | Delete with Lock Envelopes off joins the neighbours outside; no guard points (d1) |
+| ADR-0268 d2 | on an empty MIDI track dropped audio makes an audio track (d2) |
+| ADR-0247 d9 | replaced: Shifter reports its half-Window delay (d13) |
+| ADR-0211 d2 | its stated precedent in Live is wrong; corrected after the reading (d12) |
+| ADR-0203 d12, ADR-0214 d1 | "a dropped file arrives clean" covers a sample loaded into an instrument (d14) |
+| SC-469 | Export starts on Triangular, as Live (d7) |
+| `collab/README.md` | ADR 0283 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0284 |
