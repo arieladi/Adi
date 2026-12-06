@@ -13,8 +13,10 @@ void check(bool value, const char *label) {
     ++checks;
     if (!value) { ++failures; std::printf("FAIL %s\n", label); }
 }
-}
-void *operator new(std::size_t size) {
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
+void *allocate(std::size_t size) {
     if (audit) {
         ++allocations;
         if (denyAllocation) throw std::bad_alloc();
@@ -22,8 +24,17 @@ void *operator new(std::size_t size) {
     if (auto *p = std::malloc(size ? size : 1)) return p;
     throw std::bad_alloc();
 }
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
+void release(void *p) noexcept {
+    if (audit && p) ++frees;
+    std::free(p);
+}
+}
+void *operator new(std::size_t size) { return allocate(size); }
 void *operator new[](std::size_t size) { return ::operator new(size); }
-void operator delete(void *p) noexcept { if (audit && p) ++frees; std::free(p); }
+void operator delete(void *p) noexcept { release(p); }
 void operator delete[](void *p) noexcept { ::operator delete(p); }
 void operator delete(void *p, std::size_t) noexcept { ::operator delete(p); }
 void operator delete[](void *p, std::size_t) noexcept { ::operator delete(p); }
