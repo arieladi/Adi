@@ -2208,10 +2208,14 @@ bool Session::rebuild() {
         if (primeExternalAt_) {
             using namespace std::chrono_literals;
             std::optional<DriverClock> origin;
-            auto nextGuardCheck = std::chrono::steady_clock::time_point::min();
+            // The guard is consulted while a wait lasts and once more before
+            // publication, below. It is not consulted before the owner has looked
+            // at the sources this candidate replaces: a caller's guard may observe
+            // a slot that the driver starts during preparation, and that slot must
+            // start after the owner's own check, as it did before DF-E117.
+            auto nextGuardCheck = std::chrono::steady_clock::now() + 100ms;
             const auto stillCurrent = [&] {
-                // The first check must precede any page request. Scene guards
-                // also inspect files, so throttle subsequent calls during a wait.
+                // Scene guards also inspect files, so throttle calls during a wait.
                 const auto now = std::chrono::steady_clock::now();
                 if (now < nextGuardCheck) return true;
                 nextGuardCheck = now + 100ms;
