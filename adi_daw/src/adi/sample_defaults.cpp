@@ -139,7 +139,6 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
     const auto origin=root.at("time_base")==0?integer(root.at("pos_ticks")):time.ticks(integer(root.at("pos_ns")));const auto beginNs=root.at("time_base")==0?time.nanos(origin):integer(root.at("pos_ns"));
     const auto naturalNs=edit::nanosFromSeconds(static_cast<double>(s.sourceLength)/s.sampleRate);
     std::int64_t durationNs=naturalNs,tickSpan=0;
-    auto endMarker=s.endMarkerTicks;
     if(s.warpEnabled) {
         if(s.sourceLength>0x7fffffff || referenceRate<44100 || referenceRate!=std::floor(referenceRate))throw std::runtime_error("saved Warp is outside native preparation bounds");
         const auto map=audio::readWarpMap(*s.warpMarkers,s.sourceLength);if(!map)throw std::runtime_error("invalid saved Warp map");
@@ -151,12 +150,11 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
         root["time_base"]=0;root["pos_ticks"]=origin;root["pos_ns"]=nullptr;root["length_ticks"]=tickSpan;root["length_ns"]=nullptr;
     }else {
         const auto offset=(s.contentOffsetNs?*s.contentOffsetNs:nanos(time.durationSeconds(origin,s.contentOffsetTicks),referenceRate));
-        auto end=std::min(naturalNs,s.sourceEndNs.value_or(naturalNs));if(endMarker && !s.sourceEndNs)end=std::min(end,nanos(time.durationSeconds(origin,*endMarker),referenceRate));
+        auto end=std::min(naturalNs,s.sourceEndNs.value_or(naturalNs));if(s.endMarkerTicks && !s.sourceEndNs)end=std::min(end,nanos(time.durationSeconds(origin,*s.endMarkerTicks),referenceRate));
         std::optional<std::int64_t> loopBegin,loopEnd;
         if(s.loopEnabled){loopBegin=(s.loopBeginNs?*s.loopBeginNs:nanos(time.durationSeconds(origin,s.loopStartTicks),referenceRate));loopEnd=(s.loopEndNs?*s.loopEndNs:nanos(time.durationSeconds(origin,edit::addTime(s.loopStartTicks,*s.loopLengthTicks)),referenceRate));if(*loopEnd>naturalNs)throw std::runtime_error("saved loop extends beyond its source window");}
         durationNs=initialSpan(offset,end,loopBegin,loopEnd);tickSpan=time.ticks(edit::addTime(beginNs,durationNs))-origin;
         if(root.at("time_base")==0)root["length_ticks"]=tickSpan;else root["length_ns"]=durationNs;
-        if(s.sourceEndNs)endMarker.reset();
     }
     root["muted"]=s.muted?1:0;root["gain_db"]=s.gainDb;root["loop_enabled"]=s.loopEnabled?1:0;root["content_offset_ticks"]=s.contentOffsetTicks;root["loop_start_ticks"]=s.loopStartTicks;root["loop_len_ticks"]=optional(s.loopLengthTicks);root["fade_in_ticks"]=s.fadeInTicks;root["fade_out_ticks"]=s.fadeOutTicks;root["fade_in_curve"]=s.fadeInCurve;root["fade_out_curve"]=s.fadeOutCurve;
     if(!s.warpEnabled) {
@@ -176,7 +174,8 @@ void applySampleDefaults(Store& store,Payload& image,const SampleSettings& s,dou
     source["warp_markers"]=nullptr;if(s.warpMarkers){std::vector<std::uint8_t> bytes(s.warpMarkers->size());if(!bytes.empty())std::memcpy(bytes.data(),s.warpMarkers->data(),bytes.size());source["warp_markers"]=Payload::binary(std::move(bytes));}
     Payload playback={{"clip_id",image.at("id")},{"in_tension",optional(s.fadeInTension)},{"out_tension",optional(s.fadeOutTension)},{"content_offset_ns",optional(s.contentOffsetNs)},{"loop_begin_ns",optional(s.loopBeginNs)},{"loop_end_ns",optional(s.loopEndNs)},{"source_end_ns",optional(s.sourceEndNs)}};
     constexpr std::array<const char*,4> nsNames{"in_begin_ns","in_end_ns","out_begin_ns","out_end_ns"};for(std::size_t i=0;i<4;++i)playback[nsNames[i]]=optional(s.fadeClockNs[i]);image["children"]["clip_playback_details"]=Payload::array({edit::defaultRow(store.db(),"clip_playback_details",playback)});
-    if(s.signatureNumerator || s.signatureDenominator || endMarker)image["children"]["clip_properties"]=Payload::array({edit::defaultRow(store.db(),"clip_properties",{{"clip_id",image.at("id")},{"end_marker_ticks",optional(endMarker)},{"signature_numerator",optional(s.signatureNumerator)},{"signature_denominator",optional(s.signatureDenominator)}})});
+    const bool keepEndMarker=s.warpEnabled || !s.sourceEndNs;
+    if(s.signatureNumerator || s.signatureDenominator || (keepEndMarker && s.endMarkerTicks))image["children"]["clip_properties"]=Payload::array({edit::defaultRow(store.db(),"clip_properties",{{"clip_id",image.at("id")},{"end_marker_ticks",keepEndMarker?optional(s.endMarkerTicks):Payload(nullptr)},{"signature_numerator",optional(s.signatureNumerator)},{"signature_denominator",optional(s.signatureDenominator)}})});
     if(std::any_of(s.fadeClockTicks.begin(),s.fadeClockTicks.end(),[](const auto& value){return value.has_value();})) {
         Payload fades={{"clip_id",image.at("id")}};constexpr std::array<const char*,4> names{"in_begin_ticks","in_end_ticks","out_begin_ticks","out_end_ticks"};for(std::size_t i=0;i<4;++i)fades[names[i]]=optional(s.fadeClockTicks[i]);image["children"]["clip_warp_fade_domains"]=Payload::array({edit::defaultRow(store.db(),"clip_warp_fade_domains",fades)});
     }

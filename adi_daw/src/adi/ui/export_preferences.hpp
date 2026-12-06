@@ -75,14 +75,17 @@ class ExportPreferences {
   private:
     static ExportChoices fromSettings(const settings::AppSettings &settings) {
         ExportChoices c;
+        const auto textIs = [](const auto &value, const char *text) {
+            return value.is_string() && value.template get_ref<const std::string &>() == text;
+        };
         const auto fileType = settings.get("export.fileType");
-        if (fileType == "aiff")
+        if (textIs(fileType, "aiff"))
             c.fileType = "AIFF";
-        else if (fileType == "flac")
+        else if (textIs(fileType, "flac"))
             c.fileType = "FLAC";
-        else if (fileType == "aac")
+        else if (textIs(fileType, "aac"))
             c.fileType = "AAC";
-        else if (fileType == "mp3") {
+        else if (textIs(fileType, "mp3")) {
             c.encodePcm = false;
             c.encodeMp3 = true;
         }
@@ -90,11 +93,11 @@ class ExportPreferences {
         const auto dither = settings.get("export.dither");
         constexpr std::array<const char *, 6> ditherIds{"none", "rectangular", "triangular", "pow-r1", "pow-r2", "pow-r3"};
         for (std::size_t i = 0; i < ditherIds.size(); ++i)
-            if (dither == ditherIds[i])
+            if (textIs(dither, ditherIds[i]))
                 c.dither = kExportDithers[i];
         const auto normalize = settings.get("export.normalize");
-        c.normalize = normalize != "off";
-        if (normalize == "loudness") {
+        c.normalize = !textIs(normalize, "off");
+        if (textIs(normalize, "loudness")) {
             c.normalization.mode = render::NormalizeMode::Loudness;
             c.normalization.targetLufs = settings.get("export.loudnessTargetLufs").get<double>();
             c.normalization.truePeakCeilingDb = settings.get("export.truePeakCeilingDb").get<double>();

@@ -37,21 +37,28 @@ double value(const DevicePanelData &device, std::string_view id, double fallback
     return item && !item->missing ? item->playing : fallback;
 }
 std::string_view numericId(int index) noexcept {
+    struct Digits {
+        std::array<char, 5> text{};
+        std::size_t length = 0;
+    };
     static const auto digits = [] {
-        std::array<std::array<char, 5>, 1024> result{};
+        std::array<Digits, 1024> result{};
         for (std::size_t id = 0; id < result.size(); ++id) {
             auto valueToWrite = id;
-            std::size_t count = 0;
+            auto &entry = result[id];
             do {
-                result[id][count++] = static_cast<char>('0' + valueToWrite % 10);
+                entry.text[entry.length++] = static_cast<char>('0' + valueToWrite % 10);
                 valueToWrite /= 10;
             } while (valueToWrite);
-            std::reverse(result[id].begin(), result[id].begin() + static_cast<std::ptrdiff_t>(count));
+            std::reverse(entry.text.begin(), entry.text.begin() + static_cast<std::ptrdiff_t>(entry.length));
         }
         return result;
     }();
+    // Keep the length explicit: the old C-string view made GCC 15 prove a NUL
+    // terminator for every inlined caller of this bounded decimal table.
     return index >= 0 && static_cast<std::size_t>(index) < digits.size()
-        ? std::string_view(digits[static_cast<std::size_t>(index)].data()) : std::string_view();
+        ? std::string_view(digits[static_cast<std::size_t>(index)].text.data(),
+                           digits[static_cast<std::size_t>(index)].length) : std::string_view();
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
