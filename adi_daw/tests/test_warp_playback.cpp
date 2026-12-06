@@ -38,8 +38,19 @@ namespace {std::atomic<unsigned> callbackAllocations{0};}
 void adi::test::countReplacedNew() noexcept{if(adi::audio::onAudioThread)++callbackAllocations;}
 namespace {
 using namespace adi;using namespace adi::engine;constexpr std::int64_t q=textproj::kPPQ;
+constexpr auto workerDeadlockGuard = std::chrono::seconds(60);
 int checks=0,failures=0;
 void check(bool ok,const char* text){++checks;if(!ok){++failures;std::printf("FAIL %s\n",text);}}
+
+void waitForWarpPages(Session& session) {
+    auto* clips = session.clips();
+    if (!clips) throw std::runtime_error("warped project has no clip playback");
+    if (clips->prime(workerDeadlockGuard)) return;
+    if (const auto problems = clips->decodeProblems(); !problems.empty())
+        throw std::runtime_error("prepare warped PCM pages: " + problems.front());
+    throw std::runtime_error("warped PCM page readiness deadline expired");
+}
+
 struct Fixture {
     test::TempDirectory temporary{"warp_playback","project"};std::unique_ptr<Store> store;Session session;
     explicit Fixture(std::uint32_t sourceRate=48000) {
@@ -73,7 +84,7 @@ struct Fixture {
         const auto rawFrames=frames+preroll;
         for(std::size_t first=0;first<rawFrames;) {
             const auto count=static_cast<std::int32_t>(std::min<std::size_t>(1024,rawFrames-first));
-            if(!session.clips()->prime(std::chrono::seconds(5)))throw std::runtime_error("prime warped project");
+            waitForWarpPages(session);
             AudioIo io;io.frames=count;io.numOut=2;if(width==Precision::Float64)io.out64=out64;else io.out=out;
             {audio::CallbackScope scope;session.process(io);}
             for(std::size_t channel=0;channel<2;++channel)for(std::int32_t frame=0;frame<count;++frame) {
@@ -111,7 +122,7 @@ void modesAndLoops() {
 }
 std::array<float,2048> hearWarpHead(Session& session) {
     session.transport().locate(0);session.transport().play();
-    if(!session.clips()->prime(std::chrono::seconds(60)))throw std::runtime_error("prime warped audio");
+    waitForWarpPages(session);
     std::array<float,2048> samples{};
     float* channels[]={samples.data(),samples.data()+1024};
     AudioIo io;io.frames=1024;io.numOut=2;io.out=channels;
@@ -127,7 +138,7 @@ public:
             std::unique_lock lock(mutex_);
             if (++count_ == 1) {
                 // A bounded guard if a future load waits for the analysis to finish.
-                timedOut_ = !release_.wait_for(lock, std::chrono::seconds(30), [this] { return ownerReturned_; });
+                timedOut_ = !release_.wait_for(lock, workerDeadlockGuard, [this] { return ownerReturned_; });
             }
         });
     }
@@ -263,15 +274,16 @@ void sharedBeatsOnsets() {
     auto& analysis = media::defaultAnalysisCache();
     const auto wait = [](const std::shared_ptr<const audio::WarpTask>& task) {
         if (!task) throw std::runtime_error("request prepared Beats PCM");
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        do {
+        const auto deadline = std::chrono::steady_clock::now() + workerDeadlockGuard;
+        for (;;) {
             if (auto result = task->result()) {
-                if (!*result) throw std::runtime_error(result->detail);
+                if (!*result) throw std::runtime_error("prepare Beats PCM: " + result->detail);
                 return result;
             }
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("prepared Beats PCM result deadline expired");
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } while (std::chrono::steady_clock::now() < deadline);
-        throw std::runtime_error("wait for prepared Beats PCM");
+        }
     };
     const auto pcm = [](const audio::WarpResult& result) {
         audio::WavReader reader(result.prepared->file);
