@@ -675,6 +675,19 @@ backlog; ADR-0064's six rules above apply to every item.
 - A LAN audio node streams audio between computers, at P2. ADR-0126, ADR-0203 d19. State: planned (TM-LS-04).
 - Rights are what the storage enforces: ADI shows no role it cannot keep; comment-only is a place the person may write remarks to and nothing else; a collaborator's batch is applied, rejected or put off whole. ADR-0263 d5, d6. State: planned (CO-01, CO-03).
 
+## Products and servers
+
+- ADI is four products under working names: ADI Live (the desktop application, complete on its own), ADI Server (the whole engine and its tools on Linux with no window, used through a web application), ADI VST Server and ADI Tools Server. "ADI Live" no longer means the dropped live application. ADR-0282 d1 to d3 (amends ADR-0200 d4 on the name). State: deferred (DF-C14).
+- ADI VST Server is the plug-in server of ADR-0053 under its name: ADI's own, VST3 and CLAP only, its plug-ins in the Browser beside local ones, used by ADI Live and by ADI Server alike. ADR-0282 d4, ADR-0278 d7. State: planned (DEV-27); deferred (DF-E92, DF-E116).
+- ADI Tools holds the agent's local option, stem separation and other heavy helpers, installed inside ADI Live or on another machine. ADR-0282 d5. State: planned (AGT-10).
+- One web application serves ADI Live (remote control) and ADI Server (the whole work). Its screens are built for the browser one at a time on the one control stack; it is never a copy of the desktop window, and the window is not sent as video. ADR-0282 d6, d14. State: deferred (DF-C14).
+- The web application's order: open, play, hear and analysers; mixing; recording placed by time stamps; an instrument in the browser and capture on a phone; the editing screens last. ADR-0282 d7. State: deferred (DF-C14).
+- A server's instrument played live from a browser is heard late, so while the user plays the instrument runs in the browser and the notes are recorded with exact times; the lag is measured before a figure is promised. ADR-0282 d8. State: deferred (DF-C14).
+- The audio engine never waits for a network client. ADI Live's web door is a helper process, off until switched on and paired; ADI Live itself still listens only on its own computer; the trust trial comes before any page. ADR-0282 d9 (ADR-0039 d4 and ADR-0232 d1 stand; ADR-0259 d3). State: deferred (DF-C14, DF-C8).
+- Work across ADI Lives and ADI Servers is the asynchronous collaboration already ruled, with an ADI Server as a participant that is always on; a server on a cloud machine is its owner's own copy, and ADI runs no service. ADR-0282 d10, d11 (the lead's readings, his to strike). State: planned (CO-01).
+- Nothing of the four products is built before the plug-ins and the Mix View; then the VST Server, then ADI Server's steps, and the Tools Server with the agent's work. ADR-0282 d12. State: planned (PLAN §2, the table of later rulings).
+- From today ADI Live keeps four things true for the server: an engine that runs with no window and no audio device on Linux; one write path and one feed for everything a screen shows; one analyser core free of JUCE; DSP apart from any window. ADR-0282 d13. State: deferred (DF-E122).
+
 ## Surfaces and hardware
 
 - Windows builds offer ASIO; whether ASIO is listed first follows Live, once read. ADR-0137 d1 and open item. State: built; deferred (AWAITING row 14).
