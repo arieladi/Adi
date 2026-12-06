@@ -4,6 +4,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/engine/warp_onset_cache.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/digest.hpp"
 #include "adi/ops.hpp"
@@ -19,10 +20,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <new>
 #include <numbers>
 #include <optional>
+#include <semaphore>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -212,6 +215,8 @@ struct Project {
                     "(2,'link-warp-dry','dry.wav','wav',48000,2,48000);"
                     "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(10,3,'audio',0,23063040);"
                     "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(10,2,48000)");
+        }
+        if (content.warpMode != "re-pitch") {
             SQLite::Statement warpMode(db, "UPDATE audio_clips SET warp_mode=? WHERE clip_id=7");
             warpMode.bind(1, std::string(content.warpMode));
             warpMode.exec();
@@ -318,6 +323,48 @@ LinkPlayback::Result render(LinkPlayback& playback, Buffer& buffer, const LinkFr
     audio::CallbackScope callback;
     return playback.processCaptured(buffer.io, frame, 4, command);
 }
+bool prepareWhenReady(LinkPlayback& playback, const Store& store,
+                      const LinkPlayback::Preparation& packet, std::int64_t now) {
+    if (!packet)
+        return false;
+    using Clock = std::chrono::steady_clock;
+    const auto hangGuard = Clock::now() + std::chrono::seconds(60);
+    do {
+        if (playback.prepare(store, packet, now))
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (Clock::now() < hangGuard);
+    return false;
+}
+
+class HoldOnsetScan {
+public:
+    explicit HoldOnsetScan(const std::filesystem::path& path) {
+        setWarpOnsetAnalysisHookForTest([this, source = std::filesystem::canonical(path)](const auto& scanning) {
+            if (scanning != source || used_.exchange(true))
+                return;
+            entered_.release();
+            timedOut_.store(!resume_.try_acquire_for(std::chrono::seconds(60)));
+        });
+    }
+    ~HoldOnsetScan() {
+        release();
+        setWarpOnsetAnalysisHookForTest({});
+    }
+    bool waitUntilEntered() { return entered_.try_acquire_for(std::chrono::seconds(60)); }
+    bool timedOut() const { return timedOut_.load(); }
+    void release() {
+        if (!released_) {
+            released_ = true;
+            resume_.release();
+        }
+    }
+private:
+    std::binary_semaphore entered_{0}, resume_{0};
+    std::atomic<bool> used_{false}, timedOut_{false};
+    bool released_ = false;
+};
+
 void launchStop() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Project project(width);
@@ -380,7 +427,7 @@ void preparation() {
           !playback.prepare(*project.store, first.preparation, frame.audibleMicros),
           "a later tempo request supersedes an earlier owner's packet");
     const auto* instance = project.instrument;
-    check(playback.prepare(*project.store, replacement.preparation, frame.audibleMicros),
+    check(prepareWhenReady(playback, *project.store, replacement.preparation, frame.audibleMicros),
           "serialized owner prepares the requested native performance generation");
     check(!playback.prepare(*project.store, replacement.preparation, frame.audibleMicros),
           "an already consumed preparation packet cannot be applied twice");
@@ -440,7 +487,7 @@ void continuity() {
         const auto request = render(playback, buffer, frame);
         check(static_cast<bool>(request.preparation), "live peer tempo change asks the owner for a performed boundary");
         const auto before = project.session.transport().position();
-        check(playback.prepare(*project.store, request.preparation, frame.audibleMicros),
+        check(prepareWhenReady(playback, *project.store, request.preparation, frame.audibleMicros),
               "live tempo change prepares the private musical clock off callback");
         project.prime();
         frame.audibleMicros += microsForFrames(64);
@@ -456,7 +503,7 @@ void continuity() {
         const auto disable = render(playback, buffer, frame);
         check(static_cast<bool>(disable.preparation) && !disable.preparation.tempo,
               "disabling Link requests restoration of the authored project tempo");
-        check(playback.prepare(*project.store, disable.preparation, frame.audibleMicros),
+        check(prepareWhenReady(playback, *project.store, disable.preparation, frame.audibleMicros),
               "owner restores the authored clock after Link is disabled");
         project.prime();
         const auto restored = render(playback, buffer, frame);
@@ -499,7 +546,7 @@ void warpedLoopFollowsPeerTempo(std::string_view mode) {
             const auto start = std::chrono::steady_clock::now();
             // The owner returns after publishing the primed generation. Keep
             // the next callback unprimed to exercise that actual handoff.
-            const bool published = playback.prepare(*project.store, result.preparation, frame.audibleMicros);
+            const bool published = prepareWhenReady(playback, *project.store, result.preparation, frame.audibleMicros);
             prepareMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             const auto publication = "peer change publishes its streaming source pages: " + project.session.error();
             check(published, publication.c_str());
@@ -611,13 +658,25 @@ void drift() {
           "ordinary tick and microsecond quantization does not request a clock rebuild");
     frame.audibleMicros += microsForFrames(64);
     frame.beat = (128 + 8) * 120. / (60 * rate);
-    const auto correction = render(playback, buffer, frame);
-    check(correction.valid && correction.phaseErrorFrames > 2 && static_cast<bool>(correction.preparation) &&
-          correction.preparation.tempo && *correction.preparation.tempo > 120 &&
-          *correction.preparation.tempo <= 120 * 1.005,
+    const auto superseded = render(playback, buffer, frame);
+    check(superseded.valid && superseded.phaseErrorFrames > 2 && superseded.preparation &&
+          superseded.preparation.tempo && *superseded.preparation.tempo > 120 &&
+          *superseded.preparation.tempo <= 120 * 1.005,
           "positive phase drift requests bounded musical rate correction rather than a transport seek");
+    frame.audibleMicros += microsForFrames(64);
+    frame.beat = 192 * 120. / (60 * rate);
+    const auto reverted = render(playback, buffer, frame);
+    check(reverted.valid && std::abs(reverted.phaseErrorFrames) <= 2 && !reverted.preparation &&
+          !playback.prepare(*project.store, superseded.preparation, frame.audibleMicros) &&
+          project.session.spec().externalTempoBpm == 120 && project.instrument->active == held,
+          "convergence at the same peer tempo retires an unserved drift correction");
+    frame.audibleMicros += microsForFrames(64);
+    frame.beat = (256 + 8) * 120. / (60 * rate);
+    const auto correction = render(playback, buffer, frame);
+    check(correction.preparation && correction.preparation.serial != superseded.preparation.serial,
+          "new phase drift can request another correction after convergence");
     const auto before = project.session.transport().position();
-    check(playback.prepare(*project.store, correction.preparation, frame.audibleMicros),
+    check(prepareWhenReady(playback, *project.store, correction.preparation, frame.audibleMicros),
           "phase correction prepares on the serialized owner");
     project.prime();
     frame.audibleMicros += microsForFrames(64);
@@ -667,11 +726,12 @@ void restartClearsPerformedHistory() {
     LinkPlayback playback(project.session, *link);
     Buffer buffer(Precision::Float64);
     auto frame = captured(7000000, true, 240);
+    frame.launchMicros += microsForFrames(blockSize);
     const auto request = render(playback, buffer, frame);
     check(request.valid && request.waiting && !request.started &&
           request.preparation && request.preparation.reset && buffer.silent(0, 64),
           "restart at tick zero refuses to reuse an old performed-history segment merely because latest BPM matches");
-    check(playback.prepare(*project.store, request.preparation, frame.audibleMicros),
+    check(prepareWhenReady(playback, *project.store, request.preparation, frame.audibleMicros),
           "restart owner resets the performed tempo history to the current peer tempo");
     project.prime();
     frame.audibleMicros += microsForFrames(64); frame.launchMicros = frame.audibleMicros;
@@ -742,7 +802,7 @@ void captureTimeAdmission() {
           result.preparation.capturedMicros == timing.callbackMicros &&
           result.frame.audibleMicros > result.preparation.capturedMicros,
           "actual SDK owner packet retains capture time separately from latency-shifted audible time");
-    check(playback.prepare(*project.store, result.preparation, now) && !project.session.spec().externalTempoBpm,
+    check(prepareWhenReady(playback, *project.store, result.preparation, now) && !project.session.spec().externalTempoBpm,
           "immediate owner preparation with the real clock accepts positive-output-latency SDK capture");
 }
 
@@ -772,7 +832,7 @@ void slowOwnerAndLoops() {
         }
         check(samePacket && audit.clean(),
               "audio callbacks coalesce changing drift corrections while a slow owner works on the same peer tempo");
-        check(playback.prepare(*project.store, first.preparation, frame.audibleMicros),
+        check(prepareWhenReady(playback, *project.store, first.preparation, frame.audibleMicros),
               "the original slow-owner drift packet remains eligible after twelve callbacks");
         project.prime();
         frame.audibleMicros += microsForFrames(64); frame.beat += 64 * 120. / (60 * rate);
@@ -884,27 +944,29 @@ void localPlayCancelsPendingPeerStop() {
     }
 }
 
+std::array<float, blockSize * 2> distantWarpReference(const Project& project) {
+    // Re-Pitch filters the finite source edge even at ratio one. Prepare
+    // the expected musical source separately from Session's clip placement.
+    audio::WarpRenderPlan plan;
+    plan.source = project.directory.path() / "source.wav";
+    plan.workFolder = project.directory.path() / "reference";
+    plan.sourceFrames = 48000; plan.outputRate = 48000;
+    plan.mode = audio::WarpMode::RePitch;
+    plan.anchors = {{0, 0}, {48000, 48000}};
+    const auto prepared = audio::prepareWarp(plan);
+    if (!prepared) throw std::runtime_error("prepare independent distant Warp reference");
+    audio::WavReader reader(prepared.prepared->file);
+    std::array<float, blockSize * 2> reference{};
+    if (reader.read(reference.data(), blockSize) != blockSize)
+        throw std::runtime_error("read independent distant Warp reference");
+    return reference;
+}
+
 void distantLaunchReadiness() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Content content; content.clipStart = 64 * ppq; content.ramp = true;
         Project project(width, 120, content);
-        // Re-Pitch filters the finite source edge even at ratio one. Prepare
-        // the expected musical source separately from Session's clip placement
-        // and compare every launched sample, rather than assuming raw PCM.
-        std::array<float, blockSize * 2> reference{};
-        {
-            audio::WarpRenderPlan plan;
-            plan.source = project.directory.path() / "source.wav";
-            plan.workFolder = project.directory.path() / "reference";
-            plan.sourceFrames = 48000; plan.outputRate = 48000;
-            plan.mode = audio::WarpMode::RePitch;
-            plan.anchors = {{0, 0}, {48000, 48000}};
-            const auto prepared = audio::prepareWarp(plan);
-            if (!prepared) throw std::runtime_error("prepare independent distant Warp reference");
-            audio::WavReader reader(prepared.prepared->file);
-            if (reader.read(reference.data(), blockSize) != blockSize)
-                throw std::runtime_error("read independent distant Warp reference");
-        }
+        const auto reference = distantWarpReference(project);
         project.session.clips()->stallForTest(true);
         auto link = participant();
         LinkPlayback playback(project.session, *link);
@@ -922,10 +984,10 @@ void distantLaunchReadiness() {
               "missing distant Warp pages hold launch and request owner preparation at the exact launch tick");
         check(audit.clean() && project.sqlOnCallback == 0,
               "callback launch readiness never waits, allocates, performs I/O or touches SQL");
-        check(playback.prepare(*project.store, waiting.preparation, frame.audibleMicros),
+        check(prepareWhenReady(playback, *project.store, waiting.preparation, frame.audibleMicros),
               "owner prepares a new distant candidate even while the previous source worker is stalled");
-        frame.audibleMicros = origin + microsForFrames(64);
-        frame.launchMicros = frame.audibleMicros + microsForFrames(17);
+        frame.audibleMicros = origin + 2000000;
+        frame.beat = 4;
         const auto start = render(playback, buffer, frame);
         bool exactPcm = true;
         for (int i = 17; i < blockSize; ++i)
@@ -940,6 +1002,165 @@ void distantLaunchReadiness() {
               "prepared distant launch starts real ramp Warp PCM and MIDI together at frame 17 in both widths");
         check(project.instrument->ons() == 1 && project.instances == 1 && project.unchanged(),
               "distant candidate publication retains the device and starts one authored note without project changes");
+    }
+}
+
+void overrunLinkStart() {
+    Content content; content.clipStart = 64 * ppq; content.ramp = true;
+    Project project(Precision::Float32, 120, content);
+    const auto reference = distantWarpReference(project);
+    const auto sample = 64 * 24000;
+    auto* clips = project.session.clips();
+    clips->stallForTest(true);
+    auto link = participant();
+    LinkPlayback playback(project.session, *link);
+    Buffer buffer(Precision::Float32);
+    check(playback.setLaunchTick(content.clipStart), "live Link queues a distant clip at its exact launch tick");
+    constexpr std::int64_t origin = 16500000;
+    auto frame = captured(origin);
+    frame.launchMicros = origin + microsForFrames(17);
+    Audit audit;
+    const auto first = render(playback, buffer, frame);
+    check(first.valid && first.waiting && !first.started && first.preparation &&
+          first.preparation.boundaryTick == content.clipStart && buffer.silent(0, blockSize),
+          "the unready source does not start before the original Link boundary");
+    frame.audibleMicros = origin + microsForFrames(blockSize);
+    frame.beat = blockSize * 120. / (60. * rate);
+    const auto missed = render(playback, buffer, frame);
+    check(missed.valid && missed.waiting && !missed.started && !project.session.transport().playing() &&
+          project.session.transport().position() == 0 && project.instrument->ons() == 0 &&
+          buffer.silent(0, blockSize) && audit.clean(),
+          "an overrun leaves audio and MIDI at rest without callback waits or I/O");
+
+    clips->stallForTest(false);
+    Transport target;
+    target.locate(sample);
+    target.play();
+    check(clips->primeAt(target, std::chrono::seconds(60)), "the distant clip becomes ready before the next quantum");
+    frame.audibleMicros = origin + 1000000;
+    frame.beat = 2;
+    const auto beforeQuantum = render(playback, buffer, frame);
+    check(beforeQuantum.valid && beforeQuantum.waiting && !beforeQuantum.started && buffer.silent(0, blockSize),
+          "newly ready audio stays silent until the next matching Link phase");
+
+    frame.audibleMicros = origin + 2000000;
+    frame.beat = 4;
+    Audit onsetAudit;
+    const auto start = render(playback, buffer, frame);
+    bool exactPcm = true;
+    for (int i = 17; i < blockSize; ++i)
+        exactPcm = exactPcm &&
+            buffer.sample(0, i) == static_cast<double>(reference[static_cast<std::size_t>(i - 17) * 2]) &&
+            buffer.sample(1, i) == .125;
+    check(start.valid && start.started && !start.waiting && start.startOffset == 17 &&
+          buffer.silent(0, 17) && exactPcm && project.session.transport().position() == sample + 47 &&
+          project.instrument->ons() == 1 && project.instances == 1 && onsetAudit.clean() && project.unchanged(),
+          "the next quantum starts sample-exact PCM and one MIDI note at the original song position");
+}
+
+void cancelPostedSourceWait() {
+    struct PostedPages {
+        std::atomic<bool> seen{false};
+        std::binary_semaphore requested{0};
+    } posted;
+    const ClipPlayback::RequestSnapshotProbeForTest probe{.context = &posted,
+        .afterSnapshot = [](void* context, std::int64_t firstPage) noexcept {
+            auto& state = *static_cast<PostedPages*>(context);
+            if (firstPage >= 0 && !state.seen.exchange(true))
+                state.requested.release();
+        }};
+    Content content; content.clipStart = 64 * ppq;
+    Project project(Precision::Float32, 120, content);
+    auto* clips = project.session.clips();
+    clips->stallForTest(true);
+    clips->setRequestSnapshotProbeForTest(&probe);
+    Transport target;
+    target.locate(64 * 24000);
+    target.play();
+    unsigned guardCalls = 0;
+    const bool primed = clips->primeAt(target, std::chrono::seconds(60), true, [&] {
+        return ++guardCalls == 1;
+    });
+    clips->stallForTest(false);
+    const bool postedBeforeRefusal = posted.requested.try_acquire_for(std::chrono::seconds(60));
+    check(!primed && guardCalls == 2 && postedBeforeRefusal &&
+          !project.session.transport().playing() && project.session.transport().position() == 0,
+          "primeAt posts the source request and observes cancellation at the first wait check");
+}
+
+void slowTempoPublication() {
+    using Clock = std::chrono::steady_clock;
+    for (const bool expire : {true, false}) {
+        Content content; content.warpMode = "beats";
+        Project project(Precision::Float32, 120, content);
+        auto link = participant();
+        LinkPlayback playback(project.session, *link);
+        Buffer buffer(Precision::Float32);
+        auto frame = captured(22500000);
+        const auto started = render(playback, buffer, frame);
+        const auto held = project.instrument->active;
+        check(started.valid && started.started && held != 0, "slow Link fixture starts on the ready 120 BPM generation");
+        const auto* originalClips = project.session.clips();
+        // The active graph has its pages. A new source revision makes the
+        // candidate run its own Beats onset scan without changing the samples.
+        const auto source = project.directory.path() / "source.wav";
+        std::filesystem::last_write_time(source, std::filesystem::last_write_time(source) + std::chrono::seconds(2));
+        HoldOnsetScan gate(source);
+        const auto next = [&] {
+            frame.audibleMicros += microsForFrames(blockSize);
+            frame.beat = static_cast<double>(project.session.transport().position()) * 120. / (60. * rate);
+            return render(playback, buffer, frame);
+        };
+        frame.tempo = 135;
+        const auto pending = next();
+        if (!pending.preparation) {
+            check(false, "a tempo change requests a source candidate while the old graph plays");
+            continue;
+        }
+        const auto ownerEntered = Clock::now();
+        const bool oldPublished = playback.prepare(*project.store, pending.preparation, frame.audibleMicros);
+        const bool ownerReturned = Clock::now() - ownerEntered < std::chrono::seconds(2);
+        const bool workerBlocked = gate.waitUntilEntered() && !gate.timedOut();
+        check(!oldPublished && ownerReturned && workerBlocked && project.session.clips() == originalClips,
+              "owner returns with the cold Beats scan blocked and the current graph still active");
+        if (!workerBlocked)
+            continue;
+
+        const auto previousSample = project.session.transport().position();
+        const double previousBeat = project.session.beginRender().beatAtSample(previousSample);
+        Audit callbackAudit;
+        bool samePacket = true;
+        for (int block = 0; block < 8; ++block) {
+            const auto result = next();
+            samePacket = samePacket && result.valid && result.preparation.serial == pending.preparation.serial;
+        }
+        check(samePacket && project.session.transport().position() == previousSample + 8 * blockSize &&
+              project.instrument->active == held && project.instrument->last.bpm == 120 &&
+              project.instrument->ons() == 1 && project.instrument->offs() == 0 && callbackAudit.clean(),
+              "the driver keeps listening at 120 BPM with the same held note while the source is blocked");
+        if (expire) {
+            frame.audibleMicros = pending.preparation.capturedMicros + 2000001;
+            check(!playback.prepare(*project.store, pending.preparation, frame.audibleMicros) &&
+                  project.session.spec().externalTempoBpm == 120,
+                  "an on-time request cannot publish after its freshness budget expires");
+        } else {
+            frame.tempo = 140;
+        }
+        const auto replacement = next();
+        check(replacement.valid && replacement.preparation &&
+              replacement.preparation.serial != pending.preparation.serial &&
+              replacement.preparation.boundaryTick > pending.preparation.boundaryTick &&
+              !playback.prepare(*project.store, pending.preparation, frame.audibleMicros) &&
+              project.session.spec().externalTempoBpm == 120,
+              "a retired tempo serial cannot publish and the requested boundary advances");
+        gate.release();
+        if (!replacement.preparation)
+            continue;
+        const bool published = prepareWhenReady(playback, *project.store, replacement.preparation, frame.audibleMicros);
+        check(published && project.session.spec().externalTempoBpm == frame.tempo &&
+              std::abs(project.session.beginRender().beatAtSample(previousSample) - previousBeat) < 1e-9 &&
+              project.instrument->active == held && project.instances == 1 && project.unchanged(),
+              "the fresh source publishes its tempo without rewriting the played beat, device, or project");
     }
 }
 
@@ -974,7 +1195,7 @@ void performedHistoryLoopRepair() {
               change.preparation.boundaryTick == ppq / 2 &&
               project.instrument->last.bpm == initial && buffer.sounds(0, blockSize),
               "consumer tempo change at a positive exact boundary explicitly renders the old clock while preparation is pending");
-        check(playback.prepare(*project.store, change.preparation, frame.audibleMicros),
+        check(prepareWhenReady(playback, *project.store, change.preparation, frame.audibleMicros),
               "owner publishes the changed performed tempo before the loop reaches its prior history");
         frame.audibleMicros += microsForFrames(blockSize); frame.beat += blockSize * tempo / (60 * rate);
         bool valid = true, exactRepairs = true, prepared = true, readyAfterOwner = true, sawMismatch = false;
@@ -993,7 +1214,8 @@ void performedHistoryLoopRepair() {
             }
             if (next.preparation) {
                 ++ownerActions;
-                if (ownerActions > 32 || !playback.prepare(*project.store, next.preparation, frame.audibleMicros)) {
+                if (ownerActions > 32 ||
+                    !prepareWhenReady(playback, *project.store, next.preparation, frame.audibleMicros)) {
                     prepared = false;
                     break;
                 }
@@ -1046,14 +1268,14 @@ void backwardSeekRepair() {
               project.session.transport().position() == landing + blockSize &&
               project.instrument->last.bpm == initial && buffer.sounds(0, blockSize),
               "backward seek reports the stale actual BPM and repairs from the exact landing tick before callback advancement");
-        check(playback.prepare(*project.store, seek.preparation, frame.audibleMicros),
+        check(prepareWhenReady(playback, *project.store, seek.preparation, frame.audibleMicros),
               "owner repairs backward-seek history at its captured landing");
         bool ready = currentClockAgrees(project.session);
         for (int callback = 0; callback < 16; ++callback) {
             frame.audibleMicros += microsForFrames(blockSize); frame.beat += blockSize * tempo / (60 * rate);
             const auto next = render(playback, buffer, frame);
             if (next.preparation)
-                ready = playback.prepare(*project.store, next.preparation, frame.audibleMicros) && ready;
+                ready = prepareWhenReady(playback, *project.store, next.preparation, frame.audibleMicros) && ready;
             ready = ready && next.valid && buffer.sounds(0, blockSize) && currentClockAgrees(project.session);
         }
         check(ready && project.instances == 1 && project.unchanged(),
@@ -1075,40 +1297,52 @@ void peers() {
         { audio::CallbackScope callback;
           other = remote->process(timing);
           result = playback.process(buffer.io, timing); }
-        if (result.preparation) {
-            if (!playback.prepare(*project.store, result.preparation, local->clockMicros()))
-                throw std::runtime_error("prepare real peer consumer");
-            project.prime();
-        }
+        (void)playback.prepare(*project.store, result.preparation, local->clockMicros());
     };
-    const auto poll = [&](auto predicate) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-        do { process(); if (predicate()) return true;
-             std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-        while (std::chrono::steady_clock::now() < deadline);
+    const auto waitFor = [&](auto observed) {
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::seconds(60);
+        const auto period = std::chrono::microseconds(microsForFrames(blockSize));
+        // LinkPlayback reports readiness and transport changes on the audio
+        // callback. Drive blocks at their normal cadence and stop on the
+        // requested event. The deadline only guards against a hang.
+        while (Clock::now() < deadline) {
+            const auto nextBlock = Clock::now() + period;
+            process();
+            if (observed())
+                return true;
+            std::this_thread::sleep_until(nextBlock);
+        }
         return false;
     };
-    const bool joined = poll([&] { return result.frame.peers == 1 && other.peers == 1; });
+    const bool joined = waitFor([&] { return result.frame.peers == 1 && other.peers == 1; });
     check(joined, "real SDK discovery reaches the actual native playback consumer");
     if (joined) {
         LinkCommand tempo; tempo.tempo = 123;
         { audio::CallbackScope callback; (void)remote->process({remote->clockMicros(), 4000, 4}, tempo); }
-        check(poll([&] { return std::abs(result.frame.tempo - 123) < .001 &&
+        check(waitFor([&] { return std::abs(result.frame.tempo - 123) < .001 &&
             project.session.spec().externalTempoBpm && std::abs(*project.session.spec().externalTempoBpm - 123) < .001; }),
             "real peer tempo causes owner preparation of the native playback generation");
         LinkCommand play; play.transport = LinkTransport::Play; play.requestBeat = true;
         { audio::CallbackScope callback; (void)remote->process({remote->clockMicros(), 4000, 4}, play); }
-        const bool started = poll([&] { return result.started; });
+        const bool started = waitFor([&] { return result.started; });
         check(started, "actual remote SDK start reaches the native Session");
         if (started) {
-            const auto offset = static_cast<int>(std::clamp<std::int64_t>(std::llround(
-                static_cast<double>(result.frame.launchMicros - result.frame.audibleMicros) * rate / 1000000), 0, 64));
-            check(result.startOffset == offset && buffer.silent(0, offset) && buffer.sounds(offset, 64),
+            const auto elapsed = static_cast<double>(result.frame.audibleMicros - result.frame.launchMicros);
+            const auto quantumMicros = 4. * 60000000. / result.frame.tempo;
+            const auto halfFrameMicros = 500000. / rate;
+            const auto deferred = elapsed >= halfFrameMicros;
+            const auto quantum = deferred ? std::max(1., std::ceil((elapsed - halfFrameMicros) / quantumMicros)) : 0.;
+            const auto offset = static_cast<int>(std::clamp<std::int64_t>(
+                std::llround((quantum * quantumMicros - elapsed) * rate / 1000000.), 0, blockSize));
+            const auto actual = result.startOffset;
+            check(actual >= 0 && actual < blockSize && (deferred ? std::abs(actual - offset) <= 1 : actual == offset) &&
+                      buffer.silent(0, actual) && buffer.sounds(actual, blockSize),
                   "actual SDK launch timestamp including physical and graph latency matches both native PCM onsets");
         }
         LinkCommand stop; stop.transport = LinkTransport::Stop;
         { audio::CallbackScope callback; (void)remote->process({remote->clockMicros(), 4000, 4}, stop); }
-        check(poll([&] { return result.stopped; }) && project.instrument->active == 0,
+        check(waitFor([&] { return result.stopped; }) && project.instrument->active == 0,
               "actual remote SDK stop releases the native instrument");
         check(project.instances == 1 && project.unchanged(),
               "real peer performance preserves device ownership and authored project/history");
@@ -1123,7 +1357,7 @@ int main(int argc, char** argv) {
         warpedLoopFollowsPeerTempo("complex"); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         captureTimeAdmission(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
-        distantLaunchReadiness();
+        distantLaunchReadiness(); overrunLinkStart(); cancelPostedSourceWait(); slowTempoPublication();
         performedHistoryLoopRepair(); backwardSeekRepair();
         if (argc == 2 && std::string_view(argv[1]) == "--peers") peers();
     } catch (const std::exception& error) {

@@ -2820,7 +2820,7 @@ std::optional<ClipPlayback::SampleRange> ClipPlayback::retainedTrackRange(std::i
 bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alternate,std::chrono::milliseconds timeout,
                                 bool waitForPendingWarp,std::stop_token stop,std::optional<std::int64_t> track,
                                 std::int32_t windowFrames,const std::function<bool()>& keepWaiting) {
-    if(audio::onAudioThread || timeout.count()<0)return false;
+    if(audio::onAudioThread || timeout.count()<0 || stop.stop_requested() || (keepWaiting && !keepWaiting()))return false;
     // One stable request for the entire wait. In particular, a driver advancing
     // the live Transport cannot move a candidate's readiness target mid-wait.
     const Transport target=snapshot;

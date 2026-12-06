@@ -432,6 +432,14 @@ public:
     /// future. Up to 4096 boundaries are retained in memory, never in the file.
     bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
                             const std::function<bool()>& publishGuard = {});
+    /// Serialized Link owner. Poll the same serial until its source pages can
+    /// be published. Disk reads and page waits run on a worker. False leaves
+    /// the current graph active. The worker gets its own copy of sourceCurrent;
+    /// only the owner uses publishGuard and only during this call.
+    bool pollExternalTempo(const Store&, std::optional<double> bpm, std::int64_t tick, bool reset,
+                           std::uint64_t serial, const std::function<bool()>& publishGuard,
+                           const std::function<bool()>& sourceCurrent);
+    void cancelExternalTempo(std::uint64_t serial) noexcept;
     /// Owner-only committed launch at a future Global grid boundary. Stages
     /// the scene and its private meter/tempo on one prepared graph. The
     /// committed boundary cannot be canceled by an ordinary launch gesture.
@@ -837,6 +845,14 @@ private:
     std::optional<std::int64_t> primeExternalAt_; // owner-only candidate readiness anchor
     bool primeExternalFollowDriver_ = false;
     const std::function<bool()>* externalPublishGuard_ = nullptr; // synchronous owner call only
+    struct LiveTempoPrime;
+    std::unique_ptr<LiveTempoPrime> liveTempoPrime_;
+    std::uint64_t polledTempoSerial_ = 0;
+    const std::function<bool()>* externalSourceGuard_ = nullptr;
+    const char* primeExternalSources(ClipPlayback&, const TimingView&, std::int64_t,
+                                     bool followDriver, std::optional<DriverClock>&,
+                                     std::chrono::milliseconds, const std::function<bool()>&) const;
+    std::shared_ptr<ClipPlayback> pollExternalSources(const std::shared_ptr<const TimingView>&);
     void publishDriverClock() noexcept; // single audio driver only
     void primeWhilePlaying(ClipPlayback&, const TimingView&); // owner, an unpublished candidate only; stopped too (B12)
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};

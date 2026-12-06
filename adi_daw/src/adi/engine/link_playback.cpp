@@ -4,6 +4,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/textproj.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 
@@ -41,7 +42,12 @@ std::int32_t offsetAt(std::int64_t time,std::int64_t origin,double rate,std::int
 }
 }
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
-LinkPlayback::LinkPlayback(Session& session,LinkSession& link)noexcept:session_(session),link_(link){}
+LinkPlayback::LinkPlayback(Session& session,LinkSession& link)
+    :session_(session),link_(link),requested_(std::make_shared<std::atomic<std::uint64_t>>(std::uint64_t{0})){}
+LinkPlayback::~LinkPlayback() {
+    requested_->fetch_add(1,std::memory_order_acq_rel);
+    if(ownerPreparation_)session_.cancelExternalTempo(ownerPreparation_->serial);
+}
 bool LinkPlayback::setLaunchTick(std::int64_t tick)noexcept {
     if(tick<0 || static_cast<double>(tick)>1e9*ppq)return false;
     launchTick_=tick;return true;
@@ -57,14 +63,14 @@ LinkPlayback::Result LinkPlayback::process(const AudioIo& io,const LinkBuffer& i
     if(buffer.outputLatencyMicros<0 || buffer.outputLatencyMicros>10000000-graphLatency){silence(io);return {};}
     buffer.outputLatencyMicros+=graphLatency;
     buffer.queryLaunch=true;buffer.launchBeat=static_cast<double>(launchTick_)/ppq;
-    return consume(block,io,link_.process(buffer,command),buffer.quantum,command);
+    return consume(block,io,link_.process(buffer,command),buffer.quantum,command,true);
 }
 LinkPlayback::Result LinkPlayback::processCaptured(const AudioIo& io,const LinkFrame& frame,
                                                   double quantum,const LinkCommand& command)noexcept {
-    auto block=session_.beginRender();return consume(block,io,frame,quantum,command);
+    auto block=session_.beginRender();return consume(block,io,frame,quantum,command,false);
 }
 LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const AudioIo& io,
-                                          const LinkFrame& frame,double quantum,const LinkCommand& command)noexcept {
+                                          const LinkFrame& frame,double quantum,const LinkCommand& command,bool live)noexcept {
     Result result;result.frame=frame;
     AudioIoSlice whole(io,0,io.frames);
     if(!block.valid() || !whole.valid() || io.frames<=0 || io.frames>block.maxFrames() ||
@@ -78,7 +84,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         if(haveEnd_ && anchored_)beatOffset_=frame.beat-performedBeat_;
         if(haveEnd_ && frame.enabled) {
             repairTick_=block.tick();
-            requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};
+            requested_->fetch_add(1,std::memory_order_acq_rel);pending_={};
         }
     } else if(lastGeneration_!=block.generation()) {
         performedBeat_+=block.beatAtSample(transport.sampleAt(0))-endBeat_;
@@ -89,13 +95,14 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     }
     const auto changedIntent = [&](std::optional<double> tempo, bool reset) {
         return pendingLinkTempo_ != frame.tempo || pending_.tempo.has_value() != tempo.has_value() ||
-            pending_.reset != reset || (!reset && repairTick_ && pending_.boundaryTick != *repairTick_);
+            pending_.reset != reset || pending_.live != live ||
+            (reset && pendingStart_ && pending_.boundaryTick != launchTick_) ||
+            (!reset && repairTick_ && pending_.boundaryTick != *repairTick_);
     };
     const auto request=[&](std::optional<double> tempo,bool reset) {
-        // A slow owner must be able to finish a drift correction while audio
-        // keeps running. Only a real Link tempo/mode change supersedes it.
+        // Coalesce drifting estimates while the same peer intent is fresh.
+        // The driver retires stale captures even while the owner warms pages.
         const bool inFlight=pending_ && prepared_.load(std::memory_order_acquire)!=pending_.serial;
-        const bool ownerPreparing=pending_ && preparing_.load(std::memory_order_acquire)==pending_.serial;
         const bool intentChanged=changedIntent(tempo,reset);
         const auto captured=frame.capturedMicros.value_or(frame.audibleMicros);
         if(pending_ && !inFlight && !intentChanged && !reset && tempo &&
@@ -103,40 +110,38 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
             return; // bound drift-preparation churn without delaying peer tempo changes
         if(!pending_ || prepared_.load(std::memory_order_acquire)==pending_.serial ||
            (!inFlight && !equalTempo(pending_.tempo,tempo)) || intentChanged ||
-           (!ownerPreparing && captured-pending_.capturedMicros>maximumAge)) {
-            auto boundary=repairTick_.value_or(block.tick());
-            if(reset && pendingStart_) {
-                const double late=std::max(0.0,static_cast<double>(frame.audibleMicros-launchMicros_)/1000000.0);
-                const double projected=static_cast<double>(launchTick_)+late*frame.tempo*ppq/60.0;
-                if(projected>=static_cast<double>(std::numeric_limits<std::int64_t>::max())){result.valid=false;return;}
-                boundary=static_cast<std::int64_t>(std::llround(projected));
-            }
-            pending_={requested_.fetch_add(1,std::memory_order_acq_rel)+1,block.generation(),
-                      captured,boundary,tempo,reset};
+           captured-pending_.capturedMicros>maximumAge) {
+            const auto boundary=reset && pendingStart_ ? launchTick_ : repairTick_.value_or(block.tick());
+            pending_={requested_->fetch_add(1,std::memory_order_acq_rel)+1,block.generation(),captured,boundary,tempo,reset,live};
             pendingLinkTempo_=frame.tempo;
         }
         result.preparation=pending_;result.waiting=true;
     };
     if(!frame.enabled) {
-        if(linked_){requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};}
+        if(linked_){requested_->fetch_add(1,std::memory_order_acq_rel);pending_={};}
         pendingStart_=false;pendingStop_=false;anchored_=false;haveChange_=false;linked_=false;repairTick_.reset();
+        deferredStartBeat_.reset();
         if(block.externalTempoBpm())request(std::nullopt,!transport.playing());
         if(command.transport!=LinkTransport::Keep)transport.play(command.transport==LinkTransport::Play);
         (void)block.process(io);haveEnd_=false;return result;
     }
-    if(!linked_){requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};linked_=true;haveChange_=false;anchored_=false;}
+    if(!linked_){requested_->fetch_add(1,std::memory_order_acq_rel);pending_={};linked_=true;haveChange_=false;anchored_=false;}
     const bool explicitTransport=command.transport!=LinkTransport::Keep;
     const bool follow=explicitTransport || frame.startStopSync;
-    if(follow && (!haveChange_ || explicitTransport || frame.transportChangeMicros!=lastChange_)) {
+    const bool newTransportChange=!haveChange_ || frame.transportChangeMicros!=lastChange_;
+    if(follow && (newTransportChange || explicitTransport)) {
         haveChange_=true;lastChange_=frame.transportChangeMicros;
         const bool play=explicitTransport?command.transport==LinkTransport::Play:frame.requestedPlaying;
         // A newer Play supersedes a scheduled Stop even when playback is
         // already running. Idempotence must not retain the older intention.
         if(play && transport.playing()){pendingStart_=false;pendingStop_=false;}
         if(play && !transport.playing()) {
+            if(!pendingStart_ || newTransportChange) {
+                deferredStartBeat_.reset();
+                launchMicros_=frame.hasLaunchTime?frame.launchMicros:frame.transportChangeMicros;
+            }
             pendingLocal_=explicitTransport;
             pendingStart_=true;pendingStop_=false;
-            launchMicros_=frame.hasLaunchTime?frame.launchMicros:frame.transportChangeMicros;
         } else if(!play) {
             pendingLocal_=explicitTransport;
             pendingStart_=false;pendingStop_=true;stopMicros_=frame.transportChangeMicros;
@@ -145,7 +150,8 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     if(!frame.startStopSync && !pendingLocal_) {
         pendingStart_=false;pendingStop_=false;
     }
-    if(pendingStart_ && frame.hasLaunchTime && frame.transportChangeMicros==lastChange_)
+    if(!pendingStart_) deferredStartBeat_.reset();
+    if(pendingStart_ && !deferredStartBeat_ && frame.hasLaunchTime && frame.transportChangeMicros==lastChange_)
         launchMicros_=frame.launchMicros;
     double target=frame.tempo;
     if(transport.playing() && !pendingStart_) {
@@ -163,13 +169,36 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         std::abs(block.bpmAtTick(block.tick())-*block.externalTempoBpm())<1e-8 &&
         (!repairTick_ || std::abs(block.bpmAtTick(*repairTick_)-target)<1e-8) &&
         (!pendingStart_ || block.constantExternalTempo());
-    if(!clockReady)request(target,pendingStart_);
-    else if(pending_) {
-        const bool reverted = changedIntent(target,pendingStart_);
-        if(reverted) requested_.fetch_add(1,std::memory_order_acq_rel);
+    const double microsPerBeat=60000000.0/frame.tempo;
+    const auto launchTime=[&] {
+        if(!deferredStartBeat_) return launchMicros_;
+        const auto delta=std::llround((*deferredStartBeat_-frame.beat)*microsPerBeat);
+        return frame.audibleMicros+static_cast<std::int64_t>(delta);
+    };
+    const auto deferStart=[&] {
+        // Keep the missed boundary's phase. Later SDK captures may keep
+        // returning the original launch time, so retain the new beat here.
+        const auto beat=deferredStartBeat_.value_or(
+            frame.beat+static_cast<double>(launchMicros_-frame.audibleMicros)/microsPerBeat);
+        const auto quanta=std::floor(std::max(0.0,frame.beat-beat)/quantum)+1.0;
+        deferredStartBeat_=beat+quanta*quantum;
+    };
+    if(pendingStart_ && static_cast<double>(frame.audibleMicros-launchTime())*rate/1000000.0>=0.5)
+        deferStart();
+    if(!clockReady) {
+        if(pendingStart_ && offsetAt(launchTime(),frame.audibleMicros,rate,io.frames)<io.frames)
+            deferStart();
+        request(target,pendingStart_);
+    } else if(pending_) {
+        const bool reverted = changedIntent(target,pendingStart_) || !equalTempo(pending_.tempo,target);
+        if(reverted) requested_->fetch_add(1,std::memory_order_acq_rel);
         if(reverted || prepared_.load(std::memory_order_acquire)==pending_.serial) {
             pending_={};
             repairTick_.reset();
+        } else if(pendingStart_ && pending_.reset) {
+            // The clock can already be ready while a deferred start is still
+            // warming its source pages. Keep its packet in the owner mailbox.
+            request(target,true);
         }
     }
     if(!result.valid){silence(io);return result;}
@@ -208,22 +237,20 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         cursor=end;
     };
     if(pendingStart_ && clockReady) {
-        const auto offset=offsetAt(launchMicros_,frame.audibleMicros,rate,io.frames);
+        const auto offset=offsetAt(launchTime(),frame.audibleMicros,rate,io.frames);
         if(offset<io.frames) {
             render(offset);
-            const double lateSeconds=std::max(0.0,static_cast<double>(frame.audibleMicros-launchMicros_)/1000000.0);
-            const double startTick=static_cast<double>(launchTick_)+lateSeconds*frame.tempo*ppq/60.0;
-            if(startTick<static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-                const auto tick=static_cast<std::int64_t>(std::llround(startTick));
-                Transport launch=transport;launch.locate(block.sampleAtTick(tick));launch.play();
-                if(block.sourcesReady(launch,io.frames-offset)) {
-                    transport.locate(launch.position());transport.play();
-                    performedBeat_=startTick/ppq;
-                    beatOffset_=frame.beat+(static_cast<double>(offset)/rate)*frame.tempo/60.0-startTick/ppq;
-                    anchored_=true;pendingStart_=false;result.started=true;result.startOffset=offset;
-                    requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};
-                    result.preparation={};result.waiting=false;
-                } else request(target,true);
+            Transport launch=transport;launch.locate(block.sampleAtTick(launchTick_));launch.play();
+            if(block.sourcesReady(launch,io.frames-offset)) {
+                transport.locate(launch.position());transport.play();
+                performedBeat_=static_cast<double>(launchTick_)/ppq;
+                beatOffset_=frame.beat+(static_cast<double>(offset)/rate)*frame.tempo/60.0-performedBeat_;
+                anchored_=true;pendingStart_=false;deferredStartBeat_.reset();result.started=true;result.startOffset=offset;
+                requested_->fetch_add(1,std::memory_order_acq_rel);pending_={};
+                result.preparation={};result.waiting=false;
+            } else {
+                deferStart();
+                request(target,true);
             }
         }
     }
@@ -241,22 +268,41 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     return result;
 }
 bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int64_t nowMicros) {
-    if(audio::onAudioThread || !packet || nowMicros<-clockLimit || nowMicros>clockLimit ||
-       packet.capturedMicros<-clockLimit || packet.capturedMicros>clockLimit || nowMicros<packet.capturedMicros ||
-       nowMicros-packet.capturedMicros>maximumAge || requested_.load(std::memory_order_acquire)!=packet.serial ||
-       prepared_.load(std::memory_order_acquire)==packet.serial)return false;
-    preparing_.store(packet.serial,std::memory_order_release);
-    struct ClearPreparing {
-        std::atomic<std::uint64_t>& serial;
-        ~ClearPreparing() { serial.store(0,std::memory_order_release); }
-    } clearPreparing{preparing_};
-    const auto guard=[&] {
-        return requested_.load(std::memory_order_acquire)==packet.serial;
+    if(audio::onAudioThread)return false;
+    const auto clockFor=[&](const Preparation& candidate) {
+        return candidate.live?link_.clockMicros():nowMicros;
     };
-    if (!guard()) return false;
-    const bool ok=packet.reset?session_.setExternalTempo(store,packet.tempo,guard,packet.boundaryTick):
-        session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard);
-    if(ok)prepared_.store(packet.serial,std::memory_order_release);
-    return ok;
+    const auto fresh=[&](const Preparation& candidate,std::int64_t clock) {
+        return candidate && clock>=-clockLimit && clock<=clockLimit &&
+            candidate.capturedMicros>=-clockLimit && candidate.capturedMicros<=clockLimit &&
+            clock>=candidate.capturedMicros && clock-candidate.capturedMicros<=maximumAge &&
+            requested_->load(std::memory_order_acquire)==candidate.serial &&
+            prepared_.load(std::memory_order_acquire)!=candidate.serial;
+    };
+    const auto retire=[&] {
+        if(ownerPreparation_ && !fresh(*ownerPreparation_,clockFor(*ownerPreparation_))) {
+            session_.cancelExternalTempo(ownerPreparation_->serial);
+            ownerPreparation_.reset();
+        }
+    };
+    retire();
+    const auto steadyNow=std::chrono::steady_clock::now();
+    const auto clock=clockFor(packet);
+    if(!fresh(packet,clock))return false;
+    std::optional<std::chrono::steady_clock::time_point> workerDeadline;
+    if(packet.live)workerDeadline=steadyNow+std::chrono::microseconds(maximumAge-(clock-packet.capturedMicros));
+    const auto workerGuard=[requested=requested_,serial=packet.serial,workerDeadline] {
+        return requested->load(std::memory_order_acquire)==serial &&
+            (!workerDeadline || std::chrono::steady_clock::now()<=*workerDeadline);
+    };
+    ownerPreparation_=packet;
+    const auto guard=[&] { return fresh(packet,clockFor(packet)); };
+    if(!session_.pollExternalTempo(store,packet.tempo,packet.boundaryTick,packet.reset,packet.serial,guard,workerGuard)) {
+        retire();
+        return false;
+    }
+    ownerPreparation_.reset();
+    prepared_.store(packet.serial,std::memory_order_release);
+    return true;
 }
 } // namespace adi::engine
