@@ -464,8 +464,15 @@ struct Core::Impl {
                         gr = s.stereoLink >= 1.0f ? gl : gain<HoldEnabled>(dr, 1);
             // A unity gain is a copy even when detector arithmetic flushes
             // denormals. Preserve the neutral signal's original float bits.
-            float outL = gl == 1.f ? left : left * gl;
-            float outR = gr == 1.f ? right : right * gr;
+            // Clang may fold a conditional unity copy into a multiply; under
+            // the callback's FTZ/DAZ mode that flushes a subnormal input to
+            // zero, so keep the neutral path an actual bit-preserving copy.
+            const volatile float neutralLeft = left;
+            const volatile float neutralRight = right;
+            const float copiedLeft = neutralLeft;
+            const float copiedRight = neutralRight;
+            float outL = gl == 1.f ? copiedLeft : copiedLeft * gl;
+            float outR = gr == 1.f ? copiedRight : copiedRight * gr;
             if (s.stereoLink > 1.0f) {
                 // This fixed routing uses the shared linked detector gain.
                 const float other = gr + (1.0f - gr) * (s.stereoLink - 1.0f);
