@@ -22665,3 +22665,96 @@ against Live and cloned; SC-512, DF-E119), in the order of ADR-0280 d2.
 | SC-469 | Export starts on Triangular, as Live (d7) |
 | `collab/README.md` | ADR 0283 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0284 |
+
+## ADR-0284 — The names ADI, ADI Web, ADI Server and ADI Plugin Server; one clean public repository for each project; what a public repository may hold — `DECIDED` (2026-12-06) — **DIRECTOR'S WORD OF 6 DECEMBER; AMENDS ADR-0282 d1 AND d4 ON THE NAMES (ADR-0200 d4 STANDS AGAIN); AMENDS ADR-0276 d3 AND ADR-0278 d14: HE HAS ASKED FOR THE REBUILD, AND THE PLUG-INS' REPOSITORY IS PUBLIC; ANSWERS DF-R1's "WHEN"**
+
+**What this records.** On 6 December the director asked for the repositories to be put in order, which
+ADR-0276 d3 had left for the day he would ask. He wants every project in a repository of its own, all of
+them public, and nothing in them that could put the project at risk. He also wants to invite other
+people to work on them. The same evening he changed the product names of ADR-0282. Nothing in ADI's
+behaviour changes by this entry.
+
+### Decisions
+
+1. **The names (his word: "we can just call it ADI. The web app will be ADI web. And the server will be
+   ADI server. And the plugin server will be ADI plugin server").**
+   - **ADI** is the desktop application.
+   - **ADI Web** is the web application of ADR-0282 d6.
+   - **ADI Server** keeps its name.
+   - **ADI Plugin Server** is the plug-in server of ADR-0282 d4, VST3 and CLAP as before.
+   - **ADI Tools** keeps its name (ADR-0282 d5).
+
+   No product of ADI is named "ADI Live": the word is part of another maker's product name. ADR-0200 d4
+   stands again as written. Where ADR-0282 says "ADI Live" read "ADI", and where it says "ADI VST Server"
+   read "ADI Plugin Server"; nothing else in it changes. *The lead's note, his to rule:* ADR-0280 d1
+   calls the Session View's window LIVE; that label is looked at with the window's other texts in d5.
+2. **One public repository for each project (his word: "i dont want to work via github on privet").**
+   The DAW, the audio plug-ins, the synthesizers, the tools and the website each get a repository of
+   their own, with one clear folder structure and no second project inside. Each starts from a snapshot
+   with a new history; the old repositories are not cleaned in place. The old ones stay as they are
+   until the new ones are proven by building and testing from them. Then the director deletes the old
+   ones himself. Nobody else deletes, hides or renames a repository.
+3. **Audit first, publish once (his word: "keep a rule to never publish to clean repo things that will
+   put them in risk so i wont need to clean again").** The order for a new repository is: a snapshot on
+   the lead's machine; the word guard; a reading of the whole snapshot against d4; the fixes, in the
+   snapshot; then one publication. What does not pass d4 stays behind in the old repository until it has
+   been made to pass, and then it moves. Every later change to a clean repository, by any seat or any
+   outside contributor, is held to d4 before it merges. A repository that was published before its
+   reading counts as an old one.
+4. **What a public repository of ADI may hold.**
+   - ADI's own code and texts, and other people's open-source code under a licence ADI can use, each
+     named in a third-party notices file with its licence.
+   - Plain statements of compatibility: that ADI behaves like a named product in a named respect, or
+     opens its files. The words "clone" and "cloned" are not used; the words are "matched" and
+     "compatible".
+   - No other maker's artwork, icons, logos, fonts, presets, samples, manual text or screenshots, and
+     no file from another maker's kit that its licence does not let ADI publish.
+   - Sound code whose numbers were found from the outside: from audio passed through a product as any
+     user can pass it, and from its public manual. Each fitted number keeps, beside it, the script that
+     fits it and a note of the recordings it was fitted from. A part that cannot show this is built
+     again until it can (d6).
+   - Nothing about how a reference product was studied, no tool names from that work, and no research
+     notes. They stay on the lead's machine.
+   - No personal data, no finance records, no private pages.
+   - The seats' logs, prompts and chatter stay out; a public repository carries the decisions, the
+     plan and the registers.
+   - One line in each README that the project is not affiliated with, or endorsed by, the makers it
+     names.
+5. **The DAW's texts (his choice of "a").** Another maker's product name stays where it is a plain
+   statement of compatibility. Quotations from manuals in code comments are replaced by ADI's own words
+   with a reference to the place; texts in the window that name another product are reworded. *The
+   lead's reading, his to strike:* a device name that equals another maker's is looked at, one by one,
+   and brought to him.
+6. **Who measures does not build.** A seat that measures a reference product hands over tests and
+   recordings, never expectations or internals. A seat that builds a sound core works only from those
+   recordings, the public manual and ADI's own code. The director approves the result by ear. The goal
+   he set stands: the same sound, at the same or lower processor cost.
+7. **The website.** The old personal site is dropped. A site for ADI is built later: the projects, how
+   to contribute, and a link for support.
+8. **The order of work.** The plug-ins come first (ADR-0278 d14 stands on that), now in their clean
+   repository; the DAW's repository is prepared beside them on the lead's machine and is published when
+   it passes d3. New features of ADI stay paused as ADR-0278 d14 says.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | this entry; `docs/DECIDED.md`, "Products and servers"; DF-C14 and DF-E122 keep their work under the new names |
+| d2, d3, d5, d8 | DF-R1, rewritten by this entry; DF-R14 (the list of what stayed behind, with what each item needs) |
+| d4 | the word guard in each clean repository; the reading of d3; DF-R14 |
+| d6 | DF-R14; the plug-ins' own plan in their repository |
+| d7 | DF-R15 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0282 d1, d4 | the desktop application is ADI, the web application ADI Web, the plug-in server ADI Plugin Server (d1) |
+| ADR-0200 d4 | stands again as written: no product is named "ADI Live" (d1) |
+| ADR-0276 d3 | the director asked on 6 December; the repositories are rebuilt from snapshots, one for each project (d2, d3) |
+| ADR-0275 d14, ADR-0276 d3 | the plug-ins' repository is public (d2) |
+| ADR-0278 d14 | the rebuild is no longer "a question only after" the plug-ins; it runs beside them (d8) |
+| ADR-0013 as amended | ADI moves to a repository of its own by d2 and d3 |
+| DF-R1 | rewritten: no history is rewritten; new repositories from snapshots |
+| `collab/README.md` | ADR 0284 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0285; DF-R14 and DF-R15 used |

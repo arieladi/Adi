@@ -896,7 +896,7 @@ step comes; until then this table is its place in the plan.
 | The overview's edge handles, after the parity rows pass | after parity | ADR-0129 d2 |
 | A view of which devices are suspended, with the always-process flag | not given | ADR-0043 d4 |
 | ADI Mobile, step 15, with what the desktop must not foreclose now | step 15 | ADR-0200 d5 |
-| Four products: ADI Live, ADI Server (the engine on Linux with no window, used through one web application built screen by screen), ADI VST Server and ADI Tools Server; what ADI Live keeps true for the server from now | after the plug-ins and the Mix View; the VST Server first (DEV-27) | ADR-0282 d7, d12, d13; DF-C14, DF-E122 |
+| Four products: ADI (the desktop application), ADI Server (the engine on Linux with no window, used through ADI Web, one web application built screen by screen), ADI Plugin Server and ADI Tools; what ADI keeps true for the server from now | after the plug-ins and the Mix View; the Plugin Server first (DEV-27) | ADR-0282 d7, d12, d13; names by ADR-0284 d1; DF-C14, DF-E122 |
 | Video clips and the Video Window, as Live (the Live 12 manual, ch. 27) | P2 | ADR-0275 d7; ADR-0207 d3 ("Live's video clips and Video Window stay at P2"), which ADR-0234 did not cancel |
 | Hybrid tracks (one track holding audio and MIDI clips); until built, a track behaves as Live's and Paste refuses across kinds | P2, a later addition | ADR-0275 d6; ADR-0045 d1; ADR-0255 d7 (c) |
 | An album made of several songs, each its own project, on one album timeline | P2, a later addition, a sheet first | ADR-0275 d10 |
