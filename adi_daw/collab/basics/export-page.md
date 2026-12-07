@@ -291,8 +291,8 @@ Not built; what was found, for the next session or the seat that owns it.
     (named in `tools/sanitizers/lsan.supp`). All 28 Pd suites pass under the sanitizers. PR requested.
   - [#880](https://github.com/arieladi/Adi/pull/880) (`basics/df-e123-sanitizer-job` @ `c21710408`, merging the
     two): `tools/run_sanitizers.sh` and CI's `sanitizers` job (clang ASan + UBSan, leaks on, 30 suites
-    counted), in the gate; closes DF-E123. Locally 30 of 30 pass. PR requested; its own CI run is the proof
-    on GitHub.
+    counted), in the gate; closes DF-E123. Locally 30 of 30 pass (clang 18); on GitHub, its own run
+    47814303831, job `sanitizers`: clang 21.1.8, 30 of 30 pass, 14 minutes. PR requested.
 - **DF-E123 (2), parked: `adi_native_plugin_host_tests` did not time out here.** With the CLAP fixture built,
   under the sanitizers, on main at `8a0c1e50a`: 0.1 s a run; 30 repeats and 20 under full CPU load pass; with the
   fixture missing it fails in 8 s, with a host that never answers in 5 s, with one that dies at once: no hang,
