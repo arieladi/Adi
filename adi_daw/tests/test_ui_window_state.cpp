@@ -10,6 +10,7 @@
 #include "adi/ui/save_as_target.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -183,6 +184,42 @@ void themeAndDensityTables() {
               "a theme's knob needle stands off its panel and lanes, and its ring is not the panel");
         check(level(t.knobFaceHigh) > level(t.knobFaceLow) && level(t.knobFaceHoverHigh) > level(t.knobFaceHoverLow),
               "a theme's knob dial is lit from its lighter stop, under the pointer too");
+    }
+    // SC-514: the envelope of a lane outside the current edit is a pale tint of the edited envelope's colour (the
+    // record red), as Live draws it: the same hue, give or take 20 degrees, lighter, and less saturated (nearer
+    // white), in every theme.
+    const auto channels = [](std::uint32_t c) {
+        return std::array<double, 3>{(c >> 16 & 0xff) / 255.0, (c >> 8 & 0xff) / 255.0, (c & 0xff) / 255.0};
+    };
+    const auto highest = [](const std::array<double, 3> &c) {
+        return c[0] > c[1] ? (c[0] > c[2] ? c[0] : c[2]) : (c[1] > c[2] ? c[1] : c[2]);
+    };
+    const auto lowest = [](const std::array<double, 3> &c) {
+        return c[0] < c[1] ? (c[0] < c[2] ? c[0] : c[2]) : (c[1] < c[2] ? c[1] : c[2]);
+    };
+    const auto hueOf = [&](std::uint32_t colour) {
+        const auto c = channels(colour);
+        const double top = highest(c), spread = top - lowest(c);
+        if (spread <= 0)
+            return 0.0;
+        const double sector = top == c[0] ? (c[1] - c[2]) / spread : top == c[1] ? 2 + (c[2] - c[0]) / spread
+                                                                                : 4 + (c[0] - c[1]) / spread;
+        return sector < 0 ? sector * 60 + 360 : sector * 60;
+    };
+    const auto lightnessOf = [&](std::uint32_t colour) {
+        const auto c = channels(colour);
+        return (highest(c) + lowest(c)) / 2;
+    };
+    const auto saturationOf = [&](std::uint32_t colour) {
+        const auto c = channels(colour);
+        return highest(c) > 0 ? (highest(c) - lowest(c)) / highest(c) : 0.0;
+    };
+    for (const auto id : kThemes) {
+        const auto &t = themeFor(id);
+        const double turn = std::abs(hueOf(t.automationInactive) - hueOf(t.record));
+        check((turn < 180 ? turn : 360 - turn) <= 20 && lightnessOf(t.automationInactive) > lightnessOf(t.record) + .1 &&
+                  saturationOf(t.automationInactive) < saturationOf(t.record) - .1,
+              "SC-514: a theme's inactive envelope is a pale tint of the edited envelope's colour");
     }
     // The densities: Compact is Live's sizes as built, Open is roomier in every measure.
     check(densityFromSetting(densityName(DensityId::Open)) == DensityId::Open &&

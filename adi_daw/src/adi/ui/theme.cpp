@@ -247,7 +247,7 @@ constexpr Theme kLight{
     .record = 0xffff4a4a,
     .automationControlFill = 0xfffafafa,
     .automationTimeSelection = 0xffb5dbf6,
-    .automationInactive = 0xffbd747e,
+    .automationInactive = 0xfff2a5ad,
     .recordLed = 0xffff4a4a,
     .error = 0xffff6f61,
     .favourite = 0xffff4a4a,
