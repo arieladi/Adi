@@ -260,3 +260,22 @@ Not built; what was found, for the next session or the seat that owns it.
   tabs' edits (Gemini's A1.1 case d). Is that the reading wanted?
 - **"Hear it while you change it"** was taken out, not built: it needs the engine to loop a range without the
   song's loop and to play a fade before it is stored.
+- **The fades chain landed** (to `071242149`, with main's review-fixes-window): nothing left on it from here.
+- **The automation takeover (`basics/automation-live-chain`), where it stopped on 5 December** (the weekly
+  usage limit cut the run): four of the eleven fixes are on the chain, pushed, each with its tests and a
+  review of its own, each finding put to a refuter and the confirmed ones fixed in the commit:
+  `4fe7eb886` Stretch and Skew on a Volume or send lane commit by fader height, so a released handle lands
+  where its outline showed (F0/F4/F9); `0d5ae9192` a trimmed Volume slice is refitted on the scale the lane
+  plays, no step at the selection's edge, a quiet pair of knots keeping its slice (F1); `d9375c80e` SPEC §6.3.3
+  says how existing songs change on fader and beat curves, trimmed segments included, with worked numbers
+  checked against the engine (F2); `14a0dc848` Insert Shape on a Volume or send lane follows the fader's scale
+  (F3/F10). Still to do, in this order: the Light theme's tint and the line's pixel check (SC-514, F6, F11; a
+  first draft kept as a patch, not committed), the segment click's 4 px slop (SC-518, F5), the draft's colour on
+  a lane not edited (SC-514, F8), the readout's shadow and dark text checked (SC-515, F13), the handles' hover
+  (SC-516, F7), the double-click insert's test (SC-518, F12); then main merged (its e07cc74d5 tests assume a dB
+  floor and need restating on the fader scale at the merge), the suites, Windows, and "PR requested". Not
+  marked "PR requested" yet. Two points for you, parked by the run: the engine switches to beat progress on
+  `constantFramesPerTick() == 0` while edits use `edit::TimeMap::variableTempo_` (they differ only for a ramp
+  whose tempos are all equal); and SPEC §9.2's sentence on `automation_segment_ranges` could point to §6.3.3's
+  beat progress.
+- **Now on DF-E123** (the sanitizer faults), from main; the automation fixes resume after it.
