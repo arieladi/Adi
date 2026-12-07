@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -40,6 +41,12 @@ private:
 };
 
 namespace detail {
+
+// The test probe gates a real worker scan. Ordinary cache misses only check
+// whether it is installed, without taking the probe's lock.
+inline std::atomic<bool> warpOnsetAnalysisHookInstalled{false};
+inline std::mutex warpOnsetAnalysisHookMutex;
+inline std::function<void(const std::filesystem::path&)> warpOnsetAnalysisHook;
 
 // Source-domain analysis is reusable across project tempo edits and marker
 // changes. One worker owns analysis and publishes each result once.
@@ -116,6 +123,10 @@ private:
     audio::TransientResult analyze(const Work& entry, std::stop_token stop) {
         const auto& [source, first, length] = entry.key;
         if (fileRevision(source) != entry.revision) return {audio::AnalysisError::Io, {}};
+        if (warpOnsetAnalysisHookInstalled.load(std::memory_order_acquire)) {
+            const std::lock_guard lock(warpOnsetAnalysisHookMutex);
+            if (warpOnsetAnalysisHook) warpOnsetAnalysisHook(source);
+        }
         Playable playable(decode_, source, stop);
         audio::WavReader reader(playable.path);
         auto result = audio::detectTransients(reader, first, length, 50, stop);
@@ -182,6 +193,15 @@ private:
 };
 
 } // namespace detail
+
+// Runs only on the analysis worker before scanning a cache miss. Clearing the
+// hook waits for any active invocation to return.
+inline void setWarpOnsetAnalysisHookForTest(std::function<void(const std::filesystem::path&)> hook) {
+    const std::lock_guard lock(detail::warpOnsetAnalysisHookMutex);
+    detail::warpOnsetAnalysisHook = std::move(hook);
+    detail::warpOnsetAnalysisHookInstalled.store(static_cast<bool>(detail::warpOnsetAnalysisHook),
+                                                 std::memory_order_release);
+}
 
 // Owner/worker only. Compressed files use the shared decode cache and its
 // release rules. A callback request refuses before constructing either cache.

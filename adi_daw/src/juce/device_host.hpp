@@ -134,7 +134,7 @@ public:
     /// The caller uses this for the FIRST graph — there is nothing to detect
     /// before a session has a graph at all — and after a model edit. `tick`
     /// uses it for a shape report. Message thread.
-    bool rebuildNow();
+    bool rebuildNow(const std::function<bool()>& publishGuard = {});
     // A rewired auxiliary bus reuses the current source readers, bindings and
     // prepared DSP. Keep the new model supplier for subsequent shape reports.
     bool publishDeviceKeys(const rows::Model& model, std::function<const rows::Model*()> current);
@@ -212,7 +212,7 @@ private:
 
     engine::GraphHost* host_ = nullptr;
     RebuildSpec spec_;
-    bool rebuildModel(const rows::Model&, engine::NodePreparePolicy);
+    bool rebuildModel(const rows::Model&, engine::NodePreparePolicy, const std::function<bool()>& publishGuard = {});
     Stats stats_;
     std::string lastError_;
 };

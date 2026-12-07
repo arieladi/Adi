@@ -2783,12 +2783,13 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
         return true;
     }};
 }
-bool ClipPlayback::primeAt(const Transport& snapshot,std::chrono::milliseconds timeout,bool waitForPendingWarp) {
-    return primeTargets(snapshot,nullptr,timeout,waitForPendingWarp);
+bool ClipPlayback::primeAt(const Transport& snapshot,std::chrono::milliseconds timeout,bool waitForPendingWarp,
+                           const std::function<bool()>& keepWaiting) {
+    return primeTargets(snapshot,nullptr,timeout,waitForPendingWarp,{}, {}, 0, keepWaiting);
 }
 bool ClipPlayback::primeAt(const Transport& snapshot,const Transport& alternate,std::chrono::milliseconds timeout,
-                           bool waitForPendingWarp) {
-    return primeTargets(snapshot,&alternate,timeout,waitForPendingWarp);
+                           bool waitForPendingWarp,const std::function<bool()>& keepWaiting) {
+    return primeTargets(snapshot,&alternate,timeout,waitForPendingWarp,{}, {}, 0, keepWaiting);
 }
 bool ClipPlayback::primeTrackAt(std::int64_t track, const Transport& first, const Transport& loop,
                                 std::chrono::milliseconds timeout, std::optional<std::int64_t> retainFromFrame) {
@@ -2818,8 +2819,8 @@ std::optional<ClipPlayback::SampleRange> ClipPlayback::retainedTrackRange(std::i
 }
 bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alternate,std::chrono::milliseconds timeout,
                                 bool waitForPendingWarp,std::stop_token stop,std::optional<std::int64_t> track,
-                                std::int32_t windowFrames) {
-    if(audio::onAudioThread || timeout.count()<0)return false;
+                                std::int32_t windowFrames,const std::function<bool()>& keepWaiting) {
+    if(audio::onAudioThread || timeout.count()<0 || stop.stop_requested() || (keepWaiting && !keepWaiting()))return false;
     // One stable request for the entire wait. In particular, a driver advancing
     // the live Transport cannot move a candidate's readiness target mid-wait.
     const Transport target=snapshot;
@@ -2858,7 +2859,7 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
             (void)clip->reclaimPages(clip->requestSeq.load(std::memory_order_seq_cst));
     }
     do {
-        if(stop.stop_requested()){releaseAll();return false;}
+        if(stop.stop_requested() || (keepWaiting && !keepWaiting())){releaseAll();return false;}
         bool ready=true;
         for(auto& clip:impl_->clips) {
             if(!selected(*clip) || clip->monitorInputOnly)continue;

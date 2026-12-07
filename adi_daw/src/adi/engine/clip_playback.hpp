@@ -144,15 +144,16 @@ public:
     // slots have one producer. False on callback use, read failure, or timeout;
     // the caller must retain its previous graph on failure. Live edits can
     // request pages without waiting for Warp jobs that are still preparing.
+    // keepWaiting can cancel an unpublished candidate on the owner thread.
     bool primeAt(const Transport& snapshot,
                  std::chrono::milliseconds timeout = std::chrono::seconds(10),
-                 bool waitForPendingWarp = true);
+                 bool waitForPendingWarp = true, const std::function<bool()>& keepWaiting = {});
     // Prime two possible adoption positions under one request, e.g. the
     // current position and a retimed loop head. Refuses if their combined
     // page set cannot fit the existing bounded page slots.
     bool primeAt(const Transport& snapshot,const Transport& alternate,
                  std::chrono::milliseconds timeout = std::chrono::seconds(10),
-                 bool waitForPendingWarp = true);
+                 bool waitForPendingWarp = true, const std::function<bool()>& keepWaiting = {});
     /// Owner, before publishing a private paged source bank. Admit just this
     /// private track's initial/loop window without replacing other requests.
     /// An unrolled Legato source can retain its whole reachable range if it
@@ -205,7 +206,7 @@ private:
     friend struct LaunchWarpPageBank;
     bool primeTargets(const Transport&,const Transport*,std::chrono::milliseconds,bool waitForPendingWarp,
                       std::stop_token stop = {}, std::optional<std::int64_t> track = {},
-                      std::int32_t windowFrames = 0);
+                      std::int32_t windowFrames = 0, const std::function<bool()>& keepWaiting = {});
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
