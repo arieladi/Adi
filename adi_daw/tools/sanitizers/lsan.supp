@@ -1,0 +1,8 @@
+# LeakSanitizer suppressions for the sanitizer run (tools/run_sanitizers.sh, DF-E123).
+# Each entry names a function of the third-party Pure Data library (never edited, never ADI's code) and why.
+#
+# Pd's canvas_msg (g_text.c) makes a message box and its clock while a patch is read; when the patch text is
+# malformed (adi_pd_object_walk_tests' seeded fuzz of patch text) the box is never attached to a canvas, so it
+# and its clock point only at each other: 169 bytes in 5 allocations, reported as indirect leaks with no
+# direct root, once for that open. Real patches attach every box they make.
+leak:canvas_msg
