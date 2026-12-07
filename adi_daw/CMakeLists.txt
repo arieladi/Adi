@@ -695,6 +695,24 @@ set(LIBPD_SHARED          OFF CACHE BOOL "" FORCE)
 set(PD_BUILD_C_EXAMPLES   OFF CACHE BOOL "" FORCE)
 add_subdirectory("${ADI_THIRD_PARTY}/libpd" "${CMAKE_BINARY_DIR}/third_party/libpd" EXCLUDE_FROM_ALL SYSTEM)
 include(src/juce/pd_loader_fix.cmake)
+# DF-E123: UBSan's function-type check (-fsanitize=function, part of clang's -fsanitize=undefined) stays off
+# for libpd's own sources, and only there. Pd's object system keeps every method as a generic function
+# pointer with the argument signature it was registered with (A_GIMME, A_FLOAT, ...) and calls it through
+# that signature: class_new's constructors and pd_typedmess's dispatch (m_class.c) call canvas_new and every
+# object's methods so by design, on every ABI Pd supports. The check reports each such call; it is not a
+# memory fault, and AddressSanitizer and the rest of UBSan still check Pd. ADI's own code, which calls Pd
+# through its declared prototypes, keeps the check. GCC has no function-type check (and rejects the flag);
+# on clang without the sanitizer the flag changes nothing. The pinned Pd source is never edited.
+# The float-to-int conversion check (-fsanitize=float-cast-overflow) is off for libpd too: Pd converts a
+# message's float arguments to int unchecked (canvas_connect's object and outlet numbers, g_editor.c), so
+# patch text with "connect 1e+21 ..." (the object-walk suite's fuzz) converts out of range. x86-64 gives
+# INT_MIN and ARM64 saturates; either way no object has that number and Pd refuses the connection, as for
+# any bad index. GCC and clang both know this check.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    target_compile_options(libpd_static PRIVATE -fno-sanitize=function -fno-sanitize=float-cast-overflow)
+else()
+    target_compile_options(libpd_static PRIVATE $<$<C_COMPILER_ID:GNU>:-fno-sanitize=float-cast-overflow>)
+endif()
 target_include_directories(adi_core SYSTEM PUBLIC
     "${ADI_THIRD_PARTY}/libpd/libpd_wrapper"
     "${ADI_THIRD_PARTY}/libpd/libpd_wrapper/util"
