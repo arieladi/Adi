@@ -340,8 +340,10 @@ bool prepareWhenReady(LinkPlayback& playback, const Store& store,
 class HoldOnsetScan {
 public:
     explicit HoldOnsetScan(const std::filesystem::path& path) {
-        setWarpOnsetAnalysisHookForTest([this, source = std::filesystem::canonical(path)](const auto& scanning) {
-            if (scanning != source || used_.exchange(true))
+        setWarpOnsetAnalysisHookForTest([this, source = path](const std::filesystem::path& scanning) {
+            // By identity, not by spelling: a temporary folder can be reached by two names.
+            std::error_code error;
+            if (!std::filesystem::equivalent(source, scanning, error) || used_.exchange(true))
                 return;
             entered_.release();
             timedOut_.store(!resume_.try_acquire_for(std::chrono::seconds(60)));
@@ -1082,8 +1084,9 @@ void cancelPostedSourceWait() {
         return ++guardCalls == 1;
     });
     clips->stallForTest(false);
-    const bool postedBeforeRefusal = posted.requested.try_acquire_for(std::chrono::seconds(60));
-    check(!primed && guardCalls == 2 && postedBeforeRefusal &&
+    // The request is still posted after the refusal released the wait.
+    const bool requestPosted = posted.requested.try_acquire_for(std::chrono::seconds(60));
+    check(!primed && guardCalls == 2 && requestPosted &&
           !project.session.transport().playing() && project.session.transport().position() == 0,
           "primeAt posts the source request and observes cancellation at the first wait check");
 }
@@ -1119,7 +1122,11 @@ void slowTempoPublication() {
         }
         const auto ownerEntered = Clock::now();
         const bool oldPublished = playback.prepare(*project.store, pending.preparation, frame.audibleMicros);
-        const bool ownerReturned = Clock::now() - ownerEntered < std::chrono::seconds(2);
+        // The held worker proves the owner did not wait for the scan to end. It
+        // does not prove the owner came back at once: an owner that waits with
+        // its own budget (it was 30 s before DF-E117) would pass that check too.
+        // So keep a stopwatch, set far above anything a loaded machine adds.
+        const bool ownerReturned = Clock::now() - ownerEntered < std::chrono::seconds(10);
         const bool workerBlocked = gate.waitUntilEntered() && !gate.timedOut();
         check(!oldPublished && ownerReturned && workerBlocked && project.session.clips() == originalClips,
               "owner returns with the cold Beats scan blocked and the current graph still active");

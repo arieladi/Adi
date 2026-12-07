@@ -1601,9 +1601,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting) return;
     for (const auto& track : model.tracks) {
-        if (track.kind != "audio" || track.frozen || frozenSources_.contains(track.id) ||
-            frozenGroupChildren_.contains(track.id))
-            continue;
+        if (!inputMonitorEligible(track)) continue;
         const bool inputOnly = track.monitorMode == 1;
         const bool armed = recordArmed(track);
         const bool armedAuto = track.monitorMode == 2 && armed;
@@ -2117,10 +2115,13 @@ std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr
         DriverClock clock;
         if (readDriverClock(clock)) work->origin = clock;
         std::vector<std::int64_t> monitored;
-        for (const auto& track : model_.tracks) {
-            if (track.kind == "audio" && !track.frozen && track.monitorMode == 1 &&
-                (track.audioInput || monitorInputs_.contains(track.id)))
-                monitored.push_back(track.id);
+        // The same tracks prepareInputMonitors will serve on this candidate.
+        if (timing->spec.performanceState && !timing->spec.exporting) {
+            for (const auto& track : model_.tracks) {
+                if (inputMonitorEligible(track) && track.monitorMode == 1 &&
+                    (track.audioInput || monitorInputs_.contains(track.id)))
+                    monitored.push_back(track.id);
+            }
         }
         work->run = [this, project = clipProject_, timing, monitored = std::move(monitored),
                      sourceCurrent = *externalSourceGuard_,
@@ -2208,21 +2209,13 @@ bool Session::rebuild() {
         if (primeExternalAt_) {
             using namespace std::chrono_literals;
             std::optional<DriverClock> origin;
-            // The guard is consulted while a wait lasts and once more before
-            // publication, below. It is not consulted before the owner has looked
-            // at the sources this candidate replaces: a caller's guard may observe
-            // a slot that the driver starts during preparation, and that slot must
-            // start after the owner's own check, as it did before DF-E117.
-            auto nextGuardCheck = std::chrono::steady_clock::now() + 100ms;
-            const auto stillCurrent = [&] {
-                // Scene guards also inspect files, so throttle calls during a wait.
-                const auto now = std::chrono::steady_clock::now();
-                if (now < nextGuardCheck) return true;
-                nextGuardCheck = now + 100ms;
-                return !externalPublishGuard_ || !*externalPublishGuard_ || (*externalPublishGuard_)();
-            };
+            // The caller's guard is consulted once, below, after the owner has
+            // looked at the sources this candidate replaces, as it was before
+            // DF-E117. A guard may observe a slot that the driver starts during
+            // preparation, and that slot must start after the owner's own check.
+            // So this wait never consults it, however long the pages take.
             if (const auto* failure = primeExternalSources(*nextClips, *timing, *primeExternalAt_,
-                    primeExternalFollowDriver_, origin, 800ms, stillCurrent)) {
+                    primeExternalFollowDriver_, origin, 800ms, [] { return true; })) {
                 error_ = failure;
                 return false;
             }
@@ -2287,12 +2280,7 @@ bool Session::rebuild() {
         }
     }
     strips_.setFormat(spec_.channels, spec_.maxFrames);    // a return's loop, for the graph built here
-    HearingFlags hearingFlags;hearingFlags.soloInPlace=cueSettings_.soloInPlace;
-    hearingFlags.soloIsCue=spec_.performanceState && cueSettings_.cueMode;hearingFlags.referenceTrack=cueSettings_.projectReferenceTrack;
-    strips_.sync(model_, &transport_, stripAutomation_,spec_.delayCompensation,hearingFlags);   // ADR-0163: before the graph names them
-    summing_.sync(model_);                                 // ADR-0174: likewise
-    bindDeviceSources();                                   // ADR-0165: likewise
-    cueMonitor_.configure(model_,cueSettings_,&transport_,stripAutomation_,spec_.performanceState);
+    bindOwnerNodes();                                      // before the graph names them
     auto laneBindings = strips_.captureLanes();
     cueMonitor_.captureLanes(*laneBindings);
     timing->stripLanes = std::move(laneBindings);
@@ -3355,6 +3343,11 @@ bool Session::pollExternalTempo(const Store& store, std::optional<double> bpm, s
         midi_ = std::move(previousMidi);
         stripAutomation_ = std::move(previousStrips);
         deviceAutomation_ = std::move(previousDevices);
+        // rebuild() bound the strips, the devices and the cue monitor to the
+        // refused candidate's automation. Bind them back: a rebuild the device
+        // host starts by itself would otherwise play that automation under the
+        // tempo that stayed.
+        bindOwnerNodes();
         devices_.attachHost(graph_, std::move(*previousBindings));
     }
     return ok;
@@ -3956,6 +3949,17 @@ void Session::attachTaps() {
         request.state->current = it != scopeRuntime_->bySource.end() ? it->second : nullptr;
     }
     scopeRuntime_->dirty = false;
+}
+
+void Session::bindOwnerNodes() {
+    HearingFlags hearingFlags;
+    hearingFlags.soloInPlace = cueSettings_.soloInPlace;
+    hearingFlags.soloIsCue = spec_.performanceState && cueSettings_.cueMode;
+    hearingFlags.referenceTrack = cueSettings_.projectReferenceTrack;
+    strips_.sync(model_, &transport_, stripAutomation_, spec_.delayCompensation, hearingFlags); // ADR-0163
+    summing_.sync(model_);                                                                      // ADR-0174
+    bindDeviceSources();                                                                        // ADR-0165
+    cueMonitor_.configure(model_, cueSettings_, &transport_, stripAutomation_, spec_.performanceState);
 }
 
 void Session::bindDeviceSources() {

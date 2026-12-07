@@ -110,7 +110,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
             return; // bound drift-preparation churn without delaying peer tempo changes
         if(!pending_ || prepared_.load(std::memory_order_acquire)==pending_.serial ||
            (!inFlight && !equalTempo(pending_.tempo,tempo)) || intentChanged ||
-           captured-pending_.capturedMicros>maximumAge) {
+           captured<pending_.capturedMicros || captured-pending_.capturedMicros>maximumAge) {
             const auto boundary=reset && pendingStart_ ? launchTick_ : repairTick_.value_or(block.tick());
             pending_={requested_->fetch_add(1,std::memory_order_acq_rel)+1,block.generation(),captured,boundary,tempo,reset,live};
             pendingLinkTempo_=frame.tempo;

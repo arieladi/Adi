@@ -434,8 +434,10 @@ public:
                             const std::function<bool()>& publishGuard = {});
     /// Serialized Link owner. Poll the same serial until its source pages can
     /// be published. Disk reads and page waits run on a worker. False leaves
-    /// the current graph active. The worker gets its own copy of sourceCurrent;
-    /// only the owner uses publishGuard and only during this call.
+    /// the current graph active. The worker gets its own copy of sourceCurrent
+    /// and calls it on its own thread after this call returns, so it must be
+    /// thread-safe and must own everything it reads. Only the owner uses
+    /// publishGuard and only during this call.
     bool pollExternalTempo(const Store&, std::optional<double> bpm, std::int64_t tick, bool reset,
                            std::uint64_t serial, const std::function<bool()>& publishGuard,
                            const std::function<bool()>& sourceCurrent);
@@ -628,6 +630,12 @@ public:
         return !track.frozen && !frozenGroupChildren_.contains(track.id) &&
                (resolveTrackArm(manualTrackArms_, track.id, track.recordArmed) ||
                 (selectionArmedTrack_ != 0 && track.id == selectionArmedTrack_));
+    }
+    /// The one rule for which tracks an input monitor may serve. The live Link
+    /// worker's candidate and prepareInputMonitors must agree on it.
+    [[nodiscard]] bool inputMonitorEligible(const rows::Track& track) const {
+        return track.kind == "audio" && !track.frozen && !frozenSources_.contains(track.id) &&
+               !frozenGroupChildren_.contains(track.id);
     }
     // Message/offline driver inspection. Pointer valid until the next rebuild.
     [[nodiscard]] ClipPlayback* clips() noexcept { if(auto* value=gestureClips(gestureRuntime_))return value;return clips_.get(); }
@@ -920,6 +928,9 @@ private:
     std::vector<std::string> deviceSourceProblems_;
     std::vector<std::string> placeholderAutomationProblems_;
     void bindDeviceSources();
+    /// Binds the strips, the summing groups, the devices and the cue monitor
+    /// to the automation the owner currently holds.
+    void bindOwnerNodes();
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
     bool automationArmed_ = true, automationRecording_ = false;
