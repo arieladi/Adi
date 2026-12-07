@@ -1093,7 +1093,11 @@ void cancelPostedSourceWait() {
 
 void slowTempoPublication() {
     using Clock = std::chrono::steady_clock;
-    for (const bool expire : {true, false}) {
+    // Three ends for the blocked candidate: it expires while its scan is still held; it expires after its scan
+    // was let go and the worker primed it completely; a later tempo replaces it.
+    enum class End { ExpireHeld, ExpireReady, Replace };
+    for (const auto end : {End::ExpireHeld, End::ExpireReady, End::Replace}) {
+        const bool expire = end != End::Replace;
         Content content; content.warpMode = "beats";
         Project project(Precision::Float32, 120, content);
         auto link = participant();
@@ -1145,6 +1149,26 @@ void slowTempoPublication() {
               project.instrument->active == held && project.instrument->last.bpm == 120 &&
               project.instrument->ons() == 1 && project.instrument->offs() == 0 && callbackAudit.clean(),
               "the driver keeps listening at 120 BPM with the same held note while the source is blocked");
+        if (end == End::ExpireReady) {
+            // The scan let go: the worker finishes priming the candidate, ready to publish, while the owner is
+            // not polling. Then the freshness budget runs out before the owner's next poll.
+            gate.release();
+            const auto deadline = Clock::now() + std::chrono::seconds(60);
+            auto candidate = project.session.externalTempoCandidateForTest();
+            while ((!candidate || !candidate->ready) && Clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                candidate = project.session.externalTempoCandidateForTest();
+            }
+            check(candidate && candidate->ready && candidate->serial == pending.preparation.serial &&
+                      project.session.spec().externalTempoBpm == 120,
+                  "the released worker primes the candidate completely, and nothing publishes it unpolled");
+            frame.audibleMicros = pending.preparation.capturedMicros + 2000001;
+            check(!playback.prepare(*project.store, pending.preparation, frame.audibleMicros) &&
+                      !project.session.externalTempoCandidateForTest() &&
+                      project.session.spec().externalTempoBpm == 120 && project.instrument->active == held &&
+                      project.session.clips() == originalClips,
+                  "a completely primed candidate that expires is retired, not published: the tempo stays 120 BPM");
+        }
         if (expire) {
             frame.audibleMicros = pending.preparation.capturedMicros + 2000001;
             check(!playback.prepare(*project.store, pending.preparation, frame.audibleMicros) &&

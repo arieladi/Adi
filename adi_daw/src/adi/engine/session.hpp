@@ -442,6 +442,13 @@ public:
                            std::uint64_t serial, const std::function<bool()>& publishGuard,
                            const std::function<bool()>& sourceCurrent);
     void cancelExternalTempo(std::uint64_t serial) noexcept;
+    /// Tests only, owner only: the external tempo candidate the worker holds for the owner, its serial and
+    /// whether it is primed and ready to publish; none once it is published, cancelled or retired.
+    struct ExternalTempoCandidateForTest {
+        std::uint64_t serial = 0;
+        bool ready = false;
+    };
+    [[nodiscard]] std::optional<ExternalTempoCandidateForTest> externalTempoCandidateForTest() const noexcept;
     /// Owner-only committed launch at a future Global grid boundary. Stages
     /// the scene and its private meter/tempo on one prepared graph. The
     /// committed boundary cannot be canceled by an ordinary launch gesture.
