@@ -279,3 +279,28 @@ Not built; what was found, for the next session or the seat that owns it.
   whose tempos are all equal); and SPEC §9.2's sentence on `automation_segment_ranges` could point to §6.3.3's
   beat progress.
 - **Now on DF-E123** (the sanitizer faults), from main; the automation fixes resume after it.
+- **DF-E123, the sanitizer faults (7 December): three PRs, for win to land.**
+  - [#878](https://github.com/arieladi/Adi/pull/878) (`basics/df-e123-launch-midi` @ `dcd7a2df9`), fault 1,
+    with the DEFERRED row: `adi_launch_midi_tests` freed the runtime's nothrow `new` (std::stable_sort's
+    temporary buffer in `LaunchMidiClip::prepare`) with its own `free`; it now takes
+    `tests/replace_operator_new.hpp`. Not possible outside the test. PR requested.
+  - [#879](https://github.com/arieladi/Adi/pull/879) (`basics/df-e123-pd-ubsan` @ `a582317de`), fault 3: UBSan's
+    function-type check off for `libpd_static` alone, under clang alone (Pd calls every method through its
+    registered signature by design); behind it the object-walk fuzz showed a float-to-int overflow in Pd's
+    `canvas_connect` (that check off for libpd too) and a 169-byte leak in Pd's `canvas_msg` on malformed text
+    (named in `tools/sanitizers/lsan.supp`). All 28 Pd suites pass under the sanitizers. PR requested.
+  - [#880](https://github.com/arieladi/Adi/pull/880) (`basics/df-e123-sanitizer-job` @ `c21710408`, merging the
+    two): `tools/run_sanitizers.sh` and CI's `sanitizers` job (clang ASan + UBSan, leaks on, 30 suites
+    counted), in the gate; closes DF-E123. Locally 30 of 30 pass. PR requested; its own CI run is the proof
+    on GitHub.
+- **DF-E123 (2), parked: `adi_native_plugin_host_tests` did not time out here.** With the CLAP fixture built,
+  under the sanitizers, on main at `8a0c1e50a`: 0.1 s a run; 30 repeats and 20 under full CPU load pass; with the
+  fixture missing it fails in 8 s, with a host that never answers in 5 s, with one that dies at once: no hang,
+  and not slow, so no timeout to propose. Can you send your failing output (or the commit, compiler and ctest
+  command)? The `sanitizers` job now runs it on every PR.
+- **Proposed, not done (DF-E123):** about 110 other suites replace only the plain `operator new` forms, the
+  same latent fault as fault 1; none trips today because their code does not use the nothrow or aligned
+  forms. A sweep to `replace_operator_new.hpp` would close it for good. And for Pd: instead of the two
+  switched-off checks and the leak suppression, `canvas_connect`'s range check and `canvas_msg`'s free could
+  go through the existing Pd overlay (`src/juce/pd_loader_fix.cmake`), if you want Pd changed rather than
+  the checks narrowed.
