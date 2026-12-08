@@ -11223,11 +11223,23 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
             if (const auto segment = automationSegmentAt(e.position, 4.f)) {
                 const auto current = view.root.current();
                 const auto &target = segment->body.target;
+                const auto track = segment->body.track->id;
                 const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.position.x));
                 const auto tick = view.snaps(e.mods) ? view.geometry.snap(raw, false) : raw;
-                if (const auto data = envelopeOf(*current, target).data)
-                    if (const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target)))
-                        view.root.addAutomationPoint(segment->body.track->id, target, tick, *value);
+                // Between the authored breakpoints the new one is cut into its segment, which keeps its curve
+                // on both sides (SC-518); on a stepped lane it goes in at the held value. A snap onto a
+                // breakpoint adds nothing; one past the first or last adds it at the held value, as a click
+                // there would.
+                const auto data = envelopeOf(*current, target).data;
+                if (data == nullptr || data->points.empty())
+                    return;
+                const auto &points = data->points;
+                if (std::ranges::binary_search(points, tick, {}, &engine::AutomationPointNode::time))
+                    return;
+                if (tick > points.front().time && tick < points.back().time)
+                    view.root.insertAutomationKnot(track, target, tick);
+                else if (const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target)))
+                    view.root.addAutomationPoint(track, target, tick, *value);
                 return;
             }
         }

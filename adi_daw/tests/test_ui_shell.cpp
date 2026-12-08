@@ -36663,6 +36663,45 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (!resetTo(beforeInsert))
         return;
 
+    // SC-518: the click selects, so a double-click inserts. One breakpoint goes in at the curve's value under
+    // the pointer, in one Undo step, and the curve plays as it did on both sides of it.
+    const auto unsplit = *load().data;
+    const juce::ModifierKeys button(juce::ModifierKeys::leftButtonModifier);
+    canvas.mouseDown(pressAt(canvas, curved, button));
+    canvas.mouseUp(pressAt(canvas, curved, button));
+    check(points() == stored && undoStep() == beforeInsert, "the first click of a double-click writes nothing");
+    const auto pressedTwice = juce::Time::getCurrentTime();
+    const juce::MouseEvent doubled{juce::Desktop::getInstance().getMainMouseSource(), curved, button, 1.f, 0.f,
+        0.f, 0.f, 0.f, &canvas, &canvas, pressedTwice, curved, pressedTwice, 2, false};
+    canvas.mouseDown(doubled);
+    canvas.mouseUp(doubled);
+    canvas.mouseDoubleClick(doubled);
+    root.frame();
+    const auto split = points();
+    const auto splitData = load().data;
+    const auto at = geometry.tick(curved.x);
+    const auto expectedValue = envelopeValue(unsplit, at);
+    const bool one = split.size() == 3 && expectedValue && split[1].time == at &&
+                     std::abs(split[1].value - *expectedValue) < 1e-9 && split[0].id == stored[0].id &&
+                     split[0].time == stored[0].time && split[0].value == stored[0].value &&
+                     split[2].id == stored[1].id && split[2].time == stored[1].time &&
+                     split[2].value == stored[1].value;
+    check(one && undoStep() != beforeInsert,
+          "a double-click on a curved segment inserts one breakpoint at the curve's value there");
+    double worst = 0.;
+    if (splitData)
+        for (std::int64_t step = 0; step <= 64; ++step) {
+            const auto tick = bar + step * bar / 64;
+            const auto was = envelopeValue(unsplit, tick), now = envelopeValue(*splitData, tick);
+            worst = was && now ? std::max(worst, std::abs(*was - *now)) : 1.;
+        }
+    check(one && worst < 1e-9, "the curve plays as before on both sides of the inserted breakpoint");
+    if (one)
+        check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
+              "one Undo removes the inserted breakpoint and restores the single curved segment");
+    if (!resetTo(beforeInsert))
+        return;
+
     canvas.mouseDown(pressAt(canvas, curved, bend));
     canvas.mouseUp(pressAt(canvas, curved, bend));
     const auto now = juce::Time::getCurrentTime();
@@ -36677,6 +36716,137 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (points() == original && undoStep() != beforeInsert)
         check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
               "one Undo restores the curve after straightening");
+    if (!resetTo(beforeInsert))
+        return;
+
+    // SC-518 with the grid on: the double-click's time snaps to the grid line at or before it first. Off a
+    // line, the breakpoint goes in at that line, at the curve's value there. A snap onto a breakpoint adds
+    // nothing and reports nothing; a snap before the first breakpoint adds one there at the held value.
+    const auto pressTwice = [&](juce::Point<float> spot) {
+        canvas.mouseDown(pressAt(canvas, spot, button));
+        canvas.mouseUp(pressAt(canvas, spot, button));
+        const auto pressed = juce::Time::getCurrentTime();
+        const juce::MouseEvent second{juce::Desktop::getInstance().getMainMouseSource(), spot, button, 1.f, 0.f,
+            0.f, 0.f, 0.f, &canvas, &canvas, pressed, spot, pressed, 2, false};
+        canvas.mouseDown(second);
+        canvas.mouseUp(second);
+        canvas.mouseDoubleClick(second);
+        root.frame();
+    };
+    const auto onCurve = [&](const engine::AutomationEnvelopeNode &data, double column) {
+        const auto played = envelopeValue(data, geometry.tick(column)).value_or(0.);
+        const auto level = static_cast<float>((played - pan.minimum) / (pan.maximum - pan.minimum));
+        return juce::Point<float>{static_cast<float>(column), body->scaleBottom - level * (body->scaleBottom - body->top)};
+    };
+    geometry.grid.snap = true;
+    root.arrangement.changed();
+    const auto offLine = onCurve(unsplit, geometry.x(middle) + 7.);
+    const auto offLineTick = geometry.tick(offLine.x);
+    check(offLineTick != middle && geometry.snap(offLineTick, false) == middle,
+          "with the grid on, 7 px past the segment's middle snaps back to the grid line there");
+    pressTwice(offLine);
+    const auto snapped = points();
+    const auto snappedValue = envelopeValue(unsplit, middle);
+    const bool onLine = snapped.size() == 3 && snappedValue && snapped[1].time == middle &&
+                        std::abs(snapped[1].value - *snappedValue) < 1e-9 && snapped[0].id == stored[0].id &&
+                        snapped[0].time == stored[0].time && snapped[0].value == stored[0].value &&
+                        snapped[2].id == stored[1].id && snapped[2].time == stored[1].time &&
+                        snapped[2].value == stored[1].value;
+    check(onLine && undoStep() != beforeInsert,
+          "with the grid on, a double-click on the segment inserts one breakpoint at the snapped time and the "
+          "curve's value there");
+    if (onLine)
+        check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
+              "one Undo removes the snapped breakpoint");
+    if (!resetTo(beforeInsert))
+        return;
+
+    const auto nearFirst = onCurve(unsplit, geometry.x(bar) + 10.);
+    check(geometry.snap(geometry.tick(nearFirst.x), false) == bar && !canvas.automationPointAt(nearFirst),
+          "10 px past the first breakpoint is on its segment, off its handle, and snaps onto it");
+    const auto said = root.error();
+    pressTwice(nearFirst);
+    check(points() == stored && undoStep() == beforeInsert && root.error() == said,
+          "a double-click that snaps onto a breakpoint adds nothing, takes no Undo step and reports nothing");
+    if (!resetTo(beforeInsert))
+        return;
+
+    constexpr auto offGrid = bar + bar / 16;
+    const bool moved = root.moveAutomationPoint(track, pan, stored[0].id, offGrid, stored[0].value);
+    root.frame();
+    const auto shifted = points();
+    check(moved && shifted.size() == 2 && shifted[0].time == offGrid && shifted[0].value == stored[0].value,
+          "the first breakpoint moves off the grid, a sixteenth of a bar late");
+    if (!moved || shifted.size() != 2)
+        return;
+    const auto beforeFallback = undoStep();
+    const auto pastFirst = onCurve(*load().data, geometry.x(offGrid) + 6.);
+    check(geometry.snap(geometry.tick(pastFirst.x), false) == bar && !canvas.automationPointAt(pastFirst),
+          "6 px past the late first breakpoint is on its segment and snaps to the grid line before it");
+    pressTwice(pastFirst);
+    const auto extended = points();
+    const bool held = extended.size() == 3 && extended[0].time == bar && extended[0].value == shifted[0].value &&
+                      extended[1] == shifted[0] && extended[2] == shifted[1];
+    check(held && undoStep() != beforeFallback,
+          "a double-click that snaps before the first breakpoint adds one there at the held value");
+    if (held)
+        check(root.command(AppCommands::Undo) && points() == shifted && undoStep() == beforeFallback,
+              "one Undo removes the breakpoint added before the first");
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    if (!resetTo(beforeInsert))
+        return;
+
+    // A stepped lane holds every segment, whatever curve it stores (here a Linear one, as a paste from a
+    // continuous lane leaves it): the window draws the step and the engine plays it. A double-click there adds
+    // the breakpoint at the held value, so nothing drawn or heard changes.
+    const auto activator = activatorTarget(track);
+    root.showAutomation(track, activator);
+    const bool switches = root.addAutomationPoint(track, activator, bar, 0., true) &&
+                          root.addAutomationPoint(track, activator, 2 * bar, 1., true);
+    root.frame();
+    const auto activatorData = [&] { return envelopeOf(*root.current(), activator); };
+    const auto seededSwitch = activatorData();
+    bool ramped = switches && seededSwitch.data && seededSwitch.lane && seededSwitch.data->points.size() == 2;
+    if (ramped) {
+        ramped = root.submitEdits({automation::setCurve(seededSwitch.data->id, seededSwitch.lane->id, nullptr,
+                                                        Payload::array({seededSwitch.data->points.front().id}),
+                                                        linear, 0.)});
+        root.frame();
+    }
+    const auto switchBodies = canvas.laneBodies();
+    const auto switchBody = std::find_if(switchBodies.begin(), switchBodies.end(), [&](const auto &item) {
+        return item.track->id == track && item.target == activator;
+    });
+    const auto ramp = activatorData();
+    check(ramped && switchBody != switchBodies.end() && ramp.data && ramp.data->points.front().curve == linear,
+          "a Track Activator lane holds a Linear segment from off to on");
+    if (!ramped || switchBody == switchBodies.end() || !ramp.data)
+        return;
+    const auto beforeStep = undoStep();
+    const auto unstepped = *ramp.data;
+    const auto heldLevel = static_cast<float>(automationLevel(automationRange(activator), 0.));
+    const juce::Point<float> heldSpot{static_cast<float>(geometry.x(middle)),
+                                  switchBody->scaleBottom - heldLevel * (switchBody->scaleBottom - switchBody->top)};
+    pressTwice(heldSpot);
+    const auto stepped = activatorData();
+    const bool kept = stepped.data && stepped.data->points.size() == 3 && stepped.data->points[1].time == middle &&
+                      stepped.data->points[1].value == 0. && stepped.data->points[0] == unstepped.points[0] &&
+                      stepped.data->points[2] == unstepped.points[1];
+    check(kept && undoStep() != beforeStep,
+          "a double-click on a stepped lane's Linear segment adds one breakpoint at the held value");
+    double drift = 0.;
+    if (stepped.data)
+        for (std::int64_t sample = 0; sample <= 64; ++sample) {
+            const auto when = bar + sample * bar / 64;
+            const auto heard = envelopeValue(unstepped, when, true), heardNow = envelopeValue(*stepped.data, when, true);
+            drift = heard && heardNow ? std::max(drift, std::abs(*heard - *heardNow)) : 1.;
+        }
+    check(kept && drift == 0., "the stepped lane plays and draws the same held values after the double-click");
+    if (kept)
+        check(root.command(AppCommands::Undo) && undoStep() == beforeStep && activatorData().data &&
+                  activatorData().data->points == unstepped.points,
+              "one Undo removes the breakpoint from the stepped lane");
 }
 
 // The director's report of 3 December: a Volume breakpoint dragged to the bottom of its lane, and the

@@ -394,6 +394,54 @@ void faderFloor() {
     const auto above = planEnvelopeSimplification(rise, all, 0.01, kSplicePointBudget, faderFloorDb);
     check(above.ok && above.knots.size() == 2, "floor: a run that is straight in fader depth simplifies");
 }
+// SC-518: a double-click on a segment cuts one knot into it. The knot takes the segment's curve and the
+// value played there, each piece keeps its part of the curve (a trimmed one included), and the renderer
+// plays every sample as before, on a plain lane and on a fader's. Only a point strictly inside a segment
+// takes a knot.
+void cutKnots() {
+    bool placed = true, played = true;
+    for (std::uint8_t shape = 0; shape <= 5; ++shape)
+        for (const float tension : {-1.0f, -0.6f, 0.0f, 0.6f, 1.0f}) {
+            std::vector<SpliceKnot> old{point(0, -30.0, shape, tension, 7), point(1000, 0.0, shape, tension, 8),
+                                        point(1600, -12.0, 1, 0, 9)};
+            old[1].slice = engine::CurveSlice{.25, .75, -6.0, -40.0};
+            for (const std::int64_t at : {300, 1450})
+                for (const double floor : {engine::kNoFloor, engine::kFaderFloorDb}) {
+                    const auto plan = planEnvelopeKnot(old, {at, at}, kSplicePointBudget, floor);
+                    const std::size_t cut = at < 1000 ? 1 : 2;
+                    bool kept = plan.ok && plan.knots.size() == 4;
+                    for (std::size_t i = 0; kept && i < 4; ++i) {
+                        const auto &knot = plan.knots[i];
+                        if (i == cut)
+                            kept = knot.pointOrigin == SpliceOrigin{SplicePart::Replacement, 0} &&
+                                   knot.knot.point.time == at && knot.knot.point.point_id == 0 &&
+                                   knot.knot.point.curve == old[cut - 1].point.curve &&
+                                   knot.knot.point.tension == old[cut - 1].point.tension;
+                        else {
+                            const auto from = i < cut ? i : i - 1;
+                            kept = knot.pointOrigin == SpliceOrigin{SplicePart::Original, from} &&
+                                   std::memcmp(&knot.knot.point, &old[from].point, sizeof(AutomationPoint)) == 0;
+                        }
+                    }
+                    placed = placed && kept;
+                    if (!plan.ok) {
+                        played = false;
+                        continue;
+                    }
+                    auto before = program(old, 0.0), after = program(plan, 0.0);
+                    before.laneFloor = after.laneFloor = floor;
+                    for (std::int64_t sample = 0; sample < 1700; ++sample)
+                        played = played && near(engine::valueAt(after, sample), engine::valueAt(before, sample));
+                }
+        }
+    check(placed, "cut: one knot goes in with the segment's curve and tension; every other point is kept as it was");
+    check(played, "cut: the renderer plays every sample as before the knot, trimmed curves and fader lanes included");
+    const std::vector<SpliceKnot> two{point(100, .2, 3, .5f), point(900, .8)};
+    check(!planEnvelopeKnot(two, {100, 100}).ok && !planEnvelopeKnot(two, {900, 900}).ok &&
+              !planEnvelopeKnot(two, {50, 50}).ok && !planEnvelopeKnot(two, {950, 950}).ok &&
+              !planEnvelopeKnot({}, {500, 500}).ok && planEnvelopeKnot(two, {500, 500}).ok,
+          "cut: a knot goes only strictly inside a segment, never onto a point or outside the authored ones");
+}
 } // namespace
 int main() {
     try {
@@ -403,6 +451,7 @@ int main() {
         limitsAndRefusals();
         seededSplices();
         faderFloor();
+        cutKnots();
     } catch (const std::exception &error) {
         check(false, error.what());
     }

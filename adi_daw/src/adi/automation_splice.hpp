@@ -64,6 +64,13 @@ inline constexpr std::size_t kSplicePointBudget = 1u << 20;
                                             std::span<const SpliceKnot> replacement,
                                             std::size_t pointBudget = kSplicePointBudget,
                                             double laneFloor = engine::kNoFloor);
+/// One knot cut into the segment that holds `at` strictly between its two points (SC-518). It takes
+/// the value the segment plays there and the segment's curve and tension, and each piece keeps its
+/// part of the segment's curve, so the envelope plays as before. Every other knot is retained. The
+/// new knot's ID is zero and its origin is Replacement 0; the owner assigns its identity.
+[[nodiscard]] SplicePlan planEnvelopeKnot(std::span<const SpliceKnot> original, SplicePosition at,
+                                          std::size_t pointBudget = kSplicePointBudget,
+                                          double laneFloor = engine::kNoFloor);
 /// Simplify only whole segments whose authored endpoints are inside the bounds.
 /// An empty successful plan means no point count reduction. On a lane with a
 /// fader scale, the fit uses meter depth and bounds its error in dB. Runs

@@ -1175,6 +1175,55 @@ void quietSliceRefit(const std::filesystem::path &directory) {
     // played from the floor, to the cut.
     transformed(0,2*quarter+quarter/2,0,{quarter/8,quarter/2,quarter,2*quarter},false);
 }
+// SC-518: a breakpoint cut into a trimmed curve on a Volume lane. The left piece keeps the segment's
+// range row and the new knot's piece takes a new one, each with its part of the curve, so every sample
+// plays as before; the other points keep their IDs, the knot takes a fresh one, and one Undo restores all.
+void cutKnots(const std::filesystem::path &directory) {
+    auto store = project(directory / "cut-knot.adi", 1);
+    constexpr std::int64_t second = 1000000000;
+    const auto old = std::vector{point(0, 0.1, 3, 5), point(3 * second / 10, 0.9, 1, 9),
+                                 point(6 * second / 10, 0.4, 1, 2)};
+    stream(*store, old, 1);
+    store->db().exec("INSERT INTO automation_segment_ranges(id,data_id,record_index,progress_begin,progress_end,"
+                     "source_first,source_last) VALUES(11,4,0,0.1,0.9,0.0,1.0)");
+    const auto before = rows(*store);
+    const auto original = decoded(*store, 1);
+    const auto at = second / 10;
+    const auto packet = prepareEnvelopeKnot(*store, 2, at, 48000);
+    if (!packet.ok)
+        std::printf("cut diagnostic %s\n", packet.error.c_str());
+    check(packet.ok && packet.requests.size() == 1 && packet.requests.front().label == "Add Automation Point" &&
+              OpJournal(*store).commit(packet.requests).ok,
+          "a knot cut into a segment is one sealed Add Automation Point edit");
+    const auto output = decoded(*store, 1);
+    const bool placed = output.size() == 4 && output[1].point.time == at && output[1].point.curve == 3 &&
+                        output[1].point.tension == 0.6f && output[1].point.point_id != 5 &&
+                        output[1].point.point_id != 9 && output[1].point.point_id != 2 &&
+                        output[0].point.point_id == 5 && output[2].point.point_id == 9 &&
+                        output[3].point.point_id == 2 && output[0].slice && output[1].slice &&
+                        output[0].slice->begin == 0.1 && output[1].slice->end == 0.9 &&
+                        output[0].slice->end == output[1].slice->begin;
+    check(placed, "the knot takes the segment's curve and a fresh ID, and each piece keeps its part of the range");
+    SQLite::Statement ranges(store->db(),
+                             "SELECT id FROM automation_segment_ranges WHERE data_id=4 ORDER BY record_index");
+    std::vector<std::int64_t> ids;
+    while (ranges.executeStep())
+        ids.push_back(ranges.getColumn(0).getInt64());
+    check(ids.size() == 2 && ids[0] == 11 && ids[1] != 11, "the left piece keeps its range row, the right one is new");
+    bool same = placed;
+    if (placed) {
+        auto was = program(original), now = program(output);
+        was.laneFloor = now.laneFloor = engine::kFaderFloorDb;
+        for (std::int64_t sample = 0; sample < 48000; ++sample)
+            same = same && std::abs(engine::valueAt(was, sample) - engine::valueAt(now, sample)) < 3e-12;
+    }
+    check(same, "with the knot cut in, the Volume lane plays every sample as before");
+    check(!prepareEnvelopeKnot(*store, 2, at, 48000).ok && !prepareEnvelopeKnot(*store, 2, 0, 48000).ok &&
+              !prepareEnvelopeKnot(*store, 2, 7 * second / 10, 48000).ok,
+          "no knot is cut onto a breakpoint or past the last one");
+    check(History(*store).undo().ok && detail::sameSqlValue(rows(*store), before),
+          "one Undo restores the segment, its range row and every ID");
+}
 } // namespace
 int main() {
     try {
@@ -1194,6 +1243,7 @@ int main() {
         identities(temp.path());
         simplifiedEnvelopes(temp.path());
         simplifiedMixedHeldRuns(temp.path());
+        cutKnots(temp.path());
     } catch (const std::exception &error) {
         ++failures;
         std::printf("EXCEPTION %s\n", error.what());

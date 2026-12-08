@@ -6341,6 +6341,28 @@ bool AdiRootComponent::replaceAutomationRange(std::int64_t lane, std::int64_t be
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));
 }
+bool AdiRootComponent::insertAutomationKnot(std::int64_t track, const AutomationTarget &target, std::int64_t tick) {
+    const auto current = view_.current();
+    if (current == nullptr || current->findTrack(track) == nullptr)
+        return fail("That track is gone.");
+    if (automationMode_ && !automationTargetShown(track, target))
+        return fail("That automation lane is no longer visible.");
+    const auto envelope = envelopeOf(*current, target);
+    if (envelope.lane == nullptr || envelope.data == nullptr || !editableEnvelope(envelope))
+        return fail("Adding a breakpoint to a segment requires an envelope in musical time.");
+    // A stepped lane holds each breakpoint's value to the next whatever curve the segment stores: the window
+    // draws it held and the engine plays it held. The breakpoint goes in at that held value, as a click adds
+    // one, so nothing heard or drawn changes.
+    if (target.stepped) {
+        const auto heldValue = envelopeValue(*envelope.data, tick, true, automationFloor(target));
+        return heldValue ? addAutomationPoint(track, target, tick, *heldValue) : fail("That segment is gone.");
+    }
+    auto edit = automation::prepareEnvelopeKnot(submitter_.store(), envelope.lane->id, tick, editRate(),
+                                                "Add Automation Point", session_.advisory());
+    if (!edit.ok)
+        return fail(std::move(edit.error));
+    return edited(submitter_.submit(std::move(edit.requests)));
+}
 bool AdiRootComponent::simplifyAutomationRange(std::int64_t lane, std::int64_t begin, std::int64_t end,
                                                double tolerance) {
     auto edit = automation::prepareSimplifyEnvelope(submitter_.store(), lane, begin, end, editRate(),

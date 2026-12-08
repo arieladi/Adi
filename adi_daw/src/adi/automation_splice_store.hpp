@@ -47,6 +47,13 @@ prepareEnvelopeSplice(Store &, std::int64_t laneId, std::int64_t begin, std::int
                       std::span<const NativeSpliceKnot> replacement, double sampleRate,
                       std::size_t pointBudget = kSplicePointBudget,
                       std::string_view label = "Replace Automation", std::optional<Payload> selection = {});
+/// One breakpoint cut into the segment of the lane's stream that holds `at` (native clock), strictly
+/// between two points, at the value the engine plays there, as one sealed edit (SC-518). Both pieces
+/// keep their part of the segment's curve in a retained range, so the lane plays as before; every
+/// other point keeps its ID and every other range its row.
+[[nodiscard]] PreparedEnvelopeSplice
+prepareEnvelopeKnot(Store &, std::int64_t laneId, std::int64_t at, double sampleRate,
+                    std::string_view label = "Add Automation Point", std::optional<Payload> selection = {});
 /// The Arrangement command's default tolerance as a fraction of the
 /// displayed parameter range. Live's reduction tolerance is unmeasured.
 inline constexpr double kSimplifyRelativeTolerance = .005;

@@ -337,6 +337,37 @@ SplicePlan planEnvelopeSplice(std::span<const SpliceKnot> original, double defau
     }
     return result;
 }
+SplicePlan planEnvelopeKnot(std::span<const SpliceKnot> original, SplicePosition at,
+                            std::size_t pointBudget, double laneFloor) {
+    SplicePlan result;
+    try {
+        require(pointBudget > 0 && pointBudget <= hardPointLimit && original.size() < pointBudget,
+                "automation splice point budget exceeded");
+        validate(original);
+        validateCut(original, at);
+        const auto right = atNative(original, at.native);
+        require(right > 0 && right < original.size() && original[right].point.time != at.native,
+                "a breakpoint is cut into a segment between two others");
+        const auto left = right - 1;
+        result.knots.reserve(original.size() + 1);
+        for (std::size_t i = 0; i < right; ++i)
+            result.knots.push_back(retained(original[i], SplicePart::Original, i));
+        retainDomain(result.knots.back(), original, left, projection(original[left]), at);
+        auto knot = guard(at, boundaryValue(original, original[left].point.value, at, right, laneFloor), 0);
+        knot.pointOrigin = {SplicePart::Replacement, 0};
+        knot.knot.point.curve = original[left].point.curve;
+        knot.knot.point.tension = original[left].point.tension;
+        retainDomain(knot, original, left, at, projection(original[right]));
+        result.knots.push_back(std::move(knot));
+        for (std::size_t i = right; i < original.size(); ++i)
+            result.knots.push_back(retained(original[i], SplicePart::Original, i));
+        result.ok = true;
+    } catch (const std::exception &error) {
+        result.error = error.what();
+        result.knots.clear();
+    }
+    return result;
+}
 SplicePlan planEnvelopeSimplification(std::span<const SpliceKnot> original, SpliceBounds bounds,
                                       double tolerance, std::size_t pointBudget,
                                       double laneFloor) {
