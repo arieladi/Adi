@@ -4,6 +4,46 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-08 — Pre-landing reviews: PR #881 (`basics/link-expiry-test` at `f72653117`), PR #882 (`basics/operator-new-sweep` at `3057c89aa`), and `basics/automation-live-chain` at `e12c75af6`
+
+Reviewed against `origin/main` `f3c8a077` (Clang 18.1.3 RelWithDebInfo ASan+UBSan+LSan `-DADI_WERROR=ON` and GCC 13.3.0 Debug `-D_GLIBCXX_ASSERTIONS -DADI_WERROR=ON`).
+
+### 1a. PR #881 — `basics/link-expiry-test` (`f7265311721bd512bba01511f1a4da3a14ccc032`)
+- **Verdict: LAND**
+- **What ran:** `adi_link_playback_tests` built and passed under Clang 18 ASan+UBSan+LSan (`190 checks, 0 failures`) and GCC 13.3 hardened Debug (5/5 runs).
+- **Checks:** `Session::externalTempoCandidateForTest()` (`adi_daw/src/adi/engine/session.cpp:3356-3361`) is read-only `const noexcept`; its `work.done.load(std::memory_order_acquire)` pairs with the worker's `active->done.store(true, std::memory_order_release)` (`session.cpp:450`) and short-circuits `done && work.error.empty()` before reading `work.error`. `LinkPlayback::prepare` (`link_playback.cpp:282-288`) retires via `cancelExternalTempo` before `fresh()`, so dropping that call fails `!externalTempoCandidateForTest()`.
+- **Findings:**
+  - **Low:** `adi_daw/tests/test_link_playback.cpp:1100,1172-1176` — `expire = (end != End::Replace)` causes `End::ExpireReady` to fall through into `if (expire)` and invoke `playback.prepare` a second time on the already-retired expired packet. Smallest input: the `End::ExpireReady` branch itself. Benign/idempotent.
+
+### 1b. PR #882 — `basics/operator-new-sweep` (`3057c89aae302cffaa375347be5316b6a89c40a4`, merged cleanly with `origin/main` `f3c8a077`)
+- **Verdict: LAND**
+- **Static audit across all 96 changed test files (0 product files):**
+  - 0 lost `check(...)` calls across all 96/96 files.
+  - 0 altered counting hooks: every `countReplacedNew()` and `countReplacedDelete(void* p)` preserves the original counting predicates (including `if (p && ...)` null checks) verbatim.
+  - `adi_daw/tests/replace_operator_new.hpp` covers all 20 C++17/20 global replaceable forms (8 allocating: plain, array, nothrow, array-nothrow, aligned, aligned-array, aligned-nothrow, aligned-array-nothrow; 12 deallocating: plain, array, sized, sized-array, nothrow, nothrow-array, aligned, aligned-array, aligned-sized, aligned-sized-array, aligned-nothrow, aligned-nothrow-array).
+  - Remaining manual-operator files: 19 documented in PR #882 (queued for follow-up), plus `tests/test_launch_midi.cpp` (already swept on `main`) and `tools/measure_edit_placement.cpp` (opt-in 10-form benchmark).
+- **What ran (Clang 18 ASan+UBSan+LSan `-DADI_WERROR=ON`):**
+  - `adi_replace_operator_new_tests`: PASS (`39 checks, 0 failures`).
+  - `adi_daw/tools/run_sanitizers.sh`: **30/30 PASS** (18.86 s, including 20 swept Pd suites).
+  - All 95 headless swapped suites: **95/95 PASS** under ASan+UBSan+`alloc_dealloc_mismatch=1` (`92/95` also passed LSan; `adi_sample_preview_tests` [26 checks], `adi_progressive_decode_tests` [122 checks], and `adi_aac_import_tests` [39 checks] pass ASan+UBSan+`alloc_dealloc_mismatch=1` with 0 failures and fail LSan only on pre-existing system `dlopen(libavcodec)` allocations outside the sanitizer leg).
+  - 96th swapped file (`adi_daw/tests/test_mix_clip.cpp`) requires `ADI_WITH_JUCE=ON` (`juce_dsp`); verified statically.
+- **Findings:** None blocking landing.
+
+### 1c. Branch `basics/automation-live-chain` (`e12c75af66c67d5e76f340186a32ae51875bd07a`, 21 commits ahead of `origin/main`)
+- **Verdict: LAND AFTER FIXES** (note: the branch's own log `adi_daw/collab/basics/export-page.md` also records it as still mid-fix and not yet PR-requested).
+- **What ran (Clang 18 ASan+UBSan+LSan `-DADI_WERROR=ON`):**
+  - 10 headless automation suites (`adi_curves_tests`, `adi_automation_tests`, `adi_automation_edits_tests`, `adi_automation_splice_tests`, `adi_automation_splice_store_tests`, `adi_clip_envelopes_tests`, `adi_ui_window_state_tests`, `adi_automation_shapes_tests`, `adi_automation_range_undo_tests`, `adi_send_automation_tests`): **10/10 PASS**. `adi_ui_shell_tests` requires `ADI_WITH_JUCE=ON` and was not built here.
+  - Live scratch reproducer verified Save & Reopen + Undo & Redo on a variable-tempo ramp (60->180 BPM) with a fader-scale trimmed Exp slice: clean round-trip (`problems=0`, engine vs `followedLane` max diff `0.00172 dB` from integer sample quantization; post-reopen Undo restores `ranges=0`, Redo restores `ranges=2`).
+- **Findings (fixes required before landing):**
+  1. **Medium — `adi_daw/src/adi/automation_clipboard.cpp:474-483` (`prepareAutomationTransform`):** Dragging a fader lane's transform handle down to the bottom edge (`height <= 0`, `faderHeights = true`) for a point starting above the foot calls `engine::faderHeightValue(0.0, top)` and stores `-70.0 dB` instead of silence (`-150.0 dB`), violating `SPEC.md` §6.3.3 ("A point written at the stop stores silence (−150 dB, §6.9)"). *Smallest proving input (verified live):* Volume lane (`min_value=-150`, `max_value=6`) with two points `(0, 0 dB)` and `(4*Q, 0 dB)`, transformed with `AutomationValueTransform{-70, 6, 0, 0, 0, 0, true}` -> stores `-70.0 dB` at both knots and the engine plays `-70.0 dB` instead of silence.
+  2. **Medium — `adi_daw/src/juce/ui_arrangement.cpp:6843-6844, 6895-6896, 6916-6922` (`insertAutomationShape`):** On a fader lane (`target.footIsSilence == true`, `target.minimum == -70.0`, `lane->minValue == -150.0`), `low` clamps to `-70.0` and `insertAutomationShape` writes `low` directly without `writtenAutomationValue`, so every Square/Triangle/Sawtooth/Inverse Sawtooth/Sine/Ramp trough at the foot stores `-70.0 dB` instead of silence `-150.0 dB` (violating `SPEC.md` §6.3.3). *Smallest proving input:* Insert Square shape onto a track Volume lane over `[0, 4*Q]` -> troughs store `-70.0 dB`.
+  3. **Medium — `adi_daw/src/juce/ui_arrangement.cpp:11218-11229` (`mouseDoubleClick` on an automation segment):** Click 2's `mouseDown` clears `chosenPoint_` and `keyboardAutomationLane_` (`ui_arrangement.cpp:9950-9955`), and `mouseDoubleClick` commits `addAutomationPoint` and returns without selecting the inserted breakpoint, focusing the lane, or calling `showAutomationValue`. Immediately after double-clicking a segment, `automationEditingLane()` becomes empty, the edited lane dims to `automationInactive`, its beat-ruler ticks disappear, and Delete/Arrow keys do nothing. *Smallest proving input:* double-click the interior of a two-point segment in Automation Mode with no modifiers.
+  4. **Medium — `adi_daw/src/juce/ui_arrangement.cpp:6568` (`paintReplacement`):** Hardcodes `g.setColour(look::record)` instead of `envelopeColour` (open item F8 in the branch log), flashing inactive lanes' replacement drafts bright red during a multi-track drag. *Smallest proving input:* select two lanes in Automation Mode and drag a range vertically; the inactive lane's draft renders in `look::record`.
+  5. **Medium — `adi_daw/src/juce/ui_arrangement.cpp:7350` (`paintAutomationTransform`):** Hardcodes `paintHandle(handles[i], false)` instead of `hovered == handle` (open item F7 in the branch log), dropping hover feedback on all 8 transform handles. *Smallest proving input:* make a time selection in Automation Mode and hover over any transform handle.
+  6. **Low — `adi_daw/src/adi/automation_clipboard.cpp:533-562` (`from == to` slice refit in `prepareAutomationTransform`):** Unlike the `from != to` branch (`578-581`), the `from == to` branch does not bound-check `sourceFirst`/`sourceLast` against `[minimum, maximum]`. *Smallest proving input (verified live):* Volume lane with points `(0, -80 dB, Exp t=0.5)` and `(2*Q, -150 dB)` carrying slice `[0, 0.5]` transformed with `faderHeights = true`, `top = 0.5` -> writes `source_last = -543.639` (`< min_value -150`) into `automation_segment_ranges`. Accepted on reopen (`checkProject` 0 errors, `AutomationProgram` 0 problems), but inconsistent with the `from != to` bounds check.
+
+---
+
 ## 2026-12-06 — Pre-landing adversarial review (read-only): DF-E117 (`basics/kiro-df-e117`, head `240c28221`) against `origin/main` `66032743c`
 
 *Reviewed range (read-only on product/test code; live probe built in scratch dir):*
