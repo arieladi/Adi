@@ -36624,6 +36624,39 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (!resetTo(beforeInsert))
         return;
 
+    // SC-518: a click with a hand's tremor is still a click. The press slips 2 px, short of the shared
+    // 4 px drag threshold, and the segment is selected with nothing written.
+    const auto slipped = curved.translated(2.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, curved));
+    canvas.mouseDrag(dragAt(canvas, curved, slipped));
+    const auto pressedImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    check(pressedImage.getPixelAt(selectionPixel.x, selectionPixel.y) != look::handleChosen,
+          "while held, a press that slips 2 px shows neither a draft breakpoint nor the earlier selection");
+    canvas.mouseUp(dragAt(canvas, curved, slipped));
+    root.frame();
+    const auto slipImage = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    check(points() == stored && undoStep() == beforeInsert &&
+              slipImage.getPixelAt(selectionPixel.x, selectionPixel.y) == look::handleChosen,
+          "a segment click that slips 2 px selects the segment without adding a point or an Undo step");
+    if (!resetTo(beforeInsert))
+        return;
+
+    // A real drag from the segment, past the threshold, still places one new breakpoint where it is released.
+    const auto raised = curved.translated(0.f, -12.f);
+    canvas.mouseDown(pressAt(canvas, curved));
+    canvas.mouseDrag(dragAt(canvas, curved, raised));
+    check(points() == stored && undoStep() == beforeInsert, "a drag from the segment writes nothing until release");
+    canvas.mouseUp(dragAt(canvas, curved, raised));
+    root.frame();
+    const auto placed = points();
+    check(placed.size() == 3 && placed[1].time == middle && placed[1].value > value && undoStep() != beforeInsert,
+          "a drag from the segment past the threshold places one breakpoint at the release, as before");
+    if (placed.size() == 3)
+        check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
+              "one Undo removes the dragged breakpoint");
+    if (!resetTo(beforeInsert))
+        return;
+
     canvas.mouseDown(pressAt(canvas, curved, bend));
     canvas.mouseUp(pressAt(canvas, curved, bend));
     const auto now = juce::Time::getCurrentTime();
