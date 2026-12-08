@@ -36851,6 +36851,192 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
           "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
 }
 
+// SC-514: a time selection dragged from one track's Pan lane into the next makes the first lane the one being
+// edited. A segment dragged in the second lane replaces the selected span with its draft until release; that
+// draft belongs to the second lane's envelope, so it is drawn in the same pale tint as the rest of that lane,
+// never at full red. The edited lane's own draft, a segment drag in the anchor's lane or a Draw-mode stroke,
+// stays at full red.
+void automationInactiveDraft(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "automation-inactive-draft.adi", true, {}, error);
+    check(document != nullptr, "SC-514: a project for an inactive lane's draft");
+    if (!document)
+        return;
+
+    constexpr std::int64_t anchorTrack = 2, otherTrack = 3;
+    constexpr auto bar = textproj::kWhole;
+    const auto anchorPan = panTarget(anchorTrack), otherPan = panTarget(otherTrack);
+    const auto panLane = [&](std::int64_t id, std::int64_t owner) {
+        automation::LaneSpec spec;
+        spec.id = id;
+        spec.ownerId = owner;
+        spec.paramRef = anchorPan.paramRef;
+        spec.paramName = anchorPan.paramName;
+        spec.valueDomain = anchorPan.valueDomain;
+        spec.minValue = anchorPan.minimum;
+        spec.maxValue = anchorPan.maximum;
+        return spec;
+    };
+    const auto flat = [&](std::int64_t data, std::int64_t lane, double value) {
+        return automation::writePoints(data, lane, nullptr,
+            Payload::array({{{"id", 7}, {"time", bar}, {"value", value}, {"curve", 1}, {"tension", 0.}},
+                            {{"id", 9}, {"time", 2 * bar}, {"value", value}, {"curve", 1}, {"tension", 0.}}}));
+    };
+    const bool authored = document->ops().submit(std::vector<OpRequest>{automation::createLane(panLane(31, anchorTrack)),
+                              automation::createLane(panLane(32, otherTrack)), flat(41, 31, .5), flat(42, 32, 0.)}).ok &&
+                          document->synchronise();
+    check(authored, "SC-514: two tracks with a level Pan envelope each");
+    if (!authored)
+        return;
+
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "automation-inactive-draft");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &geometry = root.arrangement.geometry;
+    geometry.resizeTrack(anchorTrack, 112);
+    geometry.resizeTrack(otherTrack, 112);
+    geometry.scale = 48;
+    geometry.left = 0;
+    geometry.grid.snap = false;
+    root.arrangement.changed();
+    root.showAutomation(anchorTrack, anchorPan);
+    root.showAutomation(otherTrack, otherPan);
+    root.frame();
+
+    auto &canvas = root.arrangement.canvas;
+    const auto bodies = canvas.laneBodies();
+    const auto bodyOf = [&](std::int64_t track, const AutomationTarget &target) {
+        return std::find_if(bodies.begin(), bodies.end(), [&](const auto &item) {
+            return item.track->id == track && item.target == target;
+        });
+    };
+    const auto anchorBody = bodyOf(anchorTrack, anchorPan), otherBody = bodyOf(otherTrack, otherPan);
+    check(anchorBody != bodies.end() && otherBody != bodies.end() && anchorBody->bottom <= otherBody->top,
+          "SC-514: both Pan envelopes are on screen, the anchor's above the other");
+    if (anchorBody == bodies.end() || otherBody == bodies.end())
+        return;
+    const auto readPoints = [&]() -> std::vector<engine::AutomationPointNode> {
+        const auto current = root.current();
+        const auto envelope = current ? envelopeOf(*current, otherPan) : TrackEnvelope{};
+        return envelope.data ? envelope.data->points : std::vector<engine::AutomationPointNode>{};
+    };
+    const auto undoStep = [&] {
+        const auto step = document->ops().nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto original = readPoints();
+    const auto baseline = undoStep();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geometry.x(tick)); };
+    const auto lineY = [&](const ArrangementCanvas::LaneBody &body, double value) {
+        const auto travel = static_cast<float>((value - anchorPan.minimum) / (anchorPan.maximum - anchorPan.minimum));
+        return body.scaleBottom - (body.scaleBottom - body.top) * travel;
+    };
+    const float anchorY = lineY(*anchorBody, .5), otherY = lineY(*otherBody, 0.);
+
+    // The selection, a quarter bar either side of the middle, from the anchor's background into the other lane.
+    constexpr auto begin = 5 * bar / 4, end = 7 * bar / 4;
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    const juce::Point<float> selectionStart{x(begin), anchorBody->bottom - 6.f},
+        selectionEnd{x(end), otherBody->bottom - 6.f};
+    canvas.mouseDown(pressAt(canvas, selectionStart, left));
+    canvas.mouseDrag(dragAt(canvas, selectionStart, selectionEnd, left));
+    canvas.mouseUp(dragAt(canvas, selectionStart, selectionEnd, left));
+    root.frame();
+    check(canvas.hasAutomationSelection() && std::min(geometry.selection.start, geometry.selection.end) == begin &&
+              std::max(geometry.selection.start, geometry.selection.end) == end && undoStep() == baseline,
+          "SC-514: the drag selects the span in both lanes and writes nothing");
+
+    // The other lane's segment, pressed six points below its line inside the span and held 18 points higher.
+    const juce::Point<float> segmentStart{x(3 * bar / 2), otherY + 6.f};
+    const auto segmentEnd = segmentStart.translated(0.f, -18.f);
+    check(canvas.automationLineAt({segmentStart.x, otherY}).has_value() && !canvas.automationPointAt(segmentStart),
+          "SC-514: the press is near the other lane's line and clear of its breakpoints");
+    canvas.mouseDown(pressAt(canvas, segmentStart, left));
+    canvas.mouseDrag(dragAt(canvas, segmentStart, segmentEnd, left));
+    const auto picture = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    const auto pixel = [&](float px, float py) {
+        return picture.getPixelAt(static_cast<int>(std::floor(2.f * px)), static_cast<int>(std::floor(2.f * py)));
+    };
+    // Down the middle of the span in the other lane: the draft's line, and nothing at full red.
+    int pale = 0, red = 0;
+    float paleTop = otherBody->bottom, paleBottom = otherBody->top;
+    const int column = static_cast<int>(std::floor(2.f * x(3 * bar / 2)));
+    for (int row = static_cast<int>(std::ceil(2.f * otherBody->top)); row < static_cast<int>(2.f * otherBody->bottom); ++row) {
+        const auto colour = picture.getPixelAt(column, row);
+        if (colour == look::record)
+            ++red;
+        if (colour == look::automationInactive) {
+            ++pale;
+            paleTop = std::min(paleTop, static_cast<float>(row) / 2.f);
+            paleBottom = std::max(paleBottom, static_cast<float>(row) / 2.f);
+        }
+    }
+    check(pixel(segmentStart.x, anchorY) == look::record,
+          "SC-514: during the drag the anchor's lane is the one being edited, its line at full colour");
+    check(pale > 0 && red == 0 && paleBottom < otherY - 6.f,
+          "SC-514: the other lane's draft, raised inside the span, is drawn in the pale tint, not full red");
+    check(pixel(x(bar + bar / 8), otherY) == look::automationInactive,
+          "SC-514: outside the span the other lane keeps its stored line in the same pale tint");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, segmentStart, segmentEnd, left));
+    root.frame();
+    check(undoStep() == baseline && readPoints() == original,
+          "SC-514: cancelling the segment drag leaves the envelope and Undo history as they were");
+
+    // The edited lane's own draft is part of a full-colour envelope, so it is drawn at full red. Counts the
+    // pixels of each colour down the middle of the span in one lane of a picture taken while the mouse is held.
+    const auto columnColours = [&](const juce::Image &shot, const ArrangementCanvas::LaneBody &body) {
+        struct Colours {
+            int full = 0, faint = 0;
+            float redTop = 0;
+        };
+        Colours found;
+        found.redTop = body.bottom;
+        for (int row = static_cast<int>(std::ceil(2.f * body.top)); row < static_cast<int>(2.f * body.bottom); ++row) {
+            const auto colour = shot.getPixelAt(column, row);
+            if (colour == look::automationInactive)
+                ++found.faint;
+            if (colour == look::record) {
+                ++found.full;
+                found.redTop = std::min(found.redTop, static_cast<float>(row) / 2.f);
+            }
+        }
+        return found;
+    };
+    // A segment of the anchor's lane, pressed six points below its line inside the span and held 18 points higher.
+    const juce::Point<float> anchorStart{x(3 * bar / 2), anchorY + 6.f};
+    const auto anchorEnd = anchorStart.translated(0.f, -18.f);
+    check(canvas.automationLineAt({anchorStart.x, anchorY}).has_value() && !canvas.automationPointAt(anchorStart),
+          "SC-514: the press is near the anchor lane's line and clear of its breakpoints");
+    canvas.mouseDown(pressAt(canvas, anchorStart, left));
+    canvas.mouseDrag(dragAt(canvas, anchorStart, anchorEnd, left));
+    const auto anchorDraft = columnColours(
+        canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{}), *anchorBody);
+    check(anchorDraft.full > 0 && anchorDraft.faint == 0 && anchorDraft.redTop < anchorY - 6.f,
+          "SC-514: the edited lane's own draft, raised inside the span, is drawn at full red, none of it pale");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, anchorStart, anchorEnd, left));
+    root.frame();
+    check(undoStep() == baseline, "SC-514: cancelling the anchor's segment drag writes nothing");
+
+    // A Draw-mode stroke makes its own lane the edited one, here the lane that was pale: its draft is full red.
+    root.command(AppCommands::DrawMode);
+    const juce::Point<float> strokeStart{x(5 * bar / 4), otherY - 20.f}, strokeEnd{x(7 * bar / 4), otherY - 20.f};
+    canvas.mouseDown(pressAt(canvas, strokeStart, left));
+    canvas.mouseDrag(dragAt(canvas, strokeStart, strokeEnd, left));
+    const auto strokeDraft = columnColours(
+        canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{}), *otherBody);
+    check(root.drawMode() && strokeDraft.full > 0 && strokeDraft.faint == 0 && strokeDraft.redTop < otherY - 6.f,
+          "SC-514: a held Draw-mode stroke's draft is drawn at full red in its own lane, none of it pale");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, strokeStart, strokeEnd, left));
+    root.command(AppCommands::DrawMode);
+    root.frame();
+    check(!root.drawMode() && undoStep() == baseline && readPoints() == original,
+          "SC-514: cancelling the stroke leaves the envelope and Undo history as they were");
+}
+
 // SC-513: Stretch and Skew on a Volume lane move its points by height on the fader's scale, the lane's own,
 // so a released handle leaves each point where the outline showed it.
 void automationFaderTransforms(AppCommands &commands, const std::filesystem::path &dir) {
@@ -45509,6 +45695,7 @@ int main(int argc, char **argv) {
     trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
     trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
     trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
+    trace("automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
     trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
     trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
     trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });

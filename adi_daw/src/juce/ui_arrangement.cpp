@@ -6565,7 +6565,8 @@ void ArrangementCanvas::paintAutomation(juce::Graphics &g) const {
                 g.excludeClipRegion({x0, 0, x1 - x0, getHeight()});
                 paintStored();
             }
-            g.setColour(look::record);
+            // The draft is part of this lane's envelope: pale when the lane is not the one being edited.
+            g.setColour(envelopeColour);
             g.strokePath(projection.path(draft, left, std::max(rightEdge, left + 1.f)), automationLineStroke());
         };
         if (dragLane && drag->spliceBounds && drag->valueDelta != 0) {
