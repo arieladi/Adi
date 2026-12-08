@@ -29,10 +29,13 @@
 #include "adi/render/heavy_job.hpp"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <numbers>
 #include <limits>
 #include <cmath>
 #include <cstddef>
+#include <condition_variable>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -231,7 +234,7 @@ struct Session::InputMonitors {
     public:
         Source(const InputMonitors& owner, const Transport& transport,
                const std::span<const std::int64_t>& recordingTracks, std::int64_t track,
-               std::array<std::int32_t, 2> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
+               std::optional<std::array<std::int32_t, 2>> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
             : owner_(owner), transport_(transport), recordingTracks_(recordingTracks), track_(track),
               channels_(sourceChannels), ranges_(std::move(ranges)) {
             std::sort(ranges_.begin(), ranges_.end());
@@ -244,31 +247,39 @@ struct Session::InputMonitors {
             }
             ranges_.resize(count);
         }
+        bool hardware() const noexcept { return channels_.has_value(); }
         bool processesDouble() const noexcept override { return true; }
-        const char* name() const noexcept override { return "hardware input monitor"; }
+        const char* name() const noexcept override { return hardware() ? "hardware input monitor" : "track input monitor"; }
         void process(const NodeIo& io) noexcept override {
-            if (io.wide()) copy(io, io.out64);
-            else copy(io, io.out);
+            if (io.wide()) copy(io, io.sidechain64, io.out64);
+            else copy(io, io.sidechain, io.out);
         }
     private:
         const InputMonitors& owner_;
         const Transport& transport_;
         const std::span<const std::int64_t>& recordingTracks_;
         std::int64_t track_;
-        std::array<std::int32_t, 2> channels_;
+        std::optional<std::array<std::int32_t, 2>> channels_;
         std::vector<ClipPlayback::SampleRange> ranges_;
 
         template <class Sample>
-        void copy(const NodeIo& io, Sample* const* out) noexcept {
+        void copy(const NodeIo& io, const Sample* const* tapped, Sample* const* out) noexcept {
             if (!out) return;
-            const bool mono = channels_[0] == channels_[1];
             for (std::int32_t c = 0; c < io.channels; ++c) {
                 if (!out[c]) continue;
-                const auto channel = mono ? channels_[0] : c < 2 ? channels_[static_cast<std::size_t>(c)] : -1;
-                const float* source = owner_.input && channel >= 0 && channel < owner_.channels
-                    ? owner_.input[channel] : nullptr;
-                if (source) std::copy_n(source + io.blockOffset, io.frames, out[c] + io.blockOffset);
-                else std::fill_n(out[c] + io.blockOffset, io.frames, Sample{});
+                auto* output = out[c] + io.blockOffset;
+                if (channels_) {
+                    const bool mono = (*channels_)[0] == (*channels_)[1];
+                    const auto channel = mono ? (*channels_)[0] : c < 2 ? (*channels_)[static_cast<std::size_t>(c)] : -1;
+                    const float* source = owner_.input && channel >= 0 && channel < owner_.channels
+                        ? owner_.input[channel] : nullptr;
+                    if (source) std::copy_n(source + io.blockOffset, io.frames, output);
+                    else std::fill_n(output, io.frames, Sample{});
+                } else if (tapped && tapped[c]) {
+                    std::copy_n(tapped[c] + io.blockOffset, io.frames, output);
+                } else {
+                    std::fill_n(output, io.frames, Sample{});
+                }
             }
             if (ranges_.empty() || !transport_.playing())
                 return;
@@ -388,7 +399,66 @@ Session::Session()
     scopeRuntime_ = std::make_unique<ScopeRuntime>();
     endpoint_->owner_=this;
 }
+// One worker per Session that actually uses live Link. It also destroys
+// discarded candidates, whose source workers may still be inside a read.
+struct Session::LiveTempoPrime {
+    struct Work {
+        std::uint64_t serial = 0, sequence = 0;
+        std::int64_t rebuilds = 0, tick = 0;
+        std::optional<double> bpm;
+        bool reset = false;
+        AppliedSource source;
+        std::optional<DriverClock> origin;
+        std::function<void(Work&, std::stop_token)> run;
+        std::shared_ptr<ClipPlayback> clips;
+        std::string error;
+        std::atomic<bool> cancelled{false}, done{false};
+    };
+
+    void submit() {
+        std::lock_guard lock(mutex);
+        current->done.store(false, std::memory_order_relaxed);
+        queued = current;
+        ready.notify_one();
+    }
+
+    void cancel() noexcept {
+        std::lock_guard lock(mutex);
+        if (!current) return;
+        current->cancelled.store(true, std::memory_order_release);
+        current.reset();
+        ready.notify_one();
+    }
+
+    std::shared_ptr<Work> current; // owner only
+
+private:
+    void process(std::stop_token stop) {
+        std::shared_ptr<Work> active;
+        for (;;) {
+            std::unique_lock lock(mutex);
+            if (!ready.wait(lock, stop, [&] {
+                    return queued || (active && active->cancelled.load(std::memory_order_acquire));
+                })) return;
+            auto next = std::exchange(queued, {});
+            lock.unlock();
+            active = std::move(next);
+            if (!active || active->cancelled.load(std::memory_order_acquire)) continue;
+            try { active->run(*active, stop); }
+            catch (const std::exception& failure) { active->error = failure.what(); }
+            catch (...) { active->error = "external tempo source preparation failed"; }
+            active->done.store(true, std::memory_order_release);
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable_any ready;
+    std::shared_ptr<Work> queued;
+    std::jthread worker{[this](std::stop_token stop) { process(stop); }};
+};
+
 Session::~Session() {
+    liveTempoPrime_.reset();
     scopeRuntime_->revoke();
     endpoint_->owner_=nullptr;
     endpoint_->keyRoutes_.reset();
@@ -510,6 +580,7 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
     if(options.sampleRate!=spec_.sampleRate || options.maxFrames!=static_cast<std::uint32_t>(spec_.maxFrames)) {
         error="Recording format must match the active audio device";return false;
     }
+    bool hasTrackTap = false;
     for(const auto& target:options.targets) {
         const auto track=std::find_if(model_.tracks.begin(),model_.tracks.end(),[&](const auto& row){return row.id==target.trackId;});
         if(track==model_.tracks.end() || !recordArmed(*track) || (track->kind!="audio" && track->kind!="midi")) {
@@ -519,12 +590,25 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
             error = "Resampling needs Main stereo and an armed audio track";
             return false;
         }
+        if (target.source == RecordingSource::TrackTap || track->audioInput) {
+            const auto* graph = graph_.current();
+            if (target.source != RecordingSource::TrackTap || track->kind != "audio" ||
+                track->frozen || frozenGroupChildren_.contains(track->id) ||
+                !spec_.performanceState || spec_.offline || spec_.exporting || spec_.channels < 2 ||
+                !target.trackTap || !graph ||
+                graph->recordingTapFor(track->id, *target.trackTap) == kInvalidNode) {
+                error = "The track's selected audio source and stereo tap must be available to record";
+                return false;
+            }
+            hasTrackTap = true;
+        }
     }
     if(!options.recoveryProjectUuid.empty() && options.sourceProject!=recordingProject_) {
         error="Recording recovery was configured for a different project";
         return false;
     }
     auto captured=options;captured.sourceProject=recordingProject_;
+    captured.firstGraphGeneration = hasTrackTap ? graph_.currentGeneration() : 0;
     return recording_->start(captured,error);
 }
 
@@ -991,9 +1075,12 @@ void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
 
 struct Session::MidiHardwareNode final : Node {
     MidiHardwareNode(Session& owner, const StripNode& strip, std::int64_t track, rows::MidiOutput route,
-                     std::uint64_t serial)
+                     std::uint64_t serial, bool wireEnabled)
         : owner_(owner), strip_(strip), track_(track), route_(std::move(route)), port_(midiPortKey(route_.port)),
-          serial_(serial) {}
+          serial_(serial), wireEnabled_(wireEnabled) {
+        if (wireEnabled_ && route_.mpeZone)
+            mpe_ = std::make_unique<MpeRuntime>(*route_.mpeZone);
+    }
 
     EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
     bool processesDouble() const noexcept override { return true; }
@@ -1011,6 +1098,7 @@ struct Session::MidiHardwareNode final : Node {
     const rows::MidiOutput& route() const noexcept { return route_; }
     const StripNode& strip() const noexcept { return strip_; }
     std::uint64_t serial() const noexcept { return serial_; }
+    bool wireEnabled() const noexcept { return wireEnabled_; }
     // Only the owner accesses this reference. Each prepared input route
     // retains its own shared reference for audio-thread use.
     std::shared_ptr<LiveMidiInput::Voices> liveVoices;
@@ -1018,7 +1106,7 @@ struct Session::MidiHardwareNode final : Node {
 private:
     void sendMidi(const NodeIo& io) noexcept {
         const auto* sink = owner_.midiHardwareSink_;
-        if (!sink || !sink->send || io.exporting || (!releasePending_ && io.events.empty())) return;
+        if (!wireEnabled_ || !sink || !sink->send || io.exporting || (!releasePending_ && io.events.empty())) return;
         const auto now = owner_.midiHardwareStreamSample_;
         const auto blockEnd = io.blockOffset + io.frames;
         auto event = io.events.begin();
@@ -1028,16 +1116,65 @@ private:
             if (!run.audible && releasePending_) {
                 sink->send(sink->context, port_, track_, now + frame, kMidiHardwareRelease);
                 releasePending_ = false;
+                if (mpe_) mpe_->epoch.reset();
             }
-            for (; event != eventsEnd && event->frame < run.endFrame; ++event) {
-                if (!run.audible) continue;
-                if (const auto word = midiHardwareWord(*event, route_.channel); word != 0) {
-                    sink->send(sink->context, port_, track_, now + event->frame, word);
-                    releasePending_ = true;
+            if (mpe_) {
+                const auto first = event;
+                while (event != eventsEnd && event->frame < run.endFrame) ++event;
+                if (run.audible && first != event)
+                    processMpe(*sink, {first, static_cast<std::int32_t>(event - first)}, frame, now);
+            } else {
+                for (; event != eventsEnd && event->frame < run.endFrame; ++event) {
+                    if (!run.audible) continue;
+                    if (const auto word = midiHardwareWord(*event, route_.channel); word != 0) {
+                        sink->send(sink->context, port_, track_, now + event->frame, word);
+                        releasePending_ = true;
+                    }
                 }
             }
             if (event == eventsEnd && !releasePending_) break;
             frame = run.endFrame;
+        }
+    }
+
+    struct MpeRuntime {
+        explicit MpeRuntime(MpeOutputZone zone) { router.configureHardwareZone(zone); }
+        MpeRouter router;
+        std::array<MpeOut, 4096> scratch{};
+        std::optional<std::uint32_t> epoch;
+    };
+
+    void processMpe(const MidiHardwareSink& sink, EventSpan events, std::int32_t frame, std::int64_t now) noexcept {
+        if (!sink.configureZone || !sink.epoch)
+            return;
+        auto& state = *mpe_;
+        const auto epoch = sink.epoch(sink.context);
+        const bool configure = state.epoch != epoch;
+        if (configure)
+            state.router.reset();
+        MpeOutList out(state.scratch.data(), static_cast<std::int32_t>(state.scratch.size()));
+        state.router.route(events.first, events.count, frame, out);
+        if (out.dropped() != 0) {
+            // This track's transfer lost events. Release it without resetting
+            // healthy routes on other hardware outputs.
+            sink.send(sink.context, port_, track_, now + frame, kMidiHardwareRelease);
+            state.epoch.reset();
+            releasePending_ = false;
+            return;
+        }
+        releasePending_ = true;
+        if (configure) {
+            const auto zone = *route_.mpeZone;
+            sink.configureZone(sink.context, port_, track_, now + frame, zone.upper, zone.memberCount);
+            state.epoch = epoch;
+        }
+        for (const auto& message : out) {
+            std::array<std::uint8_t, 3> bytes{};
+            if (encodeMpeMidi1(message, bytes) != 0) {
+                const auto word = 0x20000000u | (std::uint32_t{bytes[0]} << 16) |
+                                  (std::uint32_t{bytes[1]} << 8) | bytes[2];
+                sink.send(sink.context, port_, track_, now + message.frame, word);
+            }
         }
     }
 
@@ -1059,6 +1196,8 @@ private:
     std::uint64_t port_;
     std::uint64_t serial_;
     bool releasePending_ = false;
+    bool wireEnabled_;
+    std::unique_ptr<MpeRuntime> mpe_;
 };
 
 void Session::attach(std::shared_ptr<const TimingView> timing) {
@@ -1103,6 +1242,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
         FeedbackLoop* loop = strips_.loopFor(routingId);
         return loop == nullptr ? FeedbackNodes{} : FeedbackNodes{&loop->writer(), &loop->reader()};
     };
+    rs.trackInputMonitorFor = [timing](std::int64_t track) { return timing->inputMonitorSource(track, false); };
     rs.sourcesFor = playbackSources(clips(), midi_.get(), std::move(timing));
     rs.monitors=cueMonitor_.points([this](std::int64_t id,Tap tap){return tapFor(id,tap);});
     devices_.attachHost(graph_, std::move(rs));
@@ -1112,7 +1252,7 @@ SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSourc
                                   std::shared_ptr<const TimingView> timing) {
     return [this, clipSource, midiSource, timing=std::move(timing)](std::int64_t id) {
         auto nodes = sources_ && !frozenSources_.contains(id) ? sources_(id) : std::vector<Node *>{};
-        if (auto* monitor = timing->inputMonitorSource(id)) nodes.push_back(monitor);
+        if (auto* monitor = timing->inputMonitorSource(id, true)) nodes.push_back(monitor);
         if (clipSource) {
             const auto frozen = frozenSources_.find(id);
             auto audio = clipSource->sourcesFor(frozen == frozenSources_.end() ? id : frozen->second.first);
@@ -1138,9 +1278,21 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
         return e && !e->retired && !e->parked && !e->placeholder && i && i->loaded() && i->sidechainInputChannels()>0?nodeFor(device):nullptr;
     };
     options.tapFor=[this](std::int64_t track,Tap tap){return tapFor(track,tap==Tap::PostFader?Tap::PostFx:tap);};
-    options.sendFor=[this](std::int64_t id)->Node*{return strips_.sendFor(id);};
+    // No Output can suppress a send before it ever gets a live node. Use
+    // temporary nodes to validate a candidate restoring the saved routes.
+    std::map<std::int64_t, MixNode> sendProbes, inputProbes;
+    options.trackInputMonitorFor = [&](std::int64_t id) -> Node* { return &inputProbes.try_emplace(id).first->second; };
+    std::map<std::int64_t, std::array<MixNode, 2>> loopProbes;
+    options.sendFor = [&](std::int64_t id) -> Node* {
+        if (auto* send = strips_.sendFor(id)) return send;
+        return &sendProbes.try_emplace(id).first->second;
+    };
     options.sendTailFor=[this](std::int64_t id){return summing_.sendTailFor(id);};
-    options.feedbackFor=[this](std::int64_t id){auto* loop=strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
+    options.feedbackFor = [&](std::int64_t id) {
+        if (auto* loop = strips_.loopFor(id)) return FeedbackNodes{&loop->writer(), &loop->reader()};
+        auto& nodes = loopProbes.try_emplace(id).first->second;
+        return FeedbackNodes{&nodes[0], &nodes[1]};
+    };
     auto draft=realize(planGraph(candidate),options);
     if(!draft->ok()){error=draft->error();return false;}
     if(!draft->problems().empty()) {
@@ -1154,10 +1306,10 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
     return true;
 }
 
-Node* Session::TimingView::inputMonitorSource(std::int64_t track) const noexcept {
+Node* Session::TimingView::inputMonitorSource(std::int64_t track, bool hardware) const noexcept {
     if (!inputMonitors) return nullptr;
     const auto found = inputMonitors->tracks.find(track);
-    return found == inputMonitors->tracks.end() ? nullptr : found->second.get();
+    return found == inputMonitors->tracks.end() || found->second->hardware() != hardware ? nullptr : found->second.get();
 }
 
 bool Session::sceneTempoBanksFit(const TempoMap& clock) const noexcept {
@@ -1449,9 +1601,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting) return;
     for (const auto& track : model.tracks) {
-        if (track.kind != "audio" || track.frozen || frozenSources_.contains(track.id) ||
-            frozenGroupChildren_.contains(track.id))
-            continue;
+        if (!inputMonitorEligible(track)) continue;
         const bool inputOnly = track.monitorMode == 1;
         const bool armed = recordArmed(track);
         const bool armedAuto = track.monitorMode == 2 && armed;
@@ -1460,11 +1610,13 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
         const auto binding = monitorInputs_.find(track.id);
-        if (binding == monitorInputs_.end()) continue;
+        if (!track.audioInput && binding == monitorInputs_.end()) continue;
+        const auto channels = track.audioInput ? std::nullopt
+            : std::optional<std::array<std::int32_t, 2>>{binding->second};
         if (!timing.inputMonitors) timing.inputMonitors = std::make_shared<InputMonitors>();
         auto ranges = armedAuto ? clips.arrangementRanges(track.id) : std::vector<ClipPlayback::SampleRange>{};
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
-            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, binding->second, std::move(ranges)));
+            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges)));
         if (inputOnly) clips.useMonitoredInput(track.id);
     }
 }
@@ -1634,25 +1786,55 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model, const TimingView& 
 }
 
 void Session::prepareMidiHardware(TimingView& timing, const rows::Model& model, const TimingView* previous) {
+    struct Candidate {
+        const rows::MidiOutput& route;
+        const StripNode& strip;
+    };
+    std::map<std::int64_t, Candidate> candidates;
     for (const auto& route : model.routing) {
-        if (!route.enabled || !route.midiOutput || timing.midiHardware.contains(route.srcId)) continue;
+        if (!route.enabled || !route.midiOutput || candidates.contains(route.srcId)) continue;
         const auto track = std::find_if(model.tracks.begin(), model.tracks.end(),
             [&](const rows::Track& row) { return row.id == route.srcId; });
         if (track == model.tracks.end() || (track->kind != "midi" && track->kind != "instrument") ||
             track->frozen || frozenGroupChildren_.contains(track->id)) continue;
-        const auto* strip = strips_.stripFor(track->id);
-        if (!strip) continue;
+        if (const auto* strip = strips_.stripFor(track->id))
+            candidates.emplace(track->id, Candidate{*route.midiOutput, *strip});
+    }
+
+    // Zone ranges include their manager. Ordinary routes retain their selected
+    // channels and may share one. A conflicting staged MPE route stays silent.
+    std::map<std::string_view, std::uint32_t> reserved;
+    if (std::ranges::any_of(candidates, [](const auto& item) { return item.second.route.mpeZone.has_value(); }))
+        for (const auto& entry : candidates) {
+            const auto& route = entry.second.route;
+            if (!route.mpeZone && route.channel >= 1 && route.channel <= 16)
+                reserved[route.port] |= std::uint32_t{1} << static_cast<unsigned>(route.channel - 1);
+        }
+    for (const auto& [track, candidate] : candidates) {
+        const auto& [route, strip] = candidate;
+        bool wireEnabled = true;
+        if (const auto zone = route.mpeZone) {
+            wireEnabled = zone->valid();
+            if (wireEnabled) {
+                const auto members = static_cast<unsigned>(zone->memberCount);
+                const auto contiguous = (std::uint32_t{1} << (members + 1)) - 1;
+                const auto mask = zone->upper ? contiguous << (15 - members) : contiguous;
+                auto& occupied = reserved[route.port];
+                wireEnabled = (occupied & mask) == 0;
+                if (wireEnabled) occupied |= mask;
+            }
+        }
         std::shared_ptr<MidiHardwareNode> output;
         if (previous) {
-            const auto found = previous->midiHardware.find(track->id);
-            if (found != previous->midiHardware.end() && found->second->route() == *route.midiOutput &&
-                &found->second->strip() == strip)
+            const auto found = previous->midiHardware.find(track);
+            if (found != previous->midiHardware.end() && found->second->route() == route &&
+                &found->second->strip() == &strip && found->second->wireEnabled() == wireEnabled)
                 output = found->second;
         }
         if (!output)
-            output = std::make_shared<MidiHardwareNode>(*this, *strip, track->id, *route.midiOutput,
-                                                        ++midiHardwareNodeSerial_);
-        timing.midiHardware.emplace(track->id, std::move(output));
+            output = std::make_shared<MidiHardwareNode>(*this, strip, track, route,
+                                                        ++midiHardwareNodeSerial_, wireEnabled);
+        timing.midiHardware.emplace(track, std::move(output));
     }
     if (timing.midiHardware.empty()) return;
 
@@ -1857,6 +2039,129 @@ std::shared_ptr<DeviceAutomationBinding> Session::bindResolvedDeviceAutomation(
         });
 }
 
+const char* Session::primeExternalSources(ClipPlayback& clips, const TimingView& timing,
+                                          std::int64_t tick, bool followDriver,
+                                          std::optional<DriverClock>& origin,
+                                          std::chrono::milliseconds budget,
+                                          const std::function<bool()>& guard) const {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    const char* invalidated = nullptr;
+    const auto sameTransport = [&](const DriverClock& clock) {
+        if (!origin) origin = clock;
+        if (clock.revision == origin->revision && clock.playing == origin->playing) return true;
+        invalidated = "the driver transport changed while preparing external tempo source pages";
+        return false;
+    };
+    const std::function<bool()> stillCurrent = [&] {
+        if (!guard()) {
+            invalidated = "external tempo preparation became stale before its source pages were ready";
+            return false;
+        }
+        DriverClock clock;
+        return !readDriverClock(clock) || sameTransport(clock);
+    };
+    const auto waitForClock = [&](DriverClock& clock) {
+        while (!readDriverClock(clock)) {
+            if (std::chrono::steady_clock::now() >= deadline || !stillCurrent()) return false;
+            std::this_thread::sleep_for(1ms);
+        }
+        return sameTransport(clock);
+    };
+    const auto prime = [&](const Transport& requested, std::chrono::milliseconds timeout) {
+        if (!requested.looping()) return clips.primeAt(requested, timeout, true, stillCurrent);
+        Transport loopHead = requested;
+        loopHead.locate(timing.loopBegin);
+        // Keep one request for both positions until the worker completes it.
+        return clips.primeAt(requested, loopHead, timeout, true, stillCurrent);
+    };
+    const auto position = [&](const DriverClock& clock) {
+        return clock.playing && followDriver ? clock.sample : timing.sampleForTick(tick);
+    };
+    do {
+        DriverClock before;
+        if (!stillCurrent() || !waitForClock(before)) break;
+        const auto at = position(before);
+        Transport requested;
+        requested.locate(at);
+        if (timing.settings.hasLoop && !before.selectionPlayback)
+            requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
+        requested.play();
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (!prime(requested, std::max(remaining, 0ms))) break;
+        DriverClock after;
+        if (!waitForClock(after)) break;
+        const auto current = position(after);
+        requested.locate(current);
+        if (current == at || prime(requested, 0ms)) return nullptr;
+    } while (!invalidated && std::chrono::steady_clock::now() < deadline);
+    if (invalidated) return invalidated;
+    if (clips.readErrors() != 0) return "a source read failed while preparing external tempo source pages";
+    return "external tempo source pages are not ready at the current driver position";
+}
+
+std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr<const TimingView>& timing) {
+    using namespace std::chrono_literals;
+    auto& worker = *liveTempoPrime_;
+    if (!worker.current) {
+        auto work = std::make_shared<LiveTempoPrime::Work>();
+        work->serial = polledTempoSerial_;
+        work->rebuilds = stats_.rebuilds;
+        work->source = appliedSource_;
+        work->sequence = appliedSource_.sequence();
+        work->tick = *primeExternalAt_;
+        work->bpm = timing->spec.externalTempoBpm;
+        work->reset = !primeExternalFollowDriver_;
+        DriverClock clock;
+        if (readDriverClock(clock)) work->origin = clock;
+        std::vector<std::int64_t> monitored;
+        // The same tracks prepareInputMonitors will serve on this candidate.
+        if (timing->spec.performanceState && !timing->spec.exporting) {
+            for (const auto& track : model_.tracks) {
+                if (inputMonitorEligible(track) && track.monitorMode == 1 &&
+                    (track.audioInput || monitorInputs_.contains(track.id)))
+                    monitored.push_back(track.id);
+            }
+        }
+        work->run = [this, project = clipProject_, timing, monitored = std::move(monitored),
+                     sourceCurrent = *externalSourceGuard_,
+                     tick = *primeExternalAt_, follow = primeExternalFollowDriver_]
+                    (LiveTempoPrime::Work& job, std::stop_token stop) {
+            const auto current = [&] {
+                return !stop.stop_requested() && !job.cancelled.load(std::memory_order_acquire) && sourceCurrent();
+            };
+            if (!current()) {
+                job.error = "external tempo packet expired or was superseded before priming";
+                return;
+            }
+            if (!job.clips) {
+                const auto& format = timing->spec;
+                job.clips = std::make_shared<ClipPlayback>(project, transport_, format.sampleRate,
+                    format.channels, format.maxFrames, format.progressiveDecoder, false,
+                    ClipPlayback::WarpPlayback::Streaming, format.performanceState && !format.offline && !format.exporting);
+                for (const auto track : monitored) job.clips->useMonitoredInput(track);
+            }
+            if (const auto* failure = primeExternalSources(*job.clips, *timing, tick, follow,
+                    job.origin, 60s, current)) job.error = failure;
+        };
+        worker.current = std::move(work);
+        worker.submit();
+        return {};
+    }
+
+    auto& work = *worker.current;
+    // The worker checked the current playhead before returning. There can be
+    // another callback before the owner collects it. Check without waiting;
+    // if it moved out of the ready window, let the same worker catch up.
+    const auto current = [&] { return (*externalPublishGuard_)(); };
+    if (primeExternalSources(*work.clips, *timing, *primeExternalAt_, primeExternalFollowDriver_,
+            work.origin, 0ms, current)) {
+        if (current()) worker.submit();
+        return {};
+    }
+    return work.clips;
+}
+
 bool Session::rebuild() {
     if(const auto preview=rebuildGestureRuntime(gestureRuntime_))return *preview;
     error_.clear();
@@ -1885,10 +2190,14 @@ bool Session::rebuild() {
     timing->prepareDeviceClockChanges();
     std::shared_ptr<ClipPlayback> nextClips;
     try {
-        nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
-                                                spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
-                                                spec_.synchronousClipReads, ClipPlayback::WarpPlayback::Streaming,
-                                                spec_.performanceState && !spec_.offline && !spec_.exporting);
+        if (polledTempoSerial_ != 0) {
+            nextClips = pollExternalSources(timing);
+            if (!nextClips) return false;
+        } else {
+            nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
+                spec_.channels, spec_.maxFrames, spec_.progressiveDecoder, spec_.synchronousClipReads,
+                ClipPlayback::WarpPlayback::Streaming, spec_.performanceState && !spec_.offline && !spec_.exporting);
+        }
         prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -1896,45 +2205,23 @@ bool Session::rebuild() {
     // lane the user overrode. An override of a lane that is gone goes with it.
     const std::shared_ptr<const AutomationProgram> program =
         compileAutomation(playbackModel_, spec_.sampleRate);
-    if (primeExternalAt_) {
-        // Warp construction and automation compilation can take much longer
-        // than a physical callback. Prime at a freshly published driver sample,
-        // not the older packet boundary. Never copy/read the live Transport on
-        // the owner. Only this unpublished candidate has a request producer.
-        std::optional<DriverClock> origin;
-        bool ready = false;
-        const auto prime = [&](const Transport& requested, std::chrono::milliseconds timeout) {
-            if (!timing->settings.hasLoop || !timing->settings.loopEnabled)
-                return nextClips->primeAt(requested, timeout);
-            Transport loopHead = requested;
-            loopHead.locate(timing->loopBegin);
-            // One request protects the union until the candidate is published;
-            // two separate requests would let the worker evict the loop head.
-            return nextClips->primeAt(requested, loopHead, timeout);
-        };
-        for (unsigned attempt = 0; attempt < 8 && !ready; ++attempt) {
-            DriverClock before;
-            if (!readDriverClock(before)) continue;
-            if (!origin) origin = before;
-            if (before.revision != origin->revision || before.playing != origin->playing) break;
-            Transport requested;
-            requested.locate(before.playing && primeExternalFollowDriver_ ? before.sample : loopSample(*primeExternalAt_));
-            if (timing->settings.hasLoop)
-                requested.loop(timing->loopBegin, timing->loopEnd, timing->settings.loopEnabled);
-            requested.play();
-            if (!prime(requested, std::chrono::milliseconds(100))) continue;
-            DriverClock after;
-            if (!readDriverClock(after)) continue;
-            if (after.revision != origin->revision || after.playing != origin->playing) break;
-            requested.locate(after.playing && primeExternalFollowDriver_ ? after.sample : loopSample(*primeExternalAt_));
-            ready = prime(requested, std::chrono::milliseconds(0));
+    if (polledTempoSerial_ == 0) {
+        if (primeExternalAt_) {
+            using namespace std::chrono_literals;
+            std::optional<DriverClock> origin;
+            // The caller's guard is consulted once, below, after the owner has
+            // looked at the sources this candidate replaces, as it was before
+            // DF-E117. A guard may observe a slot that the driver starts during
+            // preparation, and that slot must start after the owner's own check.
+            // So this wait never consults it, however long the pages take.
+            if (const auto* failure = primeExternalSources(*nextClips, *timing, *primeExternalAt_,
+                    primeExternalFollowDriver_, origin, 800ms, [] { return true; })) {
+                error_ = failure;
+                return false;
+            }
+        } else {
+            primeWhilePlaying(*nextClips, *timing);
         }
-        if (!ready) {
-            error_ = "external tempo source pages could not catch the current driver position";
-            return false;
-        }
-    } else {
-        primeWhilePlaying(*nextClips, *timing);
     }
     timing->protectExternalSessionAudio = primeExternalAt_.has_value() && !timing->preparedScene;
     if (timing->protectExternalSessionAudio) {
@@ -1993,12 +2280,7 @@ bool Session::rebuild() {
         }
     }
     strips_.setFormat(spec_.channels, spec_.maxFrames);    // a return's loop, for the graph built here
-    HearingFlags hearingFlags;hearingFlags.soloInPlace=cueSettings_.soloInPlace;
-    hearingFlags.soloIsCue=spec_.performanceState && cueSettings_.cueMode;hearingFlags.referenceTrack=cueSettings_.projectReferenceTrack;
-    strips_.sync(model_, &transport_, stripAutomation_,spec_.delayCompensation,hearingFlags);   // ADR-0163: before the graph names them
-    summing_.sync(model_);                                 // ADR-0174: likewise
-    bindDeviceSources();                                   // ADR-0165: likewise
-    cueMonitor_.configure(model_,cueSettings_,&transport_,stripAutomation_,spec_.performanceState);
+    bindOwnerNodes();                                      // before the graph names them
     auto laneBindings = strips_.captureLanes();
     cueMonitor_.captureLanes(*laneBindings);
     timing->stripLanes = std::move(laneBindings);
@@ -2017,10 +2299,28 @@ bool Session::rebuild() {
     prepareMidiInput(*timing, model_, *midi_);
     const auto retainedSceneBanks = timing->launchAudio && sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()
         ? timing->launchAudio->tempoBankCount() : 0;
+    const auto* preparedTiming = timing.get();
     attach(std::move(timing)); // publish the matching clock with this graph
     gestureAudio_->stageReset(gestureGeneration); // tagged, inert until this graph is adopted
     ++stats_.rebuilds;
-    const bool ok = devices_.rebuildNow();
+    const char* sourceFailure = nullptr;
+    const auto canPublish = [&] {
+        auto& work = *liveTempoPrime_->current;
+        // Preparing the graph can take longer than the original page window.
+        // Verify the current playhead again immediately before publication.
+        sourceFailure = primeExternalSources(*clips_, *preparedTiming, *primeExternalAt_,
+            primeExternalFollowDriver_, work.origin, std::chrono::milliseconds(0), *externalPublishGuard_);
+        return !sourceFailure && (*externalPublishGuard_)();
+    };
+    const bool ok = polledTempoSerial_ != 0 ? devices_.rebuildNow(canPublish) : devices_.rebuildNow();
+    if (!ok && polledTempoSerial_ != 0) {
+        if (sourceFailure && (*externalPublishGuard_)()) {
+            liveTempoPrime_->current->rebuilds = stats_.rebuilds;
+            liveTempoPrime_->submit();
+        }
+        error_ = sourceFailure ? sourceFailure : devices_.lastRebuildError();
+        return false;
+    }
     if (!ok) error_ = devices_.lastRebuildError();
     else {
         live_ = true; // durable audio publication; later auxiliary work cannot undo it
@@ -2151,7 +2451,7 @@ bool Session::readPlayback(const Store &store) {
         std::optional<SQLite::Transaction> read;
         if (sqlite3_get_autocommit(db.getHandle()) != 0)
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
-        if (auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
+        if (auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         model_ = rows::readModel(store);
         manualTrackArms_ = readManualTrackArms(db);
@@ -3002,6 +3302,62 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     return false;
 }
 
+bool Session::pollExternalTempo(const Store& store, std::optional<double> bpm, std::int64_t tick, bool reset,
+                                std::uint64_t serial, const std::function<bool()>& publishGuard,
+                                const std::function<bool()>& sourceCurrent) {
+    if (audio::onAudioThread || !serial || !publishGuard || !sourceCurrent || !publishGuard()) return false;
+    if (!liveTempoPrime_) liveTempoPrime_ = std::make_unique<LiveTempoPrime>();
+    auto& worker = *liveTempoPrime_;
+    if (const auto* work = worker.current.get()) {
+        const auto source = adi::appliedSource(store);
+        if (work->serial != serial || work->tick != tick || work->bpm != bpm || work->reset != reset ||
+            work->rebuilds != stats_.rebuilds || !work->source.sameConnection(source) ||
+            work->sequence != source.sequence()) {
+            worker.cancel();
+        } else if (!work->done.load(std::memory_order_acquire)) {
+            return false;
+        } else if (!work->error.empty()) {
+            error_ = work->error;
+            return false;
+        }
+    }
+    struct ClearRequest {
+        std::uint64_t& serial;
+        const std::function<bool()>*& sourceGuard;
+        ~ClearRequest() { serial = 0; sourceGuard = nullptr; }
+    } clear{polledTempoSerial_, externalSourceGuard_};
+    polledTempoSerial_ = serial;
+    externalSourceGuard_ = &sourceCurrent;
+    // A ready candidate can still be superseded during graph preparation.
+    // Keep the owner bindings in step with the still-playing graph on refusal.
+    auto previousClips = clips_;
+    auto previousMidi = midi_;
+    auto previousStrips = stripAutomation_;
+    auto previousDevices = deviceAutomation_;
+    auto previousBindings = worker.current ? std::optional{devices_.rebuildSpec()} : std::nullopt;
+    const bool ok = reset ? setExternalTempo(store, bpm, publishGuard, tick)
+                          : setExternalTempoAt(store, bpm, tick, publishGuard);
+    if (ok) worker.cancel();
+    else if (previousBindings) {
+        clips_ = std::move(previousClips);
+        midi_ = std::move(previousMidi);
+        stripAutomation_ = std::move(previousStrips);
+        deviceAutomation_ = std::move(previousDevices);
+        // rebuild() bound the strips, the devices and the cue monitor to the
+        // refused candidate's automation. Bind them back: a rebuild the device
+        // host starts by itself would otherwise play that automation under the
+        // tempo that stayed.
+        bindOwnerNodes();
+        devices_.attachHost(graph_, std::move(*previousBindings));
+    }
+    return ok;
+}
+
+void Session::cancelExternalTempo(std::uint64_t serial) noexcept {
+    if (audio::onAudioThread || !liveTempoPrime_ || !liveTempoPrime_->current) return;
+    if (liveTempoPrime_->current->serial == serial) liveTempoPrime_->cancel();
+}
+
 bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                     const std::function<bool()>& publishGuard) {
     if (!loaded_ || !spec_.performanceState || tick < 0 ||
@@ -3593,6 +3949,17 @@ void Session::attachTaps() {
         request.state->current = it != scopeRuntime_->bySource.end() ? it->second : nullptr;
     }
     scopeRuntime_->dirty = false;
+}
+
+void Session::bindOwnerNodes() {
+    HearingFlags hearingFlags;
+    hearingFlags.soloInPlace = cueSettings_.soloInPlace;
+    hearingFlags.soloIsCue = spec_.performanceState && cueSettings_.cueMode;
+    hearingFlags.referenceTrack = cueSettings_.projectReferenceTrack;
+    strips_.sync(model_, &transport_, stripAutomation_, spec_.delayCompensation, hearingFlags); // ADR-0163
+    summing_.sync(model_);                                                                      // ADR-0174
+    bindDeviceSources();                                                                        // ADR-0165
+    cueMonitor_.configure(model_, cueSettings_, &transport_, stripAutomation_, spec_.performanceState);
 }
 
 void Session::bindDeviceSources() {
@@ -4399,10 +4766,20 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         }
         return rendered && (!mainOutput || call.driver.graph_.copyMainOutput(*mainOutput));
     };
+    const auto copyTrackTap = [](void* raw, const rows::TrackAudioInput& input,
+                                 std::span<const std::int64_t> receivers, const AudioIo& output) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        return call.driver.graph_.copyTrackRecordingTap(input, receivers, output);
+    };
+    const auto hasTrackTap = [](void* raw, const rows::TrackAudioInput& input,
+                                std::span<const std::int64_t> receivers) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        return call.driver.graph_.hasTrackRecordingTap(input, receivers);
+    };
     const auto slice = captureRecording
         ? session_.recording_->captureAndRender(io, transport, punch, punchWindow,
                                                timing ? &timing->tempo : nullptr, graph_.generation(),
-                                               {&renderContext, render})
+                                               {&renderContext, render, copyTrackTap, hasTrackTap})
         : AudioInputRecorder::SliceResult{render(&renderContext, {}, {}, nullptr), false};
     // MIDI can still report Recording after a locate outside the punch. Only
     // a playing slice inside the punch can contribute to the capture gate.

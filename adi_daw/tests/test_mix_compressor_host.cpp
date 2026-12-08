@@ -29,22 +29,16 @@ namespace {
 thread_local bool audio = false;
 std::atomic<unsigned> allocations{0}, frees{0};
 } // namespace
-void *operator new(std::size_t n) {
-    if (audio)
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if (::audio)
         ++allocations;
-    if (auto *p = std::malloc(n ? n : 1))
-        return p;
-    throw std::bad_alloc();
 }
-void *operator new[](std::size_t n) { return ::operator new(n); }
-void operator delete(void *p) noexcept {
-    if (audio && p)
+void adi::test::countReplacedDelete(void *p) noexcept {
+    if (::audio && p)
         ++frees;
-    std::free(p);
 }
-void operator delete[](void *p) noexcept { ::operator delete(p); }
-void operator delete(void *p, std::size_t) noexcept { ::operator delete(p); }
-void operator delete[](void *p, std::size_t) noexcept { ::operator delete(p); }
 namespace {
 using namespace adi;
 namespace c = mix::compressor;

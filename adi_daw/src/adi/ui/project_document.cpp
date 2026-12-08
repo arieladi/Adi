@@ -1412,7 +1412,7 @@ std::span<const std::uint32_t> ProjectDocument::channelsForInput(const std::opti
 void ProjectDocument::syncMonitorInputs() {
     std::vector<std::pair<std::int64_t, std::vector<std::uint32_t>>> wanted;
     for (const auto &t : session_.model().tracks) {
-        if (t.kind != "audio")
+        if (t.kind != "audio" || t.audioInput)
             continue;
         const auto channels = channelsForInput(t.inputRef, inputChannels_);
         if (!channels.empty())
@@ -3054,9 +3054,9 @@ ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t devic
                                                               const std::filesystem::path &file, std::int64_t nowUtc) const {
     return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
 }
-ProjectDocument::SampleEditJob ProjectDocument::colorCabSizeJob(std::int64_t device, std::size_t size) const {
+ProjectDocument::SampleEditJob ProjectDocument::colorCabDesignJob(std::int64_t device, dsp::ColorCabOptions options) const {
     auto job = sampleEditJob(device, 1, {}, 0);
-    job.colorCabSize = size;
+    job.colorCabOptions = options;
     return job;
 }
 PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob &job) {
@@ -3071,7 +3071,7 @@ PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob 
         refused.error = "The project changed before the sample edit could start.";
         return refused;
     }
-    auto prepared = job.colorCabSize ? prepareColorCabSize(*store, job.device, *job.colorCabSize, job.rate)
+    auto prepared = job.colorCabOptions ? prepareColorCabDesign(*store, job.device, *job.colorCabOptions, job.rate)
                                      : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
                                                                job.importedUtc, &audio::defaultDecodeCache());
     if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
@@ -4191,10 +4191,16 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return true;
     }
     const auto availableInputs = static_cast<std::uint32_t>(std::max(0, inputs));
+    const auto stagedAudioInput = [&](std::int64_t id) -> const rows::TrackAudioInput* {
+        for (const auto& track : session_.model().tracks)
+            if (track.id == id && track.audioInput)
+                return &*track.audioInput;
+        return nullptr;
+    };
     if (availableInputs == 0 && !externalAudioInputs_ &&
         std::any_of(armed.audio.begin(), armed.audio.end(), [&](std::int64_t id) {
             const auto *track = current->findTrack(id);
-            return !track || track->inputRef != kResamplingInput;
+            return !stagedAudioInput(id) && (!track || track->inputRef != kResamplingInput);
         })) {
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";
         return false;
@@ -4257,6 +4263,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     // Two seconds of input between the callback and the writer, at least eight blocks.
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
+        if (const auto* input = stagedAudioInput(id)) {
+            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::TrackTap, *input});
+            continue;
+        }
         const auto *track = current->findTrack(id);
         if (track && track->inputRef == kResamplingInput) {
             // Main is already on the project's callback clock. The hardware
@@ -4495,11 +4505,7 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
         return "the driver reported missing input without a reliable frame count. The last verified audio ends at take frame " +
                std::to_string(r.frames);
     case F::BlockSize: return "the audio device changed its block size while recording";
-    case F::Discontinuity:
-        if (r.skippedInputFrames != 0)
-            return "the audio device skipped " + recordedLength(r.skippedInputFrames, r.sampleRate) +
-                   " of input, so the take was stopped there";
-        return "the audio stream jumped while recording (a locate, a loop or a device change)";
+    case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
     case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
@@ -4731,7 +4737,7 @@ void ProjectDocument::landTake() {
     const auto overrunsBefore = std::exchange(overrunsAtStart_, std::nullopt);
     dropoutNote_.clear();
     const bool reportedLoss = audio && (audio->failure == engine::RecordingFailure::UnmeasuredInputGap ||
-        audio->skippedInputFrames != 0 || std::ranges::any_of(audio->gaps(), [](const auto &gap) { return !gap.diskBacklog; }));
+        std::ranges::any_of(audio->gaps(), [](const auto &gap) { return !gap.diskBacklog; }));
     if (const auto dropoutsAfter = deviceDropouts();
         audio && !reportedLoss && dropoutsBefore && dropoutsAfter && *dropoutsAfter > *dropoutsBefore) {
         const auto count = *dropoutsAfter - *dropoutsBefore;

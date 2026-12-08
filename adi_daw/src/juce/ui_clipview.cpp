@@ -2385,11 +2385,9 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     // A press on the empty grid becomes a band only once the pointer has really moved: a click with a
     // slip of a pixel makes no time selection. (A note follows the mouse from the first pixel, as its
     // magnetic snapping needs.)
-    if (drag_ == Drag::Band) {
-        pastSlop_ = pastSlop_ || movedPastSlop(e);
-        if (!pastSlop_)
-            return;
-    }
+    pastSlop_ = pastSlop_ || movedPastSlop(e);
+    if (drag_ == Drag::Band && !pastSlop_)
+        return;
     to_ = e.getPosition();
 #if JUCE_MAC
     copying_ = drag_ == Drag::Move && e.mods.isAltDown();
@@ -2397,7 +2395,7 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     copying_ = drag_ == Drag::Move && e.mods.isCtrlDown();
 #endif
     const auto area = notesArea();
-    if (e.mouseWasDraggedSinceMouseDown())
+    if (pastSlop_) // a press held still at the edge does not scroll
         scrollDrag(area);
     const auto previousTicks = dragTicks_;
     const bool draggingNotes = drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End;
@@ -3601,6 +3599,7 @@ std::int64_t SampleEditor::tickAt(int x, const juce::ModifierKeys &mods) const n
     return std::clamp(raw - lo <= hi - raw ? lo : hi, std::int64_t{0}, sourceEnd_);
 }
 void SampleEditor::mouseDown(const juce::MouseEvent &e) {
+    pressMoved_ = false;
     const auto *clip = panel.details();
     if (!clip)
         return;
@@ -3696,10 +3695,14 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     const auto *clip = panel.details();
     if (drag_ == Drag::None || !clip || clip->id != gestureClip_)
         return;
+    // Nothing moves until the pointer has really moved: a click on a marker with a slip of a pixel writes nothing.
+    pressMoved_ = pressMoved_ || movedPastSlop(e);
+    if (!pressMoved_)
+        return;
     panel.root.arrangement.followPaused = true;
     if (drag_ == Drag::SourceRange) {
         const auto end = tickAt(e.x, e.mods);
-        if (std::abs(e.x - last_.x) >= 3 && end != downTick_)
+        if (end != downTick_)
             sourceRange_ = std::pair{std::min(downTick_, end), std::max(downTick_, end)};
         else
             sourceRange_.reset();
@@ -4214,7 +4217,6 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
 
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this), envelopes(*this) {
     setTitle("Clip View");
-    setWantsKeyboardFocus(true);
     setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
     labels_.reserve(24); // Holds the audio panel's labels through its first paint.
@@ -4263,6 +4265,15 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     editor_.onFocusLost = [this] { closeEditor(); };
 }
 ClipViewPanel::~ClipViewPanel() = default;
+
+void ClipViewPanel::focusPanel() {
+    // Navigate can focus the panel itself for its title menu. Tab visits the controls and editor.
+    const SafePointer<ClipViewPanel> safe(this);
+    setWantsKeyboardFocus(true);
+    focusIfShowing(*this);
+    if (safe)
+        safe->setWantsKeyboardFocus(false);
+}
 
 void ClipViewPanel::layoutValueFields() {
     for (std::size_t i = 1; i < valueFields_.size(); ++i)
@@ -7117,21 +7128,42 @@ ClipViewResizer::ClipViewResizer(AdiRootComponent &r) : root(r) {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
     setTitle("Clip View height");
 }
-void ClipViewResizer::mouseDown(const juce::MouseEvent &) {
+void ClipViewResizer::mouseDown(const juce::MouseEvent &e) {
+    // With the detail views closed this edge only answers a double-click; the left button drags it.
+    held = root.state().clipView && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+    moved = closing = false;
     start = root.clipArea().getHeight();
-    closing = false;
+    stored = root.state().clipViewHeight;
 }
 void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
-    const int wanted = start - e.getDistanceFromDragStartY();
-    // Dragged to the foot of its space, the view closes when the mouse is let go.
-    closing = wanted < 40;
-    root.resizeClipView(wanted);
+    // A drag begins past the shared slop: a click's slip, or the first click of a double-click,
+    // resizes nothing.
+    moved = moved || (held && movedPastSlop(e));
+    if (!moved)
+        return;
+    // Dragged to the very bottom of the window, past the Device View when it is open below, the view
+    // closes when the mouse is let go; until then it stops at its floor.
+    closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - kCloseReach;
+    root.resizeClipView(start - e.getDistanceFromDragStartY());
 }
 void ClipViewResizer::mouseUp(const juce::MouseEvent &) {
-    if (closing && root.state().clipView)
-        root.command(AppCommands::ToggleClipView);
-    else
+    held = false;
+    const bool closeNow = std::exchange(closing, false);
+    if (!std::exchange(moved, false))
+        return; // a click: nothing changed, nothing to keep
+    if (closeNow && root.state().clipView) {
+        // Opened again, it has the height it had before the drag, not its floor. Refused (the window's
+        // state could not be kept), it stays open at that height.
+        root.state().clipViewHeight = stored;
+        if (!root.setDetailViews(false, root.state().docked))
+            root.resizeClipView(stored);
+    } else {
         root.persist();
-    closing = false;
+    }
+}
+void ClipViewResizer::mouseDoubleClick(const juce::MouseEvent &e) {
+    held = closing = moved = false;
+    if (!e.mods.isPopupMenu())
+        root.toggleDetailRow();
 }
 } // namespace adi::ui

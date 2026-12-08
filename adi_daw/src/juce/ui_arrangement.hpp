@@ -5,6 +5,7 @@
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/fade_edits.hpp"
+#include "adi/ui/fade_presets.hpp"
 #include "adi/ui/locator_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
 #include "adi/ui/track_edits.hpp"
@@ -48,6 +49,7 @@ class ArrangementOverview final : public juce::Component, public juce::SettableT
   private:
     ArrangementView &view;
     juce::Point<float> last;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
 };
 // The title bar's own editor for Rename: Enter commits, Esc cancels, Tab commits
 // and moves on to the next track's title (Shift+Tab, the previous), as Live.
@@ -132,6 +134,10 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     BracePart brace_ = BracePart::None;
     std::int64_t braceGrab_ = 0;
     LoopRange braceFrom_, braceTo_;
+    // The press has moved past the shared drag threshold (movedPastSlop): a locator, the brace or a
+    // marker moves only then, and a press that never did is a click, however long it was held.
+    bool pressMoved_ = false;
+    bool pressMoved(const juce::MouseEvent &e) noexcept { return pressMoved_ = pressMoved_ || movedPastSlop(e); }
 };
 // The beat-time ruler (Live 12 manual 6.1): bars-beats-sixteenths; drag sideways
 // scrolls, vertically zooms; a double-click zooms to the selection, or out to the
@@ -153,6 +159,7 @@ class TimelineRuler final : public juce::Component, public juce::SettableTooltip
     std::int64_t tempoPosition(const juce::MouseEvent &) const;
     ArrangementView &view;
     juce::Point<float> last;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::int64_t tempoEditing_ = 0;
     bool tempoMenuPressed_ = false;
 };
@@ -253,11 +260,14 @@ class TrackHeaderList final : public juce::Component,
     std::int64_t resizeId = 0, renaming_ = 0;
     int initialHeight = 0;
     bool resizeFromTop_ = false;
+    // The press was on the zoomed automation lane's edge: a drag sets the zoom size from initialHeight.
+    bool resizeLane_ = false;
     // The track whose title was pressed, to move once the mouse has gone far enough; whether it
     // is moving; whether the press, on one of several selected tracks, selects it alone on release
     // without a drag (Live keeps the selection for the drag).
     std::int64_t moveId_ = 0;
     bool moving_ = false, movingReturn_ = false;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     std::int64_t selectOnUp_ = 0;
     // Whether the press was on a fold switch, which does all it does on the press: its release keeps
     // what the Status Bar says.
@@ -359,6 +369,18 @@ class ArrangementCanvas final : public juce::Component,
     // A clip's bar, Live's clip title strip: where a drag moves the clip (§6.7), and the
     // width of its right edge, where a drag changes its length.
     static constexpr int kClipBarHeight = 11, kClipEdge = 4;
+    // The top of a clip that picks it as a clip and drags it, from the top of its lane: its bar, or
+    // about the top 18% of the clip as drawn when that is more (the director, 4 December: "15-20% of
+    // the top"), always leaving at least kClipTimeBody pixels below for a time selection. In
+    // Automation Mode the body is the envelope's, and on a clip showing its volume curve the
+    // curve's, so there only the bar is.
+    static constexpr int kClipGrabPercent = 18, kClipTimeBody = 12;
+    static constexpr int clipGrabHeight(int laneHeight) noexcept {
+        const int drawn = laneHeight - 4;
+        const int share = (drawn * kClipGrabPercent + 50) / 100;
+        return share > kClipBarHeight ? std::max(kClipBarHeight, std::min(share, drawn - kClipTimeBody)) : kClipBarHeight;
+    }
+    int clipGrabHeightFor(int laneHeight) const noexcept;
     // The width of the outline round a clip selected as a clip (the fades sheet's 1.4).
     static constexpr float kPickedOutline = 1.4f;
     bool canToggleSelectedClipVolumeCurve() const;
@@ -373,7 +395,30 @@ class ArrangementCanvas final : public juce::Component,
         return curveDrag_ ? std::optional{curveDrag_->clip} : std::nullopt;
     }
     std::vector<juce::Point<float>> volumeCurvePointsOnScreen(std::int64_t clip) const;
+    // Several clips selected (sheet fades-3, 3): a drag on the line of one of them, not on a point, moves the
+    // line of every selected audio clip by the same number of dB (clip_volume::moveLevel); with Shift, graded
+    // across them in time as a Graded fade is (ADR-0276 d2, ADR-0273 d2), the clip held nearest the full move.
+    // A click with no drag still adds a point to the one clip. One batch, one step of Undo; Escape cancels.
+    // The clips a line move in hand changes; none when no line move is in hand.
+    std::vector<std::int64_t> volumeCurveLineMoveClips() const;
     std::optional<float> volumeCurveLineY(std::int64_t clip, float x) const;
+    // Shaping part of the curve (sheet fades-3, 2; Cubase's gestures, as the Arrangement's automation transform):
+    // a drag box over points picks them, or a time selection across one clip is a stretch of time; handles
+    // appear around them. Shift held while selecting time snaps it from one detected hit to the next
+    // (ADR-0273 d9). Each handle drag is one `clip.setVolumeEnvelope`, one step of Undo; Escape cancels it.
+    enum class VolumeCurveHandle : std::uint8_t {
+        TiltLeft,    // Alt: squeeze or spread the left side only
+        MoveAll,
+        Scale,       // around the quietest point picked: more or less contrast
+        TiltRight,   // Alt: squeeze or spread the right side only
+        ScaleMiddle, // towards or away from the average level
+        StretchTime,
+        RangeLevel   // the one handle of a stretch of time
+    };
+    std::size_t volumeCurvePickCount() const noexcept { return curvePick_ ? curvePick_->frames.size() : 0; }
+    std::optional<juce::Rectangle<float>> volumeCurveShapingBox() const;
+    std::optional<juce::Point<float>> volumeCurveHandlePoint(VolumeCurveHandle) const;
+    bool volumeCurveShaping() const noexcept { return curveShapeDrag_.has_value(); }
     void mouseMove(const juce::MouseEvent &) override;
     // Whether the clip's length is being changed from the keyboard: Enter with the insert
     // marker at its end, the arrows, then Enter to keep it or Esc to cancel (§41.4.1.3).
@@ -397,6 +442,20 @@ class ArrangementCanvas final : public juce::Component,
     // The handle being dragged, and the fade it would set; none when no handle is.
     std::optional<FadeHandle> fadeDragging() const noexcept { return fadeDragCancelled_ ? std::nullopt : fadeDrag_; }
     void setShiftFadeRelation(clip_edit::FadeRelation relation) noexcept { shiftFadeRelation_ = relation; }
+    // How a fade drag is shared across the selection (sheet fades-1, 2): beside the pointer while a fade is
+    // dragged, a tag says the fade and counts the clips that will change, and with several audio clips
+    // selected a chooser under it offers the five relations of Set Fades, in the fade editor's order and
+    // names. The button is held, so a relation is picked with its number key (1 to 5); a pick holds for the
+    // rest of the drag, over Shift. Unpicked, a plain drag is the same fade on every clip and Shift is the
+    // setting's relation (ADR-0276 d2), shown in the chooser as the one in use.
+    struct FadeDragChooser {
+        juce::Rectangle<float> tag, list; // the list is empty when no relation is offered
+        juce::String text;
+        std::size_t count = 0;
+        clip_edit::FadeRelation relation = clip_edit::FadeRelation::SameLength;
+        bool picked = false;
+    };
+    std::optional<FadeDragChooser> fadeDragChooser() const;
     // The handle last clicked: Delete deletes its fade (manual 6.8).
     std::optional<FadeHandle> selectedFade() const noexcept { return selectedFade_; }
     // F held: every audio clip's handles show (manual 6.8, §42.25's momentary keys).
@@ -441,7 +500,7 @@ class ArrangementCanvas final : public juce::Component,
     std::set<std::int64_t> visibleClipVolumeCurves_;
     bool clipVolumeCurveButtonPressed_ = false;
     struct CurveDrag {
-        enum class Kind { Point, Bend, Draw };
+        enum class Kind { Point, Bend, Draw, Line };
         std::int64_t clip = 0;
         Kind kind = Kind::Point;
         clip_volume::Envelope before, points;
@@ -452,11 +511,27 @@ class ArrangementCanvas final : public juce::Component,
         bool drawing = false; // a freehand stroke begun: the pointer has moved past the drag threshold
         juce::ModifierKeys pressMods; // the press's keys and button, for a Ctrl/Cmd+click let go unmoved
         std::vector<std::pair<double, double>> drawn; // frame and dB, freehand
+        // A line move across the selection: each selected audio clip's line, the level under the press,
+        // and the selection's place in time for the Shift grading.
+        struct LineMate {
+            std::int64_t clip = 0, startsAt = 0;
+            clip_volume::Envelope before, points;
+            double initialFrame = 0;
+        };
+        std::vector<LineMate> lineMates;
+        double lineFromDb = 0;
+        std::int64_t lineFirstStart = 0, lineLastStart = 0;
+        std::size_t lineDistinctStarts = 0;
+        bool lineGradeReversed = false;
     };
     std::optional<CurveDrag> curveDrag_;
     bool curvePress_ = false;
     bool skipCurvePress_ = false; // a Ctrl/Cmd+click replayed as a click on the clip
     bool clipMoveStarted_ = false; // a clip press has moved past the drag threshold: the clips follow
+    // The press has moved past the shared drag threshold (movedPastSlop) at some point: from then on it is
+    // a drag, and a press that never did is a click, however long it was held.
+    bool pressMoved_ = false;
+    bool pressMoved(const juce::MouseEvent &e) noexcept { return pressMoved_ = pressMoved_ || movedPastSlop(e); }
     // The point the last click on the line added, while nothing has been committed since: the second
     // click of a double-click there takes it back instead of deleting it as a second step.
     struct CurveAdd {
@@ -476,12 +551,65 @@ class ArrangementCanvas final : public juce::Component,
         double db(float y) const;
         std::optional<double> frameAt(float x) const;
         std::vector<float> xsOf(double frame) const;
+        // Which pass of a loop the column under x plays: 0 for a clip that does not loop.
+        int passAt(float x) const;
+        // Where each of these frames (sorted) is drawn, in every pass, sorted.
+        std::vector<float> xsOfSorted(std::span<const std::uint64_t> sortedFrames) const;
     };
     std::optional<CurveView> curveView(const engine::ClipNode &, float left, float right, float top, float bottom) const;
     std::span<const clip_volume::Point> volumeCurveOf(const engine::ClipNode &) const;
     bool beginCurveGesture(const juce::MouseEvent &);
     void dragCurve(const juce::MouseEvent &);
     void endCurveGesture();
+    // Shaping part of the curve (sheet fades-3, 2): the points picked by a drag box, by their frames, in the
+    // pass of a loop where the box began; the box being drawn; the frame the handles stand on; a drag in hand.
+    struct CurvePick {
+        std::int64_t clip = 0, passTick = 0;
+        std::vector<double> frames; // sorted
+    };
+    std::optional<CurvePick> curvePick_;
+    struct CurveBoxDrag {
+        std::int64_t clip = 0;
+        juce::Point<float> from, to;
+        bool extending = false; // Shift at the press: the time selection is extended, no box is made
+        bool strayedOffClip = false; // the pointer left the clip's body: the drag is the ordinary time selection
+    };
+    std::optional<CurveBoxDrag> curveBoxDrag_;
+    struct CurveShapeFrame {
+        std::int64_t clip = 0;
+        bool range = false;               // a stretch of time, not points
+        juce::Rectangle<float> box;       // on screen, the handles on its edges
+        float spanLeft = 0, spanRight = 0; // where the first and last picked points, or the stretch's ends, are drawn
+        double frameLeft = 0, frameRight = 0;
+        std::vector<std::size_t> picked; // indexes into the curve's points
+    };
+    std::optional<CurveShapeFrame> curveShapeFrame() const;
+    std::optional<juce::Point<float>> curveShapeHandlePoint(const CurveShapeFrame &, VolumeCurveHandle) const;
+    std::optional<VolumeCurveHandle> curveShapeHandleAt(const CurveShapeFrame &, juce::Point<float>) const;
+    struct CurveShapeDrag {
+        CurveShapeFrame frame;
+        VolumeCurveHandle handle = VolumeCurveHandle::MoveAll;
+        CurveView shown;
+        clip_volume::Envelope before, points;
+        std::vector<double> pickedAfter;
+        juce::Point<float> lastPosition, distance;
+        double sampleRate = 0;
+        std::uint64_t generation = 0;
+        bool sideOnly = false, cancelled = false;
+        bool pastSlop = false; // moved the shared drag threshold from the press: a slip is still a click
+    };
+    std::optional<CurveShapeDrag> curveShapeDrag_;
+    std::optional<VolumeCurveHandle> curveShapeHover_;
+    bool curveShapePress_ = false;
+    clip_volume::Envelope shapedVolumeCurve(const CurveShapeDrag &, std::vector<double> &pickedAfter) const;
+    bool beginCurveShaping(const juce::MouseEvent &);
+    void dragCurveShaping(const juce::MouseEvent &);
+    void endCurveShaping();
+    void beginCurveBox(const juce::MouseEvent &);
+    void finishCurveBox(const juce::MouseEvent &);
+    void snapSelectionToHits(const juce::MouseEvent &);
+    void paintCurveShaping(juce::Graphics &, const engine::ClipNode &, float left, float right, float top,
+                           float bottom) const;
     // A clip's body on screen (under its title strip), and the clip and track: every clip drawn.
     struct ClipBody {
         const engine::TrackNode *track = nullptr;
@@ -507,6 +635,15 @@ class ArrangementCanvas final : public juce::Component,
     std::string fadeDragStatus_;
     void showFadeDragCount();
     void clearFadeDragCount();
+    // Once the pointer passes the drag threshold, plan at its last position when it moves or a relation is picked.
+    void planHeldFadeDrag();
+    clip_edit::FadeRelation heldFadeRelation() const noexcept;
+    void paintFadeDragChooser(juce::Graphics &) const;
+    std::optional<clip_edit::FadeRelation> fadeDragPicked_;
+    juce::Point<float> fadeDragPointer_;
+    std::int64_t fadeDragAtTick_ = 0;
+    std::size_t fadeDragAudioClips_ = 0;
+    bool fadeDragShift_ = false, fadeDragMoved_ = false;
     // Automation Mode: the breakpoint being dragged, where it is shown now, and the chosen one.
     void paintAutomation(juce::Graphics &) const;
     bool automationDown(const juce::MouseEvent &);
@@ -790,7 +927,9 @@ class BarButton final : public juce::Button {
 // sheet, arrangement.png; ADR-0244 d8; DF-W25), left to right: Flip Sides (the track names to the
 // window's other side, ADR-0080); Show, the project view; the track row's sections, In/Out, Sends,
 // Returns, Mixer and Track Delay, in one group; Live's Optimize Arrangement Height and Width (H, W)
-// in another; Automation Mode; Lock Envelopes.
+// and Auto-zoom in another, all three about the tracks' size (Auto-zoom moved here from the strip
+// down the window's right edge, the director's Mac test of 4 December); Automation Mode; Lock
+// Envelopes.
 class NamesBar final : public juce::Component {
   public:
     NamesBar();
@@ -799,7 +938,7 @@ class NamesBar final : public juce::Component {
     BarButton flip;
     ProjectViewButton show;
     BarButton inOut, sends, returns, mixer, delay;
-    BarButton height, width;
+    BarButton height, width, autoZoom;
     BarButton automation, lock;
     // Show's least width: "Show" and a few letters of the view.
     static constexpr int kShowMin = 80;
@@ -847,54 +986,196 @@ class AutoFadesPanel final : public juce::Component {
     void commit(AutoFadeSettings next);
     void commitLength(juce::TextEditor &, double AutoFadeSettings::*field);
 };
-// The fade editor (sheet fades-1, 3; ADR-0273 d3), opened by a double-click on a fade: its curve takes
+// The Curve slider of the fade editor (sheet fades-1, 3): the bend of the whole curve, -100 to +100, drawn
+// as the sheet draws it: a dark track, lit in the accent up to a round thumb. Its number is the panel's. The
+// shared value control (ADR-0278 d11, d13): Shift drags finer, a value can be typed, Delete, a double-click or
+// Ctrl/Cmd+click returns it to 0.
+class FadeBendSlider final : public ValueSlider {
+  public:
+    FadeBendSlider();
+    void paint(juce::Graphics &) override;
+};
+// The fade editor (sheet fades-1, 3; ADR-0273 d3, d7), opened by a double-click on a fade: its curve takes
 // as many points as wanted. A click on the line adds one, a drag moves one, a double-click removes one,
-// Alt and a drag on a stretch between two points bends it; the shape tiles start it again. Done writes the
-// shape to every selected clip with that fade, one `clip.setFades` batch, one step of Undo; Cancel writes
-// nothing. A fade without points of its own starts from the curve it plays.
+// Alt and a drag on a stretch between two points bends it; the shape tiles, the Curve slider and the
+// presets change it; Escape puts back a drag in hand. Length, in its unit, and "Shared across clips" (the
+// relations of the Arrangement's Set Fades) set the selected clips' lengths. Done writes every selected
+// clip with that fade, one batch, one step of Undo; Cancel writes nothing. A fade without points of its
+// own starts from the curve it plays. The clip's own sound is drawn behind the curve as it will be heard.
+// The Crossfade tab shows the fade out of the earlier of two overlapping selected clips and the fade in
+// of the later on one picture, both clips' sound behind them: never longer than the overlap, and never
+// made where the clips only touch.
 class FadeEditorPanel final : public juce::Component {
   public:
-    FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in);
+    FadeEditorPanel(AdiRootComponent &, std::vector<std::int64_t> clips, bool in,
+                    std::optional<std::int64_t> pointer = std::nullopt);
     static constexpr int kWidth = 1096, kHeight = 464, kTabsTop = 12;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    bool keyPressed(const juce::KeyPress &) override; // Escape puts back the drag in hand
     bool fadeIn() const noexcept { return in_; }
     void setSide(bool in);
-    const engine::FadeShape &shape() const noexcept { return shape_; }
+    // The Crossfade tab; false, saying why, when no two selected clips on one lane meet.
+    bool showCrossfade();
+    bool onCrossfade() const noexcept { return crossfade_; }
+    // The curve in hand: the side's, or on the Crossfade tab the one last touched.
+    const engine::FadeShape &shape() const noexcept;
     void setShape(engine::FadeShape);
-    // Where a point of the shape is drawn, and the curve's height at a place along it.
+    // Where a point of the curve in hand is drawn, and the curve's height at a place along it.
     juce::Point<float> pointOnScreen(const engine::FadeShapePoint &) const;
     float lineY(float x) const;
     juce::Rectangle<float> curveArea() const noexcept { return {16.f, 48.f, 700.f, 330.f}; }
-    // Write what changed on either side, in one step of Undo; nothing when nothing changed. False when
-    // a changed side has no fade on any of the clips.
+    // Write what changed on either side (its curve, its length), or the crossfade, in one step of Undo;
+    // nothing when nothing changed. False when nothing could be written.
     bool done();
     std::size_t clipCount() const noexcept { return clips_.size(); }
-    juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, cancel{"Cancel"}, doneButton{"Done"};
+    juce::TextButton fadeInTab{"Fade In"}, fadeOutTab{"Fade Out"}, crossfadeTab{"Crossfade"}, cancel{"Cancel"},
+        doneButton{"Done"};
     // The six shape tiles (Linear, Equal power, Slow start, Fast start, S-curve, Steep S): a click starts
     // the curve again from one.
     juce::Rectangle<float> tileArea(int index) const;
     static engine::FadeShape preset(int index);
+    // Length, typed in its unit (ms or beats), and how it is shared across the selected clips.
+    juce::TextEditor lengthBox;
+    juce::ComboBox lengthUnit, sharingChooser;
+    clip_edit::FadeRelation sharing() const noexcept;
+    // The length now, in ticks: the first clip's fade, or on the Crossfade tab the ramp in hand.
+    std::int64_t lengthTicks() const;
+    FadeBendSlider bendSlider;
+    // Presets: a chooser of saved fades (a name typed in it names the next Save), Save, Delete, and the
+    // fade new fades start from. Kept in the root's FadePresets, which the application keeps in a file.
+    juce::ComboBox presetChooser;
+    juce::TextButton savePreset{"Save"}, deletePreset{"Delete"}, makeStart{"Make this the fade new fades start from"};
+    FadePreset currentFade() const;
+    void applyPreset(const FadePreset &);
+    // The Crossfade tab's switches: equal power or equal gain, Link lengths, Mirror, Slide the cut.
+    juce::ToggleButton equalPowerSwitch{"Equal power"}, linkSwitch{"Link lengths"}, mirrorSwitch{"Mirror"},
+        slideSwitch{"Slide the cut"};
+    bool crossfadeAvailable() const noexcept { return !pairs_.empty(); }
+    bool crossfadeOnlyTouches() const noexcept { return pairs_.empty() && touching_; }
+    const engine::FadeShape &crossfadeShape(bool in) const noexcept { return in ? crossIn_ : crossOut_; }
+    struct Ramp {
+        std::int64_t begin = 0, end = 0;
+    };
+    // The first pair's overlap left to crossfade, the fade in's (`in`) or the fade out's ramp in it, and
+    // where the two meet.
+    Ramp crossfadeWindow() const noexcept;
+    Ramp crossfadeRamp(bool in) const noexcept;
+    std::int64_t crossfadeCut() const noexcept { return cut_; }
+    // A curve of the Crossfade tab: its height at x, and where one of its points is drawn.
+    float crossfadeLineY(bool in, float x) const;
+    juce::Point<float> crossfadePoint(bool in, const engine::FadeShapePoint &) const;
+    // The equal power or the equal gain law as points.
+    static engine::FadeShape crossfadeLaw(bool equalPower);
+    // The sound drawn behind the curve at x, as it will be heard: the clip's peak there times its fade, 0
+    // to 1; none without the clip's peaks. On the Crossfade tab, `later` picks the clip that fades in.
+    std::optional<float> soundAt(float x, bool later = true) const;
     std::function<void()> onClose;
 
   private:
+    struct Pair {
+        std::int64_t earlier = 0, later = 0;
+        Ramp window;
+    };
     AdiRootComponent &root_;
     std::vector<std::int64_t> clips_;
-    bool in_ = true;
+    std::int64_t pointer_ = 0;
+    bool in_ = true, crossfade_ = false;
     engine::FadeShape shape_; // the side shown, as edited
-    // Each side as the editor opened on it, and as edited so far (the side shown is in shape_).
-    std::array<engine::FadeShape, 2> starts_, sides_;
+    // The length typed for the side shown, in its unit (beats or ms); 0 until one is.
+    double typedLength_ = 0;
+    bool lengthTyped_ = false, beats_ = false;
+    bool shapeChosen_ = false; // the side shown: its curve acted on
+    // Each side as the editor opened on it, and as edited so far (the side shown is in shape_ and the
+    // length fields above): both kept while the editor is open, Done writing every side that changed.
+    struct SideEdit {
+        engine::FadeShape start, shape;
+        double typedLength = 0;
+        bool lengthTyped = false, beats = false, chosen = false;
+        int sharing = 1; // its "Shared across clips" choice, as the chooser's id (1: the same length)
+    };
+    clip_edit::FadeRelation sharingOf(std::size_t side) const noexcept; // a side's kept sharing choice
+    std::array<SideEdit, 2> sideEdits_{};
     bool opened_ = false;
+    void keepSide();          // the side shown into sideEdits_
+    void restoreSide(bool in); // a side's edits back into the fields of the side shown
+    // The text the Length box was last given: leaving the box with it unchanged types nothing.
+    juce::String lengthShown_;
+    // The Crossfade tab: the pairs that overlap (the first is drawn), whether some only touch, the two
+    // curves, their lengths in ticks and the tick where they meet; which curve is in hand.
+    std::vector<Pair> pairs_;
+    bool touching_ = false, crossTouched_ = false, crossExisted_ = false, outInHand_ = false;
+    engine::FadeShape crossIn_, crossOut_;
+    std::int64_t inTicks_ = 0, outTicks_ = 0, cut_ = 0;
+    // The fade out's ramp centre less the fade in's: 0 for a crossfade made here, else as the clips have it.
+    std::int64_t outShift_ = 0;
+    // The crossfade as the tab stands, and as the editor read it: a touched crossfade is written only where
+    // it differs from what was read (a switch clicked to where it was changes nothing).
+    struct CrossfadeState {
+        std::int64_t inTicks = 0, outTicks = 0, cut = 0, outShift = 0;
+        engine::FadeShape in, out;
+        bool equalPower = true;
+        bool operator==(const CrossfadeState &) const = default;
+    };
+    CrossfadeState crossRead_;
+    CrossfadeState crossfadeState() const;
+    // A drag in hand: a point, or a bend, or the cut slid; what Escape puts back.
     std::optional<std::size_t> dragging_;
-    bool bending_ = false;
+    bool bending_ = false, dragCancelled_ = false;
+    std::optional<std::int64_t> slidingFrom_;
+    float slideX_ = 0;
+    engine::FadeShape shapeAtPress_, otherAtPress_;
+    engine::FadeShapePoint pointAtPress_{}; // the point in hand as the press left it (added, if the press added it)
+    bool touchedAtPress_ = false, chosenAtPress_ = false;
+    bool pastSlop_ = false; // the press has moved past the shared drag threshold (latched until the next press)
     double tensionFrom_ = 0, bendSign_ = 1;
     float fromY_ = 0;
+    double bend_ = 0; // the Curve slider's value
+    // The Curve slider's gesture: the curve in hand, the slider's value and the side's chosen mark when it
+    // started. Each move bends that curve afresh; any other change to the curve ends the gesture (syncBend).
+    struct BendStart {
+        engine::FadeShape shape;
+        double value = 0;
+        bool chosen = false;
+    };
+    std::optional<BendStart> bendStart_;
+    void markShapeChanged(); // a curve acted on: the side chosen, or the crossfade touched and mirrored
     engine::FadeShape startingShape(bool in) const;
-    double valueAt(double position) const;
-    double positionAt(float x) const;
+    engine::FadeShape clipShape(const engine::ClipNode *, bool in) const; // the curve a clip's side plays, as points
+    engine::FadeShape &held() noexcept;
+    bool outHeld() const noexcept { return crossfade_ && outInHand_; }
+    double valueFor(bool out, double position) const;
+    double positionFor(bool out, float x) const;
+    float fractionFor(bool out, double position) const;
+    float gainY(double gain) const;
+    double valueAt(double position) const { return valueFor(outHeld(), position); }
+    double positionAt(float x) const { return positionFor(outHeld(), x); }
+    void shapeChanged();
+    void syncBend();
+    void showTab();
+    void findPairs();
+    void clampCut();
+    // A length in its unit and in ticks, from a tick inward (`forward`) or back from it.
+    double unitsOf(std::int64_t ticks, std::int64_t anchor, bool forward) const;
+    std::int64_t ticksOf(double units, std::int64_t anchor, bool forward) const;
+    std::int64_t anchorTick(bool &forward) const;
+    void showLength();
+    void commitLength(bool evenUnchanged = false);
+    void fillPresets();
+    // The presets may be changed: kept by the application, and their file was read (else said why).
+    bool presetsWritable();
+    void withdrawReplace(); // Save is Save again, no taken name asked about
+    juce::String replacing_; // the taken name Save asked about, now Replace
+    std::vector<float> soundLevels(bool later) const;
+    // The fade sides' edits as one prepared edit (none when nothing is to be written; `refusal` says why a
+    // chosen side could not be), and the crossfade's ops (false, with `refusal`, when it cannot be written).
+    std::optional<clip_edit::PreparedEdit> fadeSideEdits(std::string &refusal);
+    // `covered` gets each clip side the crossfade writes (clip, fade in): those sides are the crossfade's.
+    bool crossfadeOps(std::vector<OpRequest> &ops, std::vector<std::pair<std::int64_t, bool>> &covered,
+                      std::string &refusal);
 };
 // The Overview is the root's child, not the view's: Live draws it across the track
 // headers as well, up to the H and W buttons.
@@ -929,7 +1210,12 @@ class ArrangementView final : public juce::Component {
     void setRecordingPreview(std::shared_ptr<const engine::AudioRecordingPreview>, std::uint64_t capturedFrames,
                              bool landing) noexcept;
     const std::optional<LiveTake> &liveTake() const noexcept { return liveTake_; }
-    void dragTrackHeight(std::int64_t track, int height, bool all);
+    // A track's split line dragged to `height` (with `all`, Alt: every track). Returns how far the
+    // track's height as shown stands from `height`: a folded zoomed track the drag unfolds comes
+    // back at the zoom size, and the drag goes on from there.
+    int dragTrackHeight(std::int64_t track, int height, bool all);
+    // The zoomed automation lane's edge dragged: `height` sets the zoom size (resizeZoomedLane).
+    void dragZoomedLane(int height);
     void changed();
     bool command(int);
     void fit(bool selection);
@@ -957,6 +1243,11 @@ class ArrangementView final : public juce::Component {
     void placeInsertMarker(std::int64_t tick, bool fromInsertMarker = false);
     // Update the selection and viewport for a command that already sends its own transport seek.
     void showInsertMarkerAt(std::int64_t tick);
+    // Where Play starts, as Live's "Arrangement playback begins from the insert marker" and "at the
+    // insert marker or active time selection" (Live 12 manual 6.3, 6.6): the start of the clips
+    // selected as clips, the earliest of several; else the start of a time selection; else the
+    // insert marker. locate() puts the transport's marker there (taken only while stopped).
+    std::int64_t playStart() const;
     void locate();
     // Live's right-click menu for the track area and the headers.
     // The lanes' or a header's menu at `where`. `lane`: in Automation Mode, the envelope under the click, whose
@@ -986,8 +1277,20 @@ class ArrangementView final : public juce::Component {
     void showAutoFades(std::optional<std::int64_t> track);
     AutoFadesPanel *autoFadesPanel() const noexcept { return autoFades_.getComponent(); }
     // The fade editor for a side of the given clips' fades; the one open, for a test.
-    void showFadeEditor(std::vector<std::int64_t> clips, bool in);
+    void showFadeEditor(std::vector<std::int64_t> clips, bool in, std::optional<std::int64_t> pointer = std::nullopt);
+    // A fade made where a clip had none takes the curve of the fade new fades start from (the fade editor's
+    // presets), in the same ops: one step of Undo still.
+    void startNewFadesFromChosen(std::vector<OpRequest> &ops) const;
+    // The curve of the fade new fades start from, where one is chosen and the song can keep a curve.
+    std::optional<engine::FadeShape> chosenNewFadeShape() const;
     FadeEditorPanel *fadeEditorPanel() const noexcept { return fadeEditor_.getComponent(); }
+    // Copy a clip's volume curve onto other clips (sheet fades-3, 3; ADR-0273 d9), from the clip's menu under
+    // "Volume Curve": laid from each clip's start, or fitted to each clip; one batch of `clip.setVolumeEnvelope`,
+    // one step of Undo, and the Status Bar says how many points fell off the end. A clip that loops is refused,
+    // since its line is not one stretch of the file in time.
+    bool copyClipVolumeCurve(std::int64_t clip);
+    bool pasteClipVolumeCurve(std::span<const std::int64_t> clips, clip_volume::CopyMode);
+    bool hasCopiedClipVolumeCurve() const noexcept { return copiedVolumeCurve_.has_value(); }
     static bool supportsTakeLanes(const engine::TrackNode *track);
     bool toggleTakeLanes(std::int64_t track);
     bool insertTakeLane(std::int64_t track);
@@ -1088,6 +1391,23 @@ class ArrangementView final : public juce::Component {
     // folded groups leave out; a group that is gone gives way to the whole project. A new
     // generation with the same rows allocates nothing.
     void applyView();
+    // Auto-zoom's lane, as Bitwig 6 does it: an automation lane chosen by a click on its header or
+    // in it is drawn at the zoom size instead of its track; choosing a track lets it go. The command
+    // is AppCommands::AutoZoom (Shift+Z), which turns Auto-zoom on and off.
+    void selectAutomationLane(std::int64_t track, const AutomationTarget &target);
+    void clearLaneZoom();
+    std::optional<std::pair<std::int64_t, AutomationTarget>> zoomedLane() const { return zoomLane_; }
+    // An automation lane's height as drawn: the zoom size while Auto-zoom enlarges it, else its own.
+    int laneHeight(std::int64_t track, const AutomationTarget &target, int height) const;
+    // Where the zoomed automation lane stands down the lanes (the titles' and the canvas's y), from
+    // its top to its bottom; none while no lane is zoomed. Its bottom edge resizes it, as a track's.
+    std::optional<juce::Range<int>> zoomedLaneSpan() const;
+    // Puts the zoomed lane's track and what its zoom adds into the geometry, after a choice or a
+    // change of lanes; a lane that is gone or not shown gives the zoom back to the selected track.
+    void syncLaneZoom();
+    // Scrolls a track into sight (ArrangementGeometry::reveal) as the next frame will draw it: with
+    // Auto-zoom, at the zoom size its selection gives it. True when the scroll moved.
+    bool reveal(std::int64_t track, bool fully = true);
     // Folding a group hides its children. Folding an ordinary track collapses its row.
     void toggleFold(std::int64_t track);
     // Alt+U (§42.16): every track unfolded.
@@ -1118,10 +1438,18 @@ class ArrangementView final : public juce::Component {
     bool setClipFades(clip_edit::FadeRelation, clip_edit::FadeEdge, std::span<const std::int64_t> clips,
                       std::optional<clip_edit::TimePoint> length, std::int64_t pointer);
     clip_edit::FadeClipboard copiedFades_;
+    struct CopiedVolumeCurve {
+        clip_volume::Envelope points;
+        clip_volume::CopyWindow window;
+    };
+    std::optional<CopiedVolumeCurve> copiedVolumeCurve_;
+    std::string curvePasteNote_; // what the last paste said, taken back by the next
+    juce::PopupMenu clipVolumeCurveMenu(const engine::Snapshot &, std::span<const std::int64_t> selected);
     std::optional<clip_edit::FadeChange> lastFade_;
     ValueSlider waveformZoom_;
     std::optional<LiveTake> liveTake_;
     bool hadLiveMidiTake_ = false;
+    std::optional<std::pair<std::int64_t, AutomationTarget>> zoomLane_;
     void refreshTree();
     TrackRows trackRows_;
     // What the chosen view and the folded groups leave out, from the tree as it is.
@@ -1133,5 +1461,6 @@ class ArrangementView final : public juce::Component {
     [[maybe_unused]] bool menuKeyHeld_ = false; // read only where JUCE reports the Menu key (Windows, X11)
     int controlsGap_ = 0;
     std::optional<float> elapsedTimeRulerDragX_;
+    bool elapsedTimeRulerMoved_ = false; // past the shared drag threshold (movedPastSlop)
 };
 } // namespace adi::ui

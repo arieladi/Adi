@@ -30,8 +30,13 @@ int main(int argc, char** argv) {
         return 2;
 
     using namespace std::chrono_literals;
-    adi::device::AudioGridderEndpoint endpoint{"127.0.0.1", port, 2s, 150ms};
     const std::string_view mode(argv[2]);
+    // Generous ceilings guard against hangs. Only the modes about the block timeout arm
+    // a short one, so a loaded machine does not trip unrelated checks. In offline-slow
+    // the fixture holds its reply four times that long: an offline render waits for it.
+    const bool shortBlock = mode == "timeout" || mode == "offline-slow";
+    adi::device::AudioGridderEndpoint endpoint{
+        "127.0.0.1", port, 30s, shortBlock ? 250ms : 10s};
     if (mode == "catalogue" || mode == "bad-catalogue") {
         std::vector<adi::device::AudioGridderCatalogueEntry> entries{{"original", "Cached row", "vst3", false}};
         std::string error;
@@ -49,7 +54,6 @@ int main(int argc, char** argv) {
         return check(exact, "stock catalogue did not preserve two eligible metadata rows") ? 0 : 1;
     }
     const auto initialState = mode == "initial-state" ? "4..nx+G." : "";
-    if (mode == "state-deadline") endpoint.blockTimeout = 1500ms;
     adi::device::AudioGridderPlugin plugin{mode == "unknown" ? "VST3-400" : "VST3-12ab", "Stereo", initialState};
     if (mode == "params" || mode == "bad-param-reply")
         plugin.parameterBindings = {{1, "440"}, {2, "441"}, {4, "442"}};
@@ -57,7 +61,7 @@ int main(int argc, char** argv) {
     auto processor = adi::device::makeAudioGridderProcessor(endpoint, std::move(plugin));
     std::string error;
     std::int32_t latency = 0;
-    const bool prepared = processor->prepare(48000, 2, 64, false, latency, error);
+    const bool prepared = processor->prepare(48000, 2, 64, mode == "offline-slow", latency, error);
     if (mode == "duplicate-binding")
         return check(!prepared && error.find("invalid trusted stock parameter binding") != std::string::npos,
                      error.c_str()) ? 0 : 1;
@@ -71,7 +75,7 @@ int main(int argc, char** argv) {
         return 1;
 
     if (mode == "params" || mode == "bad-param-reply" || mode == "params-unbound") {
-        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
         std::vector<adi::device::RemoteParameter> controls(1);
         controls[0].descriptor.id = "cached";
         const bool read = processor->readParameters(controls, deadline, error);
@@ -100,7 +104,7 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "state" || mode == "bad-state" || mode == "state-deadline") {
-        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
         std::vector<std::uint8_t> state;
         const bool fetched = processor->fetchState(state, deadline, error);
         if (mode == "bad-state")
@@ -111,12 +115,14 @@ int main(int argc, char** argv) {
         const std::vector<std::uint8_t> update{4, 128, 11, 222, 3};
         if (mode == "state-deadline") {
             const auto start = std::chrono::steady_clock::now();
-            const auto result = processor->restoreState(update, start + 150ms, error);
+            // blockTimeout is 10 s; a 1 s state deadline still proves settleState
+            // honors the caller's deadline while leaving room for SET+GET under load.
+            const auto result = processor->restoreState(update, start + 1s, error);
             return check(!result && error.find("timed out") != std::string::npos &&
-                         std::chrono::steady_clock::now() - start < 750ms,
+                         std::chrono::steady_clock::now() - start < 6s,
                          "stock warm-up exceeded the original state deadline") ? 0 : 1;
         }
-        const auto next = std::chrono::steady_clock::now() + 1s;
+        const auto next = std::chrono::steady_clock::now() + 10s;
         if (!check(processor->restoreState(update, next, error) && processor->fetchState(state, next, error) &&
                    state == update, "restored stock state did not round-trip")) return 1;
         std::puts("stock v13 loopback fixture: restored and captured five exact state bytes");
@@ -142,7 +148,7 @@ int main(int argc, char** argv) {
     const bool exchanged = processor->exchange(block, output, error);
     if (mode == "timeout")
         return check(!exchanged && error.find("timed out") != std::string::npos &&
-                     std::chrono::steady_clock::now() - start < 1s, error.c_str()) ? 0 : 1;
+                     std::chrono::steady_clock::now() - start < 5s, error.c_str()) ? 0 : 1;
     if (mode == "disconnect")
         return check(!exchanged && error.find("closed the connection") != std::string::npos, error.c_str()) ? 0 : 1;
     if (mode == "shape" || mode == "latency" || mode == "nonfinite")

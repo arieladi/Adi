@@ -46,6 +46,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     bool returnToDefault();
     // The parameter's automation commands, from the control or its labels.
     void mouseDown(const juce::MouseEvent &) override;
+    void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
     juce::PopupMenu menuItems();
@@ -64,6 +65,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
                         juce::String readout = {}, std::function<void()> choose = {});
 
   private:
+    bool pressMoved_ = false; // a press on the control has moved past the shared drag threshold
     bool gesture(engine::ParamEventKind, double);
     bool setOnce(double);
     void openValueEntry(juce::juce_wchar);
@@ -146,7 +148,7 @@ class SampleTile final : public juce::Component,
     enum class State { Empty, Loaded, Missing };
     State state() const noexcept { return state_; }
     const juce::String &fileName() const noexcept { return fileName_; }
-    std::size_t colorCabSize() const noexcept;
+    dsp::ColorCabOptions colorCabOptions() const noexcept;
     juce::Rectangle<int> fileNameBounds() const noexcept;
     juce::Rectangle<int> waveformBounds() const noexcept;
     juce::TextButton clear{"Clear"};
@@ -158,6 +160,7 @@ class SampleTile final : public juce::Component,
     const std::int64_t device;
     std::int32_t slot;
     juce::String slotName;
+    juce::String displayCaption;
 
   private:
     void choose(const DeclaredSlot &);
@@ -170,7 +173,12 @@ class SampleTile final : public juce::Component,
     bool dropPreview_ = false;
     bool cardCompact_ = false;
     std::optional<CardPlayback> cardPlayback_;
-    struct TrimDrag { std::string parameter; double initial; int origin; };
+    struct TrimDrag {
+        std::string parameter;
+        double initial;
+        int origin;
+        bool began = false;
+    };
     std::optional<TrimDrag> trimDrag_;
     std::shared_ptr<const engine::SampleSlotNode> presented_;
     juce::String fileName_;
@@ -291,7 +299,8 @@ class DevicePanelView final : public juce::Component,
     std::string_view parameterPageUnavailableReason() const;
     // A built-in's [adi.sample] slot tile beside its controls, initially on the first slot declared.
     std::unique_ptr<SampleTile> sample;
-    juce::ComboBox *colorCabSizeControl() noexcept;
+    juce::TextButton *colorCabSizeButton(std::size_t taps) noexcept;
+    juce::Slider *colorCabDesignControl(std::size_t index) noexcept;
     const juce::Label *colorCabBuildStatus() const noexcept;
     bool sampleSlotsRead_ = false;
     static constexpr int kTileWidth = 96;
@@ -323,7 +332,7 @@ class DevicePanelView final : public juce::Component,
     void queueConfigureTouch(const DevicePanelData &);
     void applyConfigureTouches();
     bool beginParameterReorder(const std::string &parameter);
-    void endParameterReorder(const std::string &parameter, juce::Point<int> position, int distance, bool labelClick);
+    void endParameterReorder(const std::string &parameter, juce::Point<int> position, bool click, bool labelClick);
     bool panelTargetCurrent(const DevicePanelData &);
     void chooseLastTouch(const DevicePanelData &, bool showAutomation);
     bool canHotSwap() const;
@@ -352,7 +361,9 @@ class DevicePanelView final : public juce::Component,
     std::unique_ptr<ColorCabControls> colorCab_;
     void makeColorCabControls();
     void refreshColorCabControls();
-    void placeColorCabControls(juce::Rectangle<int> size, juce::Rectangle<int> status);
+    void placeColorCabControls(juce::Rectangle<int> sizes, juce::Rectangle<int> design, juce::Rectangle<int> status);
+    void showColorCabControls(bool);
+    void submitColorCabOptions(dsp::ColorCabOptions);
     bool playbackProblemPresented_ = false;
     bool textInteraction_ = false, menuInteraction_ = false;
     std::uint64_t menuEpoch_ = 0;
@@ -377,6 +388,7 @@ class DevicePanelView final : public juce::Component,
     std::vector<DevicePanelData> draggedDevices_;
     bool selectOnRelease_ = false;
     bool startedDeviceDrag_ = false;
+    bool pressMoved_ = false; // the press has moved past the shared drag threshold (movedPastSlop)
     bool foldSwitchClick_ = false;
     std::uint64_t dragEpoch_ = 0;
     std::string editingParameter_;
@@ -410,6 +422,10 @@ class DevicePanelView final : public juce::Component,
     int builtinCardWidth(int height) const noexcept;
     bool layoutBuiltinCard(bool folded);
     bool paintBuiltinCard(juce::Graphics &);
+    // A folded built-in card's bar: the card's own fill and border, the border brighter when the
+    // card is selected or has the focus. Gives the colour for its name, or nothing when the device
+    // is no folded built-in card.
+    std::optional<juce::Colour> paintFoldedBuiltinCard(juce::Graphics &);
     void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
     bool pressBuiltinGraph(juce::Point<float>);
     bool dragBuiltinGraph(juce::Point<float>);
@@ -551,7 +567,7 @@ class DeviceChainStrip final : public juce::Component,
     std::function<bool(std::int64_t device, std::int32_t slot, const std::string &path)> assignSample;
     std::function<bool(std::int64_t device, std::int32_t slot)> clearSample;
     // SC-484: a non-automatable design choice and the owner's worker status.
-    std::function<bool(const DevicePanelData &, std::size_t taps)> resizeColorCab;
+    std::function<bool(const DevicePanelData &, dsp::ColorCabOptions)> rebuildColorCab;
     std::function<bool(std::int64_t device)> colorCabBuilding;
     std::function<void(const std::filesystem::path &)> revealSample;
     std::vector<std::unique_ptr<DevicePanelView>> panels;
@@ -602,16 +618,23 @@ class DeviceChainStrip final : public juce::Component,
     std::uint64_t frameEpoch_ = 0;
     friend class DevicePanelView;
 };
-// The strip's top edge: drag it up to grow the strip (ADR-0184), never below its floor.
+// The strip's top edge: drag it up to grow the strip (ADR-0184), never below its floor. Dragged to
+// the very bottom of the window it closes the Device View when the mouse is let go, its height kept,
+// as Live's detail view closes (manual 8). With the Clip View closed it is the edge between the
+// Arrangement and the detail views, and a double-click closes them (the director's Mac test of
+// 4 December; ClipViewResizer opens them again).
 class DockResizer final : public juce::Component {
   public:
     explicit DockResizer(AdiRootComponent &);
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
 
   private:
     AdiRootComponent &root;
     int start = 0;
+    // held: a left press on the docked view's edge; moved: past the shared slop (movedPastSlop).
+    bool closing = false, held = false, moved = false;
 };
 } // namespace adi::ui

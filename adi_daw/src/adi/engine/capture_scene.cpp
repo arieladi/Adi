@@ -140,7 +140,7 @@ CaptureInsertedScene prepareCaptureAndInsertScene(Store& store, const SceneCaptu
         if (!result.source.alive() || result.sourceSequence != snapshot.publishedSequence ||
             head != snapshot.publishedHead)
             throw std::runtime_error("Session graph and current project head differ");
-        if (const auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
+        if (const auto problem = store.essentialExtensionProblem(kPlaybackSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
 
         result.scene = RowIds(db).next("scenes");

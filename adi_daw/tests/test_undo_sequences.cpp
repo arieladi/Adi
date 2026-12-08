@@ -342,9 +342,17 @@ void sessionLayerStaysOutside() {
     auto unexpected = net.touched();
     // Deleting a track discards its ephemeral manual Arm override. The same
     // cleanup runs when a track creation is undone or a deletion is redone.
-    unexpected.erase("Undo of track.create -> session_state");
-    unexpected.erase("track.delete -> session_state");
-    unexpected.erase("Redo of track.delete -> session_state");
+    // Excuse those three phases only for that statement, not for the table:
+    // any other read or write they make is still checked.
+    const char* const armCleanup[] = {"Undo of track.create", "track.delete", "Redo of track.delete"};
+    for (const auto* phase : armCleanup) {
+        unexpected.erase(std::string(phase) + " -> session_state");
+        auto touches = net.touches(phase);
+        touches.erase("delete session_state");
+        touches.erase("read session_state key");
+        check(touches.empty(), std::string(phase) + " touches the session layer only with the Arm cleanup");
+        for (const auto& what : touches) std::printf("        %s: %s\n", phase, what.c_str());
+    }
     check(unexpected.empty(), "the watched edits avoid session state apart from deleted tracks' Arm cleanup");
     for (const auto& who : unexpected) std::printf("        touched: %s\n", who.c_str());
 }

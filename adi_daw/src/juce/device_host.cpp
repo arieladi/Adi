@@ -79,14 +79,14 @@ void DeviceHost::attachHost(engine::GraphHost& host, RebuildSpec spec) {
     coalescer_.attach(host);
 }
 
-bool DeviceHost::rebuildNow() {
+bool DeviceHost::rebuildNow(const std::function<bool()>& publishGuard) {
     lastError_.clear();
     if (host_ == nullptr) { lastError_ = "no host attached"; return false; }
     if (!spec_.model)     { lastError_ = "no model supplier"; return false; }
 
     const rows::Model* model = spec_.model();
     if (model == nullptr) { lastError_ = "no model"; return false; }
-    return rebuildModel(*model, spec_.nodePreparation);
+    return rebuildModel(*model, spec_.nodePreparation, publishGuard);
 }
 
 bool DeviceHost::publishDeviceKeys(const rows::Model& model, std::function<const rows::Model*()> current) {
@@ -107,7 +107,8 @@ bool DeviceHost::publishSources(const rows::Model& model, engine::SourceFn sourc
     return false;
 }
 
-bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolicy preparation) {
+bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolicy preparation,
+                              const std::function<bool()>& publishGuard) {
     lastError_.clear();
     if (!host_) { lastError_ = "no host attached"; return false; }
     engine::RealizeOptions opts;
@@ -115,6 +116,7 @@ bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolic
     opts.channels = spec_.channels;
     opts.devicesFor = spec_.devicesFor ? spec_.devicesFor : chainSupplier();
     opts.sourcesFor = spec_.sourcesFor;
+    opts.trackInputMonitorFor = spec_.trackInputMonitorFor;
     opts.tapFor = spec_.tapFor;
     opts.keyTapFor = spec_.keyTapFor;
     opts.keyDeviceFor = spec_.keyDeviceFor;
@@ -124,8 +126,13 @@ bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolic
     opts.eventSourceFor = spec_.eventSourceFor;
     opts.fixedLatencyFor = spec_.fixedLatencyFor;
 
-    if (!host_->rebuild(model, opts, spec_.sampleRate, spec_.maxFrames, spec_.transformPlan,
-                        spec_.transportState, preparation)) {
+    auto ready = host_->prepare(model, opts, spec_.sampleRate, spec_.maxFrames, spec_.transformPlan,
+                               spec_.transportState, preparation);
+    if (ready.graph && publishGuard && !publishGuard()) {
+        lastError_ = "external tempo preparation became stale before graph publication";
+        return false;
+    }
+    if (!ready.graph || !host_->publish(*ready.graph)) {
         lastError_ = host_->error();
         return false;
     }

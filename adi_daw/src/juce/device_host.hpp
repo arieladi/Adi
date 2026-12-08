@@ -100,6 +100,7 @@ public:
         engine::DeviceChainFn devicesFor;
         /// What pushes into a track's junction (ADR-0122). Unset, nothing.
         engine::SourceFn sourcesFor;
+        std::function<engine::Node*(std::int64_t)> trackInputMonitorFor;
         /// ADR-0203 d3: where a send leaves its track, the node it plays
         /// through, and what it passes after that (a summing group's channel
         /// half). Unset, every tap is the tail, and no send is made.
@@ -133,7 +134,7 @@ public:
     /// The caller uses this for the FIRST graph — there is nothing to detect
     /// before a session has a graph at all — and after a model edit. `tick`
     /// uses it for a shape report. Message thread.
-    bool rebuildNow();
+    bool rebuildNow(const std::function<bool()>& publishGuard = {});
     // A rewired auxiliary bus reuses the current source readers, bindings and
     // prepared DSP. Keep the new model supplier for subsequent shape reports.
     bool publishDeviceKeys(const rows::Model& model, std::function<const rows::Model*()> current);
@@ -211,7 +212,7 @@ private:
 
     engine::GraphHost* host_ = nullptr;
     RebuildSpec spec_;
-    bool rebuildModel(const rows::Model&, engine::NodePreparePolicy);
+    bool rebuildModel(const rows::Model&, engine::NodePreparePolicy, const std::function<bool()>& publishGuard = {});
     Stats stats_;
     std::string lastError_;
 };

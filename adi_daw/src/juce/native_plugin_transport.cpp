@@ -90,6 +90,8 @@ struct NativePluginProcessor::Connection {
     bool active = false;
     std::uint32_t channels = 0, frames = 0;
     std::uint64_t sequence = 0;
+    // The endpoint's realtime timeout, or the offline ceiling for an offline preparation.
+    std::chrono::milliseconds blockTimeout{};
     std::vector<std::byte> reply;
 
     Connection(NativePluginEndpoint server, NativePlugin target)
@@ -140,7 +142,7 @@ struct NativePluginProcessor::Connection {
             error = "native audio stream is closed or block shape is invalid";
             return fail(error);
         }
-        const auto deadline = Clock::now() + endpoint.blockTimeout;
+        const auto deadline = Clock::now() + blockTimeout;
         blockWire::Block block;
         block.sequence = sequence;
         block.channels = plugin.instrument ? 0u : channels;
@@ -215,6 +217,8 @@ bool NativePluginProcessor::prepare(double sampleRate, std::int32_t channels, st
     connection.channels = hello.channels;
     connection.frames = hello.frames;
     connection.sequence = 0;
+    connection.blockTimeout = offline ? std::max(connection.endpoint.blockTimeout, kRemoteOfflineBlockTimeout)
+                                      : connection.endpoint.blockTimeout;
     connection.active = true;
     pluginLatency = connection.ready.pluginLatency;
     return true;

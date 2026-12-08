@@ -37,21 +37,28 @@ double value(const DevicePanelData &device, std::string_view id, double fallback
     return item && !item->missing ? item->playing : fallback;
 }
 std::string_view numericId(int index) noexcept {
+    struct Digits {
+        std::array<char, 5> text{};
+        std::size_t length = 0;
+    };
     static const auto digits = [] {
-        std::array<std::array<char, 5>, 1024> result{};
+        std::array<Digits, 1024> result{};
         for (std::size_t id = 0; id < result.size(); ++id) {
             auto valueToWrite = id;
-            std::size_t count = 0;
+            auto &entry = result[id];
             do {
-                result[id][count++] = static_cast<char>('0' + valueToWrite % 10);
+                entry.text[entry.length++] = static_cast<char>('0' + valueToWrite % 10);
                 valueToWrite /= 10;
             } while (valueToWrite);
-            std::reverse(result[id].begin(), result[id].begin() + static_cast<std::ptrdiff_t>(count));
+            std::reverse(entry.text.begin(), entry.text.begin() + static_cast<std::ptrdiff_t>(entry.length));
         }
         return result;
     }();
+    // Keep the length explicit: the old C-string view made GCC 15 prove a NUL
+    // terminator for every inlined caller of this bounded decimal table.
     return index >= 0 && static_cast<std::size_t>(index) < digits.size()
-        ? std::string_view(digits[static_cast<std::size_t>(index)].data()) : std::string_view();
+        ? std::string_view(digits[static_cast<std::size_t>(index)].text.data(),
+                           digits[static_cast<std::size_t>(index)].length) : std::string_view();
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
@@ -68,6 +75,7 @@ using builtin_card::Handle;
 
 const juce::Colour cardInk{0xffebeef4}, cardDim{0xffa8afbd}, cardOrange{0xffffab40}, cardBlue{0xff4dbfe3};
 const juce::Colour cardBorder{0xff3c3e46}, cardWell{0xff16171b};
+const juce::Colour cardTop{0xff2b2c31}, cardBottom{0xff1a1b20};
 juce::String cardString(std::string_view text) {
     return text.empty() ? juce::String{} : juce::String::fromUTF8(text.data(), static_cast<int>(text.size()));
 }
@@ -279,8 +287,11 @@ void ParameterControl::paintCardControl(juce::Graphics &graphics) {
     knob(graphics, dial.toFloat(), static_cast<float>(std::clamp(record->playing, 0., 1.)), visual.tint, hero, opacity);
     graphics.setColour(cardInk.withAlpha(opacity));
     graphics.setFont(look::font(hero ? std::clamp(static_cast<float>(dial.getHeight()) * .20f, 11.f, 18.f) : tight ? 8.5f : 10.f, true));
-    graphics.drawFittedText(readout, readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 0, 0),
-                            juce::Justification::centred, 1, .5f);
+    const auto textBounds = readoutArea.reduced(inside ? readoutArea.getWidth() / 8 : 1, 0);
+    // JUCE's fitting limits glyph compression but does not clip to the text bounds.
+    // Character readouts remain inside their own cell even at the minimum card height.
+    if (graphics.reduceClipRegion(textBounds))
+        graphics.drawFittedText(readout, textBounds, juce::Justification::centred, 1, .5f);
 }
 
 struct DevicePanelView::BuiltinCard {
@@ -428,7 +439,8 @@ bool DevicePanelView::layoutBuiltinCard(bool folded) {
             sample->setCardPresentation(data->uid == "org.adidaw.builtin.sampler");
         }
     }
-    placeColorCabControls(place(body, builtin_card::color_cab_card::sizeChooser),
+    placeColorCabControls(place(body, builtin_card::color_cab_card::sizeButtons),
+                          place(body, builtin_card::color_cab_card::designControls),
                           place(body, builtin_card::color_cab_card::buildStatus));
     for (std::size_t selectorIndex = 0; selectorIndex < card.selectors.size(); ++selectorIndex) {
         auto &buttons = card.selectors[selectorIndex];
@@ -566,12 +578,20 @@ void paintCurve(juce::Graphics &graphics, juce::Rectangle<float> graph, std::spa
 }
 } // namespace
 
+std::optional<juce::Colour> DevicePanelView::paintFoldedBuiltinCard(juce::Graphics &graphics) {
+    if (!builtinCardView() || !data || !strip.folded(id)) return std::nullopt;
+    const auto bounds = getLocalBounds().toFloat().reduced(.5f);
+    graphics.setGradientFill(juce::ColourGradient(cardTop, bounds.getTopLeft(), cardBottom, bounds.getBottomLeft(), false));
+    graphics.fillRoundedRectangle(bounds, 6.f);
+    graphics.setColour(strip.selectionActsOn(id) || hasKeyboardFocus(true) ? cardBorder.brighter(.35f) : cardBorder);
+    graphics.drawRoundedRectangle(bounds, 6.f, 1.f);
+    return cardInk;
+}
 bool DevicePanelView::paintBuiltinCard(juce::Graphics &graphics) {
     if (!builtinCardView() || !data || strip.folded(id)) return false;
     const auto &card = *builtinCard_;
     const auto bounds = getLocalBounds().toFloat().reduced(.5f);
-    graphics.setGradientFill(juce::ColourGradient(juce::Colour(0xff2b2c31), bounds.getTopLeft(),
-                                                  juce::Colour(0xff1a1b20), bounds.getBottomLeft(), false));
+    graphics.setGradientFill(juce::ColourGradient(cardTop, bounds.getTopLeft(), cardBottom, bounds.getBottomLeft(), false));
     graphics.fillRoundedRectangle(bounds, 6.f);
     const auto titleBounds = bounds.withHeight(static_cast<float>(kTitleHeight));
     graphics.setGradientFill(juce::ColourGradient(juce::Colour(0xff3a3c43), titleBounds.getTopLeft(),

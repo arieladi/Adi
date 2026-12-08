@@ -24,14 +24,13 @@ static_assert(std::atomic<std::int32_t>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 
-constexpr auto kControlTimeout = std::chrono::milliseconds(500);
-
 enum class ControlKind { FetchState, RestoreState, ReadParameters, SetParameter };
 
 struct ControlRequest {
-    explicit ControlRequest(ControlKind requested) : kind(requested) {}
+    ControlRequest(ControlKind requested, std::chrono::milliseconds allowed) : kind(requested), timeout(allowed) {}
     const ControlKind kind;
-    const RemoteProcessor::StateDeadline deadline = std::chrono::steady_clock::now() + kControlTimeout;
+    const std::chrono::milliseconds timeout;
+    const RemoteProcessor::StateDeadline deadline = std::chrono::steady_clock::now() + timeout;
     std::vector<std::uint8_t> bytes;
     std::vector<RemoteParameter> parameters;
     std::uint32_t selector = 0;
@@ -165,8 +164,11 @@ struct RemoteDevice::Pipeline {
         started.wait(false, std::memory_order_acquire);
     }
 
-    bool requestState(bool restoring, std::vector<std::uint8_t>& bytes, std::string& error) {
-        const auto request = std::make_shared<ControlRequest>(restoring ? ControlKind::RestoreState : ControlKind::FetchState);
+    // A capture is timed by the size of the last confirmed state, a restore by its own bytes.
+    bool requestState(bool restoring, std::vector<std::uint8_t>& bytes, std::size_t expectedBytes, std::string& error) {
+        const auto request = std::make_shared<ControlRequest>(
+            restoring ? ControlKind::RestoreState : ControlKind::FetchState,
+            remoteStateTimeout(restoring ? bytes.size() : expectedBytes));
         if (restoring) request->bytes = bytes;
         if (!requestControl(request, error)) return false;
         if (!restoring) bytes = std::move(request->bytes);
@@ -174,14 +176,14 @@ struct RemoteDevice::Pipeline {
     }
 
     bool requestParameters(std::vector<RemoteParameter>& parameters, std::string& error) {
-        const auto request = std::make_shared<ControlRequest>(ControlKind::ReadParameters);
+        const auto request = std::make_shared<ControlRequest>(ControlKind::ReadParameters, remoteStateTimeout(0));
         if (!requestControl(request, error)) return false;
         parameters = std::move(request->parameters);
         return true;
     }
 
     bool requestParameter(std::uint32_t selector, double normalized, double& applied, std::string& error) {
-        const auto request = std::make_shared<ControlRequest>(ControlKind::SetParameter);
+        const auto request = std::make_shared<ControlRequest>(ControlKind::SetParameter, kRemoteParameterTimeout);
         request->selector = selector;
         request->normalized = normalized;
         if (!requestControl(request, error)) return false;
@@ -203,7 +205,8 @@ struct RemoteDevice::Pipeline {
             controlWaiting.store(true, std::memory_order_release);
         }
         if (completion.wait_until(request->deadline) != std::future_status::ready) {
-            error = "the server did not answer the control request within 500 ms";
+            error = "the server did not answer the control request within " +
+                    std::to_string(request->timeout.count()) + " ms";
             return false;
         }
         if (!completion.get()) {
@@ -535,7 +538,7 @@ std::vector<std::uint8_t> RemoteDevice::saveState(const std::string& role) const
     if (audio::onAudioThread || role != "chunk" || !processor_ || !processor_->supportsState()) return {};
     std::vector<std::uint8_t> bytes;
     std::string error;
-    if (!pipeline_ || !loaded() || !pipeline_->requestState(false, bytes, error) || bytes.empty()) {
+    if (!pipeline_ || !loaded() || !pipeline_->requestState(false, bytes, confirmedState_.size(), error) || bytes.empty()) {
         captureIssue_ = issuePrefix_ + "saved state is stale";
         if (!error.empty()) captureIssue_ += " (" + error + ")";
         return {};
@@ -553,7 +556,7 @@ bool RemoteDevice::loadState(const std::string& role, const std::vector<std::uin
     }
     auto staged = bytes;
     std::string error;
-    if (pipeline_ && loaded() && !pipeline_->requestState(true, staged, error)) {
+    if (pipeline_ && loaded() && !pipeline_->requestState(true, staged, staged.size(), error)) {
         stateIssue_ = issuePrefix_ + "the remote connection could not restore saved state";
         if (!error.empty()) stateIssue_ += " (" + error + ")";
         return false;
@@ -586,7 +589,7 @@ void RemoteDevice::prepare(double sampleRate, std::int32_t maxFrames) {
         if (!next->workerFailed.load(std::memory_order_acquire)) {
             if (!confirmedState_.empty()) {
                 std::string error;
-                if (!next->requestState(true, confirmedState_, error)) {
+                if (!next->requestState(true, confirmedState_, confirmedState_.size(), error)) {
                     stateIssue_ = issuePrefix_ + "the remote connection could not reapply saved state";
                     if (!error.empty()) stateIssue_ += " (" + error + ")";
                 } else {

@@ -99,6 +99,27 @@ void testDefaultRouting() {
           "and the plan says the route came from the rule, not a row");
 }
 
+void testTrackOutputModes() {
+    section("SC-277 -- output modes suppress only their outgoing audio paths");
+    using rows::TrackAudioOutputMode;
+    rows::Model model;
+    model.tracks = {track(1, "master", "Main"), track(2, "group", "Group"),
+                    track(3, "audio", "Explicit"), track(4, "return", "Return"),
+                    track(5, "audio", "Grouped", 2)};
+    model.routing = {route(1, 3, 1), route(2, 3, 4, "send"),
+                     route(3, 5, 4, "send"), route(4, 3, 5, "sidechain")};
+    model.tracks[2].audioOutputMode = TrackAudioOutputMode::NoOutput;
+    model.tracks[4].audioOutputMode = TrackAudioOutputMode::SendsOnly;
+
+    const auto plan = planGraph(model);
+    check(plan.problems.empty(), "output modes produce a valid topology");
+    check(!hasEdge(plan, 3, 1) && !hasEdge(plan, 3, 4) && hasEdge(plan, 3, 5, Bus::Sidechain),
+          "No Output removes explicit main and send edges while keeping the sidechain");
+    check(!hasEdge(plan, 5, 2) && hasEdge(plan, 5, 4),
+          "Sends Only removes the implicit parent route while retaining the send");
+    check(hasEdge(plan, 4, 1) && hasEdge(plan, 2, 1), "unrelated tracks still route to Main");
+}
+
 void testGroupsAutoRoute() {
     section("ADR-0044 -- children route into their group, and it into the master");
 
@@ -527,6 +548,7 @@ int main() {
     try {
         testDefaultRouting();
         testGroupsAutoRoute();
+        testTrackOutputModes();
         testUserRoutingWins();
         testASendIsPlanned();
         testASendThatCannotPlayIsRefusedByRow();

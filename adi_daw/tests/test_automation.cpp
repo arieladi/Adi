@@ -29,16 +29,10 @@ namespace {
 std::atomic<long> allocations{0};
 std::atomic<bool> counting{false};
 }  // namespace
-void* operator new(std::size_t n) {
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (counting.load(std::memory_order_relaxed)) allocations.fetch_add(1, std::memory_order_relaxed);
-    if (void* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
 }
-void* operator new[](std::size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 using namespace adi;

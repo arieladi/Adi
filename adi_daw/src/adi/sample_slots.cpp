@@ -46,7 +46,7 @@ void requireEditableInstrumentTrack(SQLite::Database& db, std::int64_t track) {
 struct SavedSampleState {
     Payload value;
     std::string hint;
-    std::size_t size;
+    dsp::ColorCabOptions options;
 };
 std::optional<SavedSampleState> colorCabState(const Store& store,std::int64_t deviceId) {
     SQLite::Statement row(store.db(),"SELECT state_hash,format_hint FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
@@ -59,16 +59,16 @@ std::optional<SavedSampleState> colorCabState(const Store& store,std::int64_t de
     const auto info=device::inspectBuiltinSample(value);
     if(info.uid!=colorCabUid || info.slot!=1)throw std::runtime_error("Color Cab sample state does not match the device.");
     const auto hint=row.getColumn(1).getString();
-    return SavedSampleState{std::move(value),hint.empty()?std::string(sampleStateHint):hint,info.colorCabSize};
+    return SavedSampleState{std::move(value),hint.empty()?std::string(sampleStateHint):hint,info.colorCabOptions};
 }
-std::size_t colorCabSizeForReplacement(const Store& store,std::int64_t deviceId) {
+dsp::ColorCabOptions colorCabOptionsForReplacement(const Store& store,std::int64_t deviceId) {
     try {
-        if (const auto saved = colorCabState(store, deviceId)) return saved->size;
+        if (const auto saved = colorCabState(store, deviceId)) return saved->options;
     } catch (const std::runtime_error&) {
         // Clearing or replacing a damaged colour is also how a project recovers it.
     } catch (const Payload::exception&) {
     }
-    return device::kColorCabDefaultSize;
+    return {};
 }
 void addState(PreparedSampleAssignment& prepared,const Payload& state,std::string_view hint=sampleStateHint) {
     auto bytes=Payload::to_cbor(state);const auto hash=media::blake3Bytes(std::as_bytes(std::span(bytes)));
@@ -90,9 +90,8 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
         const auto uid=stagedUid.empty()?sampleDeviceUid(store,deviceId):std::string(stagedUid);
         checkSlot(uid,slot);result.sourceFile=media::pathUtf8(store.path());
         result.options.expectHead.emplace(OpJournal(store).headSeq());
-        Payload state=device::emptyBuiltinSample(uid,slot);
-        const auto size=uid==colorCabUid?colorCabSizeForReplacement(store,deviceId):device::kColorCabDefaultSize;
-        if(size!=device::kColorCabDefaultSize)state["colorCabSize"]=size;
+        const auto options = uid == colorCabUid ? colorCabOptionsForReplacement(store, deviceId) : dsp::ColorCabOptions{};
+        auto state = device::emptyBuiltinSample(uid, slot, options);
         if(file) {
             RowIds ids(db);
             OpRequest import;const auto imported=media::prepareImport(store,*file,ids.next("media_files"),utc,import,cache);
@@ -107,7 +106,7 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
             if(!import.opType.empty())result.requests.push_back(std::move(import));
             const auto source=file->is_absolute()?*file:media::projectFolder(store)/ *file;
             const auto playable=cache?cache->playable(source):source;
-            try {state=device::captureBuiltinSample(uid,slot,source,playable,rate,size);}
+            try {state=device::captureBuiltinSample(uid,slot,source,playable,rate,options);}
             catch(...){if(cache)cache->release(playable);throw;}
             if(cache)cache->release(playable);
             // The import and decode must describe the SAME content even if a
@@ -139,7 +138,7 @@ PreparedSampleAssignment prepareSampleAssignment(Store& store,std::int64_t devic
     return prepare(store,device,slot,&path,rate,utc,cache,expectedHash);
 }
 PreparedSampleAssignment prepareSampleClear(Store& store,std::int64_t device,std::int32_t slot){return prepare(store,device,slot,nullptr,48000,0,nullptr);}
-PreparedSampleAssignment prepareColorCabSize(Store& store,std::int64_t deviceId,std::size_t size,double rate) {
+PreparedSampleAssignment prepareColorCabDesign(Store& store,std::int64_t deviceId,dsp::ColorCabOptions options,double rate) {
     PreparedSampleAssignment result;result.deviceId=deviceId;
     try {
         if(audio::onAudioThread)throw std::runtime_error("sample assignment belongs off the audio thread");
@@ -147,17 +146,21 @@ PreparedSampleAssignment prepareColorCabSize(Store& store,std::int64_t deviceId,
         auto& db=store.db();std::optional<SQLite::Transaction> read;
         if(sqlite3_get_autocommit(db.getHandle())!=0)read.emplace(db,SQLite::TransactionBehavior::DEFERRED);
         const auto uid=sampleDeviceUid(store,deviceId);
-        if(uid!=colorCabUid)throw std::runtime_error("Size applies to Color Cab.");
+        if(uid!=colorCabUid)throw std::runtime_error("These design settings apply to Color Cab.");
         checkSlot(uid,1);
         result.sourceFile=media::pathUtf8(store.path());
         result.options.expectHead.emplace(OpJournal(store).headSeq());
         auto saved=colorCabState(store,deviceId);
         auto state=saved?std::move(saved->value):device::emptyBuiltinSample(uid,1);
-        if((saved?saved->size:device::kColorCabDefaultSize)!=size) {
-            if(!saved)addState(result,state);
-            addState(result,device::resizeColorCabSample(std::move(state),size,rate),
+        const auto previous = saved ? saved->options : dsp::ColorCabOptions{};
+        if (options != previous) {
+            if (!saved) addState(result,state);
+            addState(result,device::rebuildColorCabSample(std::move(state),options,rate),
                      saved?std::string_view(saved->hint):sampleStateHint);
-            for(auto& request:result.requests)request.label="Change Color Cab Size";
+            auto sizeOnly = previous;
+            sizeOnly.size = options.size;
+            for (auto& request : result.requests)
+                request.label = options == sizeOnly ? "Change Color Cab Size" : "Change Color Cab Design";
         }
         result.ok=true;
     } catch(const std::exception& e) {result.error=e.what();}

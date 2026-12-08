@@ -432,6 +432,16 @@ public:
     /// future. Up to 4096 boundaries are retained in memory, never in the file.
     bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
                             const std::function<bool()>& publishGuard = {});
+    /// Serialized Link owner. Poll the same serial until its source pages can
+    /// be published. Disk reads and page waits run on a worker. False leaves
+    /// the current graph active. The worker gets its own copy of sourceCurrent
+    /// and calls it on its own thread after this call returns, so it must be
+    /// thread-safe and must own everything it reads. Only the owner uses
+    /// publishGuard and only during this call.
+    bool pollExternalTempo(const Store&, std::optional<double> bpm, std::int64_t tick, bool reset,
+                           std::uint64_t serial, const std::function<bool()>& publishGuard,
+                           const std::function<bool()>& sourceCurrent);
+    void cancelExternalTempo(std::uint64_t serial) noexcept;
     /// Owner-only committed launch at a future Global grid boundary. Stages
     /// the scene and its private meter/tempo on one prepared graph. The
     /// committed boundary cannot be canceled by an ordinary launch gesture.
@@ -621,6 +631,12 @@ public:
                (resolveTrackArm(manualTrackArms_, track.id, track.recordArmed) ||
                 (selectionArmedTrack_ != 0 && track.id == selectionArmedTrack_));
     }
+    /// The one rule for which tracks an input monitor may serve. The live Link
+    /// worker's candidate and prepareInputMonitors must agree on it.
+    [[nodiscard]] bool inputMonitorEligible(const rows::Track& track) const {
+        return track.kind == "audio" && !track.frozen && !frozenSources_.contains(track.id) &&
+               !frozenGroupChildren_.contains(track.id);
+    }
     // Message/offline driver inspection. Pointer valid until the next rebuild.
     [[nodiscard]] ClipPlayback* clips() noexcept { if(auto* value=gestureClips(gestureRuntime_))return value;return clips_.get(); }
     [[nodiscard]] MidiClips* midiClips() noexcept { if(auto* value=gestureMidi(gestureRuntime_))return value;return midi_.get(); }
@@ -788,7 +804,7 @@ private:
         [[nodiscard]] double quartersAt(std::int64_t sample) const noexcept;
         [[nodiscard]] DeviceTransport deviceAt(std::int64_t sample) const noexcept;
         [[nodiscard]] const TransportInfo* beginBlock()const noexcept override;
-        [[nodiscard]] Node* inputMonitorSource(std::int64_t track) const noexcept;
+        [[nodiscard]] Node* inputMonitorSource(std::int64_t track, bool hardware) const noexcept;
         [[nodiscard]] LaunchBlock launchBlock(std::int32_t frames) const noexcept;
     };
     void prepareSourceReadiness(TimingView&, const ClipPlayback&);
@@ -837,6 +853,14 @@ private:
     std::optional<std::int64_t> primeExternalAt_; // owner-only candidate readiness anchor
     bool primeExternalFollowDriver_ = false;
     const std::function<bool()>* externalPublishGuard_ = nullptr; // synchronous owner call only
+    struct LiveTempoPrime;
+    std::unique_ptr<LiveTempoPrime> liveTempoPrime_;
+    std::uint64_t polledTempoSerial_ = 0;
+    const std::function<bool()>* externalSourceGuard_ = nullptr;
+    const char* primeExternalSources(ClipPlayback&, const TimingView&, std::int64_t,
+                                     bool followDriver, std::optional<DriverClock>&,
+                                     std::chrono::milliseconds, const std::function<bool()>&) const;
+    std::shared_ptr<ClipPlayback> pollExternalSources(const std::shared_ptr<const TimingView>&);
     void publishDriverClock() noexcept; // single audio driver only
     void primeWhilePlaying(ClipPlayback&, const TimingView&); // owner, an unpublished candidate only; stopped too (B12)
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
@@ -904,6 +928,9 @@ private:
     std::vector<std::string> deviceSourceProblems_;
     std::vector<std::string> placeholderAutomationProblems_;
     void bindDeviceSources();
+    /// Binds the strips, the summing groups, the devices and the cue monitor
+    /// to the automation the owner currently holds.
+    void bindOwnerNodes();
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
     bool automationArmed_ = true, automationRecording_ = false;

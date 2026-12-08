@@ -8,12 +8,10 @@
 #include <fstream>
 
 namespace {std::atomic<unsigned> allocations{0};}
-void* operator new(std::size_t n){if(adi::audio::onAudioThread)++allocations;if(void* p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
-void* operator new[](std::size_t n){return operator new(n);}
-void operator delete(void* p) noexcept{std::free(p);}
-void operator delete[](void* p) noexcept{operator delete(p);}
-void operator delete(void* p,std::size_t) noexcept{operator delete(p);}
-void operator delete[](void* p,std::size_t) noexcept{operator delete(p);}
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if(adi::audio::onAudioThread)++allocations;
+}
 
 namespace {
 using namespace adi;namespace fs=std::filesystem;

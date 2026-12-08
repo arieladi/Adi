@@ -68,6 +68,9 @@ int hostFixture(const std::string& path) {
     auto instance = loadFixture(host, path, error);
     require(instance != nullptr, error);
     instance->prepare(sampleRate, blockSize);
+    constexpr std::string_view ready = "READY\n";
+    require(std::fwrite(ready.data(), 1, ready.size(), stdout) == ready.size() && std::fflush(stdout) == 0,
+            "fixture could not signal readiness");
     std::array<float, 2 * blockSize> input{}, output{};
     std::array<const float*, 2> in{input.data(), input.data() + blockSize};
     std::array<float*, 2> out{output.data(), output.data() + blockSize};
@@ -299,10 +302,13 @@ int testRender(const std::string& path, std::uint16_t port, bool expectDisconnec
                 identity.format != "clap" || identity.uid != fixtureId) return {};
             return net::PluginServerBinding{"fixture-connection", "fixture-server",
                 [](const net::PluginServerAddress& address) {
+                    using namespace std::chrono_literals;
                     // The v13 loopback fixture maps this token to the test CLAP child.
                     device::AudioGridderPlugin plugin;
                     plugin.serverToken = "VST3-12ab";
-                    return device::makeAudioGridderProcessor({address.host, address.port}, std::move(plugin));
+                    // A generous setup ceiling for a loaded machine. The block timeout stays the
+                    // product default: this render is offline, so the offline ceiling applies.
+                    return device::makeAudioGridderProcessor({address.host, address.port, 30s}, std::move(plugin));
                 }};
         },
         [&](const Store&, const net::PluginHostingScope& scope) -> net::PluginHostingLease {

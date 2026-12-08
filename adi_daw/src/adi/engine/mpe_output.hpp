@@ -54,6 +54,18 @@ enum class ExpressionRoute : std::uint8_t {
     Plain          = 2,
 };
 
+// Wire channels are zero-based. An upper zone walks down from channel 16.
+struct MpeOutputZone {
+    bool upper = false;
+    std::uint8_t memberCount = 15;
+    [[nodiscard]] constexpr bool valid() const noexcept { return memberCount >= 1 && memberCount <= 15; }
+    [[nodiscard]] constexpr std::uint8_t masterChannel() const noexcept { return upper ? 15 : 0; }
+    [[nodiscard]] constexpr std::uint8_t memberChannel(int index) const noexcept {
+        return static_cast<std::uint8_t>(upper ? 14 - index : 1 + index);
+    }
+    bool operator==(const MpeOutputZone&) const = default;
+};
+
 /// What the user asked for. `Auto` resolves against what the plugin declared.
 enum class RouteChoice : std::uint8_t {
     Auto           = 0,
@@ -238,6 +250,9 @@ struct MpeOut {
     double plain = 0.0;
 };
 
+/// Write a MIDI 1.0 channel message. Returns zero for a native-only event.
+std::uint8_t encodeMpeMidi1(const MpeOut&, std::array<std::uint8_t, 3>&) noexcept;
+
 /// A fixed-capacity list over storage someone else owns. Overflow is COUNTED,
 /// for EventList's reason.
 class MpeOutList {
@@ -301,6 +316,9 @@ public:
     /// Before prepare, on the message thread. Forgets every note.
     void configure(ExpressionRoute route, const ExpressionCaps& caps,
                    int memberChannels = 15) noexcept;
+    /// The hardware worker sends zone configuration and teardown. The router
+    /// still allocates members and maps track-wide controllers to the manager.
+    void configureHardwareZone(MpeOutputZone zone) noexcept;
 
     /// At prepare: forget every note, and send MpeMidi's Configuration
     /// Message again -- a re-activated plugin has forgotten it.
@@ -373,8 +391,9 @@ private:
 
     ExpressionRoute route_ = ExpressionRoute::NoteExpression;
     ExpressionCaps caps_{};
-    int members_ = 15;
+    MpeOutputZone zone_;
     bool mcmPending_ = false;
+    bool hardwareZone_ = false;
 
     std::array<Note, kMaxNotes> notes_{};
     std::array<PendingNoteOff, kMaxNotes> pendingOffs_{};

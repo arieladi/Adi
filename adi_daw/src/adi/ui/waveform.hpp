@@ -231,8 +231,9 @@ class WaveformCache {
             }
         }
     }
-    // Only the Sample Editor requests onsets; Arrangement overview builds
-    // still need just peaks.
+    // The Sample Editor requests onsets, and the Arrangement when a time
+    // selection on a clip's volume curve snaps to detected hits; overview
+    // builds still need just peaks.
     std::shared_ptr<const std::vector<std::uint64_t>> transients(const engine::AudioClipSource &audio) {
         if (!transientBuild_ || !audio.mediaInfo || audio.mediaInfo->missing || audio.mediaInfo->contentHash.empty())
             return {};

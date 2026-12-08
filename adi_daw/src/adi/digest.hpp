@@ -57,6 +57,20 @@ struct Digest {
 /// query plan.
 Digest digestProject(const Store&);
 
+/// The digest and SQLite's data_version of one snapshot: every table is read
+/// in a single read transaction, so the digest never mixes two states and the
+/// version names exactly the state it digests. Unlike digestProject, a table
+/// that cannot be read throws instead of being left out, so a freshness check
+/// can treat any failure as "changed".
+struct ProjectSnapshotDigest {
+    Digest digest;
+    std::int64_t dataVersion = 0;
+};
+ProjectSnapshotDigest digestProjectSnapshot(const Store&);
+
+/// Test support: how many snapshot digests this process has taken.
+std::uint64_t projectSnapshotDigestsTaken() noexcept;
+
 /// The tables a digest covers, in canonical order. Exposed so a test can assert
 /// the exclusion list is what it thinks it is — an oracle that silently stopped
 /// covering a table would pass everything.

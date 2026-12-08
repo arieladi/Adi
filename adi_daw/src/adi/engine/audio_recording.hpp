@@ -4,6 +4,7 @@
 #include "adi/engine/process.hpp"
 #include "adi/engine/transport.hpp"
 #include "adi/media/peaks.hpp"
+#include "adi/store_rows.hpp"
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -18,7 +19,7 @@ class Transport;
 struct AudioMemorySnapshot;
 struct TempoMap;
 namespace recording_recovery { struct OwnedPlan; }
-enum class RecordingSource { PhysicalInput, MainMix };
+enum class RecordingSource { PhysicalInput, MainMix, TrackTap };
 struct AudioMemoryTakeSpec {
     std::filesystem::path workFolder;
     std::string sourceProject; // resolved by recording::captureMemory on the owner
@@ -26,9 +27,10 @@ struct AudioMemoryTakeSpec {
 };
 struct RecordingTarget {
     std::int64_t trackId=0;
-    std::vector<std::uint32_t> channels; // indices in AudioIo.in, or 0/1 for MainMix
+    std::vector<std::uint32_t> channels; // indices in AudioIo.in, or 0/1 for internal stereo sources
     std::optional<std::int64_t> placementOffsetSamples{}; // this track's override of the take's correction
     RecordingSource source = RecordingSource::PhysicalInput;
+    std::optional<rows::TrackAudioInput> trackTap{};
 };
 /// Explicit frozen sample-domain loop contract. One row per nonempty pass,
 /// allocated before callback publication. Musical loop retiming ends this job.
@@ -87,6 +89,8 @@ struct AudioRecordingSpec {
     std::uint32_t maxGaps=1024;
     // Free bytes on the take's disk, nothing when unknown. Empty uses std::filesystem::space.
     std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> freeSpace{};
+    // A callback that pinned an older graph before the take was admitted skips this take.
+    std::uint64_t firstGraphGeneration = 0;
 };
 enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull,UnmeasuredInputGap};
 struct RecordedTrack {
@@ -129,9 +133,6 @@ public:
     std::uint64_t frames=0;
     std::int64_t startSample=0;
     std::int64_t placementOffsetSamples=0;
-    // With Discontinuity: input frames the device's clock passed over while the song did
-    // not move (a refused or skipped callback). Zero for a locate, a loop or a seek.
-    std::uint64_t skippedInputFrames=0;
     std::vector<RecordedTrack> tracks;
     std::shared_ptr<const AudioRecordingPreview> preview;
     [[nodiscard]] const std::filesystem::path& directory()const noexcept;
@@ -218,12 +219,17 @@ public:
         // Main output, when requested, is copied in stereo from the just-rendered graph.
         bool (*process)(void*, std::span<const std::int64_t> recordingTracks,
                         std::span<const std::int64_t> resamplingTracks, const AudioIo* mainOutput) noexcept = nullptr;
+        bool (*copyTrackTap)(void*, const rows::TrackAudioInput&,
+                             std::span<const std::int64_t> receivers, const AudioIo&) noexcept = nullptr;
+        // Check the same pinned source before the render applies recording gates.
+        bool (*hasTrackTap)(void*, const rows::TrackAudioInput&,
+                            std::span<const std::int64_t> receivers) noexcept = nullptr;
     };
     struct SliceResult {
         bool rendered = false, captured = false;
     };
     // Pins the same recorder job across graph rendering. Physical-only takes keep
-    // their pre-render write. Mixed inputs have one common post-render write.
+    // their pre-render write. Internal takes publish one common slice after render.
     SliceResult captureAndRender(const AudioIo&, const Transport&, RecordingPunch,
                                  const RecordingPunchWindow&, const TempoMap*, std::uint64_t clockGeneration,
                                  RenderSlice) noexcept;

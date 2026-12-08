@@ -146,7 +146,7 @@ class MixerStrip final : public juce::Component,
     std::optional<Monitor> monitorAt(juce::Point<int>) const noexcept;
     juce::PopupMenu monitorMenu();
     bool onAudioInput(juce::Point<int>) const noexcept;
-    juce::PopupMenu audioInputMenu();
+    juce::PopupMenu audioInputMenu(bool tapOnly = false);
     std::function<void(juce::PopupMenu)> onAudioInputMenu;
     // Whether the sends show, in the row and in the Mixer View: the View menu's Sends (§42.1).
     bool showsSends() const noexcept;
@@ -221,7 +221,10 @@ class MixerStrip final : public juce::Component,
     void paintInOut(juce::Graphics &, int x) const;
     const char *audioInputLabel() const;
     bool audioInputIsResampling() const;
-    void showAudioInputMenu();
+    juce::String audioInputSourceLabel() const;
+    std::optional<rows::TrackAudioInput> trackAudioInput() const;
+    bool onAudioInputChannel(juce::Point<int>) const noexcept;
+    void showAudioInputMenu(bool tapOnly);
     juce::Rectangle<int> monitorBounds() const noexcept;
     void layoutMonitor();
     class MonitorSwitch final : public juce::Component, public juce::SettableTooltipClient {
@@ -329,6 +332,7 @@ class MixerStrip final : public juce::Component,
     void beginLive(gesture::ScalarKind, std::int64_t id, gesture::ScalarControlDomain, const std::string &label);
     bool endLive();
     int resizeFrom_ = -1; // the track's height when its split line was pressed; -1 while not resizing
+    bool resizeMoved_ = false; // that press has moved past the shared drag threshold (movedPastSlop)
     bool resizeFromTop_ = false;
     struct TitleDrag {
         std::int64_t source;
@@ -448,27 +452,6 @@ class MixerPanel final : public juce::Component {
     float sendWheelFraction_ = 0.f;
     std::optional<TitleDrop> trackDrop_;
     std::vector<std::unique_ptr<MixerStrip>> strips_;
-};
-// Bitwig's Use Large Track Height (Master Reference 10, Figure 33; the director, 28 October
-// 2026): its icon of two columns of bars, lit while every track shows at its own height.
-class TrackHeightButton final : public juce::Button {
-  public:
-    TrackHeightButton();
-    void paintButton(juce::Graphics &, bool over, bool down) override;
-};
-// The strip down the Arrangement's outer edge holds the track height control. Flipped, it moves to
-// the window's left edge so the track controls meet the lanes (the director, 28 October 2026).
-class SideStrip final : public juce::Component {
-  public:
-    SideStrip();
-    void paint(juce::Graphics &) override;
-    void resized() override;
-    // Where its head begins: under the bar over the track names.
-    void setHead(int y);
-    TrackHeightButton tracks;
-
-  private:
-    int head_ = 0;
 };
 // The Mixer View's top edge: drag it up for taller strips.
 class MixerViewResizer final : public juce::Component {

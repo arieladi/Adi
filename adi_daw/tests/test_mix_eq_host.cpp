@@ -23,19 +23,14 @@ namespace {
 thread_local bool inAudio=false;
 std::size_t allocations=0,deallocations=0;
 }
-void* operator new(std::size_t n) {
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if(inAudio)++allocations;
-    if(auto* p=std::malloc(n?n:1))return p;
-    throw std::bad_alloc();
 }
-void operator delete(void* p) noexcept {
+void adi::test::countReplacedDelete(void* p) noexcept {
     if(inAudio&&p)++deallocations;
-    std::free(p);
 }
-void operator delete(void* p,std::size_t) noexcept {::operator delete(p);}
-void* operator new[](std::size_t n){return ::operator new(n);}
-void operator delete[](void* p) noexcept {::operator delete(p);}
-void operator delete[](void* p,std::size_t) noexcept {::operator delete(p);}
 
 using namespace adi;
 namespace q=adi::mix::eq;

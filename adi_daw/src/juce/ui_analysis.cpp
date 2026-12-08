@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <complex>
 #include <limits>
 #include <numbers>
 #include <utility>
@@ -302,93 +301,347 @@ double spectrogramFrequency(SpectrogramScale scale, double position) noexcept {
     return position;
 }
 
-// THE INFO READOUT'S PITCH. A pixel row is not a pitch: at 1,024 points one bin is 43-47 Hz, so
-// at 220 Hz one sine's Hann main lobe (four bins wide) covers more than an octave of Log rows. The
-// readout therefore reads the column's spectral peak near the pointer, not the pointer's row.
+// THE INFO READOUT'S PITCH. A pixel row is not a pitch: at 1,024 points one bin is 43-47 Hz, so at 220 Hz
+// one sine's Hann main lobe (four bins wide) covers more than an octave of Log rows. The readout therefore
+// reads the spectral peak nearest the pointer in the column, not the pointer's row; and only a peak it can
+// read to within a few cents of a real component: a sine alone, a tone fitted together with the tones beside
+// it (a chord, a pair), or a partial whose neighbours' leakage cannot move it far. Anything else, and two
+// tones closer than the window can part, reads "no peak": never a pitch that is not there.
 struct SpectralPeak {
     double frequency;
     float level;
 };
-// A peak must stand this far above the first bins outside its own main lobe, on both sides. A pure
-// Hann sine stands more than 31 dB above them; a local maximum of white noise almost never does.
+// A sine alone stands this far above the first bins outside its main lobe (nu +- 2 bins) on both sides; a
+// pure Hann sine stands more than 31 dB above them.
 constexpr float kPeakProminenceDb = 25.f;
-// Search a few semitones around the pointer, and never less than the half-width of a Hann main lobe
-// plus half a bin, so a pointer anywhere on a sine's drawn lobe reaches its peak bin.
+// Search a few semitones around the pointer, and never less than the half-width of a Hann main lobe plus
+// half a bin, so a pointer anywhere on a sine's drawn lobe reaches its peak bin.
 constexpr double kPeakSearchSemitones = 3., kPeakSearchBins = 2.5;
-// Below this bin a sine's negative-frequency image reaches into its main lobe and biases a
-// two-bin estimate by tens of cents (37 c at 55 Hz), so the image is modelled and fitted there.
+// The nearest maxima to the pointer that are tried; each must first stand this far above the lower quartile
+// of the bins around it (kFloorReach each side), which white noise's maxima do not.
+constexpr int kMaximaTried = 3;
+constexpr double kStandOutDb = 20.;
+constexpr std::size_t kFloorReach = 16;
+// Below this bin a sine's negative-frequency image reaches into its main lobe: its frequency is fitted with
+// the image modelled (the two-bin estimate is 37 c off at 55 Hz), where the fit can have more than one minimum.
 constexpr std::size_t kImageFitBins = 8;
+// Bins 0 and 1 also hold a DC offset's Hann lobe. Near one cycle in the window the same tone and a
+// bounded DC component must account for those bins and the sidelobes.
+constexpr std::size_t kFirstCleanBin = 2;
+constexpr double kDcBound = .5;
+// Below one cycle in the window a sine cannot be told from a slope.
+constexpr double kLowestPeakBin = 1.;
+// A sine alone is fitted over its main lobe, its bin and two each side; the fit's squared error over the bins'
+// own squared powers must stay under kOneSineFit (kLowSineFit low down). One sine with noise 44 dB below it
+// stays under that; a second tone a third of a bin away 12 dB down, which pulls the reading by up to 10 c
+// while barely bending the lobe, does not.
+constexpr std::size_t kFitReach = 2;
+constexpr double kOneSineFit = 1e-6, kLowSineFit = 3e-6;
+// Close to one cycle a mirror can agree almost exactly with the bins. Require stronger
+// agreement there, in particular from the sidelobes that are least alike.
+constexpr double kMirrorReach = .05, kMirrorFit = 1e-12, kSidebandRoundoff = 1e-7;
+// How far the frequency could move within that fit's own misfit (the least-squares spread from the error's
+// curvature in nu), at most.
+constexpr double kSpreadCents = 1.5;
+// Low down a percent of noise in the main bins moves the reading by cents: the bins just past the first
+// sidelobe must still be the sine's own, at most this many times its power.
+constexpr double kQuietRatio = 2.5;
+// Another maximum this close, and no more than kNeighbourDb below, is a tone beside the peak: the two (or
+// three) are fitted together, on each bin's error relative to its own power, so a quiet tone counts as much
+// as a loud one. Closer than kSeparation bins (the Hann window's noise bandwidth) two tones are one lobe.
+constexpr std::size_t kNeighbourReach = 6;
+constexpr double kNeighbourDb = 25., kSeparation = 1.5, kWeightFloor = 1e-3;
+constexpr double kTwoToneFit = 1e-4, kThreeToneFit = 1e-5;
+// The tones' frequencies are searched in turn, from their two-bin estimates, over a shrinking reach.
+constexpr int kToneRounds = 8;
+constexpr double kToneReach = .5, kToneShrink = .6;
+// A partial in a series too dense to fit (each tone's neighbours have neighbours): its two-bin estimate, read
+// when the leakage of every maximum within kBoundReach (and every image) into its two bins, at the worst
+// phase, cannot move it more than kBoundCents, that leakage is at most kLeakMost of the tone's own, the
+// spectrum falls kValleyDb before the next maximum on each side, and its lobe plus that leakage account for
+// the bins around it within kSlack.
+constexpr std::size_t kBoundReach = 10;
+constexpr double kBoundCents = 3., kLeakMost = .1, kValleyDb = 20., kSlack = .02;
 
-// The periodic Hann window's transform at a fractional bin offset (unnormalised, N at zero).
-std::complex<double> hannKernel(double offset, double size) noexcept {
-    const auto dirichlet = [size](double d) {
-        const auto denominator = std::sin(std::numbers::pi * d / size);
-        if (std::abs(denominator) < 1e-12) return std::complex<double>{size, 0.};
-        // Not std::polar: its magnitude must not be negative, and this one changes sign.
-        const auto phase = -std::numbers::pi * d * (size - 1.) / size;
-        return std::complex<double>{std::cos(phase), std::sin(phase)} * (std::sin(std::numbers::pi * d) / denominator);
+double hannLobe(double offset, double size) noexcept {
+    const auto sine = std::sin(std::numbers::pi * offset);
+    const auto s = [&](double x, double sign) {
+        const auto denominator = std::sin(std::numbers::pi * x / size);
+        return std::abs(denominator) < 1e-12 ? size : sign * sine / denominator;
     };
-    return .5 * dirichlet(offset) - .25 * dirichlet(offset - 1.) - .25 * dirichlet(offset + 1.);
+    const auto centre = s(offset, 1.), below = s(offset - 1., -1.), above = s(offset + 1., -1.);
+    const auto re = .5 * centre + .25 * std::cos(std::numbers::pi / size) * (below + above);
+    const auto im = .25 * std::sin(std::numbers::pi / size) * (above - below);
+    return std::copysign(std::sqrt(re * re + im * im), re);
 }
-
-// Least squares for a real sine at fractional bin `nu`, with unknown amplitude and phase, against
-// measured calibrated powers: |X_k|^2 = u * (s_k - 2 Re(e^{2i phi} c_k)), u = A^2. For one phase u
-// is closed form; the phase is searched. (Fitting u cos 2phi and u sin 2phi as free linear terms
-// does not work: every c_k carries nearly the same phase, so those two columns are collinear and
-// the system is singular.) Returns the residual and u.
-std::pair<double, double> fitRealSine(std::span<const float> bins, std::size_t first, std::size_t last,
-                                      double nu, double size, double gain) noexcept {
-    constexpr std::size_t capacity = 8;
-    std::array<double, capacity> own{}, powers{};
-    std::array<std::complex<double>, capacity> cross{};
-    const auto half = static_cast<std::size_t>(size) / 2;
-    std::size_t count = 0;
-    for (auto k = first; k <= last && count < capacity; ++k, ++count) {
-        // Interior bins carry 2 / sum(w); DC and Nyquist half of that (dsp::Spectrum::analyse).
-        const auto scale = (k == 0 || k == half ? 1. : 2.) / (size * gain) * .5;
-        const auto a = hannKernel(static_cast<double>(k) - nu, size) * scale;
-        const auto b = hannKernel(static_cast<double>(k) + nu, size) * scale;
-        own[count] = std::norm(a) + std::norm(b);
-        cross[count] = a * std::conj(b);
-        const auto magnitude = std::pow(10., static_cast<double>(bins[k]) / 20.);
-        powers[count] = magnitude * magnitude;
-    }
-    const auto atPhase = [&](double twoPhi) {
-        const std::complex<double> turn{std::cos(twoPhi), std::sin(twoPhi)};
-        std::array<double, capacity> model{};
-        double along = 0., norm = 0.;
-        for (std::size_t i = 0; i < count; ++i) {
-            model[i] = own[i] - 2. * (turn * cross[i]).real();
-            along += model[i] * powers[i];
-            norm += model[i] * model[i];
-        }
-        const auto power = norm > 0. ? std::max(0., along / norm) : 0.;
-        double residual = 0.;
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto error = power * model[i] - powers[i];
-            residual += error * error;
-        }
-        return std::pair{std::isfinite(residual) ? residual : std::numeric_limits<double>::infinity(), power};
+// The signed Hann lobe at bin i minus nu, with sin(pi nu) shared across bins. Near a peak
+// the angles pi (i - nu) / N are small enough to use the series for the Dirichlet denominators.
+double hannLobeAtBin(std::size_t i, double nu, double sinNu, double size) noexcept {
+    const auto smallSin = [](double y) {
+        if (std::abs(y) > .5) return std::sin(y);
+        const auto y2 = y * y;
+        return y * (1. - y2 / 6. * (1. - y2 / 20. * (1. - y2 / 42. * (1. - y2 / 72.))));
     };
-    constexpr int steps = 32;
-    const auto step = 2. * std::numbers::pi / steps;
-    int bestStep = 0;
-    double bestResidual = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < steps; ++i)
-        if (const auto r = atPhase(step * i).first; r < bestResidual) { bestResidual = r; bestStep = i; }
-    // The phase is periodic, so the bracket may run past either end.
-    auto a = step * (bestStep - 1), b = step * (bestStep + 1);
+    const auto d = static_cast<double>(i) - nu;
+    const auto sinPiD = i % 2 == 0 ? -sinNu : sinNu;
+    const auto dirichlet = [&](double x, double sinPiX) {
+        const auto denominator = smallSin(std::numbers::pi * x / size);
+        return std::abs(denominator) < 1e-12 ? size : sinPiX / denominator;
+    };
+    const auto centre = dirichlet(d, sinPiD), below = dirichlet(d - 1., -sinPiD), above = dirichlet(d + 1., -sinPiD);
+    const auto step = std::numbers::pi / size;
+    const auto real = .5 * centre + .25 * std::cos(step) * (below + above);
+    const auto imaginary = .25 * std::sin(step) * (above - below);
+    return std::copysign(std::sqrt(real * real + imaginary * imaginary), real);
+}
+double binScale(std::size_t k, std::size_t half, double size, double gain) noexcept {
+    return (k == 0 || k == half ? 1. : 2.) / (size * gain) * .5;
+}
+double binPower(std::span<const float> bins, std::size_t k) noexcept {
+    const auto magnitude = std::pow(10., static_cast<double>(bins[k]) / 20.);
+    return magnitude * magnitude;
+}
+double squaredPowers(std::span<const float> bins, std::size_t first, std::size_t last) noexcept {
+    double total = 0.;
+    for (auto k = first; k <= last; ++k) total += binPower(bins, k) * binPower(bins, k);
+    return total;
+}
+template <class F> double goldenMinimum(F &&f, double a, double b, int iterations) {
     const auto golden = (std::sqrt(5.) - 1.) * .5;
-    for (int i = 0; i < 30; ++i) {
-        const auto m1 = b - golden * (b - a), m2 = a + golden * (b - a);
-        if (atPhase(m1).first < atPhase(m2).first) b = m2; else a = m1;
+    auto m1 = b - golden * (b - a), m2 = a + golden * (b - a);
+    auto f1 = f(m1), f2 = f(m2);
+    for (int i = 0; i < iterations; ++i) {
+        if (f1 < f2) {
+            b = m2; m2 = m1; f2 = f1; m1 = b - golden * (b - a); f1 = f(m1);
+        } else {
+            a = m1; m1 = m2; f1 = f2; m2 = a + golden * (b - a); f2 = f(m2);
+        }
     }
-    return atPhase((a + b) * .5);
+    return (a + b) * .5;
+}
+// The Hann window is symmetric about its centre. After removing that linear phase the cosine
+// component of a real tone is real and the sine component imaginary. With the image included
+// their two squared amplitudes enter linearly into each measured power.
+std::pair<double, double> fitRealSine(std::span<const float> bins, std::size_t first, std::size_t last, double nu,
+                                     double size, double gain, double referencePower = 0.) noexcept {
+    constexpr std::size_t capacity = 8;
+    std::array<double, capacity> cosine{}, sine{}, powers{};
+    const auto half = static_cast<std::size_t>(size) / 2;
+    const auto sinNu = std::sin(std::numbers::pi * nu);
+    double cc = 0., ss = 0., cs = 0., cy = 0., sy = 0.;
+    const auto count = std::min(capacity, last - first + 1);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto k = first + i;
+        const auto scale = binScale(k, half, size, gain);
+        const auto a = hannLobeAtBin(k, nu, sinNu, size) * scale;
+        const auto b = hannLobeAtBin(k, -nu, -sinNu, size) * scale;
+        const auto measured = binPower(bins, k);
+        const auto weight = referencePower > 0. ? referencePower / std::max(measured, referencePower * 1e-5) : 1.;
+        cosine[i] = (a + b) * (a + b) * weight;
+        sine[i] = (a - b) * (a - b) * weight;
+        powers[i] = measured * weight;
+        cc += cosine[i] * cosine[i];
+        ss += sine[i] * sine[i];
+        cs += cosine[i] * sine[i];
+        cy += cosine[i] * powers[i];
+        sy += sine[i] * powers[i];
+    }
+    const auto score = [&](double c, double s) {
+        double error = 0.;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto residual = c * cosine[i] + s * sine[i] - powers[i];
+            error += residual * residual;
+        }
+        return std::pair{std::isfinite(error) ? error : std::numeric_limits<double>::infinity(), c + s};
+    };
+    // Test the two boundaries of the nonnegative fit. Orthogonalise the columns before
+    // solving in the interior to avoid subtracting nearly equal products for a weak image.
+    const auto cOnly = cc > 0. ? cy / cc : 0., sOnly = ss > 0. ? sy / ss : 0.;
+    auto best = std::min(score(cOnly, 0.), score(0., sOnly));
+    if (!(cc > 0.)) return best;
+    const auto projection = cs / cc;
+    double perpendicular = 0., along = 0.;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto remainder = sine[i] - projection * cosine[i];
+        perpendicular += remainder * remainder;
+        along += remainder * (powers[i] - cOnly * cosine[i]);
+    }
+    if (perpendicular > 1e-24 * ss) {
+        const auto sinPower = along / perpendicular, cosPower = cOnly - projection * sinPower;
+        if (sinPower >= 0. && cosPower >= 0.) best = std::min(best, score(cosPower, sinPower));
+    }
+    return best;
+}
+// Bins 0 and 1 also contain the offset. At DC a whole-frame sign flip leaves the bins unchanged,
+// so take its measured real part to be positive. Then the DC bin determines the offset for each
+// possible cosine amplitude. The bin-1 and bin-2 powers give a quadratic for that amplitude.
+std::pair<double, double> fitLowSine(std::span<const double> powers, double nu, double size, double gain) noexcept {
+    constexpr auto invalid = std::pair{std::numeric_limits<double>::infinity(), 0.};
+    const auto half = static_cast<std::size_t>(size) / 2;
+    const auto sinNu = std::sin(std::numbers::pi * nu);
+    const auto parts = [&](std::size_t k) {
+        const auto scale = binScale(k, half, size, gain);
+        const auto a = hannLobeAtBin(k, nu, sinNu, size) * scale;
+        const auto b = hannLobeAtBin(k, -nu, -sinNu, size) * scale;
+        return std::pair{a + b, a - b};
+    };
+    const auto dc = parts(0).first;
+    const auto observed = std::sqrt(powers[0]);
+    const auto [real1, imag1] = parts(1);
+    const auto [real2, imag2] = parts(2);
+    const auto imag2Squared = imag2 * imag2;
+    const auto p2 = powers[2];
+    if (!(imag2Squared > 0.) || !(p2 > 0.)) return invalid;
+    const auto real = real1 - dc;
+    const auto ratio = imag1 * imag1 / imag2Squared;
+    const auto a = real * real - ratio * real2 * real2;
+    const auto b = 2. * real * observed;
+    const auto c = powers[0] + ratio * p2 - powers[1];
+    const auto discriminant = b * b - 4. * a * c;
+    if (!(discriminant >= 0.)) return invalid;
+    const auto q = -.5 * (b + std::copysign(std::sqrt(discriminant), b));
+    const auto score = [&](double amplitude) -> std::pair<double, double> {
+        if (!std::isfinite(amplitude)) return invalid;
+        const auto inPhase = amplitude * amplitude;
+        const auto remaining = p2 - inPhase * real2 * real2;
+        if (!(remaining >= -1e-7 * p2)) return invalid;
+        const auto quadrature = std::max(0., remaining) / imag2Squared;
+        const auto power = inPhase + quadrature;
+        if (!(power > 0.)) return invalid;
+        const auto excessOffset = std::max(0., std::abs(observed - dc * amplitude) - kDcBound * std::sqrt(power));
+        double error = excessOffset * excessOffset / power;
+        for (std::size_t k = 3; k < powers.size(); ++k) {
+            const auto [realPart, imaginaryPart] = parts(k);
+            const auto measured = powers[k];
+            const auto predicted = inPhase * realPart * realPart + quadrature * imaginaryPart * imaginaryPart;
+            const auto delta = (predicted - measured) / std::max(measured, p2 * 1e-5);
+            error += delta * delta;
+        }
+        return {std::isfinite(error) ? error * p2 * p2 : std::numeric_limits<double>::infinity(), power};
+    };
+    if (a == 0.) return b == 0. ? invalid : score(-c / b);
+    const auto first = score(q / a);
+    const auto second = q == 0. ? invalid : score(c / q);
+    return first.first < second.first ? first : second;
 }
 
-// The nearest clear spectral peak to the pointer in one displayed column of calibrated dBFS bins
-// from a periodic Hann analysis, refined between bins. Its frequency, and its level corrected for
-// the window's scalloping, are those of the sine that would produce it.
+// At three to four bins, the clean fit already determines the tone's amplitude. With the
+// DC bin taken positive, its measured value fixes the offset as a function of the cosine
+// amplitude. The bounded offset gives a range of cosine amplitudes and therefore a range of
+// powers in bin 1, with no phase or offset search.
+bool matchesDcBins(std::span<const float> bins, double nu, double power, double size, double gain,
+                   double cleanPowers, double relativeError) noexcept {
+    const auto amplitude = std::sqrt(power);
+    const auto maximumOffset = kDcBound * amplitude;
+    const auto measuredDc = binPower(bins, 0), measuredAdjacent = binPower(bins, 1);
+    const auto tolerance = kLowSineFit * (cleanPowers + measuredDc * measuredDc + measuredAdjacent * measuredAdjacent) -
+        relativeError * cleanPowers;
+    const auto half = static_cast<std::size_t>(size) / 2;
+    const auto dc = hannLobe(nu, size) * binScale(0, half, size, gain) * 2.;
+    const auto observed = std::min(std::sqrt(measuredDc), maximumOffset + amplitude * std::abs(dc));
+    const auto dcError = measuredDc - observed * observed;
+    if (dcError * dcError > tolerance) return false;
+    auto low = -amplitude, high = amplitude;
+    if (std::abs(dc) > 1e-15) {
+        const auto a = (observed - maximumOffset) / dc, b = (observed + maximumOffset) / dc;
+        low = std::clamp(std::min(a, b), low, high);
+        high = std::clamp(std::max(a, b), low, high);
+    }
+    const auto scale = binScale(1, half, size, gain);
+    const auto left = hannLobe(1. - nu, size) * scale, right = hannLobe(1. + nu, size) * scale;
+    const auto real = left + right - dc, imaginary = left - right;
+    const auto quadratic = real * real - imaginary * imaginary;
+    const auto adjacentPower = [&](double cosine) {
+        const auto shifted = observed + cosine * real;
+        return shifted * shifted + (power - cosine * cosine) * imaginary * imaginary;
+    };
+    const auto extremum = quadratic != 0. ? std::clamp(-observed * real / quadratic, low, high) : low;
+    const auto [minimum, maximum] = std::minmax({adjacentPower(low), adjacentPower(high), adjacentPower(extremum)});
+    const auto adjacentError = measuredAdjacent - std::clamp(measuredAdjacent, minimum, maximum);
+    return dcError * dcError + adjacentError * adjacentError < tolerance;
+}
+
+// A few sines side by side, images left out: |X_k|^2 = sum p_a R_a^2 + 2 sum s_ab R_a R_b, R the signed lobes,
+// each cross term's phase the same in every bin; for given frequencies, linear in the p and s (|s_ab| <= sqrt(p_a p_b)).
+// Fitted on relative error (each bin against its own power, from 30 dB under the loudest), so a quiet tone
+// counts as much as a loud one.
+constexpr std::size_t kMaxTones = 3, kClusterBins = 2 * kNeighbourReach + 2 * kFitReach + 1;
+using Lobe = std::array<double, kClusterBins>;
+struct ClusterFit {
+    double error = std::numeric_limits<double>::infinity();
+    std::array<double, kMaxTones> power{};
+};
+Lobe clusterLobe(std::size_t first, std::size_t count, double nu, double size, double gain) noexcept {
+    const auto half = static_cast<std::size_t>(size) / 2;
+    const auto sinNu = std::sin(std::numbers::pi * nu);
+    Lobe lobe{};
+    for (std::size_t i = 0; i < count; ++i)
+        lobe[i] = hannLobeAtBin(first + i, nu, sinNu, size) * binScale(first + i, half, size, gain);
+    return lobe;
+}
+ClusterFit fitTones(const std::array<Lobe, kMaxTones> &lobes, std::size_t tones, const Lobe &powers,
+                    const Lobe &weights, std::size_t count) noexcept {
+    // Unknowns: the tones' powers, then each pair's cross term.
+    constexpr std::size_t most = kMaxTones + kMaxTones * (kMaxTones - 1) / 2;
+    const auto unknowns = tones + tones * (tones - 1) / 2;
+    std::array<std::array<double, most + 1>, most> m{};
+    const auto row = [&](std::size_t i) {
+        std::array<double, most> r{};
+        std::size_t u = 0;
+        for (std::size_t a = 0; a < tones; ++a) r[u++] = lobes[a][i] * lobes[a][i];
+        for (std::size_t a = 0; a < tones; ++a)
+            for (std::size_t b = a + 1; b < tones; ++b) r[u++] = 2. * lobes[a][i] * lobes[b][i];
+        return r;
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto r = row(i);
+        const auto w2 = weights[i] * weights[i];
+        for (std::size_t a = 0; a < unknowns; ++a) {
+            for (std::size_t b = 0; b < unknowns; ++b) m[a][b] += w2 * r[a] * r[b];
+            m[a][most] += w2 * r[a] * powers[i];
+        }
+    }
+    for (std::size_t column = 0; column < unknowns; ++column) {
+        auto pivot = column;
+        for (auto r = column + 1; r < unknowns; ++r)
+            if (std::abs(m[r][column]) > std::abs(m[pivot][column])) pivot = r;
+        std::swap(m[column], m[pivot]);
+        if (!(std::abs(m[column][column]) > 0.)) return {};
+        for (auto r = column + 1; r < unknowns; ++r) {
+            const auto factor = m[r][column] / m[column][column];
+            for (auto c = column; c < unknowns; ++c) m[r][c] -= factor * m[column][c];
+            m[r][most] -= factor * m[column][most];
+        }
+    }
+    std::array<double, most> x{};
+    for (std::size_t r = unknowns; r-- > 0;) {
+        auto value = m[r][most];
+        for (auto c = r + 1; c < unknowns; ++c) value -= m[r][c] * x[c];
+        x[r] = value / m[r][r];
+    }
+    ClusterFit fit;
+    for (std::size_t a = 0; a < tones; ++a) {
+        if (!(x[a] > 0.)) return {};
+        fit.power[a] = x[a];
+    }
+    // Tones in phase at most: held there, the error still guides the search.
+    std::size_t u = tones;
+    for (std::size_t a = 0; a < tones; ++a)
+        for (std::size_t b = a + 1; b < tones; ++b, ++u) x[u] = std::clamp(x[u], -std::sqrt(x[a] * x[b]), std::sqrt(x[a] * x[b]));
+    double error = 0.;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto r = row(i);
+        double model = 0.;
+        for (std::size_t a = 0; a < unknowns; ++a) model += r[a] * x[a];
+        const auto e = (model - powers[i]) * weights[i];
+        error += e * e;
+    }
+    fit.error = std::isfinite(error) ? error / static_cast<double>(count) : std::numeric_limits<double>::infinity();
+    return fit;
+}
+
+// The nearest reading to the pointer in one displayed column of calibrated dBFS bins from a periodic Hann
+// analysis: a sine's frequency between bins, and its level corrected for the window's scalloping.
 std::optional<SpectralPeak> spectralPeakNear(std::span<const float> bins, double sampleRate, std::int32_t fftSize,
                                              double pointerHz) noexcept {
     if (fftSize < 16 || !std::isfinite(sampleRate) || sampleRate <= 0. || !std::isfinite(pointerHz) ||
@@ -397,8 +650,245 @@ std::optional<SpectralPeak> spectralPeakNear(std::span<const float> bins, double
     const auto gain = dsp::coherentGain(dsp::Window::Hann, fftSize);
     const auto half = bins.size() - 1;
     const auto linear = [&](std::size_t k) {
-        // Raw-transform proportional magnitude: DC and Nyquist were calibrated at half.
         return std::pow(10., static_cast<double>(bins[k]) / 20.) * (k == 0 || k == half ? 2. : 1.);
+    };
+    const auto isMaximum = [&](std::size_t k) {
+        return k >= 1 && k < half && bins[k] > bins[k - 1] && bins[k] >= bins[k + 1] && bins[k] >= floorDb;
+    };
+    // Two-bin estimate (Grandke), exact for one complex exponential under a Hann window.
+    const auto twoBin = [&](std::size_t k) {
+        const auto centre = linear(k), left = k > 1 ? linear(k - 1) : 0., right = linear(k + 1);
+        const auto ratio = std::max(left, right) / centre;
+        const auto offset = (2. * ratio - 1.) / (1. + ratio);
+        return static_cast<double>(k) + (right >= left ? offset : -offset);
+    };
+    const auto prominent = [&](double nu, double peakDb, bool left, bool right) {
+        const auto outerLeft = std::floor(nu - 2.), outerRight = std::ceil(nu + 2.);
+        if (left && outerLeft >= static_cast<double>(kFirstCleanBin) &&
+            peakDb - static_cast<double>(bins[static_cast<std::size_t>(outerLeft)]) < kPeakProminenceDb) return false;
+        return !(right && outerRight <= static_cast<double>(half) &&
+                 peakDb - static_cast<double>(bins[static_cast<std::size_t>(outerRight)]) < kPeakProminenceDb);
+    };
+    // The nearest other maximum on one side of k, within reach and not far below it, or 0.
+    const auto neighbour = [&](std::size_t k, bool above) -> std::size_t {
+        for (std::size_t d = 1; d <= kNeighbourReach; ++d) {
+            if (!above && d >= k) break;
+            const auto j = above ? k + d : k - d;
+            if (j >= half) break;
+            if (isMaximum(j) && static_cast<double>(bins[j]) >= static_cast<double>(bins[k]) - kNeighbourDb) return j;
+        }
+        return 0;
+    };
+    // One sine at k, alone.
+    const auto oneSine = [&](std::size_t k) -> std::optional<SpectralPeak> {
+        double nu = 0., relative = std::numeric_limits<double>::infinity(), power = 0.;
+        std::size_t fitFirst = 0, fitLast = 0;
+        if (k <= kImageFitBins) {
+            // Bins 0 and 1 help distinguish the tone from its mirror about bin 1. Fit the same
+            // cosine component in those bins and the clean sidelobes, including a bounded offset.
+            fitFirst = std::max(kFirstCleanBin, k > kFitReach ? k - kFitReach : std::size_t{0});
+            fitLast = std::min(half, std::max(k + kFitReach, fitFirst + 4));
+            const auto own = squaredPowers(bins, fitFirst, fitLast);
+            const auto cleanFit = [&](double at) { return fitRealSine(bins, fitFirst, fitLast, at, size, gain); };
+            const auto search = [&](double from, double to, const auto &fit, double normal, double limit) {
+                constexpr std::size_t steps = 24;
+                const auto step = (to - from) / static_cast<double>(steps);
+                const auto error = [&](double at) { return fit(at).first; };
+                std::array<double, steps + 1> grid{};
+                for (std::size_t i = 0; i < grid.size(); ++i) grid[i] = error(from + step * static_cast<double>(i));
+                for (std::size_t i = 0; i < grid.size(); ++i) {
+                    if (!std::isfinite(grid[i]) || (i > 0 && grid[i - 1] < grid[i]) ||
+                        (i + 1 < grid.size() && grid[i + 1] < grid[i])) continue;
+                    const auto left = from + step * static_cast<double>(i > 0 ? i - 1 : i);
+                    const auto right = from + step * static_cast<double>(std::min(steps, i + 1));
+                    const auto at = goldenMinimum(error, left, right, 38);
+                    const auto [residual, fittedPower] = fit(at);
+                    const auto r = residual / normal;
+                    if (r < relative && r < limit) {
+                        relative = r;
+                        power = fittedPower;
+                        nu = at;
+                    }
+                }
+            };
+            if (k <= 2) {
+                std::array<double, kFirstCleanBin + 5> powers{};
+                for (std::size_t i = 0; i < powers.size(); ++i) powers[i] = binPower(bins, i);
+                const auto fullFit = [&](double f) { return f < 3. ? fitLowSine(powers, f, size, gain) : cleanFit(f); };
+                const auto mirrorLimit = [](double f) {
+                    const auto distance = std::abs(f - 1.);
+                    // Allow for FFT roundoff as the sidelobes rise away from bin 1.
+                    return distance < kMirrorReach ? kMirrorFit + kSidebandRoundoff * distance * distance : kLowSineFit;
+                };
+                // A pure sine can be resolved using all the bins. Fit it directly before adding DC,
+                // since an extra degree of freedom makes the mirror harder to distinguish.
+                const auto pure = [&](double at) { return fitRealSine(bins, 0, fitLast, at, size, gain); };
+                const auto estimate = twoBin(k);
+                const auto at = goldenMinimum([&](double f) { return pure(f).first; }, estimate - .25, estimate + .25, 38);
+                const auto [modelError, modelPower] = pure(at);
+                const auto modelRelative = modelError / squaredPowers(bins, 0, fitLast);
+                const auto pureSidelobesAgree = [&] {
+                    if (std::abs(at - 1.) >= kMirrorReach) return true;
+                    // A raw-power fit is already close; let weak sidelobes refine it locally.
+                    const auto weighted = [&](double f) { return fitRealSine(bins, 0, fitLast, f, size, gain, powers[2]).first; };
+                    constexpr double refinement = .00025;
+                    const auto refined = goldenMinimum(weighted, at - refinement, at + refinement, 24);
+                    return weighted(refined) / own < mirrorLimit(refined);
+                };
+                const auto resolved = modelRelative < kMirrorFit && pureSidelobesAgree();
+                if (resolved) {
+                    relative = modelRelative;
+                    power = modelPower;
+                    nu = at;
+                } else {
+                    // Search across both sides of one cycle before applying the minimum frequency.
+                    for (const auto &range : {std::pair{.5, 1. - kMirrorReach}, std::pair{1. - kMirrorReach, 1.},
+                                              std::pair{1., 1. + kMirrorReach}, std::pair{1. + kMirrorReach, 2.}}) {
+                        search(range.first, range.second, fullFit, own, kLowSineFit);
+                    }
+                    if (k == 2) search(2., 3., fullFit, own, kLowSineFit);
+                    if (relative >= mirrorLimit(nu)) return std::nullopt;
+                }
+            } else {
+                search(static_cast<double>(k) - 1., static_cast<double>(k) + 1., cleanFit, own, kLowSineFit);
+                if (power > 0. && nu < static_cast<double>(kFirstCleanBin + kFitReach) &&
+                    !matchesDcBins(bins, nu, power, size, gain, own, relative)) return std::nullopt;
+            }
+        } else {
+            const auto first = k - kFitReach, last = std::min(half, k + kFitReach);
+            fitFirst = first;
+            fitLast = last;
+            const auto residual = [&](double at) { return fitRealSine(bins, first, last, at, size, gain).first; };
+            const auto estimate = twoBin(k);
+            nu = goldenMinimum(residual, estimate - .25, estimate + .25, 30);
+            const auto [error, u] = fitRealSine(bins, first, last, nu, size, gain);
+            relative = error / squaredPowers(bins, first, last);
+            power = u;
+        }
+        if (!(relative < (k <= kImageFitBins ? kLowSineFit : kOneSineFit)) || !(power > 0.) || nu < kLowestPeakBin || std::abs(nu - static_cast<double>(k)) >= 1.)
+            return std::nullopt;
+        // How far the frequency could move within the fit's own misfit: the least-squares spread from the
+        // residual's curvature in nu (amplitude and phase fitted afresh at each nu).
+        const auto curve = [&](double at) { return fitRealSine(bins, fitFirst, fitLast, at, size, gain).first; };
+        constexpr double h = 1e-3;
+        const auto r0 = curve(nu), bend = (curve(nu + h) - 2. * r0 + curve(nu - h)) / (h * h);
+        const auto free = std::max(1., static_cast<double>(fitLast - fitFirst + 1) - 3.);
+        const auto spread = bend > 0. ? std::sqrt(2. * r0 / (free * bend)) : std::numeric_limits<double>::infinity();
+        if (!(1200. * std::log2((nu + spread) / nu) <= kSpreadCents)) return std::nullopt;
+        if (k <= kImageFitBins) {
+            // Low down one bin is a large interval: a percent of noise in the main bins moves the reading by
+            // cents. The bins just past the first sidelobe must still be the sine's own, not louder (noise).
+            for (auto i = k + 3; i <= std::min(half, k + 5); ++i) {
+                const auto own = power * std::pow(hannLobe(static_cast<double>(i) - nu, size) * binScale(i, half, size, gain), 2.);
+                const auto measured = binPower(bins, i);
+                if (measured > own * kQuietRatio) return std::nullopt;
+            }
+        }
+        const auto peakDb = 10. * std::log10(power);
+        if (!prominent(nu, peakDb, true, true)) return std::nullopt;
+        return SpectralPeak{nu, static_cast<float>(peakDb)};
+    };
+    // Fit a cluster on either side of the target, including both neighbours when k is at its edge.
+    const auto amongOthers = [&](std::size_t k, std::size_t below, std::size_t above) -> std::optional<SpectralPeak> {
+        std::array<std::size_t, kMaxTones> at{};
+        std::size_t tones = 0;
+        if (below != 0) {
+            const auto next = above == 0 ? neighbour(below, false) : 0;
+            if (next != 0) at[tones++] = next;
+            at[tones++] = below;
+        }
+        const auto target = tones;
+        at[tones++] = k;
+        if (above != 0) {
+            at[tones++] = above;
+            const auto next = below == 0 ? neighbour(above, true) : 0;
+            if (next != 0) at[tones++] = next;
+        }
+        if (at[0] <= kFirstCleanBin) return std::nullopt; // a tone that low is in DC's lobe
+        const auto first = std::max(kFirstCleanBin, at[0] - kFitReach);
+        const auto count = std::min(half, at[tones - 1] + kFitReach) - first + 1;
+        Lobe powers{}, weights{};
+        double loudest = 0.;
+        for (std::size_t i = 0; i < count; ++i) loudest = std::max(loudest, powers[i] = binPower(bins, first + i));
+        for (std::size_t i = 0; i < count; ++i) weights[i] = 1. / std::max(powers[i], loudest * kWeightFloor);
+        std::array<double, kMaxTones> nu{};
+        std::array<Lobe, kMaxTones> lobes{};
+        for (std::size_t a = 0; a < tones; ++a) {
+            nu[a] = twoBin(at[a]);
+            lobes[a] = clusterLobe(first, count, nu[a], size, gain);
+        }
+        double reach = kToneReach;
+        for (int round = 0; round < kToneRounds; ++round, reach *= kToneShrink)
+            for (std::size_t a = 0; a < tones; ++a) {
+                auto trial = lobes;
+                nu[a] = goldenMinimum([&](double t) {
+                    trial[a] = clusterLobe(first, count, t, size, gain);
+                    return fitTones(trial, tones, powers, weights, count).error;
+                }, nu[a] - reach, nu[a] + reach, 14);
+                lobes[a] = clusterLobe(first, count, nu[a], size, gain);
+            }
+        const auto fit = fitTones(lobes, tones, powers, weights, count);
+        if (!(fit.error < (tones == 2 ? kTwoToneFit : kThreeToneFit))) return std::nullopt;
+        for (std::size_t a = 0; a < tones; ++a)
+            if (std::abs(nu[a] - static_cast<double>(at[a])) >= .75 || (a > 0 && nu[a] - nu[a - 1] < kSeparation))
+                return std::nullopt;
+        // The cluster's own outer sides, where no further tone is close, must fall away as one lobe does.
+        const auto peakOf = [&](std::size_t a) { return 10. * std::log10(fit.power[a]); };
+        if (neighbour(at[0], false) == 0 && !prominent(nu[0], peakOf(0), true, false)) return std::nullopt;
+        if (neighbour(at[tones - 1], true) == 0 && !prominent(nu[tones - 1], peakOf(tones - 1), false, true)) return std::nullopt;
+        return SpectralPeak{nu[target], static_cast<float>(peakOf(target))};
+    };
+    // A tone among others that cannot all be fitted (a partial of a dense harmonic series): its two-bin
+    // estimate, read only when the others' leakage into those two bins, at worst phase, cannot move it by more
+    // than kBoundCents. The others are every maximum near it, each as its own two-bin estimate says, and every
+    // image; leakage in bin i is the sum of their lobes there over the tone's own.
+    const auto bounded = [&](std::size_t k) -> std::optional<SpectralPeak> {
+        if (k <= kFirstCleanBin) return std::nullopt;
+        const auto nu = twoBin(k);
+        const auto partner = linear(k + 1) >= linear(k - 1) ? k + 1 : k - 1;
+        const auto amplitudeOf = [&](std::size_t j, double at) {
+            return linear(j) / std::max(1e-12, std::abs(hannLobe(static_cast<double>(j) - at, size)));
+        };
+        const auto own = amplitudeOf(k, nu);
+        const auto leakage = [&](std::size_t i) {
+            const auto x = static_cast<double>(i);
+            double other = own * std::abs(hannLobe(x + nu, size)); // the tone's own image
+            const auto from = k > kBoundReach ? k - kBoundReach : std::size_t{1};
+            for (auto j = from; j <= std::min(half - 1, k + kBoundReach); ++j) {
+                if (j == k || !isMaximum(j)) continue;
+                const auto at = twoBin(j), a = amplitudeOf(j, at);
+                other += a * (std::abs(hannLobe(x - at, size)) + std::abs(hannLobe(x + at, size)));
+            }
+            return other / std::max(1e-300, own * std::abs(hannLobe(x - nu, size)));
+        };
+        // One peak: on each side the spectrum falls well away before the next maximum (or, with none near,
+        // as one lobe does), as a partial's lobe does and noise's rarely.
+        for (const bool above : {false, true}) {
+            double valley = static_cast<double>(bins[k]);
+            std::size_t i = k;
+            for (std::size_t step = 1; step <= kBoundReach; ++step) {
+                if (above ? i + 1 >= half : i <= kFirstCleanBin) break;
+                i = above ? i + 1 : i - 1;
+                if (isMaximum(i)) break;
+                valley = std::min(valley, static_cast<double>(bins[i]));
+            }
+            if (static_cast<double>(bins[k]) - valley < kValleyDb) return std::nullopt;
+        }
+        const auto ratio = linear(partner) / linear(k);
+        const auto leak = leakage(k) + leakage(partner);
+        const auto movement = 3. * ratio / ((1. + ratio) * (1. + ratio)) * leak;
+        const auto cents = 1200. * std::log2((nu + movement) / nu);
+        if (!(cents <= kBoundCents) || !(leak <= kLeakMost) || nu < kLowestPeakBin || std::abs(nu - static_cast<double>(k)) > .5)
+            return std::nullopt;
+        // The tone's lobe and the others' leakage must account for the bins around it: anything they cannot
+        // (noise, a tone not seen as a maximum) and the bound means nothing.
+        for (auto i = std::max(kFirstCleanBin, k - std::min(k, kFitReach)); i <= std::min(half, k + kFitReach); ++i) {
+            const auto lobe = own * std::abs(hannLobe(static_cast<double>(i) - nu, size));
+            const auto allowed = leakage(i) * lobe + kSlack * lobe + 1e-6 * own;
+            if (std::abs(linear(i) - lobe) > allowed) return std::nullopt;
+        }
+        const auto scale = binScale(k, half, size, gain);
+        return SpectralPeak{nu, static_cast<float>(20. * std::log10(own / scale))};
     };
     const auto pointerBin = pointerHz * size / sampleRate;
     const auto spread = std::exp2(kPeakSearchSemitones / 12.);
@@ -407,61 +897,46 @@ std::optional<SpectralPeak> spectralPeakNear(std::span<const float> bins, double
     if (high < 1. || low > static_cast<double>(half - 1)) return std::nullopt;
     const auto first = static_cast<std::size_t>(std::max(1., std::ceil(low)));
     const auto last = static_cast<std::size_t>(std::min(static_cast<double>(half - 1), std::floor(high)));
-    std::optional<SpectralPeak> best;
-    double bestDistance = 0.;
-    for (auto k = first; k <= last; ++k) {
-        const auto level = bins[k];
-        // Strict on the left so a flat DC skirt (bins 0 and 1 equal) is not a pitch.
-        if (!(level > bins[k - 1] && level >= bins[k + 1]) || !(level >= floorDb)) continue;
-        // Two-bin estimate, exact for one complex exponential under a Hann window (Grandke):
-        // |X(k+1)| / |X(k)| = (1 + d) / (2 - d). DC is never the partner bin: it holds the
-        // sine's negative-frequency image too.
-        const auto centre = linear(k), left = k > 1 ? linear(k - 1) : 0., right = linear(k + 1);
-        const auto ratio = std::max(left, right) / centre;
-        const auto offset = (2. * ratio - 1.) / (1. + ratio);
-        auto nu = static_cast<double>(k) + (right >= left ? offset : -offset);
-        auto peakDb = static_cast<double>(level) -
-            20. * std::log10(std::abs(hannKernel(nu - static_cast<double>(k), size)) / (size * .5));
-        if (k <= kImageFitBins) {
-            const auto fitFirst = k > 2 ? k - 2 : std::size_t{0};
-            const auto fitLast = std::min(half, std::max(k + 2, fitFirst + 4));
-            const auto residual = [&](double at) { return fitRealSine(bins, fitFirst, fitLast, at, size, gain).first; };
-            // Grid then golden section, both within half a bin of the two-bin estimate.
-            constexpr int steps = 20;
-            const auto from = std::max(.05, nu - .5), to = nu + .5, step = (to - from) / steps;
-            int bestStep = 0;
-            double bestResidual = std::numeric_limits<double>::infinity();
-            for (int i = 0; i <= steps; ++i)
-                if (const auto r = residual(from + step * i); r < bestResidual) { bestResidual = r; bestStep = i; }
-            auto a = from + step * std::max(0, bestStep - 1), b = from + step * std::min(steps, bestStep + 1);
-            const auto golden = (std::sqrt(5.) - 1.) * .5;
-            for (int i = 0; i < 40; ++i) {
-                const auto m1 = b - golden * (b - a), m2 = a + golden * (b - a);
-                if (residual(m1) < residual(m2)) b = m2; else a = m1;
-            }
-            const auto fitted = (a + b) * .5;
-            if (const auto [error, power] = fitRealSine(bins, fitFirst, fitLast, fitted, size, gain);
-                std::isfinite(error) && power > 0.) {
-                nu = fitted;
-                peakDb = 10. * std::log10(power);
-            }
+    const auto start = std::clamp(static_cast<std::size_t>(std::max(0., std::floor(pointerBin))), first, last);
+    auto down = start, up = start + 1;
+    bool downOpen = true;
+    int tried = 0;
+    while ((downOpen || up <= last) && tried < kMaximaTried) {
+        auto k = up;
+        if (downOpen) {
+            const auto toDown = std::abs(static_cast<double>(down) - pointerBin);
+            const auto toUp = std::abs(static_cast<double>(up) - pointerBin);
+            if (up > last || toDown < toUp || (toDown == toUp && bins[down] >= bins[up])) k = down;
         }
-        // The first bins outside the main lobe (nu +- 2 bins) on each side. Below bin 1 the
-        // negative-frequency image owns the left side, so only the right is asked.
-        const auto outerLeft = std::floor(nu - 2.), outerRight = std::ceil(nu + 2.);
-        if (outerLeft >= 1. && peakDb - static_cast<double>(bins[static_cast<std::size_t>(outerLeft)]) < kPeakProminenceDb)
-            continue;
-        if (outerRight <= static_cast<double>(half) &&
-            peakDb - static_cast<double>(bins[static_cast<std::size_t>(outerRight)]) < kPeakProminenceDb) continue;
-        const auto distance = std::abs(static_cast<double>(k) - pointerBin);
-        if (!best || distance < bestDistance || (distance == bestDistance && peakDb > static_cast<double>(best->level))) {
-            best = SpectralPeak{nu * sampleRate / size, static_cast<float>(peakDb)};
-            bestDistance = distance;
+        if (k == up) ++up;
+        else if (down > first) --down;
+        else downOpen = false;
+        if (!isMaximum(k)) continue;
+        ++tried;
+        // A tone stands well clear of the bins around it (their lower quartile: the noise floor, or the nulls
+        // between partials); a maximum of noise does not, and is not fitted at all.
+        {
+            std::array<float, 2 * kFloorReach + 1> around{};
+            std::size_t n = 0;
+            for (auto i = k > kFloorReach ? k - kFloorReach : std::size_t{0}; i <= std::min(half, k + kFloorReach); ++i)
+                around[n++] = bins[i];
+            std::nth_element(around.begin(), around.begin() + static_cast<std::ptrdiff_t>(n / 4), around.begin() + static_cast<std::ptrdiff_t>(n));
+            if (static_cast<double>(bins[k]) - static_cast<double>(around[n / 4]) < kStandOutDb) continue;
         }
+        const auto below = neighbour(k, false), above = neighbour(k, true);
+        auto found = below == 0 && above == 0 ? oneSine(k) : amongOthers(k, below, above);
+        if (!found && (below != 0 || above != 0)) found = bounded(k);
+        if (found) return SpectralPeak{found->frequency * sampleRate / size, found->level};
     }
-    return best;
+    return std::nullopt;
 }
 } // namespace
+
+std::optional<std::pair<double, float>> SharedSpectrumView::compactPeak(std::span<const float> binsDbfs, double sampleRate,
+                                                                        std::int32_t fftSize, double hz) noexcept {
+    if (const auto peak = spectralPeakNear(binsDbfs, sampleRate, fftSize, hz)) return std::pair{peak->frequency, peak->level};
+    return std::nullopt;
+}
 
 struct SharedSpectrumView::Raster {
     static constexpr int width = 128, height = 256;

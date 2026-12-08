@@ -22444,3 +22444,317 @@ read.
 | SPEC §6.3.3 | a fader's lane has a floor (d2) |
 | `collab/README.md` | ADR 0281 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0282 |
+
+## ADR-0282 — Four products: ADI Live, ADI Server, ADI VST Server and ADI Tools Server, and one web application built screen by screen — `DECIDED (direction)` (2026-12-06) — **DIRECTOR'S WORD OF 6 DECEMBER ("agreed"), AFTER HIS TALK WITH AN OUTSIDE MODEL AND THE LEAD'S READING OF IT AGAINST THE RECORD; NOTHING IS BUILT BEFORE THE PLUG-INS AND THE MIX VIEW (ADR-0278 d14, ADR-0280 d2); NAMES THE SERVER OF ADR-0053, ADR-0083 AND ADR-0278 d7; ADDS TO ADR-0259 d3, ADR-0182 AND ADR-0263; AMENDS ADR-0200 d4 ON THE NAME "ADI LIVE"; ADR-0039 d4 AND ADR-0232 d1 STAND, WITH ONE NAMED WAY PAST THEM**
+
+**What this records.** On 6 December the director brought a long talk with an outside model about
+running ADI on a server and working on it from a browser. The talk mixed several ideas. He put them in
+order as four products; the lead read each against the record and said where the outside model was wrong
+(sending the whole window as video is not a small job; a special network mode for fast cards is not
+needed, ADR-0107; a second copy of the whole window for the web is not planned at once). He agreed to
+the result: "i love what you suggested and i agreed". Three of the four products rest on earlier
+rulings; the web application is new. Nothing is built from this entry while new features pause, and d12
+says where it enters the order.
+
+### Decisions
+
+1. **Four products and their names (his word).**
+   - **ADI Live** is the desktop application, what ADI is today: "our full standalone version".
+   - **ADI Server** is ADI's "full engine and tools on a Linux machine with no window", used through a
+     web application.
+   - **ADI VST Server** hosts plug-ins on other computers.
+   - **ADI Tools Server** holds the heavy helpers: "local agent option, stem separation ... and other
+     heavy helpers". He chose "Tools" over "AI".
+
+   *The lead's readings, his to strike:* these are working names, and each public name is settled when
+   its product is released. "ADI Live" was the separate live application that ADR-0190 dropped (ADR-0200
+   d4: "ADI Live does not exist"); from this entry it names the desktop application, and live
+   performance stays the Session View. ADR-0280 d1 calls the Session View's window LIVE, so the
+   application and that window share the word; he may rename either.
+2. **ADI Live is complete on its own (his word).** It needs none of the servers. It can connect to ADI
+   Servers, ADI VST Servers and an ADI Tools Server, work in sync with other ADI Lives and with ADI
+   Servers, and "stream to browser for remote control or mobile web app control".
+3. **ADI Server (his word).** The whole engine and its tools run on Linux with no window. A browser
+   opens a project, plays it, mixes it and shows analysers drawn on the browser's own hardware; phones
+   get control-surface pages. His hope is the full application in the browser, recording and live MIDI
+   included, "if viable". The lead's answer, which he accepted: it is viable inside the two limits of
+   d8, built in the steps of d7. He works at a buffer of 2048 samples on heavy projects, so listening
+   and mixing from another machine is the first use, and it must "not interfere slow or crippling adi
+   daw" (d9).
+4. **ADI VST Server is the plug-in server already ruled, under its name (his word: "only to do what
+   audiogridder dose only we make it only vst3 + clap and integrate directly in adi browser").** It is
+   the server of ADR-0053, ADR-0083 and ADR-0278 d7: ADI's own, its plug-ins shown in the Browser beside
+   local ones. It hosts VST3 and CLAP and nothing else, as ADI itself does (ADR-0041). An ADI Server
+   uses it exactly as ADI Live does: a Linux server cannot run a Windows plug-in, so those run on a VST
+   Server. Several VST Servers may serve one ADI.
+5. **ADI Tools Server (his word).** The agent's local option, stem separation and other heavy helpers
+   run beside ADI or on another machine, "and we can also install that in the adi live desktop as local
+   tools instead on separate server". Stem separation inside ADI, "like ableton 12 can", is already
+   ruled: built in and offline (ADR-0064, ADR-0203 d8, ADR-0254 d11; AGT-10). This entry gives its
+   process a home and a name. The rules that AI work never runs on the audio thread and that its crash
+   never stops playback stand (ADR-0064 d1, ADR-0086).
+6. **One web application, made for the web (his word: "web version truly different then live, which is
+   probably a good thing for performance").** The same web application talks to ADI Live, for remote
+   control, and to ADI Server, for the whole work. Its screens are built for the browser one at a time.
+   It is not a copy of the desktop window. Both sit on the one control stack (ADR-0232): the same
+   commands, the same feed and the same Undo, so what an action does is written once and only the
+   drawing is separate.
+   - **Why the desktop window is not reused.** JUCE, as pinned in ADI, builds for the browser only in
+     its core module; it has no browser backend for windows. The desktop window cannot be compiled to
+     run in a browser.
+   - **Why the window is not sent as video.** It was weighed. It would show the whole application at
+     once, but each user would need a graphics machine on the server, and he wants a future with many
+     users in browsers (d11). Parked (d14).
+7. **The web application's steps, in the order of his wishes.** Each stands on its own, and stopping
+   after any step loses nothing.
+   1. Open a project, play it, hear it without loss, and see the analysers.
+   2. Mix: faders, sends, and a plug-in's parameters as sliders.
+   3. Record audio and notes in the browser, placed exactly.
+   4. An instrument in the browser ("an remote synth via the browser when i can create stuff that i
+      will later use in the project") and capture on a phone ("record wavetables impulses and
+      samples"). What is captured arrives in the Browser's Captures (ADR-0259 d2).
+   5. The editing screens: the note editor first, then the arrangement.
+8. **Two limits, said before anything is promised.**
+   - **A server's instrument played live from a browser is heard late.** The note travels to the
+     server and its sound travels back through the browser's own buffer. *The lead's estimate,
+     unmeasured:* 30 to 60 ms on a home network, and too late to play by over the internet. It is
+     measured before any figure is promised, as ADR-0107 required for the plug-in server. The remedy is
+     step 4 of d7: while the user plays, the instrument runs in the browser, and the notes are recorded
+     with their exact times. ADI's own instruments can be the same code built for the browser, because
+     the engine and the devices' DSP are free of the window toolkit (ADR-0036, ADR-0200 d5). Another
+     maker's plug-in cannot run in a browser: while recording, the user hears a stand-in or the late
+     real sound, and on playback the real plug-in.
+   - **Recording works by time stamps.** Audio and notes are captured in the browser against what the
+     performer heard, sent to the server and placed exactly. A take never depends on the network's
+     delay.
+   - Analysers computed in the browser agree with ADI's own within a stated tolerance, not bit for bit
+     (ADR-0200 d5, on processors that differ).
+9. **The audio engine is never slowed (his condition).**
+   - The network never runs on the audio thread: ADR-0053 d2 holds for every stream of this entry.
+     Sound leaves through a lock-free tap, as the analysers' taps do.
+   - A slow or lost browser loses its own frames. The engine never waits for a client.
+   - In ADI Live the web door is a helper process beside the application, off until the user switches
+     it on. While it is off, nothing runs, no port is open and nothing is captured. If the helper
+     fails, the song keeps playing.
+   - ADI Live itself keeps listening only on its own computer (ADR-0039 d4, ADR-0232 d1). The helper is
+     the one named way past that rule: the user's own switch, with pairing. Before any page is
+     promised, the trial of ADR-0259 d3 is done: the pairing, and a certificate that a browser accepts
+     on a home network (DF-C8).
+10. **Working together (the lead's reading of "sync of multiple adi live instance alongside multiple
+    adi daw server", his to strike).** It is the collaboration already ruled: people work at different
+    times, and changes arrive as batches the user applies (ADR-0182, ADR-0263). An ADI Server is a
+    participant that is always on, and can be the host that orders the batches on a local network
+    (CO-01). Editing at the same moment is not ruled here; ADR-0161 keeps it possible.
+11. **Hosting (his word: "this can open the future idea to host adi daw server on amazon or something
+    and have multiple users working via browser in the future or along side desktop app").** A
+    direction, not a design. *The lead's readings, his to strike:* a server on a cloud machine is a
+    copy its owner runs in the owner's own account; the ADI project runs no service and holds nobody's
+    data (ADR-0263). Another maker's plug-in is licensed to a machine, so on a cloud server its track
+    plays its freeze render, as on a phone (ADR-0200 d3).
+12. **The order.** Nothing of this entry is built before the plug-ins and the Mix View (ADR-0278 d14,
+    ADR-0280 d2). After them the ADI VST Server comes first (DEV-27 and the held server chain), because
+    ADI Live and ADI Server both need it; then ADI Server in the steps of d7; the ADI Tools Server when
+    the agent's work resumes. The phone pages are not the mobile application: ADR-0200's step 15 is
+    unchanged.
+13. **What ADI Live keeps true from today, so that the server never forces a rewrite.** Requirements,
+    not features, in the manner of ADR-0200 d5:
+    - the engine runs with no window and no audio device, on Linux, paced by a clock of its own;
+    - every change goes through the one write path, and everything a screen shows comes from the feed
+      or the telemetry board, so that a web screen can show what the window shows;
+    - the analysers are one core, free of the window toolkit, shared by the Mix View, the ADI-View
+      plug-in and a web page;
+    - ADI's own instruments and effects keep their DSP in plain C++, apart from any window (ADR-0200
+      d5).
+14. **Parked, not refused.** Sending the whole window as video; a special network mode for fast
+    network cards beyond ADR-0107; a design for many users on one cloud server. None is planned and
+    none is closed.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3, d6 to d9 | DF-C14 (the plan's rows for ADI Server and the web application, with d8's measurements; the trust trial is DF-C8's) |
+| d4 | DEV-27, DF-E92, DF-E116 |
+| d5 | AGT-10; the agent's rows when its work resumes |
+| d10, d11 | CO-01 to CO-05 |
+| d12 | `docs/PLAN.md` §2, the table of later rulings |
+| d13 | DF-E122 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0200 d4, ADR-0190 | "ADI Live" now names the desktop application; the separate live application stays dropped (d1) |
+| ADR-0053, ADR-0083, ADR-0278 d7 | the plug-in server is named ADI VST Server; it hosts VST3 and CLAP only (d4) |
+| ADR-0039 d4, ADR-0232 d1 | they stand for the application; a helper process beside it, off by default and paired, is the one named way onto the network (d9) |
+| ADR-0259 d3 | the phone page becomes the web application's phone pages; its trust trial comes before any page (d7, d9) |
+| ADR-0064, ADR-0254 d11, AGT-10 | stem separation and the local agent get a home, ADI Tools, inside ADI Live or on another machine (d5) |
+| DF-E116 | the server hosts no VST2; the study still weighs the compatibility connection (d4) |
+| `collab/README.md` | ADR 0282 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0283; DF-C14 and DF-E122 used |
+
+## ADR-0283 — The sixteen choices of the research check: twelve go Live's way, four differ on purpose — `DECIDED` (2026-12-06) — **DIRECTOR'S WORD OF 6 DECEMBER ("all as recommended"); AMENDS ADR-0217 d3 FOR DELETE, ADR-0268 d2 FOR AN EMPTY MIDI TRACK, ADR-0247 d9 ON SHIFTER'S DELAY AND ADR-0211 d2's STATED PRECEDENT; CORRECTS SC-469's WORDING**
+
+**What this records.** The research check of 6 December held every known fact about Live 12 against main
+and proposed 154 rows (SC-520 to SC-673, `docs/SANITY-CHECK.md`). Sixteen of them named a place where
+ADI could reasonably keep its own way. They were put to the director in plain words, twelve with Live's
+way recommended and four with a deliberate difference. His word: "all as recommended". The rows are
+fixes of the basics (ADR-0257 d1) and are worked from the register like the others; nothing is built by
+this entry.
+
+### Decisions: Live's way
+
+1. **Deleting a range of automation with Lock Envelopes off (SC-545).** The points inside go and the
+   neighbours outside are joined by a straight line, as Live. ADR-0217 d3's guard points no longer apply
+   to Delete.
+2. **Audio dropped on an empty MIDI track (SC-567).** The track becomes an audio track, as Live. ADR-0268
+   d2's instrument from a dropped sample applies to a MIDI track that already has an instrument.
+3. **Saving a plug-in's default (SC-649).** It keeps the panel's controls only, as Live's Save as Default
+   Configuration; a new copy opens at the plug-in's own settings.
+4. **The Undo History (SC-521).** A panel at the right edge of the main window in front, closed with its
+   x, as Live; not a floating window.
+5. **Undo labels (SC-525).** Live's wording everywhere, the generic "Change Value" included.
+6. **Rectangular dither (SC-533).** Live's width, so the same export nulls against Live's.
+7. **Export's starting dither (SC-535).** Triangular, as Live 12. SC-469's wording is corrected.
+8. **Flatten (SC-534).** The separate Flatten Track command goes; Bounce Track in Place on a frozen track
+   does the job, as Live 12. The bounced clip's name and its separate tail clip follow Live.
+9. **"Create Fades on Clip Edges", when the user switches it on (SC-537).** It acts as Live's: every new
+   clip edge and split gets the 4 ms default fade, with no automatic crossfade where clips only touch
+   (ADR-0273 d7). It stays off by default.
+10. **Take lane names (SC-564).** Live's: every lane "Lane", clips named after the track.
+11. **The "No Output" entry of Audio To (SC-628).** Removed; Live has none, and the Track Activator
+    silences a track.
+12. **New track colours (SC-662).** Live's rule is read with more samples and then followed; ADR-0211
+    d2's statement that Live uses "the previous colour plus one" is wrong and is corrected then. Plus one
+    stays until the reading.
+
+### Decisions: different from Live, on purpose
+
+13. **Shifter reports its delay (SC-603).** Live's Shifter in Pitch mode plays half its Window late and
+    reports nothing: a fault of Live's that ADI does not copy (his brief of 6 December). ADI's Shifter
+    reports the half-Window delay so compensation lines the track up; changing Window changes the
+    track's delay. This replaces ADR-0247 d9's choice to keep Live's way.
+14. **A sample loaded into OneShot (SC-609).** A short sample plays once and a long one loops, as Live's
+    Simpler; a long sample is not warped on load, and Warp is one press away. His rule that a dropped
+    file arrives clean (ADR-0203 d12, ADR-0214 d1) now covers instruments as well as clips.
+15. **The window's smallest size under Zoom (SC-655).** It scales with Zoom, as Live's, but never past
+    the screen the window stands on. Live's window falls off the screen at 200 %; that is not copied.
+16. **A feedback loop between two returns (SC-619).** Allowed, with one audio block per pass. Live's
+    loop returns after one sample; matching that would cost the block engine dearly, and the difference
+    shows only in deliberate feedback patches. Recorded as ADI's difference.
+
+**His note of the same day, recorded with d13.** Shifter is one of the devices he uses most in Live, and
+ADI's is not yet close to it. That is ADR-0280 d7's work (every Live device ADI carries is measured
+against Live and cloned; SC-512, DF-E119), in the order of ADR-0280 d2.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d16 | the rows named, in `docs/SANITY-CHECK.md` |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0217 d3 | Delete with Lock Envelopes off joins the neighbours outside; no guard points (d1) |
+| ADR-0268 d2 | on an empty MIDI track dropped audio makes an audio track (d2) |
+| ADR-0247 d9 | replaced: Shifter reports its half-Window delay (d13) |
+| ADR-0211 d2 | its stated precedent in Live is wrong; corrected after the reading (d12) |
+| ADR-0203 d12, ADR-0214 d1 | "a dropped file arrives clean" covers a sample loaded into an instrument (d14) |
+| SC-469 | Export starts on Triangular, as Live (d7) |
+| `collab/README.md` | ADR 0283 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0284 |
+
+## ADR-0284 — The names ADI, ADI Web, ADI Server and ADI Plugin Server; one clean public repository for each project; what a public repository may hold — `DECIDED` (2026-12-06) — **DIRECTOR'S WORD OF 6 DECEMBER; AMENDS ADR-0282 d1 AND d4 ON THE NAMES (ADR-0200 d4 STANDS AGAIN); AMENDS ADR-0276 d3 AND ADR-0278 d14: HE HAS ASKED FOR THE REBUILD, AND THE PLUG-INS' REPOSITORY IS PUBLIC; ANSWERS DF-R1's "WHEN"**
+
+**What this records.** On 6 December the director asked for the repositories to be put in order, which
+ADR-0276 d3 had left for the day he would ask. He wants every project in a repository of its own, all of
+them public, and nothing in them that could put the project at risk. He also wants to invite other
+people to work on them. The same evening he changed the product names of ADR-0282. Nothing in ADI's
+behaviour changes by this entry.
+
+### Decisions
+
+1. **The names (his word: "we can just call it ADI. The web app will be ADI web. And the server will be
+   ADI server. And the plugin server will be ADI plugin server").**
+   - **ADI** is the desktop application.
+   - **ADI Web** is the web application of ADR-0282 d6.
+   - **ADI Server** keeps its name.
+   - **ADI Plugin Server** is the plug-in server of ADR-0282 d4, VST3 and CLAP as before.
+   - **ADI Tools** keeps its name (ADR-0282 d5).
+
+   No product of ADI is named "ADI Live": the word is part of another maker's product name. ADR-0200 d4
+   stands again as written. Where ADR-0282 says "ADI Live" read "ADI", and where it says "ADI VST Server"
+   read "ADI Plugin Server"; nothing else in it changes. *The lead's note, his to rule:* ADR-0280 d1
+   calls the Session View's window LIVE; that label is looked at with the window's other texts in d5.
+2. **One public repository for each project (his word: "i dont want to work via github on privet").**
+   The DAW, the audio plug-ins, the synthesizers, the tools and the website each get a repository of
+   their own, with one clear folder structure and no second project inside. Each starts from a snapshot
+   with a new history; the old repositories are not cleaned in place. The old ones stay as they are
+   until the new ones are proven by building and testing from them. Then the director deletes the old
+   ones himself. Nobody else deletes, hides or renames a repository.
+3. **Audit first, publish once (his word: "keep a rule to never publish to clean repo things that will
+   put them in risk so i wont need to clean again").** The order for a new repository is: a snapshot on
+   the lead's machine; the word guard; a reading of the whole snapshot against d4; the fixes, in the
+   snapshot; then one publication. What does not pass d4 stays behind in the old repository until it has
+   been made to pass, and then it moves. Every later change to a clean repository, by any seat or any
+   outside contributor, is held to d4 before it merges. A repository that was published before its
+   reading counts as an old one.
+4. **What a public repository of ADI may hold.**
+   - ADI's own code and texts, and other people's open-source code under a licence ADI can use, each
+     named in a third-party notices file with its licence.
+   - Plain statements of compatibility: that ADI behaves like a named product in a named respect, or
+     opens its files. The words "clone" and "cloned" are not used; the words are "matched" and
+     "compatible".
+   - No other maker's artwork, icons, logos, fonts, presets, samples, manual text or screenshots, and
+     no file from another maker's kit that its licence does not let ADI publish.
+   - Sound code whose numbers were found from the outside: from audio passed through a product as any
+     user can pass it, and from its public manual. Each fitted number keeps, beside it, the script that
+     fits it and a note of the recordings it was fitted from. A part that cannot show this is built
+     again until it can (d6).
+   - Nothing about how a reference product was studied, no tool names from that work, and no research
+     notes. They stay on the lead's machine.
+   - No personal data, no finance records, no private pages.
+   - The seats' logs, prompts and chatter stay out; a public repository carries the decisions, the
+     plan and the registers.
+   - One line in each README that the project is not affiliated with, or endorsed by, the makers it
+     names.
+5. **The DAW's texts (his choice of "a").** Another maker's product name stays where it is a plain
+   statement of compatibility. Quotations from manuals in code comments are replaced by ADI's own words
+   with a reference to the place; texts in the window that name another product are reworded. *The
+   lead's reading, his to strike:* a device name that equals another maker's is looked at, one by one,
+   and brought to him.
+6. **Who measures does not build.** A seat that measures a reference product hands over tests and
+   recordings, never expectations or internals. A seat that builds a sound core works only from those
+   recordings, the public manual and ADI's own code. The director approves the result by ear. The goal
+   he set stands: the same sound, at the same or lower processor cost.
+7. **The website.** The old personal site is dropped. A site for ADI is built later: the projects, how
+   to contribute, and a link for support.
+8. **The order of work.** The plug-ins come first (ADR-0278 d14 stands on that), now in their clean
+   repository; the DAW's repository is prepared beside them on the lead's machine and is published when
+   it passes d3. New features of ADI stay paused as ADR-0278 d14 says.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | this entry; `docs/DECIDED.md`, "Products and servers"; DF-C14 and DF-E122 keep their work under the new names |
+| d2, d3, d5, d8 | DF-R1, rewritten by this entry; DF-R14 (the list of what stayed behind, with what each item needs) |
+| d4 | the word guard in each clean repository; the reading of d3; DF-R14 |
+| d6 | DF-R14; the plug-ins' own plan in their repository |
+| d7 | DF-R15 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0282 d1, d4 | the desktop application is ADI, the web application ADI Web, the plug-in server ADI Plugin Server (d1) |
+| ADR-0200 d4 | stands again as written: no product is named "ADI Live" (d1) |
+| ADR-0276 d3 | the director asked on 6 December; the repositories are rebuilt from snapshots, one for each project (d2, d3) |
+| ADR-0275 d14, ADR-0276 d3 | the plug-ins' repository is public (d2) |
+| ADR-0278 d14 | the rebuild is no longer "a question only after" the plug-ins; it runs beside them (d8) |
+| ADR-0013 as amended | ADI moves to a repository of its own by d2 and d3 |
+| DF-R1 | rewritten: no history is rewritten; new repositories from snapshots |
+| `collab/README.md` | ADR 0284 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0285; DF-R14 and DF-R15 used |

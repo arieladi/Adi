@@ -15,13 +15,17 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <fstream>
 #include <map>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
+#include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -58,6 +62,40 @@ std::string sqlitePath(const std::filesystem::path& path) {
 
 namespace fs = std::filesystem;
 
+#if defined(_WIN32)
+// Whether this process's token may add a file to the folder by its ACL alone,
+// without privileges. True when the answer is unknown: only a clear refusal counts.
+bool folderAclGrantsNewFiles(const fs::path& folder) {
+    constexpr SECURITY_INFORMATION parts =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD needed = 0;
+    if (GetFileSecurityW(folder.c_str(), parts, nullptr, 0, &needed) || GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        return true;
+    std::vector<unsigned char> descriptor(needed);
+    if (!GetFileSecurityW(folder.c_str(), parts, descriptor.data(), needed, &needed))
+        return true;
+    HANDLE process = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process))
+        return true;
+    HANDLE token = nullptr;
+    const bool duplicated = DuplicateToken(process, SecurityImpersonation, &token) != FALSE;
+    CloseHandle(process);
+    if (!duplicated)
+        return true;
+    GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    DWORD desired = FILE_ADD_FILE;
+    MapGenericMask(&desired, &mapping);
+    PRIVILEGE_SET privileges{};
+    DWORD privilegesLength = static_cast<DWORD>(sizeof privileges);
+    DWORD granted = 0;
+    BOOL allowed = FALSE;
+    const bool checked = AccessCheck(descriptor.data(), token, desired, &mapping, &privileges, &privilegesLength,
+                                     &granted, &allowed) != FALSE;
+    CloseHandle(token);
+    return !checked || allowed != FALSE;
+}
+#endif
+
 bool folderRejectsJournals(const fs::path& project) {
     std::error_code error;
     const auto file = fs::canonical(project, error);
@@ -68,17 +106,71 @@ bool folderRejectsJournals(const fs::path& project) {
     const HANDLE directory = CreateFileW(folder.c_str(), FILE_ADD_FILE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (directory != INVALID_HANDLE_VALUE) {
-        CloseHandle(directory);
-        return false;
+    if (directory == INVALID_HANDLE_VALUE) {
+        const DWORD failure = GetLastError();
+        return failure == ERROR_ACCESS_DENIED || failure == ERROR_WRITE_PROTECT;
     }
-    const DWORD failure = GetLastError();
-    return failure == ERROR_ACCESS_DENIED || failure == ERROR_WRITE_PROTECT;
+    CloseHandle(directory);
+    // A process with SeBackupPrivilege/SeRestorePrivilege enabled opens the
+    // folder past its ACL, but SQLite creates its -journal, -wal and -shm
+    // without backup semantics, so the ACL still refuses them. Ask the ACL.
+    return !folderAclGrantsNewFiles(folder);
 #else
     if (::access(folder.c_str(), W_OK | X_OK) == 0)
         return false;
     return errno == EACCES || errno == EPERM || errno == EROFS;
 #endif
+}
+
+// The absolute file SQLite opens, beside which it looks for -wal and -shm:
+// SQLite's unix VFS resolves symbolic links, its Windows VFS does not.
+fs::path sqliteFilePath(const fs::path& path, std::error_code& error) {
+#if defined(_WIN32)
+    return fs::absolute(path, error).lexically_normal();
+#else
+    return fs::canonical(path, error);
+#endif
+}
+
+// A project whose header says WAL but whose committed pages are all in the
+// main file: no -wal beside it, or one without a single frame (a WAL header is
+// 32 bytes). Opening it immutable then reads exactly what was saved.
+bool walProjectWithoutFrames(const fs::path& project) {
+    std::array<char, 20> header{};
+    std::ifstream file(project, std::ios::binary);
+    if (!file.read(header.data(), static_cast<std::streamsize>(header.size())))
+        return false;
+    if (std::string_view(header.data(), 16) != std::string_view("SQLite format 3\0", 16) || header[19] != 2)
+        return false;
+    std::error_code error;
+    auto wal = project;
+    wal += "-wal";
+    const auto size = fs::file_size(wal, error);
+    if (error)
+        return error == std::errc::no_such_file_or_directory;
+    return size <= 32;
+}
+
+// SQLite URI for an immutable, read-only open (SQLite "uri.html"). Every byte
+// outside the unreserved set and the path separators is percent-encoded.
+std::string immutableUri(const fs::path& project) {
+    const auto bytes = project.generic_u8string();
+    std::string uri = "file://";
+    if (bytes.empty() || bytes.front() != u8'/')
+        uri += '/'; // file:///C:/... on Windows; //server/share stays a UNC path
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (const auto c8 : bytes) {
+        const auto c = static_cast<unsigned char>(c8);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':') {
+            uri += static_cast<char>(c);
+        } else {
+            uri += '%';
+            uri += hex[c >> 4];
+            uri += hex[c & 0xF];
+        }
+    }
+    return uri + "?mode=ro&immutable=1";
 }
 
 bool insideFolder(const fs::path& path, const fs::path& configuredRoot) {
@@ -277,6 +369,12 @@ const std::vector<MigrationStep>& migrationSteps() {
                  "clip_slots_validate_insert", "clip_slots_validate_update",
                  "clips_validate_session_insert", "clips_validate_session_update",
                  "scenes_delete_clips"}});
+        // 1.28 adds optional keys to the existing channel_map. No row rewrites.
+        if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
+            released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
+        if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
+            released.push_back({kTrackRoutingSchemaUserVersion % 1000,
+                {"track_inputs", "track_inputs_source", "track_outputs"}});
         return released;
     }();
     return steps;
@@ -358,6 +456,16 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                 db.exec("INSERT INTO project SELECT * FROM temp.adi_project_upgrade");
                 db.exec("DROP TABLE temp.adi_project_upgrade");
                 for (const auto& sql : adjuncts) db.exec(sql);
+            }
+            if (step.toMinor == kTrackRoutingSchemaUserVersion % 1000) {
+                // Match the staged schema's project marker on existing files.
+                SQLite::Statement marker(db,
+                    "INSERT INTO extensions(ns,key,criticality,min_reader) "
+                    "VALUES('org.adidaw.track-routing','audio_routes','essential',?) "
+                    "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                    "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+                marker.bind(1, kTrackRoutingSchemaUserVersion);
+                marker.exec();
             }
         }
         // Bookkeeping, then the version LAST: until this statement runs, the
@@ -695,17 +803,41 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     // exactly what the check exists to avoid.
     std::int32_t appId = 0;
     std::int32_t userVersion = 0;
-    try {
+    const auto readHeader = [&] {
         appId = SQLite::Statement(*db, "PRAGMA application_id").executeStep()
                     ? db->execAndGet("PRAGMA application_id").getInt()
                     : 0;
         userVersion = db->execAndGet("PRAGMA user_version").getInt();
+    };
+    try {
+        readHeader();
     } catch (const SQLite::Exception& error) {
         const auto code = error.getErrorCode() & 0xff;
-        err = (code == SQLITE_CANTOPEN || code == SQLITE_IOERR || code == SQLITE_READONLY || code == SQLITE_PERM) &&
-                folderRejectsJournals(openPath)
-            ? StoreError::ProjectFolderReadOnly : StoreError::SchemaCorrupt;
-        return nullptr;
+        const bool folderRefuses =
+            (code == SQLITE_CANTOPEN || code == SQLITE_IOERR || code == SQLITE_READONLY || code == SQLITE_PERM) &&
+            folderRejectsJournals(openPath);
+        bool immutable = false;
+        std::error_code realError;
+        const auto real = folderRefuses && !exclusive ? sqliteFilePath(openPath, realError) : fs::path{};
+        if (!real.empty() && !realError && walProjectWithoutFrames(real)) {
+            // A WAL-mode project (copied while open, or left by a crash after
+            // its last checkpoint) needs a -shm that this folder cannot hold,
+            // even to read. All its pages are in the main file, so it opens
+            // read-only as immutable (SQLite "WAL mode on read-only media"),
+            // as ADR-0278 d4 rules. A -wal holding frames is refused instead:
+            // reading without it would show an older song and not say so.
+            try {
+                db = std::make_unique<SQLite::Database>(immutableUri(real),
+                                                        SQLite::OPEN_READONLY | SQLite::OPEN_URI);
+                readHeader();
+                readOnly = true;
+                immutable = true;
+            } catch (const SQLite::Exception&) {}
+        }
+        if (!immutable) {
+            err = folderRefuses ? StoreError::ProjectFolderReadOnly : StoreError::SchemaCorrupt;
+            return nullptr;
+        }
     }
 
     if (appId != kApplicationId) {
@@ -864,6 +996,12 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
+            if (ns == "org.adidaw.track-routing" && key == "audio_routes" &&
+                readerVersion >= kTrackRoutingSchemaUserVersion && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull() &&
+                db_->execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
+                                "AND name IN ('track_inputs','track_outputs')").getInt() == 2)
                 continue;
             const char* fadeTable = nullptr;
             if (ns == "org.adidaw.clip-volume" && key == "envelopes")

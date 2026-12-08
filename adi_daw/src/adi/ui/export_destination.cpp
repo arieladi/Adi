@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/ui/export_destination.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/render/provisional_delivery.hpp"
 #include <algorithm>
 #include <atomic>
@@ -201,14 +202,21 @@ std::error_code restoreRecoveryLink(const fs::path& backup, const fs::path& dest
 }
 
 std::error_code restoreRecoveryCopy(const fs::path& backup, const fs::path& destination,
-                                    const media::FileRevision& expected) noexcept {
+                                    const media::FileRevision& expected, const ExportDestinationHooks& hooks,
+                                    bool& checkedRename) noexcept {
     try {
         std::error_code error;
         if (media::readFileRevision(backup, error) != expected)
             return error ? error : std::make_error_code(std::errc::state_not_recoverable);
         // This volume has no hard links. Move the private copy into the absent
         // name with the exclusive rename, which never replaces a later arrival.
-        const auto restored = media::publishFile(backup, destination, {}, media::PublishPolicy::AtomicOnly);
+        // exFAT, FAT32 and some SMB or FUSE volumes lack that rename too: then
+        // the name is checked free right before a plain rename, and reported.
+        media::PublishHooks publish;
+        publish.rename = hooks.restoreRename;
+        const auto restored = media::publishFile(backup, destination, publish,
+                                                 media::PublishPolicy::CheckedRenameFallback);
+        checkedRename = restored.usedFallback && restored.status == media::PublishStatus::published;
         if (restored.status == media::PublishStatus::published)
             return {};
         return std::make_error_code(restored.status == media::PublishStatus::exists ? std::errc::file_exists
@@ -312,6 +320,17 @@ void ExportDestinationTransaction::prepare(std::vector<render::Job>& jobs,
             fs::copy_file(confirmed->path, backup, copyError);
         if (!copyError)
             fs::last_write_time(backup, writeTime, copyError);
+        // The old file goes to the Trash next: its copy must be on disk first.
+        // A volume that cannot flush at all keeps the copy, with a warning.
+        if (!copyError) {
+            const auto flushed = media::syncPublishedFile(backup);
+            if (flushed && media::syncUnsupported(flushed))
+                recoveryUnflushed_ = true;
+            else
+                copyError = flushed;
+        }
+        if (!copyError)
+            (void)media::syncPublishedDirectory(recoveryDirectory); // best effort, as for every publication
         if (copyError)
             throw fs::filesystem_error("Cannot preserve the previous export for rollback. Choose an unused filename",
                                        confirmed->path, copyError);
@@ -352,6 +371,9 @@ std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& en
     const auto recoveryDirectory = stage_ / "recovery";
     fs::create_directory(recoveryDirectory);
     std::string warnings;
+    if (recoveryUnflushed_)
+        appendWarning(warnings, "This volume cannot flush files to disk, so the former export's private copy "
+                                "was kept without that guarantee.");
     for (auto& entry : entries) {
         checkCancellation(stop);
         const auto source = entry.result.output;
@@ -421,13 +443,13 @@ std::string ExportDestinationTransaction::rollback() {
         it->receipt.release();
     }
 
-    bool keepFormerExport = false, restorationSyncFailed = false;
+    bool keepFormerExport = false, restorationSyncFailed = false, checkedRename = false;
     if (replacement_ && replacement_->existing && !recovery_.empty()) {
         std::error_code error;
         const auto& path = replacement_->path;
         const auto present = media::readFileRevision(path, error);
         if (!present && error == std::errc::no_such_file_or_directory) {
-            keepFormerExport = bool(recoveryCopy_ ? restoreRecoveryCopy(recovery_, path, *recoveryCopy_)
+            keepFormerExport = bool(recoveryCopy_ ? restoreRecoveryCopy(recovery_, path, *recoveryCopy_, hooks_, checkedRename)
                                                   : restoreRecoveryLink(recovery_, path, replacement_->existing->identity));
             restorationSyncFailed = !keepFormerExport && bool(media::syncPublishedDirectory(directory_));
         } else {
@@ -452,6 +474,10 @@ std::string ExportDestinationTransaction::rollback() {
     if (keepFormerExport)
         appendWarning(warnings, "The former export could not be restored at " + media::pathUtf8(replacement_->path) +
                                     "; its recovery copy is at " + media::pathUtf8(recovery_) + ".");
+    if (checkedRename)
+        appendWarning(warnings, "The former export was restored at " + media::pathUtf8(replacement_->path) +
+                                    " with a plain rename, because this volume has no exclusive rename; the name was"
+                                    " free just before, but a file saved there at that instant could have been replaced.");
     if (restorationSyncFailed)
         appendWarning(warnings, "The former export was restored, but its directory sync could not be confirmed.");
     if (cleanupError)

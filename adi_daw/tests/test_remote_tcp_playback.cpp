@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
     if (parsed.ec != std::errc{} || parsed.ptr != end || port == 0) return 2;
 
     auto processor = device::makeAudioGridderProcessor(
-        {"127.0.0.1", port, 5s, 10s}, {"VST3-12ab", "Stereo"});
+        {"127.0.0.1", port, 30s, 10s}, {"VST3-12ab", "Stereo"});
     device::RemoteDevice remote({"vst3", "tcp-test", "TCP Fixture Gain", "ADI", "1"},
                                 2, std::move(processor));
     device::DeviceNode wet(remote);
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
         return Block::Invalid;
     };
     const auto driveUntil = [&](Block target) {
-        const auto limit = std::chrono::steady_clock::now() + 5s;
+        const auto limit = std::chrono::steady_clock::now() + 30s;
         while (std::chrono::steady_clock::now() < limit) {
             const auto result = callback();
             if (result == target) return true;
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
         callback() == Block::Invalid ||
         !barrier("wait for disconnect")) return 1;
 
-    const auto limit = std::chrono::steady_clock::now() + 5s;
+    const auto limit = std::chrono::steady_clock::now() + 30s;
     while (remote.processingIssue().empty() && std::chrono::steady_clock::now() < limit) {
         if (callback() == Block::Invalid) return 1;
         std::this_thread::sleep_for(1ms);

@@ -176,5 +176,20 @@ void refusals() {
     bad=m;bad.clips[0].lengthTicks=INT64_MAX;bad.clips[0].posTicks=1;AutomationProgram overflow(bad,48000);check(problem(overflow,"musical placement"),"overflowing placement refused before arithmetic");
     bad=m;bad.clips[0].loopEnabled=true;bad.clips[0].loopLenTicks=Q;bad.clips[0].lengthTicks=Q*1100000;AutomationProgram huge(bad,48000);check(problem(huge,"repeat budget"),"excessive loop expansion refuses without unbounded allocation");
 }
+// SPEC §6.3.3: a clip's Volume envelope plays from the fader's -70 dB floor,
+// as the Arrangement lane does; a device parameter's envelope is not floored.
+void faderFloor() {
+    auto m=model();m.clips.push_back(clip(10,0,4*Q));data(m,10,{pt(0,-150,2,0.5f),pt(2*Q,0)});
+    AutomationProgram p(m,48000);const auto& l=lane(p);
+    check(p.problems().empty() && l.laneFloor==kFaderFloorDb,"a clip envelope's Volume lane carries the fader floor");
+    check(valueAt(l,0)==-150 && valueAt(l,48000)==0,"at its points the clip envelope plays the stored values");
+    // On the fader's scale (SC-513, SPEC §6.3.3): the depth runs from the foot (depth 1) along the bend.
+    const auto onScale=[](double x){return meterLevel(1.+(meterDepth(0)-1.)*curveShape(2,x,0.5));};
+    check(near(valueAt(l,24000),onScale(0.5)) && near(valueAt(l,12000),onScale(0.25)),
+          "between silence and 0 dB the clip envelope rises from the foot along its Exp bend, on the fader's scale");
+    auto d=model(false,true);d.clips.push_back(clip(10,0,4*Q));data(d,10,{pt(0,0),pt(2*Q,1)});
+    AutomationProgram device(d,48000);
+    check(lane(device).laneFloor==kNoFloor && near(valueAt(lane(device),24000),0.5),"a device envelope has no floor");
+}
 } // namespace
-int main(){try{placement();signedPrefixAndNativeEnd();curvesAndTempo();loopsAndOverlap();boundariesAndRealtime();rendersAndStore();refusals();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{placement();signedPrefixAndNativeEnd();curvesAndTempo();loopsAndOverlap();boundariesAndRealtime();rendersAndStore();refusals();faderFloor();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

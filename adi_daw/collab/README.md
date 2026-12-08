@@ -368,6 +368,9 @@ subject, say so in your log instead of writing it twice.
 | 0279 | win | `win/records-1130` | the Grid: ADI's own Grid window over the same Pd patch, Thru, ready-made connections, three kinds of Grid device, the panel's readings | used |
 | 0280 | win | `win/records-1202` | the directions of 1 December: three main windows, his plug-ins in the Mix View, permissions at launch, Play from a selected clip, devices cloned by measurement, two additions, the synths as snapshots | used |
 | 0281 | win | `land/basics-1203a` | a selected clip and a time selection look different; a fader's automation lane has a floor; Live's automation look is the target | used |
+| 0282 | win | `win/records-1206` | four products: ADI Live, ADI Server, ADI VST Server and ADI Tools Server; one web application built screen by screen; what ADI Live keeps true for the server | used |
+| 0283 | win | `win/records-1206` | the sixteen choices of the research check of 6 December: twelve go Live's way, four differ on purpose (Shifter's delay, OneShot's load, the window's smallest size, a feedback loop between returns) | used |
+| 0284 | win | `win/records-1206b` | the names ADI, ADI Web, ADI Server and ADI Plugin Server; one clean public repository for each project, audited before it is published; what a public repository may hold | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a

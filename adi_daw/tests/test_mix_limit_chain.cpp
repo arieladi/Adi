@@ -13,12 +13,14 @@
 #include <thread>
 
 namespace {thread_local bool realtime=false;std::atomic<unsigned> allocations{0},deallocations{0};}
-void* operator new(std::size_t bytes){if(realtime)++allocations;if(auto* p=std::malloc(bytes?bytes:1))return p;throw std::bad_alloc();}
-void* operator new[](std::size_t bytes){return ::operator new(bytes);}
-void operator delete(void* p)noexcept{if(p&&realtime)++deallocations;std::free(p);}
-void operator delete[](void* p)noexcept{::operator delete(p);}
-void operator delete(void* p,std::size_t)noexcept{::operator delete(p);}
-void operator delete[](void* p,std::size_t)noexcept{::operator delete(p);}
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if(realtime)++allocations;
+}
+void adi::test::countReplacedDelete(void* p) noexcept {
+    if(p&&realtime)++deallocations;
+}
 namespace {
 namespace chain=adi::mix::limit_chain;namespace clip=adi::mix::clip;namespace limiter=adi::mix::limiter;
 int checks=0,failures=0;

@@ -10,9 +10,9 @@ namespace color_cab_card {
 inline constexpr Control face[]{
     {"2", {70, 568, 218, 397}, Style::Main, "Dry / Wet"},
 };
-// SC-484's Size chooser and build status, in the sheet's Size row and rebuild note.
-inline constexpr Area sizeChooser{300, 632, 267, 65};
-inline constexpr Area buildStatus{559, 495, 422, 70};
+inline constexpr Area sizeButtons{299, 578, 309, 165};
+inline constexpr Area designControls{618, 570, 368, 400};
+inline constexpr Area buildStatus{535, 484, 445, 76};
 
 inline juce::String controlText(std::string_view id, const DevicePanelData &data, const Selection &) {
     return id == "2" ? sample_graphics::percentage(value(data, id)) : juce::String{};
@@ -38,7 +38,8 @@ inline void decorate(juce::Graphics &graphics, juce::Rectangle<float> area, cons
                      const Selection &, const engine::Snapshot *) {
     using namespace sample_graphics;
     const auto graph = subArea(area, {511, 0, 489, 425});
-    title(graphics, graph.reduced(6.f, 4.f).withHeight(13.f), "Sample colour");
+    title(graphics, graph.reduced(6.f, 4.f).withHeight(13.f), "The colour taken from it");
+    title(graphics, subArea(area, {298, 484, 235, 76}), "HOW THE COLOUR IS MADE");
     graphics.setColour(edge);
     graphics.drawHorizontalLine(juce::roundToInt(subArea(area, {0, 461, 0, 0}).getY()), area.getX(), area.getRight());
 }

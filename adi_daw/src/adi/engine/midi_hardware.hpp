@@ -15,6 +15,10 @@ struct MidiHardwareSink {
     void* context = nullptr;
     void (*send)(void*, std::uint64_t port, std::int64_t track, std::int64_t sample, std::uint32_t word) noexcept = nullptr;
     void (*reset)(void*) noexcept = nullptr;
+    // The worker sends setup as one ordered transaction before the track's words.
+    void (*configureZone)(void*, std::uint64_t port, std::int64_t track, std::int64_t sample,
+                          bool upper, std::uint8_t memberCount) noexcept = nullptr;
+    std::uint32_t (*epoch)(void*) noexcept = nullptr; // epoch captured by this audio block
 };
 
 // An internal release request has no UMP message type.

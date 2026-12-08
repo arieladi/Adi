@@ -41,6 +41,7 @@ target_link_libraries(adi_ui_shared_analysis_tests PRIVATE adi_core adi_warnings
 add_test(NAME adi_ui_shared_analysis_tests COMMAND adi_ui_shared_analysis_tests)
 add_executable(adi_ui_document_tests tests/test_ui_document.cpp)
 target_link_libraries(adi_ui_document_tests PRIVATE adi_settings adi_warnings)
+target_compile_definitions(adi_ui_document_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
 add_test(NAME adi_ui_document_tests COMMAND adi_ui_document_tests)
 add_executable(adi_ui_window_state_tests tests/test_ui_window_state.cpp)
 target_link_libraries(adi_ui_window_state_tests PRIVATE adi_core adi_settings adi_warnings)
@@ -133,7 +134,8 @@ if(ADI_WITH_JUCE)
         target_sources(adi_ui_shell_tests PRIVATE src/juce/ui_backup_trash.cpp)
         target_link_libraries(adi_ui_shell_tests PRIVATE ole32 shell32)
     endif()
-    target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui")
+    target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui"
+        ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
     # The suite's fixtures keep whole root windows on the stack. Windows gives a program 1 MB of stack
     # where Linux and macOS give 8 MB, and a Debug build's frames are large: on 27 November the root grew
     # (the Info box's own analyser, the recording fixtures) and the suite overflowed on Windows only. The

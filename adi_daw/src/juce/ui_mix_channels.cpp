@@ -2,6 +2,7 @@
 #include "ui_mix_channels.hpp"
 #include "adi/engine/mixer.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
+#include "ui_controls.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
 #include <algorithm>
@@ -392,9 +393,14 @@ void MixChannelBrowser::mouseDown(const juce::MouseEvent &event) {
     infoPressed_ = event.eventComponent == &preview && event.mods.isLeftButtonDown() && current();
 }
 
+void MixChannelBrowser::mouseDrag(const juce::MouseEvent &event) {
+    if (infoPressed_ && movedPastSlop(event))
+        infoPressed_ = false;
+}
+
 void MixChannelBrowser::mouseUp(const juce::MouseEvent &event) {
     if (std::exchange(infoPressed_, false) && event.eventComponent == &preview &&
-        preview.getLocalBounds().contains(event.getPosition()) && !event.mouseWasDraggedSinceMouseDown() &&
+        preview.getLocalBounds().contains(event.getPosition()) && !movedPastSlop(event) &&
         current() && onOpenInfo) onOpenInfo();
 }
 } // namespace adi::ui

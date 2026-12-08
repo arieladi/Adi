@@ -470,7 +470,7 @@ public:
     AudioGridderProcessor(AudioGridderEndpoint endpoint, AudioGridderPlugin plugin)
         : endpoint_(std::move(endpoint)), plugin_(std::move(plugin)) {}
 
-    bool prepare(double sampleRate, std::int32_t channels, std::int32_t frames, bool,
+    bool prepare(double sampleRate, std::int32_t channels, std::int32_t frames, bool offline,
                  std::int32_t& pluginLatency, std::string& error) override {
         release();
         error.clear();
@@ -499,6 +499,8 @@ public:
         sampleRate_ = sampleRate;
         channels_ = channels;
         frames_ = frames;
+        blockTimeout_ = offline ? std::max(endpoint_.blockTimeout, kRemoteOfflineBlockTimeout)
+                                : endpoint_.blockTimeout;
         const auto deadline = Clock::now() + endpoint_.setupTimeout;
         const HandshakeShape setup{sampleRate, channels, frames, plugin_.instrument};
         if (!openWorker(address, endpoint_.port, setup, deadline,
@@ -512,7 +514,7 @@ public:
     }
 
     bool exchange(const RemoteBlock& input, std::span<float> output, std::string& error) override {
-        return exchangeBefore(input, output, Clock::now() + endpoint_.blockTimeout, error);
+        return exchangeBefore(input, output, Clock::now() + blockTimeout_, error);
     }
 
     [[nodiscard]] bool supportsState() const noexcept override { return true; }
@@ -629,7 +631,7 @@ private:
         const std::vector<float> silent(samples);
         std::vector<float> discard(samples);
         const RemoteBlock warmup{channels_, frames_, silent, {}, std::nullopt};
-        return exchangeBefore(warmup, discard, std::min(deadline, Clock::now() + endpoint_.blockTimeout), error);
+        return exchangeBefore(warmup, discard, std::min(deadline, Clock::now() + blockTimeout_), error);
     }
 
     bool exchangeBefore(const RemoteBlock& input, std::span<float> output, Deadline deadline,
@@ -743,6 +745,7 @@ private:
     std::vector<std::byte> request_;
     std::vector<RemoteParameter> parameters_;
     double sampleRate_ = 0;
+    std::chrono::milliseconds blockTimeout_{};
     std::int32_t channels_ = 0, frames_ = 0, latency_ = 0;
     bool ready_ = false;
     bool commandStreamUsable_ = false;

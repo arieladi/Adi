@@ -10,6 +10,8 @@ namespace adi::device {
 struct NativePluginEndpoint {
     net::PluginServerAddress address;
     std::chrono::milliseconds setupTimeout{5000};
+    /// The realtime block deadline. An offline preparation (export, freeze)
+    /// waits up to kRemoteOfflineBlockTimeout instead.
     std::chrono::milliseconds blockTimeout{1000};
 };
 

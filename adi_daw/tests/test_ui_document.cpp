@@ -16,6 +16,7 @@
 #include "adi/recording_commands.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/settings/store.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/ui/playback_problems.hpp"
 #include "adi/ui/plugin_hold_off.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
@@ -935,7 +936,10 @@ void reportedDeviceLatency(const std::filesystem::path &dir) {
 void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     struct IdleProbe final : SurfaceKnobs {
         explicit IdleProbe(engine::EventFlow flow) : SurfaceKnobs(0, flow) {}
+        // It stands in for the CLAP plug-ins the song names: only hosted plug-ins are woken (ADR-0278 d17).
+        const device::DeviceIdentity &identity() const noexcept override { return hosted; }
         std::int64_t tailSamples() const noexcept override { return 0; }
+        device::DeviceIdentity hosted{"clap", "idle.instrument", "Idle synth", "ADI", "1.0"};
         void process(const engine::NodeIo &io) noexcept override {
             ++calls;
             device::passThrough(io);
@@ -996,6 +1000,12 @@ void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
         io.streamTimeSamples += io.frames;
         return std::array{first->calls - was[0], second->calls - was[1], effect->calls - was[2]};
     };
+    // A hosted plug-in sleeps only after its output has been quiet for the hold (ADR-0278 d17: 30 seconds).
+    const auto settle = [&] {
+        for (int i = 0; i < 48000 * 31 / frames; ++i)
+            (void)block();
+    };
+    settle();
     check(block() == std::array{0, 0, 0}, "idle instrument: unselected and unarmed zero-tail devices sleep");
     const auto published = doc->session().graph().stats().published;
     const auto ops = OpJournal(doc->store()).count();
@@ -1013,9 +1023,12 @@ void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     check(armSecond(true) && block() == std::array{1, 1, 0},
           "idle instrument: an explicitly armed synth runs even when a different track is selected");
     selection.track = 0;
-    check(doc->sessionState().select(selection, error) && block() == std::array{0, 1, 0},
-          "idle instrument: deselection lets the unarmed synth sleep");
-    check(armSecond(false) && block() == std::array{0, 0, 0},
+    const bool deselected = doc->sessionState().select(selection, error);
+    settle();
+    check(deselected && block() == std::array{0, 1, 0}, "idle instrument: deselection lets the unarmed synth sleep");
+    const bool disarmed = armSecond(false);
+    settle();
+    check(disarmed && block() == std::array{0, 0, 0},
           "idle instrument: releasing the last protection lets both synths sleep");
     doc->sessionState().restore({{"selection", {{"track", 2}}}});
     check(block() == std::array{1, 0, 0} &&
@@ -1032,7 +1045,8 @@ void selectedOrArmedInstrumentStaysAwake(const std::filesystem::path &dir) {
     second = dynamic_cast<IdleProbe *>(doc->session().instanceFor(21));
     effect = dynamic_cast<IdleProbe *>(doc->session().instanceFor(22));
     io.streamTimeSamples = 0;
-    check(first && second && effect && block() == std::array{1, 0, 0},
+    // The other two are hosted and start awake until their quiet hold passes; only the selected synth is asserted.
+    check(first && second && effect && block()[0] == 1,
           "idle instrument: the restored track is awake from the first callback");
     doc->release();
 }
@@ -1780,7 +1794,7 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
         const auto view = document->view().current();
         return std::any_of(view->sampleSlots.begin(), view->sampleSlots.end(), [&](const auto &slot) {
             return slot && slot->deviceId == cabId && slot->slot == 1 && !slot->empty && !slot->missing &&
-                   slot->hasDerivedState && slot->fileName == name && slot->colorCabSize == size;
+                   slot->hasDerivedState && slot->fileName == name && slot->colorCabOptions.size == size;
         });
     };
     const auto kernelSizeIs = [](const auto &bytes, std::size_t size) {
@@ -1797,7 +1811,7 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
     const auto firstSampleHead = head();
     check(!emptySample.empty() && firstSample != emptySample && kernelSizeIs(firstSample, defaultSize),
           "SC-484: the live instance receives the default-sized derived kernel");
-    const auto job = document->colorCabSizeJob(cabId, largerSize);
+    const auto job = document->colorCabDesignJob(cabId, {.size = largerSize});
     auto prepared = ui::ProjectDocument::captureSampleEdit(job);
     check(document->applySampleEdit(std::move(prepared), job) && slotIs("cab-low.wav", largerSize),
           "SC-484: choosing a larger Size rebuilds the same sample's colour");
@@ -1821,6 +1835,23 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
           "SC-484: one Undo restores the earlier sample and its live colour");
     check(navigate(false) && slotIs("cab-high.wav", largerSize) && sampleState() == nextSample,
           "SC-484: Redo restores the replacement sample and its live colour");
+    const auto legacy = device::inspectBuiltinSample(Payload::from_cbor(firstSample));
+    check(legacy.colorCabOptions == dsp::ColorCabOptions{}, "SC-504: an old sample uses the original DSP settings");
+    constexpr dsp::ColorCabOptions design{largerSize, .8, .7, 7.};
+    const auto redesign = document->colorCabDesignJob(cabId, design);
+    check(document->applySampleEdit(ui::ProjectDocument::captureSampleEdit(redesign), redesign),
+          "SC-504: the worker rebuilds Gamma, Smoothing and Pitch in one edit");
+    const auto designSample = sampleState();
+    const auto designState = Payload::from_cbor(designSample);
+    check(device::inspectBuiltinSample(designState).colorCabOptions == design &&
+              designState.at("derived") != Payload::from_cbor(nextSample).at("derived"),
+          "SC-504: the saved settings are read back and produce a new response");
+    check(navigate(true) && sampleState() == nextSample &&
+              navigate(false) && sampleState() == designSample,
+          "SC-504: undo and redo restore both the settings and derived response");
+    check(document->clearSample(cabId, 1) && document->assignSample(cabId, 1, first, 9) &&
+              device::inspectBuiltinSample(Payload::from_cbor(sampleState())).colorCabOptions == design,
+          "SC-504: clearing and replacing the sample keep the chosen design");
     document->release();
 #else
     (void)dir;
@@ -3437,6 +3468,104 @@ void resamplingRecording(const std::filesystem::path &dir) {
         if (mixed)
             check(verify(10, 1, 0.375f, false), "SC-269: a mixed take keeps the original aliased physical input");
     }
+}
+
+void trackAudioInputRecording(const std::filesystem::path &dir) {
+    class Half final : public device::DeviceInstance {
+      public:
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        void process(const engine::NodeIo &io) noexcept override {
+            for (int ch = 0; ch < io.channels; ++ch)
+                for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i)
+                    io.out[ch][i] = io.in[ch][i] * 0.5f;
+        }
+      private:
+        device::DeviceIdentity identity_{"clap", "test.sc277.half", "Half", "", ""};
+    };
+    WorkerTone source;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "track-audio-input.adi", true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref && request.ref->uid == "test.sc277.half")
+                return std::make_unique<Half>();
+            return {};
+        }, error);
+    check(doc != nullptr, "SC-277: open a document for Track Audio From");
+    if (!doc)
+        return;
+    check(!hasTrackAudioInputStorage(doc->store()), "SC-277: default projects leave the new format inactive");
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Track Audio From schema");
+    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    auto &db = doc->store().db();
+    db.exec(sql);
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr std::int64_t song = 30, pre = 31, post = 32, mixer = 33;
+    const std::array routes{std::pair{pre, engine::Tap::PreFx}, std::pair{post, engine::Tap::PostFx},
+                            std::pair{mixer, engine::Tap::PostMixer}};
+    if (!edit("track.create", {{"id", song}, {"kind", "audio"}, {"name", "Program"}})) {
+        check(false, "SC-277: create the source track");
+        return;
+    }
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(30,'clap','test.sc277.half','Half')");
+    bool setup = edit("chain.create", {{"id", 30}, {"track", song}, {"ord", 0}, {"name", "Devices"}}) &&
+                 edit("device.insert", {{"id", 30}, {"chain", 30}, {"ord", 0}, {"ref", 30}, {"name", "Half"}}) &&
+                 edit("mixer.setVolume", {{"id", song}, {"db", -6.020599913279624}});
+    for (const auto &[receiver, tap] : routes)
+        setup = setup && edit("track.create", {{"id", receiver}, {"kind", "audio"}, {"name", "Receiver"}}) &&
+                (receiver != mixer || edit("track.setInput", {{"id", receiver}, {"input", "resampling"}})) &&
+                edit("track.setArm", {{"id", receiver}, {"armed", true}}) &&
+                edit("track.setMonitorMode", {{"id", receiver}, {"mode", 0}}) &&
+                doc->ops().submit(setTrackAudioInput(receiver, rows::TrackAudioInput{song, tap})).ok;
+    setup = setup && doc->synchronise();
+    check(setup, "SC-277: save three distinct tap sources on armed Monitor Off tracks");
+    if (!setup)
+        return;
+    doc->session().setSourcesFor([&](std::int64_t track) {
+        return track == song ? std::vector<engine::Node *>{&source} : std::vector<engine::Node *>{};
+    });
+    constexpr int frames = 64, blocks = 12;
+    constexpr std::uint32_t takeFrames = frames * blocks;
+    constexpr auto start = textproj::kPPQ;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(start, 0, false, 100);
+    check(started, "SC-277: start the three Track Audio From takes without hardware inputs");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> left{}, right{};
+    float *out[]{left.data(), right.data()};
+    for (int block = 0; block < blocks; ++block)
+        doc->process({out, nullptr, 2, 0, frames, block * frames});
+    check(std::abs(left.back() - 0.03125f) < 0.0001f && std::abs(right.back() - 0.03125f) < 0.0001f,
+          "SC-277: Monitor Off leaves Main with just the source's processed and mixed signal");
+    doc->release();
+    check(doc->settleRecording(), "SC-277: finalise all three tap takes together");
+    const auto result = doc->takeLanded();
+    check(result && result->ok && result->clips.size() == 3, "SC-277: each tap lands an Arrangement clip");
+    const auto verify = [&](std::int64_t track, float value) {
+        SQLite::Statement clip(db,
+                               "SELECT c.pos_ticks, m.rel_path FROM clips c JOIN audio_clips a ON c.id=a.clip_id "
+                               "JOIN media_files m ON a.media_id=m.id WHERE c.track_id=?");
+        clip.bind(1, track);
+        if (!clip.executeStep() || clip.getColumn(0).getInt64() != start)
+            return false;
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(clip.getColumn(1).getString()));
+        std::array<float, 2 * takeFrames> samples{};
+        return wav.channels() == 2 && wav.frames() == takeFrames && wav.read(samples.data(), takeFrames) == takeFrames &&
+               std::all_of(samples.begin() + takeFrames, samples.end(),
+                           [value](float sample) { return std::abs(sample - value) < 0.0001f; });
+    };
+    check(verify(pre, 0.125f) && verify(post, 0.0625f) && verify(mixer, 0.03125f),
+          "SC-277: Pre FX, Post FX, and Post Mixer WAVs isolate the stages without a hardware offset");
 }
 
 void recordingBitDepth(const std::filesystem::path &dir) {
@@ -8631,6 +8760,8 @@ int main(int argc, char **argv) {
         externalInputRecording(externalInputDir.path());
         test::TempDirectory resamplingDir("ui_document", "resampling");
         resamplingRecording(resamplingDir.path());
+        test::TempDirectory trackInputDir("ui_document", "track-input");
+        trackAudioInputRecording(trackInputDir.path());
         arrangementRecord(recordDir.path());
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);

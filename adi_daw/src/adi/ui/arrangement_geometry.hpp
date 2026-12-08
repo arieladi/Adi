@@ -115,10 +115,20 @@ struct ArrangementGeometry {
     std::map<std::int64_t, int> automationLaneHeights;
     // Folded ordinary tracks keep their row and their expanded height.
     std::set<std::int64_t> foldedTracks;
-    // Bitwig's Use Large Track Height (Master Reference 10, Figure 33): off, every track shows
-    // at half its height, never below the smallest. The heights kept are the large ones.
-    bool largeTracks = true;
     static constexpr int kMinTrackHeight = 24, kMaxTrackHeight = 512;
+    // Auto-zoom, as Bitwig 6 does it (Shift+Z): while on, the selected track, or the selected
+    // automation lane, is drawn at the zoom size and every other at its own height. Resizing the
+    // zoomed one sets the zoom size, which the next selection then takes. A view setting, kept per
+    // window, so no step of Undo. The size until one is set is twice a new track's.
+    static constexpr int kDefaultZoomHeight = 176;
+    bool autoZoom = false;
+    int zoomHeight = kDefaultZoomHeight;
+    // The track whose selected automation lane is zoomed instead of the track itself (0: none), and
+    // what the zoom adds to that track's lanes; the view keeps both (ArrangementView::syncLaneZoom).
+    std::int64_t zoomedLaneTrack = 0;
+    int zoomedLaneExtra = 0;
+    // The track drawn at the zoom size: the selected one, unless a lane of a track is zoomed.
+    std::int64_t zoomedTrack() const noexcept { return autoZoom && zoomedLaneTrack == 0 ? selection.track : 0; }
     // The project view (Master Reference 10, ADR-0112 d2): the tracks a view leaves out, sorted.
     // They take no room, so every walk down the rows passes over them; their heights are kept.
     std::vector<std::int64_t> hidden;
@@ -197,33 +207,54 @@ struct ArrangementGeometry {
             return 0;
         if (foldedTracks.contains(id))
             return kMinTrackHeight;
+        if (id != 0 && id == zoomedTrack())
+            return zoomHeight;
         const auto i = heights.find(id);
-        const int h = i == heights.end() ? height : i->second;
-        return largeTracks ? h : std::max(kMinTrackHeight, h / 2);
+        return i == heights.end() ? height : i->second;
     }
     int stackHeightFor(std::int64_t id) const noexcept {
         const int base = heightFor(id);
         if (base == 0 || automationLaneHeights.empty() || foldedTracks.contains(id))
             return base;
         const auto it = automationLaneHeights.find(id);
-        return it == automationLaneHeights.end() ? base : base + std::max(0, it->second);
+        if (it == automationLaneHeights.end())
+            return base;
+        return base + std::max(0, it->second) + (id == zoomedLaneTrack && autoZoom ? zoomedLaneExtra : 0);
     }
-    // `next` is a height as shown; while the tracks are small it is kept at twice that, so
-    // the track comes back at the size it was given.
+    // `next` is a height as shown. The track auto-zoom enlarges takes it as the zoom size, which
+    // its own height and every other track's keep out of. With `all` every track takes it (Live 12
+    // manual 6.9: "hold Alt while resizing a single track"), the zoom size too when the track
+    // resized is the zoomed one, so its edge follows the drag. A folded zoomed track that a drag
+    // unfolds comes back at the zoom size: the drag that unfolds it never shrinks it.
     void resizeTrack(std::int64_t id, int next, bool all = false) {
+        const bool zoomed = id != 0 && id == zoomedTrack();
         if (!all && foldedTracks.contains(id)) {
             if (next <= kMinTrackHeight)
                 return; // A drag that leaves the row folded keeps its expanded height.
             foldedTracks.erase(id);
+            if (zoomed)
+                return;
         }
         next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
-        if (!largeTracks)
-            next = std::min(kMaxTrackHeight, next * 2);
+        if (zoomed) {
+            zoomHeight = next;
+            if (!all)
+                return;
+        }
         if (all) {
             height = next;
             heights.clear();
         } else if (id)
             heights[id] = next;
+    }
+    // `next` is the zoomed automation lane's height as shown: it sets the zoom size, which the next
+    // selection takes, as resizing a zoomed track does. What the zoom adds to the lane's track
+    // follows at once; ArrangementView::syncLaneZoom keeps it after.
+    void resizeZoomedLane(int next) {
+        next = std::clamp(next, kMinTrackHeight, kMaxTrackHeight);
+        if (zoomedLaneTrack != 0)
+            zoomedLaneExtra += next - zoomHeight;
+        zoomHeight = next;
     }
     // Whether the selection covers a track: a time selection across tracks covers every track from
     // `selection.track` to `selection.toTrack` in the lanes' order (Live 12 manual 6.9); otherwise
@@ -455,6 +486,16 @@ struct ArrangementGeometry {
     }
     // Offscreen positions can be farther away than an integer pixel can represent.
     double drawableX(std::int64_t tick) const noexcept { return std::clamp(x(tick), -1e7, 1e7); }
+    // The integer columns a span touches inside [begin, end). Clip before narrowing
+    // because a clip can cover billions of pixels at the closest zoom.
+    static std::pair<int, int> visibleColumns(double left, double right, int begin, int end) noexcept {
+        if (std::isnan(left) || std::isnan(right) || end <= begin)
+            return {begin, begin};
+        const auto bound = [begin, end](double x) {
+            return static_cast<int>(std::clamp(x, static_cast<double>(begin), static_cast<double>(end)));
+        };
+        return {bound(std::floor(left)), bound(std::ceil(right))};
+    }
     std::int64_t tick(double pixel) const noexcept {
         return static_cast<std::int64_t>(std::clamp(left + pixel / scale, 0., 1e9) *
                                          textproj::kPPQ);
