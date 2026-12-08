@@ -36765,9 +36765,36 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
               readout.getPixelAt(readoutX + 4, readoutY + 4) == look::automationControlFill &&
               readout.getPixelAt(readoutX + 4, readoutY + 1) == look::ink,
           "a dragged 0 dB breakpoint shows two decimals in a light box with a dark border");
+    // The box is the text's width plus 6 points each side, 20 high; its shadow is the ink at 35% two points
+    // down and right, so it shows only in a 2-point strip past the box's right and bottom edges. The text
+    // is the ink, 6 points in, its baseline 14 points down.
+    const float boxX = atZero.x + 9.f, boxY = std::max(0.f, atZero.y - 24.f);
+    const float boxWidth =
+        juce::GlyphArrangement::getStringWidth(look::font(look::fontBody, true), canvas.automationValueReadout()) + 12.f;
+    const auto at2x = [](float logical) { return static_cast<int>(std::floor(2.f * logical)); };
+    const juce::Point<int> rightShadow{at2x(boxX + boxWidth + 1.f), at2x(boxY + 11.f)},
+        bottomShadow{at2x(boxX + boxWidth * .5f), at2x(boxY + 21.f)};
+    bool inkText = false;
+    for (int py = at2x(boxY + 3.f); py < at2x(boxY + 17.f) && !inkText; ++py)
+        for (int px = at2x(boxX + 6.f); px < at2x(boxX + boxWidth - 6.f) && !inkText; ++px)
+            inkText = readout.getPixelAt(px, py) == look::ink;
+    check(inkText, "the dragged breakpoint's readout text is in the dark ink");
     canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
     canvas.mouseUp(dragAt(canvas, second, atZero, left));
     check(undoStep() == baseline, "cancelling the readout drag leaves the same Undo history");
+    check(canvas.automationValueReadout().isEmpty(), "cancelling the readout drag clears the readout");
+    const auto behind = canvas.createComponentSnapshot(canvas.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+    // The shadow's pixel is the lane behind it overlaid with the ink at 35%, to within rounding.
+    const auto darker = [&](juce::Point<int> p) {
+        const auto shadow = readout.getPixelAt(p.x, p.y), under = behind.getPixelAt(p.x, p.y);
+        const auto expected = under.overlaidWith(look::ink.withAlpha(.35f));
+        const auto within = [](juce::uint8 a, juce::uint8 b) { return std::abs(static_cast<int>(a) - static_cast<int>(b)) <= 1; };
+        return shadow.getPerceivedBrightness() < under.getPerceivedBrightness() &&
+               within(shadow.getRed(), expected.getRed()) && within(shadow.getGreen(), expected.getGreen()) &&
+               within(shadow.getBlue(), expected.getBlue());
+    };
+    check(darker(rightShadow) && darker(bottomShadow),
+          "the readout box casts a small shadow past its right and bottom edges, darker than the lane behind");
 
     // His gesture: the first breakpoint dragged all the way down, past the lane's foot.
     const juce::Point<float> below{first.x, body->bottom + 40.f};
@@ -36849,6 +36876,27 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     check(restored && std::abs(*restored - -6.) < 1.e-9 &&
               canvas.automationLineAt((first + second) * .5f).has_value(),
           "after Undo the old line, -12 dB to 0 dB, is drawn and read again");
+
+    // Two decimals for a value with a fraction: a breakpoint at -12.5 dB dragged sideways reads -12.50 dB.
+    const bool fractional =
+        document->ops()
+            .submit({automation::writePoints(43, lane.id, nullptr,
+                Payload::array({{{"id", 7}, {"time", bar}, {"value", -12.5}, {"curve", 1}, {"tension", 0.}},
+                                {{"id", 9}, {"time", 2 * bar}, {"value", 0.}, {"curve", 1}, {"tension", 0.}}}))})
+            .ok &&
+        document->synchronise();
+    root.frame();
+    const auto halfPoints = readPoints();
+    const juce::Point<float> half{x(bar), yAtDepth(meterDepth(-12.5))};
+    check(fractional && halfPoints.size() == 2 && halfPoints[0].value == -12.5 && canvas.automationPointAt(half),
+          "the first breakpoint now stores -12.5 dB");
+    const auto sideways = half.translated(17.f, 0.f);
+    canvas.mouseDown(pressAt(canvas, half, left));
+    canvas.mouseDrag(dragAt(canvas, half, sideways, left));
+    check(canvas.automationValueReadout() == "-12.50 dB", "a dragged -12.5 dB breakpoint reads -12.50 dB");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    canvas.mouseUp(dragAt(canvas, half, sideways, left));
+    check(readPoints() == halfPoints, "cancelling that drag leaves the breakpoint where it was");
 }
 
 // SC-514: a time selection dragged from one track's Pan lane into the next makes the first lane the one being
