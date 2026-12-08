@@ -1039,6 +1039,44 @@ jobs:
                   --no-tests=error --timeout 900
 
   # ---------------------------------------------------------------------------
+  # SANITIZERS (DF-E123). Three faults showed only under clang's AddressSanitizer
+  # and UndefinedBehaviorSanitizer with leaks on: an alloc-dealloc mismatch in a
+  # suite's own operator new, the native plug-in host suite, and UBSan inside
+  # libpd. The gcc ASan leg above checks the operator new suites alone, without
+  # UBSan or leaks, so none of the three would be seen there.
+  #
+  # tools/run_sanitizers.sh is the whole leg, so it runs the same on a desk:
+  # clang, RelWithDebInfo, -fsanitize=address,undefined with no recovery,
+  # detect_leaks=1, the one Pd leak named in tools/sanitizers/lsan.supp. It
+  # counts its 30 suites and fails when the count changes.
+  # ---------------------------------------------------------------------------
+  sanitizers:
+    name: 'sanitizer suites (clang · ASan + UBSan)'
+    runs-on: ubuntu-latest
+    needs: plan
+    if: needs.plan.outputs.code != 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: clang's sanitizer runtime, and Ninja
+        run: |
+          set -euo pipefail
+          clang --version | head -1
+          v=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get update -q
+          sudo apt-get install -y -q "libclang-rt-$v-dev" ninja-build
+
+      - name: Fetch build dependencies, at their pinned commits
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+
+      - name: The 30 suites, under ASan and UBSan
+        timeout-minutes: 60
+        env:
+          CC: clang
+          CXX: clang++
+        run: bash adi_daw/tools/run_sanitizers.sh   # its own folder, build-sanitize, configured there
+
+  # ---------------------------------------------------------------------------
   # JUCE-ON. One job, deliberately, and NOT required.
   #
   # ADR-0036 built the engine headless so the snapshot handoff could be proved
@@ -1548,7 +1586,7 @@ jobs:
   gate:
     name: gate
     runs-on: ubuntu-latest
-    needs: [plan, research-assets, validators, build, abi-ilp32, abi-big-endian, strict, provenance, fuzz, asan-new-forms, juce, pd-double]
+    needs: [plan, research-assets, validators, build, abi-ilp32, abi-big-endian, strict, provenance, fuzz, asan-new-forms, sanitizers, juce, pd-double]
     if: ${{ always() && !github.event.pull_request.draft }}
     steps:
       - name: Every job passed, or was skipped on purpose
