@@ -34,18 +34,14 @@ int allocationHook(int kind, void *, std::size_t, int, long, const unsigned char
     return 1;
 }
 #endif
-void *operator new(std::size_t n) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (audit)
         ++allocations;
-    if (auto *p = std::malloc(n ? n : 1))
-        return p;
-    throw std::bad_alloc();
 }
-void *operator new[](std::size_t n) { return ::operator new(n); }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete[](void *p) noexcept { std::free(p); }
-void operator delete(void *p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
 using namespace adi;
 std::unique_ptr<device::PdSampleBuffer> impulse(float gain = .5f) {
     auto s = std::make_unique<device::PdSampleBuffer>();

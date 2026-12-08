@@ -17,22 +17,13 @@ namespace {
 std::atomic<unsigned> callbackAllocations{0};
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-#define ADI_TEST_NOINLINE __attribute__((noinline))
-#else
-#define ADI_TEST_NOINLINE
-#endif
-ADI_TEST_NOINLINE void* operator new(std::size_t size) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (adi::audio::onAudioThread) ++callbackAllocations;
-    if (void* data = std::malloc(size == 0 ? 1 : size)) return data;
-    throw std::bad_alloc();
 }
-ADI_TEST_NOINLINE void* operator new[](std::size_t size) { return operator new(size); }
-ADI_TEST_NOINLINE void operator delete(void* data) noexcept { std::free(data); }
-ADI_TEST_NOINLINE void operator delete[](void* data) noexcept { std::free(data); }
-ADI_TEST_NOINLINE void operator delete(void* data, std::size_t) noexcept { std::free(data); }
-ADI_TEST_NOINLINE void operator delete[](void* data, std::size_t) noexcept { std::free(data); }
-#undef ADI_TEST_NOINLINE
 
 namespace {
 using namespace adi::audio;

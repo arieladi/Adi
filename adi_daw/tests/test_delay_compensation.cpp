@@ -13,12 +13,13 @@
 #include <new>
 #include <stdexcept>
 namespace {thread_local bool countAllocations=false;int callbackAllocations=0;}
-void* operator new(std::size_t bytes){if(countAllocations)++callbackAllocations;if(void* p=std::malloc(bytes?bytes:1))return p;throw std::bad_alloc();}
-void* operator new[](std::size_t bytes){return operator new(bytes);}
-void operator delete(void* p)noexcept{std::free(p);}
-void operator delete[](void* p)noexcept{std::free(p);}
-void operator delete(void* p,std::size_t)noexcept{std::free(p);}
-void operator delete[](void* p,std::size_t)noexcept{std::free(p);}
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if(countAllocations)++callbackAllocations;
+}
 namespace {
 using namespace adi;using namespace adi::engine;
 int checks=0,failures=0;
