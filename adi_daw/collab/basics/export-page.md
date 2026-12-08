@@ -304,3 +304,19 @@ Not built; what was found, for the next session or the seat that owns it.
   switched-off checks and the leak suppression, `canvas_connect`'s range check and `canvas_msg`'s free could
   go through the existing Pd overlay (`src/juce/pd_loader_fix.cmake`), if you want Pd changed rather than
   the checks narrowed.
+- **8 December.** [#881](https://github.com/arieladi/Adi/pull/881) (`basics/link-expiry-test` @ `f72653117`, base
+  main): the expiry of a completely primed Link tempo candidate is tested (Gemini's review of 559617c57): the
+  gate let go, the candidate primed, the budget passed: prepare false, the candidate retired, 120 BPM kept. One
+  owner-only, read-only seam, `Session::externalTempoCandidateForTest()`. The check fails with the retirement
+  taken out; 20 runs and the sanitizers pass. PR requested.
+- [#882](https://github.com/arieladi/Adi/pull/882) (`basics/operator-new-sweep`): 96 suites take
+  `replace_operator_new.hpp`; `test_launch_midi` is left to #878; 19 are left as they are and listed in the PR
+  (failure injection, a size, a delete that does more, builtin_realtime's own macros): moving them needs a
+  throwing or size-seeing hook in the header, a design change I did not force. The review of the swap found one:
+  `gesture_graph`'s counter throws its injected failures, put back. Full Debug suite 374 of 377 (6b, the root-only
+  probe, and gesture_graph's first version, since put back and passing); the sanitizer script 30 of 30 with
+  #878–#880 merged in. PR requested.
+- **Seen, not chased:** #878's first CI run timed out `adi_ui_document_tests` on ubuntu gcc (600 s; its output
+  stopped after the recording-recovery checks), a suite #878 does not touch; re-run green; main's five runs
+  before were green. The log is kept. `adi_session_warp_integration_tests` passed in my -j3 run (94 s); not seen
+  failing.
