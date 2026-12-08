@@ -7294,10 +7294,12 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
     if (!bounds)
         return;
     g.setColour(look::handleChosen);
-    const auto paintHandle = [&](juce::Point<float> at, bool pressed) {
+    // A resting handle is a light square, the one under the mouse takes the chosen-handle fill, and the
+    // dragged one is dark.
+    const auto paintHandle = [&](juce::Point<float> at, bool pressed, bool underMouse) {
         const auto marker = juce::Rectangle<float>(kAutomationTransformHandleSize, kAutomationTransformHandleSize)
                                 .withCentre(at);
-        g.setColour(pressed ? look::ink : look::automationControlFill);
+        g.setColour(pressed ? look::ink : underMouse ? look::handleChosen : look::automationControlFill);
         g.fillRect(marker);
         g.setColour(look::ink);
         g.drawRect(marker, 1.f);
@@ -7330,7 +7332,7 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
             g.setColour(look::ink);
             g.drawLine({handles[active], handles[(active + 4) % handles.size()]}, 1.f);
         }
-        paintHandle(handles[active], true);
+        paintHandle(handles[active], true, false);
         return;
     }
     const auto box = automationTransformBox(*bounds);
@@ -7341,6 +7343,7 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
     g.reduceClipRegion(0, 0, getWidth(), juce::roundToInt(bounds->visibleBottom + kAutomationTransformHandleSize));
     g.drawRect(box, 1.f);
     const auto handles = automationTransformHandles(*bounds);
+    const auto hovered = automationTransformHandleAt(*bounds, *automationTransformHover_);
     for (std::size_t i = 0; i < handles.size(); ++i) {
         const auto handle = static_cast<AutomationTransformHandle>(i);
         if (bounds->target.second.stepped && handle != AutomationTransformHandle::Left &&
@@ -7348,7 +7351,7 @@ void ArrangementCanvas::paintAutomationTransform(juce::Graphics &g) const {
             continue;
         if (handles[i].y > bounds->visibleBottom)
             continue;
-        paintHandle(handles[i], false);
+        paintHandle(handles[i], false, hovered == handle);
     }
 }
 

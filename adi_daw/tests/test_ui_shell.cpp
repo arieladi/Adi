@@ -35635,9 +35635,15 @@ void automationBreakpointDrags(AppCommands &commands, const std::filesystem::pat
     const auto skewedCorner = corner.translated(0.f, 20.f);
     canvas.mouseMove(pressAt(canvas, corner.translated(0.f, 1.f)));
     const auto cornerPixel = corner.roundToInt();
-    check(renderedPixel(canvas, cornerPixel + juce::Point<int>{0, 1}) == look::automationControlFill &&
-              renderedPixel(canvas, cornerPixel + juce::Point<int>{3, 0}) != look::automationControlFill,
-          "the selection corner is a light square edged in dark ink");
+    const auto restingPixel = juce::Point<float>{x(bar / 2), body->top}.roundToInt();
+    const auto hoveredFill = renderedPixel(canvas, cornerPixel + juce::Point<int>{0, 1});
+    check(renderedPixel(canvas, restingPixel + juce::Point<int>{0, 1}) == look::automationControlFill &&
+              renderedPixel(canvas, restingPixel + juce::Point<int>{3, 0}) != look::automationControlFill,
+          "a resting selection corner is a light square edged in dark ink");
+    check(hoveredFill == look::handleChosen && hoveredFill != look::automationControlFill &&
+              hoveredFill != look::ink &&
+              renderedPixel(canvas, cornerPixel + juce::Point<int>{3, 0}) != look::handleChosen,
+          "the hovered corner takes the chosen-handle fill, unlike a resting handle or the dark dragged one");
     press(corner);
     drag(corner, skewedCorner);
     const juce::Point<float> opposite{x(bar / 2), body->scaleBottom};
