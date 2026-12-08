@@ -36778,8 +36778,13 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     const auto pixel = [](const juce::Image &image, juce::Point<float> at, float dx, float dy) {
         return image.getPixelAt(static_cast<int>(std::floor(2.f * at.x + dx)), static_cast<int>(std::floor(2.f * at.y + dy)));
     };
-    const auto laneColour = pixel(picture(), second, 4.f, 0.f);
-    check(laneColour == look::record, "the lane being edited draws its envelope at full colour");
+    // The envelope's line is sampled 12 points right of the second breakpoint, on the level hold after it, well
+    // clear of its dot (3 points in radius). The line is 2 points thick, so at twice the size the pixel on its
+    // centre is the line alone.
+    const auto onLine = [&](const juce::Image &image) { return pixel(image, second, 24.f, 0.f); };
+    const auto edited = picture();
+    check(onLine(edited) == look::record && pixel(edited, second, 4.f, 0.f) == look::record,
+          "the lane being edited draws its envelope's line and dots at full colour");
     const auto savedSelection = geometry.selection;
     const juce::Point<float> away{x(3 * bar), body->scaleBottom - 4.f};
     canvas.mouseDown(pressAt(canvas, away, left));
@@ -36788,8 +36793,9 @@ void automationFloorLine(AppCommands &commands, const std::filesystem::path &dir
     canvas.resetAutomationValueInput();
     geometry.selection = {};
     geometry.selection.track = 3;
-    check(pixel(picture(), second, 4.f, 0.f) == look::automationInactive,
-          "a lane outside the current edit draws its envelope in pale pink");
+    const auto outside = picture();
+    check(onLine(outside) == look::automationInactive && pixel(outside, second, 4.f, 0.f) == look::automationInactive,
+          "a lane outside the current edit draws its envelope's line and dots in pale pink");
     check(renderedPixel(ruler, {firstX, footY - 1}) != look::record,
           "a breakpoint in an inactive lane leaves no ruler tick");
     geometry.selection = savedSelection;
