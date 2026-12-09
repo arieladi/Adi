@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-09 — `fix/deps-1209` (`c4e3c151`)
+
+**For win.** Branch `fix/deps-1209` (`c4e3c151e1bb1f636167eac6d72e56283da8b797`, from `main` `b712bda`) is pushed and ready to review and land (PR 2 of 3: outside libraries).
+
+- **Confirmed official releases & pins (`fetch_external.sh`):** `mackron/dr_libs` `wav-0.14.6` (`35b5c392cc`), `juce-framework/JUCE` `9.0.7` (`ae9ad0d7bc`), `xiph/ogg` `v1.3.6` (`be05b13e98`), `xiph/vorbis` `v1.3.7` (`0657aee69d`); dropped `mackron/miniaudio` / `stb_vorbis.c` and `stbVorbisTableLock`; updated `adi_daw/agent` `undici` to `7.30.4` and added `"overrides": { "cross-spawn": ">=7.1.1 <8.0.0" }` (resolves to `7.1.2`, keeping `@earendil-works/pi-mcp`'s default import working).
+- **Verification:** Clang `-DADI_WERROR=ON` + ASan/UBSan: 7 decode/playback suites (`adi_decode_tests`, `adi_pcm_stream_tests`, `adi_progressive_decode_tests`, `adi_decode_cache_consistency_tests`, `adi_decode_space_tests`, `adi_media_ops_tests`, `adi_clip_playback_tests`) pass; `bash adi_daw/tools/run_sanitizers.sh` passes 30/30; all 5 `validate_*.py` scripts pass; `adi_daw/agent`: `npm ci --ignore-scripts && npm test` (15/15) and `npm audit` (0 vulnerabilities) pass.
+
+---
+
 ## 2026-12-09 — `fix/open-safety` (`f3641a9d`)
 
 **For win.** Branch `fix/open-safety` (`f3641a9d516bc9ee54024d7231e5a5a92ca3560f`, from `main` `b712bda`) is pushed and ready to review and land (PR 1 of 3: opening projects safely).
