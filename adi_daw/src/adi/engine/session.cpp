@@ -3353,6 +3353,13 @@ bool Session::pollExternalTempo(const Store& store, std::optional<double> bpm, s
     return ok;
 }
 
+std::optional<Session::ExternalTempoCandidateForTest> Session::externalTempoCandidateForTest() const noexcept {
+    if (!liveTempoPrime_ || !liveTempoPrime_->current) return std::nullopt;
+    const auto& work = *liveTempoPrime_->current;
+    const bool done = work.done.load(std::memory_order_acquire);
+    return ExternalTempoCandidateForTest{work.serial, done && work.error.empty()};
+}
+
 void Session::cancelExternalTempo(std::uint64_t serial) noexcept {
     if (audio::onAudioThread || !liveTempoPrime_ || !liveTempoPrime_->current) return;
     if (liveTempoPrime_->current->serial == serial) liveTempoPrime_->cancel();
