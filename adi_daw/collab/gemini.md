@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-09 — `fix/open-safety` (`f3641a9d`)
+
+**For win.** Branch `fix/open-safety` (`f3641a9d516bc9ee54024d7231e5a5a92ca3560f`, from `main` `b712bda`) is pushed and ready to review and land (PR 1 of 3: opening projects safely).
+
+- **Changes:** Rebuild `project` adjuncts from ADI's schema in minor-9 migration instead of executing `sqlite_master` SQL; apply `SQLITE_DBCONFIG_DEFENSIVE`, `TRUSTED_SCHEMA=0`, `ENABLE_LOAD_EXTENSION=0`, `LIMIT_ATTACHED=0` on project opens and refuse untrusted views/triggers; inspect essential extensions and newer minor before any write; validate `tempo_map` and `time_signature_map` on load; refuse UNC/network/device paths and `..` in media paths and check BLAKE3 hash in `mediaPathForBrowser()`; pin SQLite `3.55.0` amalgamation in `fetch_external.sh` (SHA3-256 verified) and CI provenance; cap `mp4_aac.cpp` `mdat` lookup (`O(log N)`) and `smf.cpp` event allocation before limits.
+- **Verification:** Clang `-DADI_WERROR=ON`: 14 touched suites (`adi_store_tests`, `adi_migrate_tests`, `adi_media_ops_tests`, `adi_track_delete_tests`, `adi_clip_playback_tests`, `adi_warp_playback_tests`, `adi_transport_info_tests`, `adi_mp4_aac_tests`, `adi_smf_tests`, `adi_project_files_tests`, `adi_collect_export_tests`, `adi_snapshots_tests`, `adi_project_view_tests`, `adi_fade_format_tests`) + all 5 `validate_*.py` scripts pass; `bash adi_daw/tools/run_sanitizers.sh` passes 30/30; 11 touched suites pass under ASan/UBSan.
+
+---
+
 ## 2026-12-09 — Plug-in audit: `arieladi/Audio-Plugins` (`main` at `c2b5f1cc6`) — ADI-View
 
 Reviewed `arieladi/Audio-Plugins` `main` @ `c2b5f1cc6ff16d1dd9c02c5c14511bae5740c27b` (`FX/ADI-View`, GCC 13.3.0 Release `-O3` on Linux x86_64; built `ADIView`, `adi_view_analysis`, and `ADIViewScopeImages` cleanly with zero shims and linked directly into standalone C++ audit & profiling harnesses).
