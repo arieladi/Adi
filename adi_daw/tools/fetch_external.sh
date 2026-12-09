@@ -115,12 +115,19 @@ THIRD_PARTY=(
   # links this FFT anyway. A second one, hand-written or otherwise, would be two
   # FFTs in one program: the same mistake as two definitions of masking. Read
   # off bungee's own tree at its pinned commit, `submodules/pffft` is
-  # 02fe7715..., which Bitbucket resolves as refs/tags/v1.0.0^{}.
+  # 02fe7715..., which Bitbucket resolved as refs/tags/v1.0.0^{}.
   #
-  # AND PINNED AT UPSTREAM, not a mirror: PFFFT lives on Bitbucket, which is why
-  # the table now takes a full URL. Nothing here reaches into bungee's submodule
-  # -- a dependency two levels down that nobody fetched is not a pin.
-  "https://bitbucket.org/jpommier/pffft.git pffft PFFFT/FFTPACK-BSD v1.0.0 02fe7715a5bf8bfd914681c53429600f94e0f536  build"
+  # NOW PINNED ON A MIRROR, as pthreads4w is, and for a reason that is not ours:
+  # on 8 December 2026 Bitbucket deactivated the upstream workspace
+  # (bitbucket.org/jpommier/pffft: "deactivated due to inactivity", HTTP 403 to
+  # every clone), so every CI run stopped at this row. bungee's own organisation
+  # keeps a copy, and on 9 December `git ls-remote` there gave
+  # refs/tags/v1.0.0^{} = 02fe7715a5bf8bfd914681c53429600f94e0f536: the very
+  # commit read off bungee's tree above, so the same object, not a fork's idea
+  # of it. The pin did not move. If upstream comes back, check the same
+  # equality there before moving the URL back. Nothing here reaches into bungee's
+  # submodule -- a dependency two levels down that nobody fetched is not a pin.
+  "bungee-audio-stretch/pffft   pffft       PFFFT/FFTPACK-BSD v1.0.0 02fe7715a5bf8bfd914681c53429600f94e0f536  build"
   "juce-framework/JUCE          JUCE        AGPL-3.0  9.0.5     d60b7a78030661574a615b586d9325ba7a7fa7dd  juce"
 )
 
@@ -159,11 +166,11 @@ REFERENCE=(
 
 # --- pinned: third_party/ ---------------------------------------------------
 
-# NOT EVERY UPSTREAM IS ON GITHUB. PFFFT's is Bitbucket, and pinning a GitHub
-# mirror instead would mean pinning someone's copy and having to prove, in a
-# comment, that it is the same object as upstream's -- which is what the
-# pthreads4w row has to do. A repo field containing "://" is taken as the whole
-# URL; anything else is still a GitHub path, which is what almost every row is.
+# NOT EVERY UPSTREAM IS ON GITHUB. A repo field containing "://" is taken as the
+# whole URL; anything else is a GitHub path, which is what every row is today.
+# PFFFT's upstream was Bitbucket and was read from there until that workspace
+# was deactivated (8 December 2026); it now comes from a GitHub copy proven to
+# hold the same commit, as the pthreads4w row is.
 repo_url() {
     case "$1" in
         *://*) printf '%s' "$1" ;;
