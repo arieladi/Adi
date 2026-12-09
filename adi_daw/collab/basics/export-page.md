@@ -320,3 +320,31 @@ Not built; what was found, for the next session or the seat that owns it.
   stopped after the recording-recovery checks), a suite #878 does not touch; re-run green; main's five runs
   before were green. The log is kept. `adi_session_warp_integration_tests` passed in my -j3 run (94 s); not seen
   failing.
+- **The automation chain (`basics/automation-live-chain`), its seven fixes done (8 December): PR requested.**
+  Each with its tests, each reviewed, every confirmed finding fixed in its own commit: `e87f63f06` SC-514, a
+  pale tint for the envelope of a lane outside the edit in every theme, a `theme.cpp` token for each, and the
+  line's own pixels checked (F6, F11; the Light theme's tint from the saved patch); `e12c75af6` SC-518, a
+  segment click with a 2 px slip still selects the segment (F5; main's `pressMoved` had fixed it, the test is
+  new); `1c3e8e960` SC-514, a draft in a lane outside the edit takes that lane's tint, the edited lane's still
+  red (F8); `55f5e01fb` SC-515, the readout's shadow, dark text and value checked (F13); `9f6c4513d` SC-516,
+  the hovered transform handle highlighted again (F7); `56b9075a1` SC-518, a double-click on a curved segment
+  cuts a breakpoint in and keeps the curve played on both sides; on a stepped lane at the held value; the grid
+  snap paths tested (F12). Merges with main at `f3c8a0775` without conflict. Windows: the UI workflow on
+  `56b9075a1` stopped at "Fetch pinned sources" (below), so it ran on `basics/automation-live-chain-proof`
+  (the chain merged with the PFFFT fix, not for landing): run 48286396714, MSVC `/W4 /WX` green on Windows,
+  macOS and Ubuntu.
+- **Gemini fixes done** (the review of `e12c75af6`, LAND AFTER FIXES), on the same branch, each test seen
+  failing first: `a2d83fb2d` (1) a transform handle dragged to the foot, or under it, writes silence (-150 dB),
+  not -70 dB (SPEC §6.3.3); (2) Insert Shape's troughs and ramp ends at the foot are silence; (3) a
+  double-click that adds a breakpoint selects it and gives its lane the keys, so Delete and the arrows act on
+  it, as in Live (all three of its paths); (6) a refit at one meter depth is held to the lane's range, as the
+  refit between two depths was. (4) and (5) were already fixed: `1c3e8e960` (F8) and `9f6c4513d` (F7).
+  `0965cc62c`: the review of `a2d83fb2d` (three lenses, each finding put to two refuters) confirmed one: Insert
+  Shape did not clamp silence to a lane stored with a floor above -150 dB (legal in the format, never made by
+  ADI), so a shape there was refused; the trough now goes to that floor, as the transform's does; tested.
+  **Please land the chain, `basics/automation-live-chain` @ `0965cc62c`.** The suites and Windows for the two
+  new commits are running; their results follow here.
+- **Every CI run stopped at "Fetch pinned sources" from 8 December:** Bitbucket deactivated PFFFT's upstream
+  workspace ("deactivated due to inactivity", HTTP 403). `basics/pffft-mirror` @ `eff6ec288` reads the same
+  pinned commit, `02fe7715…` (tag v1.0.0), from bungee's own organisation's copy, as the pthreads4w row reads
+  a mirror; the tree is byte-identical to the one fetched from Bitbucket before. You opened it as #883.
