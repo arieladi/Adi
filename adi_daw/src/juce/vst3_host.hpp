@@ -121,6 +121,11 @@ DeviceIdentity identityOf(const juce::PluginDescription& desc);
 /// was found. Other names are ignored.
 bool mapDeclaredMidiControllers(const std::vector<ParamDescriptor>& params, engine::ExpressionCaps& caps);
 
+class Vst3Device;
+namespace detail {
+ReactivationGate* vst3GateForTesting(Vst3Device&) noexcept;
+}
+
 /// One VST3, behind the format-agnostic contract.
 class Vst3Device final : public DeviceInstance,
                          private juce::AudioProcessorListener {
@@ -423,6 +428,9 @@ private:
     void postToProcessor(std::size_t i, double normalized) noexcept;
     /// Audio thread: every posted value not yet sent, at offset 0 of this call.
     void drainPosted() noexcept;
+    /// Message thread (under ReactivationGate::Hold): discard stale posted edits
+    /// queued before a full state or preset replacement.
+    void discardPendingPosted() noexcept;
 
     /// SC-311: the other way. An automation value goes to the processor in the block, and the edit
     /// controller (what ADI's panel and the plug-in's own window show) learns it from the host, as VST3
@@ -471,10 +479,11 @@ private:
     bool prepared_ = false;
     bool requestedOffline_ = false;
     std::int64_t activations_ = 0;
-    /// Holds the audio thread off the plug-in while `prepare` or `release`
-    /// reactivates it, which a live rebuild does while the last graph still
-    /// renders this device (ADR-0089 d4).
-    ReactivationGate gate_;
+    /// Holds the audio thread off the plug-in while `prepare`, `release`, or
+    /// state/preset calls run, which a live rebuild or save can do while the
+    /// last graph still renders this device (ADR-0089 d4).
+    mutable ReactivationGate gate_;
+    friend ReactivationGate* detail::vst3GateForTesting(Vst3Device&) noexcept;
 };
 
 }  // namespace adi::device

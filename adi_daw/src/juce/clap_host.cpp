@@ -988,6 +988,10 @@ ParameterTextValue ClapDevice::paramValueFromText(const std::string& paramId, co
     return {true, std::isfinite(value) ? std::optional{std::clamp(value, 0., 1.)} : std::nullopt};
 }
 
+std::uint64_t ClapDevice::latencyEpoch() const noexcept {
+    return glue_ != nullptr ? glue_->latencyChanges() : 0;
+}
+
 std::uint64_t ClapDevice::shapeEpoch() const noexcept {
     // The port changes the plug-in announced, and every activation that found
     // the 64-bit answer moved: the graph asked before that activation, so it
@@ -1117,8 +1121,9 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     // phase threw away 5120 samples of FIR history and silenced the master
     // for 106.7 ms.
     const std::uint64_t shapeNow = glue_ != nullptr ? glue_->portChanges() : 0;
+    const std::uint64_t restartNow = glue_ != nullptr ? glue_->restartRequests() : 0;
     if (activated_ && sampleRate == sampleRate_ && maxFrames == maxFrames_ &&
-        shapeNow == shapeSeen_ && requestedOffline_ == preparedOffline_) {
+        shapeNow == shapeSeen_ && restartNow == restartSeen_ && requestedOffline_ == preparedOffline_) {
         return;
     }
     // FROM HERE THE PLUG-IN IS STOPPED, DEACTIVATED AND ITS BUSES REBUILT,
@@ -1129,6 +1134,7 @@ void ClapDevice::prepare(double sampleRate, std::int32_t maxFrames) {
     const ReactivationGate::Hold hold(gate_);
     invalidateMeasuredSilence();
     shapeSeen_ = shapeNow;
+    restartSeen_ = restartNow;
 
     if (activated_) {
         stopClapProcessing(plugin_, processing_);
@@ -1867,8 +1873,9 @@ void ClapHostGlue::latencyChanged(const clap_host_t* h) {
     // THE CHEAP PATH. A latency change is a tap move (ADR-0079), not a
     // rebuild. Report and return -- the coalescer on the message thread
     // debounces and calls retapLatency (ADR-0082).
-    static_cast<ClapHostGlue*>(h->host_data)
-        ->latencyChanges_.fetch_add(1, std::memory_order_release);
+    auto* self = static_cast<ClapHostGlue*>(h->host_data);
+    self->restartExplained_.store(true, std::memory_order_release);
+    self->latencyChanges_.fetch_add(1, std::memory_order_release);
 }
 
 void ClapHostGlue::portsRescan(const clap_host_t* h, std::uint32_t flags) {
@@ -1878,9 +1885,11 @@ void ClapHostGlue::portsRescan(const clap_host_t* h, std::uint32_t flags) {
     constexpr std::uint32_t kShape =
         CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE |
         CLAP_AUDIO_PORTS_RESCAN_IN_PLACE_PAIR | CLAP_AUDIO_PORTS_RESCAN_LIST;
-    if ((flags & kShape) != 0)
-        static_cast<ClapHostGlue*>(h->host_data)
-            ->portChanges_.fetch_add(1, std::memory_order_release);
+    if ((flags & kShape) != 0) {
+        auto* self = static_cast<ClapHostGlue*>(h->host_data);
+        self->restartExplained_.store(true, std::memory_order_release);
+        self->portChanges_.fetch_add(1, std::memory_order_release);
+    }
 }
 
 std::uint32_t ClapHostGlue::noteDialects(const clap_host_t*) { return kClapHostDialects; }
@@ -1992,17 +2001,14 @@ void ClapHostGlue::requestRestart(const clap_host_t* h) {
     // format: the plugin may call this from any thread, and rebuilding a
     // graph on that thread while it waits is the bug that ADR exists to stop.
     auto* self = static_cast<ClapHostGlue*>(h->host_data);
-    const std::uint64_t n = self->restarts_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    self->restarts_.fetch_add(1, std::memory_order_acq_rel);
 
     // A restart with NO preceding notification has an unknown cause, and
     // ADR-0084 escalates it to a rebuild. The conservative answer differs
     // per question and this is the one that cannot corrupt: a needless
     // rebuild costs a graph swap, a missed port change plays the wrong
     // channel count.
-    const std::uint64_t explained =
-        self->latencyChanges_.load(std::memory_order_acquire) +
-        self->portChanges_.load(std::memory_order_acquire);
-    if (n > explained)
+    if (!self->restartExplained_.exchange(false, std::memory_order_acq_rel))
         self->unexplained_.fetch_add(1, std::memory_order_release);
 }
 void ClapHostGlue::requestProcess(const clap_host_t* h) {

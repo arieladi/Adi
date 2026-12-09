@@ -154,9 +154,80 @@ void trackDelay(Precision precision,int initialDelay,bool initialCompensation) {
     check(session.refresh(*store) && session.graph().currentGraph()->latencySamples()==0 && render(0),"editing stored Track Delay while disabled remains inaudible across refresh");
     check(session.setDelayCompensation(true) && session.spec().delayCompensation && session.graph().currentGraph()->delayCompensation() && session.graph().currentGraph()->latencySamples()==24 && render(-24),"re-enabling restores latest saved Track Delay");
 }
+void positiveTrackDelayKeepsMidi() {
+    struct MidiEmit final : Node, EventSource {
+        bool sent = false;
+        int ackedOn = 0;
+        void emit(EventList& out, std::int32_t) noexcept override {
+            if (sent) return;
+            sent = true;
+            Event note{};
+            note.type = EventType::NoteOn;
+            note.frame = 4;
+            note.channel = 0;
+            note.paramId = 60;
+            note.noteId = 1;
+            note.value = 0.8;
+            out.push(note);
+        }
+        void process(const NodeIo&) noexcept override {}
+        void noteOnDelivered(const Event&) noexcept override { ++ackedOn; }
+    };
+    struct NegativeLatencyThrough final : Node {
+        std::int32_t latencySamples() const noexcept override { return -24; }
+        EventFlow eventFlow() const noexcept override { return EventFlow::Through; }
+        void process(const NodeIo& io) noexcept override {
+            for (std::int32_t c = 0; c < io.channels; ++c)
+                if (io.in && io.in[c] && io.out && io.out[c])
+                    std::copy_n(io.in[c] + io.blockOffset, io.frames, io.out[c] + io.blockOffset);
+        }
+    };
+    struct MidiSink final : Node {
+        int received = 0;
+        std::int32_t lastFrame = -1;
+        EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        void process(const NodeIo& io) noexcept override {
+            for (const Event& e : io.events) {
+                if (e.type == EventType::NoteOn) {
+                    ++received;
+                    lastFrame = e.frame;
+                }
+            }
+        }
+    };
+    for (bool comp : {false, true}) {
+        MidiEmit src;
+        NegativeLatencyThrough strip;
+        MidiSink sink;
+        Graph graph;
+        graph.setChannels(2);
+        graph.setDelayCompensation(comp);
+        const NodeId a = graph.addNode(src);
+        const NodeId b = graph.addNode(strip);
+        const NodeId c = graph.addNode(sink);
+        graph.setEventSource(a, {&src, {}});
+        graph.connect(a, b);
+        graph.connect(b, c);
+        graph.setOutput(c);
+        graph.prepare(48000.0, 64);
+
+        std::array<float, 64> outL{}, outR{};
+        float* outs[2] = {outL.data(), outR.data()};
+        AudioIo io{};
+        io.out = outs;
+        io.numOut = 2;
+        io.frames = 64;
+        graph.process(io);
+
+        const std::int32_t expectedFrame = comp ? 28 : 4;
+        check(sink.received == 1 && sink.lastFrame == expectedFrame && src.ackedOn == 1,
+              comp ? "positive Track Delay delays MIDI note to match audio (+24 samples)"
+                   : "positive Track Delay without compensation does not drop MIDI notes or emit negative frames");
+    }
+}
 }
 int main(){try{for(auto precision:{Precision::Float32,Precision::Float64}) {
     for(bool enabled:{false,true}){alignment(precision,enabled,false);alignment(precision,enabled,true);alignment(precision,enabled,true,true);}
     bypass(precision);trackDelay(precision,16,true);trackDelay(precision,-16,false);
-}check(callbackAllocations==0 && audio::callbackFileIo.load()==0,"compensated/disabled/bypassed/session callbacks allocate and read files zero times");
+}positiveTrackDelayKeepsMidi();check(callbackAllocations==0 && audio::callbackFileIo.load()==0,"compensated/disabled/bypassed/session callbacks allocate and read files zero times");
 }catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -186,7 +186,7 @@ public:
     void setPanMode(PanMode mode, double left, double right) noexcept;
     /// Message thread. Sends use their existing ceiling for both static and
     /// automated gain; ordinary strips retain the unlimited default.
-    void setVolumeCeiling(double db) noexcept { volumeCeiling_.store(std::isnan(db) ? std::numeric_limits<double>::infinity() : db, std::memory_order_relaxed); }
+    void setVolumeCeiling(double db) noexcept { volumeCeiling_.store(std::isfinite(db) ? db : 60.0, std::memory_order_relaxed); }
 
     /// Message thread, before the graph that plays them is published: the lanes
     /// now driving this strip (null for none), and what keeps them alive. The
@@ -349,7 +349,7 @@ private:
     Ramp<double> ramp64_;
     std::int8_t lastWidth_ = 0;   ///< audio thread: 32 or 64 once a ramp has run, 0 before
     std::atomic<std::int32_t> rampFrames_{240};
-    std::atomic<double> volumeCeiling_{std::numeric_limits<double>::infinity()};
+    std::atomic<double> volumeCeiling_{60.0};
 };
 
 /// A send's highest level. Live's top is not read yet (AWAITING 7(a)); this is

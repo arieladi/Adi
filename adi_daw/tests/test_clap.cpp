@@ -1273,6 +1273,21 @@ void testRestartCausesAreDistinguished() {
     check(glue.unexplainedRestarts() == 1,
           "a restart with no preceding notification is counted as unexplained");
     check(glue.restartRequests() == 3, "all three restarts are still counted");
+
+    // Multiple latency notifications without matching restarts must not bank
+    // credit that swallows a later bare restart request.
+    {
+        ClapHostGlue banked;
+        const clap_host_t* bh = banked.host();
+        const auto* blat = static_cast<const clap_host_latency_t*>(
+            bh->get_extension(bh, CLAP_EXT_LATENCY));
+        blat->changed(bh);
+        blat->changed(bh);
+        bh->request_restart(bh);
+        bh->request_restart(bh);
+        check(banked.unexplainedRestarts() == 1,
+              "a second bare restart after banked latency notifications is not swallowed");
+    }
 }
 
 void testAPluginsStateSignalIsABoundary() {
@@ -2798,6 +2813,22 @@ void testPrepareReactivatesWhenTheLayoutMoves() {
 
     d.prepare(48000.0, 256);
     check(f.activations == 2, "and settles again once the announcements stop");
+
+    // ClapDevice::latencyEpoch() must expose clap_host_latency.changed() to DeviceHost.
+    const auto* lat = static_cast<const clap_host_latency_t*>(
+        h->get_extension(h, CLAP_EXT_LATENCY));
+    const auto beforeLat = d.latencyEpoch();
+    lat->changed(h);
+    check(d.latencyEpoch() == beforeLat + 1,
+          "ClapDevice::latencyEpoch() advances when clap_host_latency.changed() fires");
+
+    // A bare request_restart() must cause the next prepare() to deactivate and reactivate.
+    h->request_restart(h);
+    d.prepare(48000.0, 256);
+    check(f.activations == 3 && f.deactivations == 2,
+          "prepare() deactivates and reactivates after request_restart()");
+    d.prepare(48000.0, 256);
+    check(f.activations == 3, "and settles again after the restart is honoured");
 }
 
 

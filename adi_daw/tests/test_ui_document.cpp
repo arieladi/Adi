@@ -709,6 +709,72 @@ void slowProjectOpen(const std::filesystem::path &dir) {
           "a stale candidate releases all of its devices on the owner");
 }
 
+void backgroundWorkersOpenReadOnly(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto folder = dir / "worker-readonly";
+    fs::create_directories(folder);
+    const auto wav = folder / "sample.wav";
+    {
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        std::array<float, 256> pcm{};
+        pcm.fill(0.25f);
+        writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
+        writer.close();
+    }
+    const auto project = folder / "song.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "worker read-only test opens project");
+    if (!doc) return;
+    doc->prepare(48000, 64);
+    const std::int64_t trackId = 4; // default Audio track
+    const bool inserted = doc->insertBuiltin("org.adidaw.builtin.color-cab", trackId, {});
+    check(inserted, "worker read-only test inserts Color Cab");
+    if (!inserted) return;
+    std::int64_t cabId = 0;
+    if (const auto feed = doc->parameterFeed().current())
+        for (const auto &row : *feed)
+            if (row.uid == "org.adidaw.builtin.color-cab") cabId = row.id;
+    check(cabId != 0, "worker read-only test finds Color Cab device id");
+    if (cabId == 0) return;
+
+    const auto wavUtf8 = media::pathUtf8(wav);
+    ui::ImportChoices choices;
+    choices.copyIn = false;
+    choices.warp = false;
+    const auto sampleJob = doc->sampleEditJob(cabId, 1, wav, 1);
+    const auto matJob = doc->materialJob(wavUtf8, trackId, 0, choices, 1);
+    const auto batchJob = doc->materialBatchJob({{wavUtf8, "sample.wav"}}, trackId, 0, false, choices, {}, 1);
+    doc->release();
+    doc.reset();
+
+    auto readHeader = [&]() {
+        std::array<char, 100> header{};
+        std::ifstream in(project, std::ios::binary);
+        in.read(header.data(), static_cast<std::streamsize>(header.size()));
+        return header;
+    };
+    const auto before = readHeader();
+
+    const auto samplePrepared = ui::ProjectDocument::captureSampleEdit(sampleJob);
+    check(samplePrepared.ok && readHeader() == before,
+          "captureSampleEdit opens the project read-only without mutating the .adi header");
+
+    ui::AudioImport dropped;
+    std::string why;
+    const bool importOk = ui::ProjectDocument::captureImport(project, wavUtf8, 1, dropped, why);
+    check(importOk && readHeader() == before,
+          "captureImport opens the project read-only without mutating the .adi header");
+
+    const auto matPrepared = ui::ProjectDocument::prepareMaterial(matJob);
+    check(matPrepared.edit.ok && readHeader() == before,
+          "prepareMaterial opens the project read-only without mutating the .adi header");
+
+    const auto batchPrepared = ui::ProjectDocument::prepareMaterialBatch(batchJob);
+    check(batchPrepared.edit.ok && readHeader() == before,
+          "prepareMaterialBatch opens the project read-only without mutating the .adi header");
+}
+
 void manyDeviceTickSpeed(const std::filesystem::path &dir) {
     using Clock = std::chrono::steady_clock;
     constexpr int warmupTicks = 5, timedTicks = 80, frames = 64;
@@ -9901,6 +9967,7 @@ int main(int argc, char **argv) {
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());
+    backgroundWorkersOpenReadOnly(temp.path());
     manyDeviceTickSpeed(temp.path());
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

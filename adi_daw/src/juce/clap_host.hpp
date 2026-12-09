@@ -324,6 +324,7 @@ public:
     /// been host-wide, which is why `watchClapGlue` existed: one plugin's
     /// port rescan rebuilt the graph for every plugin, and one plugin's
     /// state signal made every CLAP device save and hash its chunk.
+    [[nodiscard]] std::uint64_t latencyEpoch() const noexcept override;
     [[nodiscard]] std::uint64_t shapeEpoch() const noexcept override;
     [[nodiscard]] std::uint64_t restartEpoch() const noexcept override;
 
@@ -464,6 +465,8 @@ private:
     /// `prepare` reactivates when it has moved -- ADR-0179's legal
     /// replacement for reading the port layout off an active plugin.
     std::uint64_t shapeSeen_ = 0;
+    /// `glue_->restartRequests()` at this device's last activation.
+    std::uint64_t restartSeen_ = 0;
 
     /// ADR-0207 d2: how many activations found `processesDouble`'s answer
     /// moved. Part of `shapeEpoch`, not of `shapeSeen_`, so the build it asks
@@ -781,6 +784,7 @@ private:
     std::atomic<std::uint64_t> latencyChanges_{0};
     std::atomic<std::uint64_t> portChanges_{0};
     std::atomic<std::uint64_t> unexplained_{0};
+    std::atomic<bool> restartExplained_{false};
     std::uint64_t dispatched_ = 0;
     /// THE plugin this glue serves, not a list. ADR-0179.
     ///

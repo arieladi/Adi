@@ -230,16 +230,15 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         for (const auto& c : t->takeClips) prevClips[c->id] = c;
     }
 
-    try {
-        snap->sampleRate = db.execAndGet("SELECT sample_rate FROM project WHERE id=1").getInt();
-    } catch (const std::exception&) {
-        snap->sampleRate = 44100;
+    {
+        SQLite::Statement st(db, "SELECT sample_rate FROM project WHERE id=1");
+        snap->sampleRate = st.executeStep() ? st.getColumn(0).getInt() : 44100;
     }
 
     // --- tempo -----------------------------------------------------------------
     {
         auto tempo = std::make_shared<TempoMap>();
-        try {
+        {
             SQLite::Statement st(db,
                 "SELECT pos_ticks, bpm, curve, tension FROM tempo_map ORDER BY pos_ticks");
             while (st.executeStep())
@@ -247,7 +246,6 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                                          st.getColumn(1).getDouble(),
                                          st.getColumn(2).getInt(),
                                          st.getColumn(3).getDouble()});
-        } catch (const std::exception&) {
         }
         // A map with no event at 0 has no defined tempo before its first one
         // (adi_tool check warns about it). The engine cannot render a warning,
@@ -300,7 +298,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
 
     struct FadeGeometry {std::optional<double> in,out;std::optional<std::int64_t> offset,loopBegin,loopLength,end;std::array<std::optional<std::int64_t>,4> clock{},warpClock{};};
     std::map<std::int64_t,FadeGeometry> fadeShapes;
-    try {
+    if (db.tableExists("clip_playback_details")) {
         SQLite::Statement st(db,"SELECT clip_id,in_tension,out_tension,content_offset_ns,loop_begin_ns,loop_end_ns,source_end_ns,in_begin_ns,in_end_ns,out_begin_ns,out_end_ns FROM clip_playback_details");
         while(st.executeStep()) {
             auto& shape=fadeShapes[st.getColumn(0).getInt64()];
@@ -312,21 +310,21 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if(!st.getColumn(6).isNull())shape.end=st.getColumn(6).getInt64();
             for(std::size_t i=0;i<4;++i)if(!st.getColumn(7+static_cast<int>(i)).isNull())shape.clock[i]=st.getColumn(7+static_cast<int>(i)).getInt64();
         }
-    } catch(const std::exception&) {}
+    }
 
-    try {
+    if (db.tableExists("clip_warp_fade_domains")) {
         SQLite::Statement st(db,"SELECT clip_id,in_begin_ticks,in_end_ticks,out_begin_ticks,out_end_ticks FROM clip_warp_fade_domains");
         while(st.executeStep()) {
             auto& shape=fadeShapes[st.getColumn(0).getInt64()];
             for(std::size_t i=0;i<4;++i)if(!st.getColumn(1+static_cast<int>(i)).isNull())shape.warpClock[i]=st.getColumn(1+static_cast<int>(i)).getInt64();
         }
-    } catch(const std::exception&) {}
+    }
 
     auto manualFadeShapes = clip_fade_shapes::readProject(db);
     // Source metadata only: no pool peaks, decoding or filesystem work while
     // rebuilding a frame. Waveform data is read/built by media/peaks off-thread.
     std::map<std::int64_t,AudioClipSource> audioSources;
-    try {
+    {
         SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,"
                                   "a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,"
                                   "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth "
@@ -350,7 +348,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             }
             audioSources.emplace(query.getColumn(0).getInt64(),std::move(source));
         }
-    }catch(const std::exception&){}
+    }
 
     // --- clips, grouped by track -------------------------------------------------
     using ClipList = std::vector<std::shared_ptr<const ClipNode>>;
@@ -359,11 +357,13 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     std::map<std::int64_t, clip_volume::Envelope> volumeCurves;
     try {
         volumeCurves = clip_volume::readProject(store);
+    } catch (const SQLite::Exception&) {
+        throw;
     } catch (const std::exception&) {
         // A failed optional projection leaves the Arrangement's clips available.
     }
     std::map<std::int64_t, MidiClipPreview> midiContents;
-    try {
+    {
         SQLite::Statement notes(db, "SELECT e.clip_id,e.data FROM event_streams e JOIN clips c ON c.id=e.clip_id "
                                     "WHERE c.kind='midi' AND e.stream_kind='notes' AND e.channel IS NULL "
                                     "AND e.controller IS NULL" + excludeSlotClips(db, "c.id") +
@@ -372,11 +372,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             const auto clip = notes.getColumn(0).getInt64();
             if (!midiContents.contains(clip)) midiContents.emplace(clip, readMidiBars(notes.getColumn(1)));
         }
-    } catch (const SQLite::Exception&) {
-        // A failed optional projection leaves clip bodies without note bars.
-        midiContents.clear();
     }
-    try {
+    {
         SQLite::Statement st(db,
             "SELECT id, track_id, IFNULL(pos_ticks,0), IFNULL(length_ticks,0), muted, "
             "gain_db, name, fade_in_ticks, fade_out_ticks, fade_in_curve, fade_out_curve, "
@@ -452,7 +449,6 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             else
                 destination.push_back(std::make_shared<const ClipNode>(std::move(c)));
         }
-    } catch (const std::exception&) {
     }
     const auto clipOrder=[](const auto& a,const auto& b) {
         return std::tie(a->posTicks,a->id)<std::tie(b->posTicks,b->id);
@@ -464,10 +460,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
 
     struct PanSettings {std::string mode;double left=-1.0,right=1.0;};
     std::map<std::int64_t,PanSettings> panSettings;
-    try {
+    if (db.tableExists("mixer_pan_settings")) {
         SQLite::Statement st(db,"SELECT track_id,mode,pan_left,pan_right FROM mixer_pan_settings");
         while(st.executeStep())panSettings[st.getColumn(0).getInt64()]={st.getColumn(1).getString(),st.getColumn(2).getDouble(),st.getColumn(3).getDouble()};
-    } catch(const std::exception&) {} // an older read-only file has default stereo
+    }
 
     const auto recording=readTrackRecordingOptions(store);
     // Native role format/migration belongs to win (N38); older projects have
@@ -478,63 +474,55 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     std::map<std::int64_t, std::int64_t> groupOwners;
     std::set<std::int64_t> groupRoots;
     std::vector<std::int64_t> staleFrozenTracks;
-    try {
-        for (const auto &[root, members] : freeze::groups(db)) {
-            groupRoots.insert(root);
-            for (const auto &member : members)
-                groupOwners[member.id] = root;
-        }
-    } catch (const std::exception &) {
+    for (const auto &[root, members] : freeze::groups(db)) {
+        groupRoots.insert(root);
+        for (const auto &member : members)
+            groupOwners[member.id] = root;
     }
     try {
         staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store&>(store));
-    } catch (const std::exception &) {
+    } catch (const SQLite::Exception&) {
+        throw;
+    } catch (const std::exception&) {
         // Keep the track visible if its cache failed validation.
     }
     std::map<std::int64_t, std::int64_t> audioOutputs;
-    try {
+    {
         SQLite::Statement routes(db,
             "SELECT src_id,dst_id FROM routing WHERE src_kind='track' AND dst_kind='track' "
             "AND kind='main' AND enabled<>0 ORDER BY id");
         while (routes.executeStep())
             audioOutputs.try_emplace(routes.getColumn(0).getInt64(), routes.getColumn(1).getInt64());
-    } catch (const std::exception&) {
     }
 
     std::map<std::int64_t, rows::TrackAudioInput> audioInputs;
     std::map<std::int64_t, rows::TrackAudioOutputMode> audioOutputModes;
-    try {
-        if (db.tableExists("track_inputs")) {
-            SQLite::Statement inputs(db, "SELECT track_id,source_track_id,tap FROM track_inputs");
-            while (inputs.executeStep())
-                if (const auto tap = trackAudioTapFromKey(inputs.getColumn(2).getString()))
-                    audioInputs.emplace(inputs.getColumn(0).getInt64(),
-                                        rows::TrackAudioInput{inputs.getColumn(1).getInt64(), *tap});
+    if (db.tableExists("track_inputs")) {
+        SQLite::Statement inputs(db, "SELECT track_id,source_track_id,tap FROM track_inputs");
+        while (inputs.executeStep())
+            if (const auto tap = trackAudioTapFromKey(inputs.getColumn(2).getString()))
+                audioInputs.emplace(inputs.getColumn(0).getInt64(),
+                                    rows::TrackAudioInput{inputs.getColumn(1).getInt64(), *tap});
+    }
+    if (db.tableExists("track_outputs")) {
+        SQLite::Statement outputs(db, "SELECT track_id,mode FROM track_outputs");
+        while (outputs.executeStep()) {
+            const auto mode = outputs.getColumn(1).getString();
+            if (mode == "sends_only" || mode == "no_output")
+                audioOutputModes.emplace(outputs.getColumn(0).getInt64(), mode == "sends_only"
+                    ? rows::TrackAudioOutputMode::SendsOnly : rows::TrackAudioOutputMode::NoOutput);
         }
-        if (db.tableExists("track_outputs")) {
-            SQLite::Statement outputs(db, "SELECT track_id,mode FROM track_outputs");
-            while (outputs.executeStep()) {
-                const auto mode = outputs.getColumn(1).getString();
-                if (mode == "sends_only" || mode == "no_output")
-                    audioOutputModes.emplace(outputs.getColumn(0).getInt64(), mode == "sends_only"
-                        ? rows::TrackAudioOutputMode::SendsOnly : rows::TrackAudioOutputMode::NoOutput);
-            }
-        }
-    } catch (const std::exception&) {
-        // A partially readable project can still show its main rows.
     }
     std::map<std::int64_t, std::vector<TakeLaneNode>> takeLanes;
-    try {
+    if (db.tableExists("lanes")) {
         SQLite::Statement lanes(db, "SELECT track_id,id,name,muted FROM lanes WHERE kind='take' ORDER BY track_id,ord,id");
         while (lanes.executeStep())
             takeLanes[lanes.getColumn(0).getInt64()].push_back(
                 {lanes.getColumn(1).getInt64(), lanes.getColumn(2).getString(), lanes.getColumn(3).getInt() != 0});
-    } catch (const std::exception &) {
-        // A partially readable project can still show its main rows.
     }
 
     std::map<std::int64_t, rows::MidiOutput> midiOutputs;
-    try {
+    {
         const bool allowMpe = rows::midiMpeRoutingAvailable(store);
         SQLite::Statement routes(db, "SELECT src_id,channel_map FROM routing WHERE src_kind='track' "
                                     "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' "
@@ -546,21 +534,23 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                                                  static_cast<std::size_t>(data.getBytes())}, allowMpe);
             if (route) midiOutputs.try_emplace(routes.getColumn(0).getInt64(), std::move(*route));
         }
-    } catch (const std::exception&) {
     }
 
     // --- tracks --------------------------------------------------------------------
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
-    try {
+    {
         const auto manualArms = readManualTrackArms(db);
+        const bool hasFrozenRenders = db.tableExists("frozen_renders");
         SQLite::Statement st(db,
             "SELECT t.id, t.name, t.muted, t.soloed, "
             "  IFNULL(m.volume_db, 0.0), IFNULL(m.pan, 0.0), "
             "  IFNULL(t.parent_id, 0), t.index_in_parent, t.kind, t.color, IFNULL(m.delay_samples,0), " +
-            std::string(hasRole?"t.role ":"NULL ")+ ", t.frozen, t.freeze_media_id, f.track_id, "
+            std::string(hasRole?"t.role ":"NULL ")+ ", t.frozen, t.freeze_media_id, " +
+            std::string(hasFrozenRenders ? "f.track_id, " : "NULL, ") +
             "t.record_armed, t.monitor_mode, t.input_ref "
-            "FROM tracks t LEFT JOIN mixer_strip m ON m.track_id = t.id LEFT JOIN frozen_renders f ON f.track_id=t.id "
+            "FROM tracks t LEFT JOIN mixer_strip m ON m.track_id = t.id " +
+            std::string(hasFrozenRenders ? "LEFT JOIN frozen_renders f ON f.track_id=t.id " : "") +
             "ORDER BY t.index_in_parent, t.id");
         while (st.executeStep()) {
             TrackNode t;
@@ -621,18 +611,16 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             else
                 snap->tracks.push_back(std::make_shared<const TrackNode>(std::move(t)));
         }
-    } catch (const std::exception&) {
     }
 
     // Endpoint ids and the filtered send list cannot supply routing identity.
     // Keep this root observation coherent with the rows in this same frame.
-    try {snap->maxRoutingId=std::max(std::int64_t{0},db.execAndGet("SELECT COALESCE(MAX(id),0) FROM routing").getInt64());}
-    catch(const std::exception&){}
+    snap->maxRoutingId=std::max(std::int64_t{0},db.execAndGet("SELECT COALESCE(MAX(id),0) FROM routing").getInt64());
 
     // --- sends ------------------------------------------------------------------
     // Snapshot construction is off the audio thread; every control value is
     // captured once for this rebuild, including muted/disabled send controls.
-    try {
+    {
         SQLite::Statement st(db,
             "SELECT id,src_kind,src_id,dst_kind,dst_id,ord,gain_db,pan,pre_fader,enabled "
             "FROM routing WHERE kind='send' ORDER BY id");
@@ -652,13 +640,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if(prior!=prevSends.end() && same(*prior->second,send))snap->sends.push_back(prior->second);
             else snap->sends.push_back(std::make_shared<const SendRoute>(std::move(send)));
         }
-    } catch (const std::exception&) {
     }
     // Most projects have no remarks: avoid reading device ownership at all. A guarded
     // block, not an early return: the sections other items append below still run.
-    bool hasRemarks=false;
-    try {hasRemarks=db.execAndGet("SELECT EXISTS(SELECT 1 FROM remarks)").getInt()!=0;}
-    catch(const std::exception&){hasRemarks=false;}
+    const bool hasRemarks = db.tableExists("remarks") &&
+                            db.execAndGet("SELECT EXISTS(SELECT 1 FROM remarks)").getInt() != 0;
     if(hasRemarks) {
     // Resolve weak remark anchors from the same read snapshot. Build small
     // ownership maps once; no per-device filesystem/host/state queries.
@@ -668,7 +654,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     for(const auto& track:snap->tracks)trackIds.insert(track->id);
     struct ChainOwner {std::optional<std::int64_t> track,parentDevice;};
     std::map<std::int64_t,ChainOwner> chainOwner;
-    try {
+    {
         SQLite::Statement clips(db,"SELECT id,track_id FROM clips");
         while(clips.executeStep())clipTrack.emplace(clips.getColumn(0).getInt64(),clips.getColumn(1).getInt64());
         SQLite::Statement devices(db,"SELECT id,chain_id FROM devices");
@@ -680,7 +666,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if(!chains.getColumn(2).isNull())owner.parentDevice=chains.getColumn(2).getInt64();
             chainOwner.emplace(chains.getColumn(0).getInt64(),owner);
         }
-    }catch(const std::exception&){}
+    }
     const auto deviceTrack=[&](std::int64_t deviceId)->std::optional<std::int64_t> {
         std::set<std::int64_t> visited;
         for(;;) {
@@ -695,7 +681,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     };
     std::map<std::int64_t,std::shared_ptr<const RemarkNode>> previousRemarks;
     for(const auto& remark:previous.remarks)previousRemarks.emplace(remark->id,remark);
-    try {
+    {
         SQLite::Statement query(db,"SELECT id,target_kind,target_id,param_id,author,actor_detail,text,created_utc,resolved FROM remarks ORDER BY id");
         while(query.executeStep()) {
             RemarkNode remark;remark.id=query.getColumn(0).getInt64();remark.targetKind=query.getColumn(1).getString();
@@ -712,7 +698,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if(old!=previousRemarks.end() && *old->second==remark)snap->remarks.push_back(old->second);
             else snap->remarks.push_back(std::make_shared<const RemarkNode>(std::move(remark)));
         }
-    }catch(const std::exception&){}
+    }
     }
     if (transaction)
         transaction->commit();
@@ -802,7 +788,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 }
                 node.missing=!node.filePresent && !embedded;
             }
-        }catch(const std::exception& exception){node.problem=exception.what();node.missing=true;}
+        }catch(const SQLite::Exception&){throw;}
+        catch(const std::exception& exception){node.problem=exception.what();node.missing=true;}
         const auto old=previousSlots.find({node.deviceId,node.slot});
         if(old!=previousSlots.end() && *old->second==node)snap->sampleSlots.push_back(old->second);
         else snap->sampleSlots.push_back(std::make_shared<const SampleSlotNode>(std::move(node)));

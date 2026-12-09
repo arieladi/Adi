@@ -9,10 +9,13 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 using namespace adi;
 namespace {
@@ -89,6 +92,38 @@ void presetFileLoads(device::Vst3Host& host, const juce::PluginDescription& desc
           "another file is refused, with a reason, and changes nothing");
     check(!vst.loadPresetFile(media::pathUtf8(temp.path() / "missing.vstpreset"), error) && !error.empty(),
           "a file that is not there is refused");
+
+    auto* gate = device::detail::vst3GateForTesting(vst);
+    const auto saved = vst.saveState("chunk");
+    check(gate != nullptr && !saved.empty(), "Vst3Device exposes its gate and saves a chunk for gate verification");
+    if (gate != nullptr && !saved.empty()) {
+        const auto holdsGate = [&](const auto& fn) {
+            std::atomic<bool> passHeld{false};
+            std::atomic<bool> sawClosed{false};
+            std::atomic<bool> done{false};
+            std::thread audioThread([&] {
+                const device::ReactivationGate::Pass inFlight(*gate);
+                passHeld.store(true, std::memory_order_release);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!done.load(std::memory_order_acquire) && !gate->closed() &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+                sawClosed.store(static_cast<bool>(inFlight) && gate->closed(), std::memory_order_release);
+            });
+            while (!passHeld.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            const bool ok = fn();
+            done.store(true, std::memory_order_release);
+            audioThread.join();
+            return ok && sawClosed.load(std::memory_order_acquire);
+        };
+        check(holdsGate([&] { return !vst.saveState("chunk").empty(); }),
+              "Vst3Device::saveState holds ReactivationGate while audio is in flight");
+        check(holdsGate([&] { return vst.loadState("chunk", saved); }),
+              "Vst3Device::loadState holds ReactivationGate while audio is in flight");
+        check(holdsGate([&] { return vst.loadPresetFile(presetPath, error); }),
+              "Vst3Device::loadPresetFile holds ReactivationGate while audio is in flight");
+    }
 }
 
 // SC-332: a plug-in that renames a parameter (a macro) and says so shows the new name, at the next pump.
@@ -163,6 +198,16 @@ void valuesReachProcessor(device::Vst3Host& host, const juce::PluginDescription&
     vst.setParam("4000", device::ParamValue::fromNormalized(0.9));
     block();
     check(near(processorDrive(), 0.9), "of two values set between blocks, the processor ends on the last");
+    // A queued parameter edit from before loadState must not overwrite the restored state on the next block.
+    check(vst.setParam("4000", device::ParamValue::fromNormalized(0.35)), "Drive set before state snapshot");
+    block();
+    const auto chunk35 = vst.saveState("chunk");
+    check(!chunk35.empty(), "state snapshot saved at Drive 0.35");
+    check(vst.setParam("4000", device::ParamValue::fromNormalized(0.85)), "stale panel edit queued before loadState");
+    check(vst.loadState("chunk", chunk35), "loadState restores Drive 0.35");
+    block();
+    check(near(processorDrive(), 0.35),
+          "loadState discards stale posted parameter edits before the next audio block");
 }
 // SC-311: an edit made in the plug-in's own window reaches its sound, and an automated parameter moves
 // where its value is shown (ADI's panel reads the edit controller, as does the plug-in's window). The

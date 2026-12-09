@@ -10,6 +10,7 @@ namespace adi::engine {
 class InputGainNode final : public Node {
 public:
     void setDb(double db) noexcept {
+        if (!std::isfinite(db)) db = db < 0.0 ? -120.0 : 0.0;
         target_.store(std::pow(10.0, std::clamp(db, -120.0, 60.0) / 20.0), std::memory_order_relaxed);
     }
     void process(const NodeIo& io) noexcept override {

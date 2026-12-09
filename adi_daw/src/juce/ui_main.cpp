@@ -1116,15 +1116,21 @@ class AdiApplication final : public juce::JUCEApplication,
         {
             std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
             out << exportPresets_.dump();
+            out.close();
             if (!out) {
+                std::filesystem::remove(temporary, error); // no half-written file left beside
                 if (root_)
                     root_->say("The export presets could not be saved.");
                 return;
             }
         }
         std::filesystem::rename(temporary, file, error);
-        if (error && root_)
-            root_->say("The export presets could not be saved: " + error.message());
+        if (error) {
+            std::error_code removed;
+            std::filesystem::remove(temporary, removed);
+            if (root_)
+                root_->say("The export presets could not be saved: " + error.message());
+        }
     }
     static std::string exportSuffix(const ExportChoices &c) {
         if (c.encodeMp3 && !c.encodePcm)
@@ -2263,6 +2269,10 @@ class AdiApplication final : public juce::JUCEApplication,
     // Every edit is already in the file (ADR-0203 d13). Keep the window
     // responsive while an archive finishes before quitting.
     void systemRequestedQuit() override {
+        if (projectSave_) {
+            quitAfterProjectSave_ = true;
+            return;
+        }
         if (reloadingHistory_) {
             quitAfterHistoryReload_ = true;
             return;
@@ -4097,7 +4107,11 @@ class AdiApplication final : public juce::JUCEApplication,
         projectSave_.reset();
         saveProgress_.reset();
         const bool saved = phase == SavePhase::succeeded;
-        if (!saved && save.createdFolder)
+        if (save.switched || (saved && save.kind != SaveKind::copy)) {
+            untitledIdentity_.reset();
+            untitledFolder_.clear();
+        }
+        if (!saved && !save.switched && save.createdFolder)
             removeEmptySaveFolder(pathFromUtf8(save.file.getParentDirectory().getFullPathName().toStdString()));
         if (showOutcome && root_) {
             auto message = document_->warning();
@@ -4114,12 +4128,20 @@ class AdiApplication final : public juce::JUCEApplication,
         document_->clearSave();
         if (saved && save.kind != SaveKind::copy)
             requestProjectBackup();
+        if (showOutcome && std::exchange(quitAfterProjectSave_, false))
+            systemRequestedQuit();
     }
     void stopProjectSave() {
         if (!projectSave_ || !document_)
             return;
-        document_->cancelSave();
+        const auto initial = document_->saveProgress();
+        if (initial && initial->switched)
+            projectSave_->switched = true;
+        if (!projectSave_->switched)
+            document_->cancelSave();
         while (const auto progress = document_->saveProgress()) {
+            if (progress->switched)
+                projectSave_->switched = true;
             if (saveFinished(progress->phase)) {
                 finishProjectSave(progress->phase, false);
                 return;
@@ -5446,7 +5468,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::unique_ptr<ProjectProgressWindow> openProgress_;
     bool installingDocument_ = false, ticking_ = false;
     std::optional<std::pair<std::uint64_t, HistoryRestoreTarget>> pendingHistoryReload_;
-    bool reloadingHistory_ = false, quitAfterHistoryReload_ = false;
+    bool reloadingHistory_ = false, quitAfterHistoryReload_ = false, quitAfterProjectSave_ = false;
     struct PendingProjectSave {
         juce::File file;
         SaveKind kind;

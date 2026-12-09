@@ -301,6 +301,17 @@ void refusals() {
 
     AutomationProgram noRate(step, 0.0);
     check(noRate.lanes().empty() && hasProblem(noRate, "session rate"), "a session rate of 0 compiles nothing, and says so");
+
+    rows::Model badDefault;
+    auto nanLane = laneRow(13, 0);
+    nanLane.defaultValue = std::numeric_limits<double>::quiet_NaN();
+    badDefault.automationLanes.push_back(nanLane);
+    auto infLane = laneRow(14, 0);
+    infLane.defaultValue = std::numeric_limits<double>::infinity();
+    badDefault.automationLanes.push_back(infLane);
+    AutomationProgram dp(badDefault, 48000.0);
+    check(dp.lane(13) == nullptr && dp.lane(14) == nullptr && hasProblem(dp, "#13: refused", "default"),
+          "non-finite automation lane defaultValue is refused instead of reaching the mixer");
 }
 
 void notPlayedYet() {
