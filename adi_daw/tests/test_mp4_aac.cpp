@@ -4,6 +4,7 @@
 #include "temp_directory.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -266,10 +267,66 @@ void codecs() {
             "worker checkpoint cancels real decoding");
     }
 }
+void manyMdatsFastValidation() {
+    adi::test::TempDirectory dir{"mp4_aac", "many_mdats"};
+    constexpr std::uint32_t packetCount = 250000;
+    constexpr std::size_t emptyMdats = 1023;
+    const auto raw = dir.path() / "raw_packets";
+    save(raw, Bytes(packetCount, 0xaa));
+    AacTrack t;
+    t.file = raw;
+    t.sampleRate = 48000;
+    t.frames = static_cast<std::uint64_t>(packetCount) * 1024;
+    t.priming = 0;
+    t.config = {0x11, 0x90};
+    t.packets.reserve(packetCount);
+    for (std::uint32_t i = 0; i < packetCount; ++i)
+        t.packets.push_back({i, 1});
+    const auto base = dir.path() / "base.m4a";
+    writeAacAudioMovie(base, t);
+
+    // Prepend 1023 empty mdat boxes before the real mdat and shift co64 offsets accordingly.
+    auto b = bytes(base);
+    const auto ftypSize = (static_cast<std::size_t>(b[0]) << 24) | (static_cast<std::size_t>(b[1]) << 16) |
+                          (static_cast<std::size_t>(b[2]) << 8) | b[3];
+    constexpr std::uint64_t shift = emptyMdats * 8;
+    Bytes padded;
+    padded.reserve(b.size() + shift);
+    padded.insert(padded.end(), b.begin(), b.begin() + static_cast<std::ptrdiff_t>(ftypSize));
+    for (std::size_t i = 0; i < emptyMdats; ++i) {
+        const std::array<unsigned char, 8> emptyMdat{0, 0, 0, 8, 'm', 'd', 'a', 't'};
+        padded.insert(padded.end(), emptyMdat.begin(), emptyMdat.end());
+    }
+    padded.insert(padded.end(), b.begin() + static_cast<std::ptrdiff_t>(ftypSize), b.end());
+    const auto co64 = tag(padded, "co64");
+    for (std::uint32_t k = 0; k < packetCount; ++k) {
+        const auto at = co64 + 12 + static_cast<std::size_t>(k) * 8;
+        std::uint64_t old = 0;
+        for (std::size_t j = 0; j < 8; ++j)
+            old = (old << 8) | padded.at(at + j);
+        put(padded, at, old + shift, 8);
+    }
+    const auto many = dir.path() / "many_mdats.m4a";
+    save(many, padded);
+    const auto start = std::chrono::steady_clock::now();
+    const auto movie = readAacAudioMovie(many);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    check(movie.tracks.size() == 1 && movie.tracks[0].packets.size() == packetCount,
+          "1024 mdat boxes with 250k packets in the final mdat parse cleanly");
+    check(ms < 150, ("multi-mdat packet validation stays sub-quadratic (took " + std::to_string(ms) + " ms)").c_str());
+
+    // A packet offset landing in an empty mdat header (between payload extents) must be refused.
+    put(padded, co64 + 12, ftypSize, 8);
+    const auto gap = dir.path() / "gap_mdat.m4a";
+    save(gap, padded);
+    refuses([&] { (void)readAacAudioMovie(gap); }, "packet landing in empty mdat header is refused");
+}
 } // namespace
 int main() {
     try {
         structure();
+        manyMdatsFastValidation();
         codecs();
     } catch (const std::exception &e) {
         check(false, e.what());

@@ -71,27 +71,45 @@ struct ClipProject {
 namespace {
 struct RelocatedSource { fs::path path; std::string error; };
 
+bool unsafeClipPath(std::string_view raw) noexcept {
+    if (raw.size() >= 2 && ((raw[0] == '/' && raw[1] == '/') || (raw[0] == '\\' && raw[1] == '\\')))
+        return true;
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        const auto sep = raw.find_first_of("/\\", start);
+        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
+        if (part == "..") return true;
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return false;
+}
+
 fs::path clipMediaPath(const ClipProject& project, const rows::Media& source,
                        std::unordered_map<std::int64_t,RelocatedSource>& relocated) {
     const auto hint = project.hints.find(source.id);
+    const auto resolveVerified = [&](const fs::path& relative, const fs::path& absHint) -> fs::path {
+        auto [found, inserted] = relocated.try_emplace(source.id);
+        auto& resolved = found->second;
+        if (inserted) resolved.path = media::resolvePlaybackMedia(project.folder, relative, absHint,
+            source.origName, source.hashBlake3, resolved.error);
+        if (resolved.path.empty()) {
+            if (resolved.error.empty()) throw MissingClipMedia("missing media: " + source.origName);
+            throw std::runtime_error(resolved.error);
+        }
+        return resolved.path;
+    };
     if (source.relPath) {
         const auto relative = utf8Path(*source.relPath);
+        if (unsafeClipPath(*source.relPath) || relative.is_absolute())
+            throw std::runtime_error("unsafe media rel_path");
         const auto path = project.folder / relative;
-        if (hint != project.hints.end() && !relative.empty() && *relative.begin() == ".." &&
-            path.lexically_normal() != hint->second.lexically_normal()) {
-            auto [found, inserted] = relocated.try_emplace(source.id);
-            auto& resolved = found->second;
-            if (inserted) resolved.path = media::resolvePlaybackMedia(project.folder,relative,hint->second,
-                source.origName,source.hashBlake3,resolved.error);
-            if (resolved.path.empty()) {
-                if (resolved.error.empty()) throw MissingClipMedia("missing media: " + source.origName);
-                throw std::runtime_error(resolved.error);
-            }
-            return resolved.path;
-        }
+        if (hint != project.hints.end() && path.lexically_normal() != hint->second.lexically_normal())
+            return resolveVerified(relative, hint->second);
         return path;
     }
-    if (hint != project.hints.end()) return hint->second;
+    if (hint != project.hints.end())
+        return resolveVerified({}, hint->second);
     throw MissingClipMedia("no media path");
 }
 

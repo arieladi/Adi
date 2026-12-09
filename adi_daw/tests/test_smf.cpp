@@ -218,6 +218,27 @@ void clipInterchange() {
     check(adi::History(*store).undo().ok && !adi::engine::readClipDetails(*store, first).clip &&
               !adi::engine::readClipDetails(*store, second).clip, "one Undo removes the entire imported file");
 }
+void eventLimitBeforeAllocation() {
+    // 1,048,577 running-status 2-byte program-change events (~2.1 MiB input) must be
+    // rejected inside smf::read before allocating an unbounded event vector.
+    constexpr std::size_t count = (1u << 20) + 1;
+    Bytes body;
+    body.reserve(count * 2 + 5);
+    body.push_back(0x00);
+    body.push_back(0xc0);
+    body.push_back(0x00);
+    for (std::size_t i = 1; i < count; ++i) {
+        body.push_back(0x00);
+        body.push_back(0x00);
+    }
+    body.insert(body.end(), {0x00, 0xff, 0x2f, 0x00});
+    Bytes wire{'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xe0, 'M', 'T', 'r', 'k'};
+    for (int shift = 24; shift >= 0; shift -= 8)
+        wire.push_back(static_cast<std::uint8_t>((body.size() >> shift) & 0xff));
+    wire.insert(wire.end(), body.begin(), body.end());
+    const auto decoded = read(wire);
+    check(std::holds_alternative<Error>(decoded), "smf::read rejects files exceeding the event limit");
+}
 } // namespace
 
 int main() {
@@ -225,6 +246,7 @@ int main() {
     largeTicksAndEdits();
     clipInterchange();
     malformed();
+    eventLimitBeforeAllocation();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

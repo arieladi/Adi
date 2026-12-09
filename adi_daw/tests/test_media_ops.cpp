@@ -364,9 +364,9 @@ void movedProjectKeepsExternalSample() {
         request("clip.attachAudio", {{"id",5},{"media",10},{"frames",320}})};
     if (!OpJournal(*f.store).commit(ops).ok) throw std::runtime_error("external sample fixture");
     const auto captured = media::mediaRow(f.store->db(), 10);
-    check(captured.at("rel_path") == "../Library/external.wav" &&
+    check(captured.at("rel_path").is_null() &&
           captured.at("abs_path_hint") == media::pathUtf8(fs::canonical(sample)),
-          "same-drive external sample captures both its relative and original location");
+          "same-drive external sample captures its original location without '..' in rel_path");
 
     const auto relocated = f.temp.path() / "Moved" / "Set" / "song.adi";
     fs::create_directories(relocated.parent_path());
@@ -395,10 +395,10 @@ void movedProjectKeepsExternalSample() {
     };
     check(plays(), "moving only the project file still plays the original external sample");
 
-    const auto displaced = relocated.parent_path().parent_path() / "Library" / "external.wav";
+    const auto displaced = relocated.parent_path() / "audio" / "external.wav";
     fs::create_directory(displaced.parent_path());
     makeWave(displaced, 0.5f);
-    check(plays(), "a different file at the relocated relative path cannot shadow the original sample");
+    check(plays(), "a different file at the project audio/ fallback cannot shadow the original sample");
     std::string error;
     const auto resolved = media::resolveMedia(media::projectFolder(*reopened), media::mediaRow(reopened->db(), 10), error);
     check(!resolved.empty() && fs::equivalent(resolved, sample), "verified media lookup selects the original contents");
@@ -427,7 +427,7 @@ void movedProjectKeepsExternalSample() {
 
     fs::remove(displaced);
     fs::rename(sample, displaced);
-    check(plays(), "the relative path works when the project and its sample are moved together");
+    check(plays(), "the project audio/ fallback works when the sample is moved into the project");
     fs::rename(displaced, sample);
 
     const auto copied = relocated.parent_path().parent_path() / "copy.adi";
@@ -436,8 +436,9 @@ void movedProjectKeepsExternalSample() {
     if (!copy) throw std::runtime_error("open copied project");
     History copyHistory(*copy);
     check(copyHistory.undo().ok && copyHistory.redo().ok &&
-          media::mediaRow(copy->db(), 10).at("rel_path") == "../Library/external.wav",
-          "Save a Copy rebases to the available source after a manual move");
+          media::mediaRow(copy->db(), 10).at("rel_path").is_null() &&
+          media::mediaRow(copy->db(), 10).at("abs_path_hint") == media::pathUtf8(fs::canonical(sample)),
+          "Save a Copy rebases external samples to abs_path_hint without '..' traversal");
 
     const auto newSource = sample.parent_path() / "renamed.wav";
     fs::rename(sample, newSource);
@@ -489,7 +490,7 @@ void warmRelocatedWarpRefresh() {
     }
 
     const auto relocated = f.temp.path() / "Moved" / "Set" / "song.adi";
-    const auto preferred = relocated.parent_path().parent_path() / "Library" / sample.filename();
+    const auto preferred = relocated.parent_path() / "audio" / sample.filename();
     fs::create_directories(relocated.parent_path());
     fs::create_directories(preferred.parent_path());
     f.store.reset();
@@ -642,10 +643,62 @@ void atomicAttachmentFailure() {
     check(op(*f.store,"clip.detachAudio",{{"id",5}}).ok && History(*f.store).undo().ok && digestProject(*f.store).text==attached,
           "an unedited attachment detaches and undoes exactly");
 }
+void unsafeMediaPathsRefused() {
+    Fixture f;
+    const auto outside = f.temp.path() / "outside.wav";
+    {
+        audio::WavWriter w(outside, 48000, 1, audio::WavFormat::Float32);
+        float sample = 0.25f;
+        w.write(&sample, 1);
+    }
+    const auto outsideHash = media::blake3File(outside).hex;
+    std::string error;
+
+    // Parent traversal in rel_path must be refused even with a matching hash.
+    check(media::resolveMedia(f.folder(), "../outside.wav", {}, "outside.wav", outsideHash, error).empty() &&
+              !error.empty(),
+          "resolveMedia refuses leading parent traversal in rel_path");
+    check(media::resolveMedia(f.folder(), "audio/../../outside.wav", {}, "outside.wav", outsideHash, error).empty() &&
+              !error.empty(),
+          "resolveMedia refuses nested parent traversal in rel_path");
+
+    // UNC and Windows network/device paths must be refused in rel_path and abs_path_hint.
+    for (const char* unc : {"//server/share/sample.wav", "\\\\server\\share\\sample.wav",
+                            "\\\\?\\UNC\\server\\share\\sample.wav", "\\\\.\\PhysicalDrive0"}) {
+        check(media::resolveMedia(f.folder(), unc, {}, "sample.wav", outsideHash, error).empty() && !error.empty(),
+              (std::string("resolveMedia refuses network/device rel_path: ") + unc).c_str());
+        check(media::resolveMedia(f.folder(), {}, unc, "sample.wav", outsideHash, error).empty() && !error.empty(),
+              (std::string("resolveMedia refuses network/device abs_path_hint: ") + unc).c_str());
+    }
+
+    // mediaPathForBrowser must verify BLAKE3 hash and refuse traversal/UNC paths.
+    const auto local = f.folder() / "browser.wav";
+    {
+        audio::WavWriter w(local, 48000, 1, audio::WavFormat::Float32);
+        float sample = 0.5f;
+        w.write(&sample, 1);
+    }
+    check(media::importMedia(*f.store, local, 77, 1).ok, "browser test media imports");
+    check(!media::mediaPathForBrowser(*f.store, 77, error).empty() && error.empty(),
+          "mediaPathForBrowser returns verified local file");
+    {
+        // Tamper with the file on disk: hash no longer matches.
+        std::ofstream out(local, std::ios::binary | std::ios::app);
+        out.put('X');
+    }
+    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && error.find("hash") != std::string::npos,
+          "mediaPathForBrowser refuses a file whose BLAKE3 hash does not match");
+    f.store->db().exec("UPDATE media_files SET rel_path='../outside.wav',abs_path_hint=NULL WHERE id=77");
+    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && !error.empty(),
+          "mediaPathForBrowser refuses parent traversal in rel_path");
+    f.store->db().exec("UPDATE media_files SET rel_path=NULL,abs_path_hint='//server/share/x.wav' WHERE id=77");
+    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && !error.empty(),
+          "mediaPathForBrowser refuses UNC abs_path_hint");
+}
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { registry(); operations(); replay(); batchRelink(); importClip(); moreThanTwoChannelsRefused(); longPathImports(); plainWordsForUnreadable(); movedProjectKeepsExternalSample(); warmRelocatedWarpRefresh(); captureDecodeAndDedup(); atomicAttachmentFailure(); } catch (const std::exception& e) { check(false, e.what()); }
+    try { registry(); operations(); replay(); batchRelink(); importClip(); moreThanTwoChannelsRefused(); longPathImports(); plainWordsForUnreadable(); movedProjectKeepsExternalSample(); warmRelocatedWarpRefresh(); captureDecodeAndDedup(); atomicAttachmentFailure(); unsafeMediaPathsRefused(); } catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

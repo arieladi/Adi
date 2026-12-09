@@ -241,12 +241,19 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         auto tempo = std::make_shared<TempoMap>();
         try {
             SQLite::Statement st(db,
-                "SELECT pos_ticks, bpm, curve, tension FROM tempo_map ORDER BY pos_ticks");
-            while (st.executeStep())
-                tempo->events.push_back({st.getColumn(0).getInt64(),
-                                         st.getColumn(1).getDouble(),
-                                         st.getColumn(2).getInt(),
-                                         st.getColumn(3).getDouble()});
+                "SELECT pos_ticks, bpm, curve, tension FROM tempo_map ORDER BY pos_ticks, id");
+            std::int64_t lastTick = -1;
+            while (st.executeStep()) {
+                const auto pos = st.getColumn(0).getInt64();
+                const auto bpm = st.getColumn(1).getDouble();
+                const auto curve = st.getColumn(2).getInt();
+                const auto tension = st.getColumn(3).getDouble();
+                if (pos < 0 || pos <= lastTick || !std::isfinite(bpm) || bpm <= 0.0 || bpm >= 1000.0)
+                    continue;
+                tempo->events.push_back({pos, bpm, curve >= 0 && curve <= 2 ? curve : 0,
+                                         std::isfinite(tension) ? tension : 0.0});
+                lastTick = pos;
+            }
         } catch (const std::exception&) {
         }
         // A map with no event at 0 has no defined tempo before its first one
@@ -265,10 +272,18 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     {
         SQLite::Statement st(db,
             "SELECT pos_ticks, numerator, denominator FROM time_signature_map ORDER BY pos_ticks, id");
-        while (st.executeStep())
-            snap->meters.push_back({st.getColumn(0).getInt64(),
-                                    static_cast<std::uint16_t>(st.getColumn(1).getInt()),
-                                    static_cast<std::uint16_t>(st.getColumn(2).getInt())});
+        std::int64_t lastTick = -1;
+        while (st.executeStep()) {
+            const auto pos = st.getColumn(0).getInt64();
+            const auto num = st.getColumn(1).getInt64();
+            const auto den = st.getColumn(2).getInt64();
+            const bool validDen = den == 1 || den == 2 || den == 4 || den == 8 ||
+                                  den == 16 || den == 32 || den == 64 || den == 128;
+            if (pos < 0 || pos <= lastTick || num < 1 || num > 255 || !validDen)
+                continue;
+            snap->meters.push_back({pos, static_cast<std::uint16_t>(num), static_cast<std::uint16_t>(den)});
+            lastTick = pos;
+        }
         // Match textproj_store: a late first event must not reset bar numbering.
         if (snap->meters.empty() || snap->meters.front().start_ticks != 0)
             snap->meters.insert(snap->meters.begin(), {0, 4, 4});

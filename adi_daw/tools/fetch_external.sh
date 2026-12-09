@@ -76,7 +76,9 @@ THIRD_PARTY=(
   "mackron/dr_libs             dr_libs     Unlicense/MIT-0 wav-0.14.5 fa931f3285ced10ace628f7f1ac951e1951e7ea6 build"
   "mackron/miniaudio           miniaudio   MIT/PD    0.11.25   9634bedb5b5a2ca38c1ee7108a9358a4e233f14d  build"
   "richgel999/miniz            miniz       MIT       3.1.2     77d0dce8627735138c51770d1799a1ef48f2117d build"
-  # SQLite 3.53.4 in this release contains the upstream WAL-reset fix.
+  # SQLite 3.55.0 official amalgamation, verified by its published SHA3-256 from sqlite.org/download.html.
+  "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip sqlite Public-Domain 3.55.0 d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214 build archive"
+  # C++ RAII wrapper linked against our pinned SQLite target above (SQLITECPP_INTERNAL_SQLITE=OFF).
   "SRombauts/SQLiteCpp          SQLiteCpp   MIT       3.4.0     df0a28ca9733f687ab7ce77f070c0df84368a45e  build"
   "nlohmann/json                json        MIT       v3.12.0   55f93686c01528224f448c19128836e7df245f72  build"
   "yhirose/cpp-httplib          cpp-httplib MIT       v0.64.0   24e58ce5b25d55045af4cd6f463e83a8082fbe6b build"
@@ -257,6 +259,68 @@ fetch_pinned() {
     fi
     if [ "$WANT_ALL_THIRD_PARTY" = 0 ] && [ "$role" != build ] && [ "$role" != juce ]; then
         printf '  %-18s skipped       (--build-only; role=%s)\n' "$dir" "$role"
+        return 0
+    fi
+
+    if [ "$sub" = archive ]; then
+        local py=""
+        for cand in python3 python; do
+            if "$cand" -c "import hashlib, zipfile" 2>/dev/null; then py="$cand"; break; fi
+        done
+        if [ -z "$py" ]; then
+            echo "FATAL: python3/python with hashlib and zipfile is required to verify $dir archive" >&2
+            exit 1
+        fi
+        if [ -f "$path/.pin" ] && [ "$(cat "$path/.pin" 2>/dev/null)" = "$want" ] &&
+           [ -f "$path/sqlite3.c" ] && [ -f "$path/sqlite3.h" ]; then
+            printf '  %-18s checking...   %s  %-9s [%s]\n' "$dir" "${want:0:9}" "$tag" "$lic"
+            return 0
+        fi
+        printf '  %-18s downloading.. ' "$dir"
+        local tmpzip tmpdir rc got
+        tmpzip="$(mktemp)"
+        tmpdir="$(mktemp -d)"
+        rc=1
+        for try in 1 2 3; do
+            if run_limited "$FETCH_TIME_LIMIT" curl -fsSL -o "$tmpzip" "$repo" 2>/dev/null; then
+                rc=0; break
+            fi
+            [ "$try" != 3 ] && sleep 5
+        done
+        if [ "$rc" != 0 ]; then
+            rm -rf "$tmpzip" "$tmpdir"
+            printf 'FAILED\n'
+            echo "FATAL: download of $repo failed three times." >&2
+            exit 1
+        fi
+        got="$("$py" -c 'import hashlib, sys; print(hashlib.sha3_256(open(sys.argv[1], "rb").read()).hexdigest())' "$tmpzip")"
+        if [ "$got" != "$want" ]; then
+            rm -rf "$tmpzip" "$tmpdir"
+            printf 'MISMATCH\n'
+            echo "FATAL: $repo SHA3-256 mismatch (pinned $want, fetched $got)." >&2
+            exit 1
+        fi
+        "$py" - "$tmpzip" "$tmpdir" <<'PY'
+import os, pathlib, sys, zipfile
+zip_path, out_dir = sys.argv[1], pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(zip_path) as zf:
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        parts = pathlib.PurePosixPath(info.filename).parts
+        if len(parts) < 2 or any(p in ("", ".", "..") for p in parts):
+            raise SystemExit(f"unsafe archive member: {info.filename}")
+        rel = pathlib.Path(*parts[1:])
+        target = out_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src, open(target, "wb") as dst:
+            dst.write(src.read())
+PY
+        rm -f "$tmpzip"
+        printf '%s\n' "$want" >"$tmpdir/.pin"
+        rm -rf "$path"
+        mv "$tmpdir" "$path"
+        printf '%s  %-9s [%s]\n' "${got:0:9}" "$tag" "$lic"
         return 0
     fi
 

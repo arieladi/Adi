@@ -21,7 +21,9 @@ TempoRampSpan spanFor(const TempoEvent& left, const TempoEvent& right) noexcept 
 
 bool isRamp(const TempoEvent& left, const TempoEvent& right) noexcept {
     const auto span = spanFor(left, right);
-    return (left.curve == 1 || left.curve == 2) && span.firstBpm != span.lastBpm;
+    return (left.curve == 1 || left.curve == 2) && span.lastTick > span.firstTick &&
+           std::isfinite(span.firstBpm) && std::isfinite(span.lastBpm) &&
+           span.firstBpm > 0.0 && span.lastBpm > 0.0 && span.firstBpm != span.lastBpm;
 }
 
 long double fraction(const TempoRampSpan& span, long double tick) noexcept {
@@ -106,15 +108,22 @@ std::int64_t stepTick(const TempoEvent& left, double elapsed, double seconds) no
 TempoMap TempoMap::fromRows(std::span<const rows::TempoEvent> rows) {
     TempoMap result;
     result.events.reserve(rows.size() + 1);
-    if (rows.empty()) result.events.push_back({});
-    else if (rows.front().posTicks != 0) {
-        // Keep the playback lead-in for old projects without a tick-zero row.
-        // The first event's outgoing curve still begins at its authored tick.
-        result.events.push_back({0, rows.front().bpm, 0, 0});
-    }
+    std::int64_t previousTick = -1;
     for (const auto& row : rows) {
-        result.events.push_back({row.posTicks, row.bpm, static_cast<int>(row.curve), row.tension, row.rampSpan});
+        if (row.posTicks < 0 || row.posTicks <= previousTick ||
+            !std::isfinite(row.bpm) || row.bpm <= 0.0 || row.bpm >= 1000.0)
+            continue;
+        if (result.events.empty() && row.posTicks != 0) {
+            // Keep the playback lead-in for old projects without a tick-zero row.
+            // The first event's outgoing curve still begins at its authored tick.
+            result.events.push_back({0, row.bpm, 0, 0});
+        }
+        const int curve = row.curve >= 0 && row.curve <= 2 ? static_cast<int>(row.curve) : 0;
+        const double tension = std::isfinite(row.tension) ? row.tension : 0.0;
+        result.events.push_back({row.posTicks, row.bpm, curve, tension, row.rampSpan});
+        previousTick = row.posTicks;
     }
+    if (result.events.empty()) result.events.push_back({});
     return result;
 }
 

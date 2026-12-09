@@ -413,13 +413,10 @@ static AacMovie readMovie(const std::filesystem::path &path,bool stereoAligned) 
                     if (!bytes || bytes > 1024 * 1024)
                         bad("invalid or excessive AAC packet size");
                     const auto end = add(offset, bytes);
-                    bool inside = false;
-                    for (const auto &extent : mdats)
-                        if (offset >= extent.first && end <= extent.second) {
-                            inside = true;
-                            break;
-                        }
-                    if (!inside)
+                    const auto extent = std::upper_bound(
+                        mdats.begin(), mdats.end(), offset,
+                        [](std::uint64_t value, const auto &boxExtent) { return value < boxExtent.first; });
+                    if (extent == mdats.begin() || end > std::prev(extent)->second)
                         bad("AAC packet outside mdat");
                     track.packets.push_back({offset, static_cast<std::uint32_t>(bytes)});
                     offset = end;
