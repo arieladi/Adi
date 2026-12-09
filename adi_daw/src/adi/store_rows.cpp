@@ -14,6 +14,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <cstring>
 #include <set>
@@ -185,6 +186,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               m.project.notes = st.getColumn(5).getString();
           });
 
+    std::int64_t lastTempoTick = -1;
     query(m, db, "tempo_map",
           "SELECT pos_ticks, bpm, curve, tension FROM tempo_map ORDER BY pos_ticks, id",
           [&](const SQLite::Statement& st) {
@@ -193,9 +195,17 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               e.bpm = st.getColumn(1).getDouble();
               e.curve = st.getColumn(2).getInt64();
               e.tension = st.getColumn(3).getDouble();
+              if (e.posTicks < 0 || e.posTicks <= lastTempoTick ||
+                  !std::isfinite(e.bpm) || e.bpm <= 0.0 || e.bpm >= 1000.0 ||
+                  e.curve < 0 || e.curve > 2 || !std::isfinite(e.tension)) {
+                  m.problems.push_back("tempo_map: invalid tempo row ignored");
+                  return;
+              }
+              lastTempoTick = e.posTicks;
               m.tempo.push_back(e);
           });
 
+    std::int64_t lastSigTick = -1;
     query(m, db, "time_signature_map",
           "SELECT pos_ticks, numerator, denominator FROM time_signature_map "
           "ORDER BY pos_ticks, id",
@@ -204,6 +214,15 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               s.posTicks = st.getColumn(0).getInt64();
               s.numerator = st.getColumn(1).getInt64();
               s.denominator = st.getColumn(2).getInt64();
+              const bool validDen = s.denominator == 1 || s.denominator == 2 || s.denominator == 4 ||
+                                    s.denominator == 8 || s.denominator == 16 || s.denominator == 32 ||
+                                    s.denominator == 64 || s.denominator == 128;
+              if (s.posTicks < 0 || s.posTicks <= lastSigTick ||
+                  s.numerator < 1 || s.numerator > 255 || !validDen) {
+                  m.problems.push_back("time_signature_map: invalid time signature row ignored");
+                  return;
+              }
+              lastSigTick = s.posTicks;
               m.signatures.push_back(s);
           });
 

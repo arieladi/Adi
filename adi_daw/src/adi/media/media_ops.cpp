@@ -16,9 +16,71 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/mount.h>
+#elif defined(__linux__)
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#ifndef CEPH_SUPER_MAGIC
+#define CEPH_SUPER_MAGIC 0x00c36400
+#endif
+#ifndef CIFS_SUPER_MAGIC
+#define CIFS_SUPER_MAGIC 0xFF534D42
+#endif
+#ifndef SMB2_SUPER_MAGIC
+#define SMB2_SUPER_MAGIC 0xFE534D42
+#endif
+#endif
 namespace adi::media {
 namespace fs = std::filesystem;
 namespace {
+bool isUncOrDevicePath(std::string_view raw) noexcept {
+    return (raw.size() >= 2 && ((raw[0] == '/' && raw[1] == '/') || (raw[0] == '\\' && raw[1] == '\\')));
+}
+bool hasDrivePrefix(std::string_view raw) noexcept {
+    return raw.size() >= 2 &&
+           ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':';
+}
+bool hasParentComponent(std::string_view raw) noexcept {
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        std::size_t sep = raw.find_first_of("/\\", start);
+        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
+        if (part == "..") return true;
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return false;
+}
+bool isNetworkMount(const fs::path& path) noexcept {
+    if (path.empty()) return false;
+#if defined(_WIN32)
+    std::wstring volume(32768, L'\0');
+    return GetVolumePathNameW(path.c_str(), volume.data(), static_cast<DWORD>(volume.size())) &&
+           GetDriveTypeW(volume.c_str()) == DRIVE_REMOTE;
+#elif defined(__APPLE__)
+    struct statfs volume{};
+    return ::statfs(path.c_str(), &volume) == 0 && (volume.f_flags & MNT_LOCAL) == 0;
+#elif defined(__linux__)
+    struct statfs volume{};
+    if (::statfs(path.c_str(), &volume) != 0) return false;
+    switch (static_cast<std::uint32_t>(volume.f_type)) {
+        case NFS_SUPER_MAGIC: case SMB_SUPER_MAGIC: case SMB2_SUPER_MAGIC: case CIFS_SUPER_MAGIC:
+        case CEPH_SUPER_MAGIC: case AFS_SUPER_MAGIC: case NCP_SUPER_MAGIC: case CODA_SUPER_MAGIC:
+            return true;
+        default:
+            return false;
+    }
+#else
+    (void)path;
+    return false;
+#endif
+}
 constexpr std::array<const char*, 14> columns{
     "hash_blake3", "orig_name", "rel_path", "abs_path_hint", "sample_rate",
     "channels", "frames", "duration_ns", "format", "bit_depth", "size_bytes",
@@ -57,10 +119,10 @@ Payload capturedPaths(const Store& store, const fs::path& input) {
     const auto source = fs::weakly_canonical(input.is_absolute() ? input : folder / input);
     std::error_code ec;
     const auto relative = fs::relative(source, folder, ec);
-    const bool hasRelative = !ec && !relative.empty();
-    const bool external = !hasRelative || *relative.begin() == "..";
-    return {{"rel_path", hasRelative ? Payload(pathUtf8(relative)) : Payload(nullptr)},
-            {"abs_path_hint", external ? Payload(pathUtf8(source)) : Payload(nullptr)},
+    const auto relText = (!ec && !relative.empty()) ? pathUtf8(relative) : std::string{};
+    const bool insideProject = !relText.empty() && !relative.is_absolute() && !hasParentComponent(relText);
+    return {{"rel_path", insideProject ? Payload(relText) : Payload(nullptr)},
+            {"abs_path_hint", insideProject ? Payload(nullptr) : Payload(pathUtf8(source))},
             {"missing", 0}};
 }
 bool noEmbedded(SQLite::Database& db, std::int64_t id, std::string& error) {
@@ -170,16 +232,33 @@ struct MediaPaths {
     std::vector<fs::path> candidates;
     bool distinctHint = false;
 };
+std::string rawPathUtf8(const fs::path& path) {
+    const auto u = path.u8string();
+    return {reinterpret_cast<const char*>(u.data()), u.size()};
+}
 MediaPaths mediaPaths(const fs::path& folder, const fs::path& relative, const fs::path& hint,
                       const std::string& originalName, std::string& error) {
-    if (relative.is_absolute()) { error = "absolute rel_path is invalid"; return {}; }
+    const auto relRaw = relative.empty() ? std::string{} : rawPathUtf8(relative);
+    if (!relRaw.empty()) {
+        if (isUncOrDevicePath(relRaw)) { error = "network or device rel_path is invalid"; return {}; }
+        if (relative.is_absolute() || hasDrivePrefix(relRaw)) { error = "absolute rel_path is invalid"; return {}; }
+        if (hasParentComponent(relRaw)) { error = "parent traversal in rel_path is invalid"; return {}; }
+    }
+    const auto hintRaw = hint.empty() ? std::string{} : rawPathUtf8(hint);
+    if (!hintRaw.empty()) {
+        if (isUncOrDevicePath(hintRaw)) { error = "network or device abs_path_hint is invalid"; return {}; }
+        if (hasParentComponent(hintRaw)) { error = "parent traversal in abs_path_hint is invalid"; return {}; }
+    }
     const auto preferred = relative.empty() ? fs::path{} : folder / relative;
     const bool differing = preferred.lexically_normal() != hint.lexically_normal();
     MediaPaths paths;
-    paths.distinctHint = !relative.empty() && *relative.begin() == ".." && hint.is_absolute() && differing;
+    paths.distinctHint = !hint.empty() && hint.is_absolute() && differing;
     if (!preferred.empty()) paths.candidates.push_back(preferred);
     const auto basename = pathFromUtf8(originalName).filename();
-    if (!basename.empty()) paths.candidates.push_back(folder / "audio" / basename);
+    const auto baseRaw = basename.empty() ? std::string{} : rawPathUtf8(basename);
+    if (!basename.empty() && basename != "." && basename != ".." &&
+        baseRaw.find_first_of("/\\") == std::string::npos)
+        paths.candidates.push_back(folder / "audio" / basename);
     if (!hint.empty() && differing)
         paths.candidates.push_back(hint.is_absolute() ? hint : fs::path{});
     return paths;
@@ -243,6 +322,7 @@ fs::path resolveMediaPaths(const fs::path& folder, const fs::path& relative, con
             if (error.empty()) error = std::move(detail);
         };
         if (ec) fail("cannot inspect " + pathUtf8(path));
+        else if (isNetworkMount(path)) fail("network media path is invalid: " + pathUtf8(path));
         else {
             const auto hash = readDigest(path, stop);
             if (hash.error == HashError::cancelled) return {};
@@ -285,7 +365,8 @@ fs::path resolvePlaybackMedia(const fs::path& folder, const fs::path& relative, 
 fs::path mediaPathForBrowser(const Store& store, std::int64_t id, std::string& error) {
     error.clear();
     try {
-        SQLite::Statement query(store.db(), "SELECT orig_name,rel_path,abs_path_hint FROM media_files WHERE id=?");
+        SQLite::Statement query(store.db(),
+            "SELECT orig_name,rel_path,abs_path_hint,hash_blake3 FROM media_files WHERE id=?");
         query.bind(1, id);
         if (!query.executeStep()) { error = "no such media"; return {}; }
         const auto pathAt = [&](int index) {
@@ -293,18 +374,16 @@ fs::path mediaPathForBrowser(const Store& store, std::int64_t id, std::string& e
             return column.isNull() ? fs::path{} : pathFromUtf8(column.getString());
         };
         const auto name = query.getColumn(0).getString();
-        const auto paths = mediaPaths(projectFolder(store), pathAt(1), pathAt(2), name, error);
-        for (const auto& path : paths.candidates) {
-            if (path.empty()) { error = "abs_path_hint is not absolute"; return {}; }
-            std::error_code ec;
-            const bool exists = fs::exists(path, ec);
-            if (ec) { error = "cannot inspect " + pathUtf8(path); return {}; }
-            if (!exists) continue;
-            if (fs::is_regular_file(path, ec)) return fs::weakly_canonical(path);
-            error = "not a sample file: " + pathUtf8(path);
+        const auto hash = query.getColumn(3).getString();
+        if (!validHash(hash)) { error = "invalid BLAKE3 hash"; return {}; }
+        const auto resolved = resolveMedia(projectFolder(store), pathAt(1), pathAt(2), name, hash, error, {});
+        if (resolved.empty()) {
+            if (error.empty()) error = "missing media: " + name;
             return {};
         }
-        if (error.empty()) error = "missing media: " + name;
+        std::error_code ec;
+        if (fs::is_regular_file(resolved, ec)) return fs::weakly_canonical(resolved);
+        error = "not a sample file: " + pathUtf8(resolved);
     } catch (const std::exception& e) { error = e.what(); }
     return {};
 }

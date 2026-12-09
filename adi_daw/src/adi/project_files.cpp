@@ -262,6 +262,20 @@ struct UntitledMedia {
         }
     }
 };
+bool isUnsafeUncOrDevice(std::string_view raw) noexcept {
+    return raw.size() >= 2 && ((raw[0] == '/' && raw[1] == '/') || (raw[0] == '\\' && raw[1] == '\\'));
+}
+bool hasParentSegment(std::string_view raw) noexcept {
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        const auto sep = raw.find_first_of("/\\", start);
+        const auto part = sep == std::string_view::npos ? raw.substr(start) : raw.substr(start, sep - start);
+        if (part == "..") return true;
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return false;
+}
 // Relocation changes path representation, not the media's hash/identity. Apply
 // the same transform to captured import/relink payloads on every history branch.
 bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFolder,
@@ -270,8 +284,10 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
     auto before=paths;
     fs::path primary;
     if(!paths.at("rel_path").is_null()) {
-        const auto relative=media::pathFromUtf8(paths.at("rel_path").get<std::string>());
-        if(relative.is_absolute())throw std::runtime_error("media rel_path is absolute");
+        const auto relRaw=paths.at("rel_path").get<std::string>();
+        const auto relative=media::pathFromUtf8(relRaw);
+        if(isUnsafeUncOrDevice(relRaw) || relative.is_absolute())throw std::runtime_error("media rel_path is absolute or network");
+        if(hasParentSegment(relRaw))throw std::runtime_error("media rel_path contains parent traversal");
         primary=(oldFolder/relative).lexically_normal();
     }
     // Keep the old implicit audio/ fallback when it is the first existing
@@ -283,7 +299,10 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
             if(fs::exists(fallback,ec))primary=fallback;
         }
         if(!paths.at("abs_path_hint").is_null()) {
-            const auto hint=media::pathFromUtf8(paths.at("abs_path_hint").get<std::string>());
+            const auto hintRaw=paths.at("abs_path_hint").get<std::string>();
+            if(isUnsafeUncOrDevice(hintRaw) || hasParentSegment(hintRaw))
+                throw std::runtime_error("media abs_path_hint is unsafe");
+            const auto hint=media::pathFromUtf8(hintRaw);
             if(primary.empty() || (!fs::exists(primary,ec) && fs::exists(hint,ec)))primary=hint;
         }
         if(primary.empty() && !original.empty())primary=oldFolder/"audio"/media::pathFromUtf8(original).filename();
@@ -303,12 +322,13 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
 #else
         const auto relative=primary.lexically_relative(newFolder);
 #endif
-        if(!relative.empty() && !relative.is_absolute()) {
-            paths["rel_path"]=media::pathUtf8(relative);
-            if(*relative.begin()==".." && paths.at("abs_path_hint").is_null())
-                paths["abs_path_hint"]=media::pathUtf8(primary);
+        const auto relText=relative.empty()?std::string{}:media::pathUtf8(relative);
+        if(!relText.empty() && !relative.is_absolute() && !hasParentSegment(relText)) {
+            paths["rel_path"]=relText;
+        } else {
+            paths["rel_path"]=nullptr;
+            paths["abs_path_hint"]=media::pathUtf8(primary);
         }
-        else {paths["rel_path"]=nullptr;paths["abs_path_hint"]=media::pathUtf8(primary);}
     }
     return paths!=before;
 }
@@ -610,6 +630,7 @@ bool discardUntouchedProject(const fs::path& path, const media::FileIdentity& ex
         {
             // An edit followed by Undo still leaves an op. Performance-only gestures do not count.
             SQLite::Database db(media::pathUtf8(lease->path()), SQLite::OPEN_READONLY);
+            detail::hardenProjectDatabase(db);
             // A template starts with a synthetic history origin to hold its captured state.
             std::string predicate = "o.tags <> 'ephemeral'";
             if (db.tableExists("history_origin_root"))
@@ -760,6 +781,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         // the worker; the Store's writer and owner statements stay here.
         state->reader = std::make_unique<SQLite::Database>(media::pathUtf8(state->sourcePath),
             SQLite::OPEN_READONLY | SQLITE_OPEN_FULLMUTEX);
+        detail::hardenProjectDatabase(*state->reader);
         state->reader->exec("BEGIN DEFERRED");
         {
             // BEGIN alone does not choose a WAL snapshot. Read the schema so
@@ -868,6 +890,7 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
                                       std::to_string(now) + ".adi");
     checkSource();
     SQLite::Database reader(filename, SQLite::OPEN_READONLY);
+    detail::hardenProjectDatabase(reader);
     checkSource(&reader);
     SQLite::Transaction read(reader, SQLite::TransactionBehavior::DEFERRED);
     if (reader.execAndGet("PRAGMA application_id").getInt() != kApplicationId ||
@@ -966,6 +989,7 @@ BackupGeneration backupGeneration(SQLite::Database& database) {
 BackupGeneration sourceBackupGeneration(const fs::path& project) {
     try {
         SQLite::Database reader(media::pathUtf8(project), SQLite::OPEN_READONLY);
+        detail::hardenProjectDatabase(reader);
         if (reader.execAndGet("PRAGMA application_id").getInt() == kApplicationId)
             return backupGeneration(reader);
     } catch (const SQLite::Exception&) {
@@ -989,6 +1013,7 @@ std::int64_t backupEditSequence(SQLite::Database& database) {
 
 void verifyBackupImage(const fs::path& staged, std::stop_token stop, bool recovery) {
     SQLite::Database database(media::pathUtf8(staged), SQLite::OPEN_READONLY);
+    detail::hardenProjectDatabase(database);
     sqlite3_progress_handler(database.getHandle(), 10000, [](void* token) {
         return static_cast<const std::stop_token*>(token)->stop_requested() ? 1 : 0;
     }, &stop);
@@ -1042,11 +1067,25 @@ std::map<std::int64_t, MediaLink> mediaLinks(SQLite::Database& database) {
 // The places rebasePaths accepts, without hashing: the relative path, the implicit audio/ fallback, the hint.
 bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
     std::error_code error;
-    if (!link.relative.empty() && !link.relative.is_absolute() && fs::is_regular_file(folder / link.relative, error))
-        return true;
-    if (!link.name.empty() && fs::is_regular_file(folder / "audio" / media::pathFromUtf8(link.name).filename(), error))
-        return true;
-    return !link.hint.empty() && link.hint.is_absolute() && fs::is_regular_file(link.hint, error);
+    if (!link.relative.empty()) {
+        const auto relRaw = media::pathUtf8(link.relative);
+        if (!isUnsafeUncOrDevice(relRaw) && !hasParentSegment(relRaw) && !link.relative.is_absolute() &&
+            fs::is_regular_file(folder / link.relative, error))
+            return true;
+    }
+    if (!link.name.empty()) {
+        const auto base = media::pathFromUtf8(link.name).filename();
+        if (!base.empty() && base != "." && base != ".." &&
+            fs::is_regular_file(folder / "audio" / base, error))
+            return true;
+    }
+    if (!link.hint.empty()) {
+        const auto hintRaw = media::pathUtf8(link.hint);
+        if (!isUnsafeUncOrDevice(hintRaw) && !hasParentSegment(hintRaw) && link.hint.is_absolute() &&
+            fs::is_regular_file(link.hint, error))
+            return true;
+    }
+    return false;
 }
 
 // Check that a backup or recovery still reaches every file its source could reach.
@@ -1233,6 +1272,7 @@ std::vector<ProjectBackup> Store::projectBackups(const fs::path& project, bool r
             std::optional<BackupImageStamp> stamp;
             {
                 SQLite::Database reader(media::pathUtf8(path), SQLite::OPEN_READONLY);
+                detail::hardenProjectDatabase(reader);
                 stamp = readOwnedBackup(reader, project, generation);
                 // Legacy backups already contain the journal from which the new stamp is derived.
                 if (stamp && !stamp->editSequence) stamp->editSequence = backupEditSequence(reader);
