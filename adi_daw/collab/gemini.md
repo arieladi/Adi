@@ -4,6 +4,36 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-09 — Plug-in audit: `arieladi/Audio-Plugins` (`main` at `c2b5f1cc6`) — ADI-Clip (wrapper/shell around core)
+
+Reviewed `arieladi/Audio-Plugins` `main` @ `c2b5f1cc6ff16d1dd9c02c5c14511bae5740c27b` (`FX/ADI-Clip`, GCC 13.3.0 Release `-O3` on Linux x86_64). Per instructions, focused on everything around the sound core (threading, host calls, latency with a message loop running, sample rate/block size handling, state, bypass, clicks, parameters, editor) and skipped the core's internal shaping math.
+
+- **Build & existing tests:** `FX/ADI-Clip/Source/Editor.cpp:379,745` fails compilation on Linux GCC 13 because `using namespace adiclip;` collides unscoped `adiclip::link` with POSIX `::link()` from `<unistd.h>` (Low). With a non-invasive compatibility shim hiding POSIX `link`, `ADIClip` and `ADIClipChecks` built cleanly and `ADIClipChecks` passed 100%.
+- **Verified clean:** Steady-state `processBlock` allocates `0 bytes`; denormals are clean (`ratio = 0.99x`, `finite = 1` via `juce::ScopedNoDenormals` at `FX/ADI-Clip/Source/Processor.cpp:100`); 44.1–192 kHz and changing block sizes `1..8192` (prepared at `64`) are bit-identical (`maxDiff = 0.00e+00`, all finite); reported vs impulse-measured latency matches across all 12 single-band oversampling banks (`0..44` online, `0..68` offline, active and bypassed, `diff = 0`, message loop running).
+- **Findings (around the core):**
+  1. **High — Synchronous host calls (`setLatencySamples` -> `updateHostDisplay`) and allocation from the audio thread (`FX/ADI-Clip/Source/Processor.cpp:40-44, 119-121`):**
+     - `ClipProcessor::process()` calls `setLatencySamples(latency)` directly inside `processBlock` whenever `getLatencySamples() != latency`; `parameterChanged()` also calls `setLatencySamples(...)` synchronously on the caller's thread when `online`, `offline`, or `multi` changes (including audio-thread automation).
+     - *Smallest proving input (dedicated audio thread + `AudioProcessorListener`):* change `online` `2x -> 16x` and run `processBlock` on the audio thread -> `hostChanges = 1, latencyChanges = 1, onAudioThread = 1, allocs = 1`; a latency mismatch entering `processBlock` triggers `hostChanges = 2, latencyChanges = 2, onAudioThread = 1`.
+  2. **High — Bypass hard-clips audio above `+3 dBFS`, leaks wet audio during a 50 ms ramp on entry, and pollutes clip meters (`FX/ADI-Clip/Source/Engine.cpp:184, 286-292`, `FX/ADI-Clip/Source/Processor.cpp:146-178`):**
+     - `Bank::process()` applies `bounded(p[i], -1.41253757f, 1.41253757f)` (+3 dBFS) *after* `mixer.mixWetSamples(block)` even when `forceBypass || v[bypass] > 0.5f`. *Proving input:* feed `+2.0f` (+6 dBFS) through `processBlockBypassed` for 5120 samples -> steady bypassed output is clamped to `1.412538` instead of `2.000000`, and `clipped` reports `6.02 dB`.
+     - Because `Bank::reset()` initializes `DryWetMixer` wet proportion to `v[mix]` (100% when `bypass` parameter is off), entering `processBlockBypassed` ramps over `DryWetMixer`'s 50 ms ramp (`2400` samples @ 48 kHz; sample 255 outputs `1.106659`).
+  3. **High — Parameter changes click severely across shell/wrapper controls (`FX/ADI-Clip/Source/Engine.cpp:189-285, 319-331`):**
+     - Only 1-band `input`, `output`, `mix`, and `bypass` are smoothed. In 4-band mode `Engine.cpp:232` uses unsmoothed `in` (`inputGain` is ignored); `guard`, `ceiling`, `threshold`, `midSide`, `delta`, `multi`, `solo`, `bandInput`, and `Engine::select()` bank switching step instantaneously.
+     - *Smallest proving inputs (48 kHz, 200 Hz sine/cosine):* `guard` `1 -> 0` at `-12 dB` ceiling: **`113.7x`** (`event_dy = 0.52391` vs `baseline_dy = 0.00461`); `ceiling` `0 -> -12 dB`: **`28.6x`**; `input` `0 -> +12 dB` in 4-band mode: **`28.2x`**; `online` OS `2x -> 8x`: **`27.5x`**; `threshold` `0 -> -12 dB`: **`18.2x`**; `multi` `0 -> 1`: **`13.8x`**; `delta` `0 -> 1`: **`10.3x`**; `solo1` `0 -> 1`: **`10.1x`**; `midSide` `0 -> 100%`: **`6.2x`**; `bandInput1` `0 -> +12 dB`: **`5.5x`**.
+  4. **Medium — `reset()` leaks `displayTelemetry` RMS history and `prepareToPlay()` / `reset()` ramps `inputGain` from `1.0` (`FX/ADI-Clip/Source/Processor.cpp:105-110`, `FX/ADI-Clip/Source/Engine.cpp:128-131, 305-310`):**
+     - `ClipProcessor::reset()` clears audio state cleanly (`audio_peak_leak = 0.0`), but omits `displayTelemetry->reset()`: after 20 loud blocks + `reset()` + 4 silent blocks, `displayTelemetry` still emits `rms = -3.43 dB` instead of `-160 dB`.
+     - `Bank::reset()` resets `inputGain`/`outputGain` without `settleGain(v)`: right after `prepareToPlay` with `input = +12 dB` (`3.981x`) and `guard = 0`, `sample[0]` has gain `1.006x` and ramps over 10 ms to `3.981x`.
+  5. **Medium — A/B comparison desynchronizes on Undo and `loadPreset` clears Undo history (`FX/ADI-Clip/Source/Processor.cpp:225-232, 313-331`):**
+     - `comparison()` records an `"A/B"` undo transaction for parameter values, then flips non-undoable `secondSlot`. *Proving input:* set `input = 6.0`, call `comparison(true)` (slot B = `0.0`), call `undo.undo()` -> `input` returns to `6.0` while `comparisonB()` remains `true`; toggling B->A->B overwrites slot B with `6.0`.
+     - `loadPreset()` calls `setStateInformation()` -> `restoreState()` -> `undo.clearUndoHistory()`, erasing Undo history on preset load.
+  6. **Low — Linux GCC name collision (`FX/ADI-Clip/Source/Editor.cpp:379,745`):** Unqualified `link` collides with POSIX `::link()`.
+- **ADI-Clip Top 3 Measured Output-Identical CPU Savings (wrapper/shell, Release `-O3` @ 48 kHz, 512-smp blocks):**
+  1. **Steady-state bypassed DSP short-circuit (`FX/ADI-Clip/Source/Engine.cpp:180-292`):** Bypassed CPU exceeds active CPU in every mode (`220.4` vs `213.4 ns/smp` 1-band 2x; `670.0` vs `658.3` 1-band 8x; `593.4` vs `581.5` 4-band 2x; **`2187.3` vs `2170.2 ns/smp` (`10.50% RT @48k`)** 4-band 8x). Advancing only a latency-matching delay ring (`1.8 ns/smp` measured) during steady bypass saves **`218–2185 ns/smp` (~99% of bypassed DSP CPU)**.
+  2. **Avoid per-sample `juce::dsp::DryWetMixer` delay push/pop when `mix == 100%` (`FX/ADI-Clip/Source/Engine.cpp:184-185, 286`):** `DryWetMixer` costs **`31.0 ns/smp`** (`45.8%` of 1-band 1x total `67.7 ns/smp`; `14.5%` of default 2x `213.4 ns/smp`) even at steady `mix = 100%` (`wet == 1.0`). Replacing it with a bulk ring buffer (updated via `memcpy`) and skipping dry/wet blending at `mix == 100%` saves **`~29 ns/smp`** with bit-identical output.
+  3. **Skip `Loudness::process` during bypass (and when editor/target-LUFS is inactive) (`FX/ADI-Clip/Source/Processor.cpp:172`):** `Loudness::process()` runs unconditionally on every block (`8.7 ns/smp`, `12.9%` of 1-band 1x total `67.7 ns/smp`), even during `processBlockBypassed`. Gating it during bypass saves **`8.7 ns/smp`** with zero change to audio output.
+
+---
+
 ## 2026-12-08 — Sound-code & Release CPU audit: `arieladi/Audio-Plugins` (`main` at `c2b5f1cc6`) — ADI-Q and ADI-L
 
 Reviewed `arieladi/Audio-Plugins` `main` @ `c2b5f1cc6ff16d1dd9c02c5c14511bae5740c27b` (GCC 13.3.0 Release `-O3` on Linux x86_64; standalone C++ harnesses built and linked directly against `ADIQ` and `ADIL` shared code to prove every finding and measure Release CPU).
