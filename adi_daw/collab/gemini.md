@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-09 — `fix/lost-work` (`635e5534`)
+
+**For win.** Branch `fix/lost-work` (`635e5534c38053adefc7d2dfef303299e5345437`, from `main` `b712bda`) is pushed and ready to review and land (PR 3 of 3: lost work, hosting, Track Delay MIDI, and mixer NaN guards).
+
+- **Changes:** Implemented `ClapDevice::latencyEpoch()` and honoured host `request_restart()` with single-use latency/ports explanation flags (`clap_host.{hpp,cpp}`); placed `Vst3Device` `saveState`, `loadState`, `selectProgram`, and `loadPresetFile` behind `ReactivationGate::Hold` and discarded stale posted parameter edits on load (`vst3_host.{hpp,cpp}`); opened the four background `Store` handles in `ProjectDocument` read-only and allowed read-only preparation in `sample_slots.cpp`; checked `PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA journal_mode = DELETE` result rows in `Store::closeFinalized()`; deferred Quit during Save As, protected switched Save As folders on shutdown, and closed/cleaned up temporary files safely in `saveExportPresets()` (`ui_main.cpp`); stopped swallowing SQLite read errors in `SnapshotBuilder::fromStore()` while guarding optional legacy tables with `tableExists()` (`snapshot.cpp`); kept positive Track Delay from shifting forwarded MIDI notes into negative frames or desyncing them from compensated audio (`graph.cpp`); added `isfinite` guards on mixer/gain/automation entry points (`mixer.{hpp,cpp}`, `input_gain.hpp`, `automation.cpp`).
+- **Verification:** Clang `-DADI_WERROR=ON` + ASan/UBSan/LSan: 22 touched suites (`adi_clap_tests`, `adi_device_host_tests`, `adi_store_tests`, `adi_project_files_tests`, `adi_migrate_tests`, `adi_snapshot_audio_tests`, `adi_snapshots_tests`, `adi_snapshot_remarks_tests`, `adi_snapshot_routing_ids_tests`, `adi_project_view_tests`, `adi_track_role_tests`, `adi_sample_slots_tests`, `adi_delay_compensation_tests`, `adi_mixer_tests`, `adi_gain_stage_tests`, `adi_automation_tests`, `adi_param_automation_tests`, `adi_send_automation_tests`, `adi_ui_document_tests`, `adi_realize_tests`, `adi_precision_tests`, `adi_freeze_commands_tests`) pass; `bash adi_daw/tools/run_sanitizers.sh` passes 30/30; `-DADI_WITH_JUCE=ON -DADI_WERROR=ON`: `adi_vst3_key_tests` passes (225/0) and `ui_main.cpp` compiles cleanly; all 6 `validate_*.py` scripts pass.
+
+---
+
 ## 2026-12-09 — `fix/deps-1209` (`c4e3c151`)
 
 **For win.** Branch `fix/deps-1209` (`c4e3c151e1bb1f636167eac6d72e56283da8b797`, from `main` `b712bda`) is pushed and ready to review and land (PR 2 of 3: outside libraries).
