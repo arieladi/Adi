@@ -34418,6 +34418,9 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(laneOf().data != nullptr && laneOf().data->points.size() == 1 &&
               std::abs(laneOf().data->points[0].value + 150.) < 1e-9,
           "a double-click off the line adds a breakpoint there; at the lane's foot it is silence (-150 dB, as the fader writes it)");
+    check(laneOf().data != nullptr && laneOf().data->points.size() == 1 && canvas.chosenAutomationPoint() &&
+              canvas.chosenAutomationPoint()->point == laneOf().data->points[0].id,
+          "the breakpoint a double-click adds off the line is selected, as in Live");
     const auto choices = root.automationChoices(4);
     check(std::find(choices.begin(), choices.end(), activator) != choices.end(),
           "SC-87: Track Activator is a Mixer automation target");
@@ -36696,6 +36699,21 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
             worst = was && now ? std::max(worst, std::abs(*was - *now)) : 1.;
         }
     check(one && worst < 1e-9, "the curve plays as before on both sides of the inserted breakpoint");
+    // As in Live, the inserted breakpoint is selected and its lane takes the keys: Delete removes it.
+    const auto chosen = canvas.chosenAutomationPoint();
+    check(one && chosen && chosen->track == track && chosen->target == pan && chosen->point == split[1].id,
+          "the breakpoint a double-click cuts into a curve is selected, as in Live");
+    if (one && chosen) {
+        const auto inserted = undoStep();
+        const bool deleted = canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        root.frame();
+        const auto left = points();
+        check(deleted && left.size() == 2 && left[0].id == stored[0].id && left[1].id == stored[1].id &&
+                  undoStep() != inserted,
+              "Delete then removes the breakpoint the double-click inserted, in one Undo step");
+        check(root.command(AppCommands::Undo) && points() == split && undoStep() == inserted,
+              "one Undo brings the deleted breakpoint back");
+    }
     if (one)
         check(root.command(AppCommands::Undo) && points() == stored && undoStep() == beforeInsert,
               "one Undo removes the inserted breakpoint and restores the single curved segment");
@@ -36789,6 +36807,8 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
                       extended[1] == shifted[0] && extended[2] == shifted[1];
     check(held && undoStep() != beforeFallback,
           "a double-click that snaps before the first breakpoint adds one there at the held value");
+    check(held && canvas.chosenAutomationPoint() && canvas.chosenAutomationPoint()->point == extended[0].id,
+          "the breakpoint added before the first is selected, as in Live");
     if (held)
         check(root.command(AppCommands::Undo) && points() == shifted && undoStep() == beforeFallback,
               "one Undo removes the breakpoint added before the first");
@@ -37528,6 +37548,10 @@ void automationFaderShapes(AppCommands &commands, const std::filesystem::path &d
     }
     onSine = onSine && knot(sined, begin + span / 2) == 6.;
     check(onSine, "each Sine knot on a Volume lane sits at the sine's height on the fader's scale");
+    // SPEC §6.3.3: the foot is drawn at -70 dB, but a point written there stores silence, as the fader's
+    // bottom stop does.
+    check(knot(sined, begin) == kAutomationSilenceDb,
+          "the Sine's trough at the foot of a Volume lane is written as silence (-150 dB), not -70 dB");
     const auto sineQuarter = knot(sined, begin + span / 4);
     check(sineQuarter && std::abs(*sineQuarter - engine::faderHeightValue(.5, 6)) < 1.e-9 &&
               canvas.automationLineAt({x(begin + span / 4), yAt(.5)}).has_value() &&
@@ -37556,6 +37580,13 @@ void automationFaderShapes(AppCommands &commands, const std::filesystem::path &d
               std::abs(heightOf(*sustain) - std::lerp(.5, 1., .7)) < 1.e-9 && knot(adsr, end) == -24.,
           "the ADSR's sustain is at 0.7 of the height from the -24 dB line to the top");
     undo("one Undo removes the ADSR");
+
+    // A rise from the foot starts at silence, as the fader's bottom stop writes it, not at -70 dB.
+    check(select(*volumeBody) && insert(*volumeBody, "Exponential Rise"), "Exponential Rise inserted on the Volume lane");
+    const auto rise = readPoints(volume);
+    check(undoStep() != baseline && knot(rise, begin) == kAutomationSilenceDb && knot(rise, end) == -24.,
+          "an Exponential Rise on a Volume lane starts at silence (-150 dB) and ends on the line it joins");
+    undo("one Undo removes the Exponential Rise");
 
     // Pan: as before, the shape is linear in the lane's values.
     const auto panBody = show(pan);

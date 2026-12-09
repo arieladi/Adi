@@ -6888,13 +6888,17 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
         spec.low = 0;
         spec.high = 1;
     }
+    // The foot is drawn and played at -70 dB, but a point the shape puts there is written as the fader's
+    // bottom stop writes it: silence (SPEC §6.3.3). A low above the foot (a lane narrower than the fader)
+    // stays itself.
+    const auto foot = range.fader && target.footIsSilence && low <= target.minimum ? kAutomationSilenceDb : low;
 
     try {
         auto points = automation::generateShape(spec);
         if (ramp) {
             // Join the adjoining value at the end that the ramp eases towards or away from.
-            points.front().value = risingRamp ? std::min(low, after) : before;
-            points.back().value = fallingRamp ? std::min(low, before) : after;
+            points.front().value = risingRamp ? (after < low ? after : foot) : before;
+            points.back().value = fallingRamp ? (before < low ? before : foot) : after;
         } else if (adsr) {
             // Scale the ADSR from the line between its adjoining values to the
             // top of the displayed range, using the generator's native phases.
@@ -6910,14 +6914,17 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
                     point.value = before;
                 else if (point.value <= 0 && fraction >= 1)
                     point.value = after;
+                else if (const auto height =
+                             std::lerp(std::lerp(beforeHeight, afterHeight, fraction), highHeight, point.value);
+                         height <= 0)
+                    point.value = foot;
                 else
-                    point.value = automationLevelValue(
-                        range, std::lerp(std::lerp(beforeHeight, afterHeight, fraction), highHeight, point.value));
+                    point.value = automationLevelValue(range, height);
             }
         } else if (range.fader) {
             const auto lowHeight = automationLevel(range, low), highHeight = automationLevel(range, high);
             for (auto &point : points)
-                point.value = point.value <= 0 ? low
+                point.value = point.value <= 0 ? foot
                     : point.value >= 1 ? high
                     : automationLevelValue(range, std::lerp(lowHeight, highHeight, point.value));
         }
@@ -11236,10 +11243,14 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
                 const auto &points = data->points;
                 if (std::ranges::binary_search(points, tick, {}, &engine::AutomationPointNode::time))
                     return;
-                if (tick > points.front().time && tick < points.back().time)
-                    view.root.insertAutomationKnot(track, target, tick);
-                else if (const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target)))
-                    view.root.addAutomationPoint(track, target, tick, *value);
+                const bool added = tick > points.front().time && tick < points.back().time
+                    ? view.root.insertAutomationKnot(track, target, tick)
+                    : [&] {
+                          const auto value = envelopeValue(*data, tick, target.stepped, automationFloor(target));
+                          return value && view.root.addAutomationPoint(track, target, tick, *value);
+                      }();
+                if (added)
+                    chooseAddedAutomationPoint(track, target, tick);
                 return;
             }
         }
@@ -11251,9 +11262,11 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
                     const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.position.x));
                     const auto &target = body.target;
                     const auto value = automationValue(e.position.y, automationRange(target), body.top, body.scaleBottom);
-                    if (view.root.addAutomationPoint(body.track->id, target,
-                                                    view.snaps(e.mods) ? view.geometry.snap(raw, false) : raw, value))
+                    const auto tick = view.snaps(e.mods) ? view.geometry.snap(raw, false) : raw;
+                    if (view.root.addAutomationPoint(body.track->id, target, tick, value)) {
+                        chooseAddedAutomationPoint(body.track->id, target, tick);
                         showAutomationValue(target,writtenAutomationValue(target,value),e.position);
+                    }
                 }
                 return;
             }
@@ -11308,6 +11321,17 @@ std::optional<ArrangementCanvas::AutomationLaneKey> ArrangementCanvas::automatio
             if (view.root.automationTargetShown(track, lane.target))
                 return AutomationLaneKey{track, lane.target};
     return std::nullopt;
+}
+
+void ArrangementCanvas::chooseAddedAutomationPoint(std::int64_t track, const AutomationTarget &target,
+                                                   std::int64_t tick) {
+    focusAutomationKeyboardLane({track, target}, tick);
+    if (const auto snapshot = view.root.current())
+        if (const auto envelope = envelopeOf(*snapshot, target); envelope.lane && envelope.data)
+            for (const auto &point : envelope.data->points)
+                if (point.time == tick && (!chosenPoint_ || point.id > chosenPoint_->point))
+                    chosenPoint_ = AutomationPick{track, point.id, target, envelope.lane->id, envelope.data->id};
+    repaint();
 }
 
 void ArrangementCanvas::focusAutomationKeyboardLane(const AutomationLaneKey &lane, std::int64_t tick,

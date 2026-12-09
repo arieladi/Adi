@@ -997,6 +997,18 @@ void faderHeightTransforms(const std::filesystem::path &directory) {
         check(knotAt(knots,0)==-150 && knotAt(knots,quarter)==top,
               "a top handle at twice the lane's height lifts -24 dB to the top and leaves silence alone");
     });
+    // SPEC §6.3.3: the foot is drawn and played from -70 dB, but a point written at the fader's bottom
+    // stop stores silence. A handle dragged to the foot, or past it, takes every knot it moves there to
+    // silence (-150 dB), as the fader writes it; given as heights or as dB edges alike. (A top handle under
+    // its own bottom one is refused, so the second drag takes both under the foot.)
+    for(const auto &toFoot:{edit::AutomationValueTransform{-70.,top,0.,0.,0.,0.,true},
+                            edit::AutomationValueTransform{-70.,top,-.5,-.5,-.5,-.5,true},
+                            edit::AutomationValueTransform{-70.,top,-70.,-70.,-70.,-70.}})
+        transformed({0,2*quarter,0,2*quarter,toFoot},"Stretch Automation",
+                    [&](std::span<const SpliceKnot> knots,const engine::AutomationLaneProgram &) {
+            check(knotAt(knots,0)==-150 && knotAt(knots,quarter)==-150,
+                  "a top handle at the foot, or below it, writes a moved knot as silence (-150 dB), not -70 dB");
+        });
     // Fader heights are for a fader's lane only.
     db.exec("UPDATE automation_lanes SET value_domain='normalized',min_value=0,max_value=1");
     const auto refused=edit::prepareAutomationTransform(*store,2,
@@ -1175,6 +1187,42 @@ void quietSliceRefit(const std::filesystem::path &directory) {
     // played from the floor, to the cut.
     transformed(0,2*quarter+quarter/2,0,{quarter/8,quarter/2,quarter,2*quarter},false);
 }
+// A refit at one depth is held to the lane's range, as the refit between two depths is (Gemini's review of
+// e12c75af6). A selection ends a quarter of the way into an Exp rise from a stored quiet -100 dB, and both
+// handles go to the foot: the -100 dB knot stays where it is and the cut goes to silence. Both are under the
+// meter's last mark, so the trimmed bend would play in dB, and fitting it there needs a source value far
+// below silence. No stored value plays that, so the segment keeps its shape between its two knots, and no
+// slice is written outside [min_value, max_value].
+void quietSliceBounds(const std::filesystem::path &directory) {
+    constexpr std::int64_t quarter=5765760;
+    constexpr double rate=48000,top=6;
+    auto store=project(directory/"quiet-slice-bounds.adi");
+    auto &db=store->db();
+    db.exec("INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+            "UPDATE automation_lanes SET value_domain='real',min_value=-150,max_value=6,default_value=0");
+    auto rise=point(0,-100,2,1);
+    rise.point.tension=0.5f;
+    const auto old=std::vector{rise,point(4*quarter,-20,1,2),point(5*quarter,0,1,3)};
+    stream(*store,old,0,4,false,false);
+    const auto before=rows(*store);
+    const auto prepared=edit::prepareAutomationTransform(*store,2,
+        {0,quarter,0,quarter,edit::AutomationValueTransform{-70.,top,0.,0.,0.,0.,true}},rate,"Stretch Automation");
+    check(prepared.ok && prepared.requests.size()==1,"a stretch to the foot over a trimmed quiet rise prepares one edit");
+    if(!prepared.ok || prepared.requests.empty())return;
+    check(OpJournal(*store).commit(prepared.requests).ok,"a stretch to the foot over a trimmed quiet rise commits");
+    const auto knots=decoded(*store,0);
+    bool first=false,cut=false,inside=true;
+    for(const auto &knot:knots) {
+        first=first || (knot.point.time==0 && knot.point.value==-100);
+        cut=cut || (knot.point.time==quarter && knot.point.value==-150);
+        if(knot.slice)
+            inside=inside && knot.slice->sourceFirst>=-150 && knot.slice->sourceFirst<=6 &&
+                   knot.slice->sourceLast>=-150 && knot.slice->sourceLast<=6;
+    }
+    check(first && cut,"the quiet knot stays at -100 dB and the cut goes to silence");
+    check(inside,"no slice is stored outside the lane's range: an unplayable quiet fit keeps the segment's shape");
+    check(History(*store).undo().ok && rows(*store)==before,"one Undo restores the trimmed quiet rise");
+}
 // SC-518: a breakpoint cut into a trimmed curve on a Volume lane. The left piece keeps the segment's
 // range row and the new knot's piece takes a new one, each with its part of the curve, so every sample
 // plays as before; the other points keep their IDs, the knot takes a fresh one, and one Undo restores all.
@@ -1235,6 +1283,7 @@ int main() {
         faderHeightTransforms(temp.path());
         faderSliceRefit(temp.path());
         quietSliceRefit(temp.path());
+        quietSliceBounds(temp.path());
         stagedSplices(temp.path());
         guards(temp.path());
         failuresAndAbsence(temp.path());
