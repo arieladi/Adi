@@ -6889,9 +6889,12 @@ void ArrangementCanvas::insertAutomationShape(const AutomationValueAddress &addr
         spec.high = 1;
     }
     // The foot is drawn and played at -70 dB, but a point the shape puts there is written as the fader's
-    // bottom stop writes it: silence (SPEC §6.3.3). A low above the foot (a lane narrower than the fader)
-    // stays itself.
-    const auto foot = range.fader && target.footIsSilence && low <= target.minimum ? kAutomationSilenceDb : low;
+    // bottom stop writes it: silence (SPEC §6.3.3), or the lane's own floor where it is stored above silence,
+    // as a transform to the foot writes it. A low above the foot (a lane narrower than the fader) stays itself.
+    const auto foot = range.fader && target.footIsSilence && low <= target.minimum
+        ? std::max(kAutomationSilenceDb, envelope.lane && envelope.lane->minValue ? *envelope.lane->minValue
+                                                                                   : kAutomationSilenceDb)
+        : low;
 
     try {
         auto points = automation::generateShape(spec);

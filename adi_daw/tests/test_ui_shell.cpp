@@ -37605,6 +37605,30 @@ void automationFaderShapes(AppCommands &commands, const std::filesystem::path &d
     }
     check(linear, "a Sine on a Pan lane keeps its values linear between the lane's ends");
     check(root.command(AppCommands::Undo) && undoStep() == panBaseline, "one Undo removes the Pan Sine");
+
+    // A Volume lane stored with a floor above silence (another writer's -100 dB, which the format allows) cannot
+    // hold -150 dB: the shape's trough goes to the lane's own floor, as a transform to the foot does, and the
+    // shape goes in rather than being refused as out of the lane's bounds.
+    auto narrow = volumeLane;
+    narrow.id = 37;
+    narrow.minValue = -100.;
+    auto narrowPoints = automation::writePoints(47, narrow.id, nullptr,
+        Payload::array({{{"id", 7}, {"time", bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}},
+                        {{"id", 9}, {"time", 4 * bar}, {"value", -24.}, {"curve", 1}, {"tension", 0.}}}));
+    const bool narrowed = document->ops().submit({automation::deleteLane(volumeLane.id), automation::createLane(narrow),
+                                                  std::move(narrowPoints)}).ok &&
+                          document->synchronise();
+    root.frame();
+    const auto narrowBody = narrowed ? show(volume) : std::nullopt;
+    check(narrowBody.has_value(), "a Volume lane whose stored floor is -100 dB is on screen");
+    if (!narrowBody)
+        return;
+    const auto narrowBaseline = undoStep();
+    check(select(*narrowBody) && insert(*narrowBody, "Sine"), "Sine inserted on the -100 dB Volume lane");
+    const auto narrowSine = readPoints(volume);
+    check(undoStep() != narrowBaseline && knot(narrowSine, begin) == -100.,
+          "on a Volume lane whose floor is -100 dB the Sine's trough is written at that floor, and the shape goes in");
+    check(root.command(AppCommands::Undo) && undoStep() == narrowBaseline, "one Undo removes that Sine");
 }
 
 void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir) {
