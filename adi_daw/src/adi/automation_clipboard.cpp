@@ -3,6 +3,7 @@
 #include "adi/automation_splice_store.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/curves.hpp"
+#include "adi/engine/mixer.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -479,7 +480,12 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                 // meter's last mark share the foot.
                 if((level<=0 && height<=0) || (level>=1 && height>=1))
                     return std::clamp(original,minimum,maximum);
-                return std::clamp(engine::faderHeightValue(std::clamp(height,0.,1.),map.maximum),minimum,maximum);
+                // A value the gesture takes down to the foot is written as
+                // the fader's bottom stop writes it: silence, not the -70 dB
+                // the foot is drawn and played at (SPEC §6.3.3).
+                if(height<=0)
+                    return std::clamp(engine::kSilenceDb,minimum,maximum);
+                return std::clamp(engine::faderHeightValue(std::min(height,1.),map.maximum),minimum,maximum);
             }
             const auto low=std::lerp(map.leftMinimum,map.rightMinimum,phase);
             const auto high=std::lerp(map.leftMaximum,map.rightMaximum,phase);
@@ -550,10 +556,12 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
                         if(std::abs(sourceFirst-foot)<=onFloor)sourceFirst=foot;
                         if(std::abs(sourceLast-foot)<=onFloor)sourceLast=foot;
                         // Only a pair at one depth that the lift to the floor
-                        // leaves alone plays the fitted line; otherwise the
-                        // segment keeps its shape between its two knots.
+                        // leaves alone, and that the lane can store, plays the
+                        // fitted line; otherwise the segment keeps its shape
+                        // between its two knots, as between two depths.
                         if(engine::meterDepth(sourceFirst)!=engine::meterDepth(sourceLast) ||
-                           ((sourceFirst>foot)!=(sourceLast>foot) && std::min(sourceFirst,sourceLast)!=foot)) {
+                           ((sourceFirst>foot)!=(sourceLast>foot) && std::min(sourceFirst,sourceLast)!=foot) ||
+                           sourceFirst<minimum || sourceFirst>maximum || sourceLast<minimum || sourceLast>maximum) {
                             outgoing.slice.reset();
                             continue;
                         }

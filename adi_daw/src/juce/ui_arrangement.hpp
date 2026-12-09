@@ -741,6 +741,9 @@ class ArrangementCanvas final : public juce::Component,
     std::optional<AutomationLaneKey> automationKeyboardLane() const;
     void focusAutomationKeyboardLane(const AutomationLaneKey &, std::int64_t tick,
                                      std::optional<AutomationPick> focused = {});
+    // After a double-click adds a breakpoint: its lane takes the keys and the newest point at `tick` is
+    // the chosen one, as Live selects the breakpoint it adds.
+    void chooseAddedAutomationPoint(std::int64_t track, const AutomationTarget &, std::int64_t tick);
     bool navigateAutomationWithAlt(const juce::KeyPress &, const AutomationLaneKey &);
     bool automationKeyPressed(const juce::KeyPress &);
     bool draggingAutomationValue_ = false;
