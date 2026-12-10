@@ -19,12 +19,15 @@
 - SC-556 — Skipped. Duplicate Time with Lock Envelopes on. Test not run.
 - SC-557 — Skipped. Automation override indicator. Test not run.
 - SC-558 — Skipped. Automated knob indicators. Test not run.
+- SC-565 — Deferred (>100 product lines). Held note IDs must survive pass changes, and overdub must retain the full main note while committing trimmed take notes with controller data and per-pass Undo. Test not run.
 - SC-566 — Skipped. Select All includes automation breakpoints. Test not run.
 - SC-570 — Skipped. Select All includes automation breakpoints. Test not run.
 - SC-580 — Skipped. Select All with a single automation breakpoint. Test not run.
 - SC-596 — Skipped. Adding channel pressure to MIDI clip envelope lanes overlaps the lane work. Test not run.
 - SC-598 — Skipped. Cropping MIDI controller envelopes requires editing their breakpoints. Test not run.
+- SC-602 — Deferred. Live shows three collection colors, but the register calls for a reading of which three it picks. Test not run.
 - SC-607 — Deferred. Preserving existing Utility channel modes and saved sweeps needs a migration across presets, project parameters and automation. Test not run.
+- SC-609 — Deferred. ADR-0283 d14 leaves Warp off on load. The short/long threshold for choosing one-shot or loop still needs the Live reading specified in the register. Test not run.
 - SC-610 — Skipped. New-project track recording defaults also go through the reserved store.cpp. Test not run.
 - SC-618 — Skipped. Opening a new automation lane from a mixer control. Test not run.
 - SC-619 — Skipped. The one-block return feedback path from ADR-0283 d16 needs the reserved mixer.cpp. Test not run.
