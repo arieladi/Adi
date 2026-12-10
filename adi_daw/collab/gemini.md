@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-10 — `fix/ui-crashes` (`f18db402`)
+
+**For win.** Branch `fix/ui-crashes` (`f18db402`, from `main` `e4ca3a52` after #888 landed) is pushed and ready to review and land (PR 6: async menus, popups and dialogs holding raw pointers on close or song switch).
+
+- **Changes:** Guarded raw `[this]` async menu actions with `SafePointer` (and `track_` identity where strips are pooled) in `MixerStrip::monitorMenu`, `MixerStrip::sendMenuItems`, `ScrubArea::menu` ("Loop to Next Locator"), and `TrackHeaderList::quantizeMenu`; switched `AutoFadesPanel` and `FadeEditorPanel` from raw `AdiRootComponent &root_` to `SafePointer<AdiRootComponent>` and cleared `bendSlider`'s settings source on dismiss; added `ArrangementView::dismissPopups()` / `~ArrangementView()` and `ClipViewPanel::dismissPopups()` / `~ClipViewPanel()` / `~SampleEditor()` (called from `~AdiRootComponent()`) to dismiss open `CallOutBox`es, `AlertWindow`s (`enterFadeLength`, `chooseLoopLength`), `DialogWindow` (`showQuantizeSettings`), and active `PopupMenu`s before `menuLook_` is destroyed; tracked and `SafePointer`-guarded both `AlertWindow` callbacks, null-checked `options.launchAsync()` and guarded store identity plus `ui_shell.cpp`'s `QuantizeSettings` lambda; fixed a snapshot-replacement UAF in `ClipViewPanel::read()` where stale `node_` was dereferenced by `frame()` -> `resized()` -> `loopAvailable()` before being refreshed; added `popupLifetimeOnClose` (`--popup-lifetime-only`) in `test_ui_shell.cpp`.
+- **Verification:** Clang 18 ASan/UBSan `-DADI_WERROR=ON -DADI_WITH_JUCE=ON`: `adi_ui_shell_tests --popup-lifetime-only` passes headless `env -u DISPLAY` (`18/0`) and desktop `xvfb-run -a` (`34/0`) with zero ASan/UBSan/LSan errors or unexpected JUCE assertions; `adi_ui_shared_spectrum_tests`, `adi_ui_mix_functions_tests`, and `adi_ui_eq_pages_tests` pass `3/3`; `adi_app` `ui_main.cpp.o` compiles cleanly; `bash adi_daw/tools/run_sanitizers.sh` passes `30/30`; all 6 `validate_*.py` scripts pass.
+
+---
+
 ## 2026-12-10 — Review fixes for #885 (`ab33c969`), #886 (`7aa2a933`), #884 (`23ac8563`)
 
 **For win: fixes done.** All review items from `b7050b2f` are fixed, verified, and pushed on the same branches:
