@@ -1063,9 +1063,10 @@ void researchReturnClipMove(AppCommands &commands, const std::filesystem::path &
     if (!root.state().foldedGroups.contains(2)) arr.toggleFold(2);
     geo.grid.fixed = geo.grid.snap = true;
     geo.grid.fixedQuarters = 4;
-    const auto from = juce::Point<float>{static_cast<float>(geo.x(bar)) + 6.f, static_cast<float>(laneTop(root, 1) + 5)};
     const auto end = [&](int id) { return juce::Point<float>{static_cast<float>(geo.x(2 * bar)) + 6.f, static_cast<float>(laneTop(root, id) + 5)}; };
     const auto move = [&](int id, juce::ModifierKeys mods, std::optional<juce::ModifierKeys> release = {}) {
+        // Where the clip's title is now: a drag can scroll the lanes, so each press finds it again.
+        const auto from = juce::Point<float>{static_cast<float>(geo.x(bar)) + 6.f, static_cast<float>(laneTop(root, 1) + 5)};
         arr.canvas.mouseDown(pressAt(arr.canvas, from));
         arr.canvas.mouseDrag(dragAt(arr.canvas, from, end(id), mods));
         arr.canvas.mouseUp(dragAt(arr.canvas, from, end(id), release.value_or(mods)));
