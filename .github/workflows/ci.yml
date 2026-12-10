@@ -793,7 +793,7 @@ jobs:
           done
 
           # Print and verify the pinned SQLite amalgamation linked into the built binary.
-          row=$(grep -E '^  "[^"]*  *sqlite  ' "$script" | head -1)
+          row=$(grep -E '^  "[^"]* +sqlite +' "$script" | head -1)
           want=$(echo "$row" | awk '{print $5}')
           got=$(cat adi_daw/third_party/sqlite/.pin 2>/dev/null || echo missing)
           ver=$(grep -m1 '#define SQLITE_VERSION  *"' \

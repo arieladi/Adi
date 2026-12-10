@@ -413,7 +413,7 @@ void failureRecovery() {
     auto options = p.options();
     auto &db = p.store->db();
     db.exec("CREATE TABLE future_deferred(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES tracks(id) "
-            "DEFERRABLE INITIALLY DEFERRED) STRICT;CREATE TRIGGER fail_bounce AFTER INSERT ON clips BEGIN "
+            "DEFERRABLE INITIALLY DEFERRED) STRICT;CREATE TEMP TRIGGER fail_bounce AFTER INSERT ON clips BEGIN "
             "INSERT INTO future_deferred VALUES(new.id,9999);END;");
     const auto before = digestProject(*p.store).text;
     const auto assets = p.assets();
@@ -422,7 +422,7 @@ void failureRecovery() {
     const auto failed = clip_edit::commitTrackBounce(*p.store, prepared, 7);
     check(!failed.ok && digestProject(*p.store).text == before && p.assets() == assets,
           "late track-bounce SQL fault restores sibling order/mute and removes only its own publication");
-    db.exec("DROP TRIGGER fail_bounce;DROP TABLE future_deferred;");
+    db.exec("DROP TRIGGER temp.fail_bounce;DROP TABLE future_deferred;");
     check(clip_edit::commitTrackBounce(*p.store, prepared, 7).ok,
           "same track-bounce job retries after late SQL failure without rerendering");
     Project stale;

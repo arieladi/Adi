@@ -796,15 +796,28 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                     if(media.getColumn(3).getInt()==0 && !probeMediaFiles)node.filePresent=true;
                     else if(media.getColumn(3).getInt()==0) {
                         std::error_code ec;bool present=false;
-                        if(!media.getColumn(1).isNull()) {
-                            const auto relative=media::pathFromUtf8(media.getColumn(1).getString());
-                            if(!relative.is_absolute())present=std::filesystem::is_regular_file(media::projectFolder(store)/relative,ec);
+                        const auto folder = media::projectFolder(store);
+                        const bool folderIsNetwork = media::isProjectNetworkLocation(folder);
+                        const std::string relRaw = media.getColumn(1).isNull() ? std::string{} : media.getColumn(1).getString();
+                        const std::string hintRaw = media.getColumn(2).isNull() ? std::string{} : media.getColumn(2).getString();
+                        const auto relative = relRaw.empty() ? std::filesystem::path{} : media::pathFromUtf8(relRaw);
+                        const auto hint = hintRaw.empty() ? std::filesystem::path{} : media::pathFromUtf8(hintRaw);
+                        if(!relRaw.empty() && !folderIsNetwork &&
+                           !media::isDevicePath(relRaw) && !media::isDriveRelativePath(relRaw) &&
+                           !media::isUncPath(relRaw) && !media::isAbsolutePathText(relRaw, relative) &&
+                           !media::hasParentComponent(relRaw)) {
+                            const auto localCand = folder / relative;
+                            std::string pathErr;
+                            if(media::pathAllowedFromProject(folder, localCand, relRaw, pathErr))
+                                present = std::filesystem::is_regular_file(localCand, ec);
                         }
-                        if(!present && !node.fileName.empty()) {
-                            const auto name=media::pathFromUtf8(node.fileName).filename();
-                            if(!name.empty())present=std::filesystem::is_regular_file(media::projectFolder(store)/"audio"/name,ec);
+                        if(!present) {
+                            std::string resolveErr;
+                            const auto resolved = media::resolvePlaybackMedia(folder, relative, hint,
+                                node.fileName, node.mediaHash, resolveErr);
+                            if(!resolved.empty())
+                                present = std::filesystem::is_regular_file(resolved, ec);
                         }
-                        if(!present && !media.getColumn(2).isNull())present=std::filesystem::is_regular_file(media::pathFromUtf8(media.getColumn(2).getString()),ec);
                         node.filePresent=present;
                     }
                     if (node.filePresent && node.fileName.empty()) {

@@ -2748,6 +2748,37 @@ void linkedLongPagedLegato(bool ramp, LinkedPagedLegato action) {
             "Linked Follow prefetch and physical cue admission do no callback allocation or file IO");
 }
 
+void streamingLaunchClipPathSafety() {
+    test::TempDirectory temporary{"session_warp_integration", "path_safety"};
+    const auto projDir = temporary.path() / "proj";
+    std::filesystem::create_directories(projDir);
+    auto store = sceneProject(projDir);
+    store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+    addClip(*store, projDir, 101, 10, 2, false);
+    const auto moved = temporary.path() / "external_101.wav";
+    std::filesystem::rename(projDir / "101.wav", moved);
+    store->db().exec("UPDATE media_files SET rel_path='../external_101.wav',abs_path_hint=NULL WHERE id=101");
+    {
+        Session s;
+        require(s.load(*store, {}, {2, rate, blockFrames}) && s.problems().empty(),
+                "streaming launch clip allows hash-verified legacy '../' rel_path");
+    }
+    store->db().exec("UPDATE media_files SET hash_blake3='0000000000000000000000000000000000000000000000000000000000000000' WHERE id=101");
+    {
+        Session s;
+        require(s.load(*store, {}, {2, rate, blockFrames}) && !s.problems().empty(),
+                "streaming launch clip refuses legacy '../' rel_path on BLAKE3 mismatch");
+    }
+    for (const char* bad : {"/\\server\\share\\101.wav", "C:101.wav"}) {
+        SQLite::Statement q(store->db(), "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=101");
+        q.bind(1, bad);
+        q.exec();
+        Session s;
+        require(s.load(*store, {}, {2, rate, blockFrames}) && !s.problems().empty(),
+                "streaming launch clip refuses mixed-slash UNC and drive-relative paths");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2756,6 +2787,11 @@ int main(int argc, char** argv) {
             sessionClipVolumeEnvelope();
             return 0;
         }
+        if (argc > 1 && std::string_view(argv[1]) == "path-safety") {
+            streamingLaunchClipPathSafety();
+            return 0;
+        }
+        streamingLaunchClipPathSafety();
         sessionClipVolumeEnvelope();
         const auto resident = exercise();
         require(exercise(false, 7) == resident,

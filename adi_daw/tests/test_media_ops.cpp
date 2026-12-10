@@ -646,32 +646,68 @@ void atomicAttachmentFailure() {
 void unsafeMediaPathsRefused() {
     Fixture f;
     const auto outside = f.temp.path() / "outside.wav";
+    const auto otherOutside = f.temp.path() / "other_outside.wav";
     {
         audio::WavWriter w(outside, 48000, 1, audio::WavFormat::Float32);
         float sample = 0.25f;
         w.write(&sample, 1);
     }
+    {
+        audio::WavWriter w(otherOutside, 48000, 1, audio::WavFormat::Float32);
+        float sample = 0.75f;
+        w.write(&sample, 1);
+    }
     const auto outsideHash = media::blake3File(outside).hex;
+    const auto otherHash = media::blake3File(otherOutside).hex;
     std::string error;
 
-    // Parent traversal in rel_path must be refused even with a matching hash.
-    check(media::resolveMedia(f.folder(), "../outside.wav", {}, "outside.wav", outsideHash, error).empty() &&
-              !error.empty(),
-          "resolveMedia refuses leading parent traversal in rel_path");
-    check(media::resolveMedia(f.folder(), "audio/../../outside.wav", {}, "outside.wav", outsideHash, error).empty() &&
-              !error.empty(),
-          "resolveMedia refuses nested parent traversal in rel_path");
+    // Legacy "../" sample paths work when their BLAKE3 hash matches and are refused when it mismatches.
+    const auto resolvedParent = media::resolveMedia(f.folder(), "../outside.wav", {}, "outside.wav", outsideHash, error);
+    check(!resolvedParent.empty() && error.empty() && fs::equivalent(resolvedParent, outside),
+          "resolveMedia allows legacy '../' rel_path when BLAKE3 hash matches");
+    check(media::resolveMedia(f.folder(), "../outside.wav", {}, "outside.wav", otherHash, error).empty() &&
+              error.find("hash mismatch") != std::string::npos,
+          "resolveMedia refuses legacy '../' rel_path when BLAKE3 hash mismatches");
+    const auto fallback = media::resolveMedia(f.folder(), "../outside.wav", otherOutside, "outside.wav", otherHash, error);
+    check(!fallback.empty() && error.empty() && fs::equivalent(fallback, otherOutside),
+          "resolveMedia falls back from mismatched '../' rel_path to hash-matching abs_path_hint");
+    check(media::resolveMedia(f.folder(), "../outside.wav", outside, "outside.wav", otherHash, error).empty() &&
+              error.find("hash mismatch") != std::string::npos,
+          "resolveMedia never substitutes a mismatched abs_path_hint");
 
-    // UNC and Windows network/device paths must be refused in rel_path and abs_path_hint.
-    for (const char* unc : {"//server/share/sample.wav", "\\\\server\\share\\sample.wav",
-                            "\\\\?\\UNC\\server\\share\\sample.wav", "\\\\.\\PhysicalDrive0"}) {
-        check(media::resolveMedia(f.folder(), unc, {}, "sample.wav", outsideHash, error).empty() && !error.empty(),
-              (std::string("resolveMedia refuses network/device rel_path: ") + unc).c_str());
-        check(media::resolveMedia(f.folder(), {}, unc, "sample.wav", outsideHash, error).empty() && !error.empty(),
-              (std::string("resolveMedia refuses network/device abs_path_hint: ") + unc).c_str());
+    // Standard UNC, mixed-slash UNC, Windows device paths, and drive-relative paths must be refused.
+    for (const char* badPath : {"//server/share/sample.wav", "\\\\server\\share\\sample.wav",
+                                "/\\server\\share\\sample.wav", "\\/server/share/sample.wav",
+                                "\\\\?\\UNC\\server\\share\\sample.wav", "\\\\.\\PhysicalDrive0",
+                                "C:sample.wav"}) {
+        check(media::resolveMedia(f.folder(), badPath, {}, "sample.wav", outsideHash, error).empty() && !error.empty(),
+              (std::string("resolveMedia refuses unsafe rel_path: ") + badPath).c_str());
+        check(media::resolveMedia(f.folder(), {}, badPath, "sample.wav", outsideHash, error).empty() && !error.empty(),
+              (std::string("resolveMedia refuses unsafe abs_path_hint: ") + badPath).c_str());
     }
 
-    // mediaPathForBrowser must verify BLAKE3 hash and refuse traversal/UNC paths.
+    // Same-share UNC paths are allowed when the project itself lives on that share;
+    // foreign shares, share escapes, mixed-slash foreign UNC, and device paths are refused.
+    const auto nasProject = media::pathFromUtf8("//nas/studio/Songs/Track1");
+    for (const char* sameShare : {"audio/kick.wav", "../Samples/kick.wav",
+                                  "//nas/studio/Samples/kick.wav", "\\\\NAS\\studio\\Samples\\kick.wav",
+                                  "/\\nas\\studio\\Samples\\kick.wav"}) {
+        const auto parsed = media::pathFromUtf8(sameShare);
+        const auto cand = media::isAbsolutePathText(sameShare, parsed) ? parsed : (nasProject / parsed);
+        check(media::pathAllowedFromProject(nasProject, cand, sameShare, error),
+              (std::string("same-share NAS path allowed: ") + sameShare).c_str());
+    }
+    for (const char* foreign : {"../../../OtherShare/kick.wav", "//nas/other/kick.wav",
+                                "//evil/share/kick.wav", "/\\evil\\share\\kick.wav",
+                                "\\/evil/share/kick.wav", "\\\\.\\PhysicalDrive0",
+                                "\\\\?\\UNC\\nas\\studio\\Samples\\kick.wav", "C:kick.wav"}) {
+        const auto parsed = media::pathFromUtf8(foreign);
+        const auto cand = media::isAbsolutePathText(foreign, parsed) ? parsed : (nasProject / parsed);
+        check(!media::pathAllowedFromProject(nasProject, cand, foreign, error),
+              (std::string("foreign/escaping NAS path refused: ") + foreign).c_str());
+    }
+
+    // mediaPathForBrowser verifies BLAKE3 hash, allows hash-matching legacy '../', and refuses tampering/UNC.
     const auto local = f.folder() / "browser.wav";
     {
         audio::WavWriter w(local, 48000, 1, audio::WavFormat::Float32);
@@ -689,11 +725,39 @@ void unsafeMediaPathsRefused() {
     check(media::mediaPathForBrowser(*f.store, 77, error).empty() && error.find("hash") != std::string::npos,
           "mediaPathForBrowser refuses a file whose BLAKE3 hash does not match");
     f.store->db().exec("UPDATE media_files SET rel_path='../outside.wav',abs_path_hint=NULL WHERE id=77");
-    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && !error.empty(),
-          "mediaPathForBrowser refuses parent traversal in rel_path");
+    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && error.find("hash") != std::string::npos,
+          "mediaPathForBrowser refuses legacy '../' rel_path when BLAKE3 hash does not match");
+    {
+        SQLite::Statement setHash(f.store->db(), "UPDATE media_files SET hash_blake3=? WHERE id=77");
+        setHash.bind(1, outsideHash);
+        setHash.exec();
+    }
+    const auto legacyBrowser = media::mediaPathForBrowser(*f.store, 77, error);
+    check(!legacyBrowser.empty() && error.empty() && fs::equivalent(legacyBrowser, outside),
+          "mediaPathForBrowser allows legacy '../' rel_path when BLAKE3 hash matches");
+
+    // Save As on an older project with legacy '../' rel_path succeeds when hash matches and rebases cleanly.
+    const auto savedAs = f.temp.path() / "SavedLegacy" / "song.adi";
+    fs::create_directories(savedAs.parent_path());
+    const auto saveOk = f.store->saveCopy(savedAs, StoreFileCollision::Fail, StoreCopyPolicy::shareWithUndo);
+    check(saveOk.ok, ("Save a Copy succeeds on legacy '../' media with matching hash: " + saveOk.error).c_str());
+    if (saveOk.ok) {
+        StoreError openErr{};
+        auto copied = Store::open(savedAs, openErr);
+        check(copied != nullptr && media::mediaRow(copied->db(), 77).at("rel_path").is_null() &&
+                  media::mediaRow(copied->db(), 77).at("abs_path_hint") == media::pathUtf8(fs::canonical(outside)),
+              "Save a Copy rebases hash-verified legacy '../' media to abs_path_hint");
+    }
+
     f.store->db().exec("UPDATE media_files SET rel_path=NULL,abs_path_hint='//server/share/x.wav' WHERE id=77");
     check(media::mediaPathForBrowser(*f.store, 77, error).empty() && !error.empty(),
           "mediaPathForBrowser refuses UNC abs_path_hint");
+    f.store->db().exec("UPDATE media_files SET rel_path=NULL,abs_path_hint='/\\\\server\\\\share\\\\x.wav' WHERE id=77");
+    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && !error.empty(),
+          "mediaPathForBrowser refuses mixed-slash UNC abs_path_hint");
+    f.store->db().exec("UPDATE media_files SET rel_path=NULL,abs_path_hint='C:x.wav' WHERE id=77");
+    check(media::mediaPathForBrowser(*f.store, 77, error).empty() && !error.empty(),
+          "mediaPathForBrowser refuses drive-relative abs_path_hint");
 }
 }
 int main() {
