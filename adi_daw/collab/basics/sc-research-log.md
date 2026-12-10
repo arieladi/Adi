@@ -1,17 +1,147 @@
 # SC-520–SC-673 research check
 
+Each row appears once. Branch results below report the last recorded run before work stopped.
+
+## codex/sc-research-1
+
+`44d1e42`. Focused row checks passed. The application built with warnings as errors. A complete UI shell suite pass was not recorded for this commit.
+
+- SC-533 — Passed. Rectangular dither spans one PCM step in each direction at 16 and 24 bit. Tested in adi_wav_file_tests.
+- SC-535 — Passed. A fresh Export dialog starts with Triangular dither and respects a saved No Dither choice. Tested in adi_settings_tests and adi_ui_shell_tests (exportPreferences).
+- SC-536 — Passed. Render Start and Render Length allow independent bar, beat and sixteenth entry and dragging. Tested across a change from 4/4 to 3/8 in adi_ui_shell_tests (exportTimeParts).
+- SC-569 — Passed. A click in an Arrangement lane puts the insert marker on the nearest grid line. Tested on both sides of the beat in adi_ui_shell_tests (splitAndRangeEdits).
+- SC-571 — Passed. Time-selection duration and insert time show milliseconds, and off-grid insert positions carry a plus. Tested in adi_ui_shell_tests (selectionDurationAcrossTempo).
+- SC-572 — Passed. Off-grid insert markers show both their plus sign and millisecond position. Tested in adi_ui_shell_tests (selectionDurationAcrossTempo).
+- SC-581 — Passed. Alt+= and Alt+- resize the selected track or the tracks of all selected clips by 17 pixels. Tested in adi_ui_shell_tests (clipCopyDrag).
+- SC-584 — Passed. Tempo drags use whole BPM steps at three pixels per BPM from either part of the field. Tested through the persisted tempo in adi_ui_shell_tests (controlBarAdjustments).
+- SC-585 — Passed. A tap interval longer than 1.14 seconds starts a new run, between the measured 1.03- and 1.25-second cases. Tested in adi_ui_seams_tests.
+- SC-587 — Passed. Alt+Shift+F switches Follow, and Ctrl/Cmd+Shift+F belongs to Note Editor search. Tested in the shortcut fixtures and adi_ui_shell_tests.
+- SC-594 — Passed. The computer MIDI keyboard shows the octave range or velocity after Z/X or C/V. Tested in adi_ui_shell_tests (computerMidiKeyboard).
+
 ## codex/sc-research-2
 
-- SC-538 — Imported clips receive 4 ms fades at both edges. Tested with 192 samples at 48 kHz in adi_material_commands_tests.
-- SC-539 — Both fades retain their 4 ms duration across a tempo change. Tested in adi_material_commands_tests.
-- SC-540 — The fade-in and fade-out use the S curve. Tested in adi_material_commands_tests.
-- SC-541 — Create Fades on Clip Edges writes short curved fades on import. Tested in adi_material_commands_tests.
-- SC-542 — The saved default curve on each imported edge is S-shaped. Tested in adi_material_commands_tests.
-- SC-559 — Beats starts in Ping-Pong mode for prepared and streaming audio. Tested in adi_warp_tests and adi_streaming_warp_rates_tests.
-- SC-593 — Loop-off MIDI crop trims a note crossing the start and preserves its release and velocity. Tested in adi_ui_note_edits_tests.
-- SC-597 — A note on the same key retriggers the imported MIDI note across channels. Tested in adi_smf_tests.
-- SC-599 — A note-off from another channel ends the active imported key. Tested in adi_smf_tests.
-- SC-673 — MIDI clip export writes its track name and effective time signature at tick zero. Tested in adi_smf_tests.
+`7497749`. All seven touched suites passed with warnings as errors, including the streaming playback suite on its isolated rerun. The numbered branch also contains a later CI commit with the same file tree. The exact local commit is on `codex/sc-research-2-checkpoint`.
+
+- SC-538 — Passed. Imported clips receive 4 ms fades at both edges. Tested with 192 samples at 48 kHz in adi_material_commands_tests.
+- SC-539 — Passed. Both fades retain their 4 ms duration across a tempo change. Tested in adi_material_commands_tests.
+- SC-540 — Passed. The fade-in and fade-out use the S curve. Tested in adi_material_commands_tests.
+- SC-541 — Passed. Create Fades on Clip Edges writes short curved fades on import. Tested in adi_material_commands_tests.
+- SC-542 — Passed. The saved default curve on each imported edge is S-shaped. Tested in adi_material_commands_tests.
+- SC-559 — Passed. Beats starts in Ping-Pong mode for prepared and streaming audio. Tested in adi_warp_tests and adi_streaming_warp_rates_tests.
+- SC-593 — Passed. Loop-off MIDI crop trims a note crossing the start and preserves its release and velocity. Tested in adi_ui_note_edits_tests.
+- SC-597 — Passed. A note on the same key retriggers the imported MIDI note across channels. Tested in adi_smf_tests.
+- SC-599 — Passed. A note-off from another channel ends the active imported key. Tested in adi_smf_tests.
+- SC-673 — Passed. MIDI clip export writes its track name and effective time signature at tick zero. Tested in adi_smf_tests.
+
+## codex/sc-research-3
+
+`dd0fd95`. Two of three touched suites passed. The UI shell suite reported six failures across group routing, Track Delay and frame allocations. The sample-step assertion for SC-616 failed.
+
+- SC-524 — Implemented. Pan drags write Change "Track Panning" to Undo. Tested in adi_ui_shell_tests (mixerDragLive).
+- SC-525 — Implemented. Track Delay edits write Change Value to Undo. Tested in adi_ui_seams_tests and adi_ui_shell_tests.
+- SC-526 — Implemented. Changing Audio From writes Change "Routing" to Undo. Tested in adi_ui_shell_tests (externalAudioInputMenus).
+- SC-611 — Implemented. Send knobs interpolate between Live's measured travel and dB pairs. Tested in adi_ui_shell_tests (sendKnobs).
+- SC-614 — The new Audio To checks for nested and renamed groups passed. The existing group-routing display check in groupTracks still failed.
+- SC-616 — Not finished. The millisecond step passed, but the one-sample Up step failed in sendKnobs.
+- SC-617 — Implemented. Track Delay drags keep the first pixel stationary and change whole milliseconds at half a millisecond per pixel. Tested in adi_ui_shell_tests (sendKnobs).
+- SC-625 — Implemented. A single stereo output pair disables cue switching and restores Solo if the extra pair disappears. Tested in adi_ui_shell_tests (sendKnobs).
+- SC-631 — Implemented. Track Delay displays two decimals below 100 ms, one from 100 ms, and none at 1000 ms. Tested in adi_ui_shell_tests (sendKnobs).
+- SC-634 — Implemented. Device title help hides latency while Delay Compensation is off. Tested in adi_ui_shell_tests (deviceOutputMeters).
+- SC-637 — Implemented. Pan travels from center to either extreme in 63 arrow presses. Tested at 25 and 63 presses in adi_ui_shell_tests (mixerDragLive).
+
+## codex/sc-research-4
+
+`2dbf9cb`. All 14 headless suites passed, as did the separate settings suite. UI verification was partial. The native Save a Copy check for SC-667 failed.
+
+- SC-534 — Implemented. Bounce Track in Place replaces Flatten and produces a named bounced clip plus a separate tail. Coverage with reopening and Undo in adi_freeze_commands_tests, adi_ui_document_tests and adi_ui_shell_tests (trackRenderMenu).
+- SC-560 — Implemented. Warping a short sample fits a power-of-two beat span using analyzed tempo or the fallback tempo. Coverage in adi_short_sample_warp_tests and adi_sample_analysis_tests.
+- SC-561 — Implemented. Loop Warp estimates tempo from the audio and disregards ACID tempo metadata. Coverage in adi_sample_analysis_tests and adi_short_sample_warp_tests.
+- SC-564 — Implemented. Take lanes use Lane, and their recorded clips use the track name. Coverage in adi_recording_commands_tests and adi_ui_document_tests.
+- SC-586 — Implemented. With tap-to-start enabled, a bar of taps starts transport on the following beat at the tapped tempo. Coverage in adi_settings_tests and adi_ui_shell_tests (tapTempoPlayback).
+- SC-595 — Implemented. A note spanning the loop stays on the same voice at wrap, then Stop sends Note Off and All Notes Off. Coverage in adi_midi_clips_tests.
+- SC-603 — Implemented. Shifter reports half the Pitch window as latency for compensation under ADR-0283 d13. Coverage in adi_shifter_tests and adi_shifter_pd_tests.
+- SC-604 — Implemented. Hybrid Reverb reports zero latency and delivers the direct signal without delay. Coverage in adi_hybrid_reverb_tests and adi_hybrid_reverb_pd_tests.
+- SC-605 — Implemented. Utility disables Width and Bass Mono while Mono is on. Coverage in adi_ui_shell_tests (foldedBuiltinCardLook).
+- SC-606 — Implemented. A flat Hi-Quality EQ Eight passes samples unchanged. Coverage in adi_eq_eight_tests and adi_pd_zero_delay_tests.
+- SC-667 — Not finished. Only the native regression was added. Accepting the suggested filename still fails to create the sibling copy in adi_ui_save_copy_tests.
+
+## codex/sc-research-5
+
+`d0d2583`. Four of five touched suites passed. The UI shell suite reported one failure in the SC-658 status readout.
+
+- SC-583 — Implemented. Interface zoom steps by one percent between 50 and 500 percent, and the Status Bar briefly shows the new zoom. Tested in adi_settings_tests and adi_ui_shell_tests.
+- SC-588 — Implemented. Scrolling during playback darkens Follow until playback following resumes. Tested in adi_ui_shell_tests.
+- SC-600 — Implemented. The scale root menu and its selected value show both enharmonic spellings for black keys. Tested in adi_ui_shell_tests (clipViewTools).
+- SC-601 — Implemented. Frozen clips tint Clip View controls and the editor blue. Thawing restores their colours. Tested in adi_ui_shell_tests (clipViewTools).
+- SC-655 — Implemented. The main window scales its minimum dimensions with interface zoom and caps them at the available display size. Tested in adi_ui_shell_tests.
+- SC-657 — Implemented. Hovering volume, pan, a send or preview volume shows the control name and current value in the Status Bar. Tested in adi_ui_shell_tests (sendKnobs).
+- SC-658 — Not finished. The device readout was implemented, but the name and latency assertion failed in deviceOutputMeters.
+- SC-659 — Implemented. Time signature changes show the outlined five-pixel red plus in the Control Bar. Tested in adi_ui_shell_tests (groupTracks).
+- SC-666 — Implemented. Settings centres on the main window each time it opens, retaining the saved size after relaunch. Tested in adi_ui_shell_tests (windowPlaces) under Xvfb.
+- SC-671 — Implemented. Multi-track MIDI imports use each track’s name and place parts on successive existing MIDI tracks, skipping metadata-only tracks. Tested in adi_smf_tests and adi_ui_shell_tests (midiFileDrop).
+- SC-672 — Implemented. An unnamed MIDI track imports as Track 0 and its clip covers the last note’s bar using the destination meter. Tested in adi_smf_tests and adi_ui_shell_tests (midiFileDrop).
+
+## codex/sc-research-6
+
+`93b922f`. Six of seven touched suites passed. The UI shell suite reported one failure in the existing coarse tempo-drag check.
+
+- SC-520 — Implemented. Send drags name the destination return in Undo. Tested in adi_ui_seams_tests and adi_ui_shell_tests.
+- SC-527 — Implemented. Dragging a clip writes Drop Clip(s), and inserting or moving warp markers writes the corresponding Warp Marker(s) label. Tested in adi_warp_actions_tests and adi_ui_shell_tests.
+- SC-529 — Implemented. Track and device renames use their quoted names in Undo, and clip renames use Change Value. Tested in adi_ui_document_tests and adi_ui_shell_tests.
+- SC-530 — Implemented. Control Bar tempo drags and numerator edits name Song Tempo and Time Signature Numerator in Undo. Tested in adi_ui_seams_tests and adi_ui_shell_tests (controlBarAdjustments).
+- SC-531 — Implemented. Copying a take or part of a take to the main lane writes Copy Selection to Main Lane. Tested in adi_clip_edit_tests and adi_edit_plan_tests.
+- SC-568 — Implemented. Default track names follow their sample or instrument, including after moving material or reopening the set. Tested in adi_project_view_tests and adi_ui_document_tests.
+- SC-620 — Implemented. Insert Return Track inserts directly after the selected return and selects the new return. Tested in adi_ui_seams_tests and adi_ui_shell_tests (firstSendDragHeard).
+- SC-649 — Implemented. VST3 and CLAP defaults restore the configured panel controls while leaving the factory patch in place. Tested with new and legacy defaults in adi_ui_document_tests.
+- SC-653 — Implemented. A new editor opens seven pixels right and twelve down from the previous open editor. Tested in adi_ui_shell_tests (pluginWindows).
+- SC-654 — Implemented. Editor titles show the plug-in followed by its track and update on a rename. Tested in adi_ui_shell_tests (pluginWindows).
+
+## codex/sc-research-7
+
+`a3f0893`. The warnings-as-errors build passed. The UI shell run for generating reference images reported two failures in short Mixer layouts. An ordinary full-suite pass was not recorded.
+
+- SC-521 — Implemented. Undo History opens at the right of the main window and closes with its x. Coverage in adi_ui_shell_tests (undoHistoryWindow).
+- SC-574 — Implemented. Arrangement Select All rounds the clip range outward to the current grid. Coverage on one- and two-bar grids in adi_ui_shell_tests (audioDrop).
+- SC-638 — Implemented. A meter warms from green through yellow and orange over its upper 15 dB. Coverage with rendered pixels in adi_ui_shell_tests.
+- SC-639 — Implemented. Restarting playback clears held peaks, and clicking the peak clears it and selects the track. Coverage in adi_ui_shell_tests.
+- SC-640 — Implemented. The bright meter bar rises over 200 ms and reaches a steady sine's peak, with a dim peak region above RMS. Coverage with level steps and rendered pixels in adi_ui_shell_tests.
+- SC-641 — Implemented. Levels fall 20 dB per second. Peak lines hold for two seconds and then fall 75 dB per second. Coverage with a controlled clock in adi_ui_shell_tests.
+- SC-642 — Implemented. Meter and fader use equal six-dB heights through −30 dB and compress the lower taper. Coverage with fader round trips in adi_ui_shell_tests.
+- SC-643 — Implemented. The Mixer opens at 323 px, stops at 260 px and resizes in 18 px steps. Coverage in adi_ui_shell_tests and adi_ui_window_state_tests.
+- SC-644 — Implemented. Over-zero peaks light a red segment and display their positive value in orange. Coverage with rendered pixels in adi_ui_shell_tests.
+- SC-646 — Implemented. Stereo meters draw two six-pixel channels with a one-pixel gap and an overload segment. Coverage with rendered pixels in adi_ui_shell_tests.
+- SC-647 — Implemented. The numeric fader field appears at 342 px. Coverage at 341 and 342 px in adi_ui_shell_tests.
+
+## codex/sc-research-8
+
+`c8b5e55`. The full UI shell suite passed with warnings as errors.
+
+- SC-576 — Passed. A single file drag shows the snapped insert position. A multi-file drag shows the separate-track modifier on an orange Status Bar. Tested in audioDrop.
+- SC-613 — Passed. Ctrl/Cmd+Alt+S and Ctrl/Cmd+Alt+I follow the visible Mixer or Arrangement controls. Tested in sendKnobs.
+- SC-621 — Passed. Soloing a track with Solo in Place off greys the inaudible return activators. Tested in adi_ui_shell_tests.
+- SC-626 — Passed. Arrangement Track Controls lists In/Out, Volume, Track Options and Return Tracks. Tested in the View menu checks in adi_ui_shell_tests.
+- SC-627 — Passed. Arrangement send boxes stay visible when Mixer Sends is off. Tested in sendKnobs.
+- SC-632 — Passed. Choosing Sends from View > Mixer Controls opens the Mixer. Tested in sendKnobs.
+- SC-633 — Passed. Hovering mixer controls and routing fields shows their Live titles in Info View. Tested in sendKnobs.
+- SC-636 — Passed. Post lights yellow and Pre lights cyan when the return switch is clicked. Tested in adi_ui_shell_tests.
+
+## codex/sc-research-9
+
+`bb69daa`. Focused checks ran. The plain drag onto a return is unfinished, and the count-in and CPU feedback rerun crashed. A full branch suite result was not recorded.
+
+- SC-573 — Time-signature markers offer Select, Loop and Delete All with the corresponding marker edits. All eight researchSignatureMenu checks passed.
+- SC-575 — Not finished. A plain clip drag onto a return still fails the track, selection and Undo check in researchReturnClipMove. The other six checks in that fixture passed.
+- SC-582 — The metronome offers Classic, Click and Wood and all ten Live rhythms. All 74 checks in adi_metronome_clicks_tests passed.
+- SC-589 — Settings Tab and Shift+Tab wrap or stop at the page chooser according to the navigation preference. The focused settingsInfoView run passed on branch 10.
+- SC-591 — Implemented the teal count-in field, dark blue digits and pulsing Play button. The controlBarFeedback rerun crashed before confirming the fix.
+- SC-608 — Loading a device from the Browser shows the actual saved or factory default preset name in the Status Bar. Five focused Browser checks passed.
+- SC-650 — Escape leaves the plug-in editor open from either the editor or the main window. The focused pluginWindows run passed on branch 10.
+- SC-665 — Restore Don’t Show Again Warnings restores the import warning and preserves other settings. All four researchRestoreWarnings checks passed.
+- SC-669 — Implemented the saved, default-off CPU overload warning and the Audio Engine On and Configure Audio menu entries. The controlBarFeedback rerun crashed before confirming the fix.
+
+## codex/sc-research-10
+
+`519b9e0`. This is the separate Settings navigation and plug-in Escape branch. Its 72 focused checks passed. Both changes also appear on branch 9, where SC-589 and SC-650 are listed.
 
 ## Skipped or deferred
 
