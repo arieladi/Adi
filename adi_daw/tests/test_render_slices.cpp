@@ -19,25 +19,17 @@
 #include <thread>
 
 namespace { std::atomic<unsigned> allocations{0}, frees{0}; }
-void* operator new(std::size_t n) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (adi::audio::onAudioThread) ++allocations;
-    if (void* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
 }
-void* operator new[](std::size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { if (p && adi::audio::onAudioThread) ++frees; std::free(p); }
-void operator delete[](void* p) noexcept { operator delete(p); }
-void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
-void operator delete[](void* p, std::size_t) noexcept { operator delete(p); }
-// Nothrow allocations use the same counted malloc/free pair under sanitizers.
-void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
-    try { return ::operator new(n); } catch (...) { return nullptr; }
+void adi::test::countReplacedDelete(void* p) noexcept {
+    if (p && adi::audio::onAudioThread) ++frees;
 }
-void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
-    try { return ::operator new[](n); } catch (...) { return nullptr; }
-}
-void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete[](p); }
 
 namespace {
 using namespace adi;

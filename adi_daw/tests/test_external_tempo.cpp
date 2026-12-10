@@ -21,27 +21,17 @@
 #include <new>
 #include <numbers>
 namespace {std::atomic<unsigned> allocations{0},frees{0};}
-#if defined(__GNUC__) && !defined(__clang__)
-#define ADI_TEST_NOINLINE __attribute__((noinline))
-#else
-#define ADI_TEST_NOINLINE
-#endif
-ADI_TEST_NOINLINE void* operator new(std::size_t n){if(adi::audio::onAudioThread)++allocations;if(void* p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
-ADI_TEST_NOINLINE void* operator new[](std::size_t n){return operator new(n);}
-ADI_TEST_NOINLINE void operator delete(void* p)noexcept{if(p && adi::audio::onAudioThread)++frees;std::free(p);}
-ADI_TEST_NOINLINE void operator delete[](void* p)noexcept{operator delete(p);}
-ADI_TEST_NOINLINE void operator delete(void* p,std::size_t)noexcept{operator delete(p);}
-ADI_TEST_NOINLINE void operator delete[](void* p,std::size_t)noexcept{operator delete(p);}
-// Nothrow allocations use the same counted malloc/free pair under sanitizers.
-ADI_TEST_NOINLINE void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
-    try { return ::operator new(n); } catch (...) { return nullptr; }
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if(adi::audio::onAudioThread)++allocations;
 }
-ADI_TEST_NOINLINE void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
-    try { return ::operator new[](n); } catch (...) { return nullptr; }
+void adi::test::countReplacedDelete(void* p) noexcept {
+    if(p && adi::audio::onAudioThread)++frees;
 }
-ADI_TEST_NOINLINE void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
-ADI_TEST_NOINLINE void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete[](p); }
-#undef ADI_TEST_NOINLINE
 namespace {
 using namespace adi;using namespace adi::engine;constexpr auto q=textproj::kPPQ;
 int checks=0,failures=0;void check(bool good,const char* label){++checks;if(!good){++failures;std::printf("FAIL: %s\n",label);}}

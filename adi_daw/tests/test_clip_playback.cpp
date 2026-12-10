@@ -50,31 +50,13 @@ using namespace adi;
 using namespace adi::engine;
 namespace fs = std::filesystem;
 namespace { std::atomic<std::uint32_t> callbackAllocations{0}; }
-#if defined(__GNUC__) && !defined(__clang__)
-#define ADI_TEST_NOINLINE __attribute__((noinline))
-#else
-#define ADI_TEST_NOINLINE
-#endif
-ADI_TEST_NOINLINE void* operator new(std::size_t n) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if(audio::onAudioThread) callbackAllocations.fetch_add(1,std::memory_order_relaxed);
-    if(void* p=std::malloc(n?n:1))return p;
-    throw std::bad_alloc();
 }
-ADI_TEST_NOINLINE void* operator new[](std::size_t n) {return operator new(n);}
-ADI_TEST_NOINLINE void operator delete(void* p) noexcept {std::free(p);}
-ADI_TEST_NOINLINE void operator delete[](void* p) noexcept {std::free(p);}
-ADI_TEST_NOINLINE void operator delete(void* p,std::size_t) noexcept {std::free(p);}
-ADI_TEST_NOINLINE void operator delete[](void* p,std::size_t) noexcept {std::free(p);}
-// Nothrow allocations use the same counted malloc/free pair under sanitizers.
-ADI_TEST_NOINLINE void* operator new(std::size_t n,const std::nothrow_t&) noexcept {
-    try {return ::operator new(n);} catch (...) {return nullptr;}
-}
-ADI_TEST_NOINLINE void* operator new[](std::size_t n,const std::nothrow_t&) noexcept {
-    try {return ::operator new[](n);} catch (...) {return nullptr;}
-}
-ADI_TEST_NOINLINE void operator delete(void* p,const std::nothrow_t&) noexcept {::operator delete(p);}
-ADI_TEST_NOINLINE void operator delete[](void* p,const std::nothrow_t&) noexcept {::operator delete[](p);}
-#undef ADI_TEST_NOINLINE
 namespace {
 int checks=0, failures=0;
 void check(bool ok,const char* name) { ++checks;if(!ok){++failures;std::printf("FAIL %s\n",name);} }

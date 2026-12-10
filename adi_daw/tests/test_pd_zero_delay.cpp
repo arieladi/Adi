@@ -32,16 +32,13 @@ thread_local bool countAllocations = false;
 thread_local std::size_t allocations = 0;
 }
 
-void* operator new(std::size_t n) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (countAllocations) ++allocations;
-    if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
-    throw std::bad_alloc();
 }
-void* operator new[](std::size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 #if defined(_MSC_VER) && defined(_DEBUG)
 int allocationHook(int kind, void*, std::size_t, int, long, const unsigned char*, int) {

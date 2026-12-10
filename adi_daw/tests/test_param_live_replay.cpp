@@ -35,63 +35,13 @@
 #endif
 
 namespace { std::atomic<unsigned> callbackAllocations{0}; }
-#if defined(__GNUC__) && !defined(__clang__)
-#define ADI_TEST_NOINLINE __attribute__((noinline))
-#else
-#define ADI_TEST_NOINLINE
-#endif
-ADI_TEST_NOINLINE void* operator new(std::size_t n) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (adi::audio::onAudioThread) ++callbackAllocations;
-    if (auto* pointer = std::malloc(n ? n : 1)) return pointer;
-    throw std::bad_alloc();
 }
-ADI_TEST_NOINLINE void* operator new[](std::size_t n) { return operator new(n); }
-ADI_TEST_NOINLINE void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
-    try { return operator new(n); } catch (...) { return nullptr; }
-}
-ADI_TEST_NOINLINE void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
-    try { return operator new[](n); } catch (...) { return nullptr; }
-}
-ADI_TEST_NOINLINE void operator delete(void* pointer) noexcept { std::free(pointer); }
-ADI_TEST_NOINLINE void operator delete[](void* pointer) noexcept { std::free(pointer); }
-ADI_TEST_NOINLINE void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
-ADI_TEST_NOINLINE void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer); }
-ADI_TEST_NOINLINE void operator delete(void* pointer, const std::nothrow_t&) noexcept { std::free(pointer); }
-ADI_TEST_NOINLINE void operator delete[](void* pointer, const std::nothrow_t&) noexcept { std::free(pointer); }
-
-ADI_TEST_NOINLINE void* operator new(std::size_t n, std::align_val_t alignment) {
-    if (adi::audio::onAudioThread) ++callbackAllocations;
-    const auto boundary = static_cast<std::size_t>(alignment);
-    const auto bytes = n ? n : 1;
-    if (boundary == 0 || bytes > std::numeric_limits<std::size_t>::max() - (boundary - 1)) throw std::bad_alloc();
-#if defined(_MSC_VER)
-    if (auto* pointer = _aligned_malloc(bytes, boundary)) return pointer;
-#else
-    const auto rounded = ((bytes + boundary - 1) / boundary) * boundary;
-    if (auto* pointer = std::aligned_alloc(boundary, rounded)) return pointer;
-#endif
-    throw std::bad_alloc();
-}
-ADI_TEST_NOINLINE void* operator new[](std::size_t n, std::align_val_t alignment) { return operator new(n, alignment); }
-ADI_TEST_NOINLINE void* operator new(std::size_t n, std::align_val_t alignment, const std::nothrow_t&) noexcept {
-    try { return operator new(n, alignment); } catch (...) { return nullptr; }
-}
-ADI_TEST_NOINLINE void* operator new[](std::size_t n, std::align_val_t alignment, const std::nothrow_t&) noexcept {
-    try { return operator new[](n, alignment); } catch (...) { return nullptr; }
-}
-ADI_TEST_NOINLINE void operator delete(void* pointer, std::align_val_t) noexcept {
-#if defined(_MSC_VER)
-    _aligned_free(pointer);
-#else
-    std::free(pointer);
-#endif
-}
-ADI_TEST_NOINLINE void operator delete[](void* pointer, std::align_val_t alignment) noexcept { operator delete(pointer, alignment); }
-ADI_TEST_NOINLINE void operator delete(void* pointer, std::size_t, std::align_val_t alignment) noexcept { operator delete(pointer, alignment); }
-ADI_TEST_NOINLINE void operator delete[](void* pointer, std::size_t, std::align_val_t alignment) noexcept { operator delete(pointer, alignment); }
-ADI_TEST_NOINLINE void operator delete(void* pointer, std::align_val_t alignment, const std::nothrow_t&) noexcept { operator delete(pointer, alignment); }
-ADI_TEST_NOINLINE void operator delete[](void* pointer, std::align_val_t alignment, const std::nothrow_t&) noexcept { operator delete(pointer, alignment); }
-#undef ADI_TEST_NOINLINE
 
 namespace {
 using namespace adi;

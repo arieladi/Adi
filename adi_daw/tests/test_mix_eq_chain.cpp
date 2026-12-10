@@ -24,30 +24,21 @@ namespace {
 thread_local bool audioCall = false, ownerService = false;
 std::size_t audioAllocations = 0, audioDeallocations = 0, serviceAllocations = 0;
 } // namespace
-#if defined(__GNUC__) && !defined(__clang__)
-#define ADI_TEST_NOINLINE __attribute__((noinline))
-#else
-#define ADI_TEST_NOINLINE
-#endif
-ADI_TEST_NOINLINE void *operator new(std::size_t bytes) {
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
     if (audioCall)
         ++audioAllocations;
     if (ownerService)
         ++serviceAllocations;
-    if (void *memory = std::malloc(bytes ? bytes : 1))
-        return memory;
-    throw std::bad_alloc();
 }
-ADI_TEST_NOINLINE void *operator new[](std::size_t bytes) { return ::operator new(bytes); }
-ADI_TEST_NOINLINE void operator delete(void *memory) noexcept {
-    if (audioCall && memory)
+void adi::test::countReplacedDelete(void* p) noexcept {
+    if (audioCall && p)
         ++audioDeallocations;
-    std::free(memory);
 }
-ADI_TEST_NOINLINE void operator delete[](void *memory) noexcept { ::operator delete(memory); }
-ADI_TEST_NOINLINE void operator delete(void *memory, std::size_t) noexcept { ::operator delete(memory); }
-ADI_TEST_NOINLINE void operator delete[](void *memory, std::size_t) noexcept { ::operator delete(memory); }
-#undef ADI_TEST_NOINLINE
 
 namespace {
 namespace chain = adi::mix::eq_chain;

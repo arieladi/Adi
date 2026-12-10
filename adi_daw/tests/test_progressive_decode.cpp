@@ -31,12 +31,17 @@ namespace {
 struct CallbackCost {unsigned allocated=0,freed=0;};
 template<class Result> CallbackCost emptyResultCost(){const auto allocated=allocations.load(),freed=frees.load();{adi::audio::CallbackScope scope;Result empty;(void)empty;}return {allocations.load()-allocated,frees.load()-freed};}
 }
-void* operator new(std::size_t n){if(adi::audio::onAudioThread)++allocations;if(void* p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
-void* operator new[](std::size_t n){return operator new(n);}
-void operator delete(void* p)noexcept{if(p && adi::audio::onAudioThread)++frees;std::free(p);}
-void operator delete[](void* p)noexcept{operator delete(p);}
-void operator delete(void* p,std::size_t)noexcept{operator delete(p);}
-void operator delete[](void* p,std::size_t)noexcept{operator delete(p);}
+// Every form of operator new and delete is replaced, each new freed by its own delete: a suite that
+// replaced only some of them freed the runtime's other forms with free (the alloc-dealloc mismatch of
+// DF-E123). The suite counts through the header's hooks.
+#define ADI_TEST_COUNT_REPLACED_DELETE
+#include "replace_operator_new.hpp"
+void adi::test::countReplacedNew() noexcept {
+    if(adi::audio::onAudioThread)++allocations;
+}
+void adi::test::countReplacedDelete(void* p) noexcept {
+    if(p && adi::audio::onAudioThread)++frees;
+}
 namespace {
 using namespace adi;using namespace adi::audio;namespace fs=std::filesystem;
 int checks=0,failures=0;
