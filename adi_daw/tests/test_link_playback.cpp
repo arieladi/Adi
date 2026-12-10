@@ -622,9 +622,13 @@ void optOutAndValidation() {
     frame.audibleMicros += microsForFrames(64);
     frame.beat = .5;
     const auto loop = render(playback, buffer, frame);
+    // The locate releases the sustained note and chases it once. Then SC-595: a note held across the
+    // loop start keeps sounding when the loop wraps, as Live does it, with no note-off and no new
+    // note-on at the two interior boundaries.
     check(loop.valid && project.session.transport().position() == 12000 &&
-          project.instrument->ons() >= beforeOn + 2 && project.instrument->offs() >= beforeOff + 2,
-          "native short loop releases and chases note ownership across two interior boundaries");
+          project.instrument->ons() == beforeOn + 1 && project.instrument->offs() == beforeOff + 1 &&
+          project.instrument->active != 0,
+          "a note held across a native short loop keeps sounding through two interior boundaries");
     project.session.transport().loop(12000, 12032, false);
     const auto before = project.session.transport().position();
     frame.valid = false;
