@@ -31,6 +31,7 @@
 #include <random>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #if defined(_WIN32)
 #include <share.h>
 #endif
@@ -311,7 +312,7 @@ private:
 #else
         const auto pos = ftello(static_cast<std::FILE*>(datasource));
 #endif
-        if (pos < 0 || pos > static_cast<decltype(pos)>(std::numeric_limits<long>::max())) return -1L;
+        if (pos < 0 || pos > static_cast<std::remove_cv_t<decltype(pos)>>(std::numeric_limits<long>::max())) return -1L;
         return static_cast<long>(pos);
     }
     struct Close {void operator()(std::FILE* file)const noexcept{if(file)std::fclose(file);}};

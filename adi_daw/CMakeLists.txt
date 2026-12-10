@@ -1739,6 +1739,7 @@ if(ADI_WITH_JUCE)
     # layouts depend on this flag, so all targets in a configuration must agree.
     add_compile_definitions("$<$<CONFIG:Debug>:JUCE_LOG_ASSERTIONS=1>")
     add_subdirectory("${ADI_JUCE_DIR}" "${CMAKE_BINARY_DIR}/third_party/JUCE" EXCLUDE_FROM_ALL SYSTEM)
+    target_compile_definitions(juce_audio_formats INTERFACE JUCE_USE_OGGVORBIS=0 JUCE_USE_OPUS=0)
     include(src/juce/wasapi_input_loss.cmake)
 
     target_link_libraries(adi_plugin_scanner PRIVATE juce::juce_audio_processors_headless)
